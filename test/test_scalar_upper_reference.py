@@ -35,8 +35,7 @@ def _program(kind: str, immediate: int) -> tuple[str, str]:
 class ScalarUpperReferenceTest(unittest.TestCase):
     def test_typed_words_match_selected_assembler_and_llvm_object(self) -> None:
         assembler_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not assembler_root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
+        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         with tempfile.TemporaryDirectory() as temporary:
             directory = pathlib.Path(temporary)
             path = directory / "upper.mlir"

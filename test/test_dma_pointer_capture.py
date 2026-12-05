@@ -25,8 +25,7 @@ def _emitted() -> tuple[int, ...]:
 class DMAPointerCaptureTest(unittest.TestCase):
     def test_selected_assembler_and_llvm_object_words(self) -> None:
         selected_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not selected_root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
+        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         emitted = _emitted()
         self.assertEqual(len(emitted), 16)
         self.assertEqual(emitted, tuple(assembler.assemble(ASSEMBLY.read_text())))

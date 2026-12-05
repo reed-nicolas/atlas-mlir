@@ -69,8 +69,7 @@ class BranchReferenceTest(unittest.TestCase):
 
     def test_words_match_independent_selected_assembler(self) -> None:
         root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for the independent assembler")
+        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         self.assertEqual(tuple(assembler.assemble(ASSEMBLY.read_text())), _emitted())
 
     def test_riscv_object_program_words_match_independent_emitter(self) -> None:

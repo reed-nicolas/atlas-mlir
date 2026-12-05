@@ -1,0 +1,10 @@
+# Test modules that no longer need npu_model but still import the Merlin frontend API (merlin.compiler.frontend.inputs
+# and siblings) that Merlin removed in 513ac9edbe, before every Merlin pin here. This break predates penguin-perfmodel.
+# They are registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src
+# folder that still has that API (for example an export of Merlin 14449d5).
+test_device_boundary
+test_exact_float_device
+test_hierarchical_rmsnorm
+test_program_composition
+test_source_reference_promoted_scalar
+test_span96_model_qualification

@@ -60,7 +60,22 @@ class TanhReferenceTest(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(ValueError):
                 vtanh_bf16_bits(code)
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "enable the pinned model table")
+    def test_all_finite_codes_match_the_selected_model_rtl_table_penguin(self):
+        """penguin-perfmodel's rtl-math C ABI (penguin_numerics.unary) over every finite BF16 code."""
+        if os.environ.get("ATLAS_RUN_NPU_MODEL") == "1":
+            self.skipTest("LEGACY npu_model table selected by ATLAS_RUN_NPU_MODEL=1")
+        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel rtl-math")
+        import numpy as np
+        import penguin_numerics
+
+        codes = np.array([code for code in range(65536) if (code >> 7) & 255 != 255], dtype=np.uint16)
+        self.assertEqual(len(codes), 65280)
+        got = penguin_numerics.unary("tanh", codes)
+        self.assertEqual(tuple(int(x) for x in got), tuple(vtanh_bf16_bits(int(code)) for code in codes))
+
+    # LEGACY: npu_model pinned table, opt-in with ATLAS_RUN_NPU_MODEL=1.
+    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "LEGACY npu_model table: penguin case above runs instead")
     def test_all_finite_codes_match_the_selected_model_rtl_table(self):
         from npu_model.configs import rtl_math
 

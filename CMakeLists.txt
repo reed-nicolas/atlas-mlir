@@ -173,6 +173,19 @@ else()
 endif()
 set(atlas_model_python_path
   "PYTHONPATH=path_list_prepend:${ATLAS_NPU_MODEL_ROOT}")
+# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel but import the Merlin frontend API that Merlin
+# removed before every pinned revision (a break that predates penguin-perfmodel). They are registered, with the label
+# merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that still has that API.
+set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
+  "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
+file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
+if("${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
+  list(LENGTH atlas_merlin_api_tests atlas_merlin_api_count)
+  message(STATUS "Skipping ${atlas_merlin_api_count} test modules that need the removed Merlin frontend API "
+                 "(set ATLAS_MERLIN_FRONTEND_SRC to run them)")
+elseif(NOT EXISTS "${ATLAS_MERLIN_FRONTEND_SRC}/merlin/compiler/frontend/inputs.py")
+  message(FATAL_ERROR "ATLAS_MERLIN_FRONTEND_SRC=${ATLAS_MERLIN_FRONTEND_SRC} has no merlin/compiler/frontend/inputs.py.")
+endif()
 # One test per Python test module, run from test/ as discovery would, with the
 # native binding package importable. Modules with test functions or pytest
 # fixtures use pytest; the rest are unittest suites.
@@ -189,6 +202,10 @@ foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
   list(FIND atlas_legacy_tests ${module} atlas_legacy_index)
   if(NOT atlas_legacy_index EQUAL -1 AND NOT atlas_legacy_enabled)
+    continue()
+  endif()
+  list(FIND atlas_merlin_api_tests ${module} atlas_merlin_api_index)
+  if(NOT atlas_merlin_api_index EQUAL -1 AND "${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
     continue()
   endif()
   file(STRINGS ${test_file} unittest_suite REGEX "unittest\\.TestCase")
@@ -208,5 +225,10 @@ foreach(test_file IN LISTS atlas_python_tests)
       "${atlas_python_paths}")
   if(NOT atlas_legacy_index EQUAL -1)
     set_tests_properties(atlas-python-${module} PROPERTIES LABELS legacy-npu-model)
+  endif()
+  if(NOT atlas_merlin_api_index EQUAL -1)
+    set_tests_properties(atlas-python-${module} PROPERTIES LABELS merlin-frontend-api)
+    set_property(TEST atlas-python-${module} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+      "PYTHONPATH=path_list_prepend:${ATLAS_MERLIN_FRONTEND_SRC}")
   endif()
 endforeach()

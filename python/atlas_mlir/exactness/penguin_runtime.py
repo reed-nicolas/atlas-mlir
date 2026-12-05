@@ -23,6 +23,14 @@ import penguin_model
 # Executed DMA commands, read from the Kanata trace's instruction labels when the audit is on.
 # The model's DMA0 counter also counts dma.config, so the split keeps it to check the total.
 _DMA = re.compile(r"^L\t\d+\t0\t\s*\d+: dma\.(load|store|config)\b", re.MULTILINE)
+_PC = re.compile(r"^L\t\d+\t0\t\s*(\d+):", re.M)
+_NOP = 0x00000013  # addi x0, x0, 0
+
+
+def _jal_x0(imm: int) -> int:
+    """jal x0, imm in the Atlas encoding (RV32 J-type; the immediate counts 2 per instruction, as the compiler emits)."""
+    return ((imm >> 20 & 1) << 31 | (imm >> 1 & 0x3FF) << 21 | (imm >> 11 & 1) << 20 | (imm >> 12 & 0xFF) << 12
+            | 0x6F)
 
 
 def resident_schedule(deployment):
@@ -83,7 +91,9 @@ class PenguinFunctionalRuntime:
         self.model_root = Path(model_root) if model_root else penguin_model.penguin_root()
         self.identity = penguin_model.penguin_identity(self.model_root)
         self.binary = Path(self.identity["binary"])
-        self.max_cycles = max_cycles if max_cycles is not None else int(os.environ.get("ATLAS_PENGUIN_MAX_CYCLES", 0)) or None
+        # A bound always applies, so a body that loops cannot hang the gate: 100 cycles per budgeted instruction.
+        self.max_cycles = (max_cycles if max_cycles is not None
+                           else int(os.environ.get("ATLAS_PENGUIN_MAX_CYCLES", 0)) or 100 * max_instructions)
         # The RTL arbitrates VMEM banks and backpressures DMA, so the model stalls on hazards (--interlocked) by default;
         # ATLAS_PENGUIN_INTERLOCKED=0 instead refuses any schedule that needs a stall.
         self.interlocked = (os.environ.get("ATLAS_PENGUIN_INTERLOCKED", "1") == "1") if interlocked is None else interlocked
@@ -218,6 +228,11 @@ class PenguinFunctionalRuntime:
         words, imem = resident["words"][digest], resident["imem"]
         if not 2 <= entry <= resident["imem_words"] - len(words):
             raise AssertionError("published resident entry or image lies outside IMEM")
+        # As FunctionalModelRuntime: word 0 must be exactly the jump to this start's entry and word 1 a NOP.
+        if imem[0] != _jal_x0(2 * entry):
+            raise AssertionError("IMEM word 0 is not the jump to this start's published entry")
+        if imem[1] != _NOP:
+            raise AssertionError("IMEM word 1, the entry jump's delay slot, is not a NOP")
         if imem[entry:entry + len(words)] != words:
             raise AssertionError("IMEM at the published entry differs from this start's compiled image")
         if imem[0] is None or imem[1] is None:
@@ -227,6 +242,18 @@ class PenguinFunctionalRuntime:
         end = entry + len(words)
         raw = b"".join((imem[i] or 0).to_bytes(4, "little") for i in range(end))
         return raw, digest, entry
+
+    def _diagnose_resident_exit(self, raw, entry, memory):
+        """Name a resident start that left its body: the words between the entry sequence and the body are zero and
+        halt as illegal, and a re-entry into words 0 and 1 shows in the trace (a short traced rerun)."""
+        run = penguin_model.run_program(raw, pc=0, max_cycles=min(self.max_cycles or 100_000, 100_000),
+                                        interlocked=self.interlocked, trace=True, binary=self.binary,
+                                        scratch=self.output, **memory)
+        pcs = [int(pc) for pc in _PC.findall(run.trace or "")]
+        if pcs.count(0) > 1 or pcs.count(1) > 1:
+            raise AssertionError("execution re-entered the IMEM entry sequence")
+        if any(2 <= pc < entry for pc in pcs[2:]) or (run.halt == "illegal" and 2 <= run.pc < entry):
+            raise AssertionError("execution left the launched image backward")
 
     def _launch(self):
         raw, digest, entry = self._program()
@@ -244,6 +271,8 @@ class PenguinFunctionalRuntime:
             run = penguin_model.run_program(raw, pc=0, max_cycles=self.max_cycles, interlocked=self.interlocked,
                                             trace=True, binary=self.binary, scratch=self.output, **memory)
         if not run.halted or run.halt not in ("ebreak", "ecall"):
+            if entry is not None:
+                self._diagnose_resident_exit(raw, entry, memory)
             raise AssertionError(f"generated image failed to halt normally: stop={run.stop} halt={run.halt} "
                                  f"error={run.error}")
         if run.instructions > self.max_instructions:

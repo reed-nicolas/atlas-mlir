@@ -28,8 +28,7 @@ def _emitted(source: pathlib.Path = SOURCE) -> tuple[int, ...]:
 class BranchTwoPositionsLoopReferenceTest(unittest.TestCase):
     def test_typed_parser_assembler_and_llvm_object_agree(self) -> None:
         root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
+        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         words = _emitted()
         self.assertEqual(len(words), 14)
         self.assertEqual(words, tuple(assembler.assemble(ASSEMBLY.read_text())))

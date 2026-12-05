@@ -132,8 +132,7 @@ class MXUArithmeticDiscriminatorTest(unittest.TestCase):
 
     def test_both_typed_streams_match_llvm_words_and_selected_matmul_encoding(self) -> None:
         selected_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not selected_root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
+        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         for unit, source in SOURCES.items():
             with self.subTest(unit=unit):
                 words = _emitted(source)

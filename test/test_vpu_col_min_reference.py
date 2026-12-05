@@ -80,8 +80,7 @@ class VpuColMinReferenceTest(unittest.TestCase):
 
     def test_selected_assembler_and_llvm_object_words(self) -> None:
         root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
+        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         emitted = tuple(int(line, 16) for line in subprocess.check_output(
             [str(BIN / "atlas-emit"), str(SOURCE)], text=True).splitlines())
         self.assertEqual(len(emitted), 36)

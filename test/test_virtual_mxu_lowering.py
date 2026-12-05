@@ -304,8 +304,7 @@ class VirtualMXULoweringTest(unittest.TestCase):
 
     def test_selected_assembler_matches_generated_mxu_encoding(self) -> None:
         root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        if not root:
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
+        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         for unit in (0, 1):
             for entry in instructions(lower(continuation(unit, reload_weight=True))):
                 fields = entry["fields"]

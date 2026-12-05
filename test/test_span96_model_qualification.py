@@ -56,7 +56,8 @@ def authenticate_model(root):
     return {"revision": revision, "sha256": sources}
 
 
-@unittest.skipUnless(MODEL_ROOT, "run this file with explicit --model-root for pinned-model qualification")
+# LEGACY: npu_model b97b2f5 qualification, opt-in with --model-root; Span96PenguinQualification below runs by default.
+@unittest.skipUnless(MODEL_ROOT, "LEGACY npu_model qualification (run this file with explicit --model-root); penguin class runs instead")
 class Span96ModelQualification(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -173,6 +174,72 @@ class Span96ModelQualification(unittest.TestCase):
         rhs = np.concatenate((rhs, rng.integers(0, 0x4481, 8192, dtype=np.uint16)))
         self.check_callback("add_partial_sums", "add_bf16_nonnegative", self.add_port,
                             [lhs, rhs], self.bits(self.rtl.add(self.tensor(lhs), self.tensor(rhs))))
+
+
+
+class _PenguinRtl:
+    """penguin-perfmodel rtl-math (penguin_numerics C ABI) with the RtlNumerics calls the qualification uses."""
+
+    def __init__(self, numerics):
+        self.numerics = numerics
+
+    def unary(self, name, codes):
+        return self.numerics.unary(name, codes)
+
+    def mul(self, a, b):
+        return self.numerics.binary("mul", a, b)
+
+    def add(self, a, b):
+        return self.numerics.binary("add", a, b)
+
+    def row_sum(self, rows):
+        return self.numerics.row_sum(rows)
+
+
+class Span96PenguinQualification(Span96ModelQualification):
+    """The same span96 comparisons with penguin-perfmodel's rtl-math as the independent arithmetic reference.
+
+    Runs by default; the npu_model class above stays LEGACY (explicit --model-root)."""
+
+    __unittest_skip__ = False  # the LEGACY parent's skipUnless(MODEL_ROOT) flag is inherited otherwise
+
+    @classmethod
+    def setUpClass(cls):
+        if not __import__("os").environ.get("ATLAS_PENGUIN_ROOT"):
+            raise unittest.SkipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel rtl-math")
+        import numpy as np
+        import penguin_numerics
+        from atlas_mlir_native.bf16_domains import (
+            vexp_bf16_nonpositive_bits, mul_bf16_finite_bits,
+            build_bf16_primitive_request,
+        )
+        from atlas_mlir_native.recip_lane import vrecip_bf16_bits
+        from atlas_mlir_native.reference import (
+            evaluate_bf16_row_sum_nonnegative, evaluate_bf16_add_nonnegative,
+        )
+        from merlin.compiler.semantic.reference import TensorValue
+        cls.np, cls.rtl = np, _PenguinRtl(penguin_numerics)
+        cls.exp_port = staticmethod(vexp_bf16_nonpositive_bits)
+        cls.mul_port = staticmethod(mul_bf16_finite_bits)
+        cls.rcp_port = staticmethod(vrecip_bf16_bits)
+        cls.request = staticmethod(build_bf16_primitive_request)
+        cls.row_port = staticmethod(evaluate_bf16_row_sum_nonnegative)
+        cls.add_port = staticmethod(evaluate_bf16_add_nonnegative)
+        cls.value = TensorValue
+        cls.results = {}
+        cls.shifted = np.array([0, *range(0x8000, 0xc2c1)], dtype=np.uint16)
+        cls.exp_expected = cls.bits(cls.rtl.unary("exp", cls.tensor(cls.shifted)))
+        cls.exps = np.unique(np.concatenate((cls.exp_expected, np.arange(128, dtype=np.uint16))))
+        cls.denominators = np.arange(0x3f80, 0x4481, dtype=np.uint16)
+        cls.reciprocals = cls.bits(cls.rtl.unary("rcp", cls.tensor(cls.denominators)))
+
+    @classmethod
+    def tensor(cls, codes):
+        return cls.np.asarray(codes, dtype=cls.np.uint16)
+
+    @classmethod
+    def bits(cls, value):
+        return cls.np.asarray(value, dtype=cls.np.uint16)
 
 
 if __name__ == "__main__":

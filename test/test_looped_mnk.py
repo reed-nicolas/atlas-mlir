@@ -481,7 +481,50 @@ class LoopedMNKTest(unittest.TestCase):
         )
         self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "set ATLAS_RUN_NPU_MODEL=1")
+    def test_full_output_buffers_inputs_and_guards_on_penguin(self):
+        """penguin-perfmodel (run_program, interlocked): full output, inputs and guard bytes after one launch."""
+        if os.environ.get("ATLAS_RUN_NPU_MODEL") == "1":
+            self.skipTest("LEGACY npu_model selected by ATLAS_RUN_NPU_MODEL=1")
+        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel")
+        from penguin_model import run_program
+        from tools.check_program_decode import decode_binary
+        from tools.model_instructions import model_instruction
+
+        inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
+        cases = [(shape, None) for shape in SHAPES] + [((1, 7, 65), panel) for panel in ("ties", "cancellation")]
+        cases.append(((3, 35, 72), "source"))
+        base = 0x90000000
+        for shape, panel in cases:
+            with self.subTest(shape=shape, panel=panel):
+                destination = self.root / ("penguin_" + "_".join(map(str, shape)) + ("_" + panel if panel else ""))
+                source = self.source_bound_contraction().request if panel == "source" else None
+                _, _, inputs, expected, execution = compile_case(self.snapshot, shape, destination, source=source)
+                if panel in ("ties", "cancellation"):
+                    inputs, expected = rounding_case_data(panel)
+                binary = (destination / "program.bin").read_bytes()
+                for row in decode_binary(inventory, binary)["instructions"]:
+                    model_instruction(row, inventory)  # decodes and re-encodes under penguin's ISA table
+                output = execution["output_addresses"][0]
+                length = (
+                    max(output + len(expected), *(a + len(x) for a, x in zip(execution["input_addresses"], inputs)))
+                    - base
+                    + 1024
+                )
+                initial = bytearray((i * 19 + 31) % 256 for i in range(length))
+                for address, payload in zip(execution["input_addresses"], inputs):
+                    start = address - base
+                    initial[start : start + len(payload)] = payload
+                run = run_program(binary, dram=[(base, bytes(initial))], dump_dram=[(base, len(initial))],
+                                  max_cycles=500000, interlocked=True, vmem_fill=0xCD,
+                                  scratch=Path(os.environ["TMPDIR"]) if os.environ.get("TMPDIR") else None)
+                self.assertTrue(run.halted, (run.stop, run.halt, run.error))
+                start = output - base
+                initial[start : start + len(expected)] = expected
+                self.assertEqual(run.dram[0], bytes(initial))
+
+    # LEGACY: npu_model Simulation, opt-in with ATLAS_RUN_NPU_MODEL=1.
+    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "LEGACY npu_model: penguin case above runs instead")
     def test_full_output_buffers_inputs_and_guards_on_model(self):
         import torch
         from npu_model.configs import isa_definition as isa
