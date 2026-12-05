@@ -1,0 +1,350 @@
+"""The generated host callbacks over penguin-perfmodel: the functional reference that replaces npu_model.
+
+PenguinFunctionalRuntime keeps FunctionalModelRuntime's callback ABI, constructor, checks, and runtime.json record,
+and executes every launch in the pinned penguin-perfmodel binary (penguin_model.py) instead of npu_model. Each launch
+gets the host's device memory as its DRAM (or as VMEM, when the device window is the VMEM bus window
+[0x2000_0000, 0x2018_0000)), VMEM filled with 0xCD, and the launched IMEM image; afterwards the device memory is read
+back with --dump-dram or --dump-vmem and checked against the image's declared outputs, exactly as before.
+
+What penguin-perfmodel computes is what the gate checks. No npu_model module is imported here.
+"""
+from __future__ import annotations
+
+import ctypes as ct
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+
+from model_runtime import READ, WRITE, MEMORY, output_ranges, active_dram_prefix, check_immutable_memory
+import penguin_model
+
+# Executed DMA commands, read from the Kanata trace's instruction labels when the audit is on.
+# The model's DMA0 counter also counts dma.config, so the split keeps it to check the total.
+_DMA = re.compile(r"^L\t\d+\t0\t\s*\d+: dma\.(load|store|config)\b", re.MULTILINE)
+
+
+def resident_schedule(deployment):
+    """The deployment's resident start schedule, or None for the word-0 rule (moved here from functional_runtime)."""
+    provider = deployment["provider"]
+    record = provider.get("imem_residency")
+    if not record:
+        return None
+    images, starts, calls = record.get("images"), record.get("starts"), record.get("calls")
+    imem_words = provider["host_map"]["imem_bytes"] // 4
+    paths = {row["path"]: row["sha256"] for row in provider["images"]}
+    if (record.get("schema") != "atlas.imem_residency.v1" or record.get("runtime") != "atlas_host_keep_images"
+            or record.get("copy_words") != imem_words or type(images) is not list
+            or not set(images) <= set(paths.values())
+            or type(starts) is not list or len(starts) != record.get("launches")
+            or any(type(row) is not list or len(row) != 2 or type(row[0]) is not int
+                   or not 0 <= row[0] < len(images) for row in starts)):
+        raise AssertionError("resident IMEM record differs from the deployment")
+    launching = [call for call in provider["regions"] if call["launches_per_invocation"]]
+    if type(calls) is not list or len(calls) != len(launching):
+        raise AssertionError("resident IMEM record lacks a launching call's program identity")
+    expected = []
+    for call, row in zip(launching, calls):
+        if (type(row) is not list or len(row) != 2 or row[0] != call["context_index"] or type(row[1]) is not list
+                or len(row[1]) != call["launches_per_invocation"] or any(path not in paths for path in row[1])):
+            raise AssertionError("resident IMEM record lacks a launching call's program identity")
+        digests = [paths[path] for path in row[1]]
+        launch = call.get("device_launch_schedule")
+        if launch and digests != [launch["images"][run["image"]] for group in launch["groups"]
+                                  for _ in range(group["repeat"]) for run in group["runs"] for _ in range(run["count"])]:
+            raise AssertionError("resident call programs differ from the call's compiled launch schedule")
+        expected += digests
+    schedule = [(images[image], entry) for image, entry in starts]
+    if [digest for digest, _ in schedule] != expected:
+        raise AssertionError("resident start schedule differs from the compiled calls' programs")
+    return dict(starts=schedule, imem_words=imem_words)
+
+
+class PenguinFunctionalRuntime:
+    """FunctionalModelRuntime's callback ABI, with every launch executed by penguin-perfmodel."""
+
+    def __init__(self, atlas_root: Path, model_root: Path | None, images: list[bytes], output: Path,
+                 *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
+                 trace_payloads=True, compact_dram_prefix=None, math_proxy=None, memory_factory=None,
+                 execution_metadata=None, immutable_loads=(), capacity_base=None, capacity_bytes=None,
+                 resident_images=None, max_cycles=None, interlocked=None, dma_audit=None):
+        from tools.check_program_decode import decode_binary
+
+        if type(memory_bytes) is not int or memory_bytes <= 0:
+            raise ValueError("memory_bytes must be a positive integer")
+        if type(max_instructions) is not int or max_instructions <= 0:
+            raise ValueError("max_instructions must be a positive integer")
+        if type(trace_payloads) is not bool:
+            raise ValueError("trace_payloads must be Boolean")
+        # npu_model's qualified native MXU1 proxy and uniform VMEM factory were speedups for a slow model. penguin
+        # computes every instruction itself at RTL numerics, so they are accepted for call compatibility and unused.
+        self.unused_execution_metadata = execution_metadata
+        self.model_root = Path(model_root) if model_root else penguin_model.penguin_root()
+        self.identity = penguin_model.penguin_identity(self.model_root)
+        self.binary = Path(self.identity["binary"])
+        self.max_cycles = max_cycles if max_cycles is not None else int(os.environ.get("ATLAS_PENGUIN_MAX_CYCLES", 0)) or None
+        # The RTL arbitrates VMEM banks and backpressures DMA, so the model stalls on hazards (--interlocked) by default;
+        # ATLAS_PENGUIN_INTERLOCKED=0 instead refuses any schedule that needs a stall.
+        self.interlocked = (os.environ.get("ATLAS_PENGUIN_INTERLOCKED", "1") == "1") if interlocked is None else interlocked
+        self.dma_audit = (os.environ.get("ATLAS_PENGUIN_DMA_AUDIT", "1") == "1") if dma_audit is None else dma_audit
+        self.inventory = json.loads((Path(atlas_root) / "docs/selected-variant-inventory.json").read_text())
+        self.images = {sha256(raw).hexdigest(): (raw, decode_binary(self.inventory, raw)) for raw in images}
+        for raw, decoded in self.images.values():
+            for row in decoded["instructions"]:
+                if row["operation"].startswith("atlas.csr") and row["fields"].get("rd", 0) != 0:
+                    raise AssertionError("functional backend refuses CSR counters or timing observations")
+        self.image_plans = json.loads(json.dumps(image_plans or {}))
+        if set(self.image_plans) != set(self.images):
+            raise AssertionError("functional execution requires every compiled image's output footprint")
+        self.output = Path(output)
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.base = 0x90000000 if memory_base is None else memory_base
+        self.staging_bytes = memory_bytes
+        self.immutable_loads = []
+        for address, data in immutable_loads:
+            end = address + len(data)
+            if (capacity_base is None or capacity_bytes is None or not data
+                    or not capacity_base <= self.base <= address < end <= capacity_base + capacity_bytes
+                    or address < self.base + self.staging_bytes
+                    or any(address < row["address"] + row["bytes"] and row["address"] < end
+                           for row in self.immutable_loads)):
+                raise ValueError("immutable initial load exceeds capacity or overlaps another range")
+            self.immutable_loads.append(dict(address=address, bytes=len(data), sha256=sha256(data).hexdigest()))
+            memory_bytes = max(memory_bytes, end - self.base)
+        self.memory = bytearray([0xa5]) * memory_bytes
+        for address, data in immutable_loads:
+            self.memory[address - self.base:address - self.base + len(data)] = data
+        self.trace_payloads = trace_payloads
+        self.compact_dram_prefix = not trace_payloads if compact_dram_prefix is None else compact_dram_prefix
+        if type(self.compact_dram_prefix) is not bool or (trace_payloads and self.compact_dram_prefix):
+            raise ValueError("compact_dram_prefix is available only for compact transfer traces")
+        self.ranges = {d: output_ranges(plan, self.base, len(self.memory)) for d, plan in self.image_plans.items()}
+        self.active_bytes = {d: active_dram_prefix(plan, self.base, len(self.memory)) if self.compact_dram_prefix
+                             else len(self.memory) for d, plan in self.image_plans.items()}
+        self.max_instructions = max_instructions
+        self.imem = {}
+        self.starts, self.polls, self.running = 0, 0, False
+        self.errors, self.launches, self.transfers = [], [], []
+        self.dma = dict(load=0, store=0)
+        # Executed DMA loads and stores per image, from one traced launch; later launches of the image reuse the split
+        # when the model's DMA0 instruction count equals its total, and are traced again otherwise.
+        self._dma_split = {}
+        self._instructions, self._current_image = 0, None
+        self.residency = None
+        if resident_images is not None:
+            starts, capacity = resident_images["starts"], resident_images["imem_words"]
+            if type(capacity) is not int or not 3 <= capacity <= 0x8000 or not starts:
+                raise ValueError("resident images require a positive IMEM size and a published start schedule")
+            for digest, entry in starts:
+                if digest not in self.images or type(entry) is not int:
+                    raise ValueError("resident start names an unpublished image or a non-integer entry")
+            self.residency = dict(starts=[tuple(row) for row in starts], imem_words=capacity, imem=[None] * capacity,
+                                  imem_words_written=0,
+                                  words={digest: [int.from_bytes(raw[i:i+4], "little") for i in range(0, len(raw), 4)]
+                                         for digest, (raw, _) in self.images.items()})
+        self.callbacks = READ(self.read), WRITE(self.write), MEMORY(self.put), MEMORY(self.get)
+        self._refresh_progress("ready")
+
+    def _refresh_progress(self, status):
+        record = dict(starts=self.starts, instructions=self._instructions, transfercount=len(self.transfers),
+                      errors=list(self.errors), currentimage=self._current_image, status=status)
+        temporary = self.output / ".progress.json.tmp"
+        temporary.write_text(json.dumps(record, sort_keys=True) + "\n")
+        temporary.replace(self.output / "progress.json")
+
+    def read(self, _, address):
+        if address == 0x40004:
+            return self.starts
+        if address != 0x40008:
+            self.errors.append(f"unexpected CSR read {address:#x}")
+            return 3
+        if not self.running:
+            return 5
+        self.polls += 1
+        if self.polls == 1:
+            return 0
+        self.running = False
+        return 3 if self.errors else 5
+
+    def write(self, _, address, word):
+        if 0x20000 <= address < 0x40000:
+            if (address - 0x20000) % 4:
+                self.errors.append("unaligned instruction memory write")
+                return
+            index = (address - 0x20000) // 4
+            if self.residency is not None:
+                resident = self.residency
+                if self.running:
+                    self.errors.append("instruction memory write while the device runs")
+                elif index >= resident["imem_words"]:
+                    self.errors.append("instruction memory write beyond the declared IMEM")
+                else:
+                    resident["imem"][index] = word
+                    resident["imem_words_written"] += 1
+                return
+            if address == 0x20000:
+                self.imem.clear()
+            self.imem[index] = word
+            return
+        if address != 0x40018 or word != 1 or self.running:
+            self.errors.append(f"unexpected launch CSR {address:#x}:{word}")
+            return
+        self.starts += 1
+        self.polls, self.running = 0, True
+        try:
+            self._launch()
+        except Exception as error:
+            self.errors.append(repr(error))
+            try:
+                self._refresh_progress("failed")
+            except Exception as progress_error:
+                self.errors.append("progress update failed: " + repr(progress_error))
+
+    def _program(self):
+        """The IMEM words this start executes from word 0, its published image digest, and its resident entry."""
+        if self.residency is None:
+            raw = b"".join(self.imem[index].to_bytes(4, "little") for index in range(len(self.imem)))
+            digest = sha256(raw).hexdigest()
+            self._current_image = digest
+            if digest not in self.images or self.images[digest][0] != raw:
+                raise AssertionError("launched image differs from compiled publication")
+            return raw, digest, None
+        resident = self.residency
+        if self.starts > len(resident["starts"]):
+            raise AssertionError("start beyond the published resident schedule")
+        digest, entry = resident["starts"][self.starts - 1]
+        self._current_image = digest
+        words, imem = resident["words"][digest], resident["imem"]
+        if not 2 <= entry <= resident["imem_words"] - len(words):
+            raise AssertionError("published resident entry or image lies outside IMEM")
+        if imem[entry:entry + len(words)] != words:
+            raise AssertionError("IMEM at the published entry differs from this start's compiled image")
+        if imem[0] is None or imem[1] is None:
+            raise AssertionError("IMEM words 0 and 1, the entry jump and its delay slot, were never written")
+        # The model executes the real IMEM from word 0, so the entry jump is executed, not only compared. Words that
+        # were never written are zero, which the model decodes as illegal and halts on; that refuses the start.
+        end = entry + len(words)
+        raw = b"".join((imem[i] or 0).to_bytes(4, "little") for i in range(end))
+        return raw, digest, entry
+
+    def _launch(self):
+        raw, digest, entry = self._program()
+        active = self.active_bytes[digest]
+        initial = bytes(memoryview(self.memory)[:active])
+        kind, at = penguin_model.bus_target(self.base, active)
+        preload = [(at, initial)]
+        memory = ({"dram": preload, "dump_dram": [(at, active)]} if kind == "dram"
+                  else {"vmem": preload, "dump_vmem": [(at, active)]})
+        trace = self.dma_audit and digest not in self._dma_split
+        run = penguin_model.run_program(raw, pc=0, max_cycles=self.max_cycles, interlocked=self.interlocked,
+                                        trace=trace, binary=self.binary, scratch=self.output, **memory)
+        if self.dma_audit and not trace and sum(self._dma_split[digest].values()) != run.units["DMA0"]["instructions"]:
+            # data-dependent DMA control flow: trace this launch too
+            run = penguin_model.run_program(raw, pc=0, max_cycles=self.max_cycles, interlocked=self.interlocked,
+                                            trace=True, binary=self.binary, scratch=self.output, **memory)
+        if not run.halted or run.halt not in ("ebreak", "ecall"):
+            raise AssertionError(f"generated image failed to halt normally: stop={run.stop} halt={run.halt} "
+                                 f"error={run.error}")
+        if run.instructions > self.max_instructions:
+            raise AssertionError("launch exceeded the instruction budget")
+        actual = (run.dram if kind == "dram" else run.vmem)[0]
+        check_immutable_memory(initial, actual, self.ranges[digest])
+        self.memory[:active] = actual
+        if run.trace is not None:
+            split = dict(load=0, store=0, config=0)
+            for name in _DMA.findall(run.trace):
+                split[name] += 1
+            if sum(split.values()) != run.units["DMA0"]["instructions"]:
+                raise AssertionError("traced DMA commands differ from the model's DMA0 instruction count")
+            self._dma_split[digest] = split
+        if self.dma_audit:
+            for key in ("load", "store"):
+                self.dma[key] += self._dma_split[digest][key]
+        hashes = (dict(active_window_base=self.base, active_window_bytes=active,
+                       active_memory_before_sha256=sha256(initial).hexdigest(),
+                       active_memory_after_sha256=sha256(actual).hexdigest())
+                  if self.compact_dram_prefix else dict(memory_before_sha256=sha256(initial).hexdigest(),
+                                                        memory_after_sha256=sha256(actual).hexdigest()))
+        self.launches.append(dict(index=self.starts, image_sha256=digest,
+                                  **({} if entry is None else {"imem_entry": entry}),
+                                  instructions=run.instructions, cycles=run.cycles, final_pc=run.pc,
+                                  halt_reason=run.halt, busy_cycles=run.busy_cycles(), **hashes))
+        self._instructions += run.instructions
+        if self.starts % 128 == 0:
+            self._refresh_progress("running")
+
+    def _transfer(self, operation, address, value, count):
+        if self.running:
+            raise AssertionError("host memory transfer precedes device completion")
+        if (operation == "write" and self.immutable_loads
+                and not self.base <= address <= address + count <= self.base + self.staging_bytes):
+            raise AssertionError("per-call host write leaves regional staging")
+        offset = address - self.base
+        if offset < 0 or count < 0 or offset + count > len(self.memory):
+            raise AssertionError("host transfer exceeds declared memory")
+        if operation == "write":
+            payload = ct.string_at(value, count)
+            self.memory[offset:offset + count] = payload
+        else:
+            payload = bytes(self.memory[offset:offset + count])
+            ct.memmove(value, payload, count)
+        member = None
+        if self.trace_payloads:
+            member = f"transfer-{len(self.transfers)}.bin"
+            (self.output / member).write_bytes(payload)
+        self.transfers.append(dict(index=len(self.transfers), operation=operation, address=address, bytes=count,
+                                   after_launch=self.starts, sha256=sha256(payload).hexdigest(), path=member))
+
+    def put(self, _, address, value, count):
+        try:
+            self._transfer("write", address, value, count)
+            return 0
+        except Exception as error:
+            self.errors.append(repr(error))
+            return 1
+
+    def get(self, _, address, value, count):
+        try:
+            self._transfer("read", address, value, count)
+            return 0
+        except Exception as error:
+            self.errors.append(repr(error))
+            return 1
+
+    def finish(self):
+        after = penguin_model.penguin_identity(self.model_root)
+        if self.residency is not None and self.starts != len(self.residency["starts"]):
+            self.errors.append(f"{self.starts} starts differ from the published resident schedule's "
+                               f"{len(self.residency['starts'])}")
+        if after["binary_sha256"] != self.identity["binary_sha256"] or after["revision"] != self.identity["revision"]:
+            self.errors.append("reference model changed during execution")
+        record = dict(backend="penguin-perfmodel", numerics="rtl", model_revision=after["revision"],
+            model_identity=after, interlocked=self.interlocked,
+            arithmetic="penguin-perfmodel rtl-numerics executing the published IMEM words",
+            timing="penguin-perfmodel cycles per launch (reported; not part of the exactness verdict)",
+            errors=self.errors, launches=self.launches, transfers=self.transfers, trace_payloads=self.trace_payloads,
+            compact_dram_prefix=self.compact_dram_prefix, host_memory_bytes=len(self.memory),
+            memory_audit=("per-image active DRAM prefix with hard model bounds" if self.compact_dram_prefix
+                          else "whole declared DRAM window"),
+            active_window_bytes=self.active_bytes,
+            dma_commands=dict(self.dma) if self.dma_audit else None,
+            total_instructions=sum(item["instructions"] for item in self.launches),
+            total_cycles=sum(item["cycles"] for item in self.launches),
+            image_plan_sha256={digest: sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                               for digest, plan in self.image_plans.items()})
+        if self.residency is not None:
+            record.update(imem_residency=dict(imem_words=self.residency["imem_words"],
+                                              imem_words_written=self.residency["imem_words_written"],
+                                              published_starts=len(self.residency["starts"])))
+        if self.immutable_loads:
+            record.update(immutable_initial_loads=self.immutable_loads, staging_bytes=self.staging_bytes)
+        self._refresh_progress("failed" if self.errors else "finished")
+        (self.output / "runtime.json").write_text(json.dumps(record, indent=2) + "\n")
+        if self.errors:
+            raise AssertionError(self.errors)
+        return record
+
+
+FunctionalModelRuntime = PenguinFunctionalRuntime
+ModelRuntime = PenguinFunctionalRuntime

@@ -271,7 +271,7 @@ class ModelExecutor:
 
     def receipt(self):
         return {
-            "engine": "npu_model physical instruction exec, batched independent functional states",
+            "engine": "penguin-perfmodel physical image execution, one launch per image",
             "design_sha256": self.design.sha256,
             "tile_abi": asdict(self.geometry),
             "contractions": len(self._runs),

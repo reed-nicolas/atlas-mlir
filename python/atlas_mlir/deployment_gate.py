@@ -15,10 +15,14 @@ from .deploy import Gate, Refusal, check_hashes, digest, safe_path
 # Completion deadline of one composed step, in simulation and on the bench. The slowest staged step measured in
 # simulation takes under 30 s, so 300 s leaves a tenfold margin and bounds how long a hung step holds the bench.
 STEP_TIMEOUT_SECONDS = 300
-# The exactness checker this atlas-mlir ships (README.md there); qualified_native_dot.* are bound by its qualification.
+# The exactness checker this atlas-mlir ships (README.md there). It runs every launch in penguin-perfmodel at
+# PENGUIN_PIN; ATLAS_REFERENCE_MODEL=npu_model selects the LEGACY npu_model backend and its qualification instead.
 CHECKER = Path(__file__).resolve().with_name('exactness')
-CHECKER_FILES = ('check_model.py', 'functional_runtime.py', 'model_runtime.py', 'qualified_native_dot.py',
-                 'qualified_native_dot.c', 'sources.py')
+PENGUIN_PIN = 'bb2d5cdfb085a46ea533e5635ebd7a55ce44b532'
+LEGACY = os.environ.get('ATLAS_REFERENCE_MODEL') == 'npu_model'
+CHECKER_FILES = (('check_model.py', 'functional_runtime.py', 'model_runtime.py', 'qualified_native_dot.py',
+                  'qualified_native_dot.c', 'sources.py') if LEGACY else
+                 ('check_model.py', 'penguin_runtime.py', 'penguin_model.py', 'model_runtime.py', 'sources.py'))
 # The checker's declared Atlas interfaces, under toolchain.data_root().
 CHECKER_INTERFACES = ('tools/check_program_decode.py', 'tools/check_variant_inventory.py', 'tools/model_instructions.py',
                       'docs/selected-variant-inventory.json')
@@ -400,16 +404,17 @@ def checker_inputs():
         raise Refusal('ATLAS_MODEL_CHECKER is retired: deploy runs the checker atlas-mlir ships in '
                       f'{CHECKER}; unset it')
     qualification_value = os.environ.get('ATLAS_CHECKER_QUALIFICATION')
-    if not qualification_value:
+    if LEGACY and not qualification_value:
         raise Refusal('exactness checker qualification unavailable: set ATLAS_CHECKER_QUALIFICATION to the directory '
                       'with qualification.json and memory-qualification.json')
-    qualification = safe_path(qualification_value)
+    # penguin-perfmodel needs no arithmetic qualification; the checker's --qualification argument is then unused.
+    qualification = safe_path(qualification_value) if qualification_value else CHECKER
     try:
         atlas = data_root()
     except ToolchainError as error:
         raise Refusal(str(error)) from error
     files = ([CHECKER / name for name in CHECKER_FILES] + [atlas / name for name in CHECKER_INTERFACES]
-             + [qualification / name for name in ('qualification.json', 'memory-qualification.json')])
+             + ([qualification / name for name in ('qualification.json', 'memory-qualification.json')] if LEGACY else []))
     for path in files:
         if not safe_path(path).is_file():
             raise Refusal(f'exactness checker input missing: {path}')
@@ -418,8 +423,8 @@ def checker_inputs():
 
 def checker_environment(environment):
     env = dict(environment)
-    roots = [env[key] for key in ('ATLAS_NPU_MODEL_ROOT', 'ATLAS_MODEL_CHECKER_PYTHONPATH', 'PYTHONPATH')
-             if env.get(key)]
+    keys = ('ATLAS_NPU_MODEL_ROOT', 'ATLAS_MODEL_CHECKER_PYTHONPATH', 'PYTHONPATH') if LEGACY else ('PYTHONPATH',)
+    roots = [env[key] for key in keys if env.get(key)]
     if roots:
         env['PYTHONPATH'] = os.pathsep.join(roots)
     return env
@@ -473,12 +478,14 @@ def exact(context):
         record['phases'] = {name: dict(positive='EXACT', negative='MISMATCH' if name == 'decode' else 'EXACT',
                                       outputs=indices) for name, indices in groups.items()}
         _write(receipt, record)
-    pin = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
+    pin, backend = (('b97b2f5a97e432141c4ef8504bec396651d77a8f', 'qualified_native') if LEGACY
+                    else (PENGUIN_PIN, 'penguin-perfmodel'))
     identity = record.get('model_checkout', {})
-    if (record.get('model_revision') != pin or record.get('backend') != 'qualified_native'
+    if (record.get('model_revision') != pin or record.get('backend') != backend
             or identity.get('revision') != pin or identity.get('clean') is not True
-            or identity.get('status_porcelain') != ''):
-        raise Refusal('qualified pinned model identity missing')
+            or identity.get('status_porcelain') != ''
+            or (not LEGACY and (identity.get('numerics') != 'rtl' or identity.get('hardware') != 'atlas'))):
+        raise Refusal('pinned reference model identity missing')
     expected_images = [{key: row[key] for key in ('path', 'sha256', 'bytes')}
                        for row in deployment['provider']['images']]
     if record.get('instruction_images') != expected_images:

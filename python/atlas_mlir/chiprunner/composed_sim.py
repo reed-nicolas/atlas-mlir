@@ -29,7 +29,9 @@ if __package__:
 else:
     from kit_manifest import HOST_WINDOW, IMEM_WINDOW, PAGE, safe_path
 
-MODEL_COMMIT = 'b97b2f5a97e432141c4ef8504bec396651d77a8f'
+# The reference model is penguin-perfmodel at this commit (exactness/penguin_model.py PENGUIN_PIN).
+MODEL_COMMIT = 'bb2d5cdfb085a46ea533e5635ebd7a55ce44b532'
+MODEL_REPOSITORY = 'https://github.com/ucb-ee194-tapeout/penguin-perfmodel'
 VMEM_BASE = 0x20000000
 VMEM_BYTES = 1536 * 1024
 HOST_BASE, HOST_BYTES = HOST_WINDOW[0], HOST_WINDOW[1] - HOST_WINDOW[0]
@@ -61,18 +63,19 @@ def tool(name, default):
 
 
 def model_root():
-    value = os.environ.get('ATLAS_NPU_MODEL_ROOT') or os.environ.get('NPU_MODEL_ROOT')
+    """The penguin-perfmodel checkout (ATLAS_PENGUIN_ROOT), clean at MODEL_COMMIT, whose release binary is the model."""
+    value = os.environ.get('ATLAS_PENGUIN_ROOT')
     if not value:
-        raise ValueError('ATLAS_NPU_MODEL_ROOT is required')
+        raise ValueError('ATLAS_PENGUIN_ROOT is required')
     root = safe_path(value)
     head = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], timeout=10, text=True).strip()
     if head != MODEL_COMMIT:
-        raise ValueError('npu_model is not at the required pinned revision')
-    # Restrict Git's inspection to the actual model source and configuration.
+        raise ValueError('penguin-perfmodel is not at the required pinned revision')
+    # Everything but the build output must match the commit.
     dirty = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain',
-        '--untracked-files=all', '--', 'npu_model', 'pyproject.toml'], timeout=10, text=True)
+        '--untracked-files=all', '--', '.', ':(exclude)target'], timeout=10, text=True)
     if dirty:
-        raise ValueError('pinned npu_model source has local changes')
+        raise ValueError('pinned penguin-perfmodel source has local changes')
     return root
 
 
@@ -89,7 +92,8 @@ def application_runtime():
     if package is None or not package.origin:
         raise ValueError('step regions require the atlas_mlir package, which ships the functional runtime')
     runtime = safe_path(Path(package.origin).parent / 'exactness')
-    return runtime, {name: _hash(runtime / name) for name in ('functional_runtime.py', 'model_runtime.py', 'sources.py')}
+    return runtime, {name: _hash(runtime / name)
+                     for name in ('penguin_runtime.py', 'penguin_model.py', 'model_runtime.py', 'sources.py')}
 
 
 def runtime_identity():
@@ -101,7 +105,9 @@ def runtime_identity():
     decoder = atlas / 'tools' / 'check_program_decode.py'
     binder = atlas / 'tools' / 'model_instructions.py'
     inventory = atlas / 'docs' / 'selected-variant-inventory.json'
-    identity = dict(npu_model_commit=MODEL_COMMIT, numerics='rtl',
+    binary = Path(os.environ.get('ATLAS_PENGUIN_BIN') or root / 'target/release/npu-model-rs')
+    identity = dict(model_repository=MODEL_REPOSITORY, model_commit=MODEL_COMMIT, numerics='rtl',
+        model_binary_sha256=_hash(os.path.realpath(binary)),
         model_python_sha256=_hash(os.path.realpath(python)), spike_sha256=_hash(os.path.realpath(spike)),
         decoder_sha256=_hash(decoder), binder_sha256=_hash(binder),
         decoder_inventory_check_sha256=_hash(atlas / 'tools' / 'check_variant_inventory.py'),
@@ -457,8 +463,7 @@ def payload_elf(header, loads):
 
 
 def bind_sources(request, modules=None):
-    """Put the pinned model on the path, then load the runtime and Atlas's decoder from the request's hashed files."""
-    sys.path.insert(0, str(safe_path(request['model_root'])))
+    """Load the runtime and Atlas's decoder from the request's hashed files."""
     runtime = safe_path(request['runtime'])
     spec = importlib.util.spec_from_file_location('exactness_sources', runtime / 'sources.py')
     sources = importlib.util.module_from_spec(spec)
@@ -467,84 +472,52 @@ def bind_sources(request, modules=None):
 
 
 def _device_worker(path):
+    """One device program in penguin-perfmodel: pages preloaded, outputs read back, cycles and unit counters reported.
+
+    Addresses in the VMEM bus window [VMEM_BASE, VMEM_BASE + VMEM_BYTES) are VMEM, as on the board bus; the rest are
+    DRAM physical addresses. penguin-perfmodel's DMA routes the same window to VMEM itself."""
     request_path = safe_path(path)
     request = json.loads(request_path.read_text())
-    bind_sources(request, modules=())
-    import torch
-    torch.set_num_threads(1)
-    from npu_model.configs import isa_definition as isa
-    from npu_model.configs.hardware.default import DefaultHardwareConfig
-    from npu_model.hardware.core import Core
-    from npu_model.logging import Logger, LoggerConfig
-    from npu_model.software.program import InstantiableProgram
+    bind_sources(request, modules=('penguin_model',))
+    import penguin_model
     from tools.check_program_decode import decode_binary
-    from tools.model_instructions import model_instruction
-    from dataclasses import replace
     if request['format'] != 'physical':
         raise ValueError('device simulator accepts physical emitted program words')
     binary = safe_path(request['program']).read_bytes()
     inventory = json.loads(safe_path(request['inventory']).read_text())
-    decoded = decode_binary(inventory, binary)
-    instructions = [model_instruction(row, inventory, isa) for row in decoded['instructions']]
-    if not instructions:
+    if not decode_binary(inventory, binary)['instructions']:
         raise ValueError('device program is empty')
-    config = DefaultHardwareConfig()
-    config.arch_state_config = replace(config.arch_state_config, numerics='rtl',
-        dram_base=VMEM_BASE, dram_size=0x10_8000_0000-VMEM_BASE)
-    logger = Logger(LoggerConfig(filename=str(request_path.parent/'trace.json')))
-    core = Core(config, logger)
-    try:
-        core.load_program(InstantiableProgram(instructions))
-        state = core.arch_state
-        class BusMemory:
-            # The board bus maps these addresses to the same six VMEM banks.
-            # Only byte routing is adapted; all instruction arithmetic and
-            # timing checks execute in the unmodified pinned model.
-            def __init__(self, vmem, dram):
-                self.vmem, self.dram = vmem, dram
-            def __getitem__(self, key):
-                if VMEM_BASE <= key.start <= key.stop <= VMEM_BASE+VMEM_BYTES:
-                    return self.vmem[key.start-VMEM_BASE:key.stop-VMEM_BASE]
-                return self.dram[key]
-            def __setitem__(self, key, value):
-                if VMEM_BASE <= key.start <= key.stop <= VMEM_BASE+VMEM_BYTES:
-                    self.vmem[key.start-VMEM_BASE:key.stop-VMEM_BASE] = value
-                else:
-                    self.dram[key] = value
-        state.dram = BusMemory(state.vmem, state.dram)
-        for row in request['pages']:
-            address, data = row['address'], bytes.fromhex(row['data'])
-            tensor = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-            if VMEM_BASE <= address and address+len(data) <= VMEM_BASE+VMEM_BYTES:
-                state.vmem[address-VMEM_BASE:address-VMEM_BASE+len(data)] = tensor
-            elif state.cfg.dram_base <= address and address+len(data) <= state.cfg.dram_base+state.cfg.dram_size:
-                state.write_dram(address, tensor)
-        limit = request['max_cycles']
-        if not isinstance(limit, int) or limit <= 0:
-            raise ValueError('max_cycles must be positive')
-        cycles = 0
-        while not core.is_finished() and cycles < limit:
-            core.tick()
-            cycles += 1
-        if not core.is_finished():
-            raise TimeoutError('device cycle limit reached')
-        core.stop()
-        if not state.halted or state.halt_reason not in ('ecall', 'ebreak'):
-            raise ValueError('device program did not signal a legal completion trap')
-        outputs = []
-        for row in request['outputs']:
-            address, count = row['address'], row['bytes']
-            if VMEM_BASE <= address and address+count <= VMEM_BASE+VMEM_BYTES:
-                data = state.vmem[address-VMEM_BASE:address-VMEM_BASE+count].numpy().tobytes()
-            else:
-                data = state.read_dram(address, count).numpy().tobytes()
-            outputs.append(dict(address=address, data=data.hex()))
-        result = dict(completed=True, backend='npu_model', numerics='rtl', cycles=cycles,
-            instructions=core.total_completed, halt_reason=state.halt_reason, outputs=outputs)
-        (request_path.parent/'result.json').write_text(json.dumps(result))
-    finally:
-        core.close()
-        logger.close()
+    limit = request['max_cycles']
+    if not isinstance(limit, int) or limit <= 0:
+        raise ValueError('max_cycles must be positive')
+    preload = dict(dram=[], vmem=[])
+    for row in request['pages']:
+        address, data = row['address'], bytes.fromhex(row['data'])
+        kind, at = penguin_model.bus_target(address, len(data))
+        preload[kind].append((at, data))
+    dumps = dict(dram=[], vmem=[])
+    for row in request['outputs']:
+        kind, at = penguin_model.bus_target(row['address'], row['bytes'])
+        dumps[kind].append((row['address'], at, row['bytes']))
+    penguin_model.penguin_identity(safe_path(request['model_root']))
+    run = penguin_model.run_program(binary, dram=preload['dram'], vmem=preload['vmem'],
+        dump_dram=[(at, count) for _, at, count in dumps['dram']],
+        dump_vmem=[(at, count) for _, at, count in dumps['vmem']],
+        max_cycles=limit, interlocked=True, trace=True, vmem_fill=None, scratch=request_path.parent)
+    if run.stop == 'max_cycles':
+        raise TimeoutError('device cycle limit reached')
+    if not run.halted or run.halt not in ('ecall', 'ebreak'):
+        raise ValueError('device program did not signal a legal completion trap')
+    (request_path.parent/'trace.kanata').write_text(run.trace or '')
+    data = dict(dram=iter(run.dram), vmem=iter(run.vmem))
+    by_address = {}
+    for kind in ('dram', 'vmem'):
+        for address, _, _ in dumps[kind]:
+            by_address.setdefault(address, []).append(next(data[kind]))
+    outputs = [dict(address=row['address'], data=by_address[row['address']].pop(0).hex()) for row in request['outputs']]
+    result = dict(completed=True, backend='penguin-perfmodel', model_commit=MODEL_COMMIT, numerics='rtl',
+        cycles=run.cycles, instructions=run.instructions, halt_reason=run.halt, units=run.units, outputs=outputs)
+    (request_path.parent/'result.json').write_text(json.dumps(result))
 
 
 # The model checker's shim: bind the generated deployment to the model's callbacks, then run it.
@@ -581,13 +554,13 @@ def build(compiler, arguments, sources, cache, suffix):
 
 def resident_schedule(deployment):
     """Validate the deployment's resident starts using the runtime loaded by bind_sources."""
-    from functional_runtime import resident_schedule as schedule
+    from penguin_runtime import resident_schedule as schedule
 
     return schedule(deployment)
 
 
 def step_runtime(request, work, base, size, resident_images=None):
-    from functional_runtime import FunctionalModelRuntime
+    from penguin_runtime import PenguinFunctionalRuntime as FunctionalModelRuntime
 
     options = {}
     if 'manifest' in request:
@@ -596,16 +569,8 @@ def step_runtime(request, work, base, size, resident_images=None):
         expected = request.get('manifest_sha256')
         if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
             raise ValueError('kit manifest changed after verification')
-        document = json.loads(raw)
-        sources = [safe_path(manifest.parent / 'qualification' / name)
-                   for name in ('qualification.json', 'memory-qualification.json')]
-        if 'simulation_qualification' in document or any(source.exists() for source in sources):
-            if expected is None:
-                raise ValueError('qualified simulator kits require an atlascc runner that passes the verified manifest digest')
-            qualification = document.get('simulation_qualification')
-            if not isinstance(qualification, dict):
-                raise ValueError('missing packaged simulator qualification digests')
-            options = _kit_execution_options(request, work, sources, qualification)
+        # npu_model's qualified native arithmetic and its packaged qualification are retired: penguin-perfmodel
+        # computes every instruction itself, so a kit's qualification files are neither needed nor read.
     images = [safe_path(row['program']).read_bytes() for row in request['images']]
     plans = {hashlib.sha256(raw).hexdigest(): json.loads(safe_path(row['plan']).read_text())
              for raw, row in zip(images, request['images'])}
@@ -613,24 +578,6 @@ def step_runtime(request, work, base, size, resident_images=None):
         work / 'execution', memory_base=base, memory_bytes=size,
         image_plans=plans, max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
         resident_images=resident_images, **options)
-
-
-def _kit_execution_options(request, work, sources, qualification):
-    from atlas_mlir.exactness import check_model
-
-    paths = []
-    for source in sources:
-        name = source.name
-        if name not in qualification or not source.is_file():
-            raise ValueError(f'missing packaged simulator qualification: {name}')
-        data = source.read_bytes()
-        if hashlib.sha256(data).hexdigest() != qualification[name]:
-            raise ValueError(f'packaged simulator qualification digest differs: {name}')
-        path = work / name
-        path.write_bytes(data)
-        paths.append(path)
-    check_model.bind_sources(safe_path(request['atlas_root']), ('qualified_native_dot',))
-    return check_model.qualified_execution_options(*paths, work / 'native-cache')
 
 
 def _application_sources(request, shim):
