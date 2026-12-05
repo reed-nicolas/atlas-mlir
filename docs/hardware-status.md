@@ -11,6 +11,8 @@ compared against is `npu_model`
 `python/atlas_mlir/provenance.py`. Later revisions of either may behave
 differently.
 
+penguin-perfmodel `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532` has since replaced `npu_model` as the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and are NOT RUN on penguin-perfmodel.
+
 "Tested on the RTL" means: the test builds a short Atlas program from the
 dialect, checks that its words match both the RTL repo's own assembler
 (`baremetal/assembler.py`) and the object file produced through LLVM, then
@@ -132,7 +134,7 @@ jumps have one delay slot.
 
 ## RTL vs npu_model differences
 
-Where they disagree, the compiler follows the RTL.
+Where they disagree, the compiler follows the RTL. This table describes npu_model b97b2f5 and is NOT RUN on penguin-perfmodel.
 
 | Area | RTL | npu_model |
 | --- | --- | --- |

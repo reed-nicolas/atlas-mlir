@@ -44,7 +44,7 @@ python -m pip install -e '.[test]' -r tools/requirements-virtual-evaluator.txt
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
   -DPython3_EXECUTABLE="$(command -v python)" \
-  -DATLAS_NPU_MODEL_ROOT=/path/to/npu-model
+  -DATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel
 cmake --build build --parallel 2
 mkdir -p out/work
 export TMPDIR="$PWD/out/work"
@@ -55,11 +55,9 @@ ctest --test-dir build --output-on-failure
 Set `LD_LIBRARY_PATH=/path/to/compiler/lib:$LD_LIBRARY_PATH` when it differs
 from the system runtime; check with `build/bin/atlas-opt --version`.
 
-`ATLAS_NPU_MODEL_ROOT` must name a usable `npu_model` checkout (tested at
-`b97b2f5` with Python 3.14). Configure checks its assembler and RTL numerics
-imports using `Python3_EXECUTABLE`; CTest adds that path to `PYTHONPATH`.
-Install its dependencies before configuring. Optional execution tests still
-require their explicit environment settings.
+`ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532` with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
+
+The LEGACY test modules in `test/legacy-npu-model-tests.txt` still need `npu_model`. CTest registers them, with the label `legacy-npu-model`, only when `-DATLAS_NPU_MODEL_ROOT` names an `npu_model` checkout (tested at `b97b2f5` with Python 3.14), and adds that path to `PYTHONPATH`. Install its dependencies before configuring.
 
 CTest runs the portable tests with no hardware. Tests that run the RTL need
 `ATLAS_RTL_ROOT`, `ATLAS_MODEL_ROOT`, `ATLAS_ASSEMBLER_ROOT`, `ATLAS_ARC_MODEL`,
@@ -67,8 +65,8 @@ CTest runs the portable tests with no hardware. Tests that run the RTL need
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
 
-The full native/evaluator suite also needs the selected Merlin source and an
-unpacked `npu_model` source tree with its Python dependencies. In particular,
+The full native/evaluator suite also needs the selected Merlin source and, for
+the LEGACY tests, an unpacked `npu_model` source tree with its Python dependencies. In particular,
 the arithmetic checks read `tests/rtl/arithmetic.json`; a model wheel alone
 does not include that reference fixture. Select these before running CTest:
 
@@ -88,6 +86,7 @@ on `PATH` and in `ATLAS_LLVM_BIN`. The native independence test uses
 `ATLAS_ASSEMBLER_ROOT` selects the directory containing `atlas_asm.py`.
 The shared test helper runs canonical npu_model assembly in a Python 3.14
 subprocess; CTest keeps its own Python interpreter and test dependencies.
+The tests that use it are LEGACY tests.
 Initialize Atlas's `npu-model` submodule and install `uv`, then prepare its
 locked dependencies outside the source tree:
 
@@ -176,6 +175,8 @@ FireSim and boards with an SPI DDR loader. `--jtag` places the application in
 scratchpad for Puffin over JTAG and refuses an overflow. `--simulate` runs the
 packaged positive and negative in Spike. See the [deployment guide](docs/deployment.md)
 for compiler prerequisites and limits.
+
+EXACT and every staged step execute device launches in penguin-perfmodel at `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532`, built with `cargo build --release --features rtl-numerics`. Set `ATLAS_PENGUIN_ROOT` to that clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
 
 For a JTAG bench handoff, run both packaged file-only checks:
 
