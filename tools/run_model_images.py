@@ -76,8 +76,10 @@ def launch(raw, ports, values, address, result_bytes):
     for kind, rows in preload.items():
         dumps[kind] += [(at, len(data)) for at, data in rows]
     dumps[out_kind].append((out_at, result_bytes))
+    # The RTL arbitrates VMEM banks and backpressures DMA, so the model must stall on hazards as the gate does
+    # (penguin_runtime.py, composed_sim.py); without --interlocked it refuses the emitted schedule.
     run = penguin_model.run_program(raw, dram=preload["dram"], vmem=preload["vmem"],
-                                    dump_dram=dumps["dram"], dump_vmem=dumps["vmem"])
+                                    dump_dram=dumps["dram"], dump_vmem=dumps["vmem"], interlocked=True)
     if not run.halted or run.halt != "ecall":
         raise ValueError(f"unexpected halt: stop={run.stop} halt={run.halt} error={run.error}")
     # Straight line: every word retires once and the final word is the ECALL (penguin-perfmodel does not count the
