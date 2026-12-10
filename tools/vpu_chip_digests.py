@@ -45,6 +45,7 @@ def main():
         "rsqrt": router.dec._vpu_rsqrt(router.vpu, x),
         "exp": router.vpu.exp(x),
         "exp2": router.vpu.exp2(x),
+        "log2": router.vpu.log2(x),
         "neg": chip_coverage._neg(router, x),
         "pow2": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 2), {}),
         "pow3": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 3), {}),

@@ -16,7 +16,7 @@ def test_rows_are_well_formed():
     assert source_family("aten.add.Scalar") is None
     check_sequence(SIGMOID_STEPS)
     for bad in [(), (("y", "div", ("x", "w")),), (("y", "exp", ("x", "w")),), (("y", "add", ("x", "z")),),
-                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),), (("y", "log2", ("x",)),),
+                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),),
                 (("t", "relu", ("x",)), ("t", "exp", ("t",)))]:
         with pytest.raises(ValueError):
             check_sequence(bad)
@@ -116,7 +116,7 @@ def test_device_sites_take_their_row_and_check_its_source(penguin_rules):
         evaluator.evaluate([{"id": "x", "op": "placeholder"}], {}, {}, sites)
 
 
-@pytest.mark.parametrize("name, expected", [("exp2", 0x4000)])
+@pytest.mark.parametrize("name, expected", [("exp2", 0x4000), ("log2", 0x0000)])
 def test_device_only_math_requires_its_selected_site(penguin_rules, name, expected):
     from atlas_mlir_native.reference_eval import evaluator
 
