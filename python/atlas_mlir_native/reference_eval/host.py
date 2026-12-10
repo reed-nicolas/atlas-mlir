@@ -525,6 +525,12 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
         return _conv2d(target, args, kwargs, rules)
     if target in _MATH:
         _signature(args, kwargs, 1)
+        if target == "aten.sqrt.default" and rules.get("source_family") == "sqrt":
+            value = _tensor(args[0])
+            if value.dtype != "bf16":
+                raise ValueError("guarded VPU square-root fallback requires BF16")
+            with np.errstate(invalid="ignore"):
+                return _pack_guarded(np.sqrt(_numbers(value)), value.dtype, rules)
         if target == "aten.rsqrt.default" and _tensor(args[0]).dtype == "f32":
             # The wheel's kernel rounds twice: the IEEE square root, then its reciprocal.
             x = _numbers(_tensor(args[0]))
