@@ -57,6 +57,7 @@ def _compiler_inputs():
         inputs[f"python/atlas_mlir_native/{name}"] = _digest(module_root / name)
     sources = [
         ROOT / "tools/compile.py",
+        ROOT / "tools/check_delay_floors.py",
         ROOT / "merlin-oot.json",
         *sorted(_source_files(ROOT / "global-opt", ".json")),
     ]

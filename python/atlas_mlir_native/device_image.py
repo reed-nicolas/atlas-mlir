@@ -33,12 +33,13 @@ def checked_image(design, words, products):
     return image, dict(sorted(counts.items()))
 
 
-def virtual_to_image(work, lower, emit, design, passes, products, geometry, check_binary):
+def virtual_to_image(work, lower, emit, design, passes, products, geometry, check_binary, check_delays):
     """Lower `work/virtual.mlir` to a checked image in `work/program.bin`.
 
     `lower(src, dest, names)` runs atlas-opt in `work`, `passes` are the
-    policy's optimization passes, and `check_binary` is the DMA ring check.
-    Returns the image, its words, and its instruction counts.
+    policy's optimization passes, `check_binary` is the DMA ring check, and
+    `check_delays` is the delay floor check. Returns the image, its words, and
+    its instruction counts.
     """
     lower("virtual.mlir", "optimized.mlir", passes)
     lower("optimized.mlir", "machine.mlir", ["atlas-compile-unscheduled"])
@@ -52,5 +53,8 @@ def virtual_to_image(work, lower, emit, design, passes, products, geometry, chec
     dma = check_binary(image)
     if dma["status"] != "PASS":
         raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
+    late = check_delays(design, image)
+    if late:
+        raise ValueError(f"delay floor check failed: {late[0]}")
     (work / "program.bin").write_bytes(image)
     return image, words, counts
