@@ -30,6 +30,7 @@ class Family:
 
 
 ONE, HALF = 0x3F80, 0x3F00
+LN2 = 0x3F31
 EXP_FLOOR = 0xC300
 GELU_C1, GELU_C0 = 0x3D37, 0x3F4C
 GELU_STEPS = (
@@ -97,6 +98,9 @@ FAMILIES = (
     Family("log2", source="aten.log2.default", sequence=(("y", "log2", ("x",)),),
            lowered=(("math.log2", "linalg.yield"),),
            arithmetic_sha256="0a375259239eacf82dfb86f7ff3ecd258e6ac41402adacfe28347dbb4aea7a6a"),
+    Family("log", source="aten.log.default", sequence=(("exponent", "log2", ("x",)), ("y", "mul", ("exponent", LN2))),
+           lowered=(("math.log", "linalg.yield"),),
+           arithmetic_sha256="1e750da216ad2a8cc66f35df41f49cf78c55b89065441abe7c2e93f398d4e164"),
     Family("neg", source="aten.neg.default", sequence=(("y", "sub", (0, "x")),),
            lowered=(("arith.negf", "linalg.yield"),),
            arithmetic_sha256="6b44c107063648f41a57969a38986ae04b84128b1bbd4263d1c6324cfefb695b"),
