@@ -114,7 +114,8 @@ class AuthoredStages:
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
-        sites = {site: call['family'] for call in deployment['calls'] if 'family' in call for site in call['source_sites']}
+        sites = {site: call['family'] for call in deployment['calls'] if 'family' in call
+                 for site in call.get('reference_sites', call['source_sites'])}
         if sites:
             selected['device_source_sites'] = sites
         if math := context['authored_host_math']:

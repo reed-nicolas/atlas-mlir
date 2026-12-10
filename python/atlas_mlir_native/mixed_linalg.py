@@ -176,8 +176,11 @@ class LinalgSource:
             if implementation:
                 self.intrinsics[key] = (implementation, index, op)
             self.nodes[key] = op
-            self.commands.append(instruction(key, "device" if implementation in self.device_operations else "host",
+            self.commands.append(instruction(key, self.target(op, implementation),
                                             implementation or op.name, reads, writes, intrinsic=bool(implementation)))
+
+    def target(self, op, implementation):
+        return "device" if implementation in self.device_operations else "host"
 
     def covers(self, op):
         """Earlier ops whose only use is inside this op's own command, which get no command of their own."""
