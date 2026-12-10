@@ -48,6 +48,7 @@ def main():
         "pow2": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 2), {}),
         "pow3": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 3), {}),
         "gelu_none": chip_coverage._gelu(router, None, "gelu", (x,), {"approximate": "none"}),
+        "pow_half": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 0.5), {}),
         "silu": chip_coverage._silu(router, None, "silu", (x,), {}),
         "sigmoid": chip_coverage._sigmoid(router, x),
         "gelu_tanh": chip_coverage._gelu(router, None, "gelu", (x,), {"approximate": "tanh"}),
