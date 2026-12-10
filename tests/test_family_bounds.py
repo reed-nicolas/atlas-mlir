@@ -26,6 +26,7 @@ CHIP_ADMITTED = {
     "reciprocal": 64518,
     "rsqrt": 65024,
     "exp": 49515,
+    "exp2": 49385,
     "neg": 65026,
     "pow2": 48896,
     "pow3": 43416,
