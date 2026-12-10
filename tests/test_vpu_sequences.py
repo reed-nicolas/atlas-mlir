@@ -1,26 +1,12 @@
 """Family rows evaluate on penguin's rtl-math with the same bits as the per-target code they replace."""
-import os
-
 import numpy as np
 import pytest
 
 from atlas_mlir_native.families import FAMILIES, SIGMOID_STEPS, arity, check_sequence, source_family
-from atlas_mlir_native.reference_eval import device
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
 ROWS = {row.name: row for row in FAMILIES}
-
-
-def rules():
-    root = os.environ.get("ATLAS_PENGUIN_ROOT")
-    assert root, "ATLAS_PENGUIN_ROOT must name the pinned penguin-perfmodel checkout"
-    return {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl", "reference_model_root": root}
-
-
-@pytest.fixture(scope="module")
-def rtl():
-    return placed._rtl(rules(), ("exp", "rcp"))
 
 
 def test_rows_are_well_formed():
@@ -45,18 +31,7 @@ def legacy_silu(rtl, bits):
     return placed._pointwise(rtl, "div", [bits, denominator])
 
 
-def admitted(function, words):
-    keep = []
-    for word in words:
-        try:
-            function(np.asarray([word], np.uint16))
-        except ValueError:
-            continue
-        keep.append(word)
-    return np.asarray(keep, np.uint16)
-
-
-def test_silu_row_equals_the_legacy_sequence_on_every_admitted_word(rtl):
+def test_silu_row_equals_the_legacy_sequence_on_every_admitted_word(rtl, admitted):
     words = np.arange(65536, dtype=np.uint32).astype(np.uint16)
     legacy_words = admitted(lambda w: legacy_silu(rtl, w), words)
     row_words = admitted(lambda w: placed.evaluate_sequence(rtl, ROWS["silu"].sequence, [w]), words)
@@ -81,26 +56,39 @@ def test_row_targets_have_no_legacy_branch():
     assert all(placed.handles(source) for source in sources)
 
 
-def test_row_kwargs_admit_only_their_value():
+def test_row_kwargs_admit_only_their_value(penguin_rules):
     x = Tensor(np.asarray([0x3f80, 0xc000], np.uint16), "bf16")
     w = Tensor(np.asarray([0x3f81, 0x3e00], np.uint16), "bf16")
-    np.testing.assert_array_equal(placed.call("aten.add.Tensor", [x, w], {"alpha": 1}, rules()).raw,
-                                  placed.call("aten.add.Tensor", [x, w], {}, rules()).raw)
+    np.testing.assert_array_equal(placed.call("aten.add.Tensor", [x, w], {"alpha": 1}, penguin_rules).raw,
+                                  placed.call("aten.add.Tensor", [x, w], {}, penguin_rules).raw)
     for target, kwargs in [("aten.add.Tensor", {"alpha": 2}), ("aten.mul.Tensor", {"alpha": 1}),
                            ("aten.silu.default", {"inplace": False})]:
         with pytest.raises(ValueError):
-            placed.call(target, [x, w][:arity(source_family(target).sequence)], kwargs, rules())
+            placed.call(target, [x, w][:arity(source_family(target).sequence)], kwargs, penguin_rules)
 
 
-def test_call_routes_row_targets_through_their_rows():
+def test_call_routes_row_targets_through_their_rows(rtl, penguin_rules):
     x = Tensor(np.asarray([0x3f80, 0xc000, 0x4120, 0x0000], np.uint16), "bf16")
     w = Tensor(np.asarray([0x3f81, 0x3e00, 0xc0a0, 0x3f80], np.uint16), "bf16")
-    rtl = placed._rtl(rules(), ("exp", "rcp"))
     for target, args, sequence in [("aten.add.Tensor", [x, w], ROWS["add"].sequence),
                                    ("aten.mul.Tensor", [x, w], ROWS["mul"].sequence),
-                                   ("aten.silu.default", [x], ROWS["silu"].sequence)]:
-        result = placed.call(target, args, {}, rules())
+                                   ("aten.silu.default", [x], ROWS["silu"].sequence),
+                                   ("aten.relu.default", [x], ROWS["relu"].sequence)]:
+        result = placed.call(target, args, {}, penguin_rules)
         expected = placed.evaluate_sequence(rtl, sequence, [arg.raw for arg in args])
         np.testing.assert_array_equal(result.raw, expected)
         assert result.dtype == "bf16"
-    np.testing.assert_array_equal(placed.call("aten.silu.default", [x], {}, rules()).raw, legacy_silu(rtl, x.raw))
+    np.testing.assert_array_equal(placed.call("aten.silu.default", [x], {}, penguin_rules).raw, legacy_silu(rtl, x.raw))
+
+
+def test_device_sites_take_their_row_and_check_its_source(penguin_rules):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    sites = {**penguin_rules, "execution": "host", "device_source_sites": {"relu": "relu"}}
+    relu, add = ({"id": "source_node_1", "results": [{"id": f"value:{site}"}]} for site in ("relu", "add"))
+    assert evaluator._device_site_rules(relu, sites, "aten.relu.default")["execution"] == "device"
+    assert evaluator._device_site_rules(add, sites, "aten.add.Tensor") is None
+    with pytest.raises(ValueError, match="differs from family row"):
+        evaluator._device_site_rules(relu, sites, "aten.add.Tensor")
+    with pytest.raises(ValueError, match="not in the source graph"):
+        evaluator.evaluate([{"id": "x", "op": "placeholder"}], {}, {}, sites)

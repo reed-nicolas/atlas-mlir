@@ -156,9 +156,12 @@ class LinalgSource:
             self.inputs, self.fixture = inputs, tuple(fixture)
         names = {value: key for key, value in self.slots.items()}
         self.commands, self.nodes, self.intrinsics = [], {}, {}
+        covered = {inner for op in block.ops for inner in self.covers(op)}
         for index, op in enumerate(block.ops):
             key = f"op{index}"
-            reads = [names[v] for v in op.operands]
+            if op in covered:
+                continue
+            reads = [names[v] for v in op.operands if v.owner not in covered]
             # Linalg regions can capture a tensor used by a nested extract.
             reads.extend(dict.fromkeys(names[v] for inner in op.walk() if inner is not op
                                        for v in inner.operands if v in names and names[v] not in reads))
@@ -174,6 +177,10 @@ class LinalgSource:
             self.nodes[key] = op
             self.commands.append(instruction(key, "device" if implementation in self.device_operations else "host",
                                             implementation or op.name, reads, writes, intrinsic=bool(implementation)))
+
+    def covers(self, op):
+        """Ops whose only use is inside this op's own command, which therefore get no command of their own."""
+        return ()
 
     def implementation(self, op, decls):
         if not isinstance(op, CallOp):

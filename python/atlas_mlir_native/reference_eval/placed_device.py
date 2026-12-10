@@ -24,7 +24,7 @@ REDUCTION_POLICY = "bf16-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 NONNEGATIVE_REDUCTION_POLICY = "bf16-nonnegative-normal-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 _BINARY = {"aten.add.Scalar": "add", "aten.sub.Tensor": "sub", "aten.sub.Scalar": "sub", "aten.mul.Scalar": "mul",
            "aten.div.Tensor": "div", "aten.div.Scalar": "div"}
-_UNARY = {f"aten.{op}.default": op for op in ("square", "rsqrt", "sqrt", "reciprocal", "exp", "neg", "abs", "relu")}
+_UNARY = {f"aten.{op}.default": op for op in ("square", "rsqrt", "sqrt", "reciprocal", "exp", "neg", "abs")}
 _EXACT_FLOAT = {f"aten.{op}.{overload}": op for op in ("add", "sub") for overload in ("Tensor", "Scalar")}
 _SOFTMAX = {"aten.softmax.int", "aten._softmax.default"}
 # Row-softmax policies, score domains, and the mask encoding implemented here, named as
@@ -182,7 +182,7 @@ def _row_tables(sequence):
     return tuple(dict.fromkeys(_TABLES.get(kind, kind) for _, kind, _ in sequence if kind not in BINARY_KINDS))
 
 
-_ADMITTED_TABLES = frozenset({"rcp", "sqrt", "exp", "relu", *(name for row in FAMILIES for name in _row_tables(row.sequence))})
+_ADMITTED_TABLES = frozenset({"rcp", "sqrt", "exp", *(name for row in FAMILIES for name in _row_tables(row.sequence))})
 
 
 def evaluate_sequence(rtl, sequence, inputs, *, guarded=True):
@@ -505,8 +505,7 @@ def call(target, args, kwargs, rules):
     if target == "aten.pow.Tensor_Scalar" and (isinstance(args[1], bool) or args[1] != 2):
         raise ValueError("placed-device power requires source square exponent 2")
     value, dtype = args[0], _dtype_of([args[0]])
-    tables = {"rsqrt": ("sqrt", "rcp"), "sqrt": ("sqrt",), "reciprocal": ("rcp",), "exp": ("exp",),
-              "relu": ("relu",)}.get(operation, ())
+    tables = {"rsqrt": ("sqrt", "rcp"), "sqrt": ("sqrt",), "reciprocal": ("rcp",), "exp": ("exp",)}.get(operation, ())
     rtl = _rtl(rules, tables)
     if operation in {"neg", "abs"}:
         mask = 0x8000 if dtype == "bf16" else 0x80000000
@@ -515,8 +514,8 @@ def call(target, args, kwargs, rules):
     bits = _operand(value)
     if operation == "square":
         result = _pointwise(rtl, "mul", [bits, bits])
-    elif operation in {"exp", "relu"}:
-        _bounded(bits, exponential=operation == "exp")
+    elif operation == "exp":
+        _bounded(bits, exponential=True)
         result = _bits(rtl.unary(operation, _words(bits)))
     else:
         result = _pointwise(rtl, operation, [bits])
