@@ -44,6 +44,7 @@ def main():
         "reciprocal": router.vpu.rcp(x),
         "rsqrt": router.dec._vpu_rsqrt(router.vpu, x),
         "exp": router.vpu.exp(x),
+        "neg": chip_coverage._neg(router, x),
         "pow2": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 2), {}),
         "pow3": chip_coverage._pow(router, torch.ops.aten.pow.Tensor_Scalar, "pow", (x, 3), {}),
         "gelu_none": chip_coverage._gelu(router, None, "gelu", (x,), {"approximate": "none"}),
