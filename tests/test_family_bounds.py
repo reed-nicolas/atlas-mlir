@@ -8,17 +8,21 @@ counted. A finite one must be within the row's (ulp, absolute) bound, and one th
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, SIGMOID_STEPS, arity
+from atlas_mlir_native.families import FAMILIES, ONE, SIGMOID_STEPS, arity
 from atlas_mlir_native.reference_eval import host
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
 PLACED = [row for row in FAMILIES if row.lowered]
 MUTATIONS = {"relu": (("y", "add", ("x", 0)),), "add": (("y", "sub", ("x", "w")),), "sub": (("y", "add", ("x", "w")),), "min": (("y", "max", ("x", "w")),), "max": (("y", "min", ("x", "w")),), "mul": (("y", "add", ("x", "w")),),
-             "silu": (*SIGMOID_STEPS, ("y", "mul", ("s", "s")))}
+             "silu": (*SIGMOID_STEPS, ("y", "mul", ("s", "s"))),
+             "sigmoid": (("n", "mul", ("x", ONE)), *SIGMOID_STEPS[1:])}
+# Rows whose host route needs the deploy's host math supplier: the sweep compares with the float64 source formula,
+# rounded to nearest-even BF16, within the given ulp (lanes/scaffold receipts/sigmoid-sweep.txt).
+EXACT = {"sigmoid": (2, lambda x: 1 / (1 + np.exp(-x)))}
 # Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
-ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "max": 414884, "mul": 414884, "silu": 17412}
-DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "max": 3, "mul": 0, "silu": 1405}  # words whose device and host bits differ
+ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "max": 414884, "mul": 414884, "silu": 17412, "sigmoid": 17412}
+DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "max": 3, "mul": 0, "silu": 1405, "sigmoid": 1201}  # words whose device and host bits differ
 
 
 def ordered(bits):
@@ -51,12 +55,18 @@ def sweep(rtl, admitted, row, sequence):
         words = words[placed._domain(words).all(axis=1)]  # the operand guard first, so the bisection stays shallow
     words = admitted(lambda w: placed.evaluate_sequence(rtl, sequence, list(w.T)), words)
     got = placed.evaluate_sequence(rtl, sequence, list(words.T))
-    expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], dict(row.kwargs), {}).raw
+    if row.name in EXACT:
+        exact = np.float32(EXACT[row.name][1]((words[:, 0].astype(np.uint32) << 16).view(np.float32).astype(np.float64)))
+        bits = exact.view(np.uint32)
+        expected = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+    else:
+        expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], dict(row.kwargs), {}).raw
     return len(words), compare(words, got, expected)
 
 
 def within(row, found):
-    return (found["flips"], found["nonfinite"]) == (0, 0) and found["ulp"] <= row.bound[0] and found["error"] <= row.bound[1] \
+    ulp = EXACT[row.name][0] if row.name in EXACT else row.bound[0]
+    return (found["flips"], found["nonfinite"]) == (0, 0) and found["ulp"] <= ulp and found["error"] <= row.bound[1] \
         and found["zeros"] == set(row.declared)
 
 

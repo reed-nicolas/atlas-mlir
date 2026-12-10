@@ -55,6 +55,10 @@ FAMILIES = (
     Family("max", source="aten.maximum.default", sequence=(("y", "max", ("x", "w")),),
            lowered=(("arith.maximumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x0000, 0x8000), 0x8000, 0x0000),)),  # IEEE +0.0 on penguin and atlas-torchao --modes chip
+    Family("sigmoid", source="aten.sigmoid.default", sequence=SIGMOID_STEPS,
+           lowered=(("arith.extf", "linalg.yield"),
+                    ("arith.constant", "arith.negf", "math.exp", "arith.addf", "arith.divf", "linalg.yield"),
+                    ("arith.truncf", "linalg.yield")), bound=(2, 0.0078125)),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
            lowered=(("arith.extf", "linalg.yield"),
                     ("arith.constant", "arith.negf", "math.exp", "arith.addf", "arith.divf", "linalg.yield"),

@@ -112,7 +112,7 @@ def silu_chain(aten, last="arith.truncf"):
 """
 
 
-@pytest.mark.parametrize("aten, expected", [("aten.silu.default", "silu"), ("aten.sigmoid.default", None)])
+@pytest.mark.parametrize("aten, expected", [("aten.silu.default", "silu"), ("aten.sigmoid.default", "sigmoid"), ("aten.gelu.default", None)])
 def test_vpu_row_matches_a_tagged_chain_from_its_last_stage(aten, expected):
     module_ = parse_module(silu_chain(aten))
     first, middle, last = [op for op in module_.walk() if op.name == "linalg.generic"]
