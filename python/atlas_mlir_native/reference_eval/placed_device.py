@@ -24,7 +24,7 @@ REDUCTION_POLICY = "bf16-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 NONNEGATIVE_REDUCTION_POLICY = "bf16-nonnegative-normal-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 _BINARY = {"aten.add.Scalar": "add", "aten.sub.Scalar": "sub", "aten.mul.Scalar": "mul",
            "aten.div.Tensor": "div", "aten.div.Scalar": "div"}
-_UNARY = {f"aten.{op}.default": op for op in ("square", "rsqrt", "reciprocal", "neg", "abs")}
+_UNARY = {f"aten.{op}.default": op for op in ("square", "rsqrt", "neg", "abs")}
 _EXACT_FLOAT = {f"aten.{op}.{overload}": op for op in ("add", "sub") for overload in ("Tensor", "Scalar")}
 _SOFTMAX = {"aten.softmax.int", "aten._softmax.default"}
 # Row-softmax policies, score domains, and the mask encoding implemented here, named as

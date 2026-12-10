@@ -353,7 +353,7 @@ def _constructor(target, args, kwargs):
     return _pack(np.full(shape, fill), dtype)
 
 
-def _binary(target, args, kwargs):
+def _binary(target, args, kwargs, rules):
     op = _BINARY[target]
     _signature(args, kwargs, 2, allowed=("alpha",) if op in {"add", "sub"} else ())
     dtype = _result_dtype(*args, integer_multiply=op == "mul")
@@ -386,7 +386,7 @@ def _binary(target, args, kwargs):
             raise ValueError("integer true-division promotion is not qualified")
         with np.errstate(all="ignore"):
             result = operations[op](a, b)
-    return _pack(result, "bool" if op in {"eq", "ne", "lt", "le", "gt", "ge"} else dtype)
+    return _pack_guarded(result, "bool" if op in {"eq", "ne", "lt", "le", "gt", "ge"} else dtype, rules)
 
 
 def _reduce(value, dims, keepdim, kind, rules, target, dtype=None, *, capture_order=None):
@@ -516,7 +516,7 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
     if target in _CONSTRUCTORS:
         return _constructor(target, args, kwargs)
     if target in _BINARY:
-        return _binary(target, args, kwargs)
+        return _binary(target, args, kwargs, rules)
     if target in MATMUL_TARGETS:
         return _matmul(target, args, kwargs, rules, capture_order=capture_order)
     if target in _ANTIALIAS:
@@ -650,7 +650,7 @@ def _extra(target, args, kwargs, rules):
         value = _tensor(args[0])
         if value.dtype not in {"f32", "bf16"}:
             raise ValueError("integer reciprocal promotion is not qualified")
-        return _binary("aten.div.Tensor", [1, value], {})
+        return _binary("aten.div.Tensor", [1, value], {}, rules)
     if target == "aten.where.ScalarOther":
         _signature(args, kwargs, 3)
         return call("aten.where.self", args, kwargs, rules)
