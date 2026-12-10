@@ -38,6 +38,11 @@ SIGMOID_STEPS = (
     ("s", "recip", ("d",)),
 )
 
+SIGMOID_LOWERED = (
+    ("arith.extf", "linalg.yield"),
+    ("arith.constant", "arith.negf", "math.exp", "arith.addf", "arith.divf", "linalg.yield"),
+    ("arith.truncf", "linalg.yield"),
+)
 
 FAMILIES = (
     Family("qlinear", "atlas.qlinear"),
@@ -60,10 +65,9 @@ FAMILIES = (
     Family("max", source="aten.maximum.default", sequence=(("y", "max", ("x", "w")),),
            lowered=(("arith.maximumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x0000, 0x8000), 0x8000, 0x0000),)),  # IEEE +0.0 on penguin and atlas-torchao --modes chip
+    Family("sigmoid", source="aten.sigmoid.default", sequence=SIGMOID_STEPS, lowered=SIGMOID_LOWERED),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
-           lowered=(("arith.extf", "linalg.yield"),
-                    ("arith.constant", "arith.negf", "math.exp", "arith.addf", "arith.divf", "linalg.yield"),
-                    ("arith.truncf", "linalg.yield"))),
+           lowered=SIGMOID_LOWERED),
 )
 
 BINARY_KINDS = ("add", "sub", "mul", "min", "max")

@@ -21,9 +21,10 @@ from atlas_mlir_native.reference_eval.evaluator import Tensor
 PLACED = [row for row in FAMILIES if row.lowered]
 BOUNDED = [row for row in PLACED if row.bound]
 CHIP_SHA256 = {
+    "sigmoid": "9092b93a73f0c56062330220d7851a77c5a533e0e1545c1e823b7afe056a4abd",
     "silu": "0243686f28718512cfe22cf01367ce36a4a3f80b81cd339be29467e9b4e98e9d",
 }
-CHIP_ADMITTED = {"silu": 64773}
+CHIP_ADMITTED = {"sigmoid": 65277, "silu": 64773}
 MUTATIONS = {
     "relu": (("y", "add", ("x", 0)),),
     "add": (("y", "sub", ("x", "w")),),

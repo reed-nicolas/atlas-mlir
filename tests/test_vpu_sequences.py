@@ -31,18 +31,25 @@ def test_output_is_the_last_steps_result(rtl):
                                   sigmoid)
 
 
-def test_silu_matches_chip_profile_at_signed_zeros_and_exp_tails(penguin_rules):
+@pytest.mark.parametrize("name, expected", [
+    ("silu", [0x8000, 0, 0xa8fe, 0x4224, 0x4300, 0x4380, 0xbe0c, 0x403b,
+              0x4248, 0x9e37, 0x42c0, 0x8000, 0x3357, 0, 0x8000]),
+    ("sigmoid", [0x3f00, 0x3f00, 0x266a, 0x3f80, 0x3f80, 0x3f80, 0x3d37, 0x3f74,
+                 0x3f80, 0x1b6a, 0x3f80, 0, 0x3f00, 0x3f00, 0x3f00]),
+])
+def test_activation_matches_chip_profile_at_signed_zeros_and_tails(penguin_rules, name, expected):
     words = np.array([0x8000, 0, 0xc20b, 0x4224, 0x4300, 0x4380, 0xc044, 0x4044,
                       0x4248, 0xc248, 0x42c0, 0xc2c0, 0x33d7, 1, 0x8001], np.uint16)
-    expected = [0x8000, 0, 0xa8fe, 0x4224, 0x4300, 0x4380, 0xbe0c, 0x403b,
-                0x4248, 0x9e37, 0x42c0, 0x8000, 0x3357, 0, 0x8000]
-    actual = placed.call(ROWS["silu"].source, [Tensor(words, "bf16")], {}, penguin_rules)
+    actual = placed.call(ROWS[name].source, [Tensor(words, "bf16")], {}, penguin_rules)
     np.testing.assert_array_equal(actual.raw, expected)
 
 
 @pytest.mark.parametrize("name, word", [
     ("silu", 0xc2b1),
     ("silu", 0x0080),
+    ("sigmoid", 0xc2af),
+    ("sigmoid", 0xc2b0),
+    ("sigmoid", 0xc2b1),
 ])
 def test_activation_refuses_out_of_domain_result(penguin_rules, name, word):
     row = ROWS[name]
