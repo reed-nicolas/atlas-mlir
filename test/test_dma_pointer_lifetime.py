@@ -29,8 +29,6 @@ def _emitted() -> tuple[int, ...]:
 
 class DMAPointerLifetimeTest(unittest.TestCase):
     def test_typed_stream_matches_selected_assembler_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         emitted = _emitted()
         self.assertEqual(len(emitted), 25)
         self.assertEqual(emitted, tuple(assembler.assemble(ASSEMBLY.read_text())))

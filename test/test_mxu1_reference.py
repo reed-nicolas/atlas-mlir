@@ -107,8 +107,6 @@ def _expected(weights: bytes, acts: bytes, *, ordered_steps: bool = False) -> by
 
 class MXU1ReferenceTest(unittest.TestCase):
     def test_selected_assembler_encoding_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         emitted = _emitted()
         self.assertEqual(len(emitted), 42)
         self.assertEqual(emitted, tuple(assembler.assemble(ASSEMBLY.read_text())))

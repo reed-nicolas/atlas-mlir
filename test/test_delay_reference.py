@@ -26,7 +26,6 @@ def _words() -> tuple[int, ...]:
 
 class DelayReferenceTest(unittest.TestCase):
     def test_typed_words_match_selected_assembler_and_llvm_object(self) -> None:
-        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         with tempfile.TemporaryDirectory() as temporary:
             for count in (0, 4):
                 with self.subTest(count=count):

@@ -80,8 +80,6 @@ def _descriptor(input_address: int, output_address: int) -> bytes:
 
 class MailboxCallReferenceTest(unittest.TestCase):
     def test_typed_llvm_words_match_selected_assembler(self) -> None:
-        selected_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         if not os.environ.get("ATLAS_LLVM_BIN"):
             self.skipTest("set ATLAS_LLVM_BIN")
         emitted = _emitted(SOURCE)

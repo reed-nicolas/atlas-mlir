@@ -103,8 +103,6 @@ def _program(
 
 class ScalarMemoryReferenceTest(unittest.TestCase):
     def test_typed_words_match_selected_assembler_and_llvm_object(self) -> None:
-        root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         with tempfile.TemporaryDirectory() as temporary:
             directory = pathlib.Path(temporary)
             source_path = directory / "scalar_memory.mlir"

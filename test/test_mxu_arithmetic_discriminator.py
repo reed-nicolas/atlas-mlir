@@ -131,8 +131,6 @@ class MXUArithmeticDiscriminatorTest(unittest.TestCase):
         self.assertEqual(_fp8(SIXTY_FOURTH) ** 2, Fraction(1, 4096))
 
     def test_both_typed_streams_match_llvm_words_and_selected_matmul_encoding(self) -> None:
-        selected_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         for unit, source in SOURCES.items():
             with self.subTest(unit=unit):
                 words = _emitted(source)

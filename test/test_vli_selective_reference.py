@@ -78,8 +78,6 @@ class VliSelectiveReferenceTest(unittest.TestCase):
         self.assertEqual(one[1026:], bytes(1022))
 
     def test_typed_modes_match_selected_assembler_and_llvm_object(self) -> None:
-        selected_root = os.environ.get("ATLAS_ASSEMBLER_ROOT")
-        # penguin-perfmodel ISA assembler (test/atlas_assembler.py) when ATLAS_ASSEMBLER_ROOT is unset
         for mode, dst in CASES:
             for code in CODES:
                 with self.subTest(mode=mode, code=f"0x{code:04x}"):
