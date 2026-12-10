@@ -8,7 +8,7 @@ counted. A finite one must be within the row's (ulp, absolute) bound, and one th
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, ONE, SIGMOID_STEPS, arity
+from atlas_mlir_native.families import FAMILIES, GELU_C1, GELU_NEG_2C0, ONE, SIGMOID_STEPS, arity
 from atlas_mlir_native.reference_eval import host
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
@@ -16,13 +16,17 @@ from atlas_mlir_native.reference_eval.evaluator import Tensor
 PLACED = [row for row in FAMILIES if row.lowered]
 MUTATIONS = {"relu": (("y", "add", ("x", 0)),), "add": (("y", "sub", ("x", "w")),), "sub": (("y", "add", ("x", "w")),), "min": (("y", "max", ("x", "w")),), "max": (("y", "min", ("x", "w")),), "mul": (("y", "add", ("x", "w")),),
              "silu": (*SIGMOID_STEPS, ("y", "mul", ("s", "s"))),
-             "sigmoid": (("n", "mul", ("x", ONE)), *SIGMOID_STEPS[1:])}
+             "sigmoid": (("n", "mul", ("x", ONE)), *SIGMOID_STEPS[1:]),
+             "gelu_tanh": tuple(("i", "add", ("x", 0)) if step[0] == "i" else step
+                                for step in {row.name: row for row in FAMILIES}["gelu_tanh"].sequence)}
 # Rows whose host route needs the deploy's host math supplier: the sweep compares with the float64 source formula,
-# rounded to nearest-even BF16, within the given ulp (lanes/scaffold receipts/sigmoid-sweep.txt).
-EXACT = {"sigmoid": (2, lambda x: 1 / (1 + np.exp(-x)))}
+# rounded to nearest-even BF16, within the given ulp, and lanes/scaffold receipts/gelu-candidates-bits.txt records the
+# host-route sweep behind `bound` (receipts/sigmoid-sweep.txt for sigmoid).
+EXACT = {"sigmoid": (2, lambda x: 1 / (1 + np.exp(-x))),
+         "gelu_tanh": (54, lambda x: 0.5 * x * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x ** 3))))}
 # Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
-ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "max": 414884, "mul": 414884, "silu": 17412, "sigmoid": 17412}
-DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "max": 3, "mul": 0, "silu": 1405, "sigmoid": 1201}  # words whose device and host bits differ
+ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "max": 414884, "mul": 414884, "silu": 17412, "gelu_tanh": 5702, "sigmoid": 17412}
+DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "max": 3, "mul": 0, "silu": 1405, "gelu_tanh": 1446, "sigmoid": 1201}  # words whose device and host bits differ
 
 
 def ordered(bits):
@@ -60,7 +64,8 @@ def sweep(rtl, admitted, row, sequence):
         bits = exact.view(np.uint32)
         expected = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
     else:
-        expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], dict(row.kwargs), {}).raw
+        kwargs = {name: value for name, value, _ in row.kwargs}
+        expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], kwargs, {}).raw
     return len(words), compare(words, got, expected)
 
 
@@ -85,3 +90,14 @@ def test_seeded_mutation_fails_the_sweep(rtl, admitted, row):
 
 def test_every_placed_row_has_a_bound_and_a_mutation():
     assert all(len(row.bound) == 2 and row.name in MUTATIONS and row.name in DIFFER for row in FAMILIES if row.lowered)
+
+
+def bf16(value):
+    bits = int(np.float32(value).view(np.uint32))
+    return (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+
+
+def test_row_constants_are_the_source_constants_rounded_to_bf16():
+    # model2MLIR builds sqrt(2 / pi) and 0.044715 as float32 constants (decompositions.py:552-553).
+    root = np.float32(np.sqrt(np.float32(2 / np.pi)))
+    assert (ONE, GELU_C1, GELU_NEG_2C0) == (bf16(1.0), bf16(np.float32(0.044715)), bf16(np.float32(-2) * root))
