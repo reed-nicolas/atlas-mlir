@@ -82,6 +82,14 @@ def _pack(value, dtype):
                                          "u8": np.uint8, "bool": np.bool_}[dtype]), dtype)
 
 
+def _pack_guarded(value, dtype, rules):
+    if dtype != "bf16" or "source_family" not in rules:
+        return _pack(value, dtype)
+    value = np.asarray(value, np.float32)
+    bits = _round_f32_to_bf16(value.view(np.uint32))
+    return Tensor(np.where(np.isnan(value), np.uint16(0x7fc0), bits), "bf16")
+
+
 def _result_dtype(*values, integer_multiply=False):
     types = {x.dtype for x in values if isinstance(x, Tensor)}
     if not types:
@@ -312,7 +320,7 @@ def _unary_math(function, value, rules):
     value = _tensor(value)
     if value.dtype not in {"f32", "bf16"}:
         raise ValueError("host transcendental requires F32 or BF16 input")
-    return _pack(_host_math(function, _numbers(value).view(np.uint32), rules), value.dtype)
+    return _pack_guarded(_host_math(function, _numbers(value).view(np.uint32), rules), value.dtype, rules)
 
 
 def _constructor(target, args, kwargs):

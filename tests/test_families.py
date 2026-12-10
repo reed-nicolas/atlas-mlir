@@ -97,6 +97,14 @@ def test_vpu_row_refuses_binary_body_with_different_dataflow(body, aten, operand
     assert vpu_row(generic) is None
 
 
+@pytest.mark.parametrize("argument, selected", [("%a0", "exp"), ("%out", None)])
+def test_guarded_unary_uses_its_input(argument, selected):
+    body = f'      %r = "math.exp"({argument}) : (bf16) -> bf16'
+    generic, = [op for op in parse_module(module(body, "aten.exp.default", (0,))).walk()
+                if op.name == "linalg.generic"]
+    assert getattr(vpu_row(generic), "name", None) == selected
+
+
 SILU_BODY = '''      %one = "arith.constant"() <{value = 1.000000e+00 : f32}> : () -> f32
       %n = "arith.negf"(%a) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32
       %x = "math.exp"(%n) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32

@@ -24,7 +24,7 @@ REDUCTION_POLICY = "bf16-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 NONNEGATIVE_REDUCTION_POLICY = "bf16-nonnegative-normal-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 _BINARY = {"aten.add.Scalar": "add", "aten.sub.Scalar": "sub", "aten.mul.Scalar": "mul",
            "aten.div.Tensor": "div", "aten.div.Scalar": "div"}
-_UNARY = {f"aten.{op}.default": op for op in ("square", "rsqrt", "sqrt", "reciprocal", "exp", "neg", "abs")}
+_UNARY = {f"aten.{op}.default": op for op in ("square", "rsqrt", "sqrt", "reciprocal", "neg", "abs")}
 _EXACT_FLOAT = {f"aten.{op}.{overload}": op for op in ("add", "sub") for overload in ("Tensor", "Scalar")}
 _SOFTMAX = {"aten.softmax.int", "aten._softmax.default"}
 # Row-softmax policies, score domains, and the mask encoding implemented here, named as
@@ -117,6 +117,10 @@ def _dtype_of(values):
 EXP_UNFLOORED_LIMIT = 0x4200
 
 
+class DomainRefusal(ValueError):
+    """A guarded VPU sequence cannot execute on these operand words."""
+
+
 def _domain(bits, *, positive=False, exponential=False):
     """Which BF16 operand words the placed-device guard admits."""
     magnitude = bits & 0x7fff
@@ -133,10 +137,14 @@ def _bounded(bits, *, positive=False, exponential=False):
     return bits
 
 
+def _normal_words(bits):
+    magnitude = bits & 0x7fff
+    return (magnitude == 0) | ((magnitude >= 0x80) & (magnitude < 0x7f80))
+
+
 def _normal_result(bits):
-    exponent = (bits >> 7) & 255
-    if np.any(((bits & 0x7fff) != 0) & ((exponent == 0) | (exponent == 255))):
-        raise ValueError("placed-device result leaves the finite normal/signed-zero domain")
+    if not _normal_words(bits).all():
+        raise DomainRefusal("placed-device result leaves the finite normal/signed-zero domain")
     return bits
 
 
@@ -211,6 +219,15 @@ def evaluate_sequence(rtl, sequence, inputs, *, guarded=True):
             values[result] = _bits(rtl.unary(_TABLES.get(kind, kind), words[0]))
     output = values[sequence[-1][0]]
     return _normal_result(output) if guarded else output
+
+
+def unary_admission(sequence):
+    """The guarded input words of a chip-profile unary sequence."""
+    rules = {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl"}
+    words = np.arange(65536, dtype=np.uint16)
+    rtl = _rtl(rules, _row_tables(sequence))
+    result = evaluate_sequence(rtl, sequence, [words], guarded=False)
+    return ((words & 0x7fff) < 0x7f80) & _normal_words(result)
 
 
 def _reduction_operand(bits, policy):
@@ -499,7 +516,7 @@ def call(target, args, kwargs, rules):
         operands = [_operand(value) for value in args]
         chip_exact = bool(row.lowered and not row.bound)
         if chip_exact and any(np.any((bits & 0x7fff) >= 0x7f80) for bits in operands):
-            raise ValueError("chip-exact row requires finite BF16 inputs")
+            raise DomainRefusal("chip-exact row requires finite BF16 inputs")
         rtl = _rtl(rules, _row_tables(row.sequence))
         result = evaluate_sequence(rtl, row.sequence, operands, guarded=not chip_exact)
         if chip_exact:
@@ -518,7 +535,7 @@ def call(target, args, kwargs, rules):
     if target == "aten.pow.Tensor_Scalar" and (isinstance(args[1], bool) or args[1] != 2):
         raise ValueError("placed-device power requires source square exponent 2")
     value, dtype = args[0], _dtype_of([args[0]])
-    tables = {"rsqrt": ("sqrt", "rcp"), "sqrt": ("sqrt",), "reciprocal": ("rcp",), "exp": ("exp",)}.get(operation, ())
+    tables = {"rsqrt": ("sqrt", "rcp"), "sqrt": ("sqrt",), "reciprocal": ("rcp",)}.get(operation, ())
     rtl = _rtl(rules, tables)
     if operation in {"neg", "abs"}:
         mask = 0x8000 if dtype == "bf16" else 0x80000000
@@ -527,9 +544,6 @@ def call(target, args, kwargs, rules):
     bits = _operand(value)
     if operation == "square":
         result = _pointwise(rtl, "mul", [bits, bits])
-    elif operation == "exp":
-        _bounded(bits, exponential=True)
-        result = _bits(rtl.unary(operation, _words(bits)))
     else:
         result = _pointwise(rtl, operation, [bits])
     return _pack(result, dtype)
