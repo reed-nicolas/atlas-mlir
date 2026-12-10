@@ -12,6 +12,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
+
 from .device_image import load_policy, virtual_to_image
 from .families import BINARY_KINDS, arity, check_sequence
 
@@ -91,7 +93,44 @@ def _tool_module(name):
     return module
 
 
-def compile_image(sequence, tiles, design, geometry, binaries, out):
+def _check_arithmetic(image, inputs, outputs, expected, scratch):
+    from .reference_eval.device import penguin
+
+    model, _ = penguin()
+    binary = Path(model.penguin_identity()["binary"])
+    words = np.arange(65536, dtype="<u2").tobytes()
+    width = sum(port["bytes"] for port in inputs)
+    input_kind, input_at = model.bus_target(inputs[0]["address"], width)
+    output_kind, output_at = model.bus_target(outputs[0]["address"], width)
+
+    def sweep(start, **initial_state):
+        block = words[start:start + width]
+        memory = {input_kind: [(input_at, block.ljust(width, b"\0"))],
+                  f"dump_{output_kind}": [(output_at, width)]}
+        run = model.run_program(
+            image, scratch=scratch, binary=binary, interlocked=True, timeout=60, **memory, **initial_state,
+        )
+        result, = getattr(run, output_kind)
+        if not run.halted or run.halt not in ("ebreak", "ecall") or len(result) != width:
+            raise ValueError(f"VPU arithmetic sweep failed at word {start // 2:#06x}: {run.stop}, {run.error}")
+        return result
+
+    alternate_start = (0x3f80 * 2 // width) * width
+    digest = sha256()
+    for start in range(0, len(words), width):
+        result = sweep(start)
+        digest.update(result[:len(words) - start])
+        if start == alternate_start:
+            baseline = result
+    actual = digest.hexdigest()
+    if actual != expected:
+        raise ValueError(f"VPU arithmetic digest mismatch: expected {expected}, got {actual}")
+    if sweep(alternate_start, register_seed=model.REGISTER_SEED ^ 0xff, vmem_fill=model.VMEM_FILL ^ 0xff) != baseline:
+        raise ValueError(f"VPU arithmetic depends on the initial model state at word {alternate_start // 2:#06x}")
+    return actual
+
+
+def compile_image(sequence, tiles, design, geometry, binaries, out, *, arithmetic_sha256=""):
     """Compile a standalone VPU program into `out`; return (image bytes, (inputs, outputs))."""
     if not 1 <= tiles <= max_tiles(sequence, geometry):
         raise ValueError(f"{tiles} tiles do not fit one VPU launch's TileABI windows")
@@ -114,5 +153,9 @@ def compile_image(sequence, tiles, design, geometry, binaries, out):
     record = dict(schema="atlas.vpu.compile.v1", sequence=[list(step) for step in sequence], tiles=tiles,
                   inputs=inputs, outputs=outputs, passes=passes, word_count=len(words),
                   sha256=sha256(image).hexdigest(), instruction_counts=counts)
+    if arithmetic_sha256:
+        if arity(sequence) != 1:
+            raise ValueError("a full-word digest requires one BF16 input")
+        record["arithmetic_sha256"] = _check_arithmetic(image, inputs, outputs, arithmetic_sha256, out)
     (out / "compile.json").write_text(json.dumps(record, indent=2) + "\n")
     return bytes(image), (inputs, outputs)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from merlin.runtime.abi import Param, prototype
+from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
 from merlin.runtime.host_phase import HostProfile
 from merlin.runtime.native import rename_phase
@@ -348,7 +348,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _vpu(geometry, index, ports, count, width, operands, entry, guard=""):
+def _vpu(geometry, index, ports, count, width, operands, entry):
     """Stream COUNT BF16 elements of each operand through a VPU image of WIDTH tiles per launch."""
     inputs, output = ports
     tile = geometry.result_bytes // 2
@@ -362,7 +362,6 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   {' '.join(f'const uint16_t *operand_{i} = inputs[{i}];' for i in range(operands))}
   uint16_t *result = outputs[0];
-{guard}
   static const uint64_t slots[] = {{{slots}}};  /* vpu_image.ports: input slot j * operands + i */
   for (size_t base = 0; base < {count}u; base += {width * tile}u) {{
     for (size_t j = 0; j < {width}u; ++j) {{
@@ -382,7 +381,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry, guard=""):
+def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry):
     count = prod(op.results[0].type.get_shape())
     needed = -(-count // (geometry.result_bytes // 2))
     launches = -(-needed // vpu_image.max_tiles(row.sequence, geometry))
@@ -390,35 +389,15 @@ def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry, guard="")
     key = row.name, width
     if key not in tiles:
         index = len(tiles)
-        image, (inputs, outputs) = vpu_image.compile_image(row.sequence, width, design, geometry, binaries,
-                                                              out / f"vpu-{index}")
+        image, (inputs, outputs) = vpu_image.compile_image(
+            row.sequence, width, design, geometry, binaries, out / f"vpu-{index}",
+            arithmetic_sha256=row.arithmetic_sha256,
+        )
         tiles[key] = index, image, (inputs, dict(outputs[0], bytes=width * geometry.result_bytes)), True
     index, _, ports, _ = tiles[key]
     operands = arity(row.sequence)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
-    return _vpu(geometry, index, ports, count, width, operands, entry, guard), launches, dma_bytes
-
-
-def _guard_table(row):
-    from .reference_eval.placed_device import unary_admission
-
-    bits = np.packbits(unary_admission(row.sequence), bitorder="little")
-    lines = [", ".join(f"0x{byte:02x}" for byte in bits[i:i + 32]) for i in range(0, len(bits), 32)]
-    return f"static const uint8_t guard_{row.name}[] = {{\n" + ",\n".join(lines) + "\n};\n"
-
-
-def _host_guard(row, entry, params, count):
-    declaration = prototype(params, named=False).replace("forward(", f"{entry}(", 1)
-    return f"""
-  extern {declaration};
-  for (size_t i = 0; i < {count}u; ++i) {{
-    const uint16_t word = operand_0[i];
-    if (!(guard_{row.name}[word >> 3] & (1u << (word & 7u)))) {{
-      {entry}(operand_0, result);
-      return 0;
-    }}
-  }}
-"""
+    return _vpu(geometry, index, ports, count, width, operands, entry), launches, dma_bytes
 
 
 def _attention_contract(op):
@@ -552,9 +531,8 @@ _DEVICE_BUILDERS = {"qlinear": _linear_phase, "qconv2d": _linear_phase,
                     "qk_matmul": _attention_phase, "pv_matmul": _attention_phase}
 
 
-def _host_phase(directory, entry, reads, writes, ops, profile, members, *, promote_math=False):
-    rv64, params, temporary_bytes = compile_region(directory, entry, reads, writes, ops, profile,
-                                                   promote_math=promote_math)
+def _host_phase(directory, entry, reads, writes, ops, profile, members):
+    rv64, params, temporary_bytes = compile_region(directory, entry, reads, writes, ops, profile)
     objcopy = llvm_tool("llvm-objcopy")
     rv64 = rename_phase(rv64, directory, entry, objcopy)
 
@@ -582,7 +560,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, tiles = [], [], [], {}, {}
-    host_temporaries, guards = {}, {}
+    host_temporaries = {}
     calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in mixed.graph.steps]
     for index, (region, step) in enumerate(zip(manifest["regions"], mixed.graph.steps, strict=True)):
         ops = [adapter.nodes[key] for key in region["operations"]]
@@ -598,21 +576,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             _, chain = vpu_match(ops[0])
             if reads != list(chain[0].inputs):
                 raise ValueError("a VPU phase differs from its source operand order")
-            guard = ""
-            if row.host_fallback:
-                fallback = f"atlas_phase_{len(mixed.graph.steps) + index}"
-                host_ops = [op for stage in chain for op in (stage.outputs[0].owner, stage)]
-                phase, params, temporary_bytes = _host_phase(out.parent / f"host-{index}", fallback, reads,
-                                                              writes, host_ops, HostProfile.load(runtime.parent),
-                                                              members, promote_math=True)
-                if len(reads) != 1 or len(writes) != 1 or temporary_bytes:
-                    raise ValueError("a guarded unary fallback needs a two-pointer host ABI")
-                phases.append(phase)
-                if row.name not in guards:
-                    guards[row.name] = _guard_table(row)
-                guard = _host_guard(row, fallback, params, prod(writes[0].type.get_shape()))
             source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0], out.parent / "oot",
-                                                     tiles, entry, guard)
+                                                     tiles, entry)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=launches,
                                 dma_bytes_per_invocation=dma_bytes,
@@ -651,7 +616,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
     source += driver.source + _tile_source(geometry, images, ports, vpu)
-    source += "".join(guards.values()) + "\n".join(sources) + binding
+    source += "\n".join(sources) + binding
     members.update({
         "deployment.json": placement, "application-c.json": {},
         "handoff/abi.json": {"source": "capsule_combined.c", "header": "capsule_combined.h", "host_phases": phases},

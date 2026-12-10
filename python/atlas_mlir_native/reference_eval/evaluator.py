@@ -418,16 +418,7 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
         _route("stages")
         return stages.call(target, args, kwargs, target_rules)
     if (target_rules or {}).get("execution") == "device" and placed_device.handles(target):
-        from ..families import source_family
-
-        row = source_family(target, target_rules.get("source_family"))
-        try:
-            value = placed_device.call(target, args, kwargs, target_rules)
-        except placed_device.DomainRefusal:
-            if row is None or not row.host_fallback:
-                raise
-            _route("host")
-            return host.call(target, args, kwargs, target_rules)
+        value = placed_device.call(target, args, kwargs, target_rules)
         _route("placed_device")
         return value
     if device.handles(target):

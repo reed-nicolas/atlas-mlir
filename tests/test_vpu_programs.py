@@ -1,9 +1,11 @@
 """One VPU program per kind, compiled and run on penguin-perfmodel, equals penguin's rtl-math on the same words.
 
 Both sides use the same rtl-math, so this checks what the compiler adds: encoding, operand order, constant
-loading, tile layout, ports, and DMA. Unary kinds run every BF16 word; binary kinds run every word against a
-seeded permutation of every word.
+loading, tile layout, ports, and DMA. The binary tests sample operand pairs with a seeded permutation.
 """
+from dataclasses import replace
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from atlas_mlir_native import vpu_image
 from atlas_mlir_native.families import BINARY_KINDS, FAMILIES, arity
 from atlas_mlir_native.reference_eval import device
 from atlas_mlir_native.reference_eval import placed_device as placed
+from atlas_mlir_native.soc import SOC
 
 REQUIRED = ("MERLIN_OOT_DESIGN", "ATLAS_OOT_BIN_DIR", "ATLAS_PENGUIN_ROOT")
 WORDS = np.arange(65536, dtype=np.uint32).astype(np.uint16)
@@ -33,25 +36,30 @@ def target():
     return design, binaries, TileABI.selected(design, binaries)
 
 
-def run(target, sequence, inputs, out):
+def run(target, sequence, inputs, out, *, arithmetic_sha256=""):
     """Compile `sequence` for len(inputs[0]) // 1024 tiles, run it once on penguin, return the result words."""
     design, binaries, geometry = target
     tiles = inputs[0].size // TILE
-    image, (ports_in, ports_out) = vpu_image.compile_image(sequence, tiles, design, geometry, binaries, out)
+    image, (ports_in, ports_out) = vpu_image.compile_image(
+        sequence, tiles, design, geometry, binaries, out, arithmetic_sha256=arithmetic_sha256,
+    )
     penguin_model, _ = device.penguin()
     count = len(inputs)
-    dram = [(port["address"], inputs[port["index"] % count][(port["index"] // count) * TILE:][:TILE].tobytes())
-            for port in ports_in]
+    kind, _ = penguin_model.bus_target(ports_in[0]["address"], tiles * count * geometry.result_bytes)
+    preload = [(penguin_model.bus_target(port["address"], port["bytes"])[1],
+                inputs[port["index"] % count][(port["index"] // count) * TILE:][:TILE].tobytes())
+               for port in ports_in]
     length = tiles * geometry.result_bytes
+    output_kind, output_at = penguin_model.bus_target(ports_out[0]["address"], length)
     # Interlocked, as the deployment runtime runs penguin (exactness/penguin_runtime.py).
-    run = penguin_model.run_program(image, dram=dram, dump_dram=[(ports_out[0]["address"], length)],
-                                    scratch=out, interlocked=True)
+    memory = {kind: preload, f"dump_{output_kind}": [(output_at, length)]}
+    run = penguin_model.run_program(image, scratch=out, interlocked=True, **memory)
     assert run.halted, (run.stop, run.error, run.stderr[-400:])
-    return np.frombuffer(run.dram[0], np.uint16)
+    return np.frombuffer(getattr(run, output_kind)[0], np.uint16)
 
 
 @pytest.mark.parametrize("kind", KINDS)
-def test_one_kind_on_every_word(target, kind, tmp_path):
+def test_each_kind_matches_penguin(target, kind, tmp_path):
     _, numerics = device.penguin()
     binary = kind in BINARY_KINDS
     sequence = (("y", kind, ("x", "w") if binary else ("x",)),)
@@ -66,13 +74,60 @@ def test_one_kind_on_every_word(target, kind, tmp_path):
         np.testing.assert_array_equal(got, numerics.unary(placed._TABLES.get(kind, kind), WORDS))
 
 
-@pytest.mark.parametrize("name", [row.name for row in FAMILIES if row.lowered and not row.bound])
-def test_sequence_program_equals_its_steps(target, tmp_path, name):
-    sequence = next(row.sequence for row in FAMILIES if row.name == name)
-    assert arity(sequence) == 1
-    got = run(target, sequence, [WORDS], tmp_path / name)
+@pytest.mark.parametrize("row", [row for row in FAMILIES if row.arithmetic_sha256], ids=lambda row: row.name)
+def test_sequence_program_equals_its_steps(target, tmp_path, row):
+    assert arity(row.sequence) == 1
+    got = run(target, row.sequence, [WORDS], tmp_path / row.name, arithmetic_sha256=row.arithmetic_sha256)
     rtl = placed._PenguinRtl(device.penguin()[1])
-    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, sequence, [WORDS], guarded=False))
+    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, row.sequence, [WORDS], guarded=False))
+
+
+@pytest.fixture
+def jtag_target(target):
+    design, binaries, geometry = target
+    return design, binaries, replace(geometry, input_base=SOC.memory_region("atlas_data").base)
+
+
+def test_jtag_unary_image_passes_digest(jtag_target, tmp_path):
+    design, binaries, geometry = jtag_target
+    exp = next(row for row in FAMILIES if row.name == "exp")
+    out = tmp_path / "jtag"
+    image, (inputs, outputs) = vpu_image.compile_image(
+        exp.sequence, 1, design, geometry, binaries, out, arithmetic_sha256=exp.arithmetic_sha256,
+    )
+    record = json.loads((out / "compile.json").read_text())
+    assert record["inputs"] == inputs and record["outputs"] == outputs
+    assert inputs[0]["address"] == SOC.memory_region("atlas_data").base
+    assert record["sha256"] == sha256(image).hexdigest()
+    assert record["arithmetic_sha256"] == exp.arithmetic_sha256
+
+
+@pytest.mark.parametrize("placement", ["target", "jtag_target"])
+def test_mutated_arithmetic_digest_refuses_publication(placement, request, tmp_path):
+    target = request.getfixturevalue(placement)
+    exp = next(row for row in FAMILIES if row.name == "exp")
+    with pytest.raises(ValueError, match="VPU arithmetic digest mismatch"):
+        run(target, (("y", "tanh", ("x",)),), [WORDS[:TILE]], tmp_path / "changed", arithmetic_sha256=exp.arithmetic_sha256)
+    assert not (tmp_path / "changed/compile.json").exists()
+
+
+def test_alternate_initial_state_must_produce_the_same_block(target, tmp_path, monkeypatch):
+    model, _ = device.penguin()
+    run_program = model.run_program
+
+    def change_alternate_output(image, **options):
+        result = run_program(image, **options)
+        if options.get("register_seed", model.REGISTER_SEED) != model.REGISTER_SEED:
+            assert options["vmem_fill"] != model.VMEM_FILL
+            block = result.dram[0]
+            result.dram[0] = bytes([block[0] ^ 1]) + block[1:]
+        return result
+
+    monkeypatch.setattr(model, "run_program", change_alternate_output)
+    exp = next(row for row in FAMILIES if row.name == "exp")
+    with pytest.raises(ValueError, match="depends on the initial model state"):
+        run(target, exp.sequence, [WORDS[:TILE]], tmp_path / "changed", arithmetic_sha256=exp.arithmetic_sha256)
+    assert not (tmp_path / "changed/compile.json").exists()
 
 
 SUB = (("y", "sub", ("x", "w")),)

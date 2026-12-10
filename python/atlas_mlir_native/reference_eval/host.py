@@ -82,14 +82,6 @@ def _pack(value, dtype):
                                          "u8": np.uint8, "bool": np.bool_}[dtype]), dtype)
 
 
-def _pack_guarded(value, dtype, rules):
-    if dtype != "bf16" or "source_family" not in rules:
-        return _pack(value, dtype)
-    value = np.asarray(value, np.float32)
-    bits = _round_f32_to_bf16(value.view(np.uint32))
-    return Tensor(np.where(np.isnan(value), np.uint16(0x7fc0), bits), "bf16")
-
-
 def _result_dtype(*values, integer_multiply=False):
     types = {x.dtype for x in values if isinstance(x, Tensor)}
     if not types:
@@ -282,7 +274,7 @@ def _ordered(rules, target):
     return order
 
 
-def _host_math(function, raw, rules, *operands):
+def _host_math(function, raw, rules):
     config = (rules or {}).get("host_math")
     if not isinstance(config, Mapping) or not {"binding_path", "build_dir"} <= config.keys():
         raise ValueError(f"{function} requires the merlin.runtime.host_math binding_path/build_dir and shared policy")
@@ -309,10 +301,10 @@ def _host_math(function, raw, rules, *operands):
     # therefore stop with their exact names rather than reaching any fallback.
     module.load_policy(policy, required=[function])
     engine = module.HostMath(build, policy_path=policy, required=[function])
-    inputs = np.broadcast_arrays(*(np.asarray(value, dtype=np.uint32) for value in (raw, *operands)))
-    result = np.empty(inputs[0].shape, np.uint32)
+    raw = np.asarray(raw, dtype=np.uint32)
+    result = np.empty(raw.shape, np.uint32)
     for index in np.ndindex(result.shape):
-        result[index] = engine.call_bits(function, *(int(value[index]) for value in inputs))
+        result[index] = engine.call_bits(function, int(raw[index]))
     return result.view(np.float32)
 
 
@@ -320,7 +312,7 @@ def _unary_math(function, value, rules):
     value = _tensor(value)
     if value.dtype not in {"f32", "bf16"}:
         raise ValueError("host transcendental requires F32 or BF16 input")
-    return _pack_guarded(_host_math(function, _numbers(value).view(np.uint32), rules), value.dtype, rules)
+    return _pack(_host_math(function, _numbers(value).view(np.uint32), rules), value.dtype)
 
 
 def _constructor(target, args, kwargs):
@@ -378,22 +370,20 @@ def _binary(target, args, kwargs, rules):
                   "eq": np.equal, "ne": np.not_equal, "lt": np.less,
                   "le": np.less_equal, "gt": np.greater, "ge": np.greater_equal}
     if op == "pow":
-        if type(args[1]) in (int, float) and args[1] == 2:
-            result = np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None)
-        else:
-            from ..families import source_family
-
-            row = source_family(target, rules.get("source_family"))
-            if (not row or not row.host_fallback or row.literals != (("exponent", args[1]),)
-                    or type(args[1]) not in (int, float) or dtype != "bf16"):
-                raise ValueError("host pow requires the source square exponent 2 or a guarded BF16 scalar-power row")
-            result = _host_math("powf", a.view(np.uint32), rules, b.view(np.uint32))
-    else:
-        if op == "div" and dtype not in {"f32", "bf16"}:
-            raise ValueError("integer true-division promotion is not qualified")
-        with np.errstate(all="ignore"):
-            result = operations[op](a, b)
-    return _pack_guarded(result, "bool" if op in {"eq", "ne", "lt", "le", "gt", "ge"} else dtype, rules)
+        if type(args[1]) not in (int, float) or args[1] != 2:
+            raise ValueError("host pow requires the source square exponent 2")
+        return _pack(np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None), dtype)
+    if op == "div" and dtype not in {"f32", "bf16"}:
+        raise ValueError("integer true-division promotion is not qualified")
+    with np.errstate(all="ignore"):
+        result = operations[op](a, b)
+    if op in {"eq", "ne", "lt", "le", "gt", "ge"}:
+        return _pack(result, "bool")
+    if dtype == "bf16" and "source_family" in rules:
+        result = np.asarray(result, np.float32)
+        bits = _round_f32_to_bf16(result.view(np.uint32))
+        return Tensor(np.where(np.isnan(result), np.uint16(0x7fc0), bits), "bf16")
+    return _pack(result, dtype)
 
 
 def _reduce(value, dims, keepdim, kind, rules, target, dtype=None, *, capture_order=None):
@@ -532,25 +522,17 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
         return _conv2d(target, args, kwargs, rules)
     if target in _MATH:
         _signature(args, kwargs, 1)
-        if target == "aten.sqrt.default" and rules.get("source_family") == "sqrt":
-            value = _tensor(args[0])
-            if value.dtype != "bf16":
-                raise ValueError("guarded VPU square-root fallback requires BF16")
-            with np.errstate(invalid="ignore"):
-                return _pack_guarded(np.sqrt(_numbers(value)), value.dtype, rules)
         if target == "aten.rsqrt.default" and _tensor(args[0]).dtype in {"f32", "bf16"}:
             # The wheel's kernel rounds twice: the IEEE square root, then its reciprocal.
             x = _numbers(_tensor(args[0]))
             if _tensor(args[0]).dtype == "f32" and (not np.isfinite(x).all() or (x < 0).any()):
                 raise ValueError("source f32 rsqrt is qualified for finite nonnegative inputs")
             with np.errstate(divide="ignore", invalid="ignore"):
-                return _pack_guarded(np.divide(np.float32(1), np.sqrt(x)), _tensor(args[0]).dtype, rules)
+                return _pack(np.divide(np.float32(1), np.sqrt(x)), _tensor(args[0]).dtype)
         return _unary_math(_MATH[target], args[0], rules)
     if target in _UNARY:
         _signature(args, kwargs, 1)
         value, op = _tensor(args[0]), _UNARY[target]
-        if op == "neg" and "source_family" in rules:
-            return _pack_guarded(np.negative(_numbers(value)), value.dtype, rules)
         if op in {"neg", "abs"} and value.dtype in {"f32", "bf16"}:
             sign = np.array(0x80000000 if value.dtype == "f32" else 0x8000, dtype=value.raw.dtype)
             return Tensor(value.raw ^ sign if op == "neg" else value.raw & ~sign, value.dtype)
@@ -1256,7 +1238,7 @@ def _composite(target, args, kwargs, rules):
             tanh = _host_math("tanhf", inner.view(np.uint32), rules)
             result = np.multiply(np.multiply(x, np.float32(0.5)), np.add(np.float32(1), tanh))
         else: raise ValueError("unknown GELU approximation")
-        return _pack_guarded(result, value.dtype, rules)
+        return _pack(result, value.dtype)
     if target in {"aten.softmax.int", "aten._softmax.default"}:
         _signature(args, kwargs, 2, 3, ("dtype",) if target == "aten.softmax.int" else ())
         value = _tensor(args[0]); dtype = value.dtype
