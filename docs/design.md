@@ -19,6 +19,8 @@ Merlin owns the target-neutral parts: capture, the semantic graph, partitioning,
 
 Atlas owns the device facts: the device families and their admission rules, the FP8 contract, tile sizes and memory capacities, the lowering of each admitted region, and every instruction word.
 
+The authored path declares the Atlas families in `python/atlas_mlir_native/families.py`, rows of plain data that the compiler, the VPU emitter, and the reference evaluator read. The older `_FAMILIES` in `compiler_interface.py` is built on `merlin.compiler.backend`, which the pinned Merlin no longer has, so it is not the live declaration.
+
 Atlas supplies the region plan today through a priority order and a selected fusion list. That grouping is temporary. Its replacement is declared implementation families with Merlin selecting the cover.
 
 ## Numerics

@@ -16,6 +16,7 @@ import subprocess
 
 import numpy as np
 
+from ..families import BINARY_KINDS, source_family
 from . import device
 from .evaluator import Tensor, _dtype
 
@@ -56,17 +57,8 @@ class _PenguinRtl:
     def __init__(self, numerics):
         self._numerics = numerics
 
-    def add(self, a, b):
-        return self._numerics.binary("add", a, b)
-
-    def sub(self, a, b):
-        return self._numerics.binary("sub", a, b)
-
-    def mul(self, a, b):
-        return self._numerics.binary("mul", a, b)
-
-    def maximum(self, a, b):
-        return self._numerics.binary("max", a, b)
+    def binary(self, name, a, b):
+        return self._numerics.binary(name, a, b)
 
     def unary(self, name, x):
         return self._numerics.unary(name, x)
@@ -159,9 +151,9 @@ def _pointwise(rtl, operation, operands):
     operands = np.broadcast_arrays(*operands)
     values = [_words(value) for value in operands]
     if operation in {"add", "sub", "mul"}:
-        result = getattr(rtl, operation)(*values)
+        result = rtl.binary(operation, *values)
     elif operation == "div":
-        result = rtl.mul(values[0], rtl.unary("rcp", values[1]))
+        result = rtl.binary("mul", values[0], rtl.unary("rcp", values[1]))
     elif operation == "rsqrt":
         _bounded(operands[0], positive=True)
         result = rtl.unary("rcp", rtl.unary("sqrt", values[0]))
@@ -171,6 +163,42 @@ def _pointwise(rtl, operation, operands):
     else:
         raise ValueError("unsupported placed-device pointwise sequence")
     return _normal_result(_bits(result))
+
+
+_TABLES = {"recip": "rcp"}
+
+
+def _guard(kind, bits):
+    """Each instruction kind's admitted operand domain, applied to every step operand."""
+    if kind == "exp":
+        return _bounded(bits, exponential=True)
+    if kind == "recip":
+        return _bounded(bits, positive=True)
+    return _bounded(bits)
+
+
+def _row_tables(sequence):
+    return tuple(dict.fromkeys(_TABLES.get(kind, kind) for _, kind, _ in sequence if kind not in BINARY_KINDS))
+
+
+def evaluate_sequence(rtl, sequence, inputs, *, guarded=True):
+    """A family row's steps (families.py) on penguin's rtl-math, from operand BF16 words to result words.
+
+    Every step operand passes its kind's guard and the result must be finite normal or signed zero.
+    Operands broadcast as numpy does. guarded=False skips both checks, for instruction-level tests
+    that compare every BF16 word with the device.
+    """
+    values = dict(zip(("x", "w"), inputs))
+    for result, kind, operands in sequence:
+        words = [np.asarray(operand, np.uint16) if isinstance(operand, int) else values[operand]
+                 for operand in operands]
+        words = [_words(value) for value in np.broadcast_arrays(*(_guard(kind, value) if guarded else value
+                                                                  for value in words))]
+        if kind in BINARY_KINDS:
+            values[result] = _bits(rtl.binary(kind, *words))
+        else:
+            values[result] = _bits(rtl.unary(_TABLES.get(kind, kind), words[0]))
+    return _normal_result(values["y"]) if guarded else values["y"]
 
 
 def _reduction_operand(bits, policy):
@@ -196,7 +224,7 @@ def _sum(rtl, bits, policy):
         partial = rtl.row_sum(_words(tile))
         if policy == NONNEGATIVE_REDUCTION_POLICY:
             _reduction_operand(_bits(partial), policy)
-        total = rtl.add(total, partial)
+        total = rtl.binary("add", total, partial)
         if policy == NONNEGATIVE_REDUCTION_POLICY:
             _reduction_operand(_bits(total), policy)
     return _bits(total)[..., 0]
@@ -379,24 +407,24 @@ def _softmax(target, args, kwargs, rules, *, masked):
         maxima.append(rtl.amax(tensor, -1))
     maximum = maxima[0]
     for partial in maxima[1:]:
-        maximum = rtl.maximum(maximum, partial)
+        maximum = rtl.binary("max", maximum, partial)
     exponentials, sums = [], []
     for tile, mask, width in zip(tiles, masks, widths, strict=True):
-        shifted = rtl.sub(tile, maximum)
+        shifted = rtl.binary("sub", tile, maximum)
         if span is not None:
             offsets = (_bits(shifted).astype(np.uint32) << 16).view(np.float32)
             if np.any(~np.isfinite(offsets)) or np.any((offsets < -span) | (offsets > 0)):
                 raise ValueError(f"{domain} softmax instruction subtraction leaves [-{span},0]")
         exponential = rtl.unary("exp", shifted)
         if masked or width < 32:
-            exponential = rtl.mul(exponential, mask)
+            exponential = rtl.binary("mul", exponential, mask)
         exponentials.append(exponential)
         sums.append(rtl.row_sum(exponential))
     denominator = sums[0]
     for partial in sums[1:]:
-        denominator = rtl.add(denominator, partial)
+        denominator = rtl.binary("add", denominator, partial)
     reciprocal = rtl.unary("rcp", denominator)
-    result = np.concatenate([_bits(rtl.mul(value, reciprocal)) for value in exponentials], axis=-1)[..., :count]
+    result = np.concatenate([_bits(rtl.binary("mul", value, reciprocal)) for value in exponentials], axis=-1)[..., :count]
     return _pack(result, dtype)
 
 
@@ -451,20 +479,26 @@ def call(target, args, kwargs, rules):
         raise ValueError(f"{routes[0]} route declares no semantics for {target}")
     if target in _REDUCTIONS:
         return _reduce(target, args, kwargs, rules)
+    row = source_family(target)
     if target in _BINARY:
         operation = _BINARY[target]
         _signature(args, kwargs, 2, allowed=("alpha",) if operation in {"add", "sub"} else ("rounding_mode",) if operation == "div" else ())
         if kwargs.get("alpha", 1) != 1 or kwargs.get("rounding_mode") is not None:
             raise ValueError("placed-device scalar modifier is unqualified")
+        operands = [_operand(value) for value in args]
+        if row is not None:
+            return _pack(evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row.sequence, operands),
+                         _dtype_of(args))
         rtl = _rtl(rules, ("rcp",) if operation == "div" else ())
-        return _pack(_pointwise(rtl, operation, [_operand(value) for value in args]), _dtype_of(args))
+        return _pack(_pointwise(rtl, operation, operands), _dtype_of(args))
     operation = "square" if target == "aten.pow.Tensor_Scalar" else _UNARY[target]
     _signature(args, kwargs, 2 if target == "aten.pow.Tensor_Scalar" else 1)
     if target == "aten.pow.Tensor_Scalar" and (isinstance(args[1], bool) or args[1] != 2):
         raise ValueError("placed-device power requires source square exponent 2")
     value, dtype = args[0], _dtype_of([args[0]])
-    tables = {"rsqrt": ("sqrt", "rcp"), "sqrt": ("sqrt",), "reciprocal": ("rcp",),
-              "exp": ("exp",), "relu": ("relu",), "silu": ("exp", "rcp")}.get(operation, ())
+    tables = _row_tables(row.sequence) if row is not None else {
+        "rsqrt": ("sqrt", "rcp"), "sqrt": ("sqrt",), "reciprocal": ("rcp",), "exp": ("exp",), "relu": ("relu",)
+    }.get(operation, ())
     rtl = _rtl(rules, tables)
     if operation in {"neg", "abs"}:
         mask = 0x8000 if dtype == "bf16" else 0x80000000
@@ -476,11 +510,8 @@ def call(target, args, kwargs, rules):
     elif operation in {"exp", "relu"}:
         _bounded(bits, exponential=operation == "exp")
         result = _bits(rtl.unary(operation, _words(bits)))
-    elif operation == "silu":
-        _bounded(bits)  # sigmoid route's normal input floor, 2**-63
-        exponential = _bits(rtl.unary("exp", _words(_bounded(bits ^ np.uint16(0x8000), exponential=True))))
-        denominator = _pointwise(rtl, "add", [np.asarray(0x3f80, np.uint16), exponential])
-        result = _pointwise(rtl, "div", [bits, denominator])
+    elif row is not None:
+        result = evaluate_sequence(rtl, row.sequence, [bits])
     else:
         result = _pointwise(rtl, operation, [bits])
     return _pack(result, dtype)
