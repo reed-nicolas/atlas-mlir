@@ -605,17 +605,29 @@ def _quantize_phase(entry, quantizer, writes):
 
 
 def _device_quantize_phase(design, geometry, binaries, op, out, tiles, entry, writes):
-    fixed, _ = _quantizer_contract(op)
-    plan = authored_quantize.QuantizerImage(prod(op.input.type.get_shape()), fixed, geometry.input_base)
-    key = ("quantizer", plan)
-    if key not in tiles:
-        index = len(tiles)
-        image, ports = authored_quantize.compile_image(plan, design, geometry, binaries, out / f"quantizer-{index}")
-        tiles[key] = index, image, ports, True, None
-    index, _, ports, _, _ = tiles[key]
+    _quantizer_contract(op)
+    plan = authored_quantize.plan_for(op, _literals(op), geometry.input_base)
+    batches = plan.batches()
     outputs = [writes.index(result) for result in op.results]
-    return authored_quantize.source(plan, index, entry, outputs), [index], sum(
-        p["bytes"] for group in ports for p in group)
+    helpers, launches, dispatches = {}, [], []
+    start = 0
+    for batch in batches:
+        key = ("quantizer", batch)
+        if key not in tiles:
+            index = len(tiles)
+            image, ports = authored_quantize.compile_image(batch, design, geometry, binaries, out / f"quantizer-{index}")
+            tiles[key] = index, image, ports, True, None
+        index, _, _, _, _ = tiles[key]
+        helper = f"{entry}_batch_{index}"
+        helpers[helper] = authored_quantize.source(batch, index, helper, outputs)
+        dispatches.append((helper, start))
+        launches.append(dict(image=index, groups=batch.groups, **batch.traffic()))
+        start += batch.groups
+    if len(batches) == 1:
+        source = authored_quantize.source(plan, launches[0]["image"], entry, outputs)
+    else:
+        source = authored_quantize.batch_source(plan, entry, outputs, helpers, dispatches)
+    return source, launches
 
 
 def _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
@@ -684,10 +696,15 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         elif step.target == "device" and row is not None and isinstance(ops[0], QuantizeActOp):
             if len(ops) != 1 or reads != list(ops[0].operands) or set(writes) != set(ops[0].results):
                 raise ValueError("activation quantizer must publish its source operand and both results")
-            source, launches, dma_bytes = _device_quantize_phase(design, geometry, binaries, ops[0], out.parent / "oot",
-                                                       tiles, entry, writes)
+            source, quantizer_launches = _device_quantize_phase(design, geometry, binaries, ops[0], out.parent / "oot",
+                                                      tiles, entry, writes)
+            launches = [batch["image"] for batch in quantizer_launches]
             sources.append(source)
-            calls[index].update(family=row.name, launches_per_invocation=len(launches), dma_bytes_per_invocation=dma_bytes,
+            finite = sum(batch["load_bytes"] + batch["store_bytes"] for batch in quantizer_launches)
+            extra = sum(batch["groups"] * batch["exceptional_group_load_bytes"] for batch in quantizer_launches)
+            calls[index].update(family=row.name, launches_per_invocation=len(launches),
+                                dma_bytes_per_invocation=finite, dma_max_bytes_per_invocation=finite + extra,
+                                quantizer_launches=quantizer_launches,
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
                                 reference_sites=[ops[0].attributes["m2m.fx_node"].data])
             entries.append((entry, None))
