@@ -1,4 +1,4 @@
-"""Family rows evaluate on penguin's rtl-math with the same bits as the per-target code they replace."""
+"""Family rows: well-formed sequences, row-first dispatch in placed_device, and device-placed source sites."""
 import numpy as np
 import pytest
 
@@ -22,25 +22,6 @@ def test_rows_are_well_formed():
             check_sequence(bad)
 
 
-def legacy_silu(rtl, bits):
-    """placed_device's SiLU before the family table: sign flip, exp, add one, then divide."""
-    placed._bounded(bits)
-    exponential = placed._bits(rtl.unary("exp", placed._words(placed._bounded(bits ^ np.uint16(0x8000),
-                                                                                 exponential=True))))
-    denominator = placed._pointwise(rtl, "add", [np.asarray(0x3f80, np.uint16), exponential])
-    return placed._pointwise(rtl, "div", [bits, denominator])
-
-
-def test_silu_row_equals_the_legacy_sequence_on_every_admitted_word(rtl, admitted):
-    words = np.arange(65536, dtype=np.uint32).astype(np.uint16)
-    legacy_words = admitted(lambda w: legacy_silu(rtl, w), words)
-    row_words = admitted(lambda w: placed.evaluate_sequence(rtl, ROWS["silu"].sequence, [w]), words)
-    np.testing.assert_array_equal(row_words, legacy_words)
-    assert legacy_words.size == 17412  # guarded SiLU domain: |x| zero or in [2**-63, 32]
-    np.testing.assert_array_equal(placed.evaluate_sequence(rtl, ROWS["silu"].sequence, [legacy_words]),
-                                  legacy_silu(rtl, legacy_words))
-
-
 def test_output_is_the_last_steps_result(rtl):
     words = np.asarray([0x3f80, 0xc000, 0x4120, 0x0000], np.uint16)
     sigmoid = placed.evaluate_sequence(rtl, SIGMOID_STEPS, [words])
@@ -50,7 +31,7 @@ def test_output_is_the_last_steps_result(rtl):
                                   sigmoid)
 
 
-def test_row_targets_have_no_legacy_branch():
+def test_row_targets_leave_the_per_target_maps():
     sources = {row.source for row in FAMILIES if row.source}
     assert not sources & (placed._BINARY.keys() | placed._UNARY.keys())
     assert all(placed.handles(source) for source in sources)
@@ -78,7 +59,6 @@ def test_call_routes_row_targets_through_their_rows(rtl, penguin_rules):
         expected = placed.evaluate_sequence(rtl, sequence, [arg.raw for arg in args])
         np.testing.assert_array_equal(result.raw, expected)
         assert result.dtype == "bf16"
-    np.testing.assert_array_equal(placed.call("aten.silu.default", [x], {}, penguin_rules).raw, legacy_silu(rtl, x.raw))
 
 
 def test_device_sites_take_their_row_and_check_its_source(penguin_rules):

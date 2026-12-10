@@ -23,7 +23,7 @@ from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import arity, family, source_family
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
-from .mixed_authored import _literals
+from .mixed_authored import _literals, vpu_match
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QuantizeActOp
 from .tile_abi import TileABI
@@ -551,7 +551,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
-            if reads != list(ops[0].inputs):
+            if reads != list(vpu_match(ops[0])[1][0].inputs):
                 raise ValueError("a VPU phase differs from its source operand order")
             source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0], out.parent / "oot",
                                                      tiles, entry)

@@ -8,16 +8,17 @@ counted. A finite one must be within the row's (ulp, absolute) bound, and one th
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, arity
+from atlas_mlir_native.families import FAMILIES, SIGMOID_STEPS, arity
 from atlas_mlir_native.reference_eval import host
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
 PLACED = [row for row in FAMILIES if row.lowered]
-MUTATIONS = {"relu": (("y", "add", ("x", 0)),), "add": (("y", "sub", ("x", "w")),), "mul": (("y", "add", ("x", "w")),)}
+MUTATIONS = {"relu": (("y", "add", ("x", 0)),), "add": (("y", "sub", ("x", "w")),), "mul": (("y", "add", ("x", "w")),),
+             "silu": (*SIGMOID_STEPS, ("y", "mul", ("s", "s")))}
 # Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
-ADMITTED = {"relu": 32260, "add": 414884, "mul": 414884}
-DIFFER = {"relu": 1, "add": 41322, "mul": 0}  # words whose device and host bits differ
+ADMITTED = {"relu": 32260, "add": 414884, "mul": 414884, "silu": 17412}
+DIFFER = {"relu": 1, "add": 41322, "mul": 0, "silu": 1405}  # words whose device and host bits differ
 
 
 def ordered(bits):
