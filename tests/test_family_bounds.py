@@ -16,15 +16,17 @@ from atlas_mlir_native.reference_eval.evaluator import Tensor
 PLACED = [row for row in FAMILIES if row.lowered]
 MUTATIONS = {"relu": (("y", "add", ("x", 0)),), "add": (("y", "sub", ("x", "w")),), "sub": (("y", "add", ("x", "w")),), "min": (("y", "max", ("x", "w")),), "max": (("y", "min", ("x", "w")),), "mul": (("y", "add", ("x", "w")),),
              "silu": (*SIGMOID_STEPS, ("y", "mul", ("s", "s"))),
+             "sigmoid": (("n", "mul", ("x", ONE)), *SIGMOID_STEPS[1:]),
              "gelu_tanh": tuple(("i", "add", ("x", 0)) if step[0] == "i" else step
                                 for step in {row.name: row for row in FAMILIES}["gelu_tanh"].sequence)}
 # Rows whose host route needs the deploy's host math supplier: the sweep compares with the float64 source formula,
 # rounded to nearest-even BF16, within the given ulp, and lanes/scaffold receipts/gelu-candidates-bits.txt records the
-# host-route sweep behind `bound`.
-EXACT = {"gelu_tanh": (54, lambda x: 0.5 * x * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x ** 3))))}
+# host-route sweep behind `bound` (receipts/sigmoid-sweep.txt for sigmoid).
+EXACT = {"sigmoid": (2, lambda x: 1 / (1 + np.exp(-x))),
+         "gelu_tanh": (54, lambda x: 0.5 * x * (1 + np.tanh(np.sqrt(2 / np.pi) * (x + 0.044715 * x ** 3))))}
 # Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
-ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "max": 414884, "mul": 414884, "silu": 17412, "gelu_tanh": 5702}
-DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "max": 3, "mul": 0, "silu": 1405, "gelu_tanh": 1446}  # words whose device and host bits differ
+ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "max": 414884, "mul": 414884, "silu": 17412, "gelu_tanh": 5702, "sigmoid": 17412}
+DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "max": 3, "mul": 0, "silu": 1405, "gelu_tanh": 1446, "sigmoid": 1201}  # words whose device and host bits differ
 
 
 def ordered(bits):
