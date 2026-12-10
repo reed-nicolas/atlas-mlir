@@ -156,12 +156,13 @@ class LinalgSource:
             self.inputs, self.fixture = inputs, tuple(fixture)
         names = {value: key for key, value in self.slots.items()}
         self.commands, self.nodes, self.intrinsics = [], {}, {}
-        covered = {inner for op in block.ops for inner in self.covers(op)}
+        covering = {op: tuple(self.covers(op)) for op in block.ops}
+        covered = {inner for inners in covering.values() for inner in inners}
         for index, op in enumerate(block.ops):
             key = f"op{index}"
             if op in covered:
                 continue
-            reads = [names[v] for v in op.operands if v.owner not in covered]
+            reads = [names[v] for inner in (*covering[op], op) for v in inner.operands if v.owner not in covered]
             # Linalg regions can capture a tensor used by a nested extract.
             reads.extend(dict.fromkeys(names[v] for inner in op.walk() if inner is not op
                                        for v in inner.operands if v in names and names[v] not in reads))
@@ -179,7 +180,7 @@ class LinalgSource:
                                             implementation or op.name, reads, writes, intrinsic=bool(implementation)))
 
     def covers(self, op):
-        """Ops whose only use is inside this op's own command, which therefore get no command of their own."""
+        """Earlier ops whose only use is inside this op's own command, which get no command of their own."""
         return ()
 
     def implementation(self, op, decls):

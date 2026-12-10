@@ -1,10 +1,15 @@
-"""Every placed VPU row against the host route, bit for bit.
+"""Placed VPU rows against the host route or the pinned chip profile.
 
 Unary rows run every admitted BF16 word. Binary rows run the admitted pairs of 1,048,576 seeded word pairs, of every word
 with +0.0 and -0.0 on either side, and of every word with its negation. Every word whose device and host bits differ is
 counted. A finite one must be within the row's (ulp, absolute) bound, and one that differs only at zero (a signed zero,
 0 ulp) must be a word the row declares.
+
+Chip-exact digests come from atlas-torchao eea3fae with pi0-quant 8bc0f6a, smolVLA-quant 3373632, and torch 2.10.0+cpu.
+Run tools/vpu_chip_digests.py with that checkout to regenerate them.
 """
+from hashlib import sha256
+
 import numpy as np
 import pytest
 
@@ -14,7 +19,16 @@ from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
 PLACED = [row for row in FAMILIES if row.lowered]
-MUTATIONS = {"relu": (("y", "add", ("x", 0)),), "add": (("y", "sub", ("x", "w")),), "mul": (("y", "add", ("x", "w")),)}
+BOUNDED = [row for row in PLACED if row.bound]
+CHIP_SHA256 = {
+    "silu": "0243686f28718512cfe22cf01367ce36a4a3f80b81cd339be29467e9b4e98e9d",
+}
+CHIP_ADMITTED = {"silu": 64773}
+MUTATIONS = {
+    "relu": (("y", "add", ("x", 0)),),
+    "add": (("y", "sub", ("x", "w")),),
+    "mul": (("y", "add", ("x", "w")),),
+}
 # Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
 ADMITTED = {"relu": 32260, "add": 414884, "mul": 414884}
 DIFFER = {"relu": 1, "add": 41322, "mul": 0}  # words whose device and host bits differ
@@ -59,7 +73,7 @@ def within(row, found):
         and found["zeros"] == set(row.declared)
 
 
-@pytest.mark.parametrize("row", PLACED, ids=lambda row: row.name)
+@pytest.mark.parametrize("row", BOUNDED, ids=lambda row: row.name)
 def test_row_differs_from_the_host_route_only_within_its_bound_and_declared_words(rtl, admitted, row):
     count, found = sweep(rtl, admitted, row, row.sequence)
     assert count == ADMITTED[row.name] > 0
@@ -67,10 +81,33 @@ def test_row_differs_from_the_host_route_only_within_its_bound_and_declared_word
     assert within(row, found), found
 
 
-@pytest.mark.parametrize("row", PLACED, ids=lambda row: row.name)
+@pytest.mark.parametrize("row", BOUNDED, ids=lambda row: row.name)
 def test_seeded_mutation_fails_the_sweep(rtl, admitted, row):
     assert not within(row, sweep(rtl, admitted, row, MUTATIONS[row.name])[1])
 
 
-def test_every_placed_row_has_a_bound_and_a_mutation():
-    assert all(len(row.bound) == 2 and row.name in MUTATIONS and row.name in DIFFER for row in FAMILIES if row.lowered)
+@pytest.mark.parametrize("row", PLACED, ids=lambda row: row.name)
+def test_every_placed_row_has_a_host_bound_or_chip_digest(rtl, penguin_rules, row):
+    if row.bound:
+        assert len(row.bound) == 2 and row.name in MUTATIONS and row.name in DIFFER
+        assert row.name not in CHIP_SHA256
+        return
+
+    assert arity(row.sequence) == 1
+    words = np.arange(65536, dtype=np.uint32).astype(np.uint16)
+    result = placed.evaluate_sequence(rtl, row.sequence, [words], guarded=False)
+    assert sha256(result.astype("<u2").tobytes()).hexdigest() == CHIP_SHA256[row.name]
+
+    kwargs = {name: value for name, value in row.kwargs}
+    finite = (words & 0x7fff) < 0x7f80
+    magnitude = result & 0x7fff
+    admitted = finite & ((magnitude == 0) | ((magnitude >= 0x80) & (magnitude < 0x7f80)))
+    assert np.count_nonzero(admitted) == CHIP_ADMITTED[row.name]
+    guarded = placed.call(row.source, [Tensor(words[admitted], "bf16")], kwargs, penguin_rules)
+    np.testing.assert_array_equal(guarded.raw, result[admitted])
+    for word in words[finite & ~admitted]:
+        with pytest.raises(ValueError, match="result leaves the finite normal/signed-zero domain"):
+            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+    for word in (0x7f80, 0xff80, 0x7fc0, 0xff81):
+        with pytest.raises(ValueError, match="requires finite BF16 inputs"):
+            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)

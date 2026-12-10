@@ -114,11 +114,14 @@ def _dtype_of(values):
     return "f32" if "f32" in types else "bf16"
 
 
+EXP_UNFLOORED_LIMIT = 0x4200
+
+
 def _domain(bits, *, positive=False, exponential=False):
     """Which BF16 operand words the placed-device guard admits."""
     magnitude = bits & 0x7fff
     valid = ((magnitude == 0) | ((magnitude >= (0x80 if exponential else 0x2000)) &
-                               (magnitude <= (0x4200 if exponential else 0x5f00))))
+                               (magnitude <= (EXP_UNFLOORED_LIMIT if exponential else 0x5f00))))
     if positive:
         valid &= (bits < 0x8000) & (magnitude != 0)
     return valid
@@ -175,7 +178,6 @@ _TABLES = {"recip": "rcp"}
 
 
 def _guard(kind, bits):
-    """Each instruction kind's admitted operand domain, applied to every step operand."""
     if kind == "exp":
         return _bounded(bits, exponential=True)
     if kind == "recip":
@@ -193,16 +195,16 @@ _ADMITTED_TABLES = frozenset({"rcp", "sqrt", "exp", *(name for row in FAMILIES f
 def evaluate_sequence(rtl, sequence, inputs, *, guarded=True):
     """A family row's steps (families.py) on penguin's rtl-math, from operand BF16 words to result words.
 
-    Every step operand passes its kind's guard and the result must be finite normal or signed zero.
-    Operands broadcast as numpy does. guarded=False skips both checks, for instruction-level tests
-    that compare every BF16 word with the device.
+    Operands broadcast as NumPy does. When guarded, check the domain of each instruction's operands
+    and require a finite normal or signed-zero result.
     """
     values = dict(zip(("x", "w"), inputs))
     for result, kind, operands in sequence:
         words = [np.asarray(operand, np.uint16) if isinstance(operand, int) else values[operand]
                  for operand in operands]
-        words = [_words(value) for value in np.broadcast_arrays(*(_guard(kind, value) if guarded else value
-                                                                  for value in words))]
+        if guarded:
+            words = [_guard(kind, value) for value in words]
+        words = [_words(value) for value in np.broadcast_arrays(*words)]
         if kind in BINARY_KINDS:
             values[result] = _bits(rtl.binary(kind, *words))
         else:
@@ -496,7 +498,14 @@ def call(target, args, kwargs, rules):
         if any(value != admitted[name] for name, value in kwargs.items()):
             raise ValueError("placed-device scalar modifier is unqualified")
         operands = [_operand(value) for value in args]
-        return _pack(evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row.sequence, operands), _dtype_of(args))
+        chip_exact = bool(row.lowered and not row.bound)
+        if chip_exact and any(np.any((bits & 0x7fff) >= 0x7f80) for bits in operands):
+            raise ValueError("chip-exact row requires finite BF16 inputs")
+        rtl = _rtl(rules, _row_tables(row.sequence))
+        result = evaluate_sequence(rtl, row.sequence, operands, guarded=not chip_exact)
+        if chip_exact:
+            _normal_result(result)
+        return _pack(result, _dtype_of(args))
     if target in _BINARY:
         operation = _BINARY[target]
         _signature(args, kwargs, 2, allowed=("alpha",) if operation in {"add", "sub"} else ("rounding_mode",) if operation == "div" else ())

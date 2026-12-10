@@ -72,3 +72,48 @@ def module(body, aten, operands):
 def test_vpu_row_matches_a_standalone_tagged_generic(body, aten, operands, expected):
     generic, = [op for op in parse_module(module(body, aten, operands)).walk() if op.name == "linalg.generic"]
     assert getattr(vpu_row(generic), "name", None) == expected
+
+
+def silu_chain(aten, last="arith.truncf"):
+    """model2MLIR's BF16 SiLU: widen, x / (1 + exp(-x)) in f32, then narrow, all tagged with one site."""
+    F = "tensor<2x3xf32>"
+    tag = f'{{prov.original_sites = ["silu"], prov.aten = "{aten}"}}'
+    maps = f"indexing_maps = [{MAP}, {MAP}], iterator_types = [#linalg.iterator_type<parallel>, #linalg.iterator_type<parallel>], operandSegmentSizes = array<i32: 1, 1>"
+    return f"""
+"builtin.module"() ({{
+  "func.func"() <{{function_type = ({T}) -> {T}, sym_name = "forward"}}> ({{
+  ^bb0(%0: {T}):
+    %e1 = "tensor.empty"() : () -> {F}
+    %w = "linalg.generic"(%0, %e1) <{{{maps}}}> ({{
+    ^bb0(%a: bf16, %o: f32):
+      %r = "arith.extf"(%a) : (bf16) -> f32
+      "linalg.yield"(%r) : (f32) -> ()
+    }}) {tag} : ({T}, {F}) -> {F}
+    %e2 = "tensor.empty"() : () -> {F}
+    %s = "linalg.generic"(%w, %e2) <{{{maps}}}> ({{
+    ^bb0(%a: f32, %o: f32):
+      %one = "arith.constant"() <{{value = 1.000000e+00 : f32}}> : () -> f32
+      %n = "arith.negf"(%a) <{{fastmath = #arith.fastmath<none>}}> : (f32) -> f32
+      %x = "math.exp"(%n) <{{fastmath = #arith.fastmath<none>}}> : (f32) -> f32
+      %d = "arith.addf"(%one, %x) <{{fastmath = #arith.fastmath<none>}}> : (f32, f32) -> f32
+      %r = "arith.divf"(%a, %d) <{{fastmath = #arith.fastmath<none>}}> : (f32, f32) -> f32
+      "linalg.yield"(%r) : (f32) -> ()
+    }}) {tag} : ({F}, {F}) -> {F}
+    %e3 = "tensor.empty"() : () -> {T}
+    %g = "linalg.generic"(%s, %e3) <{{{maps}}}> ({{
+    ^bb0(%a: f32, %o: bf16):
+      %r = "{last}"(%a) : (f32) -> bf16
+      "linalg.yield"(%r) : (bf16) -> ()
+    }}) {tag} : ({F}, {T}) -> {T}
+    "func.return"(%g) : ({T}) -> ()
+  }}) : () -> ()
+}}) : () -> ()
+"""
+
+
+@pytest.mark.parametrize("aten, expected", [("aten.silu.default", "silu"), ("aten.sigmoid.default", None)])
+def test_vpu_row_matches_a_tagged_chain_from_its_last_stage(aten, expected):
+    module_ = parse_module(silu_chain(aten))
+    first, middle, last = [op for op in module_.walk() if op.name == "linalg.generic"]
+    assert getattr(vpu_row(last), "name", None) == expected
+    assert vpu_row(first) is None and vpu_row(middle) is None
