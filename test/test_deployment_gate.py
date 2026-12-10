@@ -246,9 +246,8 @@ class SignOffsetTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             bundle = Path(name)
             row = dict(index=0, address=0x80000010, bytes=8, type=dict(dtype='bf16', shape=[4]))
-            (bundle / 'manifest.json').write_text(json.dumps(dict(deployment=dict(
-                window=dict(address=0x80000000), inputs=[row]))))
+            deployment = dict(window=dict(address=0x80000000), inputs=[row])
             (bundle / 'window.bin').write_bytes(b'\x01' * 16 + b'\0\0\0\0\x7a\x3e\0\0')
-            self.assertEqual(_sign_offset(bundle), 5)
+            self.assertEqual(_sign_offset(bundle, deployment, row), 5)
             (bundle / 'window.bin').write_bytes(b'\x01' * 16 + b'\0' * 8)
-            self.assertIsNone(_sign_offset(bundle))
+            self.assertIsNone(_sign_offset(bundle, deployment, row))
