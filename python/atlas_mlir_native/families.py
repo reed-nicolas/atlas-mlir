@@ -85,6 +85,8 @@ FAMILIES = (
            lowered=(("math.rsqrt", "linalg.yield"),), host_fallback=True),
     Family("exp", source="aten.exp.default", sequence=(("y", "exp", ("x",)),),
            lowered=(("math.exp", "linalg.yield"),), host_fallback=True),
+    Family("neg", source="aten.neg.default", sequence=(("y", "sub", (0, "x")),),
+           lowered=(("arith.negf", "linalg.yield"),), host_fallback=True),
     Family("pow2", source="aten.pow.Tensor_Scalar", literals=(("exponent", 2),),
            sequence=(("y", "square", ("x",)),),
            lowered=(("arith.mulf", "linalg.yield"),), host_fallback=True),

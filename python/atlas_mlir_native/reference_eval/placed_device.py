@@ -24,7 +24,7 @@ REDUCTION_POLICY = "bf16-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 NONNEGATIVE_REDUCTION_POLICY = "bf16-nonnegative-normal-adjacent-fp32-tree-rne-seeded-tile-sum-ltr-chop-v1"
 _BINARY = {"aten.add.Scalar": "add", "aten.sub.Scalar": "sub", "aten.mul.Scalar": "mul",
            "aten.div.Tensor": "div", "aten.div.Scalar": "div"}
-_UNARY = {f"aten.{op}.default": op for op in ("square", "neg", "abs")}
+_UNARY = {"aten.square.default": "square", "aten.abs.default": "abs"}
 _EXACT_FLOAT = {f"aten.{op}.{overload}": op for op in ("add", "sub") for overload in ("Tensor", "Scalar")}
 _SOFTMAX = {"aten.softmax.int", "aten._softmax.default"}
 # Row-softmax policies, score domains, and the mask encoding implemented here, named as
@@ -508,6 +508,14 @@ def call(target, args, kwargs, rules):
         raise ValueError(f"{routes[0]} route declares no semantics for {target}")
     if target in _REDUCTIONS:
         return _reduce(target, args, kwargs, rules)
+    if target in {"aten.neg.default", "aten.abs.default"} and "source_family" not in rules:
+        _signature(args, kwargs, 1)
+        value = args[0]
+        dtype = _dtype_of([value])
+        mask = 0x8000 if dtype == "bf16" else 0x80000000
+        if target == "aten.neg.default":
+            return Tensor(value.raw ^ np.array(mask, value.raw.dtype), dtype)
+        return Tensor(value.raw & np.array(mask - 1, value.raw.dtype), dtype)
     row = source_family(target, rules.get("source_family"))
     if row is not None and (not row.literals or "source_family" in rules):
         count = arity(row.sequence)
@@ -542,10 +550,6 @@ def call(target, args, kwargs, rules):
     value, dtype = args[0], _dtype_of([args[0]])
     tables = {"rsqrt": ("sqrt", "rcp"), "sqrt": ("sqrt",), "reciprocal": ("rcp",)}.get(operation, ())
     rtl = _rtl(rules, tables)
-    if operation in {"neg", "abs"}:
-        mask = 0x8000 if dtype == "bf16" else 0x80000000
-        return Tensor(value.raw ^ np.array(mask, value.raw.dtype) if operation == "neg" else
-                      value.raw & np.array(mask - 1, value.raw.dtype), dtype)
     bits = _operand(value)
     if operation == "square":
         result = _pointwise(rtl, "mul", [bits, bits])
