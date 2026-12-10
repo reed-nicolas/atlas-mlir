@@ -74,6 +74,8 @@ FAMILIES = (
            lowered=(("arith.maximumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x0000, 0x8000), 0x8000, 0x0000),)),  # IEEE +0.0 on penguin and atlas-torchao --modes chip
     Family("sigmoid", source="aten.sigmoid.default", sequence=SIGMOID_STEPS, lowered=SIGMOID_LOWERED),
+    Family("tanh", source="aten.tanh.default", sequence=(("y", "tanh", ("x",)),),
+           lowered=(("math.tanh", "linalg.yield"),), host_fallback=True),
     Family("exp", source="aten.exp.default", sequence=(("y", "exp", ("x",)),),
            lowered=(("math.exp", "linalg.yield"),), host_fallback=True),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
