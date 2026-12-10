@@ -41,6 +41,7 @@ def main():
     outputs = {
         "tanh": router.vpu.tanh(x),
         "sqrt": router.vpu.sqrt(x),
+        "reciprocal": router.vpu.rcp(x),
         "exp": router.vpu.exp(x),
         "gelu_none": chip_coverage._gelu(router, None, "gelu", (x,), {"approximate": "none"}),
         "silu": chip_coverage._silu(router, None, "silu", (x,), {}),

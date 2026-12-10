@@ -78,6 +78,8 @@ FAMILIES = (
            lowered=(("math.tanh", "linalg.yield"),), host_fallback=True),
     Family("sqrt", source="aten.sqrt.default", sequence=(("y", "sqrt", ("x",)),),
            lowered=(("math.sqrt", "linalg.yield"),), host_fallback=True),
+    Family("reciprocal", source="aten.reciprocal.default", sequence=(("y", "recip", ("x",)),),
+           lowered=(("arith.constant", "arith.divf", "linalg.yield"),), host_fallback=True),
     Family("exp", source="aten.exp.default", sequence=(("y", "exp", ("x",)),),
            lowered=(("math.exp", "linalg.yield"),), host_fallback=True),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),

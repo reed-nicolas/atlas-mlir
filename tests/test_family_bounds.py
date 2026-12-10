@@ -23,6 +23,7 @@ BOUNDED = [row for row in PLACED if row.bound]
 CHIP_SHA256 = {
     "tanh": "b3aa936ac8b5591f3cf38ded8b7d383b9c6729a3ab304d0b53f029af55accbc6",
     "sqrt": "7bd5222d1e3af2b82b6a5fc56c3c763fc8d1aa231bd8104790368c663148eed9",
+    "reciprocal": "c61286dc1754fcd6be2cb578042df5162395050ae300f064206863060e2c0109",
     "exp": "2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c",
     "gelu_none": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
     "gelu_tanh": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
@@ -32,6 +33,7 @@ CHIP_SHA256 = {
 CHIP_ADMITTED = {
     "tanh": 65280,
     "sqrt": 65280,
+    "reciprocal": 64518,
     "exp": 49515,
     "gelu_none": 64774,
     "gelu_tanh": 64774,
