@@ -65,10 +65,10 @@ def _source_identity(rtl: Path, arithmetic: Path) -> dict:
     if hashes != expected_hashes:
         raise ValueError("selected VSQRT source bytes changed")
     penguin = assembler.penguin_table()
-    revision_isa = subprocess.check_output(
+    penguin_revision = subprocess.check_output(
         ["git", "-C", penguin.root, "rev-parse", "HEAD"], text=True).strip()
     return {"rtl_revision": revision, "arithmetic_gitlink": gitlink[1],
-            "source_sha256": hashes, "penguin_revision": revision_isa,
+            "source_sha256": hashes, "penguin_revision": penguin_revision,
             "penguin_isa_sha256": penguin.table_sha256,
             "arithmetic_checkout_note": "source bytes match recorded selected dependency mirror; its Git metadata is broken"}
 
