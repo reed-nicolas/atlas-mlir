@@ -1,8 +1,8 @@
 """The Atlas op families as plain data.
 
 A VPU row's `sequence` is SSA steps `(result, kind, operands)`. An operand is "x", "w", an earlier
-result, or the raw word of a BF16 constant. The last step's result is the output. `kwargs` holds the
-source keyword arguments a row admits, each with its only admitted value. A row with `lowered` (one tuple of body
+result, or the raw word of a BF16 constant. The last step's result is the output. `kwargs` holds each
+admitted source keyword as (name, required value, source default). A row with `lowered` (one tuple of body
 ops per linalg.generic its source op lowers to, in order) runs on the VPU where the placement rule in docs/design.md
 admits it. `bound` is the largest (ulp, absolute) difference from the host route that tests/test_family_bounds.py
 admits, and `declared` lists every `(input words, host word, device word)` whose bits differ at zero (a signed zero
@@ -27,8 +27,9 @@ class Family:
     declared: tuple = ()
 
 
-ONE = 0x3F80
+ONE, HALF = 0x3F80, 0x3F00
 EXP_FLOOR = 0xC300
+GELU_C1, GELU_C0 = 0x3D37, 0x3F4C
 
 SIGMOID_STEPS = (
     ("n", "sub", (0, "x")),
@@ -53,9 +54,9 @@ FAMILIES = (
     Family("relu", source="aten.relu.default", sequence=(("y", "relu", ("x",)),),
            lowered=(("arith.constant", "arith.cmpf", "arith.select", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip
-    Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "add", ("x", "w")),),
+    Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "add", ("x", "w")),),
            lowered=(("arith.addf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
-    Family("sub", source="aten.sub.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "sub", ("x", "w")),),
+    Family("sub", source="aten.sub.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "sub", ("x", "w")),),
            lowered=(("arith.subf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),),
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0)),
@@ -68,6 +69,15 @@ FAMILIES = (
     Family("sigmoid", source="aten.sigmoid.default", sequence=SIGMOID_STEPS, lowered=SIGMOID_LOWERED),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
            lowered=SIGMOID_LOWERED),
+    Family("gelu_tanh", source="aten.gelu.default", kwargs=(("approximate", "tanh", "none"),),
+           sequence=(("x2", "mul", ("x", "x")), ("x3", "mul", ("x2", "x")), ("cubic", "mul", ("x3", GELU_C1)),
+                     ("inner", "add", ("x", "cubic")), ("scaled", "mul", ("inner", GELU_C0)),
+                     ("t", "tanh", ("scaled",)), ("sum", "add", ("t", ONE)), ("gate", "mul", ("sum", HALF)),
+                     ("y", "mul", ("x", "gate"))),
+           lowered=(("arith.extf", "linalg.yield"),
+                    ("arith.constant",) * 4 + ("arith.mulf",) * 3
+                    + ("arith.addf", "arith.mulf", "math.tanh", "arith.addf", "arith.mulf", "arith.mulf", "linalg.yield"),
+                    ("arith.truncf", "linalg.yield"))),
 )
 
 BINARY_KINDS = ("add", "sub", "mul", "min", "max")

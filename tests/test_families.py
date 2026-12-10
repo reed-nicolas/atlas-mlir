@@ -97,10 +97,31 @@ def test_vpu_row_refuses_binary_body_with_different_dataflow(body, aten, operand
     assert vpu_row(generic) is None
 
 
-def silu_chain(aten, last="arith.truncf"):
-    """model2MLIR's BF16 SiLU: widen, x / (1 + exp(-x)) in f32, then narrow, all tagged with one site."""
+SILU_BODY = '''      %one = "arith.constant"() <{value = 1.000000e+00 : f32}> : () -> f32
+      %n = "arith.negf"(%a) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32
+      %x = "math.exp"(%n) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32
+      %d = "arith.addf"(%one, %x) <{fastmath = #arith.fastmath<none>}> : (f32, f32) -> f32
+      %r = "arith.divf"(%a, %d) <{fastmath = #arith.fastmath<none>}> : (f32, f32) -> f32'''
+
+
+GELU_TANH_BODY = '''      %c1 = "arith.constant"() <{value = 4.471500e-02 : f32}> : () -> f32
+      %c0 = "arith.constant"() <{value = 7.978846e-01 : f32}> : () -> f32
+      %one = "arith.constant"() <{value = 1.000000e+00 : f32}> : () -> f32
+      %half = "arith.constant"() <{value = 5.000000e-01 : f32}> : () -> f32
+      %x2 = "arith.mulf"(%a, %a) : (f32, f32) -> f32
+      %x3 = "arith.mulf"(%x2, %a) : (f32, f32) -> f32
+      %cubic = "arith.mulf"(%x3, %c1) : (f32, f32) -> f32
+      %inner = "arith.addf"(%a, %cubic) : (f32, f32) -> f32
+      %scaled = "arith.mulf"(%inner, %c0) : (f32, f32) -> f32
+      %t = "math.tanh"(%scaled) : (f32) -> f32
+      %sum = "arith.addf"(%t, %one) : (f32, f32) -> f32
+      %gate = "arith.mulf"(%sum, %half) : (f32, f32) -> f32
+      %r = "arith.mulf"(%a, %gate) : (f32, f32) -> f32'''
+
+
+def activation_chain(aten, body):
     F = "tensor<2x3xf32>"
-    tag = f'{{prov.original_sites = ["silu"], prov.aten = "{aten}"}}'
+    tag = f'{{prov.original_sites = ["activation"], prov.aten = "{aten}"}}'
     maps = f"indexing_maps = [{MAP}, {MAP}], iterator_types = [#linalg.iterator_type<parallel>, #linalg.iterator_type<parallel>], operandSegmentSizes = array<i32: 1, 1>"
     return f"""
 "builtin.module"() ({{
@@ -115,17 +136,13 @@ def silu_chain(aten, last="arith.truncf"):
     %e2 = "tensor.empty"() : () -> {F}
     %s = "linalg.generic"(%w, %e2) <{{{maps}}}> ({{
     ^bb0(%a: f32, %o: f32):
-      %one = "arith.constant"() <{{value = 1.000000e+00 : f32}}> : () -> f32
-      %n = "arith.negf"(%a) <{{fastmath = #arith.fastmath<none>}}> : (f32) -> f32
-      %x = "math.exp"(%n) <{{fastmath = #arith.fastmath<none>}}> : (f32) -> f32
-      %d = "arith.addf"(%one, %x) <{{fastmath = #arith.fastmath<none>}}> : (f32, f32) -> f32
-      %r = "arith.divf"(%a, %d) <{{fastmath = #arith.fastmath<none>}}> : (f32, f32) -> f32
+{body}
       "linalg.yield"(%r) : (f32) -> ()
     }}) {tag} : ({F}, {F}) -> {F}
     %e3 = "tensor.empty"() : () -> {T}
     %g = "linalg.generic"(%s, %e3) <{{{maps}}}> ({{
     ^bb0(%a: f32, %o: bf16):
-      %r = "{last}"(%a) : (f32) -> bf16
+      %r = "arith.truncf"(%a) : (f32) -> bf16
       "linalg.yield"(%r) : (bf16) -> ()
     }}) {tag} : ({F}, {T}) -> {T}
     "func.return"(%g) : ({T}) -> ()
@@ -134,13 +151,14 @@ def silu_chain(aten, last="arith.truncf"):
 """
 
 
-@pytest.mark.parametrize("aten, expected", [
-    ("aten.silu.default", "silu"),
-    ("aten.sigmoid.default", "sigmoid"),
-    ("aten.gelu.default", None),
+@pytest.mark.parametrize("aten, body, expected", [
+    ("aten.silu.default", SILU_BODY, "silu"),
+    ("aten.sigmoid.default", SILU_BODY, "sigmoid"),
+    ("aten.gelu.default", SILU_BODY, None),
+    ("aten.gelu.default", GELU_TANH_BODY, "gelu_tanh"),
 ])
-def test_vpu_row_matches_a_tagged_chain_from_its_last_stage(aten, expected):
-    module_ = parse_module(silu_chain(aten))
+def test_vpu_row_matches_a_tagged_chain_from_its_last_stage(aten, body, expected):
+    module_ = parse_module(activation_chain(aten, body))
     first, middle, last = [op for op in module_.walk() if op.name == "linalg.generic"]
     assert getattr(vpu_row(last), "name", None) == expected
     assert vpu_row(first) is None and vpu_row(middle) is None

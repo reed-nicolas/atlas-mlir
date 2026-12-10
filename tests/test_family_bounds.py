@@ -21,10 +21,11 @@ from atlas_mlir_native.reference_eval.evaluator import Tensor
 PLACED = [row for row in FAMILIES if row.lowered]
 BOUNDED = [row for row in PLACED if row.bound]
 CHIP_SHA256 = {
+    "gelu_tanh": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
     "sigmoid": "9092b93a73f0c56062330220d7851a77c5a533e0e1545c1e823b7afe056a4abd",
     "silu": "0243686f28718512cfe22cf01367ce36a4a3f80b81cd339be29467e9b4e98e9d",
 }
-CHIP_ADMITTED = {"sigmoid": 65277, "silu": 64773}
+CHIP_ADMITTED = {"gelu_tanh": 64774, "sigmoid": 65277, "silu": 64773}
 MUTATIONS = {
     "relu": (("y", "add", ("x", 0)),),
     "add": (("y", "sub", ("x", "w")),),
@@ -68,7 +69,8 @@ def sweep(rtl, admitted, row, sequence):
         words = words[placed._domain(words).all(axis=1)]  # the operand guard first, so the bisection stays shallow
     words = admitted(lambda w: placed.evaluate_sequence(rtl, sequence, list(w.T)), words)
     got = placed.evaluate_sequence(rtl, sequence, list(words.T))
-    expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], dict(row.kwargs), {}).raw
+    kwargs = {name: value for name, value, _ in row.kwargs}
+    expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], kwargs, {}).raw
     return len(words), compare(words, got, expected)
 
 
@@ -102,7 +104,7 @@ def test_every_placed_row_has_a_host_bound_or_chip_digest(rtl, penguin_rules, ro
     result = placed.evaluate_sequence(rtl, row.sequence, [words], guarded=False)
     assert sha256(result.astype("<u2").tobytes()).hexdigest() == CHIP_SHA256[row.name]
 
-    kwargs = {name: value for name, value in row.kwargs}
+    kwargs = {name: value for name, value, _ in row.kwargs}
     finite = (words & 0x7fff) < 0x7f80
     magnitude = result & 0x7fff
     admitted = finite & ((magnitude == 0) | ((magnitude >= 0x80) & (magnitude < 0x7f80)))

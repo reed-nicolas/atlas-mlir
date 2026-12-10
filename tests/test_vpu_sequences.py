@@ -36,11 +36,15 @@ def test_output_is_the_last_steps_result(rtl):
               0x4248, 0x9e37, 0x42c0, 0x8000, 0x3357, 0, 0x8000]),
     ("sigmoid", [0x3f00, 0x3f00, 0x266a, 0x3f80, 0x3f80, 0x3f80, 0x3d37, 0x3f74,
                  0x3f80, 0x1b6a, 0x3f80, 0, 0x3f00, 0x3f00, 0x3f00]),
+    ("gelu_tanh", [0x8000, 0, 0x8000, 0x4224, 0x4300, 0x4380, 0x8000, 0x4044,
+                   0x4248, 0x8000, 0x42c0, 0x8000, 0x3357, 0, 0x8000]),
 ])
 def test_activation_matches_chip_profile_at_signed_zeros_and_tails(penguin_rules, name, expected):
     words = np.array([0x8000, 0, 0xc20b, 0x4224, 0x4300, 0x4380, 0xc044, 0x4044,
                       0x4248, 0xc248, 0x42c0, 0xc2c0, 0x33d7, 1, 0x8001], np.uint16)
-    actual = placed.call(ROWS[name].source, [Tensor(words, "bf16")], {}, penguin_rules)
+    row = ROWS[name]
+    kwargs = {key: value for key, value, _ in row.kwargs}
+    actual = placed.call(row.source, [Tensor(words, "bf16")], kwargs, penguin_rules)
     np.testing.assert_array_equal(actual.raw, expected)
 
 
@@ -50,6 +54,7 @@ def test_activation_matches_chip_profile_at_signed_zeros_and_tails(penguin_rules
     ("sigmoid", 0xc2af),
     ("sigmoid", 0xc2b0),
     ("sigmoid", 0xc2b1),
+    ("gelu_tanh", 0x0080),
 ])
 def test_activation_refuses_out_of_domain_result(penguin_rules, name, word):
     row = ROWS[name]
@@ -77,7 +82,8 @@ def test_row_kwargs_admit_only_their_value(penguin_rules):
     np.testing.assert_array_equal(placed.call("aten.add.Tensor", [x, w], {"alpha": 1}, penguin_rules).raw,
                                   placed.call("aten.add.Tensor", [x, w], {}, penguin_rules).raw)
     for target, kwargs in [("aten.add.Tensor", {"alpha": 2}), ("aten.mul.Tensor", {"alpha": 1}),
-                           ("aten.silu.default", {"inplace": False})]:
+                           ("aten.silu.default", {"inplace": False}), ("aten.gelu.default", {}),
+                           ("aten.gelu.default", {"approximate": "none"})]:
         with pytest.raises(ValueError):
             placed.call(target, [x, w][:arity(source_family(target).sequence)], kwargs, penguin_rules)
 

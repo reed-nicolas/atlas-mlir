@@ -493,9 +493,8 @@ def call(target, args, kwargs, rules):
         return _reduce(target, args, kwargs, rules)
     row = source_family(target)
     if row is not None:
-        admitted = dict(row.kwargs)
-        _signature(args, kwargs, arity(row.sequence), allowed=tuple(admitted))
-        if any(value != admitted[name] for name, value in kwargs.items()):
+        _signature(args, kwargs, arity(row.sequence), allowed=tuple(name for name, _, _ in row.kwargs))
+        if any(kwargs.get(name, default) != value for name, value, default in row.kwargs):
             raise ValueError("placed-device scalar modifier is unqualified")
         operands = [_operand(value) for value in args]
         chip_exact = bool(row.lowered and not row.bound)
