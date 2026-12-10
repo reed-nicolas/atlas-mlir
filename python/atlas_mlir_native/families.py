@@ -43,7 +43,8 @@ FAMILIES = (
     Family("relu", source="aten.relu.default", sequence=(("y", "relu", ("x",)),),
            lowered=("arith.constant", "arith.cmpf", "arith.select", "linalg.yield"), bound=(0, 0.0),
            declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip
-    Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "add", ("x", "w")),)),
+    Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "add", ("x", "w")),),
+           lowered=("arith.addf", "linalg.yield"), bound=(1, 2.0 ** 56)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),)),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s")))),
 )

@@ -114,13 +114,18 @@ def _dtype_of(values):
     return "f32" if "f32" in types else "bf16"
 
 
-def _bounded(bits, *, positive=False, exponential=False):
+def _domain(bits, *, positive=False, exponential=False):
+    """Which BF16 operand words the placed-device guard admits."""
     magnitude = bits & 0x7fff
     valid = ((magnitude == 0) | ((magnitude >= (0x80 if exponential else 0x2000)) &
                                (magnitude <= (0x4200 if exponential else 0x5f00))))
     if positive:
         valid &= (bits < 0x8000) & (magnitude != 0)
-    if not np.all(valid):
+    return valid
+
+
+def _bounded(bits, *, positive=False, exponential=False):
+    if not np.all(_domain(bits, positive=positive, exponential=exponential)):
         raise ValueError("placed-device operand leaves the selected BF16 code domain")
     return bits
 
