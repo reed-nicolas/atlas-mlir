@@ -72,7 +72,7 @@ def test_malformed_dma_records_are_refused():
             penguin_model.run_dma({"dma": [row]})
 
 
-def test_run_program_passes_the_seed_by_default_and_reads_the_report(tmp_path):
+def test_run_program_passes_the_seed_and_reads_the_report(tmp_path):
     binary = fake_binary(tmp_path, REPORT)
     run = penguin_model.run_program(b"\0" * 8, binary=binary, scratch=tmp_path,
                                     dram=[(BASE, b"\1" * 16)], dump_dram=[(BASE, 16)])

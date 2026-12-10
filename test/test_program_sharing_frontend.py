@@ -8,7 +8,7 @@ import os
 
 import pytest
 
-from test_program_sharing import EXAMPLES, NATIVE, TOOLS, compile_program, copy_stages, execute, tool
+from test_program_sharing import EXAMPLES, NATIVE, TOOLS, compile_program, copy_stages, execute
 
 
 @pytest.mark.skipif(not NATIVE or not os.environ.get('ATLAS_PENGUIN_ROOT'),

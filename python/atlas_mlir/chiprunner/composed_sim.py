@@ -465,13 +465,13 @@ def payload_elf(header, loads):
     return payload
 
 
-def bind_sources(request, modules=None):
+def bind_sources(request):
     """Load the runtime and Atlas's decoder from the request's hashed files."""
     runtime = safe_path(request['runtime'])
     spec = importlib.util.spec_from_file_location('exactness_sources', runtime / 'sources.py')
     sources = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sources)
-    sources.bind(runtime, safe_path(request['atlas_root']), sources.RUNTIME if modules is None else modules)
+    sources.bind(runtime, safe_path(request['atlas_root']), sources.RUNTIME)
 
 
 def _device_worker(path):
