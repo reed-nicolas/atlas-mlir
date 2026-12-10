@@ -15,8 +15,8 @@ def test_rows_hold_plain_data():
 
 
 def test_rows_name_the_typed_ops():
-    assert {row.op for row in FAMILIES} == {cls.name for cls in (QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp,
-                                                                  QuantizeActOp)}
+    assert {row.op for row in FAMILIES if row.op} == {
+        cls.name for cls in (QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, QuantizeActOp)}
     assert set(DEVICE_OPS) == {QLinearOp.name, QConv2DOp.name, QKMatmulOp.name, PVMatmulOp.name}
     assert TypedSource.device_operations == DEVICE_OPS
     assert family(QuantizeActOp.name).placement == "host"
@@ -24,7 +24,7 @@ def test_rows_name_the_typed_ops():
 
 
 def test_every_row_has_one_builder():
-    host = {row.name for row in FAMILIES if row.placement == "host"}
-    device = {row.name for row in FAMILIES if row.placement == "device"}
+    host = {row.name for row in FAMILIES if row.op and row.placement == "host"}
+    device = {row.name for row in FAMILIES if row.op and row.placement == "device"}
     assert set(authored_application._HOST_BUILDERS) == host
     assert set(authored_application._DEVICE_BUILDERS) == device

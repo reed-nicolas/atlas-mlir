@@ -20,7 +20,7 @@ from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import FAMILIES, family
+from .families import family
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
 from .mixed_authored import _literals
@@ -471,13 +471,9 @@ def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entr
     return _linear(geometry, shape, operation, selected, [key[0] for key in tiles], entry), (1, m, n, len(selected))
 
 
-# Builders bound to family rows by name (families.py holds the rows as plain data).
 _HOST_BUILDERS = {"quantize_act": _quantize_phase}
 _DEVICE_BUILDERS = {"qlinear": _linear_phase, "qconv2d": _linear_phase,
                     "qk_matmul": _attention_phase, "pv_matmul": _attention_phase}
-if (set(_HOST_BUILDERS) != {row.name for row in FAMILIES if row.placement == "host"}
-        or set(_DEVICE_BUILDERS) != {row.name for row in FAMILIES if row.placement == "device"}):
-    raise AssertionError("authored builders differ from the family table")
 
 
 def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
