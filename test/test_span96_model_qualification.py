@@ -10,8 +10,8 @@ import test_span96_penguin
 
 
 class Span96PenguinQualification(test_span96_penguin.Span96PenguinArithmetic):
-    test_exhaustive_exp_and_masks = None  # runs in test_span96_penguin.py
-    test_all_denominators_and_normalization_cartesian = None  # runs in test_span96_penguin.py
+    test_exhaustive_exp_and_masks = None
+    test_all_denominators_and_normalization_cartesian = None
 
     @classmethod
     def setUpClass(cls):
