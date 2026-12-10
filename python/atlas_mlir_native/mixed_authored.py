@@ -2,7 +2,8 @@
 
 import json
 
-from xdsl.dialects.builtin import TensorType
+from xdsl.dialects.arith import ConstantOp
+from xdsl.dialects.builtin import FloatAttr, TensorType
 from xdsl.ir import BlockArgument
 
 from .families import DEVICE_OPS, VPU_SOURCES, arity, family, source_families, vpu_implementation
@@ -75,6 +76,14 @@ def _match(op, row, site):
         return None
     if row.host_fallback and any(not _unary_body(generic) for generic in chain):
         return None
+    if row.literals and chain[0].body.block.last_op.prev_op.name == "math.powf":
+        compute = chain[0].body.block.last_op.prev_op
+        base, exponent = compute.operands
+        constant = exponent.owner
+        if (base is not chain[0].body.block.args[0] or not isinstance(constant, ConstantOp)
+                or not isinstance(constant.value, FloatAttr)
+                or constant.value.value.data != dict(row.literals)["exponent"]):
+            return None
     for value in inputs:
         producer = family(getattr(value.owner, "name", None))
         if ((producer is not None and producer.placement == "device")

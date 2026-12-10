@@ -49,9 +49,11 @@ def decompositions():
 
 
 def _lower_pow(operands, meta, name):
-    result = decompose_pow_tensor_scalar(operands, meta, name)
     args = meta["_fx_args"]
     exponent = args[1] if len(args) > 1 else meta["_fx_kwargs"].get("exponent")
+    if len(args) == 1 and exponent is not None:
+        meta = {**meta, "_fx_args": (*args, exponent)}
+    result = decompose_pow_tensor_scalar(operands, meta, name)
     if type(exponent) in (int, float):
         result.result.owner.attributes["m2m.literal.exponent"] = StringAttr(json.dumps(exponent))
     return result

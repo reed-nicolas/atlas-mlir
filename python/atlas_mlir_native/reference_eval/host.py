@@ -274,7 +274,7 @@ def _ordered(rules, target):
     return order
 
 
-def _host_math(function, raw, rules):
+def _host_math(function, raw, rules, *operands):
     config = (rules or {}).get("host_math")
     if not isinstance(config, Mapping) or not {"binding_path", "build_dir"} <= config.keys():
         raise ValueError(f"{function} requires the merlin.runtime.host_math binding_path/build_dir and shared policy")
@@ -301,10 +301,10 @@ def _host_math(function, raw, rules):
     # therefore stop with their exact names rather than reaching any fallback.
     module.load_policy(policy, required=[function])
     engine = module.HostMath(build, policy_path=policy, required=[function])
-    raw = np.asarray(raw, dtype=np.uint32)
-    result = np.empty(raw.shape, np.uint32)
-    for index in np.ndindex(raw.shape):
-        result[index] = engine.call_bits(function, int(raw[index]))
+    inputs = np.broadcast_arrays(*(np.asarray(value, dtype=np.uint32) for value in (raw, *operands)))
+    result = np.empty(inputs[0].shape, np.uint32)
+    for index in np.ndindex(result.shape):
+        result[index] = engine.call_bits(function, *(int(value[index]) for value in inputs))
     return result.view(np.float32)
 
 
@@ -345,7 +345,7 @@ def _constructor(target, args, kwargs):
     return _pack(np.full(shape, fill), dtype)
 
 
-def _binary(target, args, kwargs):
+def _binary(target, args, kwargs, rules):
     op = _BINARY[target]
     _signature(args, kwargs, 2, allowed=("alpha",) if op in {"add", "sub"} else ())
     dtype = _result_dtype(*args, integer_multiply=op == "mul")
@@ -370,9 +370,16 @@ def _binary(target, args, kwargs):
                   "eq": np.equal, "ne": np.not_equal, "lt": np.less,
                   "le": np.less_equal, "gt": np.greater, "ge": np.greater_equal}
     if op == "pow":
-        if not isinstance(args[1], (int, float)) or args[1] != 2:
-            raise ValueError("host pow is qualified only for the source square exponent 2")
-        result = np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None)
+        if type(args[1]) in (int, float) and args[1] == 2:
+            result = np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None)
+        else:
+            from ..families import source_family
+
+            row = source_family(target, rules.get("source_family"))
+            if (not row or not row.host_fallback or row.literals != (("exponent", args[1]),)
+                    or type(args[1]) not in (int, float) or dtype != "bf16"):
+                raise ValueError("host pow requires square exponent 2 or a guarded BF16 scalar-power row")
+            result = _host_math("powf", a.view(np.uint32), rules, b.view(np.uint32))
     else:
         if op == "div" and dtype not in {"f32", "bf16"}:
             raise ValueError("integer true-division promotion is not qualified")
@@ -508,7 +515,7 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
     if target in _CONSTRUCTORS:
         return _constructor(target, args, kwargs)
     if target in _BINARY:
-        return _binary(target, args, kwargs)
+        return _binary(target, args, kwargs, rules)
     if target in MATMUL_TARGETS:
         return _matmul(target, args, kwargs, rules, capture_order=capture_order)
     if target in _ANTIALIAS:

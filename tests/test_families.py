@@ -105,6 +105,21 @@ def test_guarded_unary_uses_its_input(argument, selected):
     assert getattr(vpu_row(generic), "name", None) == selected
 
 
+@pytest.mark.parametrize("exponent, constant, selected", [
+    (3, "3.000000e+00", "pow3"),
+    (3.001, "3.000000e+00", None),
+    (3, "2.000000e+00", None),
+])
+def test_scalar_power_checks_the_source_literal_and_body(exponent, constant, selected):
+    body = f'''      %c = "arith.constant"() <{{value = {constant} : bf16}}> : () -> bf16
+      %r = "math.powf"(%a0, %c) : (bf16, bf16) -> bf16'''
+    aten = "aten.pow.Tensor_Scalar"
+    ir = module(body, aten, (0,)).replace(f'prov.aten = "{aten}"',
+                                         f'prov.aten = "{aten}", m2m.literal.exponent = "{exponent}"')
+    generic, = [op for op in parse_module(ir).walk() if op.name == "linalg.generic"]
+    assert getattr(vpu_row(generic), "name", None) == selected
+
+
 SILU_BODY = '''      %one = "arith.constant"() <{value = 1.000000e+00 : f32}> : () -> f32
       %n = "arith.negf"(%a) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32
       %x = "math.exp"(%n) <{fastmath = #arith.fastmath<none>}> : (f32) -> f32
