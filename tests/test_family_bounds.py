@@ -27,11 +27,12 @@ CHIP_ADMITTED = {"silu": 64773}
 MUTATIONS = {
     "relu": (("y", "add", ("x", 0)),),
     "add": (("y", "sub", ("x", "w")),),
+    "sub": (("y", "add", ("x", "w")),),
     "mul": (("y", "add", ("x", "w")),),
 }
 # Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
-ADMITTED = {"relu": 32260, "add": 414884, "mul": 414884}
-DIFFER = {"relu": 1, "add": 41322, "mul": 0}  # words whose device and host bits differ
+ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "mul": 414884}
+DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "mul": 0}
 
 
 def ordered(bits):

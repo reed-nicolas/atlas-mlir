@@ -39,6 +39,7 @@ RELU = """      %c = "arith.constant"() <{value = 0.000000e+00 : bf16}> : () -> 
       %p = "arith.cmpf"(%a0, %c) <{predicate = 4 : i64, fastmath = #arith.fastmath<none>}> : (bf16, bf16) -> i1
       %r = "arith.select"(%p, %c, %a0) : (i1, bf16, bf16) -> bf16"""
 ADD = """      %r = "arith.addf"(%a0, %a1) <{fastmath = #arith.fastmath<none>}> : (bf16, bf16) -> bf16"""
+SUB = ADD.replace("addf", "subf")
 
 
 def module(body, aten, operands):
@@ -68,10 +69,26 @@ def module(body, aten, operands):
     (RELU, "aten.relu.default", (0,), "relu"), (RELU, "aten.relu_.default", (0,), None),
     (RELU, "aten.add.Tensor", (0,), None), (ADD, "aten.add.Tensor", (0, 1), "add"),
     (ADD, "aten.add.Tensor", (0, 0), None), (ADD, "aten.add.Tensor", (0, 2), None),
-    (ADD, "aten.mul.Tensor", (0, 1), None), (ADD.replace("addf", "mulf"), "aten.mul.Tensor", (0, 1), "mul")])
+    (ADD, "aten.mul.Tensor", (0, 1), None), (ADD.replace("addf", "mulf"), "aten.mul.Tensor", (0, 1), "mul"),
+    (SUB, "aten.sub.Tensor", (0, 1), "sub"),
+    (SUB, "aten.add.Tensor", (0, 1), None),
+])
 def test_vpu_row_matches_a_standalone_tagged_generic(body, aten, operands, expected):
     generic, = [op for op in parse_module(module(body, aten, operands)).walk() if op.name == "linalg.generic"]
     assert getattr(vpu_row(generic), "name", None) == expected
+
+
+@pytest.mark.parametrize("body, aten", [(SUB, "aten.sub.Tensor")])
+@pytest.mark.parametrize("operands, yielded", [
+    ("%a1, %a0", "%r"),
+    ("%a0, %a0", "%r"),
+    ("%a0, %a1", "%a0"),
+])
+def test_vpu_row_refuses_binary_body_with_different_dataflow(body, aten, operands, yielded):
+    ir = module(body.replace("%a0, %a1", operands), aten, (0, 1))
+    ir = ir.replace('"linalg.yield"(%r)', f'"linalg.yield"({yielded})')
+    generic, = [op for op in parse_module(ir).walk() if op.name == "linalg.generic"]
+    assert vpu_row(generic) is None
 
 
 def silu_chain(aten, last="arith.truncf"):

@@ -51,9 +51,9 @@ def test_activation_refuses_out_of_domain_result(penguin_rules, name, word):
         placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
 
 
-def test_tensor_subtraction_retains_its_adapter(penguin_rules):
+def test_tensor_subtraction_uses_its_family_row(penguin_rules):
     target = "aten.sub.Tensor"
-    assert source_family(target) is None
+    assert source_family(target) is ROWS["sub"]
     x, w = (Tensor(np.array([word], np.uint16), "bf16") for word in (0x4040, 0x3f80))
     np.testing.assert_array_equal(placed.call(target, [x, w], {}, penguin_rules).raw, [0x4000])
 

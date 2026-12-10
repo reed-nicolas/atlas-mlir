@@ -20,13 +20,24 @@ def _stage(op, body, site, shape):
     if (op.name != "linalg.generic" or len(op.outputs) != 1 or len(op.results) != 1
             or not isinstance(op.results[0].type, TensorType)):
         return False
+    block = op.body.block
+    ops = tuple(block.ops)
+    if tuple(inner.name for inner in ops) != body:
+        return False
+    if len(op.inputs) == 2:
+        if len(ops) != 2:
+            return False
+        compute, terminator = ops
+        if (tuple(compute.operands) != tuple(block.args[:2])
+                or len(compute.results) != 1
+                or tuple(terminator.operands) != tuple(compute.results)):
+            return False
     dims = "(" + ", ".join(f"d{i}" for i in range(len(shape))) + ")"
     return (getattr(op.outputs[0].owner, "name", None) == "tensor.empty" and op.outputs[0].has_one_use()
             and op.attributes.get("prov.original_sites") == site
             and op.results[0].type.get_shape() == shape
             and {str(m.data) for m in op.indexing_maps} == {f"{dims} -> {dims}"}
-            and all(it.data.value == "parallel" for it in op.iterator_types)
-            and tuple(inner.name for inner in op.body.block.ops) == body)
+            and all(it.data.value == "parallel" for it in op.iterator_types))
 
 
 def vpu_match(op):
