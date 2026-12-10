@@ -31,6 +31,12 @@ class Family:
 ONE, HALF = 0x3F80, 0x3F00
 EXP_FLOOR = 0xC300
 GELU_C1, GELU_C0 = 0x3D37, 0x3F4C
+GELU_STEPS = (
+    ("x2", "mul", ("x", "x")), ("x3", "mul", ("x2", "x")), ("cubic", "mul", ("x3", GELU_C1)),
+    ("inner", "add", ("x", "cubic")), ("scaled", "mul", ("inner", GELU_C0)),
+    ("t", "tanh", ("scaled",)), ("sum", "add", ("t", ONE)), ("gate", "mul", ("sum", HALF)),
+    ("y", "mul", ("x", "gate")),
+)
 
 SIGMOID_STEPS = (
     ("n", "sub", (0, "x")),
@@ -73,13 +79,16 @@ FAMILIES = (
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
            lowered=SIGMOID_LOWERED),
     Family("gelu_tanh", source="aten.gelu.default", kwargs=(("approximate", "tanh", "none"),),
-           sequence=(("x2", "mul", ("x", "x")), ("x3", "mul", ("x2", "x")), ("cubic", "mul", ("x3", GELU_C1)),
-                     ("inner", "add", ("x", "cubic")), ("scaled", "mul", ("inner", GELU_C0)),
-                     ("t", "tanh", ("scaled",)), ("sum", "add", ("t", ONE)), ("gate", "mul", ("sum", HALF)),
-                     ("y", "mul", ("x", "gate"))),
+           sequence=GELU_STEPS,
            lowered=(("arith.extf", "linalg.yield"),
                     ("arith.constant",) * 4 + ("arith.mulf",) * 3
                     + ("arith.addf", "arith.mulf", "math.tanh", "arith.addf", "arith.mulf", "arith.mulf", "linalg.yield"),
+                    ("arith.truncf", "linalg.yield"))),
+    Family("gelu_none", source="aten.gelu.default", kwargs=(("approximate", "none", "none"),),
+           sequence=GELU_STEPS, host_fallback=True,
+           lowered=(("arith.extf", "linalg.yield"),
+                    ("arith.constant",) * 3 + ("arith.mulf", "math.erf", "arith.addf",
+                                              "arith.mulf", "arith.mulf", "linalg.yield"),
                     ("arith.truncf", "linalg.yield"))),
 )
 
@@ -87,13 +96,23 @@ BINARY_KINDS = ("add", "sub", "mul", "min", "max")
 UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "sqrt")
 
 _BY_OP = {row.op: row for row in FAMILIES if row.op}
-_BY_SOURCE = {row.source: row for row in FAMILIES if row.source}
-if (len({row.name for row in FAMILIES}) != len(FAMILIES) or len(_BY_OP) != sum(bool(row.op) for row in FAMILIES)
-        or len(_BY_SOURCE) != sum(bool(row.source) for row in FAMILIES)):
-    raise AssertionError("family names, ops, and sources must be unique")
+_BY_NAME = {row.name: row for row in FAMILIES}
+_BY_SOURCE = {}
+for _row in FAMILIES:
+    if _row.source:
+        _BY_SOURCE.setdefault(_row.source, []).append(_row)
+if len(_BY_NAME) != len(FAMILIES) or len(_BY_OP) != sum(bool(row.op) for row in FAMILIES):
+    raise AssertionError("family names and typed ops must be unique")
+
+
+def vpu_implementation(row):
+    return row.source if _BY_SOURCE[row.source][0] == row else f"vpu.{row.name}"
+
+
+_BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.lowered}
 
 DEVICE_OPS = tuple(row.op for row in FAMILIES if row.op and row.placement == "device")
-VPU_SOURCES = tuple(row.source for row in FAMILIES if row.lowered)
+VPU_SOURCES = tuple(_BY_IMPLEMENTATION)
 
 
 def family(op_name):
@@ -101,9 +120,22 @@ def family(op_name):
     return _BY_OP.get(op_name)
 
 
-def source_family(target):
-    """The VPU row whose source is this FX target, or None."""
-    return _BY_SOURCE.get(target)
+def vpu_family(implementation):
+    """The standalone VPU row selected by the mixed program, or None."""
+    return _BY_IMPLEMENTATION.get(implementation)
+
+
+def source_families(target):
+    """VPU rows declared for this FX target."""
+    return _BY_SOURCE.get(target, ())
+
+
+def source_family(target, name=None):
+    """The named VPU row for this FX target, or its default row."""
+    if name is None:
+        return next(iter(source_families(target)), None)
+    row = _BY_NAME.get(name)
+    return row if row is not None and row.source == target else None
 
 
 def arity(sequence):

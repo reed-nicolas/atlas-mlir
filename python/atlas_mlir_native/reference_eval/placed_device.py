@@ -508,7 +508,7 @@ def call(target, args, kwargs, rules):
         raise ValueError(f"{routes[0]} route declares no semantics for {target}")
     if target in _REDUCTIONS:
         return _reduce(target, args, kwargs, rules)
-    row = source_family(target)
+    row = source_family(target, rules.get("source_family"))
     if row is not None:
         _signature(args, kwargs, arity(row.sequence), allowed=tuple(name for name, _, _ in row.kwargs))
         if any(kwargs.get(name, default) != value for name, value, default in row.kwargs):

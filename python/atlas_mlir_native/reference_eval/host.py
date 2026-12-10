@@ -1241,7 +1241,7 @@ def _composite(target, args, kwargs, rules):
             tanh = _host_math("tanhf", inner.view(np.uint32), rules)
             result = np.multiply(np.multiply(x, np.float32(0.5)), np.add(np.float32(1), tanh))
         else: raise ValueError("unknown GELU approximation")
-        return _pack(result, value.dtype)
+        return _pack_guarded(result, value.dtype, rules)
     if target in {"aten.softmax.int", "aten._softmax.default"}:
         _signature(args, kwargs, 2, 3, ("dtype",) if target == "aten.softmax.int" else ())
         value = _tensor(args[0]); dtype = value.dtype

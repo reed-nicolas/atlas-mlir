@@ -20,7 +20,7 @@ from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import arity, family, source_family
+from .families import arity, family, vpu_family
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
 from .mixed_authored import _literals, vpu_match
@@ -590,7 +590,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         reads = [adapter.slots[key] for key in step.inputs]
         writes = [adapter.slots[key] for key in step.outputs]
         implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
-        row = family(implementation) or source_family(implementation)
+        row = family(implementation) or vpu_family(implementation)
         if row is not None and row.placement == "host":
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
             entries.append((entry, None))
