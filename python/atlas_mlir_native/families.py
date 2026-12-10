@@ -94,6 +94,9 @@ FAMILIES = (
     Family("exp2", source="aten.exp2.default", sequence=(("y", "exp2", ("x",)),),
            lowered=(("math.exp2", "linalg.yield"),),
            arithmetic_sha256="5e3f0205d1ea7112de5cb0579c6940c01cba4be054aaf3c407325c81911c90c7"),
+    Family("log2", source="aten.log2.default", sequence=(("y", "log2", ("x",)),),
+           lowered=(("math.log2", "linalg.yield"),),
+           arithmetic_sha256="0a375259239eacf82dfb86f7ff3ecd258e6ac41402adacfe28347dbb4aea7a6a"),
     Family("neg", source="aten.neg.default", sequence=(("y", "sub", (0, "x")),),
            lowered=(("arith.negf", "linalg.yield"),),
            arithmetic_sha256="6b44c107063648f41a57969a38986ae04b84128b1bbd4263d1c6324cfefb695b"),
@@ -137,7 +140,7 @@ FAMILIES = (
 )
 
 BINARY_KINDS = ("add", "sub", "mul", "min", "max")
-UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "sqrt")
+UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "log2", "sqrt")
 
 _BY_OP = {row.op: row for row in FAMILIES if row.op}
 _BY_NAME = {row.name: row for row in FAMILIES}

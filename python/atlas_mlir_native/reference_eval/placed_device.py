@@ -83,8 +83,9 @@ def _rtl(rules, unaries=()):
     for name in unaries:
         if name not in _ADMITTED_TABLES:
             raise ValueError("unsupported placed-device unary table")
-        path = device._safe_path(Path(root) / f"rtl-math/src/tables/{name}.bin")
-        if path.read_bytes() != _pinned_table(root, name):
+        table = "log" if name == "log2" else name
+        path = device._safe_path(Path(root) / f"rtl-math/src/tables/{table}.bin")
+        if path.read_bytes() != _pinned_table(root, table):
             raise ValueError("device unary table differs from pinned model: " + name)
     return _PenguinRtl(numerics)
 

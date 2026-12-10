@@ -16,7 +16,7 @@ def test_rows_are_well_formed():
     assert source_family("aten.add.Scalar") is None
     check_sequence(SIGMOID_STEPS)
     for bad in [(), (("y", "div", ("x", "w")),), (("y", "exp", ("x", "w")),), (("y", "add", ("x", "z")),),
-                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),), (("y", "log2", ("x",)),),
+                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),),
                 (("t", "relu", ("x",)), ("t", "exp", ("t",)))]:
         with pytest.raises(ValueError):
             check_sequence(bad)
