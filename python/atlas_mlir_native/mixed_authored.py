@@ -5,6 +5,7 @@ import json
 from xdsl.dialects.builtin import TensorType
 from xdsl.ir import BlockArgument
 
+from .authored_quantize import plan_for
 from .families import DEVICE_OPS, VPU_SOURCES, family, source_family
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas
@@ -67,6 +68,18 @@ def vpu_row(op):
 class TypedSource(LinalgSource):
     dialects = (Atlas,)
     device_operations = (*DEVICE_OPS, *VPU_SOURCES)
+
+    def target(self, op, implementation):
+        row = family(implementation)
+        if row is not None and row.kwargs:
+            literals = _literals(op)
+            if any(literals.get(name) != expected for name, expected in row.kwargs):
+                return "host"
+            if row.name == "quantize_act":
+                plan = plan_for(op, literals)
+                if plan is None or not plan.admitted():
+                    return "host"
+        return super().target(op, implementation)
 
     def covers(self, op):
         match = vpu_match(op)

@@ -67,8 +67,7 @@ includes finite subnormals. Tensor reduction shares one exponent; token reduces
 the last dimension; head reduces the last two; block reduces consecutive rows;
 head_block bounds rows within each head. Block exponents repeat per constituent
 row. These rules belong to Atlas activation-quantizer families, not to generic
-FP8 decoding. See `static_quantize.py`, `dynamic_quantize.py` and
-`virtual_quantizer.py`.
+FP8 decoding. See `authored_quantize.py` for the authored static device path.
 
 ## Selected accumulation and ordered epilogue
 

@@ -392,6 +392,8 @@ def _route(name):
 
 
 def _sites(node):
+    if node.get("target") == "atlas.quantize_act.default":
+        return [node["id"]]
     return [str(result.get("id", "")).removeprefix("value:") for result in node.get("results") or ()]
 
 

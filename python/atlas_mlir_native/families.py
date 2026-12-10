@@ -153,7 +153,8 @@ FAMILIES = (
     Family("qconv2d", "atlas.qconv2d"),
     Family("qk_matmul", "atlas.qk_matmul"),
     Family("pv_matmul", "atlas.pv_matmul"),
-    Family("quantize_act", "atlas.quantize_act", "host"),
+    Family("quantize_act", "atlas.quantize_act", source="atlas.quantize_act.default",
+           kwargs=(("mode", "static"), ("reduce", "tensor"), ("rule", "ref"), ("code_dtype", "uint8"))),
     Family("relu", source="aten.relu.default", sequence=(("y", "relu", ("x",)),),
            lowered=(("arith.constant", "arith.cmpf", "arith.select", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip

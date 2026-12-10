@@ -27,6 +27,8 @@ Atlas supplies the region plan today through a priority order and a selected fus
 
 ## Numerics
 
+Authored activation quantize places static tensor scales with BF16 inputs, ref arithmetic, and uint8 codes on Atlas.
+
 Each admitted device route declares its arithmetic, and admission refuses inputs outside the declared domain. MXU1 contractions keep the ascending K32 order, the BF16 readout after each K32 step, and the final exponent restoration. The [K32 domain proof](already-quantized-k32-domain.md) bounds every intermediate readout, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.
 
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.

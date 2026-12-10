@@ -28,7 +28,7 @@ from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import PVMatmulOp, QConv2DOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
-from . import vpu_image
+from . import authored_quantize, vpu_image
 
 
 def _native_object_flags(triple, ops):
@@ -177,17 +177,19 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
     window = dict(address=base, bytes=memory.end - base)
     extent, reservations, image_rows, plans = 0, [], [], []
 
-    for index, ((inputs, output), raw) in enumerate(zip(ports, images, strict=True)):
+    for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
+        outputs = (outputs,) if isinstance(outputs, dict) else outputs
+        output_end = max(p["address"] + p["bytes"] for p in outputs)
         folder = f"tiles/{index}"
-        extent = max(extent, output["address"] + output["bytes"] - base)
+        extent = max(extent, output_end - base)
         reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"])
-                            for i, p in enumerate([*inputs, output]))
+                            for i, p in enumerate([*inputs, *outputs]))
         image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
                                capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
                                upload_convention="counted_ensure_loaded"))
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
-                          output_addresses=[output["address"]], output_bytes=output["bytes"]))
+                          output_addresses=[outputs[0]["address"]], output_bytes=output_end - outputs[0]["address"]))
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -263,14 +265,16 @@ static inline uint16_t atlas_bf16(float value) {{
   return (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }}
 """]
-    for index, ((inputs, output), image, standalone) in enumerate(zip(ports, images, vpu, strict=True)):
+    for index, ((inputs, outputs), image, standalone) in enumerate(zip(ports, images, vpu, strict=True)):
+        outputs = (outputs,) if isinstance(outputs, dict) else outputs
         symbol = f"tile_image_{index}"
         parts.append(program_array(symbol, image))
         access = [f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_READ}}" for p in inputs]
-        access.append(f"{{{output['address']}u, {output['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}")
+        access.extend(f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}" for p in outputs)
         parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
         if standalone:
             continue
+        output, = outputs
         calls = []
         for position, port in enumerate(inputs[:len(inputs) // 2 * 2]):
             operand, count = ("activation", rows) if position % 2 == 0 else ("weight", cols)
@@ -507,6 +511,19 @@ def _quantize_phase(entry, quantizer, writes):
                      exponent_index=writes.index(quantizer.results[1]))
 
 
+def _device_quantize_phase(design, geometry, binaries, op, out, tiles, entry, writes):
+    fixed, _ = _quantizer_contract(op)
+    plan = authored_quantize.QuantizerImage(prod(op.input.type.get_shape()), fixed, geometry.input_base)
+    key = ("quantizer", plan)
+    if key not in tiles:
+        index = len(tiles)
+        image, ports = authored_quantize.compile_image(plan, design, geometry, binaries, out / f"quantizer-{index}")
+        tiles[key] = index, image, ports, True
+    index, _, ports, _ = tiles[key]
+    outputs = [writes.index(result) for result in op.results]
+    return authored_quantize.source(plan, index, entry, outputs), sum(p["bytes"] for group in ports for p in group)
+
+
 def _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
     shape = _attention_contract(operation)
     batch, m, n, k = shape[:4]
@@ -547,8 +564,18 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         writes = [adapter.slots[key] for key in step.outputs]
         implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
         row = family(implementation) or source_family(implementation)
-        if row is not None and row.placement == "host":
+        if step.target == "host" and row is not None and row.name in _HOST_BUILDERS:
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
+            entries.append((entry, None))
+        elif step.target == "device" and row is not None and isinstance(ops[0], QuantizeActOp):
+            if len(ops) != 1 or reads != list(ops[0].operands) or set(writes) != set(ops[0].results):
+                raise ValueError("activation quantizer must publish its source operand and both results")
+            source, dma_bytes = _device_quantize_phase(design, geometry, binaries, ops[0], out.parent / "oot",
+                                                       tiles, entry, writes)
+            sources.append(source)
+            calls[index].update(family=row.name, launches_per_invocation=1, dma_bytes_per_invocation=dma_bytes,
+                                source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
+                                reference_sites=[ops[0].attributes["m2m.fx_node"].data])
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if reads != list(vpu_match(ops[0])[1][0].inputs):
