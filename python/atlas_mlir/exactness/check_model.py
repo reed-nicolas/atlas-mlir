@@ -261,12 +261,14 @@ def check_resident_counters(label, published, execution, counters):
 
 
 class PenguinDMAAudit:
-    """DMAAudit for penguin-perfmodel: executed DMA load and store commands, counted from the model's trace.
+    """DMAAudit for penguin-perfmodel: every executed DMA load and store, from the model's --json "dma" list.
 
-    penguin-perfmodel at its pin reports no per-command DMA addresses, so the window bounds DMAAudit checked before
-    execution are not observable here (GAPS.md); the active-window readback and immutable-range checks still apply."""
+    penguin-perfmodel reports transfers after it runs, so the runtime checks each one against DMAAudit's windows before
+    it takes the launch's memory back and fails the launch on any violation: per transfer, but not before execution.
+    The active-window readback and immutable-range checks also apply."""
 
-    def __init__(self, *unused):
+    def __init__(self, base, size, load_size=None):
+        self.window = dict(base=base, load=size if load_size is None else load_size, store=size)
         self.runtime = None
         self.commands = Counter()
 
@@ -278,13 +280,17 @@ class PenguinDMAAudit:
 
     def bind(self, runtime):
         self.runtime = runtime
+        if self.window != {key: runtime.dma_window[key] for key in self.window}:
+            raise AssertionError("DMA audit window differs from the deployment")
 
     def settle(self):
         self.commands = Counter(self.runtime.dma)
 
     def record(self):
-        return dict(scope="every executed DMA load and store, from penguin-perfmodel's trace",
-                    commands=dict(self.commands), bounds_checked_before_execution=False)
+        return dict(scope="every executed DMA load and store, from penguin-perfmodel's --json dma list",
+                    **self.runtime.dma_record(),
+                    bounds_checked_before_execution=False, bounds_checked_per_transfer=True,
+                    bounds_check="after the model runs, before its memory is taken back; a violation fails the launch")
 
 
 def run_case(label, payload, library, deployment, runtime_options, images, plans, expected, output, fill=b"\0",
@@ -318,6 +324,10 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
         immutable.append(deployment["resident"])
     before = [(row, ct.string_at(row["address"], row["bytes"])) for row in immutable]
     residency = resident_schedule(deployment)
+    if PENGUIN:
+        placement = deployment.get("placement")
+        runtime_options = dict(runtime_options, dma_memory={None: None, "onchip": "vmem",
+                                                           "oot_fixed_window": "dram"}[placement])
     runtime = FunctionalModelRuntime(atlas_root, model_root,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
         max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True, **runtime_options,

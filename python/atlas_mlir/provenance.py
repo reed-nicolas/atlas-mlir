@@ -12,6 +12,7 @@ import tomllib
 from urllib.parse import unquote, urlparse
 
 from . import toolchain
+from .exactness.penguin_model import PENGUIN_PIN
 
 
 def install_urls(requirements):
@@ -51,7 +52,7 @@ PINS = {
     **{name: re.search(r"[0-9a-f]{40}", url).group() for name, url in INSTALL_URLS.items()},
     "atlas-torchao": "6400f1258dadc7c14ce623320062adda42cd826f",
     # The Atlas reference model (not a Python distribution; checked by exactness/penguin_model.penguin_identity).
-    "penguin-perfmodel": "bb2d5cdfb085a46ea533e5635ebd7a55ce44b532",
+    "penguin-perfmodel": PENGUIN_PIN,
     # LEGACY: npu_model, used only by the ATLAS_REFERENCE_MODEL=npu_model backend and its qualification test.
     "npu-model": "b97b2f5a97e432141c4ef8504bec396651d77a8f",
 }

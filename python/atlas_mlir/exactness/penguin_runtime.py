@@ -6,11 +6,15 @@ gets the host's device memory as its DRAM (or as VMEM, when the device window is
 [0x2000_0000, 0x2018_0000)), VMEM filled with 0xCD, and the launched IMEM image; afterwards the device memory is read
 back with --dump-dram or --dump-vmem and checked against the image's declared outputs, exactly as before.
 
+Every executed DMA transfer in the model's JSON report is checked against the device window (loads may also reach the
+resident arena after it) and VMEM before the launch's memory is taken back, and the launch fails on any violation.
+
 What penguin-perfmodel computes is what the gate checks. No npu_model module is imported here.
 """
 from __future__ import annotations
 
 import ctypes as ct
+from collections import Counter
 from hashlib import sha256
 import json
 import os
@@ -20,11 +24,51 @@ import re
 from model_runtime import READ, WRITE, MEMORY, output_ranges, active_dram_prefix, check_immutable_memory
 import penguin_model
 
-# Executed DMA commands, read from the Kanata trace's instruction labels when the audit is on.
+# Executed DMA commands, read from the Kanata trace's instruction labels to cross-check the JSON transfer list.
 # The model's DMA0 counter also counts dma.config, so the split keeps it to check the total.
 _DMA = re.compile(r"^L\t\d+\t0\t\s*\d+: dma\.(load|store|config)\b", re.MULTILINE)
 _PC = re.compile(r"^L\t\d+\t0\t\s*(\d+):", re.M)
 _NOP = 0x00000013  # addi x0, x0, 0
+
+
+def dma_window(base, load_bytes, store_bytes, *, memory=None):
+    kind, _ = penguin_model.bus_target(base, load_bytes)
+    if (memory is not None and kind != memory) or not 0 < store_bytes <= load_bytes:
+        raise ValueError("DMA window does not match the declared memory placement")
+    if kind == "vmem" and load_bytes != store_bytes:
+        raise ValueError("only DDR supports a resident DMA arena")
+    return dict(base=base, load=load_bytes, store=store_bytes, mem=kind)
+
+
+def check_dma_bounds(rows, window, launch):
+    base = window["base"]
+    for row in rows:
+        operation, address, length, vmem = row["op"], row["addr"], row["bytes"], row["vmem"]
+        location = f"(launch {launch}, cycle {row['cycle']})"
+        if row["mem"] != window["mem"]:
+            raise AssertionError(f"DMA {operation} reaches {row['mem']} through the bus, not the published window: "
+                                 f"{address:#x}+{length} {location}")
+        if not base <= address < address + length <= base + window[operation]:
+            raise AssertionError(f"DMA {operation} leaves published window: {address:#x}+{length} {location}")
+        if not 0 <= vmem < vmem + length <= penguin_model.VMEM_BYTES:
+            raise AssertionError(f"DMA {operation} leaves VMEM: offset {vmem:#x}+{length} {location}")
+
+
+def check_dma_evidence(run, *, trace):
+    listed = Counter(row["op"] for row in run.dma)
+    if sum(listed.values()) > run.units["DMA0"]["instructions"]:
+        raise AssertionError("reported DMA transfers exceed the model's DMA0 instruction count")
+    if trace:
+        if not run.trace:
+            raise AssertionError("penguin-perfmodel did not provide the requested Kanata trace")
+        if not run.trace.startswith("Kanata\t0004\n") or not _PC.search(run.trace):
+            raise AssertionError("penguin-perfmodel provided an invalid Kanata trace")
+        traced = Counter(_DMA.findall(run.trace))
+        if sum(traced.values()) != run.units["DMA0"]["instructions"]:
+            raise AssertionError("traced DMA commands differ from the model's DMA0 instruction count")
+        if any(traced[key] != listed[key] for key in ("load", "store")):
+            raise AssertionError("penguin-perfmodel's DMA transfer list differs from its trace")
+    return listed
 
 
 def _jal_x0(imm: int) -> int:
@@ -76,7 +120,7 @@ class PenguinFunctionalRuntime:
                  *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
                  trace_payloads=True, compact_dram_prefix=None, math_proxy=None, memory_factory=None,
                  execution_metadata=None, immutable_loads=(), capacity_base=None, capacity_bytes=None,
-                 resident_images=None, max_cycles=None, interlocked=None, dma_audit=None):
+                 resident_images=None, max_cycles=None, interlocked=None, dma_audit=None, dma_memory=None, dma_limits=None):
         from tools.check_program_decode import decode_binary
 
         if type(memory_bytes) is not int or memory_bytes <= 0:
@@ -122,6 +166,10 @@ class PenguinFunctionalRuntime:
                 raise ValueError("immutable initial load exceeds capacity or overlaps another range")
             self.immutable_loads.append(dict(address=address, bytes=len(data), sha256=sha256(data).hexdigest()))
             memory_bytes = max(memory_bytes, end - self.base)
+        load, store = (memory_bytes, self.staging_bytes) if dma_limits is None else dma_limits
+        if load > memory_bytes or store > self.staging_bytes:
+            raise ValueError("DMA bounds exceed mapped device memory")
+        self.dma_window = dma_window(self.base, load, store, memory=dma_memory)
         self.memory = bytearray([0xa5]) * memory_bytes
         for address, data in immutable_loads:
             self.memory[address - self.base:address - self.base + len(data)] = data
@@ -137,9 +185,9 @@ class PenguinFunctionalRuntime:
         self.starts, self.polls, self.running = 0, 0, False
         self.errors, self.launches, self.transfers = [], [], []
         self.dma = dict(load=0, store=0)
-        # Executed DMA loads and stores per image, from one traced launch; later launches of the image reuse the split
-        # when the model's DMA0 instruction count equals its total, and are traced again otherwise.
-        self._dma_split = {}
+        self.dma_bytes, self.dma_spans, self.dma_sequence = Counter(), {}, sha256()
+        self.dma_transfers, self.dma_beyond_active = 0, 0
+        self._traced_images = set()
         self._instructions, self._current_image = 0, None
         self.residency = None
         if resident_images is not None:
@@ -246,7 +294,7 @@ class PenguinFunctionalRuntime:
     def _diagnose_resident_exit(self, raw, entry, memory):
         """Name a resident start that left its body: the words between the entry sequence and the body are zero and
         halt as illegal, and a re-entry into words 0 and 1 shows in the trace (a short traced rerun)."""
-        run = penguin_model.run_program(raw, pc=0, max_cycles=min(self.max_cycles or 100_000, 100_000),
+        run = penguin_model.run_program(raw, max_cycles=min(self.max_cycles or 100_000, 100_000),
                                         interlocked=self.interlocked, trace=True, binary=self.binary,
                                         scratch=self.output, **memory)
         pcs = [int(pc) for pc in _PC.findall(run.trace or "")]
@@ -263,13 +311,10 @@ class PenguinFunctionalRuntime:
         preload = [(at, initial)]
         memory = ({"dram": preload, "dump_dram": [(at, active)]} if kind == "dram"
                   else {"vmem": preload, "dump_vmem": [(at, active)]})
-        trace = self.dma_audit and digest not in self._dma_split
-        run = penguin_model.run_program(raw, pc=0, max_cycles=self.max_cycles, interlocked=self.interlocked,
-                                        trace=trace, binary=self.binary, scratch=self.output, **memory)
-        if self.dma_audit and not trace and sum(self._dma_split[digest].values()) != run.units["DMA0"]["instructions"]:
-            # data-dependent DMA control flow: trace this launch too
-            run = penguin_model.run_program(raw, pc=0, max_cycles=self.max_cycles, interlocked=self.interlocked,
-                                            trace=True, binary=self.binary, scratch=self.output, **memory)
+        trace = self.dma_audit and digest not in self._traced_images
+        run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=self.interlocked,
+                                        trace=trace, binary=self.binary, scratch=self.output,
+                                        **memory)
         if not run.halted or run.halt not in ("ebreak", "ecall"):
             if entry is not None:
                 self._diagnose_resident_exit(raw, entry, memory)
@@ -277,19 +322,15 @@ class PenguinFunctionalRuntime:
                                  f"error={run.error}")
         if run.instructions > self.max_instructions:
             raise AssertionError("launch exceeded the instruction budget")
+        listed = check_dma_evidence(run, trace=trace)
+        self.check_dma(run.dma, active)
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
         self.memory[:active] = actual
-        if run.trace is not None:
-            split = dict(load=0, store=0, config=0)
-            for name in _DMA.findall(run.trace):
-                split[name] += 1
-            if sum(split.values()) != run.units["DMA0"]["instructions"]:
-                raise AssertionError("traced DMA commands differ from the model's DMA0 instruction count")
-            self._dma_split[digest] = split
-        if self.dma_audit:
-            for key in ("load", "store"):
-                self.dma[key] += self._dma_split[digest][key]
+        if trace:
+            self._traced_images.add(digest)
+        for key in ("load", "store"):
+            self.dma[key] += listed[key]
         hashes = (dict(active_window_base=self.base, active_window_bytes=active,
                        active_memory_before_sha256=sha256(initial).hexdigest(),
                        active_memory_after_sha256=sha256(actual).hexdigest())
@@ -298,10 +339,33 @@ class PenguinFunctionalRuntime:
         self.launches.append(dict(index=self.starts, image_sha256=digest,
                                   **({} if entry is None else {"imem_entry": entry}),
                                   instructions=run.instructions, cycles=run.cycles, final_pc=run.pc,
-                                  halt_reason=run.halt, busy_cycles=run.busy_cycles(), **hashes))
+                                  halt_reason=run.halt, busy_cycles=run.busy_cycles(),
+                                  dma_transfers=len(run.dma), **hashes))
         self._instructions += run.instructions
         if self.starts % 128 == 0:
             self._refresh_progress("running")
+
+    def check_dma(self, rows, active):
+        """Refuse the launch if any executed transfer left the device window or VMEM; record what it moved."""
+        check_dma_bounds(rows, self.dma_window, self.starts)
+        base = self.dma_window["base"]
+        for row in rows:
+            operation, address, length = row["op"], row["addr"], row["bytes"]
+            if address + length > base + active:
+                self.dma_beyond_active += 1
+            self.dma_transfers += 1
+            self.dma_bytes[operation] += length
+            low, high = self.dma_spans.get(operation, (address, address + length))
+            self.dma_spans[operation] = min(low, address), max(high, address + length)
+            self.dma_sequence.update(json.dumps((operation, address, length), separators=(",", ":")).encode() + b"\n")
+
+    def dma_record(self):
+        """The per-transfer bounds audit."""
+        return dict(transfers=self.dma_transfers, commands=dict(self.dma), bytes=dict(self.dma_bytes),
+                    spans={key: dict(first=low, end=high) for key, (low, high) in self.dma_spans.items()},
+                    window=dict(self.dma_window), vmem_bytes=penguin_model.VMEM_BYTES,
+                    transfers_beyond_active_prefix=self.dma_beyond_active,
+                    ordered_events_sha256=self.dma_sequence.hexdigest())
 
     def _transfer(self, operation, address, value, count):
         if self.running:
@@ -357,7 +421,7 @@ class PenguinFunctionalRuntime:
             memory_audit=("per-image active DRAM prefix with hard model bounds" if self.compact_dram_prefix
                           else "whole declared DRAM window"),
             active_window_bytes=self.active_bytes,
-            dma_commands=dict(self.dma) if self.dma_audit else None,
+            dma_commands=dict(self.dma), dma_bounds=self.dma_record(), register_seed=penguin_model.REGISTER_SEED,
             total_instructions=sum(item["instructions"] for item in self.launches),
             total_cycles=sum(item["cycles"] for item in self.launches),
             image_plan_sha256={digest: sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

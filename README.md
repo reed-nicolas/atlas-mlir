@@ -55,7 +55,7 @@ ctest --test-dir build --output-on-failure
 Set `LD_LIBRARY_PATH=/path/to/compiler/lib:$LD_LIBRARY_PATH` when it differs
 from the system runtime; check with `build/bin/atlas-opt --version`.
 
-`ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532` with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
+`ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `PENGUIN_PIN` in [`penguin_model.py`](python/atlas_mlir/exactness/penguin_model.py), the one record of that pin (its `seed-registers-and-dma-log` branch, upstream `main` `bb2d5cd` with two commits that add `--seed` and every executed DMA transfer to `--json`), with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
 
 The LEGACY test modules in `test/legacy-npu-model-tests.txt` still need `npu_model`. CTest registers them, with the label `legacy-npu-model`, only when `-DATLAS_NPU_MODEL_ROOT` names an `npu_model` checkout (tested at `b97b2f5` with Python 3.14), and adds that path to `PYTHONPATH`. Install its dependencies before configuring.
 
@@ -176,7 +176,7 @@ scratchpad for Puffin over JTAG and refuses an overflow. `--simulate` runs the
 packaged positive and negative in Spike. See the [deployment guide](docs/deployment.md)
 for compiler prerequisites and limits.
 
-EXACT and every staged step execute device launches in penguin-perfmodel at `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532`, built with `cargo build --release --features rtl-numerics`. Set `ATLAS_PENGUIN_ROOT` to that clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
+EXACT and every staged step execute device launches in penguin-perfmodel at `PENGUIN_PIN`, built with `cargo build --release --features rtl-numerics`. Set `ATLAS_PENGUIN_ROOT` to that clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
 
 For a JTAG bench handoff, run both packaged file-only checks:
 

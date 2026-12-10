@@ -1,6 +1,6 @@
 # Exactness checker
 
-Deploy's EXACT gate (`deployment_gate.exact`) runs `check_model.py` on the packaged bundle: it builds the generated host C as a shared library, runs it at the published addresses with every device launch executed by the pinned penguin-perfmodel (`bb2d5cdfb085a46ea533e5635ebd7a55ce44b532`, built with `--features rtl-numerics`), compares the output bytes with the frozen expected output, and then runs a one-byte input mutation that must change an output. Staged deploys and `atlascc run OUT --simulate` run each step with the same `penguin_runtime.py`.
+Deploy's EXACT gate (`deployment_gate.exact`) runs `check_model.py` on the packaged bundle: it builds the generated host C as a shared library, runs it at the published addresses with every device launch executed by the pinned penguin-perfmodel (`penguin_model.PENGUIN_PIN`, its `seed-registers-and-dma-log` branch, upstream `main` `bb2d5cd` with two commits that add `--seed` and every executed DMA transfer to `--json`, built with `--features rtl-numerics`), compares the output bytes with the frozen expected output, and then runs a one-byte input mutation that must change an output. Staged deploys and `atlascc run OUT --simulate` run each step with the same `penguin_runtime.py`.
 
 ```
 python check_model.py --bundle OUT/bundle --out OUT/exact --receipt OUT/check.json \
@@ -11,18 +11,18 @@ The gate supplies every argument: the interpreter is `ATLAS_MODEL_CHECKER_PYTHON
 
 ## Reference model
 
-Build penguin-perfmodel at the pin with RTL numerics, then point `ATLAS_PENGUIN_ROOT` at the clean checkout.
+Build penguin-perfmodel at `PENGUIN_PIN` with RTL numerics, then point `ATLAS_PENGUIN_ROOT` at the clean checkout. `PENGUIN_PIN` in `penguin_model.py` is the one record of the pin; the deploy gate, the staged step runner, the device reference, the provenance pins, and the package workflow read it from there.
 
 ```
-git -C "$ATLAS_PENGUIN_ROOT" checkout bb2d5cdfb085a46ea533e5635ebd7a55ce44b532
+git -C "$ATLAS_PENGUIN_ROOT" checkout "$(python -B -c 'import penguin_model; print(penguin_model.PENGUIN_PIN)')"
 cargo build --release --features rtl-numerics --manifest-path "$ATLAS_PENGUIN_ROOT/Cargo.toml"
 ```
 
-`ATLAS_PENGUIN_BIN` optionally names the binary (default `target/release/npu-model-rs` under the root). `penguin_identity` refuses a checkout that is not clean at the pin and a binary that does not report the `atlas` hardware and `rtl` numerics.
+`ATLAS_PENGUIN_BIN` optionally names the binary (default `target/release/npu-model-rs` under the root). `penguin_identity` refuses a checkout with the wrong pin or changes in the checked paths and a binary that does not report the `atlas` hardware and `rtl` numerics.
 
-`penguin_model.py` runs the binary once per launch. It writes `program.bin`, preloads memory with `--dram` and `--vmem`, reads it back with `--dump-dram` and `--dump-vmem`, and takes cycles, halt, and error from `--json`. It parses per-unit instruction and busy-cycle counts from stdout and can request the Kanata trace.
+`penguin_model.py` runs the binary once per launch. It writes `program.bin`, preloads memory with `--dram` and `--vmem`, reads it back with `--dump-dram` and `--dump-vmem`, and takes cycles, halt, error, and every executed DMA transfer from `--json`. It parses per-unit instruction and busy-cycle counts from stdout and can request the Kanata trace.
 
-`penguin_runtime.py` holds `PenguinFunctionalRuntime`, a drop-in for `FunctionalModelRuntime` with the same callback ABI, checks, and `runtime.json` record. It passes `--interlocked` by default, so the model stalls on hazards as the RTL does. `ATLAS_PENGUIN_INTERLOCKED=0` instead refuses any schedule that needs a stall. The DMA audit counts executed DMA loads and stores from the trace. penguin-perfmodel at the pin reports no per-command DMA addresses, so DMA address bounds are not checked before execution. The active-window readback and immutable-range checks still apply.
+`penguin_runtime.py` holds `PenguinFunctionalRuntime`, a drop-in for `FunctionalModelRuntime` with the same callback ABI, checks, and `runtime.json` record. It passes `--interlocked` by default, so the model stalls on hazards as the RTL does. `ATLAS_PENGUIN_INTERLOCKED=0` instead refuses any schedule that needs a stall. Every launch starts its registers and MXU buffers from `--seed 217`, the seed npu_model's checkers used. Every executed transfer must reach DRAM (`mem` is `dram`), its DRAM range must lie in the device window (loads may reach the resident arena after it), and its VMEM range must lie in VMEM, after the model runs and before its memory is taken back, and a violation fails the launch; load and store counts come from the list, and each image's first launch is traced to cross-check them. The receipt keeps `bounds_checked_before_execution: false`, because penguin reports transfers only after it runs, and adds `bounds_checked_per_transfer: true` with the transfer count. The active-window readback and immutable-range checks also apply.
 
 `penguin_numerics.py` builds `penguin_rtl_math/lib.rs`, a C ABI over penguin-perfmodel's `rtl-math` crate, so Python numerics oracles use the model's own arithmetic in place of `npu_model.configs.numerics` and `rtl_math`.
 

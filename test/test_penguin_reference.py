@@ -72,6 +72,8 @@ def test_dma_from_vmem_bus_window_and_back_to_dram():
                                     dump_dram=[(0x8000_0000, 64)], interlocked=True)
     assert (run.halt, run.error) == ("ebreak", None)
     assert run.vmem == [payload] and run.dram == [payload]
+    assert [(row["op"], row["mem"], row["addr"], row["vmem"], row["bytes"]) for row in run.dma] == [
+        ("load", "vmem", 0x200C_0000, 0x1000, 64), ("store", "dram", 0x8000_0000, 0x1000, 64)]
     assert run.units["DMA0"]["instructions"] == 2  # dma.load and dma.store; dma.wait waits at issue
 
 

@@ -19,10 +19,13 @@ jobs:
         shell: bash -el {0}
     steps:
       - uses: actions/checkout@v4
+      - name: Read the penguin-perfmodel pin from the exactness checker
+        id: penguin
+        run: echo "revision=$(cd python/atlas_mlir/exactness && python3 -B -c 'import penguin_model; print(penguin_model.PENGUIN_PIN)')" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: ucb-ee194-tapeout/penguin-perfmodel
-          ref: bb2d5cdfb085a46ea533e5635ebd7a55ce44b532
+          ref: ${{ steps.penguin.outputs.revision }}
           path: out/package-penguin
       - name: Build the penguin-perfmodel reference model with the RTL's numerics
         run: |
@@ -126,10 +129,13 @@ jobs:
         with:
           name: atlas-mlir-linux-x86_64
           path: dist
+      - name: Read the penguin-perfmodel pin from the exactness checker
+        id: penguin
+        run: echo "revision=$(cd python/atlas_mlir/exactness && python3 -B -c 'import penguin_model; print(penguin_model.PENGUIN_PIN)')" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: ucb-ee194-tapeout/penguin-perfmodel
-          ref: bb2d5cdfb085a46ea533e5635ebd7a55ce44b532
+          ref: ${{ steps.penguin.outputs.revision }}
           path: out/package-penguin
       - name: Install the compiler and build the penguin-perfmodel reference model
         run: |

@@ -34,8 +34,6 @@ import numpy as np
 
 from .evaluator import Tensor
 
-# penguin-perfmodel (ucb-ee194-tapeout/penguin-perfmodel) at exactness/penguin_model.py PENGUIN_PIN
-MODEL_REVISION = "bb2d5cdfb085a46ea533e5635ebd7a55ce44b532"
 REFERENCE_MODEL = "penguin-perfmodel"
 from .target_rules import K_ORDER
 _TARGETS = frozenset({"atlas.quantize_act.default", "atlas.qlinear.default",
@@ -74,9 +72,11 @@ def penguin():
     for module in modules:
         if Path(module.__file__).resolve() != directory / (module.__name__ + ".py"):
             raise ValueError("loaded reference module differs from atlas_mlir/exactness: " + module.__name__)
-    if modules[0].PENGUIN_PIN != MODEL_REVISION:
-        raise ValueError("penguin_model.PENGUIN_PIN differs from the device reference pin " + MODEL_REVISION)
     return modules
+
+
+# penguin-perfmodel (ucb-ee194-tapeout/penguin-perfmodel) at exactness/penguin_model.py PENGUIN_PIN
+MODEL_REVISION = penguin()[0].PENGUIN_PIN
 
 def _raw(value, width):
     array = np.asarray(value)

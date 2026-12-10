@@ -18,7 +18,7 @@ dependencies = [
 [project.optional-dependencies]
 oot = [
   "xdsl==0.75.0",
-  "merlin @ https://github.com/ucb-bar/merlin/archive/b162c4966b52fd034986cc3fd033ed707ae4bf54.zip",
+  "merlin @ https://github.com/ucb-bar/merlin/archive/dc965f372511222a46c9d7d94bdefb353755914a.zip",
   "m2m @ git+https://github.com/ucb-bar/model2MLIR.git@76246dcb55450b9ed6aee9a98085b1ea0252dc12",
   "ml_dtypes>=0.5",
   "z3-solver==4.16.0.0",

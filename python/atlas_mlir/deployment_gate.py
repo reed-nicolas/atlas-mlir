@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from .deploy import Gate, Refusal, check_hashes, digest, safe_path
+from .exactness.penguin_model import PENGUIN_PIN
 
 # Completion deadline of one composed step, in simulation and on the bench. The slowest staged step measured in
 # simulation takes under 30 s, so 300 s leaves a tenfold margin and bounds how long a hung step holds the bench.
@@ -18,7 +19,6 @@ STEP_TIMEOUT_SECONDS = 300
 # The exactness checker this atlas-mlir ships (README.md there). It runs every launch in penguin-perfmodel at
 # PENGUIN_PIN; ATLAS_REFERENCE_MODEL=npu_model selects the LEGACY npu_model backend and its qualification instead.
 CHECKER = Path(__file__).resolve().with_name('exactness')
-PENGUIN_PIN = 'bb2d5cdfb085a46ea533e5635ebd7a55ce44b532'
 LEGACY = os.environ.get('ATLAS_REFERENCE_MODEL') == 'npu_model'
 CHECKER_FILES = (('check_model.py', 'functional_runtime.py', 'model_runtime.py', 'qualified_native_dot.py',
                   'qualified_native_dot.c', 'sources.py') if LEGACY else
@@ -325,12 +325,13 @@ def _case(bundle, output, label, record, deployment):
             or record.get('immutable_buffers_unchanged') is not True):
         raise Refusal('executed model case evidence missing')
     dma = record.get('dma', {})
-    # penguin-perfmodel at PENGUIN_PIN reports no per-command DMA addresses (GAPS.md P4), so its checker counts the
-    # executed loads and stores from the trace and declares the window bounds unchecked; the receipt keeps that flag.
-    # The active-window readback and immutable-range checks still apply. The LEGACY backend must check the bounds.
+    # penguin-perfmodel reports DMA transfers only after it runs, so its checker checks every transfer against the
+    # window before it takes the launch's memory back, never before execution. The LEGACY backend must check the bounds
+    # before execution.
     bounded = dma.get('bounds_checked_before_execution') is True or (
         not LEGACY and record.get('reference_model') == 'penguin-perfmodel'
-        and dma.get('bounds_checked_before_execution') is False)
+        and dma.get('bounds_checked_before_execution') is False
+        and dma.get('bounds_checked_per_transfer') is True and dma.get('transfers', 0) > 0)
     if (not bounded
             or any(dma.get('commands', {}).get(name, 0) <= 0 for name in ('load', 'store'))):
         raise Refusal('executed bounded DMA evidence missing')

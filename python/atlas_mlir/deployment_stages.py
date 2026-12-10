@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .deploy import Refusal, digest
+from .exactness.penguin_model import PENGUIN_PIN
 
 
 def _host_math(out):
@@ -88,7 +89,7 @@ def _evaluate(out, destination, log, inputs=None):
 def reference(context):
     """Execute the source evaluator using authenticated placement metadata only."""
     out = context['out']
-    selected = dict(reference_model='penguin-perfmodel', reference_model_revision='bb2d5cdfb085a46ea533e5635ebd7a55ce44b532',
+    selected = dict(reference_model='penguin-perfmodel', reference_model_revision=PENGUIN_PIN,
                     numerics='rtl', k_order='ascending-k32',
                     host_order={'default': 'lexicographic-f32', 'aten.mean.dim': 'torch-2.11-cpu-f32-sum-v1',
                                 'aten.conv2d.default': 'lexicographic-f32', 'aten.conv2d.padding': 'lexicographic-f32'})
