@@ -509,11 +509,16 @@ def call(target, args, kwargs, rules):
     if target in _REDUCTIONS:
         return _reduce(target, args, kwargs, rules)
     row = source_family(target, rules.get("source_family"))
-    if row is not None:
-        _signature(args, kwargs, arity(row.sequence), allowed=tuple(name for name, _, _ in row.kwargs))
+    if row is not None and (not row.literals or "source_family" in rules):
+        count = arity(row.sequence)
+        _signature(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
+        if any(type(actual) not in (int, float) or actual != expected
+               for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
+            raise ValueError("placed-device scalar literal differs from its selected family")
         if any(kwargs.get(name, default) != value for name, value, default in row.kwargs):
             raise ValueError("placed-device scalar modifier is unqualified")
-        operands = [_operand(value) for value in args]
+        values = args[:count]
+        operands = [_operand(value) for value in values]
         chip_exact = bool(row.lowered and not row.bound)
         if chip_exact and any(np.any((bits & 0x7fff) >= 0x7f80) for bits in operands):
             raise DomainRefusal("chip-exact row requires finite BF16 inputs")
@@ -521,7 +526,7 @@ def call(target, args, kwargs, rules):
         result = evaluate_sequence(rtl, row.sequence, operands, guarded=not chip_exact)
         if chip_exact:
             _normal_result(result)
-        return _pack(result, _dtype_of(args))
+        return _pack(result, _dtype_of(values))
     if target in _BINARY:
         operation = _BINARY[target]
         _signature(args, kwargs, 2, allowed=("alpha",) if operation in {"add", "sub"} else ("rounding_mode",) if operation == "div" else ())

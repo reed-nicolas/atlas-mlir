@@ -26,6 +26,7 @@ class Family:
     bound: tuple = ()
     declared: tuple = ()
     host_fallback: bool = False
+    literals: tuple = ()
 
 
 ONE, HALF = 0x3F80, 0x3F00
@@ -84,6 +85,9 @@ FAMILIES = (
            lowered=(("math.rsqrt", "linalg.yield"),), host_fallback=True),
     Family("exp", source="aten.exp.default", sequence=(("y", "exp", ("x",)),),
            lowered=(("math.exp", "linalg.yield"),), host_fallback=True),
+    Family("pow2", source="aten.pow.Tensor_Scalar", literals=(("exponent", 2),),
+           sequence=(("y", "square", ("x",)),),
+           lowered=(("arith.mulf", "linalg.yield"),), host_fallback=True),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
            lowered=SIGMOID_LOWERED),
     Family("gelu_tanh", source="aten.gelu.default", kwargs=(("approximate", "tanh", "none"),),

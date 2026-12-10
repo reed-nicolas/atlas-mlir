@@ -53,7 +53,7 @@ def _stage(op, body, site, shape):
 
 
 def _match(op, row, site):
-    if not row.lowered:
+    if not row.lowered or row.literals and _literals(op) != dict(row.literals):
         return None
     chain = [op]
     while len(chain) < len(row.lowered):
