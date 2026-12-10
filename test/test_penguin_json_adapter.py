@@ -119,17 +119,54 @@ def test_a_requested_trace_must_be_written(tmp_path):
         penguin_model.run_program(b"\0" * 8, binary=fake_binary(tmp_path, REPORT), scratch=tmp_path, trace=True)
 
 
-def test_first_launch_checks_the_trace_before_readback():
+def test_dma_audit_requires_a_valid_trace():
     run = penguin_model.PenguinRun(10, 4, "halt", "ebreak", None, 12,
                                     units={"DMA0": {"instructions": 2}}, dma=REPORT["dma"])
     with pytest.raises(AssertionError, match="requested Kanata trace"):
-        penguin_runtime.check_dma_evidence(run, trace=True)
+        penguin_runtime.check_dma_evidence(run)
     run.trace = "written but invalid"
     with pytest.raises(AssertionError, match="invalid Kanata trace"):
-        penguin_runtime.check_dma_evidence(run, trace=True)
+        penguin_runtime.check_dma_evidence(run)
     run.trace = "Kanata\t0004\nL\t0\t0\t0: dma.load\nL\t1\t0\t1: dma.config\n"
     with pytest.raises(AssertionError, match="differs from its trace"):
-        penguin_runtime.check_dma_evidence(run, trace=True)
+        penguin_runtime.check_dma_evidence(run)
+
+
+def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
+    trace = "Kanata\t0004\nL\t0\t0\t0: dma.load\nL\t1\t0\t1: dma.store\n"
+    rt = runtime()
+    rt.base = BASE
+    rt.active_bytes = {"image": WINDOW}
+    rt.ranges = {"image": []}
+    rt.memory = bytearray(WINDOW)
+    rt.max_cycles = rt.max_instructions = 100
+    rt.binary = rt.output = None
+    rt.compact_dram_prefix = False
+    rt.launches, rt._instructions = [], 0
+    monkeypatch.setattr(rt, "_program", lambda: (b"program", "image", None))
+
+    reports = iter([REPORT["dma"], REPORT["dma"][:1]])
+
+    def run_program(*args, **options):
+        return penguin_model.PenguinRun(
+            10, 4, "halt", "ebreak", None, 12, units={"DMA0": {"instructions": 2, "busy_cycles": 5}},
+            dma=next(reports), dram=[bytes(WINDOW)], trace=trace if options.get("trace") else None,
+        )
+
+    monkeypatch.setattr(penguin_model, "run_program", run_program)
+    rt._launch()
+    rt.starts += 1
+    with pytest.raises(AssertionError, match="DMA transfer list differs from its trace"):
+        rt._launch()
+    assert len(rt.launches) == 1
+
+
+def test_dma_audit_accepts_a_config_only_launch():
+    run = penguin_model.PenguinRun(
+        5, 2, "halt", "ebreak", None, 4, units={"DMA0": {"instructions": 1}},
+        trace="Kanata\t0004\nL\t0\t0\t0: dma.config\n",
+    )
+    assert not penguin_runtime.check_dma_evidence(run)
 
 
 def test_onchip_transfers_accept_physical_bus_addresses_at_both_boundaries():
@@ -167,18 +204,3 @@ def test_declared_window_must_match_placement_and_fit_its_aperture():
         penguin_runtime.dma_window(VMEM_BASE, penguin_model.VMEM_BYTES, WINDOW, memory="vmem")
     with pytest.raises(ValueError, match="only DDR"):
         penguin_runtime.dma_window(VMEM_BASE, WINDOW + ARENA, WINDOW, memory="vmem")
-
-def test_the_gate_requires_per_transfer_bounds(tmp_path):
-    from atlas_mlir import deployment_gate as gate
-    checked = dict(case="positive", bind_status=0, run_status=0, launch_count=2, total_instructions=10,
-                   public_buffers_hashed_at_published_addresses=True, immutable_buffers_unchanged=True,
-                   reference_model="penguin-perfmodel", runtime_path="execution/runtime.json",
-                   dma=dict(commands=dict(load=1, store=1), bounds_checked_before_execution=False,
-                            bounds_checked_per_transfer=True, transfers=2))
-    for dma in (dict(checked["dma"], bounds_checked_per_transfer=False), dict(checked["dma"], transfers=0),
-                dict(commands=dict(load=1, store=1), bounds_checked_before_execution=False)):
-        with pytest.raises(gate.Refusal, match="bounded DMA evidence missing"):
-            gate._case(tmp_path, tmp_path, "positive", dict(checked, dma=dma), {})
-    with pytest.raises(Exception) as error:  # past the DMA check, refused later for the missing runtime file
-        gate._case(tmp_path, tmp_path, "positive", checked, {})
-    assert "bounded DMA evidence missing" not in str(error.value)

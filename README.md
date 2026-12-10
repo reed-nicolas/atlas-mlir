@@ -57,10 +57,10 @@ from the system runtime; check with `build/bin/atlas-opt --version`.
 
 `ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `PENGUIN_PIN` in [`penguin_model.py`](python/atlas_mlir/exactness/penguin_model.py), the one record of that pin (its `seed-registers-and-dma-log` branch, upstream `main` `bb2d5cd` with two commits that add `--seed` and every executed DMA transfer to `--json`), with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
 
-The LEGACY test modules in `test/legacy-npu-model-tests.txt` still need `npu_model`. CTest registers them, with the label `legacy-npu-model`, only when `-DATLAS_NPU_MODEL_ROOT` names an `npu_model` checkout (tested at `b97b2f5` with Python 3.14), and adds that path to `PYTHONPATH`. Install its dependencies before configuring.
+The test modules in `test/legacy-npu-model-tests.txt` still need `npu_model`, which no longer runs here, and CTest does not register them.
 
 CTest runs the portable tests with no hardware. Tests that run the RTL need
-`ATLAS_RTL_ROOT`, `ATLAS_MODEL_ROOT`, `ATLAS_ASSEMBLER_ROOT`, `ATLAS_ARC_MODEL`,
+`ATLAS_RTL_ROOT`, `ATLAS_ASSEMBLER_ROOT`, `ATLAS_ARC_MODEL`,
 `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.

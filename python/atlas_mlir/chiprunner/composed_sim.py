@@ -3,13 +3,14 @@
 No tensor operations are implemented here. NPU words are independently decoded,
 re-encoded, and executed by the pinned cycle model. Spike executes host code.
 A linked step ELF runs unchanged in Spike with Atlas devices (spike_atlas.cc): its IMEM
-and CSR words reach the model checker's functional runtime, which executes every launch
-in the pinned model (numerics="rtl") over the shared VMEM. A step application without
+and CSR words reach the penguin runtime (exactness/penguin_runtime.py), which executes every
+launch in the pinned model (numerics="rtl") over the shared VMEM. A step application without
 an ELF runs as the model checker runs one: its generated driver natively at the published
 window address, with the same runtime.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -59,6 +60,7 @@ def tool(name, default):
     return os.path.abspath(value)
 
 
+@lru_cache(maxsize=1)
 def reference_model():
     """The step runtime's penguin_model.py, which records the reference model's repository and pin."""
     path = application_runtime()[0] / 'penguin_model.py'
@@ -70,34 +72,27 @@ def reference_model():
 
 
 def model_root():
-    """The penguin-perfmodel checkout (ATLAS_PENGUIN_ROOT), clean at PENGUIN_PIN, whose release binary is the model."""
+    """The penguin-perfmodel checkout (ATLAS_PENGUIN_ROOT), refused unless penguin_identity accepts it and its binary."""
     value = os.environ.get('ATLAS_PENGUIN_ROOT')
     if not value:
         raise ValueError('ATLAS_PENGUIN_ROOT is required')
     root = safe_path(value)
-    head = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], timeout=10, text=True).strip()
-    if head != reference_model().PENGUIN_PIN:
-        raise ValueError('penguin-perfmodel is not at the required pinned revision')
-    # Everything but the build output must match the commit.
-    dirty = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain',
-        '--untracked-files=all', '--', '.', ':(exclude)target'], timeout=10, text=True)
-    if dirty:
-        raise ValueError('pinned penguin-perfmodel source has local changes')
+    reference_model().penguin_identity(root)
     return root
 
 
 def application_runtime():
-    """The model checker's functional runtime (generated host callbacks over the pinned model).
+    """The penguin runtime (generated host callbacks over the pinned model) and the hashes of its files.
 
     It is atlas_mlir/exactness of the importable atlas-mlir, found without importing the compiler, also from a kit's
     bench/ copy of this file.
     """
     if 'COMPOSED_RUNTIME_PATH' in os.environ:
-        raise ValueError('COMPOSED_RUNTIME_PATH is retired: steps run with the functional runtime atlas-mlir ships '
+        raise ValueError('COMPOSED_RUNTIME_PATH is retired: steps run with the penguin runtime atlas-mlir ships '
                          'in atlas_mlir/exactness; unset it')
     package = importlib.util.find_spec('atlas_mlir')
     if package is None or not package.origin:
-        raise ValueError('step regions require the atlas_mlir package, which ships the functional runtime')
+        raise ValueError('step regions require the atlas_mlir package, which ships the penguin runtime')
     runtime = safe_path(Path(package.origin).parent / 'exactness')
     return runtime, {name: _hash(runtime / name)
                      for name in ('penguin_runtime.py', 'penguin_model.py', 'model_runtime.py', 'sources.py')}
@@ -112,10 +107,9 @@ def runtime_identity():
     decoder = atlas / 'tools' / 'check_program_decode.py'
     binder = atlas / 'tools' / 'model_instructions.py'
     inventory = atlas / 'docs' / 'selected-variant-inventory.json'
-    binary = Path(os.environ.get('ATLAS_PENGUIN_BIN') or root / 'target/release/npu-model-rs')
     model = reference_model()
     identity = dict(model_repository=model.PENGUIN_REPOSITORY, model_commit=model.PENGUIN_PIN, numerics='rtl',
-        model_binary_sha256=_hash(os.path.realpath(binary)),
+        model_binary_sha256=_hash(model.penguin_binary(root)),
         model_python_sha256=_hash(os.path.realpath(python)), spike_sha256=_hash(os.path.realpath(spike)),
         decoder_sha256=_hash(decoder), binder_sha256=_hash(binder),
         decoder_inventory_check_sha256=_hash(atlas / 'tools' / 'check_variant_inventory.py'),
@@ -519,7 +513,7 @@ def _device_worker(path):
         raise TimeoutError('device cycle limit reached')
     if not run.halted or run.halt not in ('ecall', 'ebreak'):
         raise ValueError('device program did not signal a legal completion trap')
-    listed = check_dma_evidence(run, trace=True)
+    listed = check_dma_evidence(run)
     check_dma_bounds(run.dma, window, 1)
     (request_path.parent/'trace.kanata').write_text(run.trace)
     outputs = [dict(address=row['address'], data=data.hex())
@@ -570,24 +564,20 @@ def resident_schedule(deployment):
 
 
 def step_runtime(request, work, base, size, *, dma_memory=None, dma_limits=None, resident_images=None):
-    from penguin_runtime import PenguinFunctionalRuntime as FunctionalModelRuntime
+    from penguin_runtime import PenguinFunctionalRuntime
 
-    options = {}
     if 'manifest' in request:
-        manifest = safe_path(request['manifest'])
-        raw = manifest.read_bytes()
+        raw = safe_path(request['manifest']).read_bytes()
         expected = request.get('manifest_sha256')
         if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
             raise ValueError('kit manifest changed after verification')
-        # npu_model's qualified native arithmetic and its packaged qualification are retired: penguin-perfmodel
-        # computes every instruction itself, so a kit's qualification files are neither needed nor read.
     images = [safe_path(row['program']).read_bytes() for row in request['images']]
     plans = {hashlib.sha256(raw).hexdigest(): json.loads(safe_path(row['plan']).read_text())
              for raw, row in zip(images, request['images'])}
-    return FunctionalModelRuntime(safe_path(request['atlas_root']), safe_path(request['model_root']), images,
+    return PenguinFunctionalRuntime(safe_path(request['atlas_root']), safe_path(request['model_root']), images,
         work / 'execution', memory_base=base, memory_bytes=size,
         image_plans=plans, max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
-        resident_images=resident_images, dma_memory=dma_memory, dma_limits=dma_limits, **options)
+        resident_images=resident_images, dma_memory=dma_memory, dma_limits=dma_limits)
 
 
 def _application_sources(request, shim):
@@ -631,7 +621,7 @@ def _run_application(request, work, base, size):
 
 
 def _run_elf(request, work, base, size):
-    """Run the unchanged step ELF in Spike; Atlas IMEM and CSR words reach the functional runtime."""
+    """Run the unchanged step ELF in Spike; Atlas IMEM and CSR words reach the penguin runtime."""
     vmem_path = work / 'vmem.bin'
     with vmem_path.open('wb') as stream:
         stream.truncate(VMEM_BYTES)

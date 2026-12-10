@@ -2,8 +2,8 @@
 
 penguin-perfmodel (https://github.com/ucb-ee194-tapeout/penguin-perfmodel) is a Rust crate whose binary is named
 npu-model-rs. PENGUIN_PIN is its seed-registers-and-dma-log branch, main bb2d5cd with two commits that add --seed and
-every executed DMA transfer with its physical bus address to --json. It is the one record of the pin; the rest of atlas-mlir reads it from here. It
-must be built with the rtl-numerics feature, which computes as the RTL does, bit for bit:
+every executed DMA transfer with its physical bus address to --json. The rest of atlas-mlir
+reads this pin here and uses the pinned build's reference arithmetic with the rtl-numerics feature:
 
     git -C $ATLAS_PENGUIN_ROOT checkout PENGUIN_PIN
     cargo build --release --features rtl-numerics --manifest-path $ATLAS_PENGUIN_ROOT/Cargo.toml
@@ -49,8 +49,7 @@ def penguin_root() -> Path:
 
 
 def penguin_binary(root: Path | None = None) -> Path:
-    value = os.environ.get("ATLAS_PENGUIN_BIN")
-    binary = Path(value) if value else (root or penguin_root()) / "target/release/npu-model-rs"
+    binary = (root or penguin_root()) / "target/release/npu-model-rs"
     if not binary.is_file():
         raise FileNotFoundError(f"penguin-perfmodel binary is missing: {binary}; build it with "
                                 "cargo build --release --features rtl-numerics")
@@ -195,3 +194,11 @@ def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(),
             if not run.trace:
                 raise RuntimeError("penguin-perfmodel did not write the requested Kanata trace")
     return run
+
+
+def run_at(program: bytes, address: int, memory: bytes, **options) -> tuple[PenguinRun, bytes]:
+    """One launch with memory preloaded at a bus address (DRAM, or VMEM through its bus window); returns the run and
+    that range read back after it. options go to run_program."""
+    kind, at = bus_target(address, len(memory))
+    run = run_program(program, **{kind: [(at, bytes(memory))], f"dump_{kind}": [(at, len(memory))]}, **options)
+    return run, getattr(run, kind)[0]

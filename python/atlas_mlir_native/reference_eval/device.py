@@ -7,8 +7,7 @@ penguin-perfmodel's rtl-math crate (through atlas_mlir/exactness/penguin_numeric
 is used only by :func:`qualify` to cross-check the selected MXU and FP8 pack paths.
 
 Contractions require explicit target rules: ``reference_model_revision`` (the
-penguin-perfmodel pin; the retired key ``npu_model_revision`` is accepted only if it
-names that pin), ``numerics="rtl"``, optional ``selected_unit`` (mxu0/mxu1) for
+penguin-perfmodel pin), ``numerics="rtl"``, optional ``selected_unit`` (mxu0/mxu1) for
 diagnostic overrides, and ``k_order="ascending-k32"``. Otherwise the shared target
 rule selects the unit from the declared compiler route. ``reference_model_root``
 may be supplied in rules or ATLAS_PENGUIN_ROOT, and must be the checkout that
@@ -389,10 +388,8 @@ def _authenticate(root):
 
 
 def _root(target_rules):
-    """The penguin-perfmodel checkout: rules reference_model_root (or the retired npu_model_root), else
-    ATLAS_PENGUIN_ROOT. Either way it is authenticated at the pin, so a stale npu_model checkout fails."""
-    root = (target_rules.get("reference_model_root") or target_rules.get("npu_model_root")
-            or os.environ.get("ATLAS_PENGUIN_ROOT"))
+    """The penguin-perfmodel checkout: rules reference_model_root, else ATLAS_PENGUIN_ROOT, authenticated at the pin."""
+    root = target_rules.get("reference_model_root") or os.environ.get("ATLAS_PENGUIN_ROOT")
     if not root:
         raise ValueError("device arithmetic requires the pinned reference_model_root or ATLAS_PENGUIN_ROOT")
     return root
@@ -402,10 +399,9 @@ def _rules(target_rules, *, contraction, k_extent=None):
     if not isinstance(target_rules, Mapping):
         raise ValueError("device arithmetic requires declared target rules")
     pins = {MODEL_REVISION, MODEL_REVISION[:7]}
-    revisions = [target_rules[key] for key in ("reference_model_revision", "npu_model_revision") if key in target_rules]
-    if not revisions or any(revision not in pins for revision in revisions):
+    if target_rules.get("reference_model_revision") not in pins:
         raise ValueError(f"device arithmetic requires pinned {REFERENCE_MODEL} reference_model_revision "
-                         f"{MODEL_REVISION}; a stale npu_model_revision is refused")
+                         f"{MODEL_REVISION}")
     if target_rules.get("numerics") != "rtl":
         raise ValueError("device arithmetic requires explicit numerics=rtl")
     unit = target_rules.get("selected_unit")

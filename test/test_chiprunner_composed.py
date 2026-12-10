@@ -204,7 +204,7 @@ def test_simulator_exposes_resident_schedule():
 
     deployment = {'provider': {}}
     schedule = Mock(return_value=None)
-    with patch.dict(sys.modules, {'functional_runtime': SimpleNamespace(resident_schedule=schedule)}):
+    with patch.dict(sys.modules, {'penguin_runtime': SimpleNamespace(resident_schedule=schedule)}):
         assert composed_sim.resident_schedule(deployment) is None
     schedule.assert_called_once_with(deployment)
 

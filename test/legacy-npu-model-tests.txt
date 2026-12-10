@@ -1,5 +1,5 @@
 # LEGACY: test modules that still need ucb-ee194-tapeout/npu_model (b97b2f5) or its assembler, numerics, or helpers.
-# penguin-perfmodel replaced npu_model as the reference; these run only when CMake gets -DATLAS_NPU_MODEL_ROOT.
+# penguin-perfmodel replaced npu_model as the reference, and CMake does not register these until they are ported.
 # Generated from a grep for npu_model, npu-model, NPU_MODEL, atlas_assembler, rust_model, ATLAS_RUST_NPU_MODEL,
 # device_boundary_model, exponent_restoration_model, power2_restoration_model, float_isa_c, and model_provenance.
 test_activation_quantize_application

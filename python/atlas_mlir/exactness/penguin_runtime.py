@@ -1,15 +1,16 @@
-"""The generated host callbacks over penguin-perfmodel: the functional reference that replaces npu_model.
+"""The generated host callbacks over penguin-perfmodel, the functional reference the exactness gate checks against.
 
-PenguinFunctionalRuntime keeps FunctionalModelRuntime's callback ABI, constructor, checks, and runtime.json record,
-and executes every launch in the pinned penguin-perfmodel binary (penguin_model.py) instead of npu_model. Each launch
+PenguinFunctionalRuntime serves the generated host's callback ABI, checks each launch, writes the runtime.json record,
+and executes every launch in the pinned penguin-perfmodel binary (penguin_model.py). The model stalls on hazards
+(--interlocked), as the RTL does when it arbitrates VMEM banks and backpressures DMA. Each launch
 gets the host's device memory as its DRAM (or as VMEM, when the device window is the VMEM bus window
 [0x2000_0000, 0x2018_0000)), VMEM filled with 0xCD, and the launched IMEM image; afterwards the device memory is read
-back with --dump-dram or --dump-vmem and checked against the image's declared outputs, exactly as before.
+back with --dump-dram or --dump-vmem and checked against the image's declared outputs.
 
-Every executed DMA transfer in the model's JSON report is checked against the device window (loads may also reach the
-resident arena after it) and VMEM before the launch's memory is taken back, and the launch fails on any violation.
+Each DMA transfer must stay inside the declared bus window and VMEM, with DDR loads also allowed in the resident
+arena. A violation fails the launch before its memory is taken back.
 
-What penguin-perfmodel computes is what the gate checks. No npu_model module is imported here.
+What penguin-perfmodel computes is what the gate checks.
 """
 from __future__ import annotations
 
@@ -17,7 +18,6 @@ import ctypes as ct
 from collections import Counter
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
 
@@ -54,20 +54,17 @@ def check_dma_bounds(rows, window, launch):
             raise AssertionError(f"DMA {operation} leaves VMEM: offset {vmem:#x}+{length} {location}")
 
 
-def check_dma_evidence(run, *, trace):
+def check_dma_evidence(run):
+    if not run.trace:
+        raise AssertionError("penguin-perfmodel did not provide the requested Kanata trace")
+    if not run.trace.startswith("Kanata\t0004\n") or not _PC.search(run.trace):
+        raise AssertionError("penguin-perfmodel provided an invalid Kanata trace")
+    traced = Counter(_DMA.findall(run.trace))
+    if sum(traced.values()) != run.units["DMA0"]["instructions"]:
+        raise AssertionError("traced DMA commands differ from the model's DMA0 instruction count")
     listed = Counter(row["op"] for row in run.dma)
-    if sum(listed.values()) > run.units["DMA0"]["instructions"]:
-        raise AssertionError("reported DMA transfers exceed the model's DMA0 instruction count")
-    if trace:
-        if not run.trace:
-            raise AssertionError("penguin-perfmodel did not provide the requested Kanata trace")
-        if not run.trace.startswith("Kanata\t0004\n") or not _PC.search(run.trace):
-            raise AssertionError("penguin-perfmodel provided an invalid Kanata trace")
-        traced = Counter(_DMA.findall(run.trace))
-        if sum(traced.values()) != run.units["DMA0"]["instructions"]:
-            raise AssertionError("traced DMA commands differ from the model's DMA0 instruction count")
-        if any(traced[key] != listed[key] for key in ("load", "store")):
-            raise AssertionError("penguin-perfmodel's DMA transfer list differs from its trace")
+    if any(traced[key] != listed[key] for key in ("load", "store")):
+        raise AssertionError("penguin-perfmodel's DMA transfer list differs from its trace")
     return listed
 
 
@@ -78,7 +75,7 @@ def _jal_x0(imm: int) -> int:
 
 
 def resident_schedule(deployment):
-    """The deployment's resident start schedule, or None for the word-0 rule (moved here from functional_runtime)."""
+    """The deployment's resident start schedule, or None for the word-0 rule."""
     provider = deployment["provider"]
     record = provider.get("imem_residency")
     if not record:
@@ -114,13 +111,12 @@ def resident_schedule(deployment):
 
 
 class PenguinFunctionalRuntime:
-    """FunctionalModelRuntime's callback ABI, with every launch executed by penguin-perfmodel."""
+    """The generated host's callback ABI, with every launch executed by penguin-perfmodel."""
 
     def __init__(self, atlas_root: Path, model_root: Path | None, images: list[bytes], output: Path,
                  *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
-                 trace_payloads=True, compact_dram_prefix=None, math_proxy=None, memory_factory=None,
-                 execution_metadata=None, immutable_loads=(), capacity_base=None, capacity_bytes=None,
-                 resident_images=None, max_cycles=None, interlocked=None, dma_audit=None, dma_memory=None, dma_limits=None):
+                 trace_payloads=True, compact_dram_prefix=None, immutable_loads=(), capacity_base=None,
+                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None):
         from tools.check_program_decode import decode_binary
 
         if type(memory_bytes) is not int or memory_bytes <= 0:
@@ -129,19 +125,11 @@ class PenguinFunctionalRuntime:
             raise ValueError("max_instructions must be a positive integer")
         if type(trace_payloads) is not bool:
             raise ValueError("trace_payloads must be Boolean")
-        # npu_model's qualified native MXU1 proxy and uniform VMEM factory were speedups for a slow model. penguin
-        # computes every instruction itself at RTL numerics, so they are accepted for call compatibility and unused.
-        self.unused_execution_metadata = execution_metadata
         self.model_root = Path(model_root) if model_root else penguin_model.penguin_root()
         self.identity = penguin_model.penguin_identity(self.model_root)
         self.binary = Path(self.identity["binary"])
         # A bound always applies, so a body that loops cannot hang the gate: 100 cycles per budgeted instruction.
-        self.max_cycles = (max_cycles if max_cycles is not None
-                           else int(os.environ.get("ATLAS_PENGUIN_MAX_CYCLES", 0)) or 100 * max_instructions)
-        # The RTL arbitrates VMEM banks and backpressures DMA, so the model stalls on hazards (--interlocked) by default;
-        # ATLAS_PENGUIN_INTERLOCKED=0 instead refuses any schedule that needs a stall.
-        self.interlocked = (os.environ.get("ATLAS_PENGUIN_INTERLOCKED", "1") == "1") if interlocked is None else interlocked
-        self.dma_audit = (os.environ.get("ATLAS_PENGUIN_DMA_AUDIT", "1") == "1") if dma_audit is None else dma_audit
+        self.max_cycles = 100 * max_instructions if max_cycles is None else max_cycles
         self.inventory = json.loads((Path(atlas_root) / "docs/selected-variant-inventory.json").read_text())
         self.images = {sha256(raw).hexdigest(): (raw, decode_binary(self.inventory, raw)) for raw in images}
         for raw, decoded in self.images.values():
@@ -187,7 +175,6 @@ class PenguinFunctionalRuntime:
         self.dma = dict(load=0, store=0)
         self.dma_bytes, self.dma_spans, self.dma_sequence = Counter(), {}, sha256()
         self.dma_transfers, self.dma_beyond_active = 0, 0
-        self._traced_images = set()
         self._instructions, self._current_image = 0, None
         self.residency = None
         if resident_images is not None:
@@ -276,15 +263,13 @@ class PenguinFunctionalRuntime:
         words, imem = resident["words"][digest], resident["imem"]
         if not 2 <= entry <= resident["imem_words"] - len(words):
             raise AssertionError("published resident entry or image lies outside IMEM")
-        # As FunctionalModelRuntime: word 0 must be exactly the jump to this start's entry and word 1 a NOP.
+        # Word 0 must be exactly the jump to this start's entry and word 1 a NOP.
         if imem[0] != _jal_x0(2 * entry):
             raise AssertionError("IMEM word 0 is not the jump to this start's published entry")
         if imem[1] != _NOP:
             raise AssertionError("IMEM word 1, the entry jump's delay slot, is not a NOP")
         if imem[entry:entry + len(words)] != words:
             raise AssertionError("IMEM at the published entry differs from this start's compiled image")
-        if imem[0] is None or imem[1] is None:
-            raise AssertionError("IMEM words 0 and 1, the entry jump and its delay slot, were never written")
         # The model executes the real IMEM from word 0, so the entry jump is executed, not only compared. Words that
         # were never written are zero, which the model decodes as illegal and halts on; that refuses the start.
         end = entry + len(words)
@@ -294,8 +279,8 @@ class PenguinFunctionalRuntime:
     def _diagnose_resident_exit(self, raw, entry, memory):
         """Name a resident start that left its body: the words between the entry sequence and the body are zero and
         halt as illegal, and a re-entry into words 0 and 1 shows in the trace (a short traced rerun)."""
-        run = penguin_model.run_program(raw, max_cycles=min(self.max_cycles or 100_000, 100_000),
-                                        interlocked=self.interlocked, trace=True, binary=self.binary,
+        run = penguin_model.run_program(raw, max_cycles=min(self.max_cycles, 100_000),
+                                        interlocked=True, trace=True, binary=self.binary,
                                         scratch=self.output, **memory)
         pcs = [int(pc) for pc in _PC.findall(run.trace or "")]
         if pcs.count(0) > 1 or pcs.count(1) > 1:
@@ -311,9 +296,8 @@ class PenguinFunctionalRuntime:
         preload = [(at, initial)]
         memory = ({"dram": preload, "dump_dram": [(at, active)]} if kind == "dram"
                   else {"vmem": preload, "dump_vmem": [(at, active)]})
-        trace = self.dma_audit and digest not in self._traced_images
-        run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=self.interlocked,
-                                        trace=trace, binary=self.binary, scratch=self.output,
+        run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=True,
+                                        trace=True, binary=self.binary, scratch=self.output,
                                         **memory)
         if not run.halted or run.halt not in ("ebreak", "ecall"):
             if entry is not None:
@@ -322,13 +306,11 @@ class PenguinFunctionalRuntime:
                                  f"error={run.error}")
         if run.instructions > self.max_instructions:
             raise AssertionError("launch exceeded the instruction budget")
-        listed = check_dma_evidence(run, trace=trace)
+        listed = check_dma_evidence(run)
         self.check_dma(run.dma, active)
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
         self.memory[:active] = actual
-        if trace:
-            self._traced_images.add(digest)
         for key in ("load", "store"):
             self.dma[key] += listed[key]
         hashes = (dict(active_window_base=self.base, active_window_bytes=active,
@@ -413,15 +395,15 @@ class PenguinFunctionalRuntime:
         if after["binary_sha256"] != self.identity["binary_sha256"] or after["revision"] != self.identity["revision"]:
             self.errors.append("reference model changed during execution")
         record = dict(backend="penguin-perfmodel", numerics="rtl", model_revision=after["revision"],
-            model_identity=after, interlocked=self.interlocked,
+            model_identity=after, interlocked=True,
             arithmetic="penguin-perfmodel rtl-numerics executing the published IMEM words",
             timing="penguin-perfmodel cycles per launch (reported; not part of the exactness verdict)",
             errors=self.errors, launches=self.launches, transfers=self.transfers, trace_payloads=self.trace_payloads,
             compact_dram_prefix=self.compact_dram_prefix, host_memory_bytes=len(self.memory),
-            memory_audit=("per-image active DRAM prefix with hard model bounds" if self.compact_dram_prefix
-                          else "whole declared DRAM window"),
+            memory_audit=("per-image active device prefix with hard model bounds" if self.compact_dram_prefix
+                          else "whole declared device window"),
             active_window_bytes=self.active_bytes,
-            dma_commands=dict(self.dma), dma_bounds=self.dma_record(), register_seed=penguin_model.REGISTER_SEED,
+            dma_bounds=self.dma_record(), register_seed=penguin_model.REGISTER_SEED,
             total_instructions=sum(item["instructions"] for item in self.launches),
             total_cycles=sum(item["cycles"] for item in self.launches),
             image_plan_sha256={digest: sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -437,7 +419,3 @@ class PenguinFunctionalRuntime:
         if self.errors:
             raise AssertionError(self.errors)
         return record
-
-
-FunctionalModelRuntime = PenguinFunctionalRuntime
-ModelRuntime = PenguinFunctionalRuntime

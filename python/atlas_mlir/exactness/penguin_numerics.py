@@ -10,7 +10,6 @@ from __future__ import annotations
 import ctypes as ct
 from functools import lru_cache
 from hashlib import sha256
-import os
 from pathlib import Path
 import subprocess
 
@@ -26,10 +25,11 @@ _SOURCE = Path(__file__).with_name("penguin_rtl_math") / "lib.rs"
 @lru_cache(maxsize=None)
 def library() -> ct.CDLL:
     root = penguin_model.penguin_root()
-    penguin_model.penguin_identity(root)
+    identity = penguin_model.penguin_identity(root)
     source = _SOURCE.read_bytes()
     key = sha256(source + str(root).encode() + penguin_model.PENGUIN_PIN.encode()).hexdigest()[:16]
-    cache = Path(os.environ.get("ATLAS_PENGUIN_NUMERICS_CACHE") or root / "target" / "atlas-rtl-math-ffi") / key
+    # Beside the model binary, in ROOT/target, the cargo target directory it was built in.
+    cache = Path(identity["binary"]).parents[1] / "atlas-rtl-math-ffi" / key
     built = cache / "target/release/libpenguin_rtl_math.so"
     if not built.exists():
         (cache / "src").mkdir(parents=True, exist_ok=True)
@@ -38,7 +38,8 @@ def library() -> ct.CDLL:
             '[package]\nname = "penguin_rtl_math"\nversion = "0.1.0"\nedition = "2024"\n\n'
             '[lib]\ncrate-type = ["cdylib"]\n\n[workspace]\n\n'
             f'[dependencies]\nrtl-math = {{ path = "{root / "rtl-math"}" }}\n')
-        subprocess.run(["cargo", "build", "--release", "--offline", "--quiet"], cwd=cache, check=True)
+        subprocess.run(["cargo", "build", "--release", "--offline", "--quiet",
+                        "--target-dir", str(cache / "target")], cwd=cache, check=True)
     lib = ct.CDLL(str(built))
     p16, p8 = ct.POINTER(ct.c_uint16), ct.POINTER(ct.c_uint8)
     lib.prm_binary.argtypes = [ct.c_uint32, p16, p16, p16, ct.c_size_t]

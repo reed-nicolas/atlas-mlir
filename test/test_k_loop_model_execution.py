@@ -1,7 +1,7 @@
 """Execute counted DMA/MXU loops on penguin-perfmodel, the Atlas reference (requires ATLAS_PENGUIN_ROOT).
 
-Ported from npu_model (b97b2f5, numerics="rtl", randomize_init seed 197): penguin-perfmodel has no randomized register
-initialization, so VMEM is filled with 0xCD as before and every other state starts at the model's reset.
+Ported from npu_model (b97b2f5, numerics="rtl", randomize_init seed 197): penguin-perfmodel starts the registers
+and MXU buffers from penguin_model.REGISTER_SEED instead, and VMEM is filled with 0xCD as before.
 """
 
 import json
