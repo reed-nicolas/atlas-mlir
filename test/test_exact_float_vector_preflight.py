@@ -8,6 +8,7 @@ from atlas_mlir_native.float_virtual import binary_vector_preflight
 
 from test_exact_float_device import request
 
+
 class VectorPreflightTest(unittest.TestCase):
     def test_option_is_explicit_and_validated(self):
         with codegen_options(replace(current_codegen_options(), exact_binary_vector_preflight=False)):
@@ -34,6 +35,7 @@ class VectorPreflightTest(unittest.TestCase):
         self.assertIn('col_max', selected)
         with self.assertRaises(ValueError), codegen_options(replace(current_codegen_options(), exact_cast_vector_preflight='true')):
             cast_vector_preflight()
+
 
 if __name__ == '__main__':
     unittest.main()

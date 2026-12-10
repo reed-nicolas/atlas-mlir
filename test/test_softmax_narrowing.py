@@ -11,6 +11,7 @@ from atlas_test_fixtures.guarded_softmax_source import guarded_graph
 from atlas_test_fixtures.softmax_source import source_graph
 from test_pointwise_narrowing import adapter
 
+
 def case(shape, kind='softmax'):
     source = guarded_graph(shape) if kind == 'guarded_softmax' else source_graph(shape)
     if kind == 'masked_softmax':

@@ -11,6 +11,7 @@ from merlin.compiler.semantic.model import (
 )
 from test_already_quantized import source_request
 
+
 def fixture(operand='w', m=3, n=35, k=33, batch=(2,), batched_rhs=False, narrowed=False):
     source = source_request(m, n, k, batch)
     if batched_rhs:

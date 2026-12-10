@@ -6,6 +6,7 @@ from atlas_mlir_native import activation_quantize_application as application
 from test_already_quantized import quantizer_source
 from test_quantizer_dispatch_budget import options
 
+
 @pytest.fixture(autouse=True)
 def static_quantizer_sizing(select_codegen_options):
     select_codegen_options(static_quantizer_sizing=True)

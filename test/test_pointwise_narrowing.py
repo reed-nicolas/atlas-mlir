@@ -15,6 +15,7 @@ from merlin.compiler.semantic.model import (
 )
 from test_application_float_arithmetic import policy
 
+
 def case(op='mul', shape=(3, 35)):
     dtype = TensorType(shape, 'f32', 'raw-bit-pattern')
     a, b = (SemanticNode(name, 'input', (), dtype, effect='input') for name in ('a', 'b'))

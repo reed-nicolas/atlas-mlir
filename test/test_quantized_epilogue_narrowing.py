@@ -13,6 +13,7 @@ from merlin.compiler.semantic.target_binding import NativeCompilationError
 from merlin.compiler.partition.global_plan import BufferRepresentation, ValueRepresentation
 from test_quantized_epilogue import case as epilogue_case
 
+
 def case(operand=0, **geometry):
     producer, _, choices = epilogue_case('f32', operand, **geometry)
     product = producer.nodes[-1]

@@ -18,6 +18,7 @@ from merlin.compiler.semantic.model import (
     ConstantBinding, KernelRequest, SemanticNode, TensorType, pointwise_identity_maps,
 )
 
+
 def request(*, expose=True, transpose=False, seeded=False):
     raw = TensorType((32, 32), 'bf16', 'raw-bit-pattern')
     fp8 = TensorType((32, 32), 'fp8_e4m3', 'raw-bit-pattern')

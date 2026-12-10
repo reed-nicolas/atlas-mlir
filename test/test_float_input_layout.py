@@ -8,6 +8,7 @@ from atlas_mlir_native import float_input_layout as folded
 from merlin.compiler.semantic.model import IndexMap, SemanticNode, pointwise_identity_maps
 from test_exact_float_device import request
 
+
 def fixture(op, layout, port=0, shape=(33,35)):
     rows,columns=shape
     original=request(op,int(np.prod(shape)))
