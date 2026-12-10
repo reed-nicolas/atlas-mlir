@@ -8,7 +8,8 @@ admits it. `bound` is the largest (ulp, absolute) difference from the host route
 admits, and `declared` lists every `(input words, host word, device word)` whose bits differ at zero (a signed zero
 the ulp metric cannot see), which that test requires exactly. A placed row without a host bound carries the
 SHA-256 of its 65,536 result words (little-endian, in input word order). The compiler checks the emitted image
-against that digest before publication and the row admits every BF16 word.
+against that digest before publication and the row admits every BF16 word. The digests come from pinned penguin
+and agree with the pinned chip profile except for the trigonometric range reduction.
 """
 
 from dataclasses import dataclass
@@ -101,6 +102,9 @@ FAMILIES = (
     Family("log", source="aten.log.default", sequence=(("exponent", "log2", ("x",)), ("y", "mul", ("exponent", LN2))),
            lowered=(("math.log", "linalg.yield"),),
            arithmetic_sha256="1e750da216ad2a8cc66f35df41f49cf78c55b89065441abe7c2e93f398d4e164"),
+    Family("sin", source="aten.sin.default", sequence=(("y", "sin", ("x",)),),
+           lowered=(("math.sin", "linalg.yield"),),
+           arithmetic_sha256="4d79d2af9d2cf5fe6f843356e3fd35dd76414dbd6990c2666c2ddda4b1e9e925"),
     Family("neg", source="aten.neg.default", sequence=(("y", "sub", (0, "x")),),
            lowered=(("arith.negf", "linalg.yield"),),
            arithmetic_sha256="6b44c107063648f41a57969a38986ae04b84128b1bbd4263d1c6324cfefb695b"),
