@@ -1,7 +1,9 @@
-"""Every placed VPU row against the host route on every admitted BF16 word, bit for bit.
+"""Every placed VPU row against the host route, bit for bit.
 
-Every word whose device and host bits differ is counted. A finite one must be within the row's (ulp, absolute) bound,
-and one that differs only at zero (a signed zero, 0 ulp) must be a word the row declares.
+Unary rows run every admitted BF16 word. Binary rows run the admitted pairs of 1,048,576 seeded word pairs, of every word
+with +0.0 and -0.0 on either side, and of every word with its negation. Every word whose device and host bits differ is
+counted. A finite one must be within the row's (ulp, absolute) bound, and one that differs only at zero (a signed zero,
+0 ulp) must be a word the row declares.
 """
 import numpy as np
 import pytest
@@ -11,10 +13,11 @@ from atlas_mlir_native.reference_eval import host
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
-PLACED = [row for row in FAMILIES if row.lowered and arity(row.sequence) == 1]
-MUTATIONS = {"relu": (("y", "add", ("x", 0)),)}
-ADMITTED = {"relu": 32260}  # guarded domain: |x| zero or in [2**-63, 2**63]
-DIFFER = {"relu": 1}  # words whose device and host bits differ
+PLACED = [row for row in FAMILIES if row.lowered]
+MUTATIONS = {"relu": (("y", "add", ("x", 0)),), "add": (("y", "sub", ("x", "w")),)}
+# Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
+ADMITTED = {"relu": 32260, "add": 414884}
+DIFFER = {"relu": 1, "add": 41322}  # words whose device and host bits differ
 
 
 def ordered(bits):
@@ -36,7 +39,15 @@ def compare(words, device_bits, host_bits):
 
 
 def sweep(rtl, admitted, row, sequence):
-    words = np.arange(65536, dtype=np.uint32).astype(np.uint16)[:, None]
+    every = np.arange(65536, dtype=np.uint32).astype(np.uint16)
+    if arity(row.sequence) == 1:
+        words = every[:, None]
+    else:
+        zeros = np.repeat(np.array([0, 0x8000], np.uint16), 65536)
+        words = np.concatenate([np.random.default_rng(20261209).integers(0, 65536, (1 << 20, 2), dtype=np.uint32).astype(np.uint16),
+                                np.stack([zeros, np.tile(every, 2)], 1), np.stack([np.tile(every, 2), zeros], 1),
+                                np.stack([every, every ^ 0x8000], 1)])
+        words = words[placed._domain(words).all(axis=1)]  # the operand guard first, so the bisection stays shallow
     words = admitted(lambda w: placed.evaluate_sequence(rtl, sequence, list(w.T)), words)
     got = placed.evaluate_sequence(rtl, sequence, list(words.T))
     expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], dict(row.kwargs), {}).raw

@@ -27,15 +27,18 @@ def vpu_row(op):
     identity = {str(m.data) for m in op.indexing_maps}
     dims = "(" + ", ".join(f"d{i}" for i in range(len(result.get_shape()))) + ")"
     if (getattr(empty, "name", None) != "tensor.empty" or not op.outputs[0].has_one_use()
-            or len(op.inputs) != arity(row.sequence) or any(v.type != result for v in op.inputs)
+            or len(set(op.inputs)) != len(op.inputs) or len(op.inputs) != arity(row.sequence)
+            or any(v.type != result for v in op.inputs)
             or identity != {f"{dims} -> {dims}"}
             or any(it.data.value != "parallel" for it in op.iterator_types)
             or tuple(inner.name for inner in op.body.block.ops) != row.lowered
             or len(op.attributes.get("prov.original_sites", ())) != 1):
         return None
+    site = op.attributes["prov.original_sites"]
     for value in op.inputs:
         producer = family(getattr(value.owner, "name", None))
-        if producer is not None and producer.placement == "device":
+        if ((producer is not None and producer.placement == "device")
+                or getattr(value.owner, "attributes", {}).get("prov.original_sites") == site):
             return None
     return row
 
