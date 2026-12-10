@@ -51,6 +51,7 @@ def test_activation_matches_chip_profile_at_signed_zeros_and_tails(penguin_rules
 @pytest.mark.parametrize("name, word, expected", [
     ("exp", 0xc2b0, 0x0042),
     ("sqrt", 0x7f80, 0x7f80),
+    ("sin", 0x4780, 0x8000),
     ("silu", 0xc2b1, 0xff80),
     ("silu", 0x0080, 0x0040),
     ("sigmoid", 0xc2af, 0x005a),
