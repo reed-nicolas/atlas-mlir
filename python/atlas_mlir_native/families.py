@@ -49,6 +49,9 @@ FAMILIES = (
            lowered=(("arith.subf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),),
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0)),
+    Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
+           lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
+           declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
            lowered=(("arith.extf", "linalg.yield"),
                     ("arith.constant", "arith.negf", "math.exp", "arith.addf", "arith.divf", "linalg.yield"),
