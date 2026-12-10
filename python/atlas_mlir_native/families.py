@@ -25,6 +25,7 @@ class Family:
     lowered: tuple = ()
     bound: tuple = ()
     declared: tuple = ()
+    host_fallback: bool = False
 
 
 ONE, HALF = 0x3F80, 0x3F00
@@ -67,6 +68,8 @@ FAMILIES = (
            lowered=(("arith.maximumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x0000, 0x8000), 0x8000, 0x0000),)),  # IEEE +0.0 on penguin and atlas-torchao --modes chip
     Family("sigmoid", source="aten.sigmoid.default", sequence=SIGMOID_STEPS, lowered=SIGMOID_LOWERED),
+    Family("exp", source="aten.exp.default", sequence=(("y", "exp", ("x",)),),
+           lowered=(("math.exp", "linalg.yield"),), host_fallback=True),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
            lowered=SIGMOID_LOWERED),
     Family("gelu_tanh", source="aten.gelu.default", kwargs=(("approximate", "tanh", "none"),),

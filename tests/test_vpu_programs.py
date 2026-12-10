@@ -66,7 +66,7 @@ def test_one_kind_on_every_word(target, kind, tmp_path):
         np.testing.assert_array_equal(got, numerics.unary(placed._TABLES.get(kind, kind), WORDS))
 
 
-@pytest.mark.parametrize("name", ["silu", "sigmoid", "gelu_tanh"])
+@pytest.mark.parametrize("name", [row.name for row in FAMILIES if row.lowered and not row.bound])
 def test_sequence_program_equals_its_steps(target, tmp_path, name):
     sequence = next(row.sequence for row in FAMILIES if row.name == name)
     assert arity(sequence) == 1

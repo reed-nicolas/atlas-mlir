@@ -39,6 +39,7 @@ def main():
     router = SimpleNamespace(vpu=chip_ops.ChipVPU(), dec=chip_coverage._decomp())
     x = chip_ops.bf16_bits_to_f32(torch.arange(65536, dtype=torch.int32))
     outputs = {
+        "exp": router.vpu.exp(x),
         "silu": chip_coverage._silu(router, None, "silu", (x,), {}),
         "sigmoid": chip_coverage._sigmoid(router, x),
         "gelu_tanh": chip_coverage._gelu(router, None, "gelu", (x,), {"approximate": "tanh"}),
