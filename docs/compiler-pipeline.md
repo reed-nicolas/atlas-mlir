@@ -116,7 +116,7 @@ and branch relaxation; see [instruction memory](instruction-memory.md). Other in
 
 Build as in the [README](../README.md#build). Tests need
 [`requirements-virtual-evaluator.txt`](../tools/requirements-virtual-evaluator.txt)
-and `npu_model` on `PYTHONPATH`; driver tests are in
+and, for the tile arithmetic, `ATLAS_PENGUIN_ROOT` as that file says; driver tests are in
 [`test_lower_atlas_program.py`](../test/test_lower_atlas_program.py).
 
 ## Virtual IR and the SSA interpreter

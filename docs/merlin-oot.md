@@ -98,8 +98,8 @@ and re-encodes every emitted word against the selected design’s `isa.py`,
 checks forbidden instructions and compares the reset and continuation counts
 to the input tile graph. The device record includes the ISA digest and a mode
 histogram. The optional `tests/test_merlin_oot_model47.py` executes both the
-retained-accumulator and published-intermediate variants in the pinned
-instruction-model environment selected by `ATLAS_NPU_MODEL_ROOT` and compares
+retained-accumulator and published-intermediate variants on the pinned
+penguin-perfmodel selected by `ATLAS_PENGUIN_ROOT` and compares
 every output BF16 word and surrounding byte.
 
 The hardware-bound conversion uses the virtual-to-machine compiler,

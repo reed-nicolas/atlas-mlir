@@ -1,12 +1,8 @@
 """VCUBE arithmetic, table provenance and native instruction selection."""
 
 import dataclasses
-import gzip
-import hashlib
-import importlib.metadata
 import json
 import os
-import struct
 import tempfile
 import unittest
 from fractions import Fraction
@@ -48,10 +44,8 @@ class CubeReferenceTest(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(ValueError):
                 vcube_bf16_bits(code)
 
-    def test_all_finite_codes_match_the_pinned_model_table_penguin(self):
+    def test_all_finite_codes_match_the_pinned_model_table(self):
         """penguin-perfmodel's rtl-math C ABI (penguin_numerics.unary) over every finite BF16 code."""
-        if os.environ.get("ATLAS_RUN_NPU_MODEL") == "1":
-            self.skipTest("LEGACY npu_model table selected by ATLAS_RUN_NPU_MODEL=1")
         if not os.environ.get("ATLAS_PENGUIN_ROOT"):
             self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel rtl-math")
         import numpy as np
@@ -61,21 +55,6 @@ class CubeReferenceTest(unittest.TestCase):
         self.assertEqual(len(codes), 65280)
         got = penguin_numerics.unary("cube", codes)
         self.assertEqual(tuple(int(x) for x in got), tuple(vcube_bf16_bits(int(code)) for code in codes))
-
-    # LEGACY: npu_model pinned table, opt-in with ATLAS_RUN_NPU_MODEL=1.
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "LEGACY npu_model table: penguin case above runs instead")
-    def test_all_finite_codes_match_the_pinned_model_table(self):
-        from npu_model.configs import rtl_math
-
-        origin = json.loads(importlib.metadata.distribution("npu-model").read_text("direct_url.json"))
-        self.assertIn("337e9f249f938a1dff007ddf8a763e5cd4b3aa2b", origin["url"])
-        data = gzip.decompress((Path(rtl_math.__file__).with_name("data") / "cube.bin.gz").read_bytes())
-        self.assertEqual(hashlib.sha256(data).hexdigest(),
-                         "8c1b2ee7b0ff3607f0f8beeea65a102f8dc7c58982fab8090ff291016833625d")
-        table = struct.unpack("<65536H", data)
-        for code in range(65536):
-            if code >> 7 & 255 != 255:
-                self.assertEqual(vcube_bf16_bits(code), table[code])
 
     @unittest.skipUnless(os.environ.get("MERLIN_NATIVE_ROOT") and os.environ.get("ATLAS_OOT_BIN_DIR"),
                          "select Merlin and Atlas tools")

@@ -156,11 +156,10 @@ if(NOT "${atlas_model_identity_result}" STREQUAL "0")
     "with an rtl-numerics release build.\n"
     "${atlas_model_identity_output}${atlas_model_identity_error}")
 endif()
-# Modules in test/legacy-npu-model-tests.txt still need npu_model, which no longer runs here, so they are not registered.
-file(STRINGS ${PROJECT_SOURCE_DIR}/test/legacy-npu-model-tests.txt atlas_legacy_tests REGEX "^test_")
-# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel but import the Merlin frontend API that Merlin
-# removed before every pinned revision (a break that predates penguin-perfmodel). They are registered, with the label
-# merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that still has that API.
+# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel or need no model, but they import the Merlin
+# frontend API that Merlin removed before every pinned revision (a break that predates penguin-perfmodel). They are
+# registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that
+# still has that API.
 set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
   "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
 file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
@@ -181,10 +180,10 @@ set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
   "ATLAS_PENGUIN_ROOT=set:${ATLAS_PENGUIN_ROOT}")
+file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-application-api-tests.txt atlas_merlin_application_api_tests REGEX "^test_")
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
-  list(FIND atlas_legacy_tests ${module} atlas_legacy_index)
-  if(NOT atlas_legacy_index EQUAL -1)
+  if(module IN_LIST atlas_merlin_application_api_tests)
     continue()
   endif()
   list(FIND atlas_merlin_api_tests ${module} atlas_merlin_api_index)

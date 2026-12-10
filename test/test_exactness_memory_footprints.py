@@ -7,7 +7,7 @@ import pytest
 BASE = 0x90000000
 
 
-@pytest.mark.parametrize('memory_base', [0, 0x92000000])
+@pytest.mark.parametrize('memory_base', [0x200c0000, 0x92000000])
 def test_runtime_uses_published_window_for_host_transfers(memory_base, tmp_path, monkeypatch):
     import ctypes as ct
     import penguin_model

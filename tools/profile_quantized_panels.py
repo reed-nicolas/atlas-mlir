@@ -66,7 +66,7 @@ def execute(physical, memory, base, destination, *, max_cycles=100_000_000, time
 
 
 def memory_fixture(plan, layout, request, seed=4029):
-    """Packed random FP8 operands and signed exponent pages, as test_quantized_operand_reuse.check_cycle_sources."""
+    """Packed random FP8 operands and signed exponent pages."""
     import numpy as np
     from atlas_mlir_native.binding import DRAM_BASE
     from test_quantized_loop import packed

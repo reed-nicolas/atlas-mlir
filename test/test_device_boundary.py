@@ -105,7 +105,7 @@ class DeviceBoundaryTest(unittest.TestCase):
         at=status-DRAM_BASE;expected[at:at+2048]=int(rejected).to_bytes(4,'little')+bytes(2044)
         binary=b''.join(row['word_u32'].to_bytes(4,'little') for row in program['instructions'])
         groups.append(dict(kind='composed_status_carry',binary=binary.hex(),cases=[dict(label='first_bad_then_good',memory=memory.hex(),expected_memory=expected.hex())]))
-        # Formerly device_boundary_model.py on npu_model; now every case runs on penguin-perfmodel (interlocked) and the
+        # Every case runs on penguin-perfmodel (interlocked) and the
         # whole DRAM window is compared byte for byte.
         receipts=[]
         for group in groups:
