@@ -1,7 +1,8 @@
 """The Atlas op families as plain data.
 
 A VPU row's `sequence` is SSA steps `(result, kind, operands)`. An operand is "x", "w", an earlier
-result, or the raw word of a BF16 constant, and the last result is "y".
+result, or the raw word of a BF16 constant. The last step's result is the output. `kwargs` holds the
+source keyword arguments a row admits, each with its only admitted value.
 """
 
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ class Family:
     op: str = ""
     placement: str = "device"
     source: str = ""
+    kwargs: tuple = ()
     sequence: tuple = ()
 
 
@@ -31,7 +33,7 @@ FAMILIES = (
     Family("qk_matmul", "atlas.qk_matmul"),
     Family("pv_matmul", "atlas.pv_matmul"),
     Family("quantize_act", "atlas.quantize_act", "host"),
-    Family("add", source="aten.add.Tensor", sequence=(("y", "add", ("x", "w")),)),
+    Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "add", ("x", "w")),)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),)),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s")))),
 )
@@ -65,7 +67,7 @@ def arity(sequence):
 
 
 def check_sequence(sequence):
-    """Refuse a malformed sequence: unknown kinds, wrong arity, undefined names, or no final "y"."""
+    """Refuse a malformed sequence: unknown kinds, wrong arity, undefined or redefined names."""
     defined = {"x", "w"}
     if not sequence:
         raise ValueError("empty VPU sequence")
@@ -82,8 +84,6 @@ def check_sequence(sequence):
         if result in defined:
             raise ValueError(f"step {result}: redefined")
         defined.add(result)
-    if sequence[-1][0] != "y":
-        raise ValueError("a VPU sequence ends with y")
 
 
 for _row in FAMILIES:

@@ -28,9 +28,10 @@ def test_rows_are_well_formed():
     assert [arity(ROWS[name].sequence) for name in ("add", "mul", "silu")] == [2, 2, 1]
     assert source_family("aten.silu.default") is ROWS["silu"]
     assert source_family("aten.add.Scalar") is None
+    check_sequence(SIGMOID_STEPS)
     for bad in [(), (("y", "div", ("x", "w")),), (("y", "exp", ("x", "w")),), (("y", "add", ("x", "z")),),
-                (("t", "relu", ("x",)),), (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),),
-                (("y", "log2", ("x",)),)]:
+                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),), (("y", "log2", ("x",)),),
+                (("t", "relu", ("x",)), ("t", "exp", ("t",)))]:
         with pytest.raises(ValueError):
             check_sequence(bad)
 
@@ -63,6 +64,32 @@ def test_silu_row_equals_the_legacy_sequence_on_every_admitted_word(rtl):
     assert legacy_words.size == 17412  # guarded SiLU domain: |x| zero or in [2**-63, 32]
     np.testing.assert_array_equal(placed.evaluate_sequence(rtl, ROWS["silu"].sequence, [legacy_words]),
                                   legacy_silu(rtl, legacy_words))
+
+
+def test_output_is_the_last_steps_result(rtl):
+    words = np.asarray([0x3f80, 0xc000, 0x4120, 0x0000], np.uint16)
+    sigmoid = placed.evaluate_sequence(rtl, SIGMOID_STEPS, [words])
+    np.testing.assert_array_equal(placed.evaluate_sequence(rtl, (*SIGMOID_STEPS, ("y", "mul", ("x", "s"))), [words]),
+                                  placed._pointwise(rtl, "mul", [words, sigmoid]))
+    np.testing.assert_array_equal(placed.evaluate_sequence(rtl, (*SIGMOID_STEPS, ("z", "add", ("s", 0))), [words]),
+                                  sigmoid)
+
+
+def test_row_targets_have_no_legacy_branch():
+    sources = {row.source for row in FAMILIES if row.source}
+    assert not sources & (placed._BINARY.keys() | placed._UNARY.keys())
+    assert all(placed.handles(source) for source in sources)
+
+
+def test_row_kwargs_admit_only_their_value():
+    x = Tensor(np.asarray([0x3f80, 0xc000], np.uint16), "bf16")
+    w = Tensor(np.asarray([0x3f81, 0x3e00], np.uint16), "bf16")
+    np.testing.assert_array_equal(placed.call("aten.add.Tensor", [x, w], {"alpha": 1}, rules()).raw,
+                                  placed.call("aten.add.Tensor", [x, w], {}, rules()).raw)
+    for target, kwargs in [("aten.add.Tensor", {"alpha": 2}), ("aten.mul.Tensor", {"alpha": 1}),
+                           ("aten.silu.default", {"inplace": False})]:
+        with pytest.raises(ValueError):
+            placed.call(target, [x, w][:arity(source_family(target).sequence)], kwargs, rules())
 
 
 def test_call_routes_row_targets_through_their_rows():

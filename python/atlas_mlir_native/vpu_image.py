@@ -49,7 +49,7 @@ def virtual_program(sequence, tiles, input_base, output_base):
             else:
                 lines.append(f'%{name} = "atlas.virtual_vpu_unary"({args[0]}) {{kind = "{kind}"}} : ({BF16}) -> {BF16}')
         nxt = f"s{tile}o"
-        lines.append(f'%{nxt} = "atlas.virtual_output_bf16"(%{state}, %{env["y"]}) {{index = {tile} : i32}} '
+        lines.append(f'%{nxt} = "atlas.virtual_output_bf16"(%{state}, %{env[sequence[-1][0]]}) {{index = {tile} : i32}} '
                      f': ({STATE}, {BF16}) -> {STATE}')
         state = nxt
     lines.append(f"return %{state} : {STATE}")
