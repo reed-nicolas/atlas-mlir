@@ -2,7 +2,11 @@
 
 A VPU row's `sequence` is SSA steps `(result, kind, operands)`. An operand is "x", "w", an earlier
 result, or the raw word of a BF16 constant. The last step's result is the output. `kwargs` holds the
-source keyword arguments a row admits, each with its only admitted value.
+source keyword arguments a row admits, each with its only admitted value. A row with `lowered` (the body ops of
+the linalg.generic its source op lowers to) runs on the VPU where the placement rule in docs/design.md admits it.
+`bound` is the largest (ulp, absolute) difference from the host route that tests/test_family_bounds.py admits, and
+`declared` lists every `(input words, host word, device word)` whose bits differ at zero (a signed zero the ulp
+metric cannot see), which that test requires exactly.
 """
 
 from dataclasses import dataclass
@@ -16,6 +20,9 @@ class Family:
     source: str = ""
     kwargs: tuple = ()
     sequence: tuple = ()
+    lowered: tuple = ()
+    bound: tuple = ()
+    declared: tuple = ()
 
 
 ONE, NEG_ONE = 0x3F80, 0xBF80
@@ -33,6 +40,9 @@ FAMILIES = (
     Family("qk_matmul", "atlas.qk_matmul"),
     Family("pv_matmul", "atlas.pv_matmul"),
     Family("quantize_act", "atlas.quantize_act", "host"),
+    Family("relu", source="aten.relu.default", sequence=(("y", "relu", ("x",)),),
+           lowered=("arith.constant", "arith.cmpf", "arith.select", "linalg.yield"), bound=(0, 0.0),
+           declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip
     Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "add", ("x", "w")),)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),)),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s")))),
@@ -48,6 +58,7 @@ if (len({row.name for row in FAMILIES}) != len(FAMILIES) or len(_BY_OP) != sum(b
     raise AssertionError("family names, ops, and sources must be unique")
 
 DEVICE_OPS = tuple(row.op for row in FAMILIES if row.op and row.placement == "device")
+VPU_SOURCES = tuple(row.source for row in FAMILIES if row.lowered)
 
 
 def family(op_name):
