@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from atlas_mlir_native import vpu_image
-from atlas_mlir_native.families import BINARY_KINDS, FAMILIES, arity
+from atlas_mlir_native.families import BINARY_KINDS, FAMILIES, SIGMOID_STEPS, arity
 from atlas_mlir_native.reference_eval import device
 from atlas_mlir_native.reference_eval import placed_device as placed
 
@@ -66,12 +66,13 @@ def test_one_kind_on_every_word(target, kind, tmp_path):
         np.testing.assert_array_equal(got, numerics.unary(placed._TABLES.get(kind, kind), WORDS))
 
 
-def test_silu_row_program_equals_its_steps(target, tmp_path):
-    row = {row.name: row for row in FAMILIES}["silu"]
-    assert arity(row.sequence) == 1
-    got = run(target, row.sequence, [WORDS], tmp_path / "silu")
+@pytest.mark.parametrize("name, sequence", [("silu", {row.name: row for row in FAMILIES}["silu"].sequence),
+                                            ("sigmoid", SIGMOID_STEPS)])
+def test_sequence_program_equals_its_steps(target, tmp_path, name, sequence):
+    assert arity(sequence) == 1
+    got = run(target, sequence, [WORDS], tmp_path / name)
     rtl = placed._PenguinRtl(device.penguin()[1])
-    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, row.sequence, [WORDS], guarded=False))
+    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, sequence, [WORDS], guarded=False))
 
 
 SUB = (("y", "sub", ("x", "w")),)
