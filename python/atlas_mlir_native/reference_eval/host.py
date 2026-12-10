@@ -531,13 +531,13 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
                 raise ValueError("guarded VPU square-root fallback requires BF16")
             with np.errstate(invalid="ignore"):
                 return _pack_guarded(np.sqrt(_numbers(value)), value.dtype, rules)
-        if target == "aten.rsqrt.default" and _tensor(args[0]).dtype == "f32":
+        if target == "aten.rsqrt.default" and _tensor(args[0]).dtype in {"f32", "bf16"}:
             # The wheel's kernel rounds twice: the IEEE square root, then its reciprocal.
             x = _numbers(_tensor(args[0]))
-            if not np.isfinite(x).all() or (x < 0).any():
+            if _tensor(args[0]).dtype == "f32" and (not np.isfinite(x).all() or (x < 0).any()):
                 raise ValueError("source f32 rsqrt is qualified for finite nonnegative inputs")
-            with np.errstate(divide="ignore"):
-                return _pack(np.divide(np.float32(1), np.sqrt(x)), "f32")
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return _pack_guarded(np.divide(np.float32(1), np.sqrt(x)), _tensor(args[0]).dtype, rules)
         return _unary_math(_MATH[target], args[0], rules)
     if target in _UNARY:
         _signature(args, kwargs, 1)
