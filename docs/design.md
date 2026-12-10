@@ -25,7 +25,7 @@ Atlas supplies the region plan today through a priority order and a selected fus
 
 ## Numerics
 
-Each admitted device route declares its arithmetic, and admission refuses inputs outside the declared domain. MXU1 contractions keep the ascending K32 order, the BF16 readout after each K32 step, and the final exponent restoration. The [K32 domain proof](already-quantized-k32-domain.md) bounds every intermediate readout, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.
+Each admitted device route declares its arithmetic, and admission refuses inputs outside the declared domain. Authored MXU1 contractions keep the ascending K32 order and the BF16 readout after each K32 step. The final image multiplies the raw readout by the BF16 power-of-two scale and applies any intrinsic bias with truncating BF16 add. QK and PV widen the scaled BF16 words to F32. The first image that needs a scale or bias slice DMA-loads its 32 BF16 channels from the declared device window and broadcasts the words into a program VMEM slot. Terminal images for the slice's row tiles reuse the slot. The [numerical contract](fp8-numerical-contract.md#authored-deployment-readout) defines the admitted exponents and results. The [K32 domain proof](already-quantized-k32-domain.md) bounds every intermediate readout, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.
 
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 

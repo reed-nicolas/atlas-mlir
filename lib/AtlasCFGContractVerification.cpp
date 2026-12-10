@@ -294,6 +294,8 @@ FailureOr<DictionaryAttr> mlir::atlas::buildAtlasCFGContract(
           record.push_back(field("slot_word", slot.getSlotWordAttr()));
           record.push_back(field("slot_words", slot.getWordsAttr()));
           record.push_back(field("slot_kind", slot.getKindAttr()));
+          if (slot.getPurpose() == "contraction_side" || slot.getPurpose() == "contraction_side_init")
+            record.push_back(field("slot_purpose", slot.getPurposeAttr()));
           if (isa<VirtualSlotLoadOp, VirtualSlotStoreOp>(op)) {
             record.push_back(field("kind", op.getAttr("kind")));
             record.push_back(field("byte_offset", op.getAttr("byte_offset")));
@@ -334,6 +336,8 @@ FailureOr<DictionaryAttr> mlir::atlas::buildAtlasCFGContract(
   for (auto &e : edges) edgeRecords.push_back(dictionary({field("id",i(e.id)),field("from",i(e.from)),field("to",i(e.to)),field("incoming",b.getDenseI32ArrayAttr(e.incoming))}));
   SmallVector<NamedAttribute> records{field("values",b.getArrayAttr(values)),field("blocks",b.getArrayAttr(blockRecords)),field("edges",b.getArrayAttr(edgeRecords)),field("operations",b.getArrayAttr(operationRecords))};
   if (memoryControls) records.push_back(field("control_count", i(function.getNumArguments())));
+  if (function->hasAttr("atlas.contraction_side_frame"))
+    records.push_back(field("contraction_side_frame", b.getUnitAttr()));
   if (auto bytes = function->getAttr("atlas.output_dram_bytes"))
     records.push_back(field("output_buffer", b.getDictionaryAttr({
         field("base", function->getAttr("atlas.output_dram_base")), field("bytes", bytes)})));
@@ -351,7 +355,10 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
   auto bad = [&]() { return module.emitOpError("CFG contract malformed source records"); };
   if (!contract) return bad();
   auto controlCount = contractI32(contract, "control_count");
-  unsigned fields = 4 + unsigned(bool(controlCount)) + unsigned(bool(contract.get("output_buffer")));
+  auto sideFrame = contract.get("contraction_side_frame");
+  unsigned fields = 4 + unsigned(bool(controlCount)) + unsigned(bool(contract.get("output_buffer"))) +
+                    unsigned(bool(sideFrame));
+  if (sideFrame && !isa<UnitAttr>(sideFrame)) return bad();
   if (contract.size() != fields || (controlCount && (*controlCount < 1 || *controlCount > 256))) return bad();
   auto vr = contract.getAs<ArrayAttr>("values"), br = contract.getAs<ArrayAttr>("blocks"), er = contract.getAs<ArrayAttr>("edges");
   auto opRecords = contract.getAs<ArrayAttr>("operations");
@@ -421,6 +428,13 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
         sourceName == "atlas.virtual_slot_copy" ? 11 :
         sourceName == "atlas.virtual_slot_load" || sourceName == "atlas.virtual_slot_store" ? 12 :
         sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore" ? 10 : 7;
+    if (d.get("slot_purpose")) {
+      StringRef purpose = contractString(d, "slot_purpose");
+      if (!((purpose == "contraction_side" && sourceName == "atlas.virtual_restore") ||
+            (purpose == "contraction_side_init" &&
+             (sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore")))) return bad();
+      ++fields;
+    }
     if (d.size() != fields) return bad();
     auto id = contractI32(d,"id"), owner = contractI32(d,"block");
     if (!id || !expectedOperations.count(*id) || !owner || *owner < 0 || *owner >= int32_t(blocks.size()) || contractString(d,"name").empty() || !d.getAs<DenseI32ArrayAttr>("operands") || !d.getAs<DenseI32ArrayAttr>("results") || !d.getAs<DenseI32ArrayAttr>("tile_commands") || !d.getAs<DenseI32ArrayAttr>("mxu_commands") || !sourceOperations.emplace(*id,d).second) return bad();

@@ -878,11 +878,17 @@ private:
           scalarSlotBases[index] = address;
         }
         unsigned temporary = fixed().scalarTemporary;
-        if (shift) {
-          emit<ALUImmOp>(loc, "slli", temporary, scalar(runtimeIndex), shift);
-          emit<ALURegOp>(loc, "add", temporary, base, temporary);
-        } else {
-          emit<ALURegOp>(loc, "add", temporary, base, scalar(runtimeIndex));
+        auto previous = dyn_cast_or_null<VirtualSlotStoreOp>(op.getPrevNode());
+        bool sameStoreAddress = !load && previous &&
+            atlasAccessedSlot(previous) == slot.getSlot() &&
+            atlasSlotIndex(previous) == runtimeIndex && previous.getKind() == kind;
+        if (!sameStoreAddress) {
+          if (shift) {
+            emit<ALUImmOp>(loc, "slli", temporary, scalar(runtimeIndex), shift);
+            emit<ALURegOp>(loc, "add", temporary, base, temporary);
+          } else {
+            emit<ALURegOp>(loc, "add", temporary, base, scalar(runtimeIndex));
+          }
         }
         unsigned reg = scalar(atlasSlotValue(&op));
         if (load) emit<ScalarLoadOp>(loc, kind, reg, temporary, offset);

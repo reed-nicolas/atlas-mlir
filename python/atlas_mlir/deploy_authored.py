@@ -105,6 +105,7 @@ class AuthoredStages:
         selected = dict(reference_model='penguin-perfmodel', reference_model_revision=MODEL_REVISION, numerics='rtl',
                         k_order='ascending-k32',
                         selected_unit='mxu1', execution='host', silu='merlin-host-math-v1',
+                        contraction_readout='pow2-rne-bias-trunc',
                         host_order={
                             'default': 'lexicographic-f32',
                             'aten.conv2d.default': 'lexicographic-f32',
