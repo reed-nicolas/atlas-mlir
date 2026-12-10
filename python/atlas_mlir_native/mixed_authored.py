@@ -5,7 +5,7 @@ import json
 from xdsl.dialects.builtin import TensorType
 from xdsl.ir import BlockArgument
 
-from .families import DEVICE_OPS, VPU_SOURCES, arity, family, source_family
+from .families import DEVICE_OPS, VPU_SOURCES, family, source_family
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas
 
@@ -47,7 +47,7 @@ def vpu_match(op):
     shape = result.get_shape()
     inputs = chain[0].inputs
     if (len(set(inputs)) != len(inputs)
-            or len(inputs) != arity(row.sequence) or any(v.type != result for v in inputs)
+            or len(inputs) != len(row.inputs) or any(v.type != result for v in inputs)
             or any(_at(generic, "prov.aten") != row.source or not _stage(generic, body, site, shape)
                    for generic, body in zip(chain, row.lowered, strict=True))):
         return None

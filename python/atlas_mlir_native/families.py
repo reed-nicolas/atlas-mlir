@@ -1,7 +1,7 @@
 """The Atlas op families as plain data.
 
-A VPU row's `sequence` is SSA steps `(result, kind, operands)`. An operand is "x", "w", an earlier
-result, or the raw word of a BF16 constant. The last step's result is the output. `kwargs` holds the
+A VPU row's `sequence` is SSA steps `(result, kind, operands)`. See docs/design.md for operands
+and reduction plans. The last step's result is the output. `kwargs` holds the
 source keyword arguments a row admits, each with its only admitted value. A row with `lowered` (one tuple of body
 ops per linalg.generic its source op lowers to, in order) runs on the VPU where the placement rule in docs/design.md
 admits it. `bound` is the largest (ulp, absolute) difference from the host route that tests/test_family_bounds.py
@@ -9,7 +9,9 @@ admits, and `declared` lists every `(input words, host word, device word)` whose
 the ulp metric cannot see), which that test requires exactly.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import prod
+import struct
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,107 @@ class Family:
     lowered: tuple = ()
     bound: tuple = ()
     declared: tuple = ()
+    plan: str = ""
+    axes: str = ""
+    layout: str = ""
+    params: tuple = ()
+    inputs: tuple = field(init=False, default=())
+
+    def __post_init__(self):
+        if self.sequence or self.plan or self.params or self.axes or self.layout:
+            object.__setattr__(self, "inputs", check_sequence(self))
+
+    def group_shape(self, shape):
+        """Return the outer shape and the number of elements in each tile-plan group."""
+        if self.axes == "all":
+            return (), prod(shape)
+        if self.axes == "last2" and len(shape) >= 2:
+            return shape[:-2], prod(shape[-2:])
+        raise ValueError("tile row requires the declared reduction dimensions")
+
+
+BINARY_KINDS = ("add", "sub", "mul", "min", "max")
+UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "sqrt")
+REDUCE_KINDS = ("row_sum", "row_min", "row_max", "col_sum", "col_min", "col_max")
+STEP_ARITY = {**dict.fromkeys(BINARY_KINDS + REDUCE_KINDS + ("quantize_exponent", "pack"), 2),
+              **dict.fromkeys(UNARY_KINDS, 1)}
+
+
+def reduction_params(row, width):
+    if not row.params:
+        return {}
+    bits, = struct.unpack("<I", struct.pack("<f", 1.0 / width))
+    return {"inv_n": (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16}
+
+
+def check_sequence(row):
+    """Validate a family row's step operands, results, and reduction plan."""
+    sequence = row.sequence
+    if not sequence:
+        raise ValueError("empty VPU sequence")
+    if row.plan == "tile":
+        if row.layout != "flat" or row.axes not in ("all", "last2"):
+            raise ValueError("tile requires flat tensor or head groups")
+        inputs = ("x",)
+    elif row.plan == "staged_row":
+        if row.layout != "chunk_rows" or row.axes:
+            raise ValueError("staged_row requires resolved chunk_rows groups")
+        inputs = ("x", "w", "b")
+    elif row.plan or row.layout or row.axes:
+        raise ValueError("invalid VPU reduction plan, axes, or layout")
+    else:
+        inputs = ("x", "w")
+    if row.params and (row.plan != "staged_row" or row.params != ("inv_n",)):
+        raise ValueError("only staged_row binds inv_n")
+    defined = dict.fromkeys((*inputs, *row.params), "bf16")
+    for result, kind, operands in sequence:
+        expected = STEP_ARITY.get(kind)
+        if expected is None or len(operands) != expected:
+            raise ValueError(f"step {result}: unknown kind or arity {kind}/{len(operands)}")
+        if kind in REDUCE_KINDS:
+            if not row.plan:
+                raise ValueError(f"step {result}: reduction requires a plan")
+            if kind.endswith("_sum") and row.layout == "flat":
+                raise ValueError(f"step {result}: flat layout admits extrema only")
+            if kind.startswith("col_") and row.plan == "staged_row":
+                raise ValueError(f"step {result}: staged_row requires a row reduction")
+            if type(operands[1]) is not int or not 0 <= operands[1] <= 0xFFFF:
+                raise ValueError(f"step {result}: pad is not a BF16 word")
+            if row.plan == "tile" and operands[1] != 0:
+                raise ValueError(f"step {result}: tile requires zero-padded DMA")
+        if kind in ("quantize_exponent", "pack") and row.plan != "tile":
+            raise ValueError(f"step {result}: {kind} requires a tile quantization row")
+        for position, operand in enumerate(operands):
+            dtype = "i32" if kind == "pack" and position == 1 else "bf16"
+            if type(operand) is int:
+                lo, hi = (-127, 127) if dtype == "i32" else (0, 0xFFFF)
+                if not lo <= operand <= hi:
+                    raise ValueError(f"step {result}: constant {operand} is outside {dtype} range")
+            elif not isinstance(operand, str) or operand not in defined:
+                raise ValueError(f"step {result}: {operand} is not defined")
+            elif defined[operand] != dtype:
+                raise ValueError(f"step {result}: {operand} requires {dtype}")
+        if not isinstance(result, str) or not result.isascii() or not result.isidentifier():
+            raise ValueError(f"invalid VPU step result {result!r}")
+        if result in defined:
+            raise ValueError(f"step {result}: redefined")
+        defined[result] = {"quantize_exponent": "i32", "pack": "fp8"}.get(kind, "bf16")
+
+    if row.plan == "tile":
+        kinds = tuple(kind for _, kind, _ in sequence)
+        if kinds != ("row_min", "col_min", "row_max", "col_max", "quantize_exponent", "pack"):
+            raise ValueError("tile quantization requires row and column extrema, exponent, and PACK")
+        (min_rows, _, lower), (minimum, _, columns_min), (max_rows, _, upper), (maximum, _, columns_max), (
+            exponent, _, extremes), (_, _, pack) = sequence
+        if (lower, columns_min, upper, columns_max, extremes, pack) != (
+            ("x", 0), (min_rows, 0), ("x", 0), (max_rows, 0), (minimum, maximum), ("x", exponent)
+        ):
+            raise ValueError("tile quantization requires extrema and PACK of its original input")
+
+    bound = tuple(name for name in inputs if any(name in operands for _, _, operands in sequence))
+    if "x" not in bound:
+        raise ValueError("VPU sequence requires x")
+    return bound
 
 
 ONE, NEG_ONE = 0x3F80, 0xBF80
@@ -33,6 +136,17 @@ SIGMOID_STEPS = (
     ("d", "add", (ONE, "e")),
     ("s", "recip", ("d",)),
 )
+
+QUANTIZE_REDUCTIONS = (
+    ("min_rows", "row_min", ("x", 0)),
+    ("minimum", "col_min", ("min_rows", 0)),
+    ("max_rows", "row_max", ("x", 0)),
+    ("maximum", "col_max", ("max_rows", 0)),
+    ("exponent", "quantize_exponent", ("minimum", "maximum")),
+    ("codes", "pack", ("x", "exponent")),
+)
+
+QUANTIZE_ROW = Family("quantize_act", sequence=QUANTIZE_REDUCTIONS, plan="tile", axes="last2", layout="flat")
 
 FAMILIES = (
     Family("qlinear", "atlas.qlinear"),
@@ -61,9 +175,6 @@ FAMILIES = (
                     ("arith.truncf", "linalg.yield")), bound=(2, 0.03125)),
 )
 
-BINARY_KINDS = ("add", "sub", "mul", "min", "max")
-UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "sqrt")
-
 _BY_OP = {row.op: row for row in FAMILIES if row.op}
 _BY_SOURCE = {row.source: row for row in FAMILIES if row.source}
 if (len({row.name for row in FAMILIES}) != len(FAMILIES) or len(_BY_OP) != sum(bool(row.op) for row in FAMILIES)
@@ -82,34 +193,3 @@ def family(op_name):
 def source_family(target):
     """The VPU row whose source is this FX target, or None."""
     return _BY_SOURCE.get(target)
-
-
-def arity(sequence):
-    """Number of tensor inputs a VPU sequence reads (1 or 2)."""
-    names = {operand for _, _, operands in sequence for operand in operands if isinstance(operand, str)}
-    return 2 if "w" in names else 1
-
-
-def check_sequence(sequence):
-    """Refuse a malformed sequence: unknown kinds, wrong arity, undefined or redefined names."""
-    defined = {"x", "w"}
-    if not sequence:
-        raise ValueError("empty VPU sequence")
-    for result, kind, operands in sequence:
-        expected = 2 if kind in BINARY_KINDS else 1 if kind in UNARY_KINDS else None
-        if expected is None or len(operands) != expected:
-            raise ValueError(f"step {result}: unknown kind or arity {kind}/{len(operands)}")
-        for operand in operands:
-            if isinstance(operand, int):
-                if not 0 <= operand <= 0xFFFF:
-                    raise ValueError(f"step {result}: constant {operand} is not a BF16 word")
-            elif operand not in defined:
-                raise ValueError(f"step {result}: {operand} is not defined")
-        if result in defined:
-            raise ValueError(f"step {result}: redefined")
-        defined.add(result)
-
-
-for _row in FAMILIES:
-    if _row.sequence:
-        check_sequence(_row.sequence)

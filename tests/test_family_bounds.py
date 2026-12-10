@@ -5,10 +5,12 @@ with +0.0 and -0.0 on either side, and of every word with its negation. Every wo
 counted. A finite one must be within the row's (ulp, absolute) bound, and one that differs only at zero (a signed zero,
 0 ulp) must be a word the row declares.
 """
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, SIGMOID_STEPS, arity
+from atlas_mlir_native.families import FAMILIES, SIGMOID_STEPS
 from atlas_mlir_native.reference_eval import host
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
@@ -41,7 +43,7 @@ def compare(words, device_bits, host_bits):
 
 def sweep(rtl, admitted, row, sequence):
     every = np.arange(65536, dtype=np.uint32).astype(np.uint16)
-    if arity(row.sequence) == 1:
+    if len(row.inputs) == 1:
         words = every[:, None]
     else:
         zeros = np.repeat(np.array([0, 0x8000], np.uint16), 65536)
@@ -49,8 +51,9 @@ def sweep(rtl, admitted, row, sequence):
                                 np.stack([zeros, np.tile(every, 2)], 1), np.stack([np.tile(every, 2), zeros], 1),
                                 np.stack([every, every ^ 0x8000], 1)])
         words = words[placed._domain(words).all(axis=1)]  # the operand guard first, so the bisection stays shallow
-    words = admitted(lambda w: placed.evaluate_sequence(rtl, sequence, list(w.T)), words)
-    got = placed.evaluate_sequence(rtl, sequence, list(words.T))
+    implementation = replace(row, sequence=sequence)
+    words = admitted(lambda w: placed.evaluate_sequence(rtl, implementation, list(w.T)), words)
+    got = placed.evaluate_sequence(rtl, implementation, list(words.T))
     expected = host.call(row.source, [Tensor(column, "bf16") for column in words.T], dict(row.kwargs), {}).raw
     return len(words), compare(words, got, expected)
 

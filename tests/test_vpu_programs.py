@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from atlas_mlir_native import vpu_image
-from atlas_mlir_native.families import BINARY_KINDS, FAMILIES, SIGMOID_STEPS, arity
+from atlas_mlir_native.families import BINARY_KINDS, FAMILIES, Family, SIGMOID_STEPS
 from atlas_mlir_native.reference_eval import device
 from atlas_mlir_native.reference_eval import placed_device as placed
 
@@ -37,7 +37,7 @@ def run(target, sequence, inputs, out):
     """Compile `sequence` for len(inputs[0]) // 1024 tiles, run it once on penguin, return the result words."""
     design, binaries, geometry = target
     tiles = inputs[0].size // TILE
-    image, (ports_in, ports_out) = vpu_image.compile_image(sequence, tiles, design, geometry, binaries, out)
+    image, (ports_in, ports_out) = vpu_image.compile_image(Family("probe", sequence=sequence), tiles, design, geometry, binaries, out)
     penguin_model, _ = device.penguin()
     count = len(inputs)
     dram = [(port["address"], inputs[port["index"] % count][(port["index"] // count) * TILE:][:TILE].tobytes())
@@ -69,10 +69,11 @@ def test_one_kind_on_every_word(target, kind, tmp_path):
 @pytest.mark.parametrize("name, sequence", [("silu", {row.name: row for row in FAMILIES}["silu"].sequence),
                                             ("sigmoid", SIGMOID_STEPS)])
 def test_sequence_program_equals_its_steps(target, tmp_path, name, sequence):
-    assert arity(sequence) == 1
+    row = Family(name, sequence=sequence)
+    assert row.inputs == ("x",)
     got = run(target, sequence, [WORDS], tmp_path / name)
     rtl = placed._PenguinRtl(device.penguin()[1])
-    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, sequence, [WORDS], guarded=False))
+    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, row, [WORDS], guarded=False))
 
 
 SUB = (("y", "sub", ("x", "w")),)
