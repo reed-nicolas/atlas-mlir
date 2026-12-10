@@ -528,6 +528,22 @@ def _masked_scores(args, kwargs, rules):
     return result
 
 
+def _quantizer(row, args, kwargs, rules):
+    x, mode, reduction, rule, static, code_dtype, tag, rows = device._arguments(
+        args, kwargs, ("x", "mode", "reduce", "rule", "static_exp", "code_dtype", "tag", "rows"), ("", 32))
+    words = device._typed(x, "bf16")
+    if (not words.size or (rule, code_dtype) != ("ref", "uint8") or not isinstance(tag, str)
+            or type(rows) is not int or rows < 1):
+        raise ValueError("selected activation quantizer differs from its BF16 source contract")
+    device._rules(rules, contraction=False)
+    if mode == "static" and reduction == "tensor" and type(static) is int and -127 <= static <= 127:
+        codes = device.pack_bf16(words, static + 127)
+        exponents = np.asarray(static, np.int32)
+    else:
+        raise ValueError("unsupported selected activation quantizer")
+    return Tensor(codes, "u8"), Tensor(exponents, "i32")
+
+
 def call(target, args, kwargs, rules):
     """Run a selected instruction sequence; never infer a node's placement."""
     if not handles(target):
@@ -551,6 +567,8 @@ def call(target, args, kwargs, rules):
     if target in _REDUCTIONS:
         return _reduce(target, args, kwargs, rules)
     row = source_family(target)
+    if row is not None and row.name == "quantize_act":
+        return _quantizer(row, args, kwargs, rules)
     if row is not None:
         _signature(args, kwargs, len(row.inputs), allowed=tuple(name for name, _, _ in row.kwargs))
         if any(kwargs.get(name, default) != value for name, value, default in row.kwargs):
