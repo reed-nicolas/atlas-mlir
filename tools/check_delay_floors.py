@@ -11,9 +11,9 @@ import struct
 import sys
 
 if __package__:
-    from .check_program_decode import _operands
+    from .check_program_decode import _operands, redirect_slot, redirect_target
 else:
-    from check_program_decode import _operands
+    from check_program_decode import _operands, redirect_slot, redirect_target
 
 # Vector result floors follow atlas-npu eee27e2 baremetal/agentic/resources/isa_docs.md:35.
 # Row sums use kVpuRowSumTiming's whole-result latency and scalar reads use kScalarLsuTiming.
@@ -52,12 +52,10 @@ _CONTROL = {"BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU", "JAL", "JALR"}
 _HALTS = {"ECALL", "EBREAK"}
 _SCALAR_STORES = {"SB": 1, "SH": 2, "SW": 4}
 _SCALAR_LOADS = {"LB", "LH", "LW", "LBU", "LHU", "SELD"}
-_VMEM_READERS = _SCALAR_LOADS | {"VLOAD", "DMA_STORE_ANY"}
 _SCALAR_ACCESSES = _SCALAR_LOADS | _SCALAR_STORES.keys()
 # LSU.scala:238-329,332-350. Vector accesses end at issue +32 or +34.
 # Scalar accesses and the first VLOAD row reach VMEM at issue +1.
 _BANK_FLOORS = {"VLOAD": 32, "VSTORE": 34}
-_SCALAR_STORE_READER_FLOOR = 1
 _SCALAR_STORE_DMA_FLOOR = 2
 
 
@@ -84,17 +82,18 @@ def _blocks(words, image):
             continue
         if name == "JALR":
             raise ValueError(f"word {pc}: JALR target is unknown")
-        slot = pc + 1
-        if slot >= len(words) or words[slot][0] in _CONTROL | _HALTS | {"DELAY"}:
-            raise ValueError(f"word {pc}: missing or illegal redirect delay slot")
         word, = struct.unpack_from("<I", image, pc * 4)
         if name == "JAL":
             offset = _operands("atlas.jump", word, {"kind": "jal"})["offset"]
         else:
             offset = _operands("atlas.branch", word, {})["offset_bytes"]
-        target = pc + offset // 2
-        if not 0 <= target <= len(words):
-            raise ValueError(f"word {pc}: redirect leaves the program")
+        try:
+            slot = redirect_slot(pc, len(words))
+            if words[slot][0] in _CONTROL | _HALTS | {"DELAY"}:
+                raise ValueError("illegal redirect delay slot")
+            target = redirect_target(pc, len(words), offset)
+        except ValueError as error:
+            raise ValueError(f"word {pc}: {error}") from error
         slots.add(slot)
         entries.update((target, pc + 2))
     if entries & slots:
@@ -201,7 +200,7 @@ def _check_block(design, rows, words, offset, require_drain):
                 break
             if name == "VSTORE" or store:
                 stored, read = ranges[start], ranges[at]
-                if reader not in (_VMEM_READERS if store else {"DMA_STORE_ANY"}):
+                if reader != "DMA_STORE_ANY":
                     continue
                 hit = stored is None or read is None or (stored[0] < read[1] and read[0] < stored[1])
             else:
@@ -212,7 +211,7 @@ def _check_block(design, rows, words, offset, require_drain):
                     live -= writes
             if hit:
                 if store:
-                    floor = _SCALAR_STORE_DMA_FLOOR if reader == "DMA_STORE_ANY" else _SCALAR_STORE_READER_FLOOR
+                    floor = _SCALAR_STORE_DMA_FLOOR
                 else:
                     floor = PAIR_FLOORS.get((name, reader)) if name in _PAIRED else FLOORS[name]
                 if floor is None:
