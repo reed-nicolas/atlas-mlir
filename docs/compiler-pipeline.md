@@ -344,8 +344,9 @@ Editing words inside the final inline-assembly string skips every check.
   delays. A delay alone does not prove an MXU result or DMA is ready.
   The hand-written machine examples (`handoff_*_tile.mlir`) use hand-picked
   delays instead. Every image `tools/compile.py` or `vpu_image.py` emits must
-  also pass `tools/check_delay_floors.py`, which compares the issue gap from
-  each producer to its first reader with the RTL floor the script cites.
+  also pass `tools/check_delay_floors.py`. The checker applies the issue floors
+  to producers, including scalar stores, and requires each producer in a
+  control-flow program to reach its floor before the block ends.
 - The evaluator runs a subset of VPU kinds and is tested on finite,
   representable inputs, not every FP8/BF16 encoding.
 - Results on the RTL standalone core are diagnostic. Nothing here has run on
