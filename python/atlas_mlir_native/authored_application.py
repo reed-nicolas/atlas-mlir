@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import arity, family, source_family
+from .families import family, source_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
@@ -466,16 +466,16 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry):
     count = prod(op.results[0].type.get_shape())
     needed = -(-count // (geometry.result_bytes // 2))
-    launches = -(-needed // vpu_image.max_tiles(row.sequence, geometry))
+    launches = -(-needed // vpu_image.max_tiles(row, geometry))
     width = -(-needed // launches)
     key = row.name, width
     if key not in tiles:
         index = len(tiles)
-        image, (inputs, outputs) = vpu_image.compile_image(row.sequence, width, design, geometry, binaries,
+        image, (inputs, outputs) = vpu_image.compile_image(row, width, design, geometry, binaries,
                                                               out / f"vpu-{index}")
         tiles[key] = index, image, (inputs, dict(outputs[0], bytes=width * geometry.result_bytes)), True, None
     index, _, ports, _, _ = tiles[key]
-    operands = arity(row.sequence)
+    operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
     return _vpu(geometry, index, ports, count, width, operands, entry), [index] * launches, dma_bytes
 

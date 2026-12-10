@@ -218,9 +218,9 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
     if (!op) return failure();
     StringRef name = contractString(op, "name");
     bool save = name == "atlas.virtual_save", restore = name == "atlas.virtual_restore",
-         copy = name == "atlas.virtual_slot_copy";
+         copy = name == "atlas.virtual_slot_copy", splice = name == VirtualBF16SpliceOp::getOperationName();
     bool byteLoad = name == "atlas.virtual_slot_load", byteStore = name == "atlas.virtual_slot_store";
-    if (!save && !restore && !copy && !byteLoad && !byteStore) continue;
+    if (!save && !restore && !copy && !splice && !byteLoad && !byteStore) continue;
     if (!values) return failure();
     auto word = contractI32(op, "slot_word"), words = contractI32(op, "slot_words");
     StringRef kind = contractString(op, "slot_kind");
@@ -241,6 +241,21 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
          : kind == "i1" || kind == "i32" ? *words != 1
                                        : kind != "raw" || *words % kAtlasRegisterWords) ||
         !declareSlot(*word, *words, kind)) return failure();
+    if (splice) {
+      auto commands = contractI32Array(op, "tile_commands");
+      if (kind != "raw" || *words != kAtlasRegisterWords || commands.size() != 2 ||
+          commands[0] < 0 || commands[1] != commands[0] + 1 || commands[1] >= int32_t(tiles.size()))
+        return failure();
+      const Tile &store = tiles[commands[0]], &load = tiles[commands[1]];
+      if (store.kind != "vstore" || load.kind != "vload" || store.vmem != uint32_t(*word) * 4 ||
+          load.vmem != store.vmem || store.bytes != kAtlasRegisterBytes || load.bytes != store.bytes ||
+          !store.after.empty() || load.after != std::vector<int32_t>{commands[0]})
+        return failure();
+      d.slotWrites[commands[0]] = {commands[0], 0};
+      d.reads.push_back({commands[1], commands[0], load.vmem, load.bytes, 0, false});
+      slotReads.insert(commands[1]);
+      continue;
+    }
     if (byteLoad || byteStore) {
       auto offset = contractI32(op, "byte_offset");
       StringRef access = contractString(op, "kind");

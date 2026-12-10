@@ -45,6 +45,7 @@ constexpr unsigned kAtlasDMALaunchWindow = kAtlasDMACommandSlots - 1;
 // 1 KiB-aligned (LSU.scala). An FP8 tile fills one register and a BF16 tile an
 // even-based pair, which is also the size of one boundary tile slot in DRAM.
 constexpr int kAtlasTensorRegisters = 64;
+constexpr int kAtlasTensorBanks = 32;
 constexpr int kAtlasTileSide = 32;
 constexpr int kAtlasRegisterBytes = kAtlasTileSide * kAtlasTileSide;
 constexpr int kAtlasRegisterWords = kAtlasRegisterBytes / 4;
