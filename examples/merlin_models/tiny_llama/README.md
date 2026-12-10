@@ -1,5 +1,23 @@
 # TinyLlama causal inference
 
+## Layer 0 attention
+
+`sections.py` captures a four-token prefill at the input to layer 0 self-attention. It takes the normalized hidden tensor, the checkpoint's rotary tables, and an additive causal mask. The returned tensor is the BF16 output of the attention output projection.
+
+Use the pinned TinyLlama snapshot config, the existing atlas-torchao TinyLlama `ref_conv` export with the `atlas_v1_awq_tile_static` recipe, and the Merlin OOT environment from the compiler guide. Set `ATLAS_TORCHAO_ROOT` to the OOT exporter pin and `ATLAS_PENGUIN_ROOT` to the pinned functional model checkout.
+
+```sh
+python examples/merlin_models/tiny_llama/sections.py \
+  --config "$checkpoint" --export "$export" \
+  --spec "$merlin/examples/designs/atlas/spec" --out "$out"
+```
+
+The model2MLIR adapter authenticates the existing code and exponent buffers. Merlin links the scalar host regions, the six Atlas MXU1 regions for Q, K, V, QK, PV, and the output projection, and two Atlas VPU regions for the BF16 rotary adds. The host runs the other rotary operations, FP32 score scaling, masking and softmax, activation quantization, and layout operations.
+
+`regions.json` records ordered regions, typed edges, and physical launches per invocation. `exact.json` records the two Penguin replays against the MXU1 oracle, chip BF16 add, and Torch host evaluation, along with the output mismatch from a one-byte input mutation.
+
+## Full model
+
 This example runs all decoder layers of the original BF16 TinyLlama checkpoint. The model2MLIR workload supplies a 32-token prompt and a single teacher-forced decode token at position 32 in a 64-slot cache. Decode consumes the K/V values produced during the current prefill. The exporter keeps the embedding table, final normalization and LM head in BF16.
 
 The atlas-torchao reference profile selects seven linear layers and two attention contractions per decoder layer. It observes both operands of each linear over the entire parent tensor. Attention uses an exponent per batch and head. The host runs the exporter's E4M3 quantizer, applies the signed power-of-two scale after each device readout, and executes ATen operations such as RoPE, softmax, SiLU and residual addition. The OOT matrix executor compiles reset and accumulate tiles through model2MLIR, Merlin and the Atlas compiler. It applies the machine images to current activation and weight bytes on the functional NPU model.
