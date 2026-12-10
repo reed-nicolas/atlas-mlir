@@ -532,6 +532,11 @@ def _quantizer(row, args, kwargs, rules):
     if mode == "static" and reduction == "tensor" and type(static) is int and -127 <= static <= 127:
         codes = device.pack_bf16(words, static + 127)
         exponents = np.asarray(static, np.int32)
+    elif mode == "dynamic" and static is None and reduction == "head":
+        outer, width = row.group_shape(words.shape)
+        shape = outer + (1,) * (words.ndim - len(outer))
+        codes, exponents = evaluate_sequence(_rtl(rules), row, (words.reshape(-1, width),), guarded=False)
+        codes, exponents = codes.reshape(words.shape), exponents.reshape(shape)
     else:
         raise ValueError("unsupported selected activation quantizer")
     return Tensor(codes, "u8"), Tensor(exponents, "i32")

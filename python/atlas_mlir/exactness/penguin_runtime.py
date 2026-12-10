@@ -295,7 +295,8 @@ class PenguinFunctionalRuntime:
                        active_memory_after_sha256=sha256(actual).hexdigest())
                   if self.compact_dram_prefix else dict(memory_before_sha256=sha256(initial).hexdigest(),
                                                         memory_after_sha256=sha256(actual).hexdigest()))
-        self.launches.append(dict(index=self.starts, image_sha256=digest,
+        dma_commands = dict(self._dma_split[digest]) if self.dma_audit else None
+        self.launches.append(dict(index=self.starts, image_sha256=digest, dma_commands=dma_commands,
                                   **({} if entry is None else {"imem_entry": entry}),
                                   instructions=run.instructions, cycles=run.cycles, final_pc=run.pc,
                                   halt_reason=run.halt, busy_cycles=run.busy_cycles(), **hashes))
