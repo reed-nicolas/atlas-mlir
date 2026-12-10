@@ -72,6 +72,7 @@ def module(body, aten, operands):
     (ADD, "aten.mul.Tensor", (0, 1), None), (ADD.replace("addf", "mulf"), "aten.mul.Tensor", (0, 1), "mul"),
     (SUB, "aten.sub.Tensor", (0, 1), "sub"),
     (ADD.replace("addf", "minimumf"), "aten.minimum.default", (0, 1), "min"),
+    (ADD.replace("addf", "maximumf"), "aten.maximum.default", (0, 1), "max"),
     (SUB, "aten.add.Tensor", (0, 1), None),
 ])
 def test_vpu_row_matches_a_standalone_tagged_generic(body, aten, operands, expected):
@@ -82,6 +83,7 @@ def test_vpu_row_matches_a_standalone_tagged_generic(body, aten, operands, expec
 @pytest.mark.parametrize("body, aten", [
     (SUB, "aten.sub.Tensor"),
     (ADD.replace("addf", "minimumf"), "aten.minimum.default"),
+    (ADD.replace("addf", "maximumf"), "aten.maximum.default"),
 ])
 @pytest.mark.parametrize("operands, yielded", [
     ("%a1, %a0", "%r"),

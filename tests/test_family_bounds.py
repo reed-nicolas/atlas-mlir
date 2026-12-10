@@ -29,11 +29,12 @@ MUTATIONS = {
     "add": (("y", "sub", ("x", "w")),),
     "sub": (("y", "add", ("x", "w")),),
     "min": (("y", "max", ("x", "w")),),
+    "max": (("y", "min", ("x", "w")),),
     "mul": (("y", "add", ("x", "w")),),
 }
 # Guarded domain: each operand is zero or has magnitude in [2**-63, 2**63], and the result is finite normal or zero.
-ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "mul": 414884}
-DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "mul": 0}
+ADMITTED = {"relu": 32260, "add": 414884, "sub": 414884, "min": 414884, "max": 414884, "mul": 414884}
+DIFFER = {"relu": 1, "add": 41322, "sub": 41350, "min": 3, "max": 3, "mul": 0}
 
 
 def ordered(bits):
