@@ -549,6 +549,8 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
     if target in _UNARY:
         _signature(args, kwargs, 1)
         value, op = _tensor(args[0]), _UNARY[target]
+        if op == "neg" and "source_family" in rules:
+            return _pack_guarded(np.negative(_numbers(value)), value.dtype, rules)
         if op in {"neg", "abs"} and value.dtype in {"f32", "bf16"}:
             sign = np.array(0x80000000 if value.dtype == "f32" else 0x8000, dtype=value.raw.dtype)
             return Tensor(value.raw ^ sign if op == "neg" else value.raw & ~sign, value.dtype)
