@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
@@ -16,8 +15,7 @@ import tempfile
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import op_name, parse
 from merlin.compiler.interface.tiles import verify_tile
-from merlin.contracts import isa, load_design
-from merlin.contracts.forbidden import forbidden
+from merlin.contracts import load_design
 from merlin.contracts.machine import isa_digest
 from merlin.oot.repository import hooks, manifest
 
@@ -25,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir_native.device_image import virtual_to_image
 from atlas_mlir_native.soc import SOC
 from atlas_mlir_native.tile_abi import TileABI
 
@@ -68,26 +67,6 @@ def checked_input(source: Path, context: dict):
     return text, design, policy, products
 
 
-def checked_image(design, words, products):
-    modes = design.isa["instructions"]
-    disallowed = forbidden(design)
-    counts = Counter()
-    image = bytearray()
-    for encoded in words:
-        word = int(encoded, 16)
-        name, operands = isa.decode(modes, word)
-        if name in disallowed:
-            raise ValueError(disallowed[name].why())
-        if isa.encode(modes, name, operands) != word:
-            raise ValueError(f"native word {word:08x} differs from the declared encoding of {name}")
-        counts[name] += 1
-        image.extend(struct.pack("<I", word))
-    for name, required in products.items():
-        if counts[name] != required:
-            raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
-    return image, dict(sorted(counts.items()))
-
-
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     text, design, policy, products = checked_input(source, context)
@@ -122,19 +101,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
-        lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes])
-        lower("optimized.mlir", "machine.mlir", ["atlas-compile-unscheduled"])
-        lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
-        words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
-        image, counts = checked_image(design, words, products)
-        if not image:
-            raise ValueError("native emitter returned no instructions")
-        if len(image) > geometry.imem_bytes:
-            raise ValueError("emitted image exceeds selected instruction memory capacity")
-        dma = check_binary(image)
-        if dma["status"] != "PASS":
-            raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
-        (work / "program.bin").write_bytes(image)
+        image, words, counts = virtual_to_image(work, lower, emit, design, [p.name for p in policy.passes],
+                                                products, geometry, check_binary)
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "design_sha256": design.sha256, "passes": passes, "knobs": policy.knob_values(),
