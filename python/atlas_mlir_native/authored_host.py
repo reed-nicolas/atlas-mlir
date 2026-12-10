@@ -19,6 +19,7 @@ def static_host_ir(ir, *, promote_math=False):
     pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0]
     # The common LLVM lowering expands the resulting BF16 casts.
     if promote_math:
+        pipeline = pipeline.replace("one-shot-bufferize", "func.func(linalg-fuse-elementwise-ops),one-shot-bufferize")
         pipeline += ",func.func(math-extend-to-supported-types{target-type=f32})"
     pipeline += ",func.func(arith-emulate-unsupported-floats{source-types=bf16 target-type=f32}))"
     path = ir.with_name("host.buffers.mlir")

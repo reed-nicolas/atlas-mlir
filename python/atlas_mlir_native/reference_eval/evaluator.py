@@ -402,9 +402,9 @@ def _device_site_rules(node, target_rules, target):
     sites = (target_rules or {}).get("device_source_sites") or {}
     for site in _sites(node):
         if site in sites:
-            if getattr(source_family(target), "name", None) != sites[site]:
+            if source_family(target, sites[site]) is None:
                 raise ValueError(f"device-placed source site {site} differs from family row {sites[site]}")
-            return {**target_rules, "execution": "device"}
+            return {**target_rules, "execution": "device", "source_family": sites[site]}
     return None
 
 
@@ -420,7 +420,7 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
     if (target_rules or {}).get("execution") == "device" and placed_device.handles(target):
         from ..families import source_family
 
-        row = source_family(target)
+        row = source_family(target, target_rules.get("source_family"))
         try:
             value = placed_device.call(target, args, kwargs, target_rules)
         except placed_device.DomainRefusal:

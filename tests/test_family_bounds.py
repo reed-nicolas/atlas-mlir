@@ -22,11 +22,12 @@ PLACED = [row for row in FAMILIES if row.lowered]
 BOUNDED = [row for row in PLACED if row.bound]
 CHIP_SHA256 = {
     "exp": "2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c",
+    "gelu_none": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
     "gelu_tanh": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
     "sigmoid": "9092b93a73f0c56062330220d7851a77c5a533e0e1545c1e823b7afe056a4abd",
     "silu": "0243686f28718512cfe22cf01367ce36a4a3f80b81cd339be29467e9b4e98e9d",
 }
-CHIP_ADMITTED = {"exp": 49515, "gelu_tanh": 64774, "sigmoid": 65277, "silu": 64773}
+CHIP_ADMITTED = {"exp": 49515, "gelu_none": 64774, "gelu_tanh": 64774, "sigmoid": 65277, "silu": 64773}
 MUTATIONS = {
     "relu": (("y", "add", ("x", 0)),),
     "add": (("y", "sub", ("x", "w")),),
@@ -112,14 +113,15 @@ def test_every_placed_row_has_a_host_bound_or_chip_digest(rtl, penguin_rules, ro
     assert np.count_nonzero(admitted) == CHIP_ADMITTED[row.name]
     if row.host_fallback:
         np.testing.assert_array_equal(placed.unary_admission(row.sequence), admitted)
-    guarded = placed.call(row.source, [Tensor(words[admitted], "bf16")], kwargs, penguin_rules)
+    rules = {**penguin_rules, "source_family": row.name}
+    guarded = placed.call(row.source, [Tensor(words[admitted], "bf16")], kwargs, rules)
     np.testing.assert_array_equal(guarded.raw, result[admitted])
     refused = words[finite & ~admitted]
     if row.host_fallback and refused.size:
         refused = refused[[0, -1]]
     for word in refused:
         with pytest.raises(ValueError, match="result leaves the finite normal/signed-zero domain"):
-            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, rules)
     for word in (0x7f80, 0xff80, 0x7fc0, 0xff81):
         with pytest.raises(ValueError, match="requires finite BF16 inputs"):
-            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+            placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, rules)
