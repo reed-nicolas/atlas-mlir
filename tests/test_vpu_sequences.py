@@ -42,8 +42,10 @@ def test_row_kwargs_admit_only_their_value(penguin_rules):
     w = Tensor(np.asarray([0x3f81, 0x3e00], np.uint16), "bf16")
     np.testing.assert_array_equal(placed.call("aten.add.Tensor", [x, w], {"alpha": 1}, penguin_rules).raw,
                                   placed.call("aten.add.Tensor", [x, w], {}, penguin_rules).raw)
+    placed.call("aten.gelu.default", [x], {"approximate": "tanh"}, penguin_rules)
     for target, kwargs in [("aten.add.Tensor", {"alpha": 2}), ("aten.mul.Tensor", {"alpha": 1}),
-                           ("aten.silu.default", {"inplace": False})]:
+                           ("aten.silu.default", {"inplace": False}), ("aten.gelu.default", {}),
+                           ("aten.gelu.default", {"approximate": "none"})]:
         with pytest.raises(ValueError):
             placed.call(target, [x, w][:arity(source_family(target).sequence)], kwargs, penguin_rules)
 

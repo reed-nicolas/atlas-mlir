@@ -2,7 +2,7 @@
 
 A VPU row's `sequence` is SSA steps `(result, kind, operands)`. An operand is "x", "w", an earlier
 result, or the raw word of a BF16 constant. The last step's result is the output. `kwargs` holds the
-source keyword arguments a row admits, each with its only admitted value. A row with `lowered` (one tuple of body
+source keyword arguments a row admits as (name, its only admitted value, the source default). A row with `lowered` (one tuple of body
 ops per linalg.generic its source op lowers to, in order) runs on the VPU where the placement rule in docs/design.md
 admits it. `bound` is the largest (ulp, absolute) difference from the host route that tests/test_family_bounds.py
 admits, and `declared` lists every `(input words, host word, device word)` whose bits differ at zero (a signed zero
@@ -26,6 +26,8 @@ class Family:
 
 
 ONE, NEG_ONE = 0x3F80, 0xBF80
+# GELU tanh's 0.044715 and -2 * sqrt(2 / pi), as float32 constants rounded to nearest-even BF16.
+GELU_C1, GELU_NEG_2C0 = 0x3D37, 0xBFCC
 
 SIGMOID_STEPS = (
     ("n", "mul", ("x", NEG_ONE)),
@@ -43,9 +45,9 @@ FAMILIES = (
     Family("relu", source="aten.relu.default", sequence=(("y", "relu", ("x",)),),
            lowered=(("arith.constant", "arith.cmpf", "arith.select", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip
-    Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "add", ("x", "w")),),
+    Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "add", ("x", "w")),),
            lowered=(("arith.addf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
-    Family("sub", source="aten.sub.Tensor", kwargs=(("alpha", 1),), sequence=(("y", "sub", ("x", "w")),),
+    Family("sub", source="aten.sub.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "sub", ("x", "w")),),
            lowered=(("arith.subf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),),
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0)),
@@ -63,6 +65,19 @@ FAMILIES = (
            lowered=(("arith.extf", "linalg.yield"),
                     ("arith.constant", "arith.negf", "math.exp", "arith.addf", "arith.divf", "linalg.yield"),
                     ("arith.truncf", "linalg.yield")), bound=(2, 0.03125)),
+    # x * sigmoid(2u) with u = sqrt(2 / pi) * (x + 0.044715 * x^3), which equals 0.5 * x * (1 + tanh(u)) and avoids
+    # the cancellation in 1 + tanh(u) for negative x.
+    # -2u is clamped to [-32, 32], the exp operand domain, so every x whose cube stays in the guard runs; below
+    # x = -6.7 the result is then about x * 1.3e-14 where the formula gives about 0.
+    Family("gelu_tanh", source="aten.gelu.default", kwargs=(("approximate", "tanh", "none"),),
+           sequence=(("a", "mul", ("x", "x")), ("b", "mul", ("a", "x")), ("t", "mul", (GELU_C1, "b")),
+                     ("i", "add", ("x", "t")), ("v", "mul", (GELU_NEG_2C0, "i")), ("h", "min", ("v", 0x4200)), ("c", "max", ("h", 0xC200)), ("e", "exp", ("c",)),
+                     ("d", "add", (ONE, "e")), ("s", "recip", ("d",)), ("y", "mul", ("x", "s"))),
+           lowered=(("arith.extf", "linalg.yield"),
+                    ("arith.constant",) * 4 + ("arith.mulf",) * 3 + ("arith.addf", "arith.mulf", "math.tanh",
+                                                                       "arith.addf", "arith.mulf", "arith.mulf",
+                                                                       "linalg.yield"),
+                    ("arith.truncf", "linalg.yield")), bound=(13205, 0.015625)),
 )
 
 BINARY_KINDS = ("add", "sub", "mul", "min", "max")
