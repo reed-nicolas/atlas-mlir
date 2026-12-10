@@ -21,13 +21,21 @@ from atlas_mlir_native.reference_eval.evaluator import Tensor
 PLACED = [row for row in FAMILIES if row.lowered]
 BOUNDED = [row for row in PLACED if row.bound]
 CHIP_SHA256 = {
+    "tanh": "b3aa936ac8b5591f3cf38ded8b7d383b9c6729a3ab304d0b53f029af55accbc6",
     "exp": "2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c",
     "gelu_none": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
     "gelu_tanh": "ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07",
     "sigmoid": "9092b93a73f0c56062330220d7851a77c5a533e0e1545c1e823b7afe056a4abd",
     "silu": "0243686f28718512cfe22cf01367ce36a4a3f80b81cd339be29467e9b4e98e9d",
 }
-CHIP_ADMITTED = {"exp": 49515, "gelu_none": 64774, "gelu_tanh": 64774, "sigmoid": 65277, "silu": 64773}
+CHIP_ADMITTED = {
+    "tanh": 65280,
+    "exp": 49515,
+    "gelu_none": 64774,
+    "gelu_tanh": 64774,
+    "sigmoid": 65277,
+    "silu": 64773,
+}
 MUTATIONS = {
     "relu": (("y", "add", ("x", 0)),),
     "add": (("y", "sub", ("x", "w")),),
