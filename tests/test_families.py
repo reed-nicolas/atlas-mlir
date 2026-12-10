@@ -68,7 +68,8 @@ def module(body, aten, operands):
     (RELU, "aten.relu.default", (0,), "relu"), (RELU, "aten.relu_.default", (0,), None),
     (RELU, "aten.add.Tensor", (0,), None), (ADD, "aten.add.Tensor", (0, 1), "add"),
     (ADD, "aten.add.Tensor", (0, 0), None), (ADD, "aten.add.Tensor", (0, 2), None),
-    (ADD, "aten.mul.Tensor", (0, 1), None), (ADD.replace("addf", "mulf"), "aten.mul.Tensor", (0, 1), "mul")])
+    (ADD, "aten.mul.Tensor", (0, 1), None), (ADD.replace("addf", "mulf"), "aten.mul.Tensor", (0, 1), "mul"),
+    (ADD.replace("addf", "subf"), "aten.sub.Tensor", (0, 1), "sub"), (ADD.replace("addf", "subf"), "aten.add.Tensor", (0, 1), None)])
 def test_vpu_row_matches_a_standalone_tagged_generic(body, aten, operands, expected):
     generic, = [op for op in parse_module(module(body, aten, operands)).walk() if op.name == "linalg.generic"]
     assert getattr(vpu_row(generic), "name", None) == expected
