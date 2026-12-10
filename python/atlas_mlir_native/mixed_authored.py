@@ -74,7 +74,7 @@ def _match(op, row, site):
             or any(_at(generic, "prov.aten") != row.source or not _stage(generic, body, site, shape)
                    for generic, body in zip(chain, row.lowered, strict=True))):
         return None
-    if row.host_fallback and any(not _unary_body(generic) for generic in chain):
+    if row.arithmetic_sha256 and any(not _unary_body(generic) for generic in chain):
         return None
     if row.literals and chain[0].body.block.last_op.prev_op.name == "math.powf":
         compute = chain[0].body.block.last_op.prev_op

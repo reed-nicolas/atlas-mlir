@@ -33,11 +33,13 @@ def target():
     return design, binaries, TileABI.selected(design, binaries)
 
 
-def run(target, sequence, inputs, out):
+def run(target, sequence, inputs, out, *, arithmetic_sha256=""):
     """Compile `sequence` for len(inputs[0]) // 1024 tiles, run it once on penguin, return the result words."""
     design, binaries, geometry = target
     tiles = inputs[0].size // TILE
-    image, (ports_in, ports_out) = vpu_image.compile_image(sequence, tiles, design, geometry, binaries, out)
+    image, (ports_in, ports_out) = vpu_image.compile_image(
+        sequence, tiles, design, geometry, binaries, out, arithmetic_sha256=arithmetic_sha256,
+    )
     penguin_model, _ = device.penguin()
     count = len(inputs)
     dram = [(port["address"], inputs[port["index"] % count][(port["index"] // count) * TILE:][:TILE].tobytes())
@@ -66,13 +68,19 @@ def test_one_kind_on_every_word(target, kind, tmp_path):
         np.testing.assert_array_equal(got, numerics.unary(placed._TABLES.get(kind, kind), WORDS))
 
 
-@pytest.mark.parametrize("name", [row.name for row in FAMILIES if row.lowered and not row.bound])
-def test_sequence_program_equals_its_steps(target, tmp_path, name):
-    sequence = next(row.sequence for row in FAMILIES if row.name == name)
-    assert arity(sequence) == 1
-    got = run(target, sequence, [WORDS], tmp_path / name)
+@pytest.mark.parametrize("row", [row for row in FAMILIES if row.arithmetic_sha256], ids=lambda row: row.name)
+def test_sequence_program_equals_its_steps(target, tmp_path, row):
+    assert arity(row.sequence) == 1
+    got = run(target, row.sequence, [WORDS], tmp_path / row.name, arithmetic_sha256=row.arithmetic_sha256)
     rtl = placed._PenguinRtl(device.penguin()[1])
-    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, sequence, [WORDS], guarded=False))
+    np.testing.assert_array_equal(got, placed.evaluate_sequence(rtl, row.sequence, [WORDS], guarded=False))
+
+
+def test_mutated_arithmetic_digest_refuses_publication(target, tmp_path):
+    exp = next(row for row in FAMILIES if row.name == "exp")
+    with pytest.raises(ValueError, match="VPU arithmetic digest mismatch"):
+        run(target, (("y", "exp2", ("x",)),), [WORDS], tmp_path / "changed", arithmetic_sha256=exp.arithmetic_sha256)
+    assert not (tmp_path / "changed/compile.json").exists()
 
 
 SUB = (("y", "sub", ("x", "w")),)

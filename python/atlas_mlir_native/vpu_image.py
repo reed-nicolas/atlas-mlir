@@ -12,6 +12,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
+
 from .device_image import load_policy, virtual_to_image
 from .families import BINARY_KINDS, arity, check_sequence
 
@@ -91,7 +93,31 @@ def _tool_module(name):
     return module
 
 
-def compile_image(sequence, tiles, design, geometry, binaries, out):
+def _check_arithmetic(image, inputs, outputs, expected, scratch):
+    from .reference_eval.device import penguin
+
+    model, _ = penguin()
+    binary = Path(model.penguin_identity()["binary"])
+    words = np.arange(65536, dtype="<u2").tobytes()
+    width = sum(port["bytes"] for port in inputs)
+    digest = sha256()
+    for start in range(0, len(words), width):
+        block = words[start:start + width]
+        run = model.run_program(
+            image, dram=[(inputs[0]["address"], block.ljust(width, b"\0"))],
+            dump_dram=[(outputs[0]["address"], width)], scratch=scratch, binary=binary,
+            interlocked=True, timeout=60,
+        )
+        if not run.halted or len(run.dram[0]) != width:
+            raise ValueError(f"VPU arithmetic sweep failed at word {start // 2:#06x}: {run.stop}, {run.error}")
+        digest.update(run.dram[0][:len(block)])
+    actual = digest.hexdigest()
+    if actual != expected:
+        raise ValueError(f"VPU arithmetic digest mismatch: expected {expected}, got {actual}")
+    return actual
+
+
+def compile_image(sequence, tiles, design, geometry, binaries, out, *, arithmetic_sha256=""):
     """Compile a standalone VPU program into `out`; return (image bytes, (inputs, outputs))."""
     if not 1 <= tiles <= max_tiles(sequence, geometry):
         raise ValueError(f"{tiles} tiles do not fit one VPU launch's TileABI windows")
@@ -114,5 +140,9 @@ def compile_image(sequence, tiles, design, geometry, binaries, out):
     record = dict(schema="atlas.vpu.compile.v1", sequence=[list(step) for step in sequence], tiles=tiles,
                   inputs=inputs, outputs=outputs, passes=passes, word_count=len(words),
                   sha256=sha256(image).hexdigest(), instruction_counts=counts)
+    if arithmetic_sha256:
+        if arity(sequence) != 1:
+            raise ValueError("a full-word digest requires one BF16 input")
+        record["arithmetic_sha256"] = _check_arithmetic(image, inputs, outputs, arithmetic_sha256, out)
     (out / "compile.json").write_text(json.dumps(record, indent=2) + "\n")
     return bytes(image), (inputs, outputs)

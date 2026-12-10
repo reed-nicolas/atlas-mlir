@@ -384,9 +384,9 @@ def _binary(target, args, kwargs, rules):
             from ..families import source_family
 
             row = source_family(target, rules.get("source_family"))
-            if (not row or not row.host_fallback or row.literals != (("exponent", args[1]),)
+            if (not row or row.literals != (("exponent", args[1]),)
                     or type(args[1]) not in (int, float) or dtype != "bf16"):
-                raise ValueError("host pow requires the source square exponent 2 or a guarded BF16 scalar-power row")
+                raise ValueError("host pow requires the source square exponent 2 or a declared BF16 scalar-power row")
             result = _host_math("powf", a.view(np.uint32), rules, b.view(np.uint32))
     else:
         if op == "div" and dtype not in {"f32", "bf16"}:

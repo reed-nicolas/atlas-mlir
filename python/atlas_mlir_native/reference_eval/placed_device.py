@@ -117,10 +117,6 @@ def _dtype_of(values):
 EXP_UNFLOORED_LIMIT = 0x4200
 
 
-class DomainRefusal(ValueError):
-    """A guarded VPU sequence cannot execute on these operand words."""
-
-
 def _domain(bits, *, positive=False, exponential=False):
     """Which BF16 operand words the placed-device guard admits."""
     magnitude = bits & 0x7fff
@@ -144,7 +140,7 @@ def _normal_words(bits):
 
 def _normal_result(bits):
     if not _normal_words(bits).all():
-        raise DomainRefusal("placed-device result leaves the finite normal/signed-zero domain")
+        raise ValueError("placed-device result leaves the finite normal/signed-zero domain")
     return bits
 
 
@@ -219,15 +215,6 @@ def evaluate_sequence(rtl, sequence, inputs, *, guarded=True):
             values[result] = _bits(rtl.unary(_TABLES.get(kind, kind), words[0]))
     output = values[sequence[-1][0]]
     return _normal_result(output) if guarded else output
-
-
-def unary_admission(sequence):
-    """The guarded input words of a chip-profile unary sequence."""
-    rules = {"reference_model_revision": device.MODEL_REVISION, "numerics": "rtl"}
-    words = np.arange(65536, dtype=np.uint16)
-    rtl = _rtl(rules, _row_tables(sequence))
-    result = evaluate_sequence(rtl, sequence, [words], guarded=False)
-    return ((words & 0x7fff) < 0x7f80) & _normal_words(result)
 
 
 def _reduction_operand(bits, policy):
@@ -527,13 +514,8 @@ def call(target, args, kwargs, rules):
             raise ValueError("placed-device scalar modifier is unqualified")
         values = args[:count]
         operands = [_operand(value) for value in values]
-        chip_exact = bool(row.lowered and not row.bound)
-        if chip_exact and any(np.any((bits & 0x7fff) >= 0x7f80) for bits in operands):
-            raise DomainRefusal("chip-exact row requires finite BF16 inputs")
         rtl = _rtl(rules, _row_tables(row.sequence))
-        result = evaluate_sequence(rtl, row.sequence, operands, guarded=not chip_exact)
-        if chip_exact:
-            _normal_result(result)
+        result = evaluate_sequence(rtl, row.sequence, operands, guarded=not row.arithmetic_sha256)
         return _pack(result, _dtype_of(values))
     if target in _BINARY:
         operation = _BINARY[target]

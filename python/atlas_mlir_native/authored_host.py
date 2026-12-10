@@ -14,13 +14,9 @@ from xdsl.dialects.memref import CopyOp, MemRef
 from xdsl.rewriter import Rewriter
 
 
-def static_host_ir(ir, *, promote_math=False):
+def static_host_ir(ir):
     """Bufferize a synchronous host phase for the allocator-free RV64 leaf ABI."""
     pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0]
-    # The common LLVM lowering expands the resulting BF16 casts.
-    if promote_math:
-        pipeline = pipeline.replace("one-shot-bufferize", "func.func(linalg-fuse-elementwise-ops),one-shot-bufferize")
-        pipeline += ",func.func(math-extend-to-supported-types{target-type=f32})"
     pipeline += ",func.func(arith-emulate-unsupported-floats{source-types=bf16 target-type=f32}))"
     path = ir.with_name("host.buffers.mlir")
     run([llvm_tool("mlir-opt"), ir, f"--pass-pipeline={pipeline}", "--mlir-print-op-generic", "-o", path],
@@ -40,7 +36,7 @@ def static_host_ir(ir, *, promote_math=False):
     return path, temporary_bytes
 
 
-def compile_region(directory, entry, reads, writes, operations, profile, *, promote_math=False):
+def compile_region(directory, entry, reads, writes, operations, profile):
     """Use Merlin to outline, lower, and assemble one Atlas host region."""
     directory.mkdir(parents=True)
     source = directory / "source.mlir"
@@ -48,6 +44,6 @@ def compile_region(directory, entry, reads, writes, operations, profile, *, prom
     params = signature(text)
     source.write_text(text)
     profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
-    buffered, temporary_bytes = static_host_ir(source, promote_math=promote_math)
+    buffered, temporary_bytes = static_host_ir(source)
     artifact = compile_host(buffered, directory, len(params) + bool(temporary_bytes), 120, profile=profile)
     return artifact, params, temporary_bytes
