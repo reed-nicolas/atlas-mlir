@@ -11,8 +11,8 @@ import pytest
 import torch
 from atlas_m2m_adapter.adapter import _authored_operand_source
 from atlas_mlir_native.authored_capture import (
-    _concat_sites, _host_orders, _live_export_nodes, _norm_literals, _permutation_sites, _staged_source_sites,
-    capture_authored,
+    _affine_view_sites, _concat_sites, _host_orders, _live_export_nodes, _norm_literals, _permutation_sites,
+    _staged_source_sites, capture_authored,
 )
 from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from atlas_mlir_native.mixed_authored import AuthoredSource, staged_match
@@ -199,7 +199,6 @@ def test_repeated_concat_uses_one_input_port(tmp_path):
 def test_affine_prefix_view_materializes_through_the_layout_gate(tmp_path):
     from m2m.api import _convert_exported_program
     from m2m.ir.text import module_to_text
-    from atlas_mlir_native.authored_capture import _affine_view_sites
 
     class Prefix(torch.nn.Module):
         def forward(self, x):

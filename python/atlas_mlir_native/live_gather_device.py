@@ -6,8 +6,6 @@ from .float_virtual import Builder, S
 from .vpu_image import compile_virtual
 
 _INDEX_WORDS_PER_TILE = 2048 // 8
-# Every emitted slice, including each tail and address variant, goes through
-# the common physical instruction proof.
 _CACHED_INDICES_PER_LAUNCH = 8192
 
 
