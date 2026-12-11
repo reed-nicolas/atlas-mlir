@@ -162,6 +162,11 @@ def vpu_row(op):
     return match and match[0]
 
 
+def _site(op):
+    sites = op.attributes.get("prov.original_sites", ())
+    return sites.data[0].data if len(sites) == 1 else None
+
+
 def _fp32_binary_match(op, sites, producers):
     if (op.name != "linalg.generic" or op.library_call is not None
             or len(op.inputs) != 2 or len(set(op.inputs)) != 2 or len(op.results) != 1):
@@ -405,6 +410,12 @@ class AuthoredSource(TypedSource):
         self._rotary_cover = {}
         self._rotary_members = set()
         self.fp32_binary_sites = receipt["atlas"].get("fp32_binary_sites", {})
+        self.fp32_cast_sites = receipt["atlas"].get("fp32_cast_sites", {})
+        self.fp32_casts = {}
+        self.fp32_cast_producers = {}
+        self._fp32_cast_cover = {}
+        self._fp32_cast_inputs = {}
+        self._fp32_cast_members = set()
         self.source_results = {}
         super().__init__(path, arguments=arguments, values=values)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
@@ -450,6 +461,7 @@ class AuthoredSource(TypedSource):
                 for index, value in enumerate(results):
                     producers[(site.data, index)] = value
         self._bind_rotaries(block)
+        self._bind_fp32_casts(block)
 
     def _bind_rotaries(self, block):
         from functools import partial
@@ -479,6 +491,78 @@ class AuthoredSource(TypedSource):
             self.fp32_split_sites[first] = views
             self._rotary_members.update(views)
 
+    def _fp32_candidate(self, op):
+        if op in self.fp32_rotaries:
+            return self.fp32_binaries[op], self._rotary_cover[op]
+        if op in self._rotary_members:
+            return None
+        match = _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)
+        if match is not None:
+            return match, (op.outputs[0].owner, *self.fp32_split_sites.get(op, ()))
+        literal = _fp32_literal_match(op, FP32_MUL_ONE, self.fp32_mul_one_sites, self.source_results)
+        if literal is not None:
+            identity = tuple(range(len(op.results[0].type.get_shape())))
+            return (FP32_MUL_ONE, (identity,)), literal[1:]
+        return None
+
+    def _checked_cast(self, op, kind):
+        if getattr(op, "name", None) != "linalg.generic" or op.library_call is not None:
+            return None
+        site = _site(op)
+        binding = self.fp32_cast_sites.get(site)
+        if (binding is None or binding["family"] != kind
+                or (match := vpu_match(op)) is None or match[0].name != kind
+                or op.results[0] is not self.source_results.get((site, 0))
+                or tuple(binding["shape"]) != op.results[0].type.get_shape()):
+            return None
+        return binding
+
+    def _bind_fp32_casts(self, block):
+        if not self.fp32_cast_sites:
+            return
+        for op in block.ops:
+            if (candidate := self._fp32_candidate(op)) is None:
+                continue
+            match, members = candidate
+            rotary = self.fp32_rotaries.get(op, ())
+            offsets = self.fp32_split_offsets.get(op, ())
+            values = (tuple(value for arithmetic in rotary for value in arithmetic.inputs)
+                      if rotary else tuple(op.inputs[:len(match[1])]))
+            inputs, widened = list(values), []
+            readers = tuple(arithmetic for arithmetic in rotary for _ in arithmetic.inputs) if rotary else (op,) * len(values)
+            for index, (value, reader) in enumerate(zip(values, readers, strict=True)):
+                cast = value.owner
+                binding = self._checked_cast(cast, "bf16_to_f32")
+                if (binding is not None and value.has_one_use() and binding["sole_reader"] == _site(reader)
+                        and cast.inputs[0] is self.source_results.get((binding["operand"], 0))):
+                    inputs[index] = cast.inputs[0]
+                    widened.append(cast)
+                elif offsets and offsets[index] is not None:
+                    inputs[index] = cast.operands[0]
+            # The paired rotary packer alternates between identically typed halves.
+            if rotary and any(left.type != right.type for left, right in zip(inputs[:2], inputs[2:], strict=True)):
+                inputs, widened = list(values), []
+            uses = tuple(op.results[0].uses)
+            consumer = uses[0].operation if len(uses) == 1 else None
+            binding = self._checked_cast(consumer, "f32_to_bf16")
+            narrowed = binding is not None and consumer.inputs[0] is op.results[0] and (
+                (rotary and binding["operand"] == _site(members[0]))
+                or (binding["operand_single_use"] and self.source_results.get((binding["operand"], 0)) is op.results[0]))
+            if not widened and not narrowed:
+                continue
+            root = consumer if narrowed else op
+            if not self._allows_fp32(match, root, rotary=rotary, split_offsets=offsets, inputs=tuple(inputs)):
+                continue
+            covered = (*members, *widened, *(cast.outputs[0].owner for cast in widened))
+            if narrowed:
+                covered += (op, root.outputs[0].owner)
+            self.fp32_binaries[root] = match
+            self.fp32_casts[root] = (*widened, *((root,) if narrowed else ()))
+            self.fp32_cast_producers[root] = op
+            self._fp32_cast_cover[root] = covered
+            self._fp32_cast_inputs[root] = tuple(inputs)
+            self._fp32_cast_members.update(covered)
+
     def _allows_qk_scale(self, producer):
         from .authored_application import _attention_contract, _qk_scale_phase
 
@@ -491,11 +575,16 @@ class AuthoredSource(TypedSource):
         from .authored_application import _fp32_phase
 
         selection = self.image_selection
+        inputs = layout.get("inputs", tuple(op.operands))
         return selection is not None and selection.allows(
-            (match, op.results[0].type, tuple(value.type for value in op.operands)),
+            (match, op.results[0].type, tuple(value.type for value in inputs)),
             _fp32_phase, bin_dir(), match, op, **layout)
 
     def covers(self, op):
+        if op in self._fp32_cast_cover:
+            return self._fp32_cast_cover[op]
+        if op in self._fp32_cast_members:
+            return ()
         if op in self._rotary_cover:
             return self._rotary_cover[op]
         if op in self._rotary_members:
@@ -503,16 +592,12 @@ class AuthoredSource(TypedSource):
         if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None and self._allows_qk_scale(match[0]):
             self.qk_scales[op] = match[0]
             return match
-        if (match := _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)) is not None and self._allows_fp32(match, op):
-            self.fp32_binaries[op] = match
-            return (op.outputs[0].owner, *self.fp32_split_sites.get(op, ()))
-        literal = _fp32_literal_match(op, FP32_MUL_ONE, self.fp32_mul_one_sites, self.source_results)
-        if literal is not None:
-            identity = tuple(range(len(op.results[0].type.get_shape())))
-            match = FP32_MUL_ONE, (identity,)
+        candidate = self._fp32_candidate(op)
+        if candidate is not None:
+            match, members = candidate
             if self._allows_fp32(match, op):
                 self.fp32_binaries[op] = match
-                return literal[1:]
+                return members
         match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
         if match is not None:
             self.staged[op] = match
@@ -520,6 +605,8 @@ class AuthoredSource(TypedSource):
         return super().covers(op)
 
     def covered_inputs(self, op):
+        if op in self._fp32_cast_inputs:
+            return self._fp32_cast_inputs[op]
         if op in self.qk_scales:
             return self.qk_scales[op].operands
         if op in self.fp32_rotaries:
@@ -530,6 +617,12 @@ class AuthoredSource(TypedSource):
         if (match := self.fp32_binaries.get(op)) is not None:
             return list(op.inputs[:len(match[1])])
         return self.staged[op][2] if op in self.staged else None
+
+    def fp32_layout(self, op):
+        producer = self.fp32_cast_producers.get(op, op)
+        return dict(rotary=self.fp32_rotaries.get(producer, ()),
+                    split_offsets=self.fp32_split_offsets.get(producer, ()),
+                    inputs=self._fp32_cast_inputs.get(op))
 
     def implementation(self, op, decls):
         if op in self.qk_scales:

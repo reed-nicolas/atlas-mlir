@@ -252,16 +252,12 @@ def virtual_program(p):
 
 
 def _compute(b,p,left,right=None):
+    from .float_virtual import narrow_bf16, widen_bf16
+
     c=b.constant; op=b.binary
-    if p.op=='bf16_to_f32': return op('shl',left,c(16))
+    if p.op=='bf16_to_f32': return widen_bf16(b,left)
     if p.op=='f32_to_bf16':
-        odd=op('and',op('shr',left,c(16)),c(1))
-        rounded=op('shr',op('add',left,op('add',odd,c(32767))),c(16))
-        if p.numeric_semantics == PYTORCH_RNE:
-            magnitude=op('and',left,c(0x7fffffff))
-            nan=b.compare('ult',c(0x7f800000),magnitude)
-            return b.select(c(0x7fc0),rounded,nan)
-        return rounded
+        return narrow_bf16(b,left,canonical_nan=p.numeric_semantics == PYTORCH_RNE)
     if p.op.endswith('_neg'): return op('xor',left,c(1<<(8*p.width-1)))
     return _add(b,left,right)
 

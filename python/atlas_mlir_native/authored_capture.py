@@ -30,7 +30,7 @@ from .families import FP32_MUL_ONE, QK_SCALE, bf16_literal_word, source_families
 from .mixed import digest
 from .model_import import decompositions
 from .reference_eval.evaluator import (
-    check_fp32_binary_source, check_fp32_mul_one_source, check_qk_scale_source, check_staged_source,
+    check_cast_source, check_fp32_binary_source, check_fp32_mul_one_source, check_qk_scale_source, check_staged_source,
 )
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
@@ -351,6 +351,43 @@ def _vpu_literals(saved):
     return literals
 
 
+def _cast_sites(saved):
+    from torch import Tensor
+    from torch.fx import Node
+
+    def readers(node):
+        # Metadata assertions have no tensor result or payload read. The
+        # lowered edge is still required to have exactly one SSA use.
+        return [user for user in node.users
+                if user.op != "call_function" or str(user.target) != "aten._assert_tensor_metadata.default"
+                or user.users]
+
+    sites = {}
+    for node in saved.graph.nodes:
+        if node.op != "call_function" or not node.args or not isinstance(node.args[0], Node):
+            continue
+        rows = [row for row in source_families(str(node.target)) if row.cast]
+        if not rows:
+            continue
+        operand = node.args[0]
+        data, result = operand.meta.get("val"), node.meta.get("val")
+        if not all(isinstance(value, Tensor) and value.device.type == "cpu" for value in (data, result)):
+            continue
+        source = dict(target=str(node.target), results=[
+            dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
+        for row in rows:
+            try:
+                shape = check_cast_source(row, source, node.args, node.kwargs, (str(data.dtype), data.shape))
+            except ValueError:
+                continue
+            uses = readers(node)
+            sites[node.name] = dict(family=row.name, shape=shape, operand=operand.name,
+                                    operand_single_use=len(readers(operand)) == 1,
+                                    sole_reader=uses[0].name if len(uses) == 1 else None)
+            break
+    return sites
+
+
 def _fp32_binary_sites(saved):
     from torch import Tensor, float32
     from torch.fx import Node
@@ -472,6 +509,10 @@ def capture_authored(source, output):
     source_results = sorted({(value["node_id"], value["result_index"])
                              for call in calls for value in call["operands"]
                              if value["input_index"] is None and value["node_id"] not in native_sites})
+    if casts := _cast_sites(saved):
+        receipt["atlas"]["fp32_cast_sites"] = casts
+        source_results = sorted(set(source_results) | {(name, 0) for name in casts}
+                                | {(entry["operand"], 0) for entry in casts.values() if entry["operand"] not in native_sites})
     if binaries := _fp32_binary_sites(saved):
         receipt["atlas"]["fp32_binary_sites"] = binaries
         source_results = sorted(set(source_results) | {

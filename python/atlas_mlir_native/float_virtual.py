@@ -273,6 +273,21 @@ def binary_slow_flags(b, left, right):
                                  op('shl', invalid, c(2))))
 
 
+def widen_bf16(builder, word):
+    return builder.binary("shl", word, builder.constant(16))
+
+
+def narrow_bf16(builder, word, *, canonical_nan):
+    op, c = builder.binary, builder.constant
+    odd = op("and", op("shr", word, c(16)), c(1))
+    rounded = op("shr", op("add", word, op("add", odd, c(0x7fff))), c(16))
+    if canonical_nan:
+        magnitude = op("and", word, c(0x7fffffff))
+        nan = builder.compare("ult", c(0x7f800000), magnitude)
+        return builder.select(c(0x7fc0), rounded, nan)
+    return rounded
+
+
 def virtual_program(p):
     from .exact_float_device import _valid,_compute
     from atlas_mlir_native.options import current_codegen_options

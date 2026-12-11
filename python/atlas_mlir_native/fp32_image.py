@@ -2,7 +2,7 @@
 
 from . import vpu_image
 from .device_image import prove_instruction_budget
-from .float_virtual import Builder, S
+from .float_virtual import Builder, S, narrow_bf16, widen_bf16
 
 SIGN = 0x80000000
 MAGNITUDE = 0x7FFFFFFF
@@ -134,7 +134,7 @@ def round_pack(builder, value, exponent):
     return choose(c(INFINITY), encoded, cmp("ule", c(INFINITY), encoded))
 
 
-def ports(geometry, tiles, widths):
+def ports(geometry, tiles, widths, *, narrow=False):
     lanes = geometry.result_bytes // 4
     base = geometry.input_base
     inputs = []
@@ -143,14 +143,15 @@ def ports(geometry, tiles, widths):
         inputs.append(dict(index=index, address=base, bytes=size,
                            dtype="f32" if width == 4 else "bf16", layout="dense"))
         base += size
-    size = tiles * geometry.result_bytes
-    outputs = [dict(index=0, address=base, bytes=size, dtype="f32", layout="dense"),
+    size = tiles * lanes * (2 if narrow else 4)
+    outputs = [dict(index=0, address=base, bytes=size, dtype="bf16" if narrow else "f32", layout="dense"),
                dict(index=1, address=base + size, bytes=32, dtype="i32", layout="status")]
     return inputs, outputs
 
 
-def virtual_program(row, geometry, tiles, widths, inputs, outputs):
+def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=False):
     lanes = geometry.result_bytes // 4
+    output_width = 2 if narrow else 4
     lines = [
         "module {",
         f'  func.func @fp32_binary() -> {S} attributes '
@@ -177,7 +178,7 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs):
             words = []
             for slot, width in zip(operand_slots, widths, strict=True):
                 value = builder.load(slot, lane, width)
-                words.append(op("shl", value, c(16)) if width == 2 else value)
+                words.append(widen_bf16(builder, value) if width == 2 else value)
             if row.fp32_binary == "sub":
                 words[1] = op("xor", words[1], c(SIGN))
             if row.fp32_binary == "rotary":
@@ -193,13 +194,15 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs):
             else:
                 arithmetic = multiply if row.fp32_binary == "mul" else add
                 result, invalid = arithmetic(builder, *words)
-            builder.store("result", lane, result, 4)
+            if narrow:
+                result = narrow_bf16(builder, result, canonical_nan=True)
+            builder.store("result", lane, result, output_width)
             return [op("or", flags[0], invalid)]
 
         bad, = builder.loop("lane", lanes, [bad], lane_body)
-        builder.dma_store(addresses[-1], builder.restore("result"), geometry.result_bytes)
+        builder.dma_store(addresses[-1], builder.restore("result"), lanes * output_width)
         return [bad, *(op("add", address, c(lanes * width))
-                       for address, width in zip(addresses, (*widths, 4), strict=True))]
+                       for address, width in zip(addresses, (*widths, output_width), strict=True))]
 
     initial = [c(0), *(c(port["address"]) for port in (*inputs, outputs[0]))]
     bad, *_ = builder.loop("tile", tiles, initial, tile_body)
@@ -209,9 +212,9 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs):
     return "\n".join(lines) + "\n"
 
 
-def compile_image(row, geometry, tiles, widths, design, binaries, out):
-    inputs, outputs = ports(geometry, tiles, widths)
-    source = virtual_program(row, geometry, tiles, widths, inputs, outputs)
+def compile_image(row, geometry, tiles, widths, design, binaries, out, *, narrow=False):
+    inputs, outputs = ports(geometry, tiles, widths, narrow=narrow)
+    source = virtual_program(row, geometry, tiles, widths, inputs, outputs, narrow=narrow)
     image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
     prove_instruction_budget(out, binaries)
     return image, (inputs, outputs)

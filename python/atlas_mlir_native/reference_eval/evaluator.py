@@ -314,6 +314,19 @@ def _conversion_dtype(target, args, kwargs):
     return _dtype(dtype)
 
 
+def check_cast_source(row, node, args, kwargs, operand):
+    """Check the saved CPU conversion and its unchanged tensor shape."""
+    source_dtype, result_dtype, _ = row.cast
+    shape = _vpu_result_shape(node, dtype=result_dtype)
+    if (node["target"] not in _CAST_TARGETS or operand is None
+            or _dtype(operand[0]) != source_dtype or tuple(operand[1]) != shape
+            or (node["target"] != "aten.to.dtype" and kwargs.get("dtype") is None)):
+        raise ValueError("cast requires its selected source dtype and unchanged shape")
+    if _conversion_dtype(node["target"], args, kwargs) != result_dtype:
+        raise ValueError("standalone cast dtype differs from the selected row")
+    return shape
+
+
 def _convert(value, dtype, *, cast_policy=None):
     value, dtype = _tensor(value), _dtype(dtype)
     if value.dtype == dtype:
@@ -534,14 +547,14 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
 
     from ..families import bf16_literal_word, standalone_operand_maps
 
-    input_dtype, result_dtype = row.cast[:2] if row.cast else ("bf16", "bf16")
-    shape = _vpu_result_shape(node, staged=False, dtype=result_dtype)
+    input_dtype = row.cast[0] if row.cast else "bf16"
     count = len(row.inputs)
     source_args, source_kwargs = node.get("args", ()), node.get("kwargs", {})
     if row.cast:
-        if _conversion_dtype(node["target"], args, source_kwargs) != result_dtype:
-            raise ValueError("standalone cast dtype differs from the selected row")
+        operand = (args[0].dtype, args[0].raw.shape) if args and isinstance(args[0], Tensor) else None
+        shape = check_cast_source(row, node, args, kwargs, operand)
     else:
+        shape = _vpu_result_shape(node)
         _arity(args, source_kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
         if any(source_kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
             raise ValueError("standalone VPU row requires the declared source keyword values")

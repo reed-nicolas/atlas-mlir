@@ -594,10 +594,13 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 
 
 def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry, *,
-                split_offsets=(), rotary=()):
+                split_offsets=(), rotary=(), inputs=None):
     row, maps = match
     shape = op.results[0].type.get_shape()
-    widths = (4, 4) if rotary else tuple(4 if _dtype(value)[0] == "f32" else 2 for value in op.inputs[:len(maps)])
+    values = inputs if inputs is not None else rotary[0].inputs if rotary else op.inputs
+    widths = tuple(4 if _dtype(value)[0] == "f32" else 2 for value in values[:len(maps)])
+    narrow = _dtype(op.results[0])[0] == "bf16"
+    output_width = 2 if narrow else 4
     count = prod(shape)
     lanes = geometry.result_bytes // 4
     if rotary and lanes % 64:
@@ -611,11 +614,11 @@ def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry, *,
         raise ValueError("FP32 row cannot fit the selected DMA windows")
     launches = -(-needed // max_tiles)
     width = -(-needed // launches)
-    key = row.name, width, widths
+    key = row.name, width, widths, output_width
     if not _has_image(tiles, key):
         index = len(tiles)
         image, ports = fp32_image.compile_image(row, geometry, width, widths, design, binaries,
-                                                 out / f"fp32-{index}")
+                                                 out / f"fp32-{index}", narrow=narrow)
         tiles[key] = index, image, ports, True, None
     index, _, (inputs, outputs), _, _ = tiles[key]
     capacity = width * lanes
@@ -634,12 +637,12 @@ def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry, *,
             pack = f"""      for (size_t i = 0; i < words; ++i) {{
         const size_t flat = base + first + i;
         const size_t half = flat / 64u * 32u + flat % 32u;
-        staging.words4[i] = (flat % 64u < 32u ? operand_{position} : other_{position})[half];
+        staging.words{size}[i] = (flat % 64u < 32u ? operand_{position} : other_{position})[half];
       }}"""
         elif split is not None:
             pack = f"""      for (size_t i = 0; i < words; ++i) {{
         const size_t flat = base + first + i;
-        staging.words4[i] = operand_{position}[flat / 32u * 64u + flat % 32u + {split}u];
+        staging.words{size}[i] = operand_{position}[flat / 32u * 64u + flat % 32u + {split}u];
       }}"""
         elif axes == tuple(range(len(shape))):
             pack = f"      if (words) memcpy(staged, operand_{position} + base + first, words * {size}u);"
@@ -661,7 +664,7 @@ def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry, *,
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
 {chr(10).join(pointers)}
-  uint32_t *result = outputs[0];
+  uint{output_width * 8}_t *result = outputs[0];
   union {{ uint32_t words4[{lanes}]; uint16_t words2[{lanes}]; }} staging;
   uint8_t *staged = (uint8_t *)&staging;
   uint32_t flag;
@@ -674,7 +677,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     if (status) return status;
     if (ctx->io.read(ctx->io.context, {flag['address']}u, (uint8_t *)&flag, sizeof flag)) return -2;
     if (flag) return -3;
-    if (ctx->io.read(ctx->io.context, {result['address']}u, (uint8_t *)(result + base), live * 4u)) return -2;
+    if (ctx->io.read(ctx->io.context, {result['address']}u, (uint8_t *)(result + base), live * {output_width}u)) return -2;
   }}
   return 0;
 }}
@@ -1062,10 +1065,11 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             if reads != list(adapter.covered_inputs(op)):
                 raise ValueError("FP32 phase differs from its bound source operand order")
             match = adapter.fp32_binaries[op]
-            rotary = adapter.fp32_rotaries.get(op, ())
+            producer = adapter.fp32_cast_producers.get(op, op)
+            layout = adapter.fp32_layout(op)
+            rotary = layout["rotary"]
             source, launches, dma_bytes = _fp32_phase(
-                design, geometry, binaries, match, op, out.parent / "oot", tiles, entry,
-                rotary=rotary, split_offsets=adapter.fp32_split_offsets.get(op, ()))
+                design, geometry, binaries, match, op, out.parent / "oot", tiles, entry, **layout)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=dma_bytes)
@@ -1074,17 +1078,21 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                     site.data: name for arithmetic, name in zip(rotary, ("fp32_sub", "fp32_add"), strict=True)
                     for site in arithmetic.attributes["prov.original_sites"]}
                 calls[index]["elided_sites"] = sorted({
-                    site.data for member in (*adapter._rotary_cover[op], op)
+                    site.data for member in (*adapter._rotary_cover[producer], producer)
                     for site in member.attributes.get("prov.original_sites", ())
                     if site.data not in calls[index]["source_families"]})
             else:
-                calls[index]["source_sites"] = [site.data for site in op.attributes["prov.original_sites"]]
+                calls[index]["source_sites"] = [site.data for site in producer.attributes["prov.original_sites"]]
                 if row is not FP32_MUL_ONE:
                     calls[index]["source_operand_maps"] = match[1]
-                if op in adapter.fp32_split_sites:
+                if producer in adapter.fp32_split_sites:
                     calls[index]["elided_sites"] = sorted({
-                        site.data for view in adapter.fp32_split_sites[op]
+                        site.data for view in adapter.fp32_split_sites[producer]
                         for site in view.attributes["prov.original_sites"]})
+            for cast in adapter.fp32_casts.get(op, ()):
+                cast_row, _ = vpu_match(cast)
+                site, = cast.attributes["prov.original_sites"]
+                calls[index].setdefault("source_families", {})[site.data] = cast_row.name
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":
