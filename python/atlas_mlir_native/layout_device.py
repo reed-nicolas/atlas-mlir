@@ -18,6 +18,7 @@ from merlin.compiler.semantic.model import IndexMap, pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError, verify_native_publication
 from .layout_transport import (
     _ragged_transpose_tile_words, _ragged_transpose_words, _segment, _strides, concat_segments, virtual_transfers,
+    xlu_segment,
 )
 from .memory_windows import dma_span_in_window
 from .binding import DRAM_BASE, TARGET_IDENTITY, TILE_BYTES, RTL_REVISION, NATIVE_CHECKS, _native_pipeline, _scheduled_virtual_pipeline, _run, dram_slots
@@ -156,12 +157,7 @@ def prepare_source(source, *, io_memory_base=None):
                 and prod(shape) == prod(operands[0].type.shape)):
             segments.append(_segment(0, (_aligned(prod(shape)*width),), (1,), (1,), 0, 0, 1))
         elif swaps_last and shape[-1] % 32 == shape[-2] % 32 == 0:
-            counts = (*shape[:-2], shape[-2] // 32, shape[-1] // 32)
-            ss = (*strides[:-2], strides[-2] * 32, strides[-1] * 32)
-            ds = (*_strides(shape)[:-2], shape[-1] * 32, 32)
-            segments.append(dict(input=0, mode="xlu", counts=list(counts), source_strides=list(ss),
-                                 output_strides=list(ds), source_offset=0, output_offset=0, block_bytes=1024,
-                                 source_row_bytes=shape[-2], output_row_bytes=shape[-1]))
+            segments.append(xlu_segment(shape, strides))
         elif current_codegen_options().device_kv_quantizer and swaps_last and shape[-2] % 32 == 0:
             # Reject impossible images before constructing their source. Every
             # assembled row needs eight word loads and stores; the retained

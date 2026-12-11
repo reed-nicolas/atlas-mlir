@@ -386,10 +386,10 @@ def _live_export_nodes(saved):
 
 
 def _permutation_sites(nodes):
-    from torch import Tensor, bfloat16
+    from torch import Tensor, bfloat16, uint8
     from torch.fx import Node
 
-    from .layout_transport import aligned_permutation_segment
+    from .layout_transport import aligned_byte_swap_segment, aligned_permutation_segment
 
     sites = {}
     for node in nodes:
@@ -400,17 +400,20 @@ def _permutation_sites(nodes):
             continue
         operand = node.args[0]
         data, result = operand.meta.get("val"), node.meta.get("val")
-        if any(not isinstance(value, Tensor) or value.dtype != bfloat16 or value.device.type != "cpu"
-               for value in (data, result)):
+        if (not isinstance(data, Tensor) or not isinstance(result, Tensor)
+                or data.dtype not in (bfloat16, uint8) or data.dtype != result.dtype
+                or data.device.type != "cpu" or result.device.type != "cpu"):
             continue
         input_shape, output_shape = tuple(data.shape), tuple(result.shape)
         try:
             axes = permutation_axes(target, node.args, node.kwargs, len(input_shape))
-            aligned_permutation_segment(input_shape, output_shape, axes)
+            planner = aligned_byte_swap_segment if data.dtype == uint8 else aligned_permutation_segment
+            planner(input_shape, output_shape, axes)
         except ValueError:
             continue
         sites[node.name] = dict(target=target, operand=operand.name, axes=list(axes),
-                                input_shape=list(input_shape), output_shape=list(output_shape))
+                                input_shape=list(input_shape), output_shape=list(output_shape),
+                                dtype="u8" if data.dtype == uint8 else "bf16")
     return sites
 
 

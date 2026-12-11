@@ -41,8 +41,7 @@ def _segment(index, shape, source_strides, output_strides, source_offset, output
                 source_row_bytes=0, output_row_bytes=0)
 
 
-def aligned_permutation_segment(input_shape, output_shape, axes):
-    """Prove a materialized permutation between two dense BF16 tensors."""
+def _permutation_strides(input_shape, output_shape, axes, width):
     rank = len(input_shape)
     if (not rank or any(type(axis) is not int for axis in axes) or sorted(axes) != list(range(rank))
             or any(type(n) is not int or n <= 0 for n in input_shape)):
@@ -50,8 +49,13 @@ def aligned_permutation_segment(input_shape, output_shape, axes):
     if (any(type(n) is not int for n in output_shape)
             or tuple(input_shape[axis] for axis in axes) != output_shape):
         raise ValueError("device transpose needs a complete dimension permutation matching the result shape")
-    input_strides = _strides(input_shape, 2)
-    source_strides = tuple(input_strides[axis] for axis in axes)
+    input_strides = _strides(input_shape, width)
+    return tuple(input_strides[axis] for axis in axes)
+
+
+def aligned_permutation_segment(input_shape, output_shape, axes):
+    """Prove a materialized permutation between two dense BF16 tensors."""
+    source_strides = _permutation_strides(input_shape, output_shape, axes, 2)
     output_strides = _strides(output_shape, 2)
     if all(size == 1 or src == dst for size, src, dst in zip(output_shape, source_strides, output_strides, strict=True)):
         raise ValueError("device transpose requires a change in dense byte order")
@@ -59,6 +63,52 @@ def aligned_permutation_segment(input_shape, output_shape, axes):
     if segment["mode"] != "dma":
         raise ValueError("device transpose needs whole aligned DMA runs")
     return segment
+
+
+def xlu_segment(shape, strides):
+    """Tile a dense last-axis byte swap whose two matrix extents align."""
+    rows, columns = shape[-2:]
+    return dict(input=0, mode="xlu", counts=[*shape[:-2], rows // 32, columns // 32],
+                source_strides=[*strides[:-2], strides[-2] * 32, strides[-1] * 32],
+                output_strides=[*_strides(shape)[:-2], columns * 32, 32],
+                source_offset=0, output_offset=0, block_bytes=1024,
+                source_row_bytes=rows, output_row_bytes=columns)
+
+
+def aligned_byte_swap_segment(input_shape, output_shape, axes):
+    """Prove an aligned transpose of the last two non-singleton byte axes."""
+    strides = _permutation_strides(input_shape, output_shape, axes, 1)
+    strides = tuple(stride for extent, stride in zip(output_shape, strides, strict=True) if extent != 1)
+    shape = tuple(extent for extent in output_shape if extent != 1)
+    if len(shape) < 2 or any(extent % 32 for extent in shape[-2:]):
+        raise ValueError("device byte transpose needs two 32-aligned matrix axes")
+    rows, columns = shape[-2:]
+    matrix_bytes = rows * columns
+    source = _strides((*shape[:-2], columns, rows))
+    if strides != (*source[:-2], source[-1], source[-2]):
+        raise ValueError("device byte transpose needs an unchanged dense prefix and exactly one inner swap")
+    # Every prefix matrix owns the same disjoint dense span in both buffers.
+    return xlu_segment((prod(shape[:-2]), rows, columns), (matrix_bytes, 1, rows))
+
+
+def _xlu_load_windows(row_bytes, rows):
+    rows_per_window = max(1, (1024 - 32) // row_bytes + 1)
+    for first in range(0, rows, rows_per_window):
+        count = min(rows_per_window, rows - first)
+        yield first, count, (count - 1) * row_bytes + 32
+
+
+def transfer_dma_bytes(segments):
+    """Return total load and store traffic for an aligned layout image."""
+    load, store = 0, 0
+    for segment in segments:
+        count = prod(segment["counts"])
+        size = segment["block_bytes"]
+        store += count * size
+        if segment["mode"] == "xlu":
+            size = sum(span for _, _, span in _xlu_load_windows(segment["source_row_bytes"], 32))
+        load += count * size
+    return load + store
 
 
 def concat_segments(input_shapes, output_shape, axis, width):
@@ -237,10 +287,7 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
             value = load(sp, 1024)
             save(value, output_slot)
         else:
-            rows_per_window = max(1, (1024 - 32) // source_row_bytes + 1)
-            for first_row in range(0, rows, rows_per_window):
-                count = min(rows_per_window, rows - first_row)
-                size = (count - 1) * source_row_bytes + 32
+            for first_row, count, size in _xlu_load_windows(source_row_bytes, rows):
                 loaded = load(add(sp, first_row * source_row_bytes), size)
                 save(loaded, source_slot)
                 if first_row == 0:

@@ -633,13 +633,25 @@ def _layout_image(selection, segments, out):
     return image, (inputs, dict(address=dst, bytes=size)), True, None, out
 
 
+def _layout_parts(segments):
+    # Count independent dense matrices so each dispatch uses disjoint source and result spans.
+    xlu = len(segments) == 1 and segments[0]["mode"] == "xlu"
+    matrices = segments[0]["counts"][0] if xlu else 1
+    return (parts for parts in range(1, matrices + 1) if matrices % parts == 0)
+
+
 def _layout_phase(tiles, match, op, entry, *, parts=1):
+    from .layout_transport import transfer_dma_bytes
+
     _, _, segments = match
+    if parts > 1:
+        matrices, *tiles_per_matrix = segments[0]["counts"]
+        segments = (dict(segments[0], counts=[matrices // parts, *tiles_per_matrix]),)
 
     def build(work):
         return _layout_image(tiles.selection, segments, work)
 
-    index, _, (inputs, output), _, _ = tiles.image(_layout_key(match, op), build)
+    index, _, (inputs, output), _, _ = tiles.image((_layout_key(match, op), parts), build)
     dst, size = output["address"], output["bytes"]
     writes = "\n".join(
         f"    if (ctx->io.write(ctx->io.context, {port['address']}u, "
@@ -660,7 +672,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   return 0;
 }}
 """
-    return source, [index] * parts, 2 * size
+    return source, [index] * parts, parts * transfer_dma_bytes(segments)
 
 
 def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype):
