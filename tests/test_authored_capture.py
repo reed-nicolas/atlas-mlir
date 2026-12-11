@@ -55,15 +55,19 @@ def test_power_literal_qualifies_only_bf16_rows():
     assert marked.attributes["m2m.literal.exponent"] == StringAttr("2")
 
 
-def test_authored_transpose_binds_imported_source_edges_and_axes(tmp_path):
+@pytest.mark.parametrize(("dtype", "shape", "axes"), [
+    (torch.bfloat16, (2, 2, 16), (0, 1)),
+    (torch.uint8, (2, 32, 32), (1, 2)),
+])
+def test_authored_transpose_binds_imported_source_edges_and_axes(tmp_path, dtype, shape, axes):
     from m2m.api import _convert_exported_program
     from m2m.ir.text import module_to_text
 
     class Swap(torch.nn.Module):
         def forward(self, x, other):
-            return x.transpose(-3, -2), other
+            return x.transpose(*(axis - len(shape) for axis in axes)), other
 
-    inputs = (torch.ones((2, 2, 16), dtype=torch.bfloat16), torch.zeros((2, 2, 16), dtype=torch.bfloat16))
+    inputs = (torch.ones(shape, dtype=dtype), torch.zeros(shape, dtype=dtype))
     saved = torch.export.export(Swap(), inputs)
     sites = _permutation_sites(_live_export_nodes(saved))
     site, = sites

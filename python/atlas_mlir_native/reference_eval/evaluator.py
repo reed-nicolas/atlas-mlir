@@ -480,10 +480,19 @@ def check_staged_source(node, data_shape, operand_dtypes):
         raise ValueError("staged VPU operands must have BF16 source dtype")
 
 
+def _layout_result(node):
+    results = node["results"]
+    if len(results) != 1 or node.get("result_container") or results[0].get("device") not in (None, "cpu"):
+        raise ValueError("device layout requires one CPU tensor result")
+    return tuple(results[0]["shape"]), _dtype(results[0]["dtype"])
+
+
 def _check_permutation_source(node, args, kwargs, target_rules):
-    shape = _vpu_result_shape(node, staged=False)
-    if not args or not isinstance(args[0], Tensor) or args[0].dtype != "bf16":
-        raise ValueError("device permutation requires a BF16 source operand")
+    from ..layout_transport import aligned_byte_swap_segment, aligned_permutation_segment
+
+    shape, dtype = _layout_result(node)
+    if not args or not isinstance(args[0], Tensor) or dtype not in {"bf16", "u8"} or args[0].dtype != dtype:
+        raise ValueError("device permutation requires matching BF16 or uint8 source boundaries")
     input_shape = args[0].raw.shape
     axes = permutation_axes(node["target"], args, kwargs, len(input_shape))
     if tuple(input_shape[axis] for axis in axes) != shape:
@@ -494,15 +503,14 @@ def _check_permutation_source(node, args, kwargs, target_rules):
     if (not isinstance(claimed, list) or any(type(axis) is not int for axis in claimed)
             or tuple(claimed) != axes):
         raise ValueError("claimed device permutation differs from the saved source axes")
+    planner = aligned_byte_swap_segment if dtype == "u8" else aligned_permutation_segment
+    planner(input_shape, shape, axes)
 
 
 def _check_concat_source(node, args, kwargs, target_rules):
     from ..layout_transport import aligned_concat_segments
 
-    results = node["results"]
-    if len(results) != 1 or node.get("result_container") or results[0].get("device") not in (None, "cpu"):
-        raise ValueError("device concat requires one CPU tensor result")
-    dtype = _dtype(results[0]["dtype"])
+    shape, dtype = _layout_result(node)
     width = {"bf16": 2, "f32": 4}.get(dtype)
     if (width is None or not args or not isinstance(args[0], (tuple, list))
             or any(not isinstance(arg, Tensor) or arg.dtype != dtype for arg in args[0])):
@@ -510,7 +518,6 @@ def _check_concat_source(node, args, kwargs, target_rules):
     operands = set(_references(node["args"][0]))
     if len(operands) != len(args[0]):
         raise ValueError("device concat requires distinct source operand bindings")
-    shape = tuple(results[0]["shape"])
     axis = concat_axis(args, kwargs, len(shape))
     sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
     claim = target_rules.get("device_concat_axes", {}).get(sites[0]) if len(sites) == 1 else None

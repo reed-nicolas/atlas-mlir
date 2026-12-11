@@ -376,13 +376,15 @@ class AuthoredSource(TypedSource):
             return None
         row = source_family(binding["target"])
         operand, init, result = op.inputs[0], op.outputs[0], op.results[0]
+        dtype = binding.get("dtype", "bf16")
+        elements = {"bf16": ("bf16",), "u8": ("i8", "ui8")}.get(dtype, ())
         if (row is None or row.transport != "aligned_dma"
                 or source_family(_at(op, "prov.aten")) != row
                 or self._source_results.get((binding["operand"], 0)) is not operand
                 or self._source_results.get((site, 0)) is not result
                 or getattr(init.owner, "name", None) != "tensor.empty" or init.owner.operands
                 or init.type != result.type or not init.has_one_use()
-                or any(not isinstance(typ, TensorType) or typ.element_type != bf16
+                or any(not isinstance(typ, TensorType) or str(typ.element_type) not in elements
                        or not isinstance(typ.encoding, NoneAttr) for typ in (operand.type, result.type))):
             return None
         block = op.body.block
@@ -395,10 +397,11 @@ class AuthoredSource(TypedSource):
         if (list(axes) != binding["axes"] or list(input_shape) != binding["input_shape"]
                 or list(output_shape) != binding["output_shape"]):
             return None
-        from .layout_transport import aligned_permutation_segment
+        from .layout_transport import aligned_byte_swap_segment, aligned_permutation_segment
 
         try:
-            segment = aligned_permutation_segment(input_shape, output_shape, axes)
+            planner = aligned_byte_swap_segment if dtype == "u8" else aligned_permutation_segment
+            segment = planner(input_shape, output_shape, axes)
         except ValueError:
             return None
         return row, {"permutation": list(axes)}, (segment,)
@@ -439,12 +442,14 @@ class AuthoredSource(TypedSource):
         return row, {"concat_axis": axis}, segments
 
     def covers(self, op):
-        from .authored_application import _layout_phase, _staged_phase
+        from .authored_application import _layout_parts, _layout_phase, _staged_phase
 
         layout = self._permutation_match(op) or self._concat_match(op)
-        if layout is not None and self.image_selection.allows(_layout_phase, layout, op, "proof"):
-            self.layouts[op] = (layout, 1)
-            return (op.outputs[0].owner,) if op.name == "linalg.transpose" else ()
+        if layout is not None:
+            for parts in _layout_parts(layout[2]):
+                if self.image_selection.allows(_layout_phase, layout, op, "proof", parts=parts):
+                    self.layouts[op] = (layout, parts)
+                    return (op.outputs[0].owner,) if op.name == "linalg.transpose" else ()
 
         if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
             if self.image_selection.allows(_staged_phase, match, op, "proof"):
