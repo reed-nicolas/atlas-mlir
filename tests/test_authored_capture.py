@@ -155,6 +155,16 @@ def _authored_fixture(name):
     return path
 
 
+def test_load_capture_without_quantizer_reference_sites(tmp_path):
+    root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
+    binding_path = root.parent / "source.json"
+    binding = json.loads(binding_path.read_text())
+    assert binding["adapter"]["atlas"].pop("quantizer_reference_sites")
+    binding_path.write_text(json.dumps(binding))
+    compile_mixed(root, tmp_path / "mixed", design=load_design(Path(os.environ["MERLIN_OOT_DESIGN"])),
+                  program="forward", authored=True, policy_sha=binding["adapter"]["policy_sha256"])
+
+
 def test_typed_capture_refuses_rebound_weight(tmp_path):
     root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
     binding = json.loads((root.parent / "source.json").read_text())["adapter"]

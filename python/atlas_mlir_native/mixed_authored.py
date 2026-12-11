@@ -6,9 +6,13 @@ from math import prod
 from xdsl.dialects.arith import ConstantOp
 from xdsl.dialects.builtin import FloatAttr, TensorType
 from xdsl.ir import Block, BlockArgument
+from xdsl.ir.affine import AffineExpr, AffineMap
 
 from .authored_quantize import plan_for
-from .families import DEVICE_OPS, VPU_SOURCES, bind_norm, family, source_families, source_family, vpu_implementation
+from .families import (
+    DEVICE_OPS, VPU_SOURCES, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    vpu_implementation,
+)
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas
 
@@ -30,8 +34,14 @@ def _unary_body(generic):
     return live == {block.args[0]}
 
 
-def _stage(op, body, site, shape):
-    """One parallel linalg.generic over identity maps on a fresh tensor.empty, tagged SITE, with BODY ops."""
+def vpu_operand_maps(row, op):
+    """Derive the allowed source operand maps for the first stage of a VPU row."""
+    return standalone_operand_maps(row, op.results[0].type.get_shape(),
+                                   tuple(value.type.get_shape() for value in op.inputs))
+
+
+def _stage(op, body, site, shape, operand_maps):
+    """Check one parallel generic with the admitted operand maps and a fresh output."""
     if (op.name != "linalg.generic" or len(op.outputs) != 1 or len(op.results) != 1
             or not isinstance(op.results[0].type, TensorType)):
         return False
@@ -47,11 +57,15 @@ def _stage(op, body, site, shape):
                 or len(compute.results) != 1
                 or tuple(terminator.operands) != tuple(compute.results)):
             return False
-    dims = "(" + ", ".join(f"d{i}" for i in range(len(shape))) + ")"
+    rank = len(shape)
+    maps = tuple(AffineMap(rank, 0, tuple(AffineExpr.constant(0) if axis is None else AffineExpr.dimension(axis)
+                                         for axis in axes)) for axes in operand_maps)
     return (getattr(op.outputs[0].owner, "name", None) == "tensor.empty" and op.outputs[0].has_one_use()
             and op.attributes.get("prov.original_sites") == site
-            and op.results[0].type.get_shape() == shape
-            and {str(m.data) for m in op.indexing_maps} == {f"{dims} -> {dims}"}
+            and op.results[0].type == op.outputs[0].type and op.results[0].type.get_shape() == shape
+            and len(op.inputs) == len(maps)
+            and tuple(m.data for m in op.indexing_maps) == (*maps, AffineMap.identity(rank))
+            and len(op.iterator_types) == rank
             and all(it.data.value == "parallel" for it in op.iterator_types))
 
 
@@ -67,14 +81,18 @@ def _match(op, row, site):
     result = op.results[0].type
     if not isinstance(result, TensorType) or str(result.element_type) != "bf16":
         return None
-    shape = result.get_shape()
-    if any(size <= 0 for size in shape):
-        return None
     inputs = chain[0].inputs
-    if (len(set(inputs)) != len(inputs)
-            or len(inputs) != len(row.inputs) or any(v.type != result for v in inputs)
-            or any(_at(generic, "prov.aten") != row.source or not _stage(generic, body, site, shape)
-                   for generic, body in zip(chain, row.lowered, strict=True))):
+    if (len(set(inputs)) != len(inputs) or any(not isinstance(v.type, TensorType)
+            or v.type.element_type != result.element_type or v.type.encoding != result.encoding for v in inputs)):
+        return None
+    maps = vpu_operand_maps(row, chain[0])
+    shape = result.get_shape()
+    identity = (tuple(range(len(shape))),)
+    if maps is None or any(
+        _at(generic, "prov.aten") != row.source
+        or not _stage(generic, body, site, shape, maps if index == 0 else identity)
+        for index, (generic, body) in enumerate(zip(chain, row.lowered, strict=True))
+    ):
         return None
     if row.arithmetic_sha256 and any(not _unary_body(generic) for generic in chain):
         return None
@@ -243,7 +261,7 @@ class AuthoredSource(TypedSource):
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged = {}
         super().__init__(path, arguments=arguments, values=values)
-        self.quantizer_reference_sites = receipt["atlas"]["quantizer_reference_sites"]
+        self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [entry for entry in self.intrinsics.values() if family(entry[0]) is not None]
         if len(calls) != len(typed):

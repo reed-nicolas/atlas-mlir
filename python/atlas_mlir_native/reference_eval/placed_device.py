@@ -17,7 +17,10 @@ import subprocess
 
 import numpy as np
 
-from ..families import BINARY_KINDS, FAMILIES, REDUCE_KINDS, UNARY_KINDS, bind_norm, reduction_params, source_family
+from ..families import (
+    BINARY_KINDS, FAMILIES, REDUCE_KINDS, UNARY_KINDS, bind_norm, reduction_params, source_family,
+    standalone_operand_maps,
+)
 from . import device
 from .evaluator import Tensor, _dtype
 
@@ -649,10 +652,14 @@ def call(target, args, kwargs, rules):
             raise ValueError("placed-device scalar modifier is unqualified")
         values = args[:count]
         if row.lowered and selected_family == row.name:
-            if (any(not isinstance(value, Tensor) or value.dtype != "bf16" for value in values)
-                    or any(value.raw.shape != values[0].raw.shape for value in values)
-                    or any(size <= 0 for size in values[0].raw.shape)):
-                raise ValueError("authored elementwise VPU row requires BF16 tensors with matching shapes")
+            if any(not isinstance(value, Tensor) or value.dtype != "bf16" for value in values):
+                raise ValueError("authored elementwise VPU row requires BF16 tensors")
+            shapes = tuple(value.raw.shape for value in values)
+            shape = np.broadcast_shapes(*shapes)
+            maps = standalone_operand_maps(row, shape, shapes)
+            identity = (tuple(range(len(shape))),) * count
+            if maps is None or rules.get("source_operand_maps", identity) != maps:
+                raise ValueError("authored elementwise VPU operand maps differ from source tensors")
         operands = [_operand(value) for value in values]
         rtl = _rtl(rules, _row_tables(row.sequence))
         result = evaluate_sequence(rtl, row, operands, guarded=not row.arithmetic_sha256)

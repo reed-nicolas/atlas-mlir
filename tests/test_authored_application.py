@@ -10,6 +10,38 @@ from atlas_mlir_native.authored_application import _native_object_flags, _tile_p
 from atlas_mlir_native.tile_abi import TileABI
 
 
+def test_vpu_match_checks_ordered_affine_maps():
+    from m2m.ir.decompositions import _broadcast_map, _elementwise
+    from xdsl.dialects.builtin import ArrayAttr, StringAttr, TensorType
+    from xdsl.ir import Block
+    from xdsl.ir.affine import AffineMap
+
+    from atlas_mlir_native.mixed_authored import vpu_match
+
+    shape = (2, 3, 4, 5)
+    source_type = TensorType(builtin.bf16, shape)
+
+    def binary(side_shape, maps):
+        args = Block(arg_types=[TensorType(builtin.bf16, side_shape), source_type]).args
+
+        def compute(values, _):
+            mul = arith.MulfOp(*values)
+            return [mul], mul.result
+
+        (_, op), _ = _elementwise(list(args), source_type, compute, input_maps=maps)
+        op.attributes["prov.original_sites"] = ArrayAttr([StringAttr("mul")])
+        op.attributes["prov.aten"] = StringAttr("aten.mul.Tensor")
+        return op
+
+    identity = AffineMap.identity(4)
+    head_shape = (2, 1, 4, 5)
+    head = _broadcast_map(head_shape, shape)
+    assert vpu_match(binary(head_shape, [head, identity]))[0].name == "mul"
+    assert vpu_match(binary(head_shape, [identity, head])) is None
+    other_shape = (2, 3, 1, 5)
+    assert vpu_match(binary(other_shape, [_broadcast_map(other_shape, shape), identity])) is None
+
+
 def test_native_fma_requires_host_support(monkeypatch):
     triple = "x86_64-linux-gnu"
     arg = arith.ConstantOp(builtin.FloatAttr(1.0, builtin.f32))

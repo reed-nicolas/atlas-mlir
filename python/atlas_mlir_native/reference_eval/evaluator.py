@@ -431,7 +431,9 @@ def _standalone_operand(argument, producers, values, row):
     return results[0]["id"] if len(results) == 1 else ref
 
 
-def _check_standalone_source(node, args, producers, values, row):
+def _check_standalone_source(node, args, producers, values, row, declarations):
+    from ..families import standalone_operand_maps
+
     results = node["results"]
     if (len(results) != 1 or node.get("result_container")
             or _dtype(results[0]["dtype"]) != "bf16"
@@ -449,12 +451,18 @@ def _check_standalone_source(node, args, producers, values, row):
     if any(type(actual) not in (int, float) or actual != expected
            for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
         raise ValueError("standalone VPU row requires the declared source scalar literals")
-    if any(not isinstance(value, Tensor) or value.dtype != "bf16" or value.raw.shape != shape
-           for value in args[:count]):
-        raise ValueError("standalone VPU operands must have the BF16 result's shape and dtype")
+    if any(not isinstance(value, Tensor) or value.dtype != "bf16" for value in args[:count]):
+        raise ValueError("standalone VPU operands must have the BF16 result's dtype")
+    # Old standalone claims describe identity operands.
+    declared_maps = declarations[0] if declarations else [list(range(len(shape))) for _ in row.inputs]
+    maps = standalone_operand_maps(row, shape, tuple(value.raw.shape for value in args[:count]))
+    if (maps is None or declared_maps != [list(axes) for axes in maps]
+            or any(axis is not None and type(axis) is not int for axes in declared_maps for axis in axes)):
+        raise ValueError("standalone VPU operand maps differ from the admitted source shapes")
     operands = [_standalone_operand(arg, producers, values, row) for arg in source_args[:count]]
     if len(set(operands)) != count:
         raise ValueError("standalone VPU row requires distinct source operands")
+    return maps
 
 
 def _claimed_device_row(node, target_rules, target):
@@ -477,9 +485,14 @@ def _device_site_rules(node, target_rules, args, producers, values):
     row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
     if row is None:
         return None
+    rules = {**target_rules, "execution": "device", "source_family": row.name}
+    claims = target_rules.get("device_source_operand_maps", {})
+    declared = [claims[site] for site in _sites(node) if site in claims]
+    if declared and (not row.lowered or len(declared) != 1):
+        raise ValueError("operand map claim requires one standalone VPU source result")
     if row.lowered:
-        _check_standalone_source(node, args, producers, values, row)
-    return {**target_rules, "execution": "device", "source_family": row.name}
+        rules["source_operand_maps"] = _check_standalone_source(node, args, producers, values, row, declared)
+    return rules
 
 
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
@@ -741,6 +754,9 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     missing = set((target_rules or {}).get("device_source_sites") or ()) - {site for node in nodes for site in _sites(node)}
     if missing:
         raise ValueError(f"device-placed source sites are not in the source graph: {sorted(missing)}")
+    plans = (target_rules or {}).get("device_source_operand_maps", {})
+    if not isinstance(plans, Mapping) or plans.keys() - ((target_rules or {}).get("device_source_sites") or {}).keys():
+        raise ValueError("operand map claims require device-placed source sites")
     token = _AUDIT.set(audit)
     try:
         result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
