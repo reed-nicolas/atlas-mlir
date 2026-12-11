@@ -79,11 +79,30 @@ def standalone_operand_maps(row, shape, operands):
         # Singleton token (rank 3) or singleton head (rank 4).
         projected = (0, None, *identity[2:])
     elif rank == 4 and side == (1, shape[1], 1, 1):
-        # Keep the identity coordinate where a spatial or batch extent is already one.
         projected = tuple(axis if size == shape[axis] else None for axis, size in enumerate(side))
     else:
         return None
     return tuple(identity if operand == shape else projected for operand in operands)
+
+
+def bf16_literal_word(value):
+    """Encode a numeric source literal that already has an exact finite BF16 value."""
+    maximum = float.fromhex("0x1.fep127")
+    if type(value) not in (int, float) or not -maximum <= value <= maximum:
+        return None
+    packed = struct.pack("<f", value)
+    low, word = struct.unpack("<HH", packed)
+    if low == 0 and struct.unpack("<f", packed)[0] == value:
+        return word
+    return None
+
+
+def bind_vpu_literal(row, literal):
+    """Bind a standalone binary operand as a BF16 word in source order."""
+    ((result, kind, _),) = row.sequence
+    word = literal["bits"]
+    operands = (word, "x") if literal["operand"] == 0 else ("x", word)
+    return replace(row, sequence=((result, kind, operands),))
 
 
 def reduction_params(row, width):

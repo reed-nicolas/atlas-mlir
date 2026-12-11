@@ -26,7 +26,7 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
-from .families import source_family
+from .families import bf16_literal_word, source_family
 from .mixed import digest
 from .model_import import decompositions
 from .reference_eval.evaluator import check_staged_source
@@ -326,6 +326,29 @@ def _staged_source_sites(saved):
     return sites
 
 
+def _vpu_literals(saved):
+    """Record exact scalar operands at the saved source's BF16 boundary."""
+    from torch import Tensor, bfloat16
+    from torch.fx import Node
+
+    literals = {}
+    for node in saved.graph.nodes:
+        row = source_family(str(node.target)) if node.op == "call_function" else None
+        if row is None or not row.standalone_broadcast or len(node.args) != 2:
+            continue
+        position = 1 if isinstance(node.args[0], Node) else 0
+        tensor = node.args[1 - position]
+        word = bf16_literal_word(node.args[position])
+        if word is None or not isinstance(tensor, Node):
+            continue
+        source, result = tensor.meta.get("val"), node.meta.get("val")
+        if (isinstance(source, Tensor) and isinstance(result, Tensor)
+                and source.dtype == result.dtype == bfloat16
+                and source.device.type == result.device.type == "cpu"):
+            literals[node.name] = {"operand": position, "dtype": "bf16", "bits": word}
+    return literals
+
+
 def _norm_literals(saved):
     result = {}
     for node in saved.graph.nodes:
@@ -386,6 +409,7 @@ def capture_authored(source, output):
     )
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
         receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
+    receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
     receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
     native_sites = {call["node_id"] for call in calls}
