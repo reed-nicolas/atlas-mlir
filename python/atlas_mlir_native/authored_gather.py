@@ -117,7 +117,7 @@ def match_gather(op, claim, source_results, constants):
     return (source, *indices) if live else (source,), empty, plan
 
 
-def gather_phase(tiles, plan, entry):
+def gather_phase(tiles, plan, entry, *, parameter=None):
     from .layout_device import virtual_transfers
     from .vpu_image import compile_virtual
 
@@ -127,22 +127,23 @@ def gather_phase(tiles, plan, entry):
     base = geometry.input_base
     result = base + input_bytes
 
-    def build(work):
-        virtual = virtual_transfers((segment,), input_addresses=(base,), output_address=result,
+    def build(work, table=base):
+        virtual = virtual_transfers((segment,), input_addresses=(table,), output_address=result,
                                     output_bytes=output_bytes, io_memory_base=base)
         image, _, _ = compile_virtual(virtual, selection.design, geometry, selection.binaries, work)
-        frame = ([dict(address=base, bytes=input_bytes)], dict(address=result, bytes=output_bytes))
+        frame = ([dict(address=table, bytes=input_bytes)], dict(address=result, bytes=output_bytes))
         return image, frame, True, None, work
 
     index, _, _, _, _ = tiles.image(("static_gather", input_bytes, output_bytes,
                                      tuple((key, tuple(value) if isinstance(value, list) else value)
-                                           for key, value in segment.items())), build)
+                                           for key, value in segment.items())), build, parameter=parameter)
+    stage = (f"\n  if (ctx->io.write(ctx->io.context, {base}u, inputs[0], {input_bytes}u)) return -2;"
+             if parameter is None else "\n  (void)inputs;")
     source = f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
-  if (status) return status;
-  if (ctx->io.write(ctx->io.context, {base}u, inputs[0], {input_bytes}u)) return -2;
+  if (status) return status;{stage}
   status = atlas_host_start(ctx->host, tile_buffers_{index}, 2u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;

@@ -14,10 +14,12 @@ _CACHED_INDICES_PER_LAUNCH = 8192
 def virtual_gather(plan, table, indices, result, status, count):
     width = plan.row_bytes
     lanes = gcd(count, _INDEX_WORDS_PER_TILE)
+    input_base = min(table, indices)
+    input_end = max(table + plan.table_bytes, indices + count * 8)
     lines = [
         "module {",
-        f"  func.func @live_gather() -> {S} attributes {{atlas.input_dram_base = {table} : i64, "
-        f"atlas.input_dram_bytes = {indices + count * 8 - table} : i64, "
+        f"  func.func @live_gather() -> {S} attributes {{atlas.input_dram_base = {input_base} : i64, "
+        f"atlas.input_dram_bytes = {input_end - input_base} : i64, "
         f"atlas.output_dram_base = {result} : i64, atlas.output_dram_bytes = {status + 32 - result} : i64}} {{",
         f'    %start = "atlas.virtual_start"() : () -> {S}',
     ]
@@ -101,7 +103,7 @@ def virtual_gather(plan, table, indices, result, status, count):
     return "\n".join(lines) + "\n"
 
 
-def live_gather_phase(tiles, plan, entry):
+def live_gather_phase(tiles, plan, entry, *, parameter=None):
     """Prove the exact image for each slice before generating its host dispatch."""
     selection = tiles.selection
     table = selection.geometry.input_base
@@ -117,15 +119,15 @@ def live_gather_phase(tiles, plan, entry):
         count = min(batch, plan.count - first)
         indices = index_base + first * 8
         result = result_base + first * plan.row_bytes
-        ports = ([dict(address=table, bytes=plan.table_bytes), dict(address=indices, bytes=count * 8)],
-                 (dict(address=result, bytes=count * plan.row_bytes), dict(address=status, bytes=32)))
 
-        def build(work):
+        def build(work, table=table, indices=indices, result=result, count=count):
+            ports = ([dict(address=table, bytes=plan.table_bytes), dict(address=indices, bytes=count * 8)],
+                     (dict(address=result, bytes=count * plan.row_bytes), dict(address=status, bytes=32)))
             virtual = virtual_gather(plan, table, indices, result, status, count)
             image, _, _ = compile_virtual(virtual, selection.design, selection.geometry, selection.binaries, work)
             return image, ports, True, None, work
 
-        index, _, _, _, _ = tiles.image(("live_gather", plan, first, count), build)
+        index, _, _, _, _ = tiles.image(("live_gather", plan, first, count), build, parameter=parameter)
         launches.append(index)
         commands.append(f"""
   status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
@@ -135,19 +137,22 @@ def live_gather_phase(tiles, plan, entry):
   if (ctx->io.read(ctx->io.context, {status}u, (uint8_t *)&status_word, sizeof status_word)) return -2;
   if (status_word) return -1;""")
 
-    # Each image guards one slice. Check the whole input before staging or launching any slice.
+    # The image guards its own slice. Check the whole input before an earlier
+    # slice could load the table or the host could stage a caller-owned table.
     lower = -plan.extent if plan.wrap_negative else 0
-    source = f"""
-int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
-  atlas_authored_context *ctx = context;
-  uint32_t status_word;
-  int status;
+    preflight = f"""
   for (size_t i = 0; i < {plan.count}u; ++i) {{
     int64_t index;
     memcpy(&index, (const uint8_t *)inputs[1] + i * sizeof index, sizeof index);
     if (index < {lower} || index >= {plan.extent}) return -1;
-  }}
-  if (ctx->io.write(ctx->io.context, {table}u, inputs[0], {plan.table_bytes}u)) return -2;
+  }}""" if parameter is None or len(launches) > 1 else ""
+    stage = (f"\n  if (ctx->io.write(ctx->io.context, {table}u, inputs[0], {plan.table_bytes}u)) return -2;"
+             if parameter is None else "")
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  uint32_t status_word;
+  int status;{preflight}{stage}
   if (ctx->io.write(ctx->io.context, {index_base}u, inputs[1], {plan.count * 8}u)) return -2;
   {''.join(commands)}
   return ctx->io.read(ctx->io.context, {result_base}u, outputs[0], {result_bytes}u) ? -2 : 0;

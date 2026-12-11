@@ -213,9 +213,10 @@ class DeviceWindowOverflow(ValueError):
     pass
 
 
-def _layout(adapter, types, images, ports, residency, *, design, sequences, clock, workspace_bytes, calls,
-            onchip, target_memory=None):
-    base = ports[0][0][0]["address"]
+def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
+    selection = tiles.selection
+    base = selection.geometry.input_base
+    onchip, target_memory = selection.onchip, selection.target_memory
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
     memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
@@ -231,23 +232,9 @@ def _layout(adapter, types, images, ports, residency, *, design, sequences, cloc
     host_map = dict(imem_address=imem.base, imem_bytes=imem.capacity_bytes,
                     csr_address=SOC.resource("atlas.csr").address)
     window = dict(address=base, bytes=memory.end - base)
-    extent, reservations, image_rows, plans = 0, [], [], []
-
-    for index, ((inputs, outputs), raw, sides) in enumerate(zip(ports, images, residency, strict=True)):
-        outputs = (outputs,) if isinstance(outputs, dict) else outputs
-        output_end = max(p["address"] + p["bytes"] for p in outputs)
-        folder = f"tiles/{index}"
-        extent = max(extent, output_end - base)
-        reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"])
-                            for i, p in enumerate([*inputs, *outputs]))
-        image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
-                               capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
-                               upload_convention="counted_ensure_loaded"))
-        plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
-                          input_payload_bytes=[p["bytes"] for p in inputs],
-                          output_addresses=[outputs[0]["address"]], output_bytes=output_end - outputs[0]["address"]))
-        if sides is not None:
-            plans[-1]["resident_vmem"] = sides
+    extent = max(port["address"] + port["bytes"] - base
+                 for _, _, (_, outputs), _, _ in tiles.values()
+                 for port in ((outputs,) if isinstance(outputs, dict) else outputs))
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -275,6 +262,25 @@ def _layout(adapter, types, images, ports, residency, *, design, sequences, cloc
         params.extend(bytes(_align(len(params)) - len(params)))
     parameters = dict(**allocate("parameters", len(params), "immutable_parameters"), path="handoff/parameters.bin",
                       sha256=sha256(params).hexdigest())
+    # Gather table ports use the same read-only parameter bytes as the host bindings.
+    tiles.bind_parameters(parameters["address"], offsets)
+    _, images, ports, _, residency = zip(*tiles.values(), strict=True)
+    reservations, image_rows, plans = [], [], []
+
+    for index, ((image_inputs, image_outputs), raw, sides) in enumerate(zip(ports, images, residency, strict=True)):
+        image_outputs = (image_outputs,) if isinstance(image_outputs, dict) else image_outputs
+        output_end = max(p["address"] + p["bytes"] for p in image_outputs)
+        folder = f"tiles/{index}"
+        reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"])
+                            for i, p in enumerate([*image_inputs, *image_outputs]))
+        image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
+                               capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
+                               upload_convention="counted_ensure_loaded"))
+        plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in image_inputs],
+                          input_payload_bytes=[p["bytes"] for p in image_inputs],
+                          output_addresses=[image_outputs[0]["address"]], output_bytes=output_end - image_outputs[0]["address"]))
+        if sides is not None:
+            plans[-1]["resident_vmem"] = sides
     image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
     if cursor + image_bytes > window["bytes"]:
         target = "device scratchpad" if onchip else "DDR window"
@@ -282,7 +288,7 @@ def _layout(adapter, types, images, ports, residency, *, design, sequences, cloc
     provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
                     window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
                     sys_clk_freq_hz=clock, images=image_rows, reservations=reservations)
-    imem_policy = _imem_policy(design, image_rows, images, sequences, imem.capacity_bytes // 4)
+    imem_policy = _imem_policy(selection.design, image_rows, images, sequences, imem.capacity_bytes // 4)
     if imem_policy:
         provider["imem_residency"] = imem_policy
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
@@ -1232,13 +1238,17 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                 raise ValueError("gather differs from its authenticated dense boundary")
             site, = op.attributes["prov.original_sites"]
             claim = adapter.gather_sites[site.data]
+            table_slot = step.inputs[0]
+            parameter = table_slot if not selection.onchip and table_slot in adapter.constants else None
             if "mapping" in claim:
-                source, launches, dma_bytes = gather_phase(tiles, plan, entry)
+                source, launches, dma_bytes = gather_phase(tiles, plan, entry, parameter=parameter)
                 details = dict(family="static_gather", source_gather_map=claim["mapping"],
                                dma_bytes_per_invocation=2 * dma_bytes)
             else:
-                source, launches, dma_bytes = live_gather_phase(tiles, plan, entry)
+                source, launches, dma_bytes = live_gather_phase(tiles, plan, entry, parameter=parameter)
                 details = dict(family="live_gather", dma_bytes_per_invocation=dma_bytes)
+            if parameter is not None:
+                details["table_parameter"] = parameter
             sources.append(source)
             entries.append((entry, None))
             calls[index].update(details, source_sites=[site.data], launches_per_invocation=len(launches))
@@ -1369,14 +1379,10 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         sequences.append(launches)
     if not tiles:
         raise ValueError("the authored deployment needs an Atlas device contraction")
-    _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
                            host_temporaries=host_temporaries)
-    placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, residency,
-                                                         design=selection.design,
-                                                         sequences=sequences, clock=clock,
-                                                         workspace_bytes=driver.workspace_bytes, calls=calls,
-                                                         onchip=selection.onchip, target_memory=selection.target_memory)
+    placement, plans, workspace, params, offsets = _layout(
+        adapter, types, tiles, sequences=sequences, clock=clock, workspace_bytes=driver.workspace_bytes, calls=calls)
     if window_only:
         return
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
@@ -1385,6 +1391,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
     headers = runtime_headers(runtime)
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
+    _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
     source += driver.source + _tile_source(geometry, images, ports, vpu, residency, tiles) + "\n".join(sources) + binding
     members.update({
         "deployment.json": placement, "application-c.json": {},
