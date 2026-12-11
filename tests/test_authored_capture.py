@@ -10,7 +10,7 @@ import pytest
 import torch
 from atlas_m2m_adapter.adapter import _authored_operand_source
 from atlas_mlir_native.authored_capture import _host_orders, _norm_literals, _staged_source_sites, capture_authored
-from atlas_mlir_native.mixed import compile_mixed
+from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from atlas_mlir_native.mixed_authored import AuthoredSource, staged_match
 from atlas_mlir_native.model_import import decompositions
 from atlas_mlir_native.reference_eval.source_io import (
@@ -205,6 +205,19 @@ def _authored_fixture(name):
     if path is None or not path.is_dir():
         pytest.skip(f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS")
     return path
+
+
+def test_load_capture_without_quantizer_reference_sites(tmp_path):
+    root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
+    binding_path = root.parent / "source.json"
+    binding = json.loads(binding_path.read_text())
+    assert binding["schema"] == "atlas.authored_capture.v1"
+    assert binding["adapter"]["atlas"].pop("quantizer_reference_sites")
+    binding_path.write_text(json.dumps(binding))
+    mixed = tmp_path / "mixed"
+    compile_mixed(root, mixed, design=load_design(Path(os.environ["MERLIN_OOT_DESIGN"])),
+                  program="forward", authored=True, policy_sha=binding["adapter"]["policy_sha256"])
+    assert load_mixed(root, mixed).adapter.quantizer_reference_sites == {}
 
 
 def test_typed_capture_refuses_rebound_weight(tmp_path):

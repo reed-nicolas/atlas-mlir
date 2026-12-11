@@ -824,7 +824,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             finite = sum(batch["load_bytes"] + batch["store_bytes"] for batch in quantizer_launches)
             extra = sum(batch["groups"] * batch["exceptional_group_load_bytes"] for batch in quantizer_launches)
             source_site, = ops[0].attributes["prov.original_sites"]
-            reference_site = adapter.quantizer_reference_sites.get(source_site.data, ops[0].attributes["m2m.fx_node"].data)
+            reference_site = adapter.quantizer_reference_sites[source_site.data]
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=finite, dma_max_bytes_per_invocation=finite + extra,
                                 quantizer_launches=quantizer_launches, source_sites=[source_site.data],

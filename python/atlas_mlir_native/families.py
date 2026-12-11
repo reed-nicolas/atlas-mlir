@@ -217,13 +217,16 @@ FAMILIES = (
            plan="tile", axes=QUANTIZE_ROW.axes, layout="flat"),
     Family("relu", source="aten.relu.default", sequence=(("y", "relu", ("x",)),),
            lowered=(("arith.constant", "arith.cmpf", "arith.select", "linalg.yield"),), bound=(0, 0.0),
+           standalone_device_producers=("qlinear", "qconv2d"),
            declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip
     Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "add", ("x", "w")),),
-           lowered=(("arith.addf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
+           lowered=(("arith.addf", "linalg.yield"),), bound=(1, 2.0 ** 56),
+           standalone_device_producers=("qlinear", "qconv2d")),
     Family("sub", source="aten.sub.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "sub", ("x", "w")),),
            lowered=(("arith.subf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),),
-           lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0)),
+           lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
+           standalone_device_producers=("qlinear", "qconv2d")),
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip
