@@ -3,11 +3,12 @@
 import json
 from math import prod
 
-from xdsl.dialects.builtin import TensorType
+from xdsl.dialects.arith import ConstantOp
+from xdsl.dialects.builtin import FloatAttr, TensorType
 from xdsl.ir import Block, BlockArgument
 
 from .authored_quantize import plan_for
-from .families import DEVICE_OPS, VPU_SOURCES, bind_norm, family, source_family
+from .families import DEVICE_OPS, VPU_SOURCES, bind_norm, family, source_families, source_family, vpu_implementation
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas
 
@@ -15,6 +16,18 @@ from .source_ops import Atlas
 def _literals(op):
     return {key.removeprefix("m2m.literal."): json.loads(value.data)
             for key, value in op.attributes.items() if key.startswith("m2m.literal.")}
+
+
+def _unary_body(generic):
+    block = generic.body.block
+    *computes, terminator = block.ops
+    live = set(terminator.operands)
+    for inner in reversed(computes):
+        if len(inner.results) != 1 or inner.results[0] not in live:
+            return False
+        live.remove(inner.results[0])
+        live.update(inner.operands)
+    return live == {block.args[0]}
 
 
 def _stage(op, body, site, shape):
@@ -42,11 +55,8 @@ def _stage(op, body, site, shape):
             and all(it.data.value == "parallel" for it in op.iterator_types))
 
 
-def vpu_match(op):
-    """(row, chain) for a standalone BF16 element-wise source op ending at OP (docs/design.md, Who decides what), or None."""
-    row = source_family(_at(op, "prov.aten"))
-    site = op.attributes.get("prov.original_sites")
-    if row is None or not row.lowered or op.name != "linalg.generic" or site is None or len(site) != 1:
+def _match(op, row, site):
+    if not row.lowered or row.literals and _literals(op) != dict(row.literals):
         return None
     chain = [op]
     while len(chain) < len(row.lowered):
@@ -58,18 +68,41 @@ def vpu_match(op):
     if not isinstance(result, TensorType) or str(result.element_type) != "bf16":
         return None
     shape = result.get_shape()
+    if any(size <= 0 for size in shape):
+        return None
     inputs = chain[0].inputs
     if (len(set(inputs)) != len(inputs)
             or len(inputs) != len(row.inputs) or any(v.type != result for v in inputs)
             or any(_at(generic, "prov.aten") != row.source or not _stage(generic, body, site, shape)
                    for generic, body in zip(chain, row.lowered, strict=True))):
         return None
+    if row.arithmetic_sha256 and any(not _unary_body(generic) for generic in chain):
+        return None
+    if row.literals and chain[0].body.block.last_op.prev_op.name == "math.powf":
+        compute = chain[0].body.block.last_op.prev_op
+        base, exponent = compute.operands
+        constant = exponent.owner
+        if (base is not chain[0].body.block.args[0] or not isinstance(constant, ConstantOp)
+                or not isinstance(constant.value, FloatAttr)
+                or constant.value.value.data != dict(row.literals)["exponent"]):
+            return None
     for value in inputs:
         producer = family(getattr(value.owner, "name", None))
         if ((producer is not None and producer.placement == "device")
                 or getattr(value.owner, "attributes", {}).get("prov.original_sites") == site):
             return None
     return row, chain
+
+
+def vpu_match(op):
+    """(row, chain) for a standalone BF16 element-wise source op ending at OP, or None."""
+    site = op.attributes.get("prov.original_sites")
+    if op.name != "linalg.generic" or site is None or len(site) != 1:
+        return None
+    for row in source_families(_at(op, "prov.aten")):
+        if (match := _match(op, row, site)) is not None:
+            return match
+    return None
 
 
 def vpu_row(op):
@@ -197,7 +230,7 @@ class TypedSource(LinalgSource):
         if op.name.startswith("atlas."):
             raise ValueError(f"unsupported authored mixed operation {op.name}")
         if (row := vpu_row(op)) is not None:
-            return row.source
+            return vpu_implementation(row)
         return super().implementation(op, decls)
 
 

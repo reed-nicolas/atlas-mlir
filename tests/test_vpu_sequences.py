@@ -48,19 +48,21 @@ def test_activation_matches_chip_profile_at_signed_zeros_and_tails(penguin_rules
     np.testing.assert_array_equal(actual.raw, expected)
 
 
-@pytest.mark.parametrize("name, word", [
-    ("silu", 0xc2b1),
-    ("silu", 0x0080),
-    ("sigmoid", 0xc2af),
-    ("sigmoid", 0xc2b0),
-    ("sigmoid", 0xc2b1),
-    ("gelu_tanh", 0x0080),
+@pytest.mark.parametrize("name, word, expected", [
+    ("exp", 0xc2b0, 0x0042),
+    ("sqrt", 0x7f80, 0x7f80),
+    ("silu", 0xc2b1, 0xff80),
+    ("silu", 0x0080, 0x0040),
+    ("sigmoid", 0xc2af, 0x005a),
+    ("sigmoid", 0xc2b0, 0x0004),
+    ("sigmoid", 0xc2b1, 0x7f80),
+    ("gelu_tanh", 0x0080, 0x0040),
 ])
-def test_activation_refuses_out_of_domain_result(penguin_rules, name, word):
+def test_previously_refused_words_run_on_device(penguin_rules, name, word, expected):
     row = ROWS[name]
     kwargs = {key: value for key, value, _ in row.kwargs}
-    with pytest.raises(ValueError, match="result leaves the finite normal/signed-zero domain"):
-        placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+    got = placed.call(row.source, [Tensor(np.array([word], np.uint16), "bf16")], kwargs, penguin_rules)
+    np.testing.assert_array_equal(got.raw, [expected])
 
 
 def test_tensor_subtraction_uses_its_family_row(penguin_rules):

@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import family, source_family
+from .families import family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
@@ -771,6 +771,26 @@ _DEVICE_BUILDERS = {"qlinear": _linear_phase, "qconv2d": _linear_phase,
                     "qk_matmul": _attention_phase, "pv_matmul": _attention_phase}
 
 
+def _host_phase(directory, entry, reads, writes, ops, profile, members):
+    rv64, params, temporary_bytes = compile_region(directory, entry, reads, writes, ops, profile)
+    objcopy = llvm_tool("llvm-objcopy")
+    rv64 = rename_phase(rv64, directory, entry, objcopy)
+
+    native_dir = directory / "native"
+    native_dir.mkdir()
+    (native_dir / "host.llvm.mlir").write_bytes((directory / "host.llvm.mlir").read_bytes())
+    record = json.loads((directory / "compile.json").read_text())
+    compiler = shlex.split(os.environ.get("ATLAS_AUTHORED_HOST_CC", "cc"))
+    triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
+    native = link_input(native_dir, record, parameter_count=len(params) + bool(temporary_bytes),
+                        target_triple=triple, object_flags=_native_object_flags(triple, ops))
+    native = rename_phase(native, native_dir, entry, objcopy)
+    phase = dict(entry=entry, rv64=f"{entry}.rv64.o", native=f"{entry}.native.o")
+    members[f"handoff/{phase['rv64']}"] = rv64.read_bytes()
+    members[f"handoff/{phase['native']}"] = native.read_bytes()
+    return phase, params, temporary_bytes
+
+
 def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
     adapter, manifest = mixed.adapter, mixed.manifest
     geometry = TileABI.selected(design, binaries)
@@ -790,7 +810,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         reads = [adapter.slots[key] for key in step.inputs]
         writes = [adapter.slots[key] for key in step.outputs]
         implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
-        row = family(implementation) or source_family(implementation)
+        row = family(implementation) or vpu_family(implementation)
         if step.target == "host" and row is not None and row.name in _HOST_BUILDERS:
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
             entries.append((entry, None))
@@ -817,10 +837,11 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 source, launches, dma_bytes = _staged_phase(design, geometry, binaries, match, ops[0],
                                                            out.parent / "oot", tiles, entry)
             else:
-                if reads != list(vpu_match(ops[0])[1][0].inputs):
+                _, chain = vpu_match(ops[0])
+                if reads != list(chain[0].inputs):
                     raise ValueError("a VPU phase differs from its source operand order")
-                source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0],
-                                                       out.parent / "oot", tiles, entry)
+                source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0], out.parent / "oot",
+                                                         tiles, entry)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=dma_bytes,
@@ -837,25 +858,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             calls[index]["launches_per_invocation"] = len(launches)
             entries.append((entry, None))
         else:
-            directory = out.parent / f"host-{index}"
-            rv64, params, temporary_bytes = compile_region(
-                directory, entry, reads, writes, ops, HostProfile.load(runtime.parent))
-            objcopy = llvm_tool("llvm-objcopy")
-            rv64 = rename_phase(rv64, directory, entry, objcopy)
-
-            native_dir = directory / "native"
-            native_dir.mkdir()
-            (native_dir / "host.llvm.mlir").write_bytes((directory / "host.llvm.mlir").read_bytes())
-            record = json.loads((directory / "compile.json").read_text())
-            compiler = shlex.split(os.environ.get("ATLAS_AUTHORED_HOST_CC", "cc"))
-            triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
-            native = link_input(native_dir, record, parameter_count=len(params) + bool(temporary_bytes),
-                                target_triple=triple, object_flags=_native_object_flags(triple, ops))
-            native = rename_phase(native, native_dir, entry, objcopy)
-            phase = dict(entry=entry, rv64=f"{entry}.rv64.o", native=f"{entry}.native.o")
+            phase, params, temporary_bytes = _host_phase(out.parent / f"host-{index}", entry, reads, writes,
+                                                          ops, HostProfile.load(runtime.parent), members)
             phases.append(phase)
-            members[f"handoff/{phase['rv64']}"] = rv64.read_bytes()
-            members[f"handoff/{phase['native']}"] = native.read_bytes()
             entries.append((entry, params))
             if temporary_bytes:
                 host_temporaries[entry] = temporary_bytes

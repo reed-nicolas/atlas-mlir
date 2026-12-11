@@ -2,7 +2,7 @@
 import json
 from functools import partial
 
-from m2m.ir.decompositions import DecompResult, decompose_softmax
+from m2m.ir.decompositions import DecompResult, decompose_softmax, decompose_pow_tensor_scalar
 from xdsl.dialects.builtin import StringAttr
 
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
@@ -59,7 +59,19 @@ def _softmax(precision, operands, meta, name):
 def decompositions(precision=None):
     native_ops = (QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp)
     rows = {cls.name + ".default": partial(_lower, cls) for cls in native_ops}
+    rows["aten.pow.Tensor_Scalar"] = _lower_pow
     if precision == "chip_bf16":
         rows.update({source: partial(_softmax, precision)
                      for source in SOFTMAX_TARGETS})
     return rows
+
+
+def _lower_pow(operands, meta, name):
+    args = meta["_fx_args"]
+    exponent = args[1] if len(args) > 1 else meta["_fx_kwargs"].get("exponent")
+    if len(args) == 1 and exponent is not None:
+        meta = {**meta, "_fx_args": (*args, exponent)}
+    result = decompose_pow_tensor_scalar(operands, meta, name)
+    if type(exponent) in (int, float):
+        result.result.owner.attributes["m2m.literal.exponent"] = StringAttr(json.dumps(exponent))
+    return result

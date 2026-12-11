@@ -303,7 +303,7 @@ def _host_math(function, raw, rules):
     engine = module.HostMath(build, policy_path=policy, required=[function])
     raw = np.asarray(raw, dtype=np.uint32)
     result = np.empty(raw.shape, np.uint32)
-    for index in np.ndindex(raw.shape):
+    for index in np.ndindex(result.shape):
         result[index] = engine.call_bits(function, int(raw[index]))
     return result.view(np.float32)
 
@@ -345,7 +345,7 @@ def _constructor(target, args, kwargs):
     return _pack(np.full(shape, fill), dtype)
 
 
-def _binary(target, args, kwargs):
+def _binary(target, args, kwargs, rules):
     op = _BINARY[target]
     _signature(args, kwargs, 2, allowed=("alpha",) if op in {"add", "sub"} else ())
     dtype = _result_dtype(*args, integer_multiply=op == "mul")
@@ -370,15 +370,20 @@ def _binary(target, args, kwargs):
                   "eq": np.equal, "ne": np.not_equal, "lt": np.less,
                   "le": np.less_equal, "gt": np.greater, "ge": np.greater_equal}
     if op == "pow":
-        if not isinstance(args[1], (int, float)) or args[1] != 2:
-            raise ValueError("host pow is qualified only for the source square exponent 2")
-        result = np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None)
-    else:
-        if op == "div" and dtype not in {"f32", "bf16"}:
-            raise ValueError("integer true-division promotion is not qualified")
-        with np.errstate(all="ignore"):
-            result = operations[op](a, b)
-    return _pack(result, "bool" if op in {"eq", "ne", "lt", "le", "gt", "ge"} else dtype)
+        if type(args[1]) not in (int, float) or args[1] != 2:
+            raise ValueError("host pow requires the source square exponent 2")
+        return _pack(np.multiply(a, a, dtype=np.float32 if dtype in {"f32", "bf16"} else None), dtype)
+    if op == "div" and dtype not in {"f32", "bf16"}:
+        raise ValueError("integer true-division promotion is not qualified")
+    with np.errstate(all="ignore"):
+        result = operations[op](a, b)
+    if op in {"eq", "ne", "lt", "le", "gt", "ge"}:
+        return _pack(result, "bool")
+    if dtype == "bf16" and "source_family" in rules:
+        result = np.asarray(result, np.float32)
+        bits = _round_f32_to_bf16(result.view(np.uint32))
+        return Tensor(np.where(np.isnan(result), np.uint16(0x7fc0), bits), "bf16")
+    return _pack(result, dtype)
 
 
 def _reduce(value, dims, keepdim, kind, rules, target, dtype=None, *, capture_order=None):
@@ -508,7 +513,7 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
     if target in _CONSTRUCTORS:
         return _constructor(target, args, kwargs)
     if target in _BINARY:
-        return _binary(target, args, kwargs)
+        return _binary(target, args, kwargs, rules)
     if target in MATMUL_TARGETS:
         return _matmul(target, args, kwargs, rules, capture_order=capture_order)
     if target in _ANTIALIAS:
@@ -517,13 +522,13 @@ def call(target, args, kwargs, target_rules=None, *, capture_order=None):
         return _conv2d(target, args, kwargs, rules)
     if target in _MATH:
         _signature(args, kwargs, 1)
-        if target == "aten.rsqrt.default" and _tensor(args[0]).dtype == "f32":
+        if target == "aten.rsqrt.default" and _tensor(args[0]).dtype in {"f32", "bf16"}:
             # The wheel's kernel rounds twice: the IEEE square root, then its reciprocal.
             x = _numbers(_tensor(args[0]))
-            if not np.isfinite(x).all() or (x < 0).any():
+            if _tensor(args[0]).dtype == "f32" and (not np.isfinite(x).all() or (x < 0).any()):
                 raise ValueError("source f32 rsqrt is qualified for finite nonnegative inputs")
-            with np.errstate(divide="ignore"):
-                return _pack(np.divide(np.float32(1), np.sqrt(x)), "f32")
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return _pack(np.divide(np.float32(1), np.sqrt(x)), _tensor(args[0]).dtype)
         return _unary_math(_MATH[target], args[0], rules)
     if target in _UNARY:
         _signature(args, kwargs, 1)
@@ -636,7 +641,7 @@ def _extra(target, args, kwargs, rules):
         value = _tensor(args[0])
         if value.dtype not in {"f32", "bf16"}:
             raise ValueError("integer reciprocal promotion is not qualified")
-        return _binary("aten.div.Tensor", [1, value], {})
+        return _binary("aten.div.Tensor", [1, value], {}, rules)
     if target == "aten.where.ScalarOther":
         _signature(args, kwargs, 3)
         return call("aten.where.self", args, kwargs, rules)
