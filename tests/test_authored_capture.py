@@ -169,6 +169,69 @@ def test_authored_dead_concat_chain_stays_out_of_placement(tmp_path):
     _assert_dead_layouts_stay_host(tmp_path, saved, inputs, source_results, {"concat_sites": sites})
 
 
+def test_repeated_concat_uses_one_input_port(tmp_path):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+
+    class Join(torch.nn.Module):
+        def forward(self, x):
+            return torch.cat((x, x), dim=-1)
+
+    inputs = (torch.zeros((2, 8), dtype=torch.float32),)
+    saved = torch.export.export(Join(), inputs)
+    sites = _concat_sites(_live_export_nodes(saved))
+    (site, binding), = sites.items()
+    (operand,) = set(binding["operands"])
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=((site, 0), (operand, 0))).module
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(module))
+    source = AuthoredSource(path, arguments=(), values=(), receipt={"atlas": {"calls": [], "concat_sites": sites}},
+                            image_selection=_layout_selection(lambda *_: True))
+    (op,) = source.layouts
+    assert source.layout_inputs[op] == (op.operands[0],)
+    (_, _, segments), parts = source.layouts[op]
+    assert parts == 1
+    assert [segment["input"] for segment in segments] == [0, 0]
+    assert [segment["output_offset"] for segment in segments] == [0, 32]
+
+
+def test_affine_prefix_view_materializes_through_the_layout_gate(tmp_path):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+    from atlas_mlir_native.authored_capture import _affine_view_sites
+
+    class Prefix(torch.nn.Module):
+        def forward(self, x):
+            return x[..., :177].unsqueeze(1)
+
+    inputs = (torch.zeros((1, 50, 227), dtype=torch.bfloat16),)
+    saved = torch.export.export(Prefix(), inputs)
+    sites = _affine_view_sites(_live_export_nodes(saved), {})
+    assert set(sites) == {"slice_1", "unsqueeze"}
+    source_results = {(name, 0) for site, binding in sites.items() for name in (site, binding["operand"])}
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=tuple(sorted(source_results))).module
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(module))
+
+    def compile_with_gate(proved):
+        return AuthoredSource(path, arguments=(), values=(), receipt={"atlas": {"calls": [], "affine_view_sites": sites}},
+                              image_selection=_layout_selection(lambda *_: proved))
+
+    refused = compile_with_gate(False)
+    assert not refused.layouts
+    assert all(command["target"] == "host" for command in refused.commands)
+
+    selected = compile_with_gate(True)
+    (command,) = [command for command in selected.commands if command["target"] == "device"]
+    assert command["op"] == "aten.unsqueeze.default"
+    (_, claim, segments), parts = selected.layouts[selected.nodes[command["key"]]]
+    assert parts == 1 and claim["source_families"] == {"slice_1": "materialize_slice"}
+    assert [segment["counts"] for segment in segments] == [[3], [1]]
+    assert [segment["rows"] for segment in segments] == [16, 2]
+
+
 @pytest.mark.parametrize("precision", [None, "chip_bf16"])
 @pytest.mark.parametrize("source_dtype, result_dtype", [
     (torch.float32, torch.float32), (torch.float32, torch.bfloat16),

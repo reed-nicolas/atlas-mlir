@@ -635,19 +635,25 @@ def _layout_image(selection, segments, out):
     from .layout_transport import virtual_transfers
 
     moved_bytes = tuple(prod(segment["counts"]) * segment["block_bytes"] for segment in segments)
-    input_sizes = tuple(segment.get("input_span_bytes", count)
-                        for segment, count in zip(segments, moved_bytes, strict=True))
+    input_sizes = [0] * (max(segment["input"] for segment in segments) + 1)
+    for segment, count in zip(segments, moved_bytes, strict=True):
+        port = segment["input"]
+        input_sizes[port] = max(input_sizes[port], segment.get("input_span_bytes", count))
     size = sum(count * segment.get("repeat", 1) for count, segment in zip(moved_bytes, segments, strict=True))
+    physical_size = (size + 31) // 32 * 32
     src = selection.geometry.input_base
     dst = src + sum(input_sizes)
     addresses = tuple(accumulate(input_sizes[:-1], initial=src))
     virtual = virtual_transfers(segments, input_addresses=addresses, output_address=dst,
-                                output_bytes=size, io_memory_base=src)
+                                output_bytes=physical_size, io_memory_base=src)
     image, _, _ = vpu_image.compile_virtual(virtual, selection.design, selection.geometry,
                                             selection.binaries, out)
     inputs = [dict(address=address, bytes=count)
               for address, count in zip(addresses, input_sizes, strict=True)]
-    return image, (inputs, dict(address=dst, bytes=size)), True, None, out
+    output = dict(address=dst, bytes=physical_size)
+    if size != physical_size:
+        output["logical_bytes"] = size
+    return image, (inputs, output), True, None, out
 
 
 def _layout_parts(segments):
@@ -713,18 +719,30 @@ def _layout_phase(tiles, match, op, entry, *, parts=1):
         return _layout_image(tiles.selection, segments, work)
 
     index, _, (inputs, output), _, _ = tiles.image((_layout_key(match, op), parts), build)
-    dst, size = output["address"], output["bytes"]
-    writes = "\n".join(
-        f"    if (ctx->io.write(ctx->io.context, {port['address']}u, "
-        f"(const uint8_t *)inputs[{i}] + part * {port['bytes']}u, {port['bytes']}u)) return -2;"
-        for i, port in enumerate(inputs))
+    dst, size = output["address"], output.get("logical_bytes", output["bytes"])
+    writes = []
+    logical_input = {segment["input"]: segment["input_logical_bytes"]
+                     for segment in segments if "input_logical_bytes" in segment}
+    for i, port in enumerate(inputs):
+        address, physical = port["address"], port["bytes"]
+        logical = logical_input.get(i, physical)
+        full, tail = divmod(logical, 32)
+        full *= 32
+        if full:
+            writes.append(f"    if (ctx->io.write(ctx->io.context, {address}u, "
+                          f"(const uint8_t *)inputs[{i}] + part * {logical}u, {full}u)) return -2;")
+        if tail:
+            writes.append(f"""    uint8_t tail_{i}[32] = {{0}};
+    memcpy(tail_{i}, (const uint8_t *)inputs[{i}] + part * {logical}u + {full}u, {tail}u);
+    if (ctx->io.write(ctx->io.context, {address + full}u, tail_{i}, 32u)) return -2;""")
+    upload = "\n".join(writes)
     source = f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (status) return status;
   for (size_t part = 0; part < {parts}u; ++part) {{
-{writes}
+{upload}
     status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
     if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
     if (status) return status;

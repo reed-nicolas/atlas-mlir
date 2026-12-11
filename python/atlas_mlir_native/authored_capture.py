@@ -557,8 +557,7 @@ def _concat_sites(nodes):
         if node.op != "call_function" or str(node.target) != "aten.cat.default" or not node.args:
             continue
         operands = node.args[0]
-        if (not isinstance(operands, (tuple, list)) or any(not isinstance(value, Node) for value in operands)
-                or len(set(operands)) != len(operands)):
+        if not isinstance(operands, (tuple, list)) or any(not isinstance(value, Node) for value in operands):
             continue
         result = node.meta.get("val")
         if not isinstance(result, Tensor) or result.dtype not in (bfloat16, float32) or result.device.type != "cpu":
@@ -577,6 +576,54 @@ def _concat_sites(nodes):
             continue
         sites[node.name] = dict(operands=[value.name for value in operands], axis=axis, width=width,
                                 input_shapes=[list(shape) for shape in shapes], output_shape=list(output_shape))
+    return sites
+
+
+def _affine_view_sites(nodes, concats):
+    from torch import Tensor, bfloat16, float32
+    from torch.fx import Node
+
+    from .affine_layout import VIEW_FAMILIES, view_geometry, view_segments
+
+    sites = {}
+    for node in nodes:
+        target = str(node.target)
+        if (node.op != "call_function" or target not in VIEW_FAMILIES or not node.args
+                or not isinstance(node.args[0], Node)):
+            continue
+        operand, *args = node.args
+        source, result = operand.meta.get("val"), node.meta.get("val")
+        dtype = float32 if target == "aten.expand_as.default" else bfloat16
+        if any(not isinstance(value, Tensor) or value.dtype != dtype or value.device.type != "cpu"
+               for value in (source, result)):
+            continue
+        concat_reader = any(user.name in concats for user in node.users)
+        if target == "aten.expand_as.default":
+            if not concat_reader or len(args) != 1 or not isinstance(args[0], Node):
+                continue
+            other = args[0].meta.get("val")
+            if not isinstance(other, Tensor):
+                continue
+            args = [tuple(other.shape)]
+        elif target == "aten.select.int":
+            if not any(str(user.target) == "aten.slice.Tensor" and any(
+                    reader.name in concats for reader in user.users) for user in node.users):
+                continue
+        elif target == "aten.unsqueeze.default":
+            if (str(operand.target) != "aten.slice.Tensor" or set(operand.users) != {node}
+                    or operand.name not in sites):
+                continue
+        elif not concat_reader and not any(str(user.target) == "aten.unsqueeze.default" for user in node.users):
+            continue
+        shapes = tuple(source.shape), tuple(result.shape)
+        try:
+            geometry = view_geometry(target, *shapes, args, node.kwargs)
+            if target != "aten.unsqueeze.default":
+                view_segments(target, *shapes, geometry, source.element_size())
+        except ValueError:
+            continue
+        sites[node.name] = dict(target=target, operand=operand.name, geometry=list(geometry),
+                                input_shape=list(shapes[0]), output_shape=list(shapes[1]))
     return sites
 
 
@@ -659,11 +706,16 @@ def capture_authored(source, output):
         receipt["atlas"]["permutation_sites"] = permutations
         for name, binding in permutations.items():
             source_results.update(((name, 0), (binding["operand"], 0)))
-    if concats := _concat_sites(live_nodes):
+    concats = _concat_sites(live_nodes)
+    if concats:
         receipt["atlas"]["concat_sites"] = concats
         for name, binding in concats.items():
             source_results.add((name, 0))
             source_results.update((operand, 0) for operand in binding["operands"])
+    if affine_views := _affine_view_sites(live_nodes, concats):
+        receipt["atlas"]["affine_view_sites"] = affine_views
+        for name, binding in affine_views.items():
+            source_results.update(((name, 0), (binding["operand"], 0)))
     if repeats := _repeat_reshape_sites(live_nodes):
         receipt["atlas"]["repeat_reshape_sites"] = repeats
         for name, binding in repeats.items():

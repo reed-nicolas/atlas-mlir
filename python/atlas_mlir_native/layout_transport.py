@@ -177,6 +177,15 @@ def _xlu_load_windows(row_bytes, rows):
         yield first, count, (count - 1) * row_bytes + 32
 
 
+def _strided_row_windows(segment):
+    """Aligned DMA windows containing each logical halfword row."""
+    start = segment["source_offset"] % 32
+    for row in range(segment["rows"]):
+        offset = start + row * segment["source_row_bytes"]
+        beat, residue = divmod(offset, 32)
+        yield beat * 32, residue, (residue + segment["row_bytes"] + 31) // 32 * 32
+
+
 def transfer_dma_bytes(segments):
     """Return total DRAM load and store traffic for a layout image."""
     load, store = 0, 0
@@ -191,6 +200,9 @@ def transfer_dma_bytes(segments):
             row_bytes = segment["source_row_bytes"]
             size = full_tiles * sum(span for _, _, span in _xlu_load_windows(row_bytes, 32))
             size += sum(span for _, _, span in _xlu_load_windows(row_bytes, tail))
+        elif segment["mode"] == "strided_rows":
+            store += count * (-size % 32)
+            size = sum(span for _, _, span in _strided_row_windows(segment))
         load += count * size
     return load + store
 
@@ -302,6 +314,9 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
                        if segment["mode"] == "ragged_xlu"), default=0)
     slab_words = (8 * ragged_rows + 255) // 256 * 256
     slab_slot = slot("raw", slab_words) if ragged_rows else None
+    row_beats = max(((segment["block_bytes"] + 31) // 32 for segment in segments
+                     if segment["mode"] == "strided_rows"), default=0)
+    row_slot = slot("raw", (8 * row_beats + 255) // 256 * 256) if row_beats else None
 
     def load(address, size=32):
         nonlocal current
@@ -465,6 +480,24 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
                 scalar_copy(transpose_slot, row * 32 + word * 4, output_slot, word * 4, 4)
             store(restore(output_slot), add(dp, row * segment["output_row_bytes"]))
 
+    def strided_rows(sp, dp, segment):
+        elements = segment["row_bytes"] // 2
+        for row, (offset, residue, size) in enumerate(_strided_row_windows(segment)):
+            value = load(add(sp, offset), size)
+            save(value, source_slot)
+            if row == 0:
+                save(value, output_slot)
+            repeat(elements, constant(0), constant(row * elements), 1, 1,
+                   lambda src, dst: scalar_copy(source_slot, residue, row_slot, 0, 2,
+                                                source_index=src, target_index=dst))
+
+        def publish(index, destination):
+            for word in range(8):
+                scalar_copy(row_slot, word * 4, output_slot, word * 4, 4, source_index=index)
+            store(restore(output_slot), destination)
+
+        repeat((segment["block_bytes"] + 31) // 32, constant(0), dp, 8, 32, publish)
+
     def repeat(count, source, destination, source_stride, destination_stride, body):
         nonlocal current
         if count == 1:
@@ -499,9 +532,20 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
                 put_word(zero, word * 4, slab_slot, index if ragged_rows > 1 else None)
         repeat(ragged_rows, zero, zero, 8, 0, initialize)
 
+    if row_slot is not None:
+        zero = constant(0)
+
+        def initialize_rows(index, unused):
+            for word in range(8):
+                put_word(zero, word * 4, row_slot, index if row_beats > 1 else None)
+
+        repeat(row_beats, zero, zero, 8, 0, initialize_rows)
+
     for segment in segments:
         source_base = input_addresses[segment["input"]] + segment["source_offset"]
         destination_base = output_address + segment["output_offset"]
+        if segment["mode"] == "strided_rows":
+            source_base -= segment["source_offset"] % 32
         if segment["mode"] == "scalar":
             # A dense output suffix repeats in a counted loop whenever both
             # pointers advance by DMA beats. Ragged rows may be grouped to
@@ -579,6 +623,9 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
                 return
             if segment["mode"] == "word_gather":
                 word_gather(sp, dp, segment)
+                return
+            if segment["mode"] == "strided_rows":
+                strided_rows(sp, dp, segment)
                 return
             # Assemble and transpose the existing strided 32x32 raw tile.
             transposed = xlu_tile(sp, segment["source_row_bytes"])

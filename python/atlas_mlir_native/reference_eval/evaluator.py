@@ -559,15 +559,35 @@ def _check_concat_source(node, args, kwargs, target_rules):
     if (width is None or not args or not isinstance(args[0], (tuple, list))
             or any(not isinstance(arg, Tensor) or arg.dtype != dtype for arg in args[0])):
         raise ValueError("device concat requires matching BF16 or FP32 operands")
-    operands = set(_references(node["args"][0]))
-    if len(operands) != len(args[0]):
-        raise ValueError("device concat requires distinct source operand bindings")
+    if any(len(tuple(_references(operand))) != 1 for operand in node["args"][0]):
+        raise ValueError("device concat requires a source operand binding for each segment")
     axis = concat_axis(args, kwargs, len(shape))
     sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
     claim = target_rules.get("device_concat_axes", {}).get(sites[0]) if len(sites) == 1 else None
     if type(claim) is not int or claim != axis:
         raise ValueError("claimed device concat differs from the saved source axis")
     aligned_concat_segments(tuple(arg.raw.shape for arg in args[0]), shape, axis, width)
+
+
+def _check_affine_view_source(node, args, kwargs, target_rules):
+    from ..affine_layout import view_geometry, view_segments
+
+    result, dtype = _layout_result(node)
+    target = node["target"]
+    operand = _tensor(args[0])
+    expected_dtype = "f32" if target == "aten.expand_as.default" else "bf16"
+    if dtype != expected_dtype or operand.dtype != dtype:
+        raise ValueError("materialized affine view has a different source element type")
+    literals = args[1:]
+    if target == "aten.expand_as.default" and len(literals) == 1:
+        literals = [_tensor(literals[0]).raw.shape]
+    geometry = view_geometry(target, operand.raw.shape, result, literals, kwargs)
+    claims = target_rules.get("device_affine_views", {})
+    sites = [site for site in _sites(node) if site in claims]
+    if len(sites) != 1 or list(geometry) != claims[sites[0]]:
+        raise ValueError("claimed materialized affine geometry differs from the saved source")
+    if target != "aten.unsqueeze.default":
+        view_segments(target, operand.raw.shape, result, geometry, operand.raw.itemsize)
 
 
 def _check_repeated_permutation(site, singleton, input_shape, expanded_shape, output_shape,
@@ -774,6 +794,8 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
         _check_concat_source(node, args, kwargs, target_rules)
     elif row.name == "repeat_reshape":
         _check_repeat_reshape_source(node, args, kwargs, producers, values, target_rules, single_reader)
+    elif row.transport == "affine_view":
+        _check_affine_view_source(node, args, kwargs, target_rules)
     elif row.transport == "aligned_dma":
         _check_permutation_source(node, args, kwargs, target_rules)
     elif row.lowered or row.plan == "staged_row":

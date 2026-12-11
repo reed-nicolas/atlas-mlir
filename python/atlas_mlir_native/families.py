@@ -420,6 +420,10 @@ FAMILIES = (
     Family("permute", source="aten.permute.default", transport="aligned_dma"),
     Family("concat", source="aten.cat.default", transport="aligned_dma"),
     Family("repeat_reshape", source="aten.reshape.default", transport="aligned_dma"),
+    Family("materialize_slice", source="aten.slice.Tensor", transport="affine_view"),
+    Family("materialize_select", source="aten.select.int", transport="affine_view"),
+    Family("materialize_unsqueeze", source="aten.unsqueeze.default", transport="affine_view"),
+    Family("materialize_expand", source="aten.expand_as.default", transport="affine_view"),
 )
 
 _BY_OP = {row.op: row for row in FAMILIES if row.op}

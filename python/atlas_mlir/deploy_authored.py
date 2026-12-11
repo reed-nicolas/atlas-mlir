@@ -160,6 +160,10 @@ class AuthoredStages:
                        for site in call['source_sites']}
         if concat_axes:
             selected['device_concat_axes'] = concat_axes
+        affine_views = {site: geometry for call in deployment['calls']
+                        for site, geometry in call.get('affine_views', {}).items()}
+        if affine_views:
+            selected['device_affine_views'] = affine_views
         repeats = {site: call['repeat_input_shape'] for call in deployment['calls'] if 'repeat_input_shape' in call
                    for site in call['source_sites']}
         if repeats:

@@ -126,6 +126,19 @@ def test_authored_concat_claim_binds_axis_and_whole_dma_runs():
         evaluate(graph, {}, {"x": x[:, :15], "y": y}, rules)
 
 
+def test_authored_affine_claim_binds_the_normalized_slice_bounds():
+    raw = np.arange(64, dtype=np.uint16).reshape(2, 32)
+    graph = [_input("x", "bfloat16", raw.shape),
+             _call("s", "aten.slice.Tensor", [_value("x"), -1, -16, 100], "bfloat16", (2, 16)),
+             _output("s")]
+    rules = {"device_source_sites": {"s:v0": "materialize_slice"},
+             "device_affine_views": {"s:v0": [1, 16, 16, 1]}}
+    np.testing.assert_array_equal(evaluate(graph, {}, {"x": raw}, rules).outputs.raw, raw[:, 16:])
+    rules["device_affine_views"]["s:v0"][1] = 0
+    with pytest.raises(EvaluationError, match="claimed materialized affine geometry differs"):
+        evaluate(graph, {}, {"x": raw}, rules)
+
+
 def test_authored_byte_swap_checks_the_complete_map():
     shape = (2, 64, 1, 32)
     output_shape = (2, 32, 1, 64)
