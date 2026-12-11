@@ -27,6 +27,8 @@ Authored softmax, LayerNorm, and single-site RMSNorm require the captured chip B
 
 Atlas supplies the region plan today through a priority order and a selected fusion list. That grouping is temporary. Its replacement is declared implementation families with Merlin selecting the cover.
 
+Authored FP32-to-BF16 uses the imported ATen cast with a parallel identity map, one typed `arith.truncf`, and a fresh result. The exact-float publisher bounds and checks each slice with the same native emitter used for standalone exact-float requests. Atlas uses unsigned word arithmetic for round-to-nearest-even and canonicalizes FP32 NaNs to C10's `0x7fc0`. Merlin keeps slice results in its application workspace until the full invocation succeeds.
+
 ## Numerics
 
 Authored activation quantize places fixed tensor scales and BF16 dynamic head scales with `ref` arithmetic and `uint8` codes on Atlas. For a static FP32 source, each tile rounds the original FP32 words to BF16 with ties to even and canonicalizes NaNs before PACK. The chunks all use the declared tensor exponent and stitch the codes in source order.
