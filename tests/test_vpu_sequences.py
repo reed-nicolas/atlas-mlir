@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from atlas_mlir_native.families import FAMILIES, Family, SIGMOID_STEPS, source_family
+from atlas_mlir_native.families import FAMILIES, Family, SIGMOID_STEPS, check_sequence, source_family
 from atlas_mlir_native.reference_eval import placed_device as placed
 from atlas_mlir_native.reference_eval.evaluator import Tensor
 
@@ -15,8 +15,10 @@ def test_rows_are_well_formed():
     assert source_family("aten.silu.default") is ROWS["silu"]
     assert source_family("aten.add.Scalar") is None
     assert Family("sigmoid", sequence=SIGMOID_STEPS).inputs == ("x",)
+    with pytest.raises(ValueError, match="empty VPU sequence"):
+        check_sequence(Family("invalid"))
     for bad in [(("y", "div", ("x", "w")),), (("y", "exp", ("x", "w")),), (("y", "add", ("x", "z")),),
-                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),), (("y", "log2", ("x",)),),
+                (("y", "add", ("x", 70000)),), (("y", "mov", ("x",)),),
                 (("t", "relu", ("x",)), ("t", "exp", ("t",)))]:
         with pytest.raises(ValueError):
             Family("invalid", sequence=bad)
@@ -51,6 +53,8 @@ def test_activation_matches_chip_profile_at_signed_zeros_and_tails(penguin_rules
 @pytest.mark.parametrize("name, word, expected", [
     ("exp", 0xc2b0, 0x0042),
     ("sqrt", 0x7f80, 0x7f80),
+    ("sin", 0x4780, 0x8000),
+    ("cos", 0x4780, 0xbf80),
     ("silu", 0xc2b1, 0xff80),
     ("silu", 0x0080, 0x0040),
     ("sigmoid", 0xc2af, 0x005a),
@@ -114,3 +118,23 @@ def test_device_sites_take_their_row_and_check_its_source(penguin_rules):
         evaluator._device_site_rules(relu, sites, "aten.add.Tensor")
     with pytest.raises(ValueError, match="not in the source graph"):
         evaluator.evaluate([{"id": "x", "op": "placeholder"}], {}, {}, sites)
+
+
+@pytest.mark.parametrize("name, expected", [("exp2", 0x4000), ("log2", 0x0000)])
+def test_device_only_math_requires_its_selected_site(penguin_rules, name, expected):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    source = ROWS[name].source
+    nodes = [
+        {"id": "x", "op": "placeholder", "input_kind": "USER_INPUT"},
+        {"id": "math", "op": "call_function", "target": source, "args": [{"node_id": "x"}],
+         "results": [{"id": "value:math", "dtype": "bf16", "shape": [1]}]},
+        {"id": "out", "op": "output", "args": [{"value_id": "value:math"}]},
+    ]
+    inputs = {"x": Tensor(np.array([0x3f80], np.uint16), "bf16")}
+    rules = {**penguin_rules, "execution": "host"}
+    with pytest.raises(evaluator.EvaluationError, match="no independent source handler"):
+        evaluator.evaluate(nodes, {}, inputs, rules)
+    selected = {**rules, "device_source_sites": {"math": name}}
+    result = evaluator.evaluate(nodes, {}, inputs, selected)
+    np.testing.assert_array_equal(result.outputs.raw, [expected])
