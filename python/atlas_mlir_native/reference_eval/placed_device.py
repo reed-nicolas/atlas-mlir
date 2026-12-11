@@ -569,6 +569,11 @@ def call(target, args, kwargs, rules):
         from .evaluator import _convert
         device._rules(rules, contraction=False)
         return _convert(args[0], row.cast[1], cast_policy=row.cast[2])
+    if row is not None and row.fp32_binary == "mul_one":
+        _rtl(rules)
+        with np.errstate(invalid="ignore"):
+            result = np.multiply(args[0].raw.view(np.float32), np.float32(args[1]), dtype=np.float32)
+        return Tensor(result.view(np.uint32), "f32")
     if row is not None and row.fp32_binary:
         _rtl(rules)
         words = [value.raw if value.dtype == "f32" else value.raw.astype(np.uint32) << 16 for value in args]

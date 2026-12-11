@@ -13,7 +13,7 @@ from .authored_quantize import plan_for
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .authored_rotary import match_rotary, match_split
 from .families import (
-    DEVICE_OPS, FP32_ROTARY, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, FP32_MUL_ONE, FP32_ROTARY, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -204,24 +204,28 @@ def _fp32_binary_match(op, sites, producers):
     return row, maps
 
 
-def _qk_scale_match(op, source_sites):
+def _fp32_literal_match(op, row, source_sites, producers=None):
     if (not source_sites or op.name != "linalg.generic" or op.library_call is not None
-            or _at(op, "prov.aten") != QK_SCALE.source or len(op.inputs) != 2):
+            or _at(op, "prov.aten") != row.source or len(op.inputs) != 2):
         return None
     site = op.attributes.get("prov.original_sites", ())
     if len(site) != 1 or (producer_site := source_sites.get(site.data[0].data)) is None:
         return None
     scores, literal = op.inputs
     producer, splat = scores.owner, literal.owner
-    if (not isinstance(producer, QKMatmulOp) or not scores.has_one_use()
-            or [name.data for name in producer.attributes.get("prov.original_sites", ())] != [producer_site]
-            or getattr(splat, "name", None) != "tensor.splat" or not literal.has_one_use()):
+    if row is QK_SCALE:
+        if (not isinstance(producer, QKMatmulOp) or not scores.has_one_use()
+                or [name.data for name in producer.attributes.get("prov.original_sites", ())] != [producer_site]):
+            return None
+    elif scores is not producers.get((producer_site, 0)):
+        return None
+    if not isinstance(splat, SplatOp) or splat.dynamicSizes or not literal.has_one_use():
         return None
     scalar, = splat.operands
     constant = scalar.owner
     if (not isinstance(constant, ConstantOp) or not scalar.has_one_use()
-            or not isinstance(constant.value, FloatAttr) or scalar.type != f32
-            or constant.value.value.data != QK_SCALE.literals[0][1]):
+            or not isinstance(constant.value, FloatAttr) or constant.value.type != f32 or scalar.type != f32
+            or constant.value.value.data != row.literals[0][1]):
         return None
     result = scores.type
     if (not isinstance(result, TensorType) or result.element_type != f32 or literal.type != result
@@ -237,6 +241,10 @@ def _qk_scale_match(op, source_sites):
             or product.results[0].type != f32 or product.fastmath != FastMathFlagsAttr("none")):
         return None
     return producer, constant, splat, op.outputs[0].owner
+
+
+def _qk_scale_match(op, source_sites):
+    return _fp32_literal_match(op, QK_SCALE, source_sites)
 
 
 def _staged_bounds(row, members, root, literal):
@@ -390,6 +398,7 @@ class AuthoredSource(TypedSource):
         self.staged = {}
         self.qk_scales = {}
         self.fp32_binaries = {}
+        self.fp32_mul_one_sites = receipt["atlas"].get("fp32_mul_one_sites", {})
         self.fp32_rotaries = {}
         self.fp32_split_offsets = {}
         self.fp32_split_sites = {}
@@ -497,6 +506,13 @@ class AuthoredSource(TypedSource):
         if (match := _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)) is not None and self._allows_fp32(match, op):
             self.fp32_binaries[op] = match
             return (op.outputs[0].owner, *self.fp32_split_sites.get(op, ()))
+        literal = _fp32_literal_match(op, FP32_MUL_ONE, self.fp32_mul_one_sites, self.source_results)
+        if literal is not None:
+            identity = tuple(range(len(op.results[0].type.get_shape())))
+            match = FP32_MUL_ONE, (identity,)
+            if self._allows_fp32(match, op):
+                self.fp32_binaries[op] = match
+                return literal[1:]
         match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
         if match is not None:
             self.staged[op] = match
@@ -511,8 +527,8 @@ class AuthoredSource(TypedSource):
         if op in self.fp32_split_offsets:
             return tuple(value if offset is None else value.owner.operands[0]
                          for value, offset in zip(op.inputs, self.fp32_split_offsets[op], strict=True))
-        if op in self.fp32_binaries:
-            return op.inputs
+        if (match := self.fp32_binaries.get(op)) is not None:
+            return list(op.inputs[:len(match[1])])
         return self.staged[op][2] if op in self.staged else None
 
     def implementation(self, op, decls):

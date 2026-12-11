@@ -56,7 +56,7 @@ class Family:
         elif self.sequence or self.plan or self.params or self.axes or self.layout:
             object.__setattr__(self, "inputs", check_sequence(self))
         if self.fp32_binary:
-            object.__setattr__(self, "inputs", ("x", "w"))
+            object.__setattr__(self, "inputs", ("x",) if self.fp32_binary == "mul_one" else ("x", "w"))
         if self.lowered and not self.cast and bool(self.bound) == bool(self.arithmetic_sha256):
             raise ValueError(f"{self.name}: expected either a host bound or a full-word digest")
         if self.arithmetic_sha256 and (self.inputs != ("x",) or self.plan):
@@ -280,6 +280,8 @@ FP32_ADD = Family("fp32_add", source="aten.add.Tensor", fp32_binary="add",
 FP32_SUB = Family("fp32_sub", source="aten.sub.Tensor", fp32_binary="sub",
                   kwargs=(("alpha", 1, 1),))
 FP32_MUL = Family("fp32_mul", source="aten.mul.Tensor", fp32_binary="mul")
+FP32_MUL_ONE = Family("fp32_mul_one", source="aten.mul.Tensor", fp32_binary="mul_one",
+                      literals=(("other", 1.0),))
 FP32_ROTARY = Family("fp32_rotary", fp32_binary="rotary")
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
@@ -314,6 +316,7 @@ FAMILIES = (
     FP32_ADD,
     FP32_SUB,
     FP32_MUL,
+    FP32_MUL_ONE,
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip

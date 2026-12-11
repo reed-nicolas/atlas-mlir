@@ -26,10 +26,12 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
-from .families import QK_SCALE, bf16_literal_word, source_families, source_family
+from .families import FP32_MUL_ONE, QK_SCALE, bf16_literal_word, source_families, source_family
 from .mixed import digest
 from .model_import import decompositions
-from .reference_eval.evaluator import check_fp32_binary_source, check_qk_scale_source, check_staged_source
+from .reference_eval.evaluator import (
+    check_fp32_binary_source, check_fp32_mul_one_source, check_qk_scale_source, check_staged_source,
+)
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
@@ -376,17 +378,17 @@ def _fp32_binary_sites(saved):
     return sites
 
 
-def _qk_scale_sites(saved):
+def _fp32_literal_sites(saved, row, check, *, single_use=False):
     from torch import Tensor
     from torch.fx import Node
 
     sites = {}
     for node in saved.graph.nodes:
-        if (node.op != "call_function" or str(node.target) != QK_SCALE.source
+        if (node.op != "call_function" or str(node.target) != row.source
                 or node.kwargs or len(node.args) != 2):
             continue
         producer, literal = node.args
-        if not isinstance(producer, Node) or producer.op != "call_function" or len(producer.users) != 1:
+        if not isinstance(producer, Node) or producer.op != "call_function" or (single_use and len(producer.users) != 1):
             continue
         data, result = producer.meta.get("val"), node.meta.get("val")
         if not isinstance(data, Tensor) or not isinstance(result, Tensor) or data.device.type != "cpu":
@@ -394,7 +396,7 @@ def _qk_scale_sites(saved):
         source = dict(target=str(node.target), results=[
             dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
         try:
-            check_qk_scale_source(source, (str(data.dtype), tuple(data.shape)), literal, str(producer.target))
+            check(source, (str(data.dtype), tuple(data.shape)), literal, str(producer.target))
         except ValueError:
             continue
         sites[node.name] = producer.name
@@ -462,7 +464,7 @@ def capture_authored(source, output):
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
         receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
-    if scales := _qk_scale_sites(saved):
+    if scales := _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True):
         receipt["atlas"]["qk_scale_sites"] = scales
     receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
@@ -474,6 +476,9 @@ def capture_authored(source, output):
         receipt["atlas"]["fp32_binary_sites"] = binaries
         source_results = sorted(set(source_results) | {
             (name, 0) for entry in binaries.values() for name in entry["operands"] if name not in native_sites})
+    if products := _fp32_literal_sites(saved, FP32_MUL_ONE, check_fp32_mul_one_source):
+        receipt["atlas"]["fp32_mul_one_sites"] = products
+        source_results = sorted(set(source_results) | {(name, 0) for name in products.values()})
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):

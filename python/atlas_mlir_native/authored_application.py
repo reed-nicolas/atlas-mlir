@@ -27,7 +27,7 @@ from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_expo
 from .device_image import prove_instruction_budget
 from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
+from .families import FP32_MUL_ONE, QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
@@ -596,7 +596,7 @@ def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry, *,
                 split_offsets=(), rotary=()):
     row, maps = match
     shape = op.results[0].type.get_shape()
-    widths = (4, 4) if rotary else tuple(4 if _dtype(value)[0] == "f32" else 2 for value in op.inputs)
+    widths = (4, 4) if rotary else tuple(4 if _dtype(value)[0] == "f32" else 2 for value in op.inputs[:len(maps)])
     count = prod(shape)
     lanes = geometry.result_bytes // 4
     if rotary and lanes % 64:
@@ -1076,8 +1076,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                     site.data for member in (*adapter._rotary_cover[op], op) if member not in rotary
                     for site in member.attributes.get("prov.original_sites", ())})
             else:
-                calls[index].update(source_operand_maps=match[1],
-                                    source_sites=[site.data for site in op.attributes["prov.original_sites"]])
+                calls[index]["source_sites"] = [site.data for site in op.attributes["prov.original_sites"]]
+                if row is not FP32_MUL_ONE:
+                    calls[index]["source_operand_maps"] = match[1]
                 if op in adapter.fp32_split_sites:
                     calls[index]["elided_sites"] = sorted({
                         site.data for view in adapter.fp32_split_sites[op]

@@ -503,6 +503,18 @@ def check_fp32_binary_source(row, node, operands):
     return maps
 
 
+def check_fp32_mul_one_source(node, operand, literal, producer_target):
+    """Bind the raw Python FP32 literal to a direct FP32 rotary trig result."""
+    from ..families import FP32_MUL_ONE
+
+    shape = _vpu_result_shape(node, dtype="f32")
+    if (node["target"] != FP32_MUL_ONE.source or node.get("kwargs")
+            or producer_target not in ("aten.sin.default", "aten.cos.default")
+            or operand is None or _dtype(operand[0]) != "f32" or operand[1] != shape
+            or type(literal) is not float or literal != FP32_MUL_ONE.literals[0][1]):
+        raise ValueError("FP32 rotary trig multiply requires the direct source and literal 1.0")
+
+
 def check_qk_scale_source(node, operand, literal, producer_target):
     """Check the saved source boundary and the exact FP32 scalar opmath."""
     from ..families import QK_SCALE
@@ -608,6 +620,15 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values):
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.fp32_binary == "mul_one":
+        _arity(args, kwargs, 2)
+        source = args[0]
+        operand_ref, literal = node["args"]
+        ref, = _references(operand_ref)
+        operand = (source.dtype, source.raw.shape) if isinstance(source, Tensor) else None
+        if claimed_sites:
+            raise ValueError("FP32 multiply by one has a fixed identity operand map")
+        check_fp32_mul_one_source(node, operand, literal, producers[ref].get("target"))
     elif row.fp32_binary:
         maps = check_fp32_binary_source(
             row, node, tuple((value.dtype, value.raw.shape) if isinstance(value, Tensor) else None for value in args))

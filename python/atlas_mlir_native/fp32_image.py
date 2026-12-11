@@ -183,8 +183,16 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs):
             if row.fp32_binary == "rotary":
                 first_half = builder.compare("eq", op("and", lane, c(32)), c(0))
                 words[1] = op("xor", words[1], op("shl", first_half, c(31)))
-            arithmetic = multiply if row.fp32_binary == "mul" else add
-            result, invalid = arithmetic(builder, *words)
+            if row.fp32_binary == "mul_one":
+                # Multiplication by positive one preserves all bits except
+                # the quiet bit of a signaling NaN.
+                word, = words
+                nan = builder.compare("ult", c(INFINITY), op("and", word, c(MAGNITUDE)))
+                result = op("or", word, op("shl", nan, c(22)))
+                invalid = c(0)
+            else:
+                arithmetic = multiply if row.fp32_binary == "mul" else add
+                result, invalid = arithmetic(builder, *words)
             builder.store("result", lane, result, 4)
             return [op("or", flags[0], invalid)]
 
