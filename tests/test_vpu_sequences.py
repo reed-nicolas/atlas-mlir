@@ -173,14 +173,51 @@ def test_contraction_fed_standalone_source_requires_same_shape_bf16(penguin_rule
     np.testing.assert_array_equal(evaluator._call(target, args, {}, selected).raw, [expected])
 
     f32 = Tensor(np.zeros(1, np.uint32), "f32")
-    for invalid in (f32, Tensor(np.zeros((1, 1), np.uint16), "bf16")):
-        with pytest.raises(ValueError, match="operands must have the BF16 result's shape and dtype"):
-            evaluator._device_site_rules(node, rules, [invalid, *args[1:]], producers, {})
-    with pytest.raises(ValueError, match="requires BF16 tensors with matching shapes"):
+    with pytest.raises(ValueError, match="operands must have the BF16 result's dtype"):
+        evaluator._device_site_rules(node, rules, [f32, *args[1:]], producers, {})
+    wrong_shape = Tensor(np.zeros((1, 1), np.uint16), "bf16")
+    with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+        evaluator._device_site_rules(node, rules, [wrong_shape, *args[1:]], producers, {})
+    with pytest.raises(ValueError, match="requires BF16 tensors"):
         evaluator._call(target, [f32, *args[1:]], {}, selected)
     node["results"] = [{**result, "dtype": "f32"}]
     with pytest.raises(ValueError, match="requires one CPU BF16 source result"):
         evaluator._device_site_rules(node, rules, args, producers, {})
+
+
+@pytest.mark.parametrize("name, shape, side_shape, projection", [
+    ("mul", (2, 3, 4, 5), (2, 1, 4, 5), [0, None, 2, 3]),
+    ("mul", (2, 3, 4), (2, 1, 4), [0, None, 2]),
+    ("add", (2, 3, 4), (4,), [2]),
+    ("add", (2, 3, 4, 5), (1, 3, 1, 1), [None, 1, None, None]),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_standalone_projection_claims_check_source_order_and_shapes(
+        penguin_rules, name, shape, side_shape, projection, reverse):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    target = ROWS[name].source
+    refs = ["value:x", "value:w"]
+    producers = {ref: {"results": [{"id": ref}]} for ref in refs}
+    node = {"target": target, "args": [{"value_id": ref} for ref in refs],
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": shape}]}
+    side = np.arange(np.prod(side_shape), dtype=np.uint16).reshape(side_shape) + 0x3f80
+    args = [Tensor(np.full(shape, 0 if name == "add" else 0x3f80, np.uint16), "bf16"), Tensor(side, "bf16")]
+    maps = [list(range(len(shape))), projection]
+    if reverse:
+        args.reverse()
+        maps.reverse()
+    rules = {**penguin_rules, "execution": "host", "device_source_sites": {"math": name}}
+    selected = evaluator._device_site_rules(
+        node, {**rules, "device_source_operand_maps": {"math": maps}}, args, producers, {})
+    np.testing.assert_array_equal(evaluator._call(target, args, {}, selected).raw, np.broadcast_to(side, shape))
+    for invalid in ({}, {"math": maps[::-1]}, {"math": None}):
+        with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+            evaluator._device_site_rules(node, {**rules, "device_source_operand_maps": invalid}, args, producers, {})
+    args[0 if reverse else 1] = Tensor(np.ones((*shape[:-1], 1), np.uint16), "bf16")
+    with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+        evaluator._device_site_rules(
+            node, {**rules, "device_source_operand_maps": {"math": maps}}, args, producers, {})
 
 
 @pytest.mark.parametrize(("name", "producer_target", "literals", "kwargs", "word", "expected"), [

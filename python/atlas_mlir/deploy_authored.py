@@ -136,6 +136,10 @@ class AuthoredStages:
                 sites[reference_site] = 'quantize_act'
         if sites:
             selected['device_source_sites'] = sites
+        maps = {site: call['source_operand_maps'] for call in deployment['calls'] if 'source_operand_maps' in call
+                for site in call['source_sites']}
+        if maps:
+            selected['device_source_operand_maps'] = maps
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']

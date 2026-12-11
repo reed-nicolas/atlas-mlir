@@ -31,6 +31,7 @@ class Family:
     arithmetic_sha256: str = ""
     literals: tuple = ()
     standalone_device_producers: tuple = ()
+    standalone_broadcast: bool = False
     plan: str = ""
     axes: str = ""
     layout: str = ""
@@ -59,6 +60,30 @@ UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "
 REDUCE_KINDS = ("row_sum", "row_min", "row_max", "col_sum", "col_min", "col_max")
 STEP_ARITY = {**dict.fromkeys(BINARY_KINDS + REDUCE_KINDS + ("quantize_exponent", "pack"), 2),
               **dict.fromkeys(UNARY_KINDS, 1)}
+
+
+def standalone_operand_maps(row, shape, operands):
+    """Return source-ordered affine results (output axes or None for zero)."""
+    if len(operands) != len(row.inputs) or any(size <= 0 for size in shape):
+        return None
+    rank = len(shape)
+    identity = tuple(range(rank))
+    if all(operand == shape for operand in operands):
+        return (identity,) * len(operands)
+    if not row.standalone_broadcast or operands.count(shape) != 1:
+        return None
+    side, = (operand for operand in operands if operand != shape)
+    if rank > 1 and side == shape[-1:]:
+        projected = (rank - 1,)
+    elif rank in (3, 4) and side == (shape[0], 1, *shape[2:]):
+        # Singleton token (rank 3) or singleton head (rank 4).
+        projected = (0, None, *identity[2:])
+    elif rank == 4 and side == (1, shape[1], 1, 1):
+        # Keep the identity coordinate where a spatial or batch extent is already one.
+        projected = tuple(axis if size == shape[axis] else None for axis, size in enumerate(side))
+    else:
+        return None
+    return tuple(identity if operand == shape else projected for operand in operands)
 
 
 def reduction_params(row, width):
@@ -221,12 +246,12 @@ FAMILIES = (
            declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip
     Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "add", ("x", "w")),),
            lowered=(("arith.addf", "linalg.yield"),), bound=(1, 2.0 ** 56),
-           standalone_device_producers=("qlinear", "qconv2d")),
+           standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     Family("sub", source="aten.sub.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "sub", ("x", "w")),),
            lowered=(("arith.subf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),),
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
-           standalone_device_producers=("qlinear", "qconv2d")),
+           standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip
