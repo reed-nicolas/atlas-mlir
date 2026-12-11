@@ -308,7 +308,7 @@ def _norm_literals(saved):
             epsilon = 2.0 ** -23
         if (isinstance(shape, (tuple, list)) and all(type(width) is int for width in shape)
                 and type(epsilon) in (int, float)):
-            primary_only = str(node.target) != "aten.native_layer_norm.default" or all(
+            primary_only = target != "aten.native_layer_norm.default" or all(
                 use.op == "call_function" and use.target is operator.getitem and use.args[1] == 0
                 for use in node.users)
             result[node.name] = dict(target=target, shape=list(shape), epsilon=epsilon,

@@ -572,7 +572,7 @@ def call(target, args, kwargs, rules):
         bits = np.moveaxis(_operand(value), axis, -1)
         result = evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row, [bits], guarded=False)
         return _pack(np.moveaxis(result, -1, axis), dtype)
-    if row is not None and row.plan == "staged_row" and row.name != "softmax" and rules.get("authored_vpu_family") == row.name:
+    if row is not None and row.plan == "staged_row" and rules.get("authored_vpu_family") == row.name:
         rms = row.name == "rms_norm"
         names = ("weight", "eps") if rms else ("weight", "bias", "eps", "cudnn_enable")
         _signature(args, kwargs, 2, 2 + len(names), names)

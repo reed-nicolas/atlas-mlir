@@ -95,7 +95,7 @@ class EvaluationResult:
     ordinary_framework_kernels_called: bool = False
 
 
-def _unsupported(node, target_rules=None):
+def _unsupported(node, target_rules):
     op, target = node.get("op"), str(node.get("target", ""))
     if op == "placeholder":
         if node.get("input_kind") not in {"USER_INPUT", "PARAMETER", "BUFFER", "CONSTANT_TENSOR"}:
