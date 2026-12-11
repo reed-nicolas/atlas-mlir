@@ -431,16 +431,37 @@ def _standalone_operand(argument, producers, values, row):
     return results[0]["id"] if len(results) == 1 else ref
 
 
-def _check_standalone_source(node, args, producers, values, row):
+def _vpu_result_shape(node, *, staged):
+    kind = "staged" if staged else "standalone"
     results = node["results"]
-    if (len(results) != 1 or node.get("result_container")
+    expected_results = 3 if staged and node["target"] == "aten.native_layer_norm.default" else 1
+    if (len(results) != expected_results or node.get("result_container")
             or _dtype(results[0]["dtype"]) != "bf16"
             or results[0].get("device") not in (None, "cpu")):
-        raise ValueError("standalone VPU row requires one CPU BF16 source result")
+        raise ValueError(f"{kind} VPU row requires one CPU BF16 source result")
     shape = tuple(results[0]["shape"])
     if any(type(size) is not int or size <= 0 for size in shape):
-        raise ValueError("standalone VPU row requires static positive tensor extents")
+        raise ValueError(f"{kind} VPU row requires static positive tensor extents")
 
+    return shape
+
+
+def check_staged_source(node, data_shape, operand_dtypes):
+    """Require BF16 source tensor boundaries before staging a reduction."""
+    shape = _vpu_result_shape(node, staged=True)
+    if data_shape != shape:
+        raise ValueError("staged VPU row requires source data with the BF16 result's shape")
+    if any(_dtype(dtype) != "bf16" for dtype in operand_dtypes):
+        raise ValueError("staged VPU operands must have BF16 source dtype")
+
+
+def _check_vpu_source(node, args, kwargs, producers, values, row):
+    if row.plan == "staged_row":
+        data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
+        check_staged_source(node, data_shape, (value.dtype for value in _tensors((args, kwargs))))
+        return
+
+    shape = _vpu_result_shape(node, staged=False)
     count = len(row.inputs)
     source_args, kwargs = node.get("args", ()), node.get("kwargs", {})
     _arity(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
@@ -471,14 +492,14 @@ def _claimed_device_row(node, target_rules, target):
     return None
 
 
-def _device_site_rules(node, target_rules, args, producers, values):
-    """Check standalone operands before selecting device arithmetic."""
+def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=None):
+    """Check authored VPU source types before selecting device arithmetic."""
     target = node.get("target") or ""
     row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
     if row is None:
         return None
-    if row.lowered:
-        _check_standalone_source(node, args, producers, values, row)
+    if row.lowered or row.plan == "staged_row":
+        _check_vpu_source(node, args, kwargs, producers, values, row)
     return {**target_rules, "execution": "device", "authored_vpu_family": row.name, "source_family": row.name}
 
 
@@ -775,7 +796,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
             else:
                 args = _resolve(node.get("args", []), env, owners)
                 kwargs = _resolve(node.get("kwargs", {}), env, owners)
-                placed = _device_site_rules(node, target_rules, args, producers, env)
+                placed = _device_site_rules(node, target_rules, args, producers, env, kwargs=kwargs)
                 writes = _writes(node.get("target"))
                 if (op == "call_function" and not writes and not _unrepeatable(node.get("target"))
                         and all(owners.get(ref, ref) in input_free

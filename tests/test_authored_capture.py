@@ -9,9 +9,10 @@ from pathlib import Path
 import pytest
 import torch
 from atlas_m2m_adapter.adapter import _authored_operand_source
-from atlas_mlir_native.authored_capture import _host_orders, capture_authored
+from atlas_mlir_native.authored_capture import _host_orders, _norm_literals, _staged_source_sites, capture_authored
 from atlas_mlir_native.mixed import compile_mixed
-from atlas_mlir_native.mixed_authored import AuthoredSource
+from atlas_mlir_native.mixed_authored import AuthoredSource, staged_match
+from atlas_mlir_native.model_import import decompositions
 from atlas_mlir_native.reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
     digest, export_capture_rules,
@@ -26,6 +27,57 @@ from m2m.ir.text import parse_module
 from xdsl.dialects.arith import AddfOp, ConstantOp, MulfOp, SubfOp
 from xdsl.dialects.builtin import FloatAttr, ModuleOp, StringAttr, f32
 from xdsl.dialects.tensor import ExtractOp
+
+
+def test_power_literal_qualifies_only_bf16_rows():
+    class Powers(torch.nn.Module):
+        def forward(self, wide, narrow):
+            return wide.pow(2), narrow.pow(2)
+
+    result = convert(Powers(), (torch.ones(16), torch.ones(16, dtype=torch.bfloat16)),
+                     decompositions=decompositions())
+    result.module.verify()
+    marked, = (op for op in result.module.walk() if "m2m.literal.exponent" in op.attributes)
+    assert str(marked.results[0].type.element_type) == "bf16"
+    assert marked.attributes["m2m.literal.exponent"] == StringAttr("2")
+
+
+@pytest.mark.parametrize("precision", [None, "chip_bf16"])
+@pytest.mark.parametrize("source_dtype, result_dtype", [
+    (torch.float32, torch.float32), (torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.float32), (torch.bfloat16, torch.bfloat16),
+])
+def test_staged_softmax_requires_bf16_boundaries(tmp_path, precision, source_dtype, result_dtype):
+    class Softmax(torch.nn.Module):
+        def forward(self, x):
+            return x.softmax(-1) if source_dtype == result_dtype else x.softmax(-1, dtype=result_dtype)
+
+    inputs = (torch.ones((2, 4, 16), dtype=source_dtype),)
+    path = tmp_path / "softmax.pt2"
+    torch.export.save(torch.export.export(Softmax(), inputs), path)
+    saved = torch.export.load(path)
+    sites = _staged_source_sites(saved)
+    module = convert(saved, inputs, decompositions=decompositions(precision)).module
+    module.verify()
+    admitted = [match[0].name for op in module.walk() if (match := staged_match(op, precision, {}, sites))]
+    assert admitted == (["softmax"] if precision and source_dtype == result_dtype == torch.bfloat16 else [])
+
+
+def test_staged_rmsnorm_admits_bf16_boundaries_with_f32_intermediates():
+    class RMSNorm(torch.nn.Module):
+        def forward(self, x, weight):
+            return torch.nn.functional.rms_norm(x, (16,), weight, 1e-5)
+
+    inputs = (torch.ones((2, 4, 16), dtype=torch.bfloat16), torch.ones(16, dtype=torch.bfloat16))
+    saved = torch.export.export(RMSNorm(), inputs)
+    precision = "chip_bf16"
+    module = convert(saved, inputs, decompositions=decompositions(precision)).module
+    module.verify()
+    literals = _norm_literals(saved)
+    sites = _staged_source_sites(saved)
+    row, members, _, _, _ = next(match for op in module.walk() if (match := staged_match(op, precision, literals, sites)))
+    assert row.name == "rms_norm"
+    assert any(getattr(typ, "element_type", None) == f32 for op in members for typ in op.result_types)
 
 
 def test_bind_host_orders_from_captured_lowerings(monkeypatch, tmp_path):

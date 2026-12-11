@@ -4,7 +4,7 @@ import json
 from math import prod
 
 from xdsl.dialects.arith import ConstantOp
-from xdsl.dialects.builtin import FloatAttr, TensorType
+from xdsl.dialects.builtin import FloatAttr, TensorType, bf16
 from xdsl.ir import Block, BlockArgument
 
 from .authored_quantize import plan_for
@@ -159,19 +159,23 @@ def _staged_bounds(row, members, root, literal):
     return row, args, templates, prod(suffix), 1
 
 
-def staged_match(op, precision, literals):
-    from .authored_capture import _matches_computation
+def staged_match(op, precision, literals, source_sites):
+    from .authored_capture import _external_tensors, _matches_computation
 
     if precision != "chip_bf16":
         return None
     site = op.attributes.get("prov.original_sites")
     if site is None or len(site) != 1 or len(op.results) != 1:
         return None
-    literal = literals.get(site.data[0].data)
+    result_type = op.results[0].type
+    if not isinstance(result_type, TensorType) or result_type.element_type != bf16:
+        return None
+    name = site.data[0].data
+    literal = literals.get(name)
     fused_rms = literal and literal["target"] == "aten.rms_norm.default"
     target = literal["target"] if fused_rms else _at(op, "prov.aten")
     row = source_family(target)
-    if row is None or row.plan != "staged_row":
+    if row is None or row.plan != "staged_row" or source_sites.get(name) != row.name:
         return None
     if op.next_op is not None and op.next_op.attributes.get("prov.original_sites") == site:
         return None
@@ -186,17 +190,15 @@ def staged_match(op, precision, literals):
     if any(use.operation not in internal for member in members[:-1]
            for result in member.results for use in result.uses):
         return None
-    root = list(dict.fromkeys(value for member in members for nested in member.walk()
-                              for value in nested.operands if isinstance(value.type, TensorType)
-                              and value.owner not in internal))
-    if not root or any(str(value.type.element_type) not in {"bf16", "f32"} for value in root):
+    root = list(_external_tensors(members))
+    if not root or any(value.type.element_type != bf16 for value in root):
         return None
     bounds = _staged_bounds(row, members, root, literal)
     if bounds is None:
         return None
     row, args, templates, width, stride = bounds
     for template in templates:
-        if (template is not None and template[1].type == op.results[0].type
+        if (template is not None and template[1].type == result_type
                 and _matches_computation(members, template[0], root, args)):
             return row, members, root, width, stride
     return None
@@ -241,6 +243,7 @@ class AuthoredSource(TypedSource):
     def __init__(self, path, *, arguments, values, receipt):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
+        self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
         self.staged = {}
         super().__init__(path, arguments=arguments, values=values)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
@@ -282,7 +285,7 @@ class AuthoredSource(TypedSource):
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
 
     def covers(self, op):
-        if (match := staged_match(op, self.reduction_precision, self.norm_literals)) is not None:
+        if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
             self.staged[op] = match
             return match[1][:-1]
         return super().covers(op)

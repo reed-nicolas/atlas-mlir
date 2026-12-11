@@ -126,6 +126,33 @@ def test_device_sites_take_their_row_and_check_its_source(penguin_rules):
         evaluator.evaluate([{"id": "x", "op": "placeholder"}], {}, {}, sites)
 
 
+@pytest.mark.parametrize("source_dtype, result_dtype, reason", [
+    ("f32", "f32", "BF16 source result"),
+    ("bf16", "f32", "BF16 source result"),
+    ("f32", "bf16", "BF16 source dtype"),
+])
+def test_staged_softmax_claim_refuses_non_bf16_boundaries(monkeypatch, source_dtype, result_dtype, reason):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    shape = (2, 4, 16)
+    dtype = np.uint16 if source_dtype == "bf16" else np.uint32
+    nodes = [
+        {"id": "x", "op": "placeholder", "input_kind": "USER_INPUT"},
+        {"id": "softmax", "op": "call_function", "target": "aten.softmax.int",
+         "args": [{"node_id": "x"}, -1],
+         "results": [{"id": "value:softmax", "dtype": result_dtype, "shape": shape}]},
+        {"id": "out", "op": "output", "args": [{"value_id": "value:softmax"}]},
+    ]
+
+    def unexpected_call(*args):
+        pytest.fail("a staged claim reached device arithmetic")
+
+    monkeypatch.setattr(placed, "call", unexpected_call)
+    with pytest.raises(evaluator.EvaluationError, match=reason):
+        evaluator.evaluate(nodes, {}, {"x": Tensor(np.zeros(shape, dtype), source_dtype)},
+                           {"execution": "host", "device_source_sites": {"softmax": "softmax"}})
+
+
 @pytest.mark.parametrize(("name", "producer_target", "literals", "kwargs", "word", "expected"), [
     ("gelu_none", None, (), {}, 0x3f80, 0x3f57),
     ("pow3", None, (3,), {}, 0x4000, 0x4100),
