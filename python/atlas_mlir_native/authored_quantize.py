@@ -2,12 +2,11 @@ from dataclasses import dataclass, replace
 import json
 from math import prod
 from pathlib import Path
-import subprocess
 
 from . import dynamic_body, vpu_image
 from .families import family
 from .limits import functional_instruction_limit
-from .restoration_budget import instruction_bound
+from .device_image import prove_instruction_budget
 from .virtual_quantizer import FP8, SLOT, STATE, Builder
 
 
@@ -143,13 +142,7 @@ def compile_image(plan, design, geometry, binaries, out):
     else:
         source = virtual_program(plan)
     image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
-    opt, emit = (Path(binaries).resolve() / name for name in ("atlas-opt", "atlas-emit"))
-    subprocess.run([opt, "--verify-atlas-timing", "machine.mlir", "-o", "/dev/null"], cwd=out, check=True)
-    physical = json.loads(subprocess.check_output([emit, "--program-json", "machine.mlir"], cwd=out, text=True))
-    bound = instruction_bound(source, (out / "machine.mlir").read_text(), physical)
-    (out / "instruction_bound.json").write_text(json.dumps(bound, indent=2) + "\n")
-    if not bound["admitted"]:
-        raise ValueError("quantizer exceeds its functional instruction budget")
+    prove_instruction_budget(out, binaries)
     inputs, outputs = plan.ports()
     (out / "quantizer.json").write_text(json.dumps(dict(inputs=inputs, outputs=outputs, elements=plan.elements,
                                                       exponent=plan.exponent, groups=plan.groups, axes=plan.axes,

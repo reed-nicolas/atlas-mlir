@@ -32,7 +32,7 @@ def partition(commands, returns):
     return assemble_regions(commands, returns)
 
 
-def _source(source, output, *, build, manifest):
+def _source(source, output, *, build, manifest, design=None):
     if manifest["format"] in {"linalg", "bundle", "authored_bundle"}:
         from .mixed_linalg import LinalgSource, lower
         authored = manifest["format"] == "authored_bundle"
@@ -77,7 +77,15 @@ def _source(source, output, *, build, manifest):
         elif path.read_text() != text:
             raise ValueError("stored placement does not follow from the input MLIR and precision policy")
         if authored:
-            return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"])
+            from .authored_image_selection import ImageSelection
+            if design is None:
+                from atlas_mlir.deploy_authored import deployment_design
+                design = deployment_design(None)
+            if design.sha256 != manifest["design_sha256"]:
+                raise ValueError("selected design differs from linked authored placement")
+            selection = ImageSelection(design, manifest.get("onchip", False))
+            return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
+                                  image_selection=selection)
         return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)
@@ -91,7 +99,7 @@ def _describe(adapter):
 
 
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None, program=None,
-                  authored=False):
+                  authored=False, onchip=False):
     """Write a reusable mixed program. Floating source matmuls require explicit precision authorization."""
     from .tile_abi import MAPPING
     from merlin.oot.repository.quantization import QuantizationProvider
@@ -122,12 +130,14 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
     if bundle:
         manifest["bundle_program"] = program
     if authored:
+        if onchip:
+            manifest["onchip"] = True
         manifest["source_binding_sha256"] = digest(source.parent / "source.json")
     # Publish a complete linked program only after successful validation and lowering.
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".mixed-compile-") as work:
         stage = Path(work) / "published"
         stage.mkdir()
-        adapter = _source(source, stage, build=True, manifest=manifest)
+        adapter = _source(source, stage, build=True, manifest=manifest, design=design)
         source_file = source if linalg else bundle_path if bundle else source / "model.pt2"
         manifest["source_sha256"] = digest(source_file)
         manifest["mlir_sha256"] = adapter.mlir_sha256
@@ -163,7 +173,7 @@ class MixedProgram:
         return adapter.finish(frame), evidence
 
 
-def load_mixed(source, output):
+def load_mixed(source, output, *, design=None):
     source, output = Path(source), Path(output)
     path = output / "program.json"
     manifest = json.loads(path.read_text())
@@ -175,7 +185,7 @@ def load_mixed(source, output):
                    else source / ("bundle.json" if manifest["format"] in {"bundle", "authored_bundle"} else "model.pt2"))
     if digest(source_file) != manifest["source_sha256"]:
         raise ValueError("mixed program source digest changed")
-    adapter = _source(source, output, build=False, manifest=manifest)
+    adapter = _source(source, output, build=False, manifest=manifest, design=design)
     if adapter.mlir_sha256 != manifest["mlir_sha256"] or any(
             manifest[key] != value for key, value in _describe(adapter).items()):
         raise ValueError("mixed program differs from the linked source or SSA placement")

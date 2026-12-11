@@ -56,9 +56,9 @@ class AuthoredStages:
         source, bundle, out = arguments
         mixed = out / 'compiled' / 'mixed'
         compile_mixed(bundle, mixed, design=self.design, program='forward', authored=True,
-                      policy_sha=source.metadata['policy_sha256'])
+                      policy_sha=source.metadata['policy_sha256'], onchip=self.jtag)
         settings = board_settings('onchip' if self.jtag else 'ddr', f2_pmu=self.f2_pmu)
-        publish_application(load_mixed(bundle, mixed), self.design, out / 'compiled' / 'application',
+        publish_application(load_mixed(bundle, mixed, design=self.design), self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
                             runtime=data_root() / 'runtime', onchip=self.jtag,
                             target_memory=deploy_memory(self.profile) if self.f2_pmu else None)

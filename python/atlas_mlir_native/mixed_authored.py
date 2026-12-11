@@ -379,7 +379,8 @@ class TypedSource(LinalgSource):
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
-    def __init__(self, path, *, arguments, values, receipt):
+    def __init__(self, path, *, arguments, values, receipt, image_selection=None):
+        self.image_selection = image_selection
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
@@ -434,13 +435,29 @@ class AuthoredSource(TypedSource):
                 for index, value in enumerate(results):
                     producers[(site.data, index)] = value
 
+    def _allows_qk_scale(self, producer):
+        from .authored_application import _attention_contract, _qk_scale_phase
+
+        selection = self.image_selection
+        return selection is not None and selection.allows(
+            ("qk_scale", _attention_contract(producer)), _qk_scale_phase, self, producer, onchip=selection.onchip)
+
+    def _allows_fp32(self, match, op):
+        from atlas_mlir.toolchain import bin_dir
+        from .authored_application import _fp32_phase
+
+        selection = self.image_selection
+        return selection is not None and selection.allows(
+            (match, op.results[0].type, tuple(value.type for value in op.operands)),
+            _fp32_phase, bin_dir(), match, op)
+
     def covers(self, op):
-        if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None:
+        if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None and self._allows_qk_scale(match[0]):
             self.qk_scales[op] = match[0]
             return match
-        if (match := _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)) is not None:
+        if (match := _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)) is not None and self._allows_fp32(match, op):
             self.fp32_binaries[op] = match
-            return (op.outputs[0].owner,)
+            return (op.outputs[0].owner, *self.fp32_split_sites.get(op, ()))
         match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
         if match is not None:
             self.staged[op] = match

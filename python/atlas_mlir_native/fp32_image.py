@@ -1,6 +1,7 @@
 """IEEE FP32 pointwise images using Atlas scalar integer instructions."""
 
 from . import vpu_image
+from .device_image import prove_instruction_budget
 from .float_virtual import Builder, S
 
 SIGN = 0x80000000
@@ -201,3 +202,4 @@ def compile_image(row, geometry, tiles, widths, design, binaries, out):
     source = virtual_program(row, geometry, tiles, widths, inputs, outputs)
     image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
     return image, (inputs, outputs)
+    prove_instruction_budget(out, binaries)

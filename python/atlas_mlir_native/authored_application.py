@@ -19,10 +19,12 @@ from merlin.runtime.native import rename_phase
 from merlin.runtime.static import static_driver
 from xdsl.dialects.math import FmaOp
 
-from atlas_mlir.toolchain import data_root
+from atlas_mlir.toolchain import bin_dir, data_root
 
+from .authored_image_selection import SelectedTiles
 from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
+from .device_image import prove_instruction_budget
 from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
@@ -155,18 +157,24 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0):
     return (inputs, outputs[0]), residency
 
 
+def _has_image(tiles, key):
+    return tiles.restore(key) if isinstance(tiles, SelectedTiles) else key in tiles
+
+
 def _tiles(design, geometry, k, out, tiles, *, onchip, bias, first_masks, score_scale=False):
     from .model_executor import _compile
 
     def image(panels, seeded, readout, mask):
         key = panels, seeded, readout, mask
-        if key not in tiles:
+        if not _has_image(tiles, key):
             index = len(tiles)
             job = out / f"tile-{index}"
             _compile(design, geometry, panels, seeded, job, root=data_root(), onchip=onchip,
                      readout=readout, load_sides=mask)
             root = job / "compiled"
             abi = json.loads((root / "abi.json").read_text())
+            if readout == QK_SCALE.name:
+                prove_instruction_budget(root, bin_dir())
             raw = (root / "program.bin").read_bytes()
             ports, residency = _tile_ports(abi, geometry, panels, seeded, readout, mask)
             tiles[key] = index, raw, ports, False, residency
@@ -600,7 +608,7 @@ def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry):
     launches = -(-needed // max_tiles)
     width = -(-needed // launches)
     key = row.name, width, widths
-    if key not in tiles:
+    if not _has_image(tiles, key):
         index = len(tiles)
         image, ports = fp32_image.compile_image(row, geometry, width, widths, design, binaries,
                                                  out / f"fp32-{index}")
@@ -933,6 +941,10 @@ def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entr
         masks.append(0)
     selected = _tiles(design, geometry, k, oot, tiles, onchip=onchip, bias=bias, first_masks=masks)
     launches = [images[0 if row else int(per_channel or col == 0) + bias_mask] if len(images) > 1
+def _qk_scale_phase(design, geometry, adapter, operation, oot, tiles, entry, *, onchip):
+    return _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry, score_scale=True)
+
+
                 else next(iter(images.values()))
                 for col in range(0, n, geometry.tile_n) for row in range(0, m, geometry.tile_m)
                 for _, images in selected]
@@ -972,7 +984,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     inputs = (*adapter.inputs, *adapter.constants)
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
-    phases, entries, sources, members, tiles, sequences = [], [], [], {}, {}, []
+    phases, entries, sources, members, sequences = [], [], [], {}, []
+    tiles = SelectedTiles(adapter.image_selection)
     host_temporaries = {}
     calls = [dict(placement="accelerator" if step.target == "device" else "host",
                   context_index=i, launches_per_invocation=0) for i, step in enumerate(mixed.graph.steps)]
@@ -1020,8 +1033,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             producer = adapter.qk_scales[ops[0]]
             if reads != list(producer.operands):
                 raise ValueError("QK score scale differs from its contraction's operand order")
-            source, launches = _attention_phase(
-                design, geometry, adapter, producer, out.parent / "oot", tiles, onchip, entry, score_scale=True)
+            source, launches = _qk_scale_phase(
+                design, geometry, adapter, producer, out.parent / "oot", tiles, entry, onchip=onchip)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
