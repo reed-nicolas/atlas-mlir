@@ -27,7 +27,7 @@ from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import FP32_MUL_ONE, QK_SCALE, bind_vpu_literal, family, vpu_family
+from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
@@ -35,7 +35,7 @@ from .mixed_authored import _literals, vpu_match, vpu_operand_maps
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import QConv2DOp, QuantizeActOp
 from .static_quantize import emit_pack
-from . import authored_quantize, exact_float_application, exact_float_device, fp32_image, vpu_image
+from . import authored_quantize, dense_alias, exact_float_application, exact_float_device, fp32_image, vpu_image
 
 
 def _native_object_flags(triple, ops):
@@ -1365,6 +1365,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, sequences = [], [], [], {}, []
+    aliases = {}
     host_temporaries = {}
     calls = [dict(placement="accelerator" if step.target == "device" else "host",
                   context_index=i, launches_per_invocation=0) for i, step in enumerate(mixed.graph.steps)]
@@ -1376,7 +1377,15 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         writes = [adapter.slots[key] for key in step.outputs]
         implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
         row = family(implementation) or vpu_family(implementation)
-        if step.target == "host" and row is not None and row.name in _HOST_BUILDERS:
+        if implementation == dense_alias.IMPLEMENTATION:
+            op, = ops
+            if reads != [adapter.dense_aliases[op]] or writes != list(op.results):
+                raise ValueError("same-order view differs from its bound source and result")
+            aliases[step.outputs[0]] = step.inputs[0]
+            site, = op.attributes["prov.original_sites"]
+            calls[index].update(elided_sites=[site.data], source_buffer=step.inputs[0])
+            entries.append((entry, None))
+        elif step.target == "host" and row is not None and row.name in _HOST_BUILDERS:
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
             entries.append((entry, None))
         elif step.target == "device" and len(ops) == 1 and ops[0] in getattr(adapter, "gathers", {}):
@@ -1463,7 +1472,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                     if site.data not in calls[index]["source_families"]})
             else:
                 calls[index]["source_sites"] = [site.data for site in producer.attributes["prov.original_sites"]]
-                if row is not FP32_MUL_ONE:
+                if len(row.inputs) > 1:
                     calls[index]["source_operand_maps"] = match[1]
                 if producer in adapter.fp32_split_sites:
                     calls[index]["elided_sites"] = sorted({
@@ -1530,7 +1539,8 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         sequences.append(launches)
     if not tiles:
         raise ValueError("the authored deployment needs an Atlas device contraction")
-    driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
+    graph, returns, entries = dense_alias.bind_driver(mixed.graph, adapter.returns, inputs, types, entries, aliases)
+    driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
                            host_temporaries=host_temporaries)
     placement, plans, workspace, params, offsets = _layout(
         adapter, types, tiles, sequences=sequences, clock=clock, workspace_bytes=driver.workspace_bytes, calls=calls)
