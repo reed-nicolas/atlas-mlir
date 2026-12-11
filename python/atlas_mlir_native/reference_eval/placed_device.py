@@ -565,6 +565,10 @@ def call(target, args, kwargs, rules):
     routes = rules.get("selected_routes", [])
     selected_family = rules.get("source_family")
     row = source_family(target, selected_family)
+    if row is not None and row.cast and selected_family is not None:
+        from .evaluator import _convert
+        device._rules(rules, contraction=False)
+        return _convert(args[0], row.cast[1], cast_policy=row.cast[2])
     if row is not None and row.name == "softmax" and selected_family is not None:
         modifier = "half_to_float" if target == "aten._softmax.default" else "dtype"
         _signature(args, kwargs, 2, 3, (modifier,))
