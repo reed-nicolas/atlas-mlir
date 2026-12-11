@@ -41,11 +41,12 @@ class Family:
     axes: str = ""
     layout: str = ""
     params: tuple = ()
+    fp32_binary: str = ""
     inputs: tuple = field(init=False, default=())
 
     @property
     def checks_source(self):
-        return bool(self.lowered or self.plan == "staged_row" or self.name == "qk_scale")
+        return bool(self.lowered or self.fp32_binary or self.plan == "staged_row" or self.name == "qk_scale")
 
     def __post_init__(self):
         if self.cast:
@@ -54,6 +55,8 @@ class Family:
             object.__setattr__(self, "inputs", ("x",))
         elif self.sequence or self.plan or self.params or self.axes or self.layout:
             object.__setattr__(self, "inputs", check_sequence(self))
+        if self.fp32_binary:
+            object.__setattr__(self, "inputs", ("x", "w"))
         if self.lowered and not self.cast and bool(self.bound) == bool(self.arithmetic_sha256):
             raise ValueError(f"{self.name}: expected either a host bound or a full-word digest")
         if self.arithmetic_sha256 and (self.inputs != ("x",) or self.plan):
@@ -83,6 +86,15 @@ def standalone_operand_maps(row, shape, operands):
     identity = tuple(range(rank))
     if all(operand == shape for operand in operands):
         return (identity,) * len(operands)
+    if row.fp32_binary:
+        if any(len(operand) > rank or not all(size in (1, shape[axis]) for axis, size in
+               enumerate(operand, start=rank - len(operand))) for operand in operands):
+            return None
+        if any(max(operand[axis - rank] if len(operand) >= rank - axis else 1 for operand in operands)
+               != shape[axis] for axis in identity):
+            return None
+        return tuple(tuple(None if size != shape[axis] else axis for axis, size in
+                           enumerate(operand, start=rank - len(operand))) for operand in operands)
     if not row.standalone_broadcast or operands.count(shape) != 1:
         return None
     side, = (operand for operand in operands if operand != shape)
@@ -263,6 +275,8 @@ QUANTIZE_REDUCTIONS = (
 )
 
 QUANTIZE_ROW = Family("quantize_act", sequence=QUANTIZE_REDUCTIONS, plan="tile", axes="last2", layout="flat")
+FP32_ADD = Family("fp32_add", source="aten.add.Tensor", fp32_binary="add",
+                  kwargs=(("alpha", 1, 1),))
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
 FAMILIES = (
@@ -292,6 +306,7 @@ FAMILIES = (
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
            standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     QK_SCALE,
+    FP32_ADD,
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip

@@ -26,10 +26,10 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
-from .families import QK_SCALE, bf16_literal_word, source_family
+from .families import QK_SCALE, bf16_literal_word, source_families, source_family
 from .mixed import digest
 from .model_import import decompositions
-from .reference_eval.evaluator import check_qk_scale_source, check_staged_source
+from .reference_eval.evaluator import check_fp32_binary_source, check_qk_scale_source, check_staged_source
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
@@ -349,6 +349,33 @@ def _vpu_literals(saved):
     return literals
 
 
+def _fp32_binary_sites(saved):
+    from torch import Tensor, float32
+    from torch.fx import Node
+
+    sites = {}
+    for node in saved.graph.nodes:
+        if node.op != "call_function" or len(node.args) != 2 or not all(isinstance(arg, Node) for arg in node.args):
+            continue
+        row = next((row for row in source_families(str(node.target)) if row.fp32_binary), None)
+        if row is None:
+            continue
+        result = node.meta.get("val")
+        inputs = [arg.meta.get("val") for arg in node.args]
+        if (not all(isinstance(value, Tensor) and value.device.type == "cpu" for value in (result, *inputs))
+                or any(any(type(size) is not int for size in value.shape) for value in (result, *inputs))):
+            continue
+        source = dict(target=str(node.target), kwargs=dict(node.kwargs), results=[
+            dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
+        try:
+            maps = check_fp32_binary_source(row, source, [(str(value.dtype), tuple(value.shape)) for value in inputs])
+        except ValueError:
+            continue
+        sites[node.name] = dict(family=row.name, maps=maps, operands=[arg.name for arg in node.args],
+                                types=["f32" if value.dtype == float32 else "bf16" for value in inputs])
+    return sites
+
+
 def _qk_scale_sites(saved):
     from torch import Tensor
     from torch.fx import Node
@@ -443,6 +470,10 @@ def capture_authored(source, output):
     source_results = sorted({(value["node_id"], value["result_index"])
                              for call in calls for value in call["operands"]
                              if value["input_index"] is None and value["node_id"] not in native_sites})
+    if binaries := _fp32_binary_sites(saved):
+        receipt["atlas"]["fp32_binary_sites"] = binaries
+        source_results = sorted(set(source_results) | {
+            (name, 0) for entry in binaries.values() for name in entry["operands"] if name not in native_sites})
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):

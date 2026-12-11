@@ -31,6 +31,15 @@ Authored casts use the imported ATen operation with a parallel identity map, one
 
 ## Numerics
 
+Authored FP32 addition lowers to scalar integer instructions. Capture binds both saved tensor operands
+and the static broadcast maps. Placement requires the same operands and an ordinary parallel add, with
+only the importer's exact BF16 promotion allowed when one operand is BF16. The image widens such a
+word by shifting it left 16 bits, aligns the operands with guard, round and sticky bits, and rounds once
+to nearest, ties to even. Signed zero, subnormals and finite overflow follow FP32 arithmetic. NaN
+operands and opposite infinities set the device status and the caller refuses the result. The terminal
+QK image retains its BF16 transport, while the separate add handles general FP32 results and projected
+mask loads.
+
 Authored activation quantize places BF16 inputs with `ref` arithmetic and `uint8` codes on Atlas for static tensor and dynamic head scales. A dynamic launch carries at most 256 whole heads and must pass the functional instruction proof (1,000,000 instructions by default). A head that cannot fit one launch and dynamic tensor scales use the host packer. The DMA declaration counts both BF16 sweeps for a multi-tile head and publishes the additional read cost for each exceptional head.
 
 Each admitted device route declares its arithmetic, and admission refuses inputs outside the declared domain. Authored MXU1 contractions keep the ascending K32 order and the BF16 readout after each K32 step. The final image multiplies the raw readout by the BF16 power-of-two scale and applies any intrinsic bias with truncating BF16 add. QK and PV widen the scaled BF16 words to F32. The first image that needs a scale or bias slice DMA-loads its 32 BF16 channels from the declared device window and broadcasts the words into a program VMEM slot. Terminal images for the slice's row tiles reuse the slot. The [numerical contract](fp8-numerical-contract.md#authored-deployment-readout) defines the admitted exponents and results. The [K32 domain proof](already-quantized-k32-domain.md) bounds every intermediate readout, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.

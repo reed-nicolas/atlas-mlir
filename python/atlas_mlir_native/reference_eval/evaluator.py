@@ -481,6 +481,25 @@ def check_staged_source(node, data_shape, operand_dtypes):
         raise ValueError("staged VPU operands must have BF16 source dtype")
 
 
+def check_fp32_binary_source(row, node, operands):
+    """Validate the saved, static FP32 boundary for a scalar-lowered binary row."""
+    from ..families import standalone_operand_maps
+
+    shape = _vpu_result_shape(node, dtype="f32")
+    kwargs = node.get("kwargs", {})
+    if (node["target"] != row.source or len(operands) != 2 or not all(operands)
+            or any(_dtype(dtype) not in ("f32", "bf16") for dtype, _ in operands)
+            or not any(_dtype(dtype) == "f32" for dtype, _ in operands)
+            or kwargs.keys() - {name for name, _, _ in row.kwargs}
+            or any(type(kwargs.get(name, default)) not in (int, float) or kwargs.get(name, default) != required
+                   for name, required, default in row.kwargs)):
+        raise ValueError("FP32 binary row requires FP32 arithmetic, float tensor operands and the declared source modifiers")
+    maps = standalone_operand_maps(row, shape, tuple(dims for _, dims in operands))
+    if maps is None:
+        raise ValueError("FP32 binary row requires static compatible operand maps")
+    return maps
+
+
 def check_qk_scale_source(node, operand, literal, producer_target):
     """Check the saved source boundary and the exact FP32 scalar opmath."""
     from ..families import QK_SCALE
@@ -575,7 +594,7 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values):
     operand_maps = target_rules.get("device_source_operand_maps", {})
     literals = target_rules.get("device_source_literals", {})
     claimed_sites = [site for site in _sites(node) if site in operand_maps or site in literals]
-    if claimed_sites and (not row.lowered or len(claimed_sites) != 1):
+    if claimed_sites and (not (row.lowered or row.fp32_binary) or len(claimed_sites) != 1):
         raise ValueError("operand claim requires one standalone VPU source result")
     if row.lowered or row.plan == "staged_row":
         claims = {}
@@ -586,6 +605,17 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values):
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.fp32_binary:
+        maps = check_fp32_binary_source(
+            row, node, tuple((value.dtype, value.raw.shape) if isinstance(value, Tensor) else None for value in args))
+        declared = operand_maps.get(claimed_sites[0]) if claimed_sites else None
+        identity = tuple(range(len(node["results"][0]["shape"])))
+        if (any(site in literals for site in claimed_sites)
+                or (declared is None and maps != (identity, identity))
+                or (declared is not None and (declared != [list(axes) for axes in maps]
+                                              or any(type(axis) is not int for axes in declared
+                                                     for axis in axes if axis is not None)))):
+            raise ValueError("FP32 binary row operand claim differs from the saved source")
     elif row.name == "qk_scale":
         _arity(args, kwargs, 2)
         source = args[0]

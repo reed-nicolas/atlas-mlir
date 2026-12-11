@@ -42,7 +42,7 @@ def vpu_operand_maps(row, op):
                                    tuple(value.type.get_shape() for value in op.inputs))
 
 
-def _stage(op, body, site, shape, operand_maps):
+def _stage(op, body, site, shape, operand_maps, *, direct_binary=True):
     """Check one parallel generic with the admitted operand maps and a fresh output."""
     if (op.name != "linalg.generic" or len(op.outputs) != 1 or len(op.results) != 1
             or not isinstance(op.results[0].type, TensorType)):
@@ -51,7 +51,7 @@ def _stage(op, body, site, shape, operand_maps):
     ops = tuple(block.ops)
     if tuple(inner.name for inner in ops) != body:
         return False
-    if len(op.inputs) == 2:
+    if direct_binary and len(op.inputs) == 2:
         if len(ops) != 2:
             return False
         compute, terminator = ops
@@ -159,6 +159,48 @@ def vpu_match(op, literal=None):
 def vpu_row(op):
     match = vpu_match(op)
     return match and match[0]
+
+
+def _fp32_binary_match(op, sites, producers):
+    if (op.name != "linalg.generic" or op.library_call is not None
+            or len(op.inputs) != 2 or len(set(op.inputs)) != 2 or len(op.results) != 1):
+        return None
+    site = op.attributes.get("prov.original_sites", ())
+    if len(site) != 1 or (binding := sites.get(site.data[0].data)) is None:
+        return None
+    result = op.results[0].type
+    if (not isinstance(result, TensorType) or result.element_type != f32
+            or any(not isinstance(value.type, TensorType) or value.type.element_type not in (f32, bf16)
+                   or value.type.encoding != result.encoding for value in op.inputs)
+            or any(value is not producers.get((name, 0))
+                   for value, name in zip(op.inputs, binding["operands"], strict=True))):
+        return None
+    types = tuple(value.type.element_type for value in op.inputs)
+    if f32 not in types or list(map(str, types)) != binding["types"]:
+        return None
+    row = next((row for row in source_families(_at(op, "prov.aten"))
+                if row.fp32_binary and row.name == binding["family"]), None)
+    if row is None:
+        return None
+    shape = result.get_shape()
+    maps = vpu_operand_maps(row, op)
+    body = ("arith.extf",) * types.count(bf16) + (f"arith.{row.fp32_binary}f", "linalg.yield")
+    if (maps is None or [list(axes) for axes in maps] != binding["maps"]
+            or not _stage(op, body, site, shape, maps, direct_binary=False)):
+        return None
+    block = op.body.block
+    operands = list(block.args[:2])
+    *promotions, compute, terminator = block.ops
+    for cast, index in zip(promotions, (i for i, dtype in enumerate(types) if dtype == bf16), strict=True):
+        if tuple(cast.operands) != (operands[index],) or cast.results[0].type != f32:
+            return None
+        operands[index] = cast.results[0]
+    if (tuple(arg.type for arg in block.args) != (*types, f32)
+            or tuple(compute.operands) != tuple(operands) or compute.results[0].type != f32
+            or tuple(terminator.operands) != tuple(compute.results)
+            or compute.fastmath != FastMathFlagsAttr("none")):
+        return None
+    return row, maps
 
 
 def _qk_scale_match(op, source_sites):
@@ -345,23 +387,16 @@ class AuthoredSource(TypedSource):
         self.qk_scale_sites = receipt["atlas"].get("qk_scale_sites", {})
         self.staged = {}
         self.qk_scales = {}
+        self.fp32_binaries = {}
+        self.fp32_binary_sites = receipt["atlas"].get("fp32_binary_sites", {})
+        self.source_results = {}
         super().__init__(path, arguments=arguments, values=values)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [op for op in self.block.ops if family(op.name) is not None]
         if len(calls) != len(typed):
             raise ValueError("typed Atlas operation count differs from authenticated source")
-        producers = {}
-        block = self.block
-        for op, results in [(block.parent_op(), block.args),
-                            *((op, op.results) for op in self.nodes.values())]:
-            for binding in op.attributes.get("prov.source_results", ()):
-                fields = binding.data
-                key = (fields["site"].data, fields["index"].value.data)
-                position = fields["position"].value.data
-                if key in producers or not 0 <= position < len(results):
-                    raise ValueError("ambiguous or invalid imported source result")
-                producers[key] = results[position]
+        producers = self.source_results
         for op, call in zip(typed, calls, strict=True):
             if (f"{op.name}.default" != call["target"]
                     or op.attributes["m2m.schema"].data != call["schema"]
@@ -384,10 +419,28 @@ class AuthoredSource(TypedSource):
                         raise ValueError("Atlas operand differs from its authenticated producer result")
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
 
+    def bind_source(self, block):
+        producers = self.source_results
+        for op, results in [(block.parent_op(), block.args), *((op, op.results) for op in block.ops)]:
+            for binding in op.attributes.get("prov.source_results", ()):
+                fields = binding.data
+                key = (fields["site"].data, fields["index"].value.data)
+                position = fields["position"].value.data
+                if key in producers or not 0 <= position < len(results):
+                    raise ValueError("ambiguous or invalid imported source result")
+                producers[key] = results[position]
+            if family(op.name) is not None:
+                site, = op.attributes["prov.original_sites"]
+                for index, value in enumerate(results):
+                    producers[(site.data, index)] = value
+
     def covers(self, op):
         if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None:
             self.qk_scales[op] = match[0]
             return match
+        if (match := _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)) is not None:
+            self.fp32_binaries[op] = match
+            return (op.outputs[0].owner,)
         match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
         if match is not None:
             self.staged[op] = match
@@ -397,11 +450,15 @@ class AuthoredSource(TypedSource):
     def covered_inputs(self, op):
         if op in self.qk_scales:
             return self.qk_scales[op].operands
+        if op in self.fp32_binaries:
+            return op.inputs
         return self.staged[op][2] if op in self.staged else None
 
     def implementation(self, op, decls):
         if op in self.qk_scales:
             return vpu_implementation(QK_SCALE)
+        if op in self.fp32_binaries:
+            return vpu_implementation(self.fp32_binaries[op][0])
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def bind(self, region):

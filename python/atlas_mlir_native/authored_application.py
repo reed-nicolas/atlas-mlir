@@ -34,7 +34,7 @@ from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import QConv2DOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
-from . import authored_quantize, exact_float_application, exact_float_device, vpu_image
+from . import authored_quantize, exact_float_application, exact_float_device, fp32_image, vpu_image
 
 
 def _native_object_flags(triple, ops):
@@ -584,6 +584,78 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     return source, launches, tuple(map(sum, zip(*traffic)))
 
 
+def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry):
+    row, maps = match
+    shape = op.results[0].type.get_shape()
+    widths = tuple(4 if _dtype(value)[0] == "f32" else 2 for value in op.inputs)
+    count = prod(shape)
+    lanes = geometry.result_bytes // 4
+    needed = -(-count // lanes)
+    # Bounded scalar loops leave headroom under the unchanged instruction limit.
+    # Each physical slice has two input spans, a result span and a status word.
+    max_tiles = min(4, geometry.input_slots // 2, (geometry.output_slots - 1))
+    if max_tiles <= 0:
+        raise ValueError("FP32 row cannot fit the selected DMA windows")
+    launches = -(-needed // max_tiles)
+    width = -(-needed // launches)
+    key = row.name, width, widths
+    if key not in tiles:
+        index = len(tiles)
+        image, ports = fp32_image.compile_image(row, geometry, width, widths, design, binaries,
+                                                 out / f"fp32-{index}")
+        tiles[key] = index, image, ports, True, None
+    index, _, (inputs, outputs), _, _ = tiles[key]
+    capacity = width * lanes
+    pointers, copies = [], []
+    for position, (axes, size, port) in enumerate(zip(maps, widths, inputs, strict=True)):
+        dtype = f"uint{size * 8}_t"
+        pointers.append(f"  const {dtype} *operand_{position} = inputs[{position}];")
+        offset = " + ".join(
+            f"(flat / {prod(shape[axis + 1:])}u % {shape[axis]}u) * "
+            f"{prod(shape[later] for later in axes[index + 1:] if later is not None)}u"
+            for index, axis in enumerate(axes) if axis is not None
+        ) or "0"
+        if axes == tuple(range(len(shape))):
+            pack = f"      if (words) memcpy(staged, operand_{position} + base + first, words * {size}u);"
+        else:
+            pack = f"""      for (size_t i = 0; i < words; ++i) {{
+        const size_t flat = base + first + i;
+        staging.words{size}[i] = operand_{position}[{offset}];
+      }}"""
+        copies.append(f"""    for (size_t first = 0; first < {capacity}u; first += {lanes}u) {{
+      const size_t left = first >= live ? 0 : live - first;
+      const size_t words = left < {lanes}u ? left : {lanes}u;
+{pack}
+      memset(staged + words * {size}u, 0, ({lanes}u - words) * {size}u);
+      if (ctx->io.write(ctx->io.context, {port['address']}u + first * {size}u,
+                        staged, {lanes * size}u)) return -2;
+    }}""")
+    result, flag = outputs
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+{chr(10).join(pointers)}
+  uint32_t *result = outputs[0];
+  union {{ uint32_t words4[{lanes}]; uint16_t words2[{lanes}]; }} staging;
+  uint8_t *staged = (uint8_t *)&staging;
+  uint32_t flag;
+  for (size_t base = 0; base < {count}u; base += {capacity}u) {{
+    const size_t live = {count}u - base < {capacity}u ? {count}u - base : {capacity}u;
+{chr(10).join(copies)}
+    int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    if (ctx->io.read(ctx->io.context, {flag['address']}u, (uint8_t *)&flag, sizeof flag)) return -2;
+    if (flag) return -3;
+    if (ctx->io.read(ctx->io.context, {result['address']}u, (uint8_t *)(result + base), live * 4u)) return -2;
+  }}
+  return 0;
+}}
+"""
+    return source, [index] * launches, launches * sum(port["bytes"] for port in (*inputs, *outputs))
+
+
 def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype):
     inputs, outputs = ports
     parts = -(-width // vpu_image.TILE)
@@ -953,6 +1025,17 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
                                 fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
+            entries.append((entry, None))
+        elif step.target == "device" and row is not None and row.fp32_binary:
+            if reads != list(ops[0].inputs):
+                raise ValueError("FP32 binary phase differs from its source operand order")
+            match = adapter.fp32_binaries[ops[0]]
+            source, launches, dma_bytes = _fp32_phase(
+                design, geometry, binaries, match, ops[0], out.parent / "oot", tiles, entry)
+            sources.append(source)
+            calls[index].update(family=row.name, launches_per_invocation=len(launches),
+                                dma_bytes_per_invocation=dma_bytes, source_operand_maps=match[1],
+                                source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]])
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":
