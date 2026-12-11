@@ -8,7 +8,8 @@ admits it. `bound` is the largest (ulp, absolute) difference from the host route
 admits, and `declared` lists every `(input words, host word, device word)` whose bits differ at zero (a signed zero
 the ulp metric cannot see), which that test requires exactly. A placed row without a host bound carries the
 SHA-256 of its 65,536 result words (little-endian, in input word order). The compiler checks the emitted image
-against that digest before publication and the row admits every BF16 word.
+against that digest before publication and the row admits every BF16 word. The digests come from pinned penguin
+and agree with the pinned chip profile except for the trigonometric range reduction.
 """
 
 from dataclasses import dataclass, field
@@ -53,7 +54,7 @@ class Family:
 
 
 BINARY_KINDS = ("add", "sub", "mul", "min", "max")
-UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "sqrt")
+UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "log2", "sqrt")
 REDUCE_KINDS = ("row_sum", "row_min", "row_max", "col_sum", "col_min", "col_max")
 STEP_ARITY = {**dict.fromkeys(BINARY_KINDS + REDUCE_KINDS + ("quantize_exponent", "pack"), 2),
               **dict.fromkeys(UNARY_KINDS, 1)}
@@ -137,6 +138,7 @@ def check_sequence(row):
 
 
 ONE, HALF = 0x3F80, 0x3F00
+LN2 = 0x3F31
 EXP_FLOOR = 0xC300
 GELU_C1, GELU_C0 = 0x3D37, 0x3F4C
 GELU_STEPS = (
@@ -211,6 +213,21 @@ FAMILIES = (
     Family("exp", source="aten.exp.default", sequence=(("y", "exp", ("x",)),),
            lowered=(("math.exp", "linalg.yield"),),
            arithmetic_sha256="2a7c2926e33679d733be4da69c15e9bdd790c9399dcefdbfaa4bc5059a34b59c"),
+    Family("exp2", source="aten.exp2.default", sequence=(("y", "exp2", ("x",)),),
+           lowered=(("math.exp2", "linalg.yield"),),
+           arithmetic_sha256="5e3f0205d1ea7112de5cb0579c6940c01cba4be054aaf3c407325c81911c90c7"),
+    Family("log2", source="aten.log2.default", sequence=(("y", "log2", ("x",)),),
+           lowered=(("math.log2", "linalg.yield"),),
+           arithmetic_sha256="0a375259239eacf82dfb86f7ff3ecd258e6ac41402adacfe28347dbb4aea7a6a"),
+    Family("log", source="aten.log.default", sequence=(("exponent", "log2", ("x",)), ("y", "mul", ("exponent", LN2))),
+           lowered=(("math.log", "linalg.yield"),),
+           arithmetic_sha256="1e750da216ad2a8cc66f35df41f49cf78c55b89065441abe7c2e93f398d4e164"),
+    Family("sin", source="aten.sin.default", sequence=(("y", "sin", ("x",)),),
+           lowered=(("math.sin", "linalg.yield"),),
+           arithmetic_sha256="4d79d2af9d2cf5fe6f843356e3fd35dd76414dbd6990c2666c2ddda4b1e9e925"),
+    Family("cos", source="aten.cos.default", sequence=(("y", "cos", ("x",)),),
+           lowered=(("math.cos", "linalg.yield"),),
+           arithmetic_sha256="0e3fd07a75e0c0dd99727787e388a956fb74b2493da2dc5a47116796692e754d"),
     Family("neg", source="aten.neg.default", sequence=(("y", "sub", (0, "x")),),
            lowered=(("arith.negf", "linalg.yield"),),
            arithmetic_sha256="6b44c107063648f41a57969a38986ae04b84128b1bbd4263d1c6324cfefb695b"),
