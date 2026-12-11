@@ -80,8 +80,12 @@ _MXU_PAIR_RULES = (
     # IPT:198-199,311-317. A BF16 push occupies both read ports through their boundary.
     (_MXU1_PUSHES, {_MXU1_BF16_PUSH}, None, 32),
     ({_MXU1_BF16_PUSH}, _MXU1_PUSHES - {_MXU1_BF16_PUSH}, None, 32),
-    # IPT:203-210,281-284,305-316. An FP8 push sees either accumulator push active through row 31.
-    ({"VMATPUSH_AFP8_MXU1", _MXU1_BF16_PUSH}, {"VMATPUSH_AFP8_MXU1"}, "accumulator", 33),
+    # IPT:203-210,281-284,305-316. An FP8 push or matmul sees either accumulator push active through row 31.
+    ({"VMATPUSH_AFP8_MXU1", _MXU1_BF16_PUSH},
+     {"VMATPUSH_AFP8_MXU1", "VMATMUL_MXU1", "VMATMUL_ACC_MXU1"}, "accumulator", 33),
+    # The native scheduler holds MXU source MREGs through cycle +32 against overwrites.
+    (_MXU0_PUSHES | _MXU1_PUSHES | _MXU0_MATMULS | {f"{name}_MXU1" for name in _MATMULS},
+     None, "source_mreg", 33),
 )
 _MXU_RULES_BY_PRODUCER = {
     producer: [(users, resource, floor) for producers, users, resource, floor in _MXU_PAIR_RULES if producer in producers]
@@ -222,6 +226,12 @@ def _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands):
             overlap = _registers(rows[name], operands, "write") & _registers(rows[reader], reader_operands, "read")
             if not any(file == "mreg" for file, _ in overlap):
                 continue
+        elif resource == "source_mreg":
+            if reader == "VLOAD":
+                continue
+            overlap = _registers(rows[name], operands, "read") & _registers(rows[reader], reader_operands, "write")
+            if not any(file == "mreg" for file, _ in overlap):
+                continue
         elif resource is not None and operands[resource] != reader_operands[resource]:
             continue
         floor = max(floor, minimum)
@@ -342,7 +352,8 @@ def check_image(design, image):
     words = _decode(design, image)
     rows = {row["id"]: row for row in design.isa["instructions"]}
     if not any(name in _CONTROL for name, _ in words):
-        return _check_block(design, rows, words, 0, require_drain=False)
+        falls_off_end = not any(name in _HALTS for name, _ in words)
+        return _check_block(design, rows, words, 0, require_drain=falls_off_end, completion_edge=falls_off_end)
     return [record for start, end, completion_edge in _blocks(words, image)
             for record in _check_block(
                 design, rows, words[start:end], start, require_drain=True, completion_edge=completion_edge,

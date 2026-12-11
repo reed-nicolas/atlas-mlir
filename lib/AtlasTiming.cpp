@@ -941,11 +941,9 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
                  mx + "matmul still reading w" + std::to_string(slotOf(a)));
       if (isAccPush(A) && (isCompute(B) || B.opClass == OpClass::AccPushFp8) &&
           accOf(a) == accOf(b))
-        // InnerProductTreesSequencer.scala:281-316. An FP8 push sees either
-        // push active through its final beat, also included in the block drain.
-        consider(B.opClass == OpClass::AccPushFp8 ? fa.doneAge + 1
-                                                 : kMxu1AccumulatorUseAfterPush,
-                 EdgeKind::Rule,
+        // InnerProductTreesSequencer.scala:281-316. Matmuls and FP8 pushes
+        // wait for either accumulator push format to finish its final beat.
+        consider(kMxu1AccumulatorUseAfterPush, EdgeKind::Rule,
                  mx + "accumulator push still active on acc" +
                      std::to_string(accOf(a)));
     }
