@@ -118,7 +118,9 @@ class AuthoredStages:
         source = context['authored_export']
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
-                 for site in call['source_sites']}
+                 for site in call.get('source_sites', ())}
+        sites.update({site: family for call in deployment['calls']
+                      for site, family in call.get('source_families', {}).items()})
         quantizers = [call for call in deployment['calls'] if call.get('family') == 'quantize_act']
         if quantizers:
             check_hashes(context['authored_hashes'])

@@ -592,17 +592,20 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     return source, launches, tuple(map(sum, zip(*traffic)))
 
 
-def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry):
+def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry, *,
+                split_offsets=(), rotary=()):
     row, maps = match
     shape = op.results[0].type.get_shape()
-    widths = tuple(4 if _dtype(value)[0] == "f32" else 2 for value in op.inputs)
+    widths = (4, 4) if rotary else tuple(4 if _dtype(value)[0] == "f32" else 2 for value in op.inputs)
     count = prod(shape)
     lanes = geometry.result_bytes // 4
+    if rotary and lanes % 64:
+        raise ValueError("FP32 rotary tile must hold a whole number of full rows")
     needed = -(-count // lanes)
     # Bounded scalar loops leave headroom under the unchanged instruction limit.
     # Each physical slice has two input spans, a result span and a status word.
     max_tiles = min(1 if row.fp32_binary == "mul" else 4,
-                    geometry.input_slots // 2, geometry.output_slots - 1)
+                    geometry.input_slots // len(widths), geometry.output_slots - 1)
     if max_tiles <= 0:
         raise ValueError("FP32 row cannot fit the selected DMA windows")
     launches = -(-needed // max_tiles)
@@ -624,7 +627,20 @@ def _fp32_phase(design, geometry, binaries, match, op, out, tiles, entry):
             f"{prod(shape[later] for later in axes[index + 1:] if later is not None)}u"
             for index, axis in enumerate(axes) if axis is not None
         ) or "0"
-        if axes == tuple(range(len(shape))):
+        split = split_offsets[position] if split_offsets else None
+        if rotary:
+            pointers.append(f"  const {dtype} *other_{position} = inputs[{position + 2}];")
+            pack = f"""      for (size_t i = 0; i < words; ++i) {{
+        const size_t flat = base + first + i;
+        const size_t half = flat / 64u * 32u + flat % 32u;
+        staging.words4[i] = (flat % 64u < 32u ? operand_{position} : other_{position})[half];
+      }}"""
+        elif split is not None:
+            pack = f"""      for (size_t i = 0; i < words; ++i) {{
+        const size_t flat = base + first + i;
+        staging.words4[i] = operand_{position}[flat / 32u * 64u + flat % 32u + {split}u];
+      }}"""
+        elif axes == tuple(range(len(shape))):
             pack = f"      if (words) memcpy(staged, operand_{position} + base + first, words * {size}u);"
         else:
             pack = f"""      for (size_t i = 0; i < words; ++i) {{
@@ -925,6 +941,10 @@ def _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, e
     return _attention(geometry, shape, selected, entry), launches
 
 
+def _qk_scale_phase(design, geometry, adapter, operation, oot, tiles, entry, *, onchip):
+    return _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry, score_scale=True)
+
+
 def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
     quantizer = operation.lhs_codes.owner
     if not isinstance(quantizer, QuantizeActOp):
@@ -941,10 +961,6 @@ def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entr
         masks.append(0)
     selected = _tiles(design, geometry, k, oot, tiles, onchip=onchip, bias=bias, first_masks=masks)
     launches = [images[0 if row else int(per_channel or col == 0) + bias_mask] if len(images) > 1
-def _qk_scale_phase(design, geometry, adapter, operation, oot, tiles, entry, *, onchip):
-    return _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry, score_scale=True)
-
-
                 else next(iter(images.values()))
                 for col in range(0, n, geometry.tile_n) for row in range(0, m, geometry.tile_m)
                 for _, images in selected]
@@ -1041,15 +1057,31 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                 fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.fp32_binary:
-            if reads != list(ops[0].inputs):
-                raise ValueError("FP32 binary phase differs from its source operand order")
-            match = adapter.fp32_binaries[ops[0]]
+            op = ops[0]
+            if reads != list(adapter.covered_inputs(op)):
+                raise ValueError("FP32 phase differs from its bound source operand order")
+            match = adapter.fp32_binaries[op]
+            rotary = adapter.fp32_rotaries.get(op, ())
             source, launches, dma_bytes = _fp32_phase(
-                design, geometry, binaries, match, ops[0], out.parent / "oot", tiles, entry)
+                design, geometry, binaries, match, op, out.parent / "oot", tiles, entry,
+                rotary=rotary, split_offsets=adapter.fp32_split_offsets.get(op, ()))
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
-                                dma_bytes_per_invocation=dma_bytes, source_operand_maps=match[1],
-                                source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]])
+                                dma_bytes_per_invocation=dma_bytes)
+            if rotary:
+                calls[index]["source_families"] = {
+                    site.data: name for arithmetic, name in zip(rotary, ("fp32_sub", "fp32_add"), strict=True)
+                    for site in arithmetic.attributes["prov.original_sites"]}
+                calls[index]["elided_sites"] = sorted({
+                    site.data for member in (*adapter._rotary_cover[op], op) if member not in rotary
+                    for site in member.attributes.get("prov.original_sites", ())})
+            else:
+                calls[index].update(source_operand_maps=match[1],
+                                    source_sites=[site.data for site in op.attributes["prov.original_sites"]])
+                if op in adapter.fp32_split_sites:
+                    calls[index]["elided_sites"] = sorted({
+                        site.data for view in adapter.fp32_split_sites[op]
+                        for site in view.attributes["prov.original_sites"]})
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":

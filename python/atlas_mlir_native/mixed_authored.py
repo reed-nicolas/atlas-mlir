@@ -11,8 +11,9 @@ from xdsl.ir.affine import AffineExpr, AffineMap
 
 from .authored_quantize import plan_for
 from .exact_float_device import MAX_SOURCE_ELEMENTS
+from .authored_rotary import match_rotary, match_split
 from .families import (
-    DEVICE_OPS, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, FP32_ROTARY, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -389,6 +390,11 @@ class AuthoredSource(TypedSource):
         self.staged = {}
         self.qk_scales = {}
         self.fp32_binaries = {}
+        self.fp32_rotaries = {}
+        self.fp32_split_offsets = {}
+        self.fp32_split_sites = {}
+        self._rotary_cover = {}
+        self._rotary_members = set()
         self.fp32_binary_sites = receipt["atlas"].get("fp32_binary_sites", {})
         self.source_results = {}
         super().__init__(path, arguments=arguments, values=values)
@@ -434,6 +440,35 @@ class AuthoredSource(TypedSource):
                 site, = op.attributes["prov.original_sites"]
                 for index, value in enumerate(results):
                     producers[(site.data, index)] = value
+        self._bind_rotaries(block)
+
+    def _bind_rotaries(self, block):
+        from functools import partial
+
+        binary = partial(_fp32_binary_match, sites=self.fp32_binary_sites, producers=self.source_results)
+        match = FP32_ROTARY, ((0, 1, 2, 3),) * 2
+        for op in block.ops:
+            checked = match_rotary(op, binary, _stage)
+            if checked is None:
+                continue
+            arithmetic, members = checked
+            if not self._allows_fp32(match, op, rotary=arithmetic):
+                continue
+            self.fp32_rotaries[op] = arithmetic
+            self.fp32_binaries[op] = match
+            self._rotary_cover[op] = members
+            self._rotary_members.update(members)
+            split = match_split(arithmetic, binary)
+            if split is None:
+                continue
+            views, bindings = split
+            if not all(self._allows_fp32(binary(product), product, split_offsets=offsets)
+                       for product, offsets in bindings.items()):
+                continue
+            first = next(product for product in block.ops if product in bindings)
+            self.fp32_split_offsets.update(bindings)
+            self.fp32_split_sites[first] = views
+            self._rotary_members.update(views)
 
     def _allows_qk_scale(self, producer):
         from .authored_application import _attention_contract, _qk_scale_phase
@@ -442,16 +477,20 @@ class AuthoredSource(TypedSource):
         return selection is not None and selection.allows(
             ("qk_scale", _attention_contract(producer)), _qk_scale_phase, self, producer, onchip=selection.onchip)
 
-    def _allows_fp32(self, match, op):
+    def _allows_fp32(self, match, op, **layout):
         from atlas_mlir.toolchain import bin_dir
         from .authored_application import _fp32_phase
 
         selection = self.image_selection
         return selection is not None and selection.allows(
             (match, op.results[0].type, tuple(value.type for value in op.operands)),
-            _fp32_phase, bin_dir(), match, op)
+            _fp32_phase, bin_dir(), match, op, **layout)
 
     def covers(self, op):
+        if op in self._rotary_cover:
+            return self._rotary_cover[op]
+        if op in self._rotary_members:
+            return ()
         if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None and self._allows_qk_scale(match[0]):
             self.qk_scales[op] = match[0]
             return match
@@ -467,6 +506,11 @@ class AuthoredSource(TypedSource):
     def covered_inputs(self, op):
         if op in self.qk_scales:
             return self.qk_scales[op].operands
+        if op in self.fp32_rotaries:
+            return tuple(value for arithmetic in self.fp32_rotaries[op] for value in arithmetic.inputs)
+        if op in self.fp32_split_offsets:
+            return tuple(value if offset is None else value.owner.operands[0]
+                         for value, offset in zip(op.inputs, self.fp32_split_offsets[op], strict=True))
         if op in self.fp32_binaries:
             return op.inputs
         return self.staged[op][2] if op in self.staged else None

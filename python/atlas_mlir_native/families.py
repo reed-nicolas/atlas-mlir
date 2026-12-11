@@ -280,6 +280,7 @@ FP32_ADD = Family("fp32_add", source="aten.add.Tensor", fp32_binary="add",
 FP32_SUB = Family("fp32_sub", source="aten.sub.Tensor", fp32_binary="sub",
                   kwargs=(("alpha", 1, 1),))
 FP32_MUL = Family("fp32_mul", source="aten.mul.Tensor", fp32_binary="mul")
+FP32_ROTARY = Family("fp32_rotary", fp32_binary="rotary")
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
 FAMILIES = (
@@ -309,6 +310,7 @@ FAMILIES = (
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
            standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     QK_SCALE,
+    FP32_ROTARY,
     FP32_ADD,
     FP32_SUB,
     FP32_MUL,
@@ -409,7 +411,7 @@ if len(_BY_NAME) != len(FAMILIES) or len(_BY_OP) != sum(bool(row.op) for row in 
 
 
 def vpu_implementation(row):
-    return row.source if _BY_SOURCE[row.source][0] == row else f"vpu.{row.name}"
+    return row.source if row.source and _BY_SOURCE[row.source][0] == row else f"vpu.{row.name}"
 
 
 _BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.checks_source}

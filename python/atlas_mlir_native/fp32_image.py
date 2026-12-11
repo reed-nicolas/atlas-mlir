@@ -163,29 +163,33 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs):
     builder = Builder(lines)
     c, op = builder.constant, builder.binary
     zero = builder.splat(0)
-    for slot in ("left", "right", "result", "status"):
+    operand_slots = ("left", "right")[:len(widths)]
+    for slot in (*operand_slots, "result", "status"):
         builder.slot(slot)
         builder.save(slot, zero)
 
     def tile_body(index, values):
         bad, *addresses = values
-        for slot, address, width in zip(("left", "right"), addresses[:2], widths, strict=True):
+        for slot, address, width in zip(operand_slots, addresses[:-1], widths, strict=True):
             builder.save(slot, builder.dma_load(address, lanes * width))
 
         def lane_body(lane, flags):
             words = []
-            for slot, width in zip(("left", "right"), widths, strict=True):
+            for slot, width in zip(operand_slots, widths, strict=True):
                 value = builder.load(slot, lane, width)
                 words.append(op("shl", value, c(16)) if width == 2 else value)
             if row.fp32_binary == "sub":
                 words[1] = op("xor", words[1], c(SIGN))
+            if row.fp32_binary == "rotary":
+                first_half = builder.compare("eq", op("and", lane, c(32)), c(0))
+                words[1] = op("xor", words[1], op("shl", first_half, c(31)))
             arithmetic = multiply if row.fp32_binary == "mul" else add
             result, invalid = arithmetic(builder, *words)
             builder.store("result", lane, result, 4)
             return [op("or", flags[0], invalid)]
 
         bad, = builder.loop("lane", lanes, [bad], lane_body)
-        builder.dma_store(addresses[2], builder.restore("result"), geometry.result_bytes)
+        builder.dma_store(addresses[-1], builder.restore("result"), geometry.result_bytes)
         return [bad, *(op("add", address, c(lanes * width))
                        for address, width in zip(addresses, (*widths, 4), strict=True))]
 
@@ -201,5 +205,5 @@ def compile_image(row, geometry, tiles, widths, design, binaries, out):
     inputs, outputs = ports(geometry, tiles, widths)
     source = virtual_program(row, geometry, tiles, widths, inputs, outputs)
     image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
-    return image, (inputs, outputs)
     prove_instruction_budget(out, binaries)
+    return image, (inputs, outputs)
