@@ -9,6 +9,7 @@ from xdsl.dialects.arith import AddfOp, DivfOp, MulfOp
 from xdsl.dialects.builtin import TensorType, bf16, f32
 from xdsl.dialects.math import RsqrtOp
 
+
 def rms_norm_body(x, weight, suffix, epsilon, *, inner_sum=False):
     typ = x.type
     shape = typ.get_shape()

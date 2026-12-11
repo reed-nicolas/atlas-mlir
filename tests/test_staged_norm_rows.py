@@ -9,9 +9,9 @@ from atlas_mlir_native.reference_eval import device, placed_device
 from atlas_mlir_native.tile_abi import TileABI
 from atlas_mlir_native.vpu_image import compile_staged_image
 
+
 def physical(words):
     return words.reshape(32, 2, 16).transpose(1, 0, 2).astype("<u2").tobytes()
-
 
 
 def independent(row, x, operands, rules, design, geometry, directory):
