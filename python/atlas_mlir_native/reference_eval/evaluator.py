@@ -479,7 +479,7 @@ def _device_site_rules(node, target_rules, args, producers, values):
         return None
     if row.lowered:
         _check_standalone_source(node, args, producers, values, row)
-    return {**target_rules, "execution": "device", "authored_vpu_family": row.name, "source_family": row.name}
+    return {**target_rules, "execution": "device", "source_family": row.name}
 
 
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
