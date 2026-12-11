@@ -212,3 +212,43 @@ def test_dynamic_capacity_estimate_bounds_emitted_program(target, tmp_path, widt
     compile_image(plan, *target, out)
     proof = json.loads((out / "instruction_bound.json").read_text())
     assert proof["admitted"] and proof["instruction_bound"] <= 512 + capacity * per_group
+
+
+def test_split_head_proof_requires_both_images(target, monkeypatch):
+    from xdsl.dialects.builtin import StringAttr, TensorType, bf16, i8, i32
+    from xdsl.ir import Block
+
+    from atlas_mlir_native.authored_application import _quantize_phase
+
+    design, geometry, binaries = target
+    plan = QuantizerImage(12 * 65536, None, geometry.input_base, 12, "last2")
+    assert not plan.batches()
+    partial, pack = plan.split()
+    assert partial.elements == 32768 and pack.elements == plan.elements
+
+    shape = (12, 1024, 64)
+    source, = Block(arg_types=[TensorType(bf16, shape)]).args
+    attrs = {f"m2m.literal.{key}": StringAttr(json.dumps(value)) for key, value in
+             dict(mode="dynamic", reduce="head", rule="ref", static_exp=None, code_dtype="uint8").items()}
+    op = QuantizeActOp.build(operands=[source],
+                             result_types=[TensorType(i8, shape), TensorType(i32, (12, 1, 1))],
+                             attributes=attrs)
+    adapter = AuthoredSource.__new__(AuthoredSource)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "device"
+
+    proof_ports = []
+    prove = device_image.prove_instruction_budget
+
+    def reject_pack(directory, binaries):
+        proof_ports.append(json.loads((directory / "quantizer.json").read_text())["outputs"])
+        if len(proof_ports[-1]) == 2:
+            raise ValueError("injected instruction budget rejection")
+        return prove(directory, binaries)
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", reject_pack)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "host"
+    assert proof_ports == [list(partial.ports()[1]), list(pack.ports()[1])]
+    phase = _quantize_phase("test_pack", op, list(op.results))
+    assert "outputs[0]" in phase and "outputs[1]" in phase

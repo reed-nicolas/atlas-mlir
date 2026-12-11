@@ -263,7 +263,7 @@ class TypedSource(LinalgSource):
                 return "host"
             if row.name == "quantize_act":
                 plan = plan_for(op, literals)
-                if plan is None or not plan.batches():
+                if plan is None or not (plan.batches() or plan.split()):
                     return "host"
         return super().target(op, implementation)
 
