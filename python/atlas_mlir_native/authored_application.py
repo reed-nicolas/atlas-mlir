@@ -70,11 +70,11 @@ def _quantizer_contract(op):
     mode, reduction, rule, code = (attrs.get(key) for key in ("mode", "reduce", "rule", "code_dtype"))
     dtype, shape = _dtype(op.input)
     exponent = attrs.get("static_exp")
-    if (rule, code) != ("ref", "uint8") or dtype != "bf16" or any(size <= 0 for size in shape):
-        raise ValueError("the Atlas host pack requires nonempty BF16 reference FP8 operands")
+    if (rule, code) != ("ref", "uint8") or dtype not in ("bf16", "f32") or any(size <= 0 for size in shape):
+        raise ValueError("the Atlas pack requires nonempty BF16 or FP32 reference FP8 operands")
     if mode == "static" and reduction == "tensor" and type(exponent) is int and -127 <= exponent <= 127:
         exponent_shape, groups = [], 1
-    elif mode == "dynamic" and exponent is None and reduction in ("tensor", "head"):
+    elif dtype == "bf16" and mode == "dynamic" and exponent is None and reduction in ("tensor", "head"):
         if reduction == "head" and len(shape) < 2:
             raise ValueError("head-wise quantization requires matrix dimensions")
         exponent_shape = shape[:-2] + [1, 1] if reduction == "head" else []
@@ -103,13 +103,16 @@ def _linear_contract(adapter, quantizer, linear):
         result = [batch, n, height, width]
     if l.get("bias") is None:
         l.pop("bias", None)
+    result_dtype = "bf16" if l.get("out_dtype") == "bfloat16" else "f32"
+    out_dtype = "float32" if result_dtype == "f32" else "bfloat16"
     if (tuple(linear.operands[:2]) != tuple(quantizer.results)
-            or _dtype(linear.result) != ("bf16", result)
+            or _dtype(linear.result) != (result_dtype, result)
+            or result_dtype == "f32" and (spatial is not None or linear.bias is not None)
             or _dtype(linear.lhs_exp) != ("i32", [])
             or _dtype(linear.rhs_exp) not in (("i32", []), ("i32", [1]), ("i32", [n, 1]))
             or linear.bias is not None and _dtype(linear.bias) != ("bf16", [n])
-            or l != {"out_dtype": "bfloat16", "weight_format": "atlas_e4m3"}):
-        raise ValueError("the bound linear requires the authored BF16 epilogue and K-invariant exponents")
+            or l != {"out_dtype": out_dtype, "weight_format": "atlas_e4m3"}):
+        raise ValueError("the bound linear requires an authored readout and K-invariant exponents")
     by_value = {value: key for key, value in adapter.slots.items()}
     if not all(by_value[value] in adapter.constants for value in linear.operands[2:]):
         raise ValueError("the bound linear requires immutable codes, exponents and bias")
@@ -383,11 +386,13 @@ def _tile_calls(geometry, k, selected, side_mask):
     return "\n".join(calls)
 
 
-def _linear(geometry, shape, linear, selected, per_channel, entry):
+def _linear(geometry, shape, linear, selected, per_channel, entry, *, widen=False):
     m, n, k, spatial = shape
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
     bias = linear.bias is not None
+    result_word = "uint32_t" if widen else "uint16_t"
+    result_value = "(uint32_t)word << 16" if widen else "word"
     scale_mask = "1u" if per_channel else "(col == 0)"
     calls = _tile_calls(geometry, k, selected, f"row ? 0u : {scale_mask} + {2 if bias else 0}u")
     bias_input = (f"const uint16_t *bias = inputs[4];\n  uint16_t tile_bias[{cols}];"
@@ -405,7 +410,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   int32_t sx = *(const int32_t *)inputs[1];
   const int32_t *sw = inputs[3];
   {bias_input}
-  uint16_t *result = outputs[0];
+  {result_word} *result = outputs[0];
   int status;
   for (size_t col = 0; col < {n}u; col += {cols}u) {{
     const size_t nr = {n}u - col < {cols}u ? {n}u - col : {cols}u;
@@ -427,7 +432,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
           const size_t physical = (j / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
           const uint16_t word = ctx->result[physical];
           if (!atlas_readout_admitted(word, {bias_word})) return -3;
-          result[{slot}] = word;
+          result[{slot}] = {result_value};
         }}
       }}
     }}
@@ -733,7 +738,7 @@ int merlin_deployment_run(void) {{
 def _quantize_phase(entry, quantizer, writes):
     fixed, groups = _quantizer_contract(quantizer)
     return emit_pack(entry, count=prod(quantizer.input.type.get_shape()),
-                     fixed=fixed, groups=groups, dtype="bf16",
+                     fixed=fixed, groups=groups, dtype=_dtype(quantizer.input)[0],
                      code_index=writes.index(quantizer.results[0]),
                      exponent_index=writes.index(quantizer.results[1]))
 
@@ -760,7 +765,7 @@ def _device_quantize_phase(tiles, op, entry, writes):
         helpers[helper] = authored_quantize.source(batch, index, helper, outputs)
         dispatches.append((helper, start))
         launches.append(dict(image=index, groups=batch.groups, **batch.traffic()))
-        start += batch.groups
+        start += batch.elements
     if len(batches) == 1:
         source = authored_quantize.source(plan, launches[0]["image"], entry, outputs)
     else:
@@ -801,7 +806,8 @@ def _linear_phase(tiles, adapter, operation, entry):
                 else next(iter(images.values()))
                 for col in range(0, n, geometry.tile_n) for row in range(0, m, geometry.tile_m)
                 for _, images in selected]
-    return _linear(geometry, shape, operation, selected, per_channel, entry), launches
+    return _linear(geometry, shape, operation, selected, per_channel, entry,
+                   widen=_dtype(operation.result)[0] == "f32"), launches
 
 
 _HOST_BUILDERS = {"quantize_act": _quantize_phase}

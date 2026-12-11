@@ -14,6 +14,7 @@ from math import prod
 from .binding import DRAM_BASE
 from .memory_windows import dma_span_in_window
 from .activation_quantize_device import _aligned
+from .scalar_ssa import round_f32_to_bf16
 
 OPS = {"bf16_to_f32": (2,4,"bf16-to-f32-exact-v1"),
        "f32_to_bf16": (4,2,"f32-to-bf16-rne-v1"),
@@ -225,8 +226,7 @@ def _compute(b,p,left,right=None):
     c=b.constant; op=b.binary
     if p.op=='bf16_to_f32': return op('shl',left,c(16))
     if p.op=='f32_to_bf16':
-        odd=op('and',op('shr',left,c(16)),c(1))
-        return op('shr',op('add',left,op('add',odd,c(32767))),c(16))
+        return round_f32_to_bf16(b, left)
     if p.op.endswith('_neg'): return op('xor',left,c(1<<(8*p.width-1)))
     return _add(b,left,right)
 
