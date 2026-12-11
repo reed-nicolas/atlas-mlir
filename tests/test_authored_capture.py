@@ -224,13 +224,14 @@ def test_typed_capture_refuses_rebound_weight(tmp_path):
     root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
     binding = json.loads((root.parent / "source.json").read_text())["adapter"]
     mixed = tmp_path / "mixed"
-    compile_mixed(root, mixed, design=load_design(Path(os.environ["MERLIN_OOT_DESIGN"])),
-                  program="forward", authored=True, policy_sha=binding["policy_sha256"])
+    linked = compile_mixed(root, mixed, design=load_design(Path(os.environ["MERLIN_OOT_DESIGN"])),
+                           program="forward", authored=True, policy_sha=binding["policy_sha256"])
     program = open_bundle(root, dialects=(Atlas,)).program("forward")
     changed = [replace(arg, target="linear.weight_codes") if arg.target == "linear.bias" else arg
                for arg in program.arguments]
     with pytest.raises(ValueError, match="authenticated argument"):
-        AuthoredSource(mixed / "program.mlir", arguments=changed, values=load_arguments(program), receipt=binding)
+        AuthoredSource(mixed / "program.mlir", arguments=changed, values=load_arguments(program), receipt=binding,
+                       image_selection=linked.adapter.image_selection)
 
 
 def test_mixed_compiler_binds_both_split_results(tmp_path):

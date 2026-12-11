@@ -280,6 +280,7 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
 
     from atlas_mlir.toolchain import bin_dir, data_root
     from atlas_mlir_native.authored_application import _linear, _tile_source, _tiles
+    from atlas_mlir_native.authored_images import ImageSelection
     from tools.check_delay_floors import check_image
     from tools.run_model_images import EXACT, bind
 
@@ -291,11 +292,11 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
     bind(EXACT, root)
     from penguin_runtime import PenguinFunctionalRuntime
 
-    geometry = TileABI.selected(design, bin_dir())
+    selection = ImageSelection(design, bin_dir())
+    geometry = selection.geometry
     m, n, k = 33, 33, 2049
-    tiles = {}
-    selected = _tiles(design, geometry, k, tmp_path / "tiles", tiles, onchip=False,
-                      bias=True, first_masks=(3, 0))
+    tiles = selection.candidates
+    selected = _tiles(tiles, k, bias=True, first_masks=(3, 0))
     _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
     plans = {}
     for raw, (inputs, output), sides in zip(images, ports, residency, strict=True):

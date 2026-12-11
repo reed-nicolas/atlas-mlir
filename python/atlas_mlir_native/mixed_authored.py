@@ -249,6 +249,12 @@ class TypedSource(LinalgSource):
     device_operations = (*DEVICE_OPS, *VPU_SOURCES)
     vpu_literals = {}
 
+    def __init__(self, path, *, arguments, values, image_selection=None):
+        self.image_selection = image_selection
+        self.unproved_contraction = False
+        self.vpu_matches = {}
+        super().__init__(path, arguments=arguments, values=values)
+
     def vpu_literal(self, op):
         sites = op.attributes.get("prov.original_sites", ())
         if self.vpu_literals and len(sites) == 1:
@@ -256,6 +262,8 @@ class TypedSource(LinalgSource):
             return self.vpu_literals.get(site.data)
 
     def target(self, op, implementation):
+        from .authored_application import _DEVICE_BUILDERS
+
         row = family(implementation)
         if row is not None and row.kwargs:
             literals = _literals(op)
@@ -265,11 +273,17 @@ class TypedSource(LinalgSource):
                 plan = plan_for(op, literals)
                 if plan is None or not plan.batches():
                     return "host"
-        return super().target(op, implementation)
+        target = super().target(op, implementation)
+        if self.image_selection is not None and target == "device" and row is not None and row.name in _DEVICE_BUILDERS:
+            # Typed contractions already use MXU1. A refusal leaves the mixed route
+            # intact, and application publication still requires proved image bytes.
+            if not self.image_selection.allows(_DEVICE_BUILDERS[row.name], self, op, "proof"):
+                self.unproved_contraction = True
+        return target
 
     def covers(self, op):
         literal = self.vpu_literal(op)
-        match = vpu_match(op, literal)
+        match = self._vpu_match(op, literal)
         if match is None:
             return ()
         chain = match[1]
@@ -279,12 +293,28 @@ class TypedSource(LinalgSource):
             covered += (splat.input.owner, splat)
         return covered
 
+    def _vpu_match(self, op, literal):
+        from .authored_application import _vpu_phase
+
+        selection = self.image_selection
+        if selection is not None and op in selection.excluded:
+            return None
+        if op not in self.vpu_matches:
+            match = vpu_match(op, literal)
+            if match is not None and selection is not None:
+                row, chain = match
+                if not selection.allows(_vpu_phase, row, op, "proof", operation=op,
+                                        operand_maps=vpu_operand_maps(row, chain[0]), literal=literal):
+                    match = None
+            self.vpu_matches[op] = match
+        return self.vpu_matches[op]
+
     def implementation(self, op, decls):
         if family(op.name) is not None:
             return op.name
         if op.name.startswith("atlas."):
             raise ValueError(f"unsupported authored mixed operation {op.name}")
-        if (match := vpu_match(op, self.vpu_literal(op))) is not None:
+        if (match := self._vpu_match(op, self.vpu_literal(op))) is not None:
             return vpu_implementation(match[0])
         return super().implementation(op, decls)
 
@@ -292,13 +322,13 @@ class TypedSource(LinalgSource):
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
-    def __init__(self, path, *, arguments, values, receipt):
+    def __init__(self, path, *, arguments, values, receipt, image_selection):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.staged = {}
-        super().__init__(path, arguments=arguments, values=values)
+        super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [entry for entry in self.intrinsics.values() if family(entry[0]) is not None]
@@ -337,10 +367,19 @@ class AuthoredSource(TypedSource):
                         raise ValueError("Atlas operand differs from its authenticated producer result")
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
 
+        # Sizing the full window requires the contraction images that publication will use.
+        if self.image_selection.onchip and self.image_selection.optional and not self.unproved_contraction:
+            from .authored_application import qualify_onchip
+
+            qualify_onchip(self)
+
     def covers(self, op):
+        from .authored_application import _staged_phase
+
         if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
-            self.staged[op] = match
-            return match[1][:-1]
+            if self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
+                self.staged[op] = match
+                return match[1][:-1]
         return super().covers(op)
 
     def covered_inputs(self, op):
@@ -348,6 +387,16 @@ class AuthoredSource(TypedSource):
 
     def implementation(self, op, decls):
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
+
+    def target(self, op, implementation):
+        from .authored_application import _device_quantize_phase
+
+        target = super().target(op, implementation)
+        row = family(implementation)
+        if target == "device" and row is not None and row.name == "quantize_act":
+            if not self.image_selection.allows(_device_quantize_phase, op, "proof", list(op.results), operation=op):
+                return "host"
+        return target
 
     def bind(self, region):
         return self._require_deployment

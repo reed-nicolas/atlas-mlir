@@ -49,19 +49,20 @@ class AuthoredStages:
 
     def build(self, arguments):
         from atlas_mlir_native.authored_application import publish_application
-        from atlas_mlir_native.mixed import compile_mixed, load_mixed
+        from atlas_mlir_native.mixed import compile_mixed
         from .deploy import board_settings
         from .deployment_pmu import deploy_memory
 
         source, bundle, out = arguments
-        mixed = out / 'compiled' / 'mixed'
-        compile_mixed(bundle, mixed, design=self.design, program='forward', authored=True,
-                      policy_sha=source.metadata['policy_sha256'])
+        memory = deploy_memory(self.profile) if self.f2_pmu else None
+        mixed = compile_mixed(bundle, out / 'compiled' / 'mixed', design=self.design, program='forward',
+                              authored=True, policy_sha=source.metadata['policy_sha256'],
+                              onchip=self.jtag, target_memory=memory)
         settings = board_settings('onchip' if self.jtag else 'ddr', f2_pmu=self.f2_pmu)
-        publish_application(load_mixed(bundle, mixed), self.design, out / 'compiled' / 'application',
+        publish_application(mixed, self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
                             runtime=data_root() / 'runtime', onchip=self.jtag,
-                            target_memory=deploy_memory(self.profile) if self.f2_pmu else None)
+                            target_memory=memory)
 
     def measure(self, context, arguments):
         from merlin.compiler.frontend import open_bundle
