@@ -454,6 +454,39 @@ def _fp32_binary_sites(saved):
     return sites
 
 
+def _integral_exp2_sites(saved, nodes, casts):
+    """Prove that every possible lookup reads a stored exact FP32 exponent."""
+    from torch import Tensor, float32, int32
+    from torch.fx import Node
+
+    buffers = {spec.arg.name: saved.state_dict.get(spec.target, saved.constants.get(spec.target))
+               for spec in saved.graph_signature.input_specs if spec.kind.name == "BUFFER"}
+    sites = {}
+    for node in nodes:
+        if node.op != "call_function" or str(node.target) != "aten.exp2.default" or len(node.args) != 1 or node.kwargs:
+            continue
+        cast, = node.args
+        if not isinstance(cast, Node):
+            continue
+        binding = casts.get(cast.name)
+        if binding is None or binding["family"] != "i32_to_f32" or binding["sole_reader"] != node.name:
+            continue
+        lookup = cast.args[0]
+        if str(lookup.target) != "aten.embedding.default" or len(lookup.args) != 2 or lookup.kwargs:
+            continue
+        table = lookup.args[0]
+        stored = buffers.get(table.name)
+        result = node.meta.get("val")
+        if (not isinstance(stored, Tensor) or stored.dtype != int32 or stored.device.type != "cpu" or not stored.numel()
+                or not isinstance(result, Tensor) or result.dtype != float32
+                or tuple(result.shape) != tuple(binding["shape"])):
+            continue
+        lo, hi = int(stored.min()), int(stored.max())
+        if -126 <= lo <= hi <= 127:
+            sites[node.name] = dict(cast=cast.name, operand=lookup.name, table=table.name, bounds=[lo, hi])
+    return sites
+
+
 def _fp32_literal_sites(saved, row, check, *, single_use=False):
     from torch import Tensor
     from torch.fx import Node
@@ -702,6 +735,12 @@ def capture_authored(source, output):
     source_results = {(value["node_id"], value["result_index"]) for call in calls for value in call["operands"]
                       if value["input_index"] is None and value["node_id"] not in native_sites}
     live_nodes = _live_export_nodes(saved)
+    from .dense_alias import saved_sites
+
+    if views := saved_sites(saved, live_nodes):
+        receipt["atlas"]["dense_alias_sites"] = views
+        for name, binding in views.items():
+            source_results.update(((name, 0), (binding["operand"], 0)))
     if permutations := _permutation_sites(live_nodes):
         receipt["atlas"]["permutation_sites"] = permutations
         for name, binding in permutations.items():
@@ -720,10 +759,15 @@ def capture_authored(source, output):
         receipt["atlas"]["repeat_reshape_sites"] = repeats
         for name, binding in repeats.items():
             source_results.update(((name, 0), (binding["expand"], 0), (binding["operand"], 0)))
-    if casts := _cast_sites(saved):
+    casts = _cast_sites(saved)
+    if casts:
         receipt["atlas"]["fp32_cast_sites"] = casts
         source_results = sorted(set(source_results) | {(name, 0) for name in casts}
                                 | {(entry["operand"], 0) for entry in casts.values() if entry["operand"] not in native_sites})
+    if scales := _integral_exp2_sites(saved, live_nodes, casts):
+        receipt["atlas"]["integral_exp2_sites"] = scales
+        source_results = sorted(set(source_results) | {
+            (name, 0) for site, entry in scales.items() for name in (site, entry["table"])})
     if binaries := _fp32_binary_sites(saved):
         receipt["atlas"]["fp32_binary_sites"] = binaries
         source_results = sorted(set(source_results) | {

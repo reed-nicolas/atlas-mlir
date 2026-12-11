@@ -6,6 +6,7 @@ from functools import cached_property
 from math import prod
 import struct
 
+import numpy as np
 from xdsl.dialects.arith import ConstantOp, FastMathFlagsAttr
 from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32, i64
 from xdsl.dialects.linalg.ops import GenericOp
@@ -17,9 +18,10 @@ from .authored_gather import gather_phase, match_gather
 from .live_gather_device import live_gather_phase
 from .authored_quantize import plan_for
 from .authored_rotary import match_rotary, match_split
+from . import dense_alias
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    DEVICE_OPS, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -508,7 +510,7 @@ class TypedSource(LinalgSource):
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
-    device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES)
+    device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES, dense_alias.IMPLEMENTATION)
 
     def __init__(self, path, *, arguments, values, receipt, image_selection):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
@@ -525,6 +527,8 @@ class AuthoredSource(TypedSource):
         self.repeat_reshape_sites = receipt["atlas"].get("repeat_reshape_sites", {})
         self.layouts = {}
         self.layout_inputs = {}
+        self.dense_alias_sites = receipt["atlas"].get("dense_alias_sites", {})
+        self.dense_aliases = {}
         self.vpu_matches = {}
         self.qk_scales = {}
         self.fp32_binaries = {}
@@ -535,6 +539,7 @@ class AuthoredSource(TypedSource):
         self._rotary_members = set()
         self.fp32_mul_one_sites = receipt["atlas"].get("fp32_mul_one_sites", {})
         self.fp32_binary_sites = receipt["atlas"].get("fp32_binary_sites", {})
+        self.integral_exp2_sites = receipt["atlas"].get("integral_exp2_sites", {})
         self.fp32_casts = {}
         self.fp32_cast_producers = {}
         self.fp32_cast_sites = receipt["atlas"].get("fp32_cast_sites", {})
@@ -833,6 +838,7 @@ class AuthoredSource(TypedSource):
         self._fp32_cast_members.clear()
         self._fp32_literals.clear()
         self.source_results.clear()
+        self.dense_aliases.clear()
         self.vpu_matches.clear()
         self.image_selection.optional.clear()
         producers = self.source_results
@@ -851,6 +857,47 @@ class AuthoredSource(TypedSource):
         self._bind_fp32_opmath(block)
         self._bind_rotaries(block)
         self._bind_fp32_casts(block)
+        self._bind_integral_exp2(block)
+
+    def _bind_integral_exp2(self, block):
+        if not self.integral_exp2_sites:
+            return
+        for op in block.ops:
+            site = _site(op)
+            binding = self.integral_exp2_sites.get(site)
+            if (binding is None or not isinstance(op, GenericOp) or op.library_call is not None
+                    or _at(op, "prov.aten") != FP32_INTEGRAL_EXP2.source
+                    or len(op.inputs) != 1 or len(op.results) != 1
+                    or op.results[0] is not self.source_results.get((site, 0))
+                    or not isinstance(op.results[0].type, TensorType)
+                    or op.results[0].type.element_type != f32 or op.inputs[0].type != op.results[0].type
+                    or not op.inputs[0].has_one_use()):
+                continue
+            shape = op.results[0].type.get_shape()
+            maps = (tuple(range(len(shape))),)
+            if (not _stage(op, ("math.exp2", "linalg.yield"), op.attributes["prov.original_sites"], shape, maps)
+                    or not _unary_body(op) or op.body.block.first_op.fastmath != FastMathFlagsAttr("none")):
+                continue
+            cast = op.inputs[0].owner
+            if (_site(cast) != binding["cast"] or self._checked_cast(cast, "i32_to_f32") is None
+                    or cast.inputs[0] is not self.source_results.get((binding["operand"], 0))):
+                continue
+            table = self.source_results.get((binding["table"], 0))
+            stored = self.constants.get(f"arg{table.index}") if isinstance(table, BlockArgument) else None
+            if (stored is None or stored.dtype != np.int32 or not stored.size
+                    or binding["bounds"] != [int(stored.min()), int(stored.max())]
+                    or not -126 <= binding["bounds"][0] <= binding["bounds"][1] <= 127):
+                continue
+            match = FP32_INTEGRAL_EXP2, maps
+            inputs = tuple(cast.inputs)
+            if not self._allows_fp32(match, op, inputs=inputs):
+                continue
+            covered = (cast, cast.outputs[0].owner, op.outputs[0].owner)
+            self.fp32_binaries[op] = match
+            self.fp32_casts[op] = (cast,)
+            self._fp32_cast_cover[op] = covered
+            self._fp32_cast_inputs[op] = inputs
+            self._fp32_cast_members.update(covered)
 
     def _bind_fp32_opmath(self, block):
         for op in block.ops:
@@ -1048,6 +1095,20 @@ class AuthoredSource(TypedSource):
             if match is not None and self.image_selection.allows(phase, match[2], "proof", operation=op):
                 self.gathers[op] = match
                 return (match[1],)
+        site = _site(op)
+        binding = self.dense_alias_sites.get(site)
+        if (binding is not None and (_at(op, "prov.aten") == binding["target"]
+                                     or binding["target"] == "aten.flatten.using_ints"
+                                     and _at(op, "prov.aten") == "aten.view.default")
+                and len(op.results) == 1 and op.results[0] in self._live_results):
+            alias = dense_alias.match(op, site, binding, self.source_results)
+            if alias is not None:
+                source, members = alias
+                producer = source.owner
+                if isinstance(producer, Block) or self.implementation(producer, self._decls) not in self.device_operations:
+                    self.dense_aliases[op] = source
+                    return members
+
         if op in self._fp32_cast_cover:
             return self._fp32_cast_cover[op]
         if op in self._fp32_cast_members:
@@ -1077,6 +1138,8 @@ class AuthoredSource(TypedSource):
     def covered_inputs(self, op):
         if op in self.gathers:
             return self.gathers[op][0]
+        if op in self.dense_aliases:
+            return (self.dense_aliases[op],)
         if op in self._fp32_cast_inputs:
             return self._fp32_cast_inputs[op]
         if op in self.qk_scales:
@@ -1099,6 +1162,8 @@ class AuthoredSource(TypedSource):
                     inputs=self._fp32_cast_inputs.get(op), literal=self._fp32_literals.get(op))
 
     def implementation(self, op, decls):
+        if op in self.dense_aliases:
+            return dense_alias.IMPLEMENTATION
         if op in self.layouts:
             match, _ = self.layouts[op]
             return match[0].source

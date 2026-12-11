@@ -201,6 +201,13 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=Fal
                 nan = builder.compare("ult", c(INFINITY), op("and", word, c(MAGNITUDE)))
                 result = op("or", word, op("shl", nan, c(22)))
                 invalid = c(0)
+            elif row.fp32_binary == "integral_exp2":
+                # The significand of 2**exponent is exactly one. Biased
+                # exponents 1..254 give normal FP32 words with zero fraction.
+                exponent, = words
+                biased = op("add", exponent, c(127))
+                result = op("shl", biased, c(23))
+                invalid = builder.compare("ule", c(254), op("sub", biased, c(1)))
             else:
                 arithmetic = multiply if row.fp32_binary == "mul" else add
                 result, invalid = arithmetic(builder, *words)
