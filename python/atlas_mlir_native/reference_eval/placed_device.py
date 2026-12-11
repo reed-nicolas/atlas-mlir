@@ -569,6 +569,14 @@ def call(target, args, kwargs, rules):
         from .evaluator import _convert
         device._rules(rules, contraction=False)
         return _convert(args[0], row.cast[1], cast_policy=row.cast[2])
+    if row is not None and row.name == "qk_scale":
+        _rtl(rules)
+        source, scale = args
+        magnitude = source.raw & 0x7fffffff
+        if np.any((source.raw & 0xffff) | (magnitude >= 0x7f800000)
+                  | ((magnitude != 0) & (magnitude < 0x02000000))):
+            raise ValueError("QK scale readout requires widened finite BF16 with a normal or zero FP32 product")
+        return Tensor(np.multiply(source.raw.view(np.float32), np.float32(scale)), "f32")
     if row is not None and row.name == "softmax" and selected_family is not None:
         modifier = "half_to_float" if target == "aten._softmax.default" else "dtype"
         _signature(args, kwargs, 2, 3, (modifier,))

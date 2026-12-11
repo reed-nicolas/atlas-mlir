@@ -26,10 +26,10 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
-from .families import bf16_literal_word, source_family
+from .families import QK_SCALE, bf16_literal_word, source_family
 from .mixed import digest
 from .model_import import decompositions
-from .reference_eval.evaluator import check_staged_source
+from .reference_eval.evaluator import check_qk_scale_source, check_staged_source
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
@@ -310,7 +310,7 @@ def _staged_source_sites(saved):
         if not all(isinstance(value, Tensor) for value in results):
             continue
         source = dict(target=target, result_container=isinstance(output, list), results=[
-            dict(dtype=str(value.dtype).removeprefix("torch."), shape=list(value.shape), device=str(value.device))
+            dict(dtype=str(value.dtype), shape=list(value.shape), device=str(value.device))
             for value in results
         ])
         data = node.args[0] if node.args else None
@@ -318,7 +318,7 @@ def _staged_source_sites(saved):
         operands = map_arg((node.args, node.kwargs), lambda arg: arg.meta.get("val"))
         try:
             check_staged_source(source, tuple(data.shape) if isinstance(data, Tensor) else None,
-                                (str(value.dtype).removeprefix("torch.")
+                                (str(value.dtype)
                                  for value in tree_leaves(operands) if isinstance(value, Tensor)))
         except ValueError:
             continue
@@ -347,6 +347,31 @@ def _vpu_literals(saved):
                 and source.device.type == result.device.type == "cpu"):
             literals[node.name] = {"operand": position, "dtype": "bf16", "bits": word}
     return literals
+
+
+def _qk_scale_sites(saved):
+    from torch import Tensor
+    from torch.fx import Node
+
+    sites = {}
+    for node in saved.graph.nodes:
+        if (node.op != "call_function" or str(node.target) != QK_SCALE.source
+                or node.kwargs or len(node.args) != 2):
+            continue
+        producer, literal = node.args
+        if not isinstance(producer, Node) or producer.op != "call_function" or len(producer.users) != 1:
+            continue
+        data, result = producer.meta.get("val"), node.meta.get("val")
+        if not isinstance(data, Tensor) or not isinstance(result, Tensor) or data.device.type != "cpu":
+            continue
+        source = dict(target=str(node.target), results=[
+            dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
+        try:
+            check_qk_scale_source(source, (str(data.dtype), tuple(data.shape)), literal, str(producer.target))
+        except ValueError:
+            continue
+        sites[node.name] = producer.name
+    return sites
 
 
 def _norm_literals(saved):
@@ -410,6 +435,8 @@ def capture_authored(source, output):
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
         receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
+    if scales := _qk_scale_sites(saved):
+        receipt["atlas"]["qk_scale_sites"] = scales
     receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
     native_sites = {call["node_id"] for call in calls}
