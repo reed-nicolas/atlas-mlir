@@ -58,7 +58,10 @@ class QuantizerImage:
     def batches(self):
         limit = functional_instruction_limit()
         if self.exponent is not None:
-            return (self,) if 512 + 256 * self.tiles <= limit else ()
+            # Fixed-scale PACK carries only the DMA pointers and tile index.
+            # Allow 64 words per iteration plus setup, tail and exit.
+            # The shared image gate proves the lowered control flow.
+            return (self,) if 512 + 64 * self.tiles <= limit else ()
         # Charge setup once and reserve room for every tile and every lane of
         # the exceptional branch. Each emitted launch also needs a CFG proof.
         capacity = min(256, (limit - 512) // self.dynamic_group_instructions)
