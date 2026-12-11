@@ -298,6 +298,7 @@ _SIDE_NAMES = ("tile_scale", "tile_bias")
 
 def _tile_source(geometry, images, ports, vpu, residency, keys):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
+    panel_qualifiers = "static inline" if all(vpu) else "static"
     parts = [f"""
 typedef struct {{
   atlas_host *host;
@@ -306,7 +307,7 @@ typedef struct {{
   uint8_t operand[{geometry.register_bytes}];
   uint16_t result[{rows * cols}];
 }} atlas_authored_context;
-static void atlas_panel(uint8_t *dst, const uint8_t *src, size_t stride, size_t offset,
+{panel_qualifiers} void atlas_panel(uint8_t *dst, const uint8_t *src, size_t stride, size_t offset,
                         size_t active_rows, size_t tile_rows) {{
   const size_t width = {width}u;
   const size_t valid = stride - offset < width ? stride - offset : width;
@@ -1073,8 +1074,9 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                     site.data: name for arithmetic, name in zip(rotary, ("fp32_sub", "fp32_add"), strict=True)
                     for site in arithmetic.attributes["prov.original_sites"]}
                 calls[index]["elided_sites"] = sorted({
-                    site.data for member in (*adapter._rotary_cover[op], op) if member not in rotary
-                    for site in member.attributes.get("prov.original_sites", ())})
+                    site.data for member in (*adapter._rotary_cover[op], op)
+                    for site in member.attributes.get("prov.original_sites", ())
+                    if site.data not in calls[index]["source_families"]})
             else:
                 calls[index]["source_sites"] = [site.data for site in op.attributes["prov.original_sites"]]
                 if row is not FP32_MUL_ONE:
