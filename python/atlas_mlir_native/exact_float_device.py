@@ -10,7 +10,7 @@ from .shared_dispatch_c import guarded
 from dataclasses import dataclass
 from math import prod
 
-from .families import PYTORCH_RNE
+from .families import PYTORCH_RNE, RAW_BF16_WIDEN
 from .memory_windows import dma_memory_windows, dma_span_in_window
 from .native_support import DRAM_BASE, TILE_BYTES, _aligned, io_memory_base as selected_io_base
 
@@ -20,7 +20,7 @@ OPS = {"bf16_to_f32": (2,4,"bf16-to-f32-exact-v1"),
        "f32_neg": (4,4,"f32-sign-bit-flip-v1"),
        "bf16_add": (2,2,"ieee754-bf16-add-rne-v1"),
        "bf16_sub": (2,2,"ieee754-bf16-sub-rne-v1")}
-FULL_DOMAIN_CASTS = {"f32_to_bf16": PYTORCH_RNE}
+FULL_DOMAIN_CASTS = {"f32_to_bf16": PYTORCH_RNE, "bf16_to_f32": RAW_BF16_WIDEN}
 MAX_SOURCE_ELEMENTS = 1 << 27
 
 # Tile-aligned policies leave at least 3% of the unchanged instruction budget
@@ -34,7 +34,7 @@ MAX_LEAF_ELEMENTS = {"bf16_to_f32": 20480, "f32_to_bf16": 18432,
 # lane loop, DMA waits and branch delays). Reserve 128 words for entry, the
 # final loop exit and status publication to allow for address materialization.
 # These charges select a candidate; compilation proves each emitted leaf.
-CAST_TILE_INSTRUCTIONS = {PYTORCH_RNE: 19_525}
+CAST_TILE_INSTRUCTIONS = {PYTORCH_RNE: 19_525, RAW_BF16_WIDEN: 9_810}
 CAST_FIXED_INSTRUCTIONS = 128
 
 # Conservative scheduling envelope for private binary tiles, including the
