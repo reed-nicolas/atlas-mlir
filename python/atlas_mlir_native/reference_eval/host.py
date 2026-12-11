@@ -1049,7 +1049,7 @@ def _fma32(a, b, c):
 
 
 def _antialias(target, args, kwargs, rules):
-    """F32 half-pixel linear downsampling in the pinned CPU tap order."""
+    """F32 half-pixel antialiased resize in the pinned CPU tap order."""
     names = ("output_size", "align_corners", "scale_factors") if target.endswith(".vec") else (
         "output_size", "align_corners", "scales_h", "scales_w")
     _signature(args, kwargs, 1, len(names) + 1, names)
@@ -1084,21 +1084,33 @@ def _antialias(target, args, kwargs, rules):
     values = _numbers(source)
     if not np.isfinite(values).all():
         raise ValueError("antialias resize requires finite input")
+    fixed_upsample = values.shape[2:] == (84, 84) and tuple(extents) == (256, 256)
+    if fixed_upsample and (any(scale is not None for scale in scales)
+                           or options.get("scale_factors") is not None):
+        raise ValueError("84-to-256 antialias resize requires no explicit scales")
     for axis in (3, 2):
         length, extent = values.shape[axis], extents[axis - 2]
-        scale, remainder = divmod(length, extent)
-        explicit = scales[axis - 2]
-        if (remainder or scale not in (1, 2) or length > 1 << 23
-                or explicit is not None and explicit != extent / length):
-            raise ValueError("antialias resize requires unchanged or factor-two dimensions")
+        if fixed_upsample:
+            # The half-pixel centers, tent weights and sums are exact in F32
+            # for this ratio. Clip the tap range before normalizing.
+            scale, radius, tap_offset = length / extent, 1, 0.5
+        else:
+            scale, remainder = divmod(length, extent)
+            explicit = scales[axis - 2]
+            if (remainder or scale not in (1, 2) or length > 1 << 23
+                    or explicit is not None and explicit != extent / length):
+                raise ValueError("antialias resize requires unchanged or factor-two dimensions, "
+                                 "or 84-to-256 spatial upsampling")
+            radius, tap_offset = scale, 0
         if scale == 1:
             continue
         lines = np.moveaxis(values, axis, -1)
         resized = np.empty((*lines.shape[:-1], extent), dtype=np.float32)
         for index in range(extent):
             center = (index + 0.5) * scale
-            start, end = max(0, int(center - scale)), min(length, int(center + scale))
-            weights = [scale - abs(pixel + 0.5 - center) for pixel in range(start, end)]
+            start = max(0, int(center - radius + tap_offset))
+            end = min(length, int(center + radius + tap_offset))
+            weights = [radius - abs(pixel + 0.5 - center) for pixel in range(start, end)]
             weight_sum = sum(weights)
             weighted = np.multiply(lines[..., start], np.float32(weights[0] / weight_sum))
             for pixel, weight in enumerate(weights[1:], start + 1):

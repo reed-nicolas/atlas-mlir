@@ -7,6 +7,36 @@ from test_source_reference_layout import _call, _input, _output, _value
 
 
 @pytest.mark.parametrize("overload", ["vec", "default"])
+def test_f32_dit_antialias_upsample_replays_pinned_cpu_bits(overload):
+    source = torch.randn(4, 3, 84, 84, generator=torch.Generator().manual_seed(23))
+    source[0, 0].zero_()
+    source[0, 0, :2, :2] = -0.0
+    source[0, 0, -1, -1] = 1.0
+    source[0, 1, 0, :2] = torch.tensor([1, -(1 << 31) + 1], dtype=torch.int32).view(torch.float32)
+    target = f"aten._upsample_bilinear2d_aa.{overload}"
+    args = [[256, 256], False, None]
+    if overload == "default":
+        args.append(None)
+    expected = getattr(torch.ops.aten._upsample_bilinear2d_aa, overload)(source, *args)
+    resize = _call("e", target, [_value("x"), *args], "float32", expected.shape)
+    resize["source_cpu_capability"] = torch.backends.cpu.get_cpu_capability().lower()
+    graph = [_input("x", "float32", source.shape), resize, _output("e")]
+    inputs = {"x": source.numpy().view(np.uint32)}
+    np.testing.assert_array_equal(evaluate(graph, {}, inputs).outputs.raw, expected.numpy().view(np.uint32))
+
+    resize["args"][3] = [1.0, 1.0] if overload == "vec" else 1.0
+    with pytest.raises(EvaluationError, match="no explicit scales"):
+        evaluate(graph, {}, inputs)
+    resize["args"][3] = None
+    resize["args"][1] = [256, 255]
+    with pytest.raises(EvaluationError, match="84-to-256"):
+        evaluate(graph, {}, inputs)
+    resize["args"][1:3] = [[256, 256], True]
+    with pytest.raises(EvaluationError, match="half-pixel"):
+        evaluate(graph, {}, inputs)
+
+
+@pytest.mark.parametrize("overload", ["vec", "default"])
 def test_f32_antialias_resize_replays_pinned_cpu_bits(overload):
     source = torch.randn(2, 3, 16, 24, generator=torch.Generator().manual_seed(23))
     source[..., 0, :2] = -0.0
@@ -26,8 +56,8 @@ def test_f32_antialias_resize_replays_pinned_cpu_bits(overload):
         evaluate(graph, {}, inputs)
     resize["source_cpu_capability"] = capability
 
-    resize["args"][3] = [0.5, 0.5] if overload == "vec" else 0.5
-    with pytest.raises(EvaluationError, match="no explicit scales"):
+    resize["args"][3] = [1.0, 0.5] if overload == "vec" else 1.0
+    with pytest.raises(EvaluationError, match="unchanged or factor-two"):
         evaluate(graph, {}, inputs, rules)
 
     resize["args"][1:4] = [[4, 12], False, None]
