@@ -30,7 +30,7 @@ from .export_loader import ExportBundle, load_export
 from .families import bf16_literal_word, source_family
 from .mixed import digest
 from .model_import import decompositions
-from .reference_eval.evaluator import check_staged_source, permutation_axes
+from .reference_eval.evaluator import check_staged_source, concat_axis, permutation_axes
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
@@ -395,7 +395,7 @@ def _permutation_sites(nodes):
     for node in nodes:
         target = str(node.target)
         row = source_family(target) if node.op == "call_function" else None
-        if (row is None or row.transport != "aligned_dma"
+        if (row is None or row.name != "permute"
                 or not node.args or not isinstance(node.args[0], Node)):
             continue
         operand = node.args[0]
@@ -411,6 +411,40 @@ def _permutation_sites(nodes):
             continue
         sites[node.name] = dict(target=target, operand=operand.name, axes=list(axes),
                                 input_shape=list(input_shape), output_shape=list(output_shape))
+    return sites
+
+
+def _concat_sites(nodes):
+    from torch import Tensor, bfloat16, float32
+    from torch.fx import Node
+
+    from .layout_transport import aligned_concat_segments
+
+    sites = {}
+    for node in nodes:
+        if node.op != "call_function" or str(node.target) != "aten.cat.default" or not node.args:
+            continue
+        operands = node.args[0]
+        if (not isinstance(operands, (tuple, list)) or any(not isinstance(value, Node) for value in operands)
+                or len(set(operands)) != len(operands)):
+            continue
+        result = node.meta.get("val")
+        if not isinstance(result, Tensor) or result.dtype not in (bfloat16, float32) or result.device.type != "cpu":
+            continue
+        inputs = tuple(operand.meta.get("val") for operand in operands)
+        if any(not isinstance(value, Tensor) or value.dtype != result.dtype or value.device.type != "cpu"
+               for value in inputs):
+            continue
+        shapes = tuple(tuple(value.shape) for value in inputs)
+        output_shape = tuple(result.shape)
+        width = result.element_size()
+        try:
+            axis = concat_axis(node.args, node.kwargs, len(output_shape))
+            aligned_concat_segments(shapes, output_shape, axis, width)
+        except ValueError:
+            continue
+        sites[node.name] = dict(operands=[value.name for value in operands], axis=axis, width=width,
+                                input_shapes=[list(shape) for shape in shapes], output_shape=list(output_shape))
     return sites
 
 
@@ -453,10 +487,16 @@ def capture_authored(source, output):
     native_sites = {call["node_id"] for call in calls}
     source_results = {(value["node_id"], value["result_index"]) for call in calls for value in call["operands"]
                       if value["input_index"] is None and value["node_id"] not in native_sites}
-    if permutations := _permutation_sites(_live_export_nodes(saved)):
+    live_nodes = _live_export_nodes(saved)
+    if permutations := _permutation_sites(live_nodes):
         receipt["atlas"]["permutation_sites"] = permutations
         for name, binding in permutations.items():
             source_results.update(((name, 0), (binding["operand"], 0)))
+    if concats := _concat_sites(live_nodes):
+        receipt["atlas"]["concat_sites"] = concats
+        for name, binding in concats.items():
+            source_results.add((name, 0))
+            source_results.update((operand, 0) for operand in binding["operands"])
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):

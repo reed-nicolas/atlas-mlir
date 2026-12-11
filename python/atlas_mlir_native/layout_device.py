@@ -16,7 +16,9 @@ import os
 from merlin.compiler.lower.c.layout import _element_bytes, _flat_map
 from merlin.compiler.semantic.model import IndexMap, pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError, verify_native_publication
-from .layout_transport import _ragged_transpose_tile_words, _ragged_transpose_words, _segment, _strides, virtual_transfers
+from .layout_transport import (
+    _ragged_transpose_tile_words, _ragged_transpose_words, _segment, _strides, concat_segments, virtual_transfers,
+)
 from .memory_windows import dma_span_in_window
 from .binding import DRAM_BASE, TARGET_IDENTITY, TILE_BYTES, RTL_REVISION, NATIVE_CHECKS, _native_pipeline, _scheduled_virtual_pipeline, _run, dram_slots
 
@@ -202,16 +204,9 @@ def prepare_source(source, *, io_memory_base=None):
             segments.append(_segment(0, shape, strides, _strides(shape, width), offset, 0, width))
     else:
         axis = dict(output.attrs).get("axis")
-        if (type(axis) is not int or not 0 <= axis < len(shape) or output.attrs != (("axis", axis),)
-                or output.index_maps or len(operands) < 2
-                or any(len(node.type.shape) != len(shape) or any(n != shape[i] for i, n in enumerate(node.type.shape) if i != axis) for node in operands)
-                or sum(node.type.shape[axis] for node in operands) != shape[axis]):
-            raise ValueError("device concat axis or dimensions differ")
-        start = 0
-        for index, node in enumerate(operands):
-            segments.append(_segment(index, node.type.shape, _strides(node.type.shape, width), _strides(shape, width), 0,
-                                     start * _strides(shape, width)[axis], width))
-            start += node.type.shape[axis]
+        if output.attrs != (("axis", axis),) or output.index_maps:
+            raise ValueError("device concat needs only a static axis")
+        segments.extend(concat_segments(tuple(node.type.shape for node in operands), shape, axis, width))
     if any(s["mode"] == "scalar" for s in segments):
         if len(segments) != 1 or segments[0]["output_offset"] or tuple(segments[0]["output_strides"]) != _strides(tuple(segments[0]["counts"])):
             raise ValueError("ragged segmented scalar scatter is outside selected layout contract")
