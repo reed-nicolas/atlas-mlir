@@ -1,4 +1,4 @@
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from hashlib import sha256
 from struct import iter_unpack
 import json
@@ -7,6 +7,7 @@ import shlex
 import subprocess
 from math import prod
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -26,11 +27,10 @@ from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
-from .mixed import digest
+from .mixed import MixedProgram, _describe, digest
 from .mixed_authored import _literals, vpu_match, vpu_operand_maps
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import QConv2DOp, QuantizeActOp
-from .tile_abi import TileABI
 from .static_quantize import emit_pack
 from . import authored_quantize, vpu_image
 
@@ -153,22 +153,25 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0):
     return (inputs, outputs[0]), residency
 
 
-def _tiles(design, geometry, k, out, tiles, *, onchip, bias, first_masks):
+def _tiles(tiles, k, *, bias, first_masks):
     from .model_executor import _compile
+
+    selection = tiles.selection
+    geometry = selection.geometry
 
     def image(panels, seeded, readout, mask):
         key = panels, seeded, readout, mask
-        if key not in tiles:
-            index = len(tiles)
-            job = out / f"tile-{index}"
-            _compile(design, geometry, panels, seeded, job, root=data_root(), onchip=onchip,
+
+        def build(job):
+            _compile(selection.design, geometry, panels, seeded, job, root=data_root(), onchip=selection.onchip,
                      readout=readout, load_sides=mask)
             root = job / "compiled"
             abi = json.loads((root / "abi.json").read_text())
             raw = (root / "program.bin").read_bytes()
             ports, residency = _tile_ports(abi, geometry, panels, seeded, readout, mask)
-            tiles[key] = index, raw, ports, False, residency
-        return tiles[key][0]
+            return raw, ports, False, residency, root
+
+        return tiles.image(key, build)[0]
 
     segments = list(geometry.segments(k))
     return [
@@ -197,6 +200,10 @@ def _imem_policy(design, images, payloads, sequences, capacity):
         policy["calls"] = [[i, [images[index]["path"] for index in launches]]
                            for i, launches in enumerate(sequences) if launches]
     return policy
+
+
+class DeviceWindowOverflow(ValueError):
+    pass
 
 
 def _layout(adapter, types, images, ports, residency, *, design, sequences, clock, workspace_bytes, calls,
@@ -264,7 +271,7 @@ def _layout(adapter, types, images, ports, residency, *, design, sequences, cloc
     image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
     if cursor + image_bytes > window["bytes"]:
         target = "device scratchpad" if onchip else "DDR window"
-        raise ValueError(f"OOT application and instruction images exceed the {target}")
+        raise DeviceWindowOverflow(f"OOT application and instruction images exceed the {target}")
     provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
                     window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
                     sys_clk_freq_hz=clock, images=image_rows, reservations=reservations)
@@ -484,22 +491,29 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry, *, operand_maps, literal=None):
+def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
+    selection = tiles.selection
+    geometry = selection.geometry
     shape = op.results[0].type.get_shape()
     if literal is not None:
         row = bind_vpu_literal(row, literal)
         operand_maps = (operand_maps[1 - literal["operand"]],)
     count = prod(shape)
     needed = -(-count // (geometry.result_bytes // 2))
-    launches = -(-needed // vpu_image.max_tiles(row, geometry))
+    limit = vpu_image.max_tiles(row, geometry)
+    if not needed or not limit:
+        raise ValueError("pointwise tiles do not fit the TileABI windows")
+    launches = -(-needed // limit)
     width = -(-needed // launches)
     key = row.name, width, row.sequence
-    if key not in tiles:
-        index = len(tiles)
-        image, (inputs, outputs) = vpu_image.compile_image(row, width, design, geometry, binaries,
-                                                              out / f"vpu-{index}")
-        tiles[key] = index, image, (inputs, dict(outputs[0], bytes=width * geometry.result_bytes)), True, None
-    index, _, ports, _, _ = tiles[key]
+
+    def build(work):
+        image, (inputs, outputs) = vpu_image.compile_image(row, width, selection.design, geometry,
+                                                         selection.binaries, work)
+        frame = (inputs, dict(outputs[0], bytes=width * geometry.result_bytes))
+        return image, frame, True, None, work
+
+    index, _, ports, _, _ = tiles.image(key, build)
     operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
     return _vpu(geometry, index, ports, shape, width, operand_maps, entry), [index] * launches, dma_bytes
@@ -580,7 +594,9 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _staged_phase(design, geometry, binaries, match, op, out, tiles, entry):
+def _staged_phase(tiles, match, op, entry):
+    selection = tiles.selection
+    geometry = selection.geometry
     row, _, operands, width, stride = match
     _, shape = _dtype(operands[0])
     output_dtype, _ = _dtype(op.results[0])
@@ -594,12 +610,12 @@ def _staged_phase(design, geometry, binaries, match, op, out, tiles, entry):
     launches = -(-groups // limit)
     count = -(-groups // launches) * parts
     key = row, width, count
-    if key not in tiles:
-        index = len(tiles)
+    def build(work):
         image, ports = vpu_image.compile_staged_image(
-            row, count, design, geometry, binaries, out / f"vpu-{index}", group_width=width)
-        tiles[key] = index, image, ports, True, None
-    index, _, ports, _, _ = tiles[key]
+            row, count, selection.design, geometry, selection.binaries, work, group_width=width)
+        return image, ports, True, None, work
+
+    index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype)
     dma_bytes = launches * sum(port["bytes"] for port in (*ports[0], *ports[1]))
@@ -726,20 +742,24 @@ def _quantize_phase(entry, quantizer, writes):
                      exponent_index=writes.index(quantizer.results[1]))
 
 
-def _device_quantize_phase(design, geometry, binaries, op, out, tiles, entry, writes):
+def _device_quantize_phase(tiles, op, entry, writes):
+    selection = tiles.selection
+    geometry = selection.geometry
     _quantizer_contract(op)
     plan = authored_quantize.plan_for(op, _literals(op), geometry.input_base)
-    batches = plan.batches()
+    batches = plan.batches() if plan is not None else ()
+    if not batches:
+        raise ValueError("activation quantizer has no device batches")
     outputs = [writes.index(result) for result in op.results]
     helpers, launches, dispatches = {}, [], []
     start = 0
     for batch in batches:
         key = ("quantizer", batch)
-        if key not in tiles:
-            index = len(tiles)
-            image, ports = authored_quantize.compile_image(batch, design, geometry, binaries, out / f"quantizer-{index}")
-            tiles[key] = index, image, ports, True, None
-        index, _, _, _, _ = tiles[key]
+        def build(work):
+            image, ports = authored_quantize.lower_image(batch, selection.design, geometry, selection.binaries, work)
+            return image, ports, True, None, work
+
+        index, _, _, _, _ = tiles.image(key, build)
         helper = f"{entry}_batch_{index}"
         helpers[helper] = authored_quantize.source(batch, index, helper, outputs)
         dispatches.append((helper, start))
@@ -752,12 +772,12 @@ def _device_quantize_phase(design, geometry, binaries, op, out, tiles, entry, wr
     return source, launches
 
 
-def _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
+def _attention_phase(tiles, adapter, operation, entry):
+    geometry = tiles.selection.geometry
     shape = _attention_contract(operation)
     batch, m, n, k = shape[:4]
     reuse = m > geometry.tile_m or n > geometry.tile_n or (batch > 1 and all(shape[4]))
-    selected = _tiles(design, geometry, k, oot, tiles, onchip=onchip, bias=False,
-                      first_masks=(1, 0) if reuse else (1,))
+    selected = _tiles(tiles, k, bias=False, first_masks=(1, 0) if reuse else (1,))
     launches = [images[int(row == col == 0 and (matrix == 0 or not all(shape[4])))] if len(images) > 1
                 else next(iter(images.values()))
                 for matrix in range(batch) for row in range(0, m, geometry.tile_m)
@@ -765,7 +785,8 @@ def _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, e
     return _attention(geometry, shape, selected, entry), launches
 
 
-def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
+def _linear_phase(tiles, adapter, operation, entry):
+    geometry = tiles.selection.geometry
     quantizer = operation.lhs_codes.owner
     if not isinstance(quantizer, QuantizeActOp):
         raise ValueError("authored linear requires a typed activation quantizer")
@@ -779,7 +800,7 @@ def _linear_phase(design, geometry, adapter, operation, oot, tiles, onchip, entr
         masks.append(bias_mask)
     if m > geometry.tile_m and 0 not in masks:
         masks.append(0)
-    selected = _tiles(design, geometry, k, oot, tiles, onchip=onchip, bias=bias, first_masks=masks)
+    selected = _tiles(tiles, k, bias=bias, first_masks=masks)
     launches = [images[0 if row else int(per_channel or col == 0) + bias_mask] if len(images) > 1
                 else next(iter(images.values()))
                 for col in range(0, n, geometry.tile_n) for row in range(0, m, geometry.tile_m)
@@ -812,15 +833,43 @@ def _host_phase(directory, entry, reads, writes, ops, profile, members):
     return phase, params, temporary_bytes
 
 
+def qualify_onchip(adapter):
+    """Size the full linked layout while optional device sites can still fall back."""
+    selection = adapter.image_selection
+    with TemporaryDirectory(prefix="atlas-onchip-layout-") as directory:
+        attempt = 0
+        while True:
+            tiles = selection.publication(selection.design, selection.binaries, onchip=True, target_memory=None)
+            mixed = MixedProgram(adapter, _describe(adapter), "")
+            try:
+                _publish_application(mixed, Path(directory) / str(attempt) / "application", clock=1,
+                                     runtime=data_root() / "runtime", tiles=tiles, window_only=True)
+            except DeviceWindowOverflow:
+                if not selection.exclude_largest(tiles):
+                    raise
+                adapter.staged.clear()
+                adapter._place()
+                attempt += 1
+            else:
+                return
+
+
 def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
+    selection = mixed.adapter.image_selection
+    if selection is None:
+        raise ValueError("application placement requires an image selection target")
+    tiles = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
+    _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
+
+
+def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False):
     adapter, manifest = mixed.adapter, mixed.manifest
-    geometry = TileABI.selected(design, binaries)
-    if onchip:
-        geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
+    selection = tiles.selection
+    geometry = selection.geometry
     inputs = (*adapter.inputs, *adapter.constants)
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
-    phases, entries, sources, members, tiles, sequences = [], [], [], {}, {}, []
+    phases, entries, sources, members, sequences = [], [], [], {}, []
     host_temporaries = {}
     calls = [dict(placement="accelerator" if step.target == "device" else "host",
                   context_index=i, launches_per_invocation=0) for i, step in enumerate(mixed.graph.steps)]
@@ -838,8 +887,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         elif step.target == "device" and row is not None and isinstance(ops[0], QuantizeActOp):
             if len(ops) != 1 or reads != list(ops[0].operands) or set(writes) != set(ops[0].results):
                 raise ValueError("activation quantizer must publish its source operand and both results")
-            source, quantizer_launches = _device_quantize_phase(design, geometry, binaries, ops[0], out.parent / "oot",
-                                                      tiles, entry, writes)
+            source, quantizer_launches = _device_quantize_phase(tiles, ops[0], entry, writes)
             launches = [batch["image"] for batch in quantizer_launches]
             sources.append(source)
             finite = sum(batch["load_bytes"] + batch["store_bytes"] for batch in quantizer_launches)
@@ -856,8 +904,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 match = adapter.staged[ops[0]]
                 if reads != match[2]:
                     raise ValueError("a VPU phase differs from its source operand order")
-                source, launches, dma_bytes = _staged_phase(design, geometry, binaries, match, ops[0],
-                                                           out.parent / "oot", tiles, entry)
+                source, launches, dma_bytes = _staged_phase(tiles, match, ops[0], entry)
             else:
                 literal = adapter.vpu_literal(ops[0])
                 _, chain = vpu_match(ops[0], literal)
@@ -872,8 +919,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                     calls[index]["source_operand_maps"] = maps
                 if literal is not None:
                     calls[index]["source_literal"] = literal
-                source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0], out.parent / "oot",
-                                                         tiles, entry, operand_maps=maps, literal=literal)
+                source, launches, dma_bytes = _vpu_phase(tiles, row, ops[0], entry, operand_maps=maps, literal=literal)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=dma_bytes,
@@ -884,8 +930,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 raise ValueError("authored contraction differs from placed operand order")
             if row is None or row.placement != "device":
                 raise ValueError("the Atlas device phase requires one typed contraction")
-            source, launches = _DEVICE_BUILDERS[row.name](
-                design, geometry, adapter, ops[0], out.parent / "oot", tiles, onchip, entry)
+            source, launches = _DEVICE_BUILDERS[row.name](tiles, adapter, ops[0], entry)
             sources.append(source)
             calls[index]["launches_per_invocation"] = len(launches)
             entries.append((entry, None))
@@ -902,10 +947,13 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
                            host_temporaries=host_temporaries)
-    placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, residency, design=design,
+    placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, residency,
+                                                         design=selection.design,
                                                          sequences=sequences, clock=clock,
-                                                         workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
-                                                         target_memory=target_memory)
+                                                         workspace_bytes=driver.workspace_bytes, calls=calls,
+                                                         onchip=selection.onchip, target_memory=selection.target_memory)
+    if window_only:
+        return
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])
