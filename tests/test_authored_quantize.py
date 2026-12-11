@@ -39,7 +39,7 @@ def replay(plan, image, ports, words, out):
     input_port, *masks = ports[0]
     codes, exponents = ports[1]
     groups = getattr(plan, "groups", 1)
-    data = np.zeros((groups, plan.padded), dtype="<u2")
+    data = np.zeros((groups, plan.padded), dtype="<u4" if plan.dtype == "f32" else "<u2")
     data[:, :words.shape[-1]] = words
     dram = [(input_port["address"], data.tobytes())]
     dram.extend((port["address"], np.array(mask, "<u2").tobytes())
@@ -76,14 +76,15 @@ def test_large_static_quantizer_has_one_proved_launch(target, tmp_path):
     assert exponent["bytes"] == 32 and plan.groups == 1
 
 
-def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monkeypatch):
-    from xdsl.dialects.builtin import StringAttr, TensorType, bf16, i8, i32
+@pytest.mark.parametrize("kind,elements,reject_at", [("bf16", 12 * 1024 * 1024, 1), ("f32", 32768, 2)])
+def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monkeypatch, kind, elements, reject_at):
+    from xdsl.dialects.builtin import StringAttr, TensorType, bf16, f32, i8, i32
     from xdsl.ir import Block
 
     from atlas_mlir_native.authored_application import _quantize_phase
 
-    shape = (12, 1024, 1024)
-    source, = Block(arg_types=[TensorType(bf16, shape)]).args
+    shape = (elements,)
+    source, = Block(arg_types=[TensorType(bf16 if kind == "bf16" else f32, shape)]).args
     attrs = {f"m2m.literal.{key}": StringAttr(json.dumps(value)) for key, value in
              dict(mode="static", reduce="tensor", rule="ref", static_exp=-8, code_dtype="uint8").items()}
     op = QuantizeActOp.build(operands=[source], result_types=[TensorType(i8, shape), TensorType(i32, ())],
@@ -93,17 +94,42 @@ def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monk
     adapter.quantizer_proof = placement_proof(design, {"design_sha256": design.sha256})
     assert adapter.target(op, op.name) == "device"
     failed = []
+    bound = authored_quantize.instruction_bound
 
     def reject(*args, **kwargs):
         failed.append(args)
-        return {"admitted": False, "instruction_bound": 1_000_001}
+        return {"admitted": False, "instruction_bound": 1_000_001} if len(failed) == reject_at else bound(*args, **kwargs)
 
     monkeypatch.setattr(authored_quantize, "instruction_bound", reject)
     adapter.quantizer_proof = placement_proof(design, {"design_sha256": design.sha256})
     assert adapter.target(op, op.name) == "host"
-    assert len(failed) == 1
+    assert len(failed) == reject_at
     phase = _quantize_phase("test_pack", op, list(op.results))
     assert "outputs[0]" in phase and "outputs[1]" in phase
+
+
+def test_fp32_static_pack_rounds_before_packing(target, quantize, tmp_path):
+    # Include signed zeros, denormals, ties, both infinities, NaNs that
+    # would round to infinity, and NaNs that would wrap under integer RNE.
+    edges = [0, 0x80000000, 1, 0x807fffff, 0x3f888000, 0x3f888001,
+             0x3f978000, 0x3f988000, 0x7f7f7fff, 0x7f7f8000,
+             0x7f800000, 0xff800000, 0x7f800001, 0xffffffff]
+    words = np.resize(np.asarray(edges, dtype="<u4"), (1, 521))
+    plan = QuantizerImage(words.size, -8, target[1].input_base, dtype="f32")
+    image, ports = compile_image(plan, *target, tmp_path / "image")
+    baseline = None
+    for flip in (False, True):
+        if flip:
+            words.view(np.uint8)[0, 5 * 4 + 3] ^= 0x80
+        codes, exponents, run = replay(plan, image, ports, words, tmp_path)
+        ref_codes, ref_exponent = quantize(torch.from_numpy(words).view(torch.float32),
+                                          "static", "tensor", "ref", -8, "uint8")
+        np.testing.assert_array_equal(codes, ref_codes.numpy())
+        np.testing.assert_array_equal(exponents, [ref_exponent.item()])
+        assert sum(event["bytes"] for event in run.dma if event["op"] == "load") == plan.traffic()["load_bytes"]
+        if flip:
+            assert np.flatnonzero(codes != baseline).tolist() == [5]
+        baseline = codes.copy()
 
 
 @pytest.mark.parametrize("width", [31, 1057])
