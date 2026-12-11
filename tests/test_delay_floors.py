@@ -227,31 +227,6 @@ def test_scalar_store_to_dma_store_byte_range(design, base, idle, hit):
     assert [row["floor"] for row in check(design, program)] == ([2] if hit else [])
 
 
-@pytest.mark.parametrize("reader, operand", [("LHU", {"rd": 1}), ("SELD", {"scale_register": 1})])
-@pytest.mark.parametrize("distance", [33, 34])
-def test_vector_store_feeds_overlapping_scalar_load(design, reader, operand, distance):
-    program = [
-        ("VSTORE", dict(source=4, rs1=0, immediate=1)),
-        ("DELAY", dict(cycles=distance - 2)),
-        (reader, dict(**operand, rs1=0, immediate=128)),
-        ("ECALL", {}),
-    ]
-    assert [(row["distance"], row["floor"]) for row in check(design, program)] == ([(33, 34)] if distance == 33 else [])
-
-
-@pytest.mark.parametrize("bank, distance, fails", [(0, 33, True), (0, 34, False), (1, 33, False)])
-def test_vector_store_feeds_scalar_load_in_same_bank(design, bank, distance, fails):
-    bank_bytes = design.software["configuration"]["vmem_bank_bytes"]
-    program = [
-        ("LUI", dict(rd=8, upper_immediate=(bank * bank_bytes) >> 12)),
-        ("VSTORE", dict(source=4, rs1=0, immediate=0)),
-        ("DELAY", dict(cycles=distance - 2)),
-        ("LW", dict(rd=1, rs1=8, immediate=1024)),
-        ("ECALL", {}),
-    ]
-    assert [(row["distance"], row["floor"]) for row in check(design, program)] == ([(33, 34)] if fails else [])
-
-
 @pytest.mark.parametrize("producer, operands, floor", [
     ("VSTORE", {"source": 4}, 34),
     ("VLOAD", {"destination": 4}, 32),

@@ -330,8 +330,8 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
                                          memory_base=geometry.input_base, trace_payloads=False)
     corrupted.memory[:] = runtime.memory
     corrupted.resident_vmem = runtime.resident_vmem
-    for index, word in enumerate(range(0, len(mutant), 4)):
-        corrupted.write(None, 0x20000 + 4 * index, int.from_bytes(mutant[word:word + 4], "little"))
+    for index in range(0, len(mutant), 4):
+        corrupted.write(None, 0x20000 + index, int.from_bytes(mutant[index:index + 4], "little"))
     corrupted.write(None, 0x40018, 1)
     with pytest.raises(AssertionError, match="device VMEM sides differ"):
         corrupted.finish()
