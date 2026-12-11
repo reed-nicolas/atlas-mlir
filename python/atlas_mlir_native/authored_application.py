@@ -1219,6 +1219,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             if reads != list(adapter.covered_inputs(op)):
                 raise ValueError("FP32 phase differs from its bound source operand order")
             match = adapter.fp32_binaries[op]
+            producer = adapter.fp32_cast_producers.get(op, op)
             layout = adapter.fp32_layout(op)
             rotary = layout["rotary"]
             source, launches, dma_bytes = _fp32_phase(tiles, match, op, entry, **layout)
@@ -1230,17 +1231,21 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                     site.data: name for arithmetic, name in zip(rotary, ("fp32_sub", "fp32_add"), strict=True)
                     for site in arithmetic.attributes["prov.original_sites"]}
                 calls[index]["elided_sites"] = sorted({
-                    site.data for member in (*adapter._rotary_cover[op], op)
+                    site.data for member in (*adapter._rotary_cover[producer], producer)
                     for site in member.attributes.get("prov.original_sites", ())
                     if site.data not in calls[index]["source_families"]})
             else:
-                calls[index]["source_sites"] = [site.data for site in op.attributes["prov.original_sites"]]
+                calls[index]["source_sites"] = [site.data for site in producer.attributes["prov.original_sites"]]
                 if row is not FP32_MUL_ONE:
                     calls[index]["source_operand_maps"] = match[1]
-                if op in adapter.fp32_split_sites:
+                if producer in adapter.fp32_split_sites:
                     calls[index]["elided_sites"] = sorted({
-                        site.data for view in adapter.fp32_split_sites[op]
+                        site.data for view in adapter.fp32_split_sites[producer]
                         for site in view.attributes["prov.original_sites"]})
+            for cast in adapter.fp32_casts.get(op, ()):
+                cast_row, _ = vpu_match(cast)
+                site, = cast.attributes["prov.original_sites"]
+                calls[index].setdefault("source_families", {})[site.data] = cast_row.name
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":

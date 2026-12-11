@@ -31,6 +31,12 @@ Atlas supplies the region plan today through a priority order and a selected fus
 
 Authored casts use the imported ATen operation with a parallel identity map, one typed `arith.truncf` or `arith.extf`, and a fresh result. The exact-float publisher bounds and checks each slice with the same native emitter used for standalone exact-float requests. Atlas uses unsigned word arithmetic for FP32-to-BF16 round-to-nearest-even and canonicalizes FP32 NaNs to C10's `0x7fc0`. BF16-to-FP32 shifts the raw word left by 16, preserving NaN payloads and signed zeros. Merlin keeps slice results in its application workspace until the full invocation succeeds.
 
+An authenticated cast can share an authored FP32 pointwise image when its widened
+result feeds only that row or the row's FP32 result feeds only the narrowing
+cast. The image reads or writes dense BF16 at that boundary and uses the
+standalone conversion arithmetic. The compiler commits the coverage only after
+the folded image passes the DMA, timing, memory and instruction-count checks.
+
 ## Numerics
 
 Authored FP32 addition lowers to scalar integer instructions. Capture binds both saved tensor operands
