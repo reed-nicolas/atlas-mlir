@@ -1,10 +1,11 @@
 """Bind the typed source operations of an authenticated Atlas capture."""
 
 import json
+from functools import cached_property
 from math import prod
 
 from xdsl.dialects.arith import ConstantOp
-from xdsl.dialects.builtin import FloatAttr, TensorType, bf16
+from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16
 from xdsl.dialects.tensor import SplatOp
 from xdsl.ir import Block, BlockArgument
 from xdsl.ir.affine import AffineExpr, AffineMap
@@ -12,7 +13,7 @@ from xdsl.ir.affine import AffineExpr, AffineMap
 from .authored_quantize import plan_for
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    DEVICE_OPS, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, LAYOUT_SOURCES, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -337,29 +338,23 @@ class TypedSource(LinalgSource):
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
+    device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES)
+
     def __init__(self, path, *, arguments, values, receipt, image_selection):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.staged = {}
+        self.permutation_sites = receipt["atlas"].get("permutation_sites", {})
+        self.layouts = {}
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [entry for entry in self.intrinsics.values() if family(entry[0]) is not None]
         if len(calls) != len(typed):
             raise ValueError("typed Atlas operation count differs from authenticated source")
-        producers = {}
-        block = self.block
-        for op, results in [(block.parent_op(), block.args),
-                            *((op, op.results) for op in self.nodes.values())]:
-            for binding in op.attributes.get("prov.source_results", ()):
-                fields = binding.data
-                key = (fields["site"].data, fields["index"].value.data)
-                position = fields["position"].value.data
-                if key in producers or not 0 <= position < len(results):
-                    raise ValueError("ambiguous or invalid imported source result")
-                producers[key] = results[position]
+        producers = self._source_results.copy()
         for (_, _, op), call in zip(typed, calls, strict=True):
             if (f"{op.name}.default" != call["target"]
                     or op.attributes["m2m.schema"].data != call["schema"]
@@ -388,8 +383,78 @@ class AuthoredSource(TypedSource):
 
             qualify_onchip(self)
 
+    @cached_property
+    def _source_results(self):
+        producers = {}
+        block = self.block
+        for op in (block.parent_op(), *block.ops):
+            results = block.args if op is block.parent_op() else op.results
+            for binding in op.attributes.get("prov.source_results", ()):
+                fields = binding.data
+                key = (fields["site"].data, fields["index"].value.data)
+                position = fields["position"].value.data
+                if key in producers or not 0 <= position < len(results):
+                    raise ValueError("ambiguous or invalid imported source result")
+                producers[key] = results[position]
+        return producers
+
+    @cached_property
+    def _live_results(self):
+        # Prepared authored tensors use SSA. Trace real consumers, including
+        # region captures, independently of the retained source bindings.
+        live = set()
+        for op in reversed(self.block.ops):
+            if not op.results or any(value in live for value in op.results):
+                live.update(value for inner in op.walk() for value in inner.operands)
+        return live
+
+    def _permutation_match(self, op):
+        if (op.name != "linalg.transpose" or (len(op.inputs), len(op.outputs), len(op.results)) != (1, 1, 1)
+                or not op.results[0].uses):
+            return None
+        sites = op.attributes.get("prov.original_sites", ())
+        if len(sites) != 1:
+            return None
+        site = sites.data[0].data
+        binding = self.permutation_sites.get(site)
+        if binding is None or op.results[0] not in self._live_results:
+            return None
+        row = source_family(binding["target"])
+        operand, init, result = op.inputs[0], op.outputs[0], op.results[0]
+        if (row is None or row.transport != "aligned_dma"
+                or source_family(_at(op, "prov.aten")) != row
+                or self._source_results.get((binding["operand"], 0)) is not operand
+                or self._source_results.get((site, 0)) is not result
+                or getattr(init.owner, "name", None) != "tensor.empty" or init.owner.operands
+                or init.type != result.type or not init.has_one_use()
+                or any(not isinstance(typ, TensorType) or typ.element_type != bf16
+                       or not isinstance(typ.encoding, NoneAttr) for typ in (operand.type, result.type))):
+            return None
+        block = op.body.block
+        body = tuple(block.ops)
+        if (len(block.args) != 2 or len(body) != 1 or body[0].name != "linalg.yield"
+                or tuple(body[0].operands) != (block.args[0],)):
+            return None
+        axes = tuple(op.permutation.iter_values())
+        input_shape, output_shape = operand.type.get_shape(), result.type.get_shape()
+        if (list(axes) != binding["axes"] or list(input_shape) != binding["input_shape"]
+                or list(output_shape) != binding["output_shape"]):
+            return None
+        from .layout_transport import aligned_permutation_segment
+
+        try:
+            segment = aligned_permutation_segment(input_shape, output_shape, axes)
+        except ValueError:
+            return None
+        return row, {"permutation": list(axes)}, (segment,)
+
     def covers(self, op):
-        from .authored_application import _staged_phase
+        from .authored_application import _layout_phase, _staged_phase
+
+        layout = self._permutation_match(op)
+        if layout is not None and self.image_selection.allows(_layout_phase, layout, op, "proof", operation=op):
+            self.layouts[op] = (layout, 1)
+            return (op.outputs[0].owner,)
 
         if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
             if self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
@@ -401,6 +466,9 @@ class AuthoredSource(TypedSource):
         return self.staged[op][2] if op in self.staged else None
 
     def implementation(self, op, decls):
+        if op in self.layouts:
+            match, _ = self.layouts[op]
+            return match[0].source
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def target(self, op, implementation):

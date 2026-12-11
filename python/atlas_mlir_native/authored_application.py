@@ -608,6 +608,61 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     return source, launches, tuple(map(sum, zip(*traffic)))
 
 
+def _layout_key(match, op):
+    row, claim, _ = match
+    return row.name, tuple(value.type for value in op.inputs), tuple(
+        (name, tuple(value) if isinstance(value, list) else value) for name, value in claim.items())
+
+
+def _layout_image(selection, segments, out):
+    from itertools import accumulate
+
+    from .layout_transport import virtual_transfers
+
+    input_sizes = tuple(prod(segment["counts"]) * segment["block_bytes"] for segment in segments)
+    size = sum(input_sizes)
+    src = selection.geometry.input_base
+    dst = src + size
+    addresses = tuple(accumulate(input_sizes[:-1], initial=src))
+    virtual = virtual_transfers(segments, input_addresses=addresses, output_address=dst,
+                                output_bytes=size, io_memory_base=src)
+    image, _, _ = vpu_image.compile_virtual(virtual, selection.design, selection.geometry,
+                                            selection.binaries, out)
+    inputs = [dict(address=address, bytes=count)
+              for address, count in zip(addresses, input_sizes, strict=True)]
+    return image, (inputs, dict(address=dst, bytes=size)), True, None, out
+
+
+def _layout_phase(tiles, match, op, entry, *, parts=1):
+    _, _, segments = match
+
+    def build(work):
+        return _layout_image(tiles.selection, segments, work)
+
+    index, _, (inputs, output), _, _ = tiles.image(_layout_key(match, op), build)
+    dst, size = output["address"], output["bytes"]
+    writes = "\n".join(
+        f"    if (ctx->io.write(ctx->io.context, {port['address']}u, "
+        f"(const uint8_t *)inputs[{i}] + part * {port['bytes']}u, {port['bytes']}u)) return -2;"
+        for i, port in enumerate(inputs))
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (status) return status;
+  for (size_t part = 0; part < {parts}u; ++part) {{
+{writes}
+    status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    if (ctx->io.read(ctx->io.context, {dst}u, (uint8_t *)outputs[0] + part * {size}u, {size}u)) return -2;
+  }}
+  return 0;
+}}
+"""
+    return source, [index] * parts, 2 * size
+
+
 def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype):
     inputs, outputs = ports
     parts = -(-width // vpu_image.TILE)
@@ -955,6 +1010,8 @@ def qualify_onchip(adapter):
                 if not selection.exclude_largest(tiles):
                     raise
                 adapter.staged.clear()
+                if hasattr(adapter, "layouts"):
+                    adapter.layouts.clear()
                 adapter._place()
                 attempt += 1
             else:
@@ -971,6 +1028,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 
 def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False):
     adapter, manifest = mixed.adapter, mixed.manifest
+    layouts = getattr(adapter, "layouts", {})
     selection = tiles.selection
     geometry = selection.geometry
     inputs = (*adapter.inputs, *adapter.constants)
@@ -1045,6 +1103,17 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                                 dma_bytes_per_invocation=dma_bytes,
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]])
             entries.append((entry, None))
+        elif step.target == "device" and len(ops) == 1 and ops[0] in layouts:
+            op, = ops
+            if reads != list(op.inputs) or writes != list(op.results):
+                raise ValueError("device layout differs from its dense source boundary")
+            match, parts = layouts[op]
+            source, launches, dma_bytes = _layout_phase(tiles, match, op, entry, parts=parts)
+            sources.append(source)
+            entries.append((entry, None))
+            site, = op.attributes["prov.original_sites"]
+            calls[index].update(family=match[0].name, source_sites=[site.data], **match[1],
+                                launches_per_invocation=len(launches), dma_bytes_per_invocation=dma_bytes)
         elif step.target == "device":
             if len(ops) != 1 or reads != list(ops[0].operands):
                 raise ValueError("authored contraction differs from placed operand order")
