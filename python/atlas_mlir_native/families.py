@@ -358,6 +358,7 @@ FAMILIES = (
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
     Family("permute", source="aten.permute.default", transport="aligned_dma"),
     Family("concat", source="aten.cat.default", transport="aligned_dma"),
+    Family("repeat_reshape", source="aten.reshape.default", transport="aligned_dma"),
 )
 
 _BY_OP = {row.op: row for row in FAMILIES if row.op}

@@ -290,6 +290,17 @@ _SIDE_NAMES = ("tile_scale", "tile_bias")
 
 def _tile_source(geometry, images, ports, vpu, residency, keys):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
+    panel = ""
+    if not all(vpu):
+        panel = f"""static void atlas_panel(uint8_t *dst, const uint8_t *src, size_t stride, size_t offset,
+                        size_t active_rows, size_t tile_rows) {{
+  const size_t width = {width}u;
+  const size_t valid = stride - offset < width ? stride - offset : width;
+  if (active_rows < tile_rows || valid < width) memset(dst, 0, tile_rows * width);
+  for (size_t row = 0; row < active_rows; ++row)
+    memcpy(dst + row * width, src + row * stride + offset, valid);
+}}
+"""
     parts = [f"""
 typedef struct {{
   atlas_host *host;
@@ -298,15 +309,7 @@ typedef struct {{
   uint8_t operand[{geometry.register_bytes}];
   uint16_t result[{rows * cols}];
 }} atlas_authored_context;
-static void atlas_panel(uint8_t *dst, const uint8_t *src, size_t stride, size_t offset,
-                        size_t active_rows, size_t tile_rows) {{
-  const size_t width = {width}u;
-  const size_t valid = stride - offset < width ? stride - offset : width;
-  if (active_rows < tile_rows || valid < width) memset(dst, 0, tile_rows * width);
-  for (size_t row = 0; row < active_rows; ++row)
-    memcpy(dst + row * width, src + row * stride + offset, valid);
-}}
-static inline float atlas_float(uint32_t bits) {{
+{panel}static inline float atlas_float(uint32_t bits) {{
   float result;
   memcpy(&result, &bits, sizeof result);
   return result;
@@ -516,9 +519,8 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
 
 
 def _layout_key(match, op):
-    row, claim, _ = match
-    return row.name, tuple(value.type for value in op.inputs), tuple(
-        (name, tuple(value) if isinstance(value, list) else value) for name, value in claim.items())
+    row, _, segments = match
+    return row.name, op.result_types, json.dumps(segments, sort_keys=True)
 
 
 def _layout_image(selection, segments, out):
@@ -527,9 +529,9 @@ def _layout_image(selection, segments, out):
     from .layout_transport import virtual_transfers
 
     input_sizes = tuple(prod(segment["counts"]) * segment["block_bytes"] for segment in segments)
-    size = sum(input_sizes)
+    size = sum(count * segment.get("repeat", 1) for count, segment in zip(input_sizes, segments, strict=True))
     src = selection.geometry.input_base
-    dst = src + size
+    dst = src + sum(input_sizes)
     addresses = tuple(accumulate(input_sizes[:-1], initial=src))
     virtual = virtual_transfers(segments, input_addresses=addresses, output_address=dst,
                                 output_bytes=size, io_memory_base=src)
@@ -968,7 +970,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             entries.append((entry, None))
         elif step.target == "device" and len(ops) == 1 and ops[0] in layouts:
             op, = ops
-            if reads != list(op.inputs) or writes != list(op.results):
+            if reads != list(adapter.layout_inputs[op]) or writes != list(op.results):
                 raise ValueError("device layout differs from its dense source boundary")
             match, parts = layouts[op]
             source, launches, dma_bytes = _layout_phase(tiles, match, op, entry, parts=parts)

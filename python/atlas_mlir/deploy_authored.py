@@ -135,8 +135,13 @@ class AuthoredStages:
                 if reference_site is None or call['reference_sites'] != [reference_site] or reference_site in sites:
                     raise Refusal('selected activation quantizer differs from its authenticated reference site')
                 sites[reference_site] = 'quantize_act'
-        if sites:
-            selected['device_source_sites'] = sites
+        folds = {site: call['repeated_permutation'] for call in deployment['calls']
+                 if 'repeated_permutation' in call for site in call['source_sites']}
+        repeated_permutations = {fold['site']: fold['axes'] for fold in folds.values()}
+        if folds:
+            selected['device_repeat_reshape_permutations'] = {site: fold['site'] for site, fold in folds.items()}
+        if sites or repeated_permutations:
+            selected['device_source_sites'] = sites | dict.fromkeys(repeated_permutations, 'permute')
         maps = {site: call['source_operand_maps'] for call in deployment['calls'] if 'source_operand_maps' in call
                 for site in call['source_sites']}
         if maps:
@@ -147,12 +152,16 @@ class AuthoredStages:
             selected['device_source_literals'] = literals
         permutations = {site: call['permutation'] for call in deployment['calls'] if 'permutation' in call
                         for site in call['source_sites']}
-        if permutations:
-            selected['device_permutations'] = permutations
+        if permutations or repeated_permutations:
+            selected['device_permutations'] = permutations | repeated_permutations
         concat_axes = {site: call['concat_axis'] for call in deployment['calls'] if 'concat_axis' in call
                        for site in call['source_sites']}
         if concat_axes:
             selected['device_concat_axes'] = concat_axes
+        repeats = {site: call['repeat_input_shape'] for call in deployment['calls'] if 'repeat_input_shape' in call
+                   for site in call['source_sites']}
+        if repeats:
+            selected['device_repeat_reshape_inputs'] = repeats
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']

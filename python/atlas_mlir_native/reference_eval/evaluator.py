@@ -526,6 +526,60 @@ def _check_concat_source(node, args, kwargs, target_rules):
     aligned_concat_segments(tuple(arg.raw.shape for arg in args[0]), shape, axis, width)
 
 
+def _check_repeated_permutation(site, singleton, input_shape, expanded_shape, output_shape,
+                                producers, values, target_rules, single_reader):
+    from ..layout_transport import repeat_reshape_segment
+
+    if (singleton["target"] not in {"aten.unsqueeze.default", "aten.reshape.default", "aten.view.default"}
+            or singleton["id"] not in single_reader):
+        raise ValueError("folded repeat needs an exclusive order-preserving singleton insertion")
+    permuted_ref, = _references(singleton["args"][0])
+    permutation = producers[permuted_ref]
+    if _sites(permutation) != [site] or permutation["id"] not in single_reader:
+        raise ValueError("folded repeat needs the claimed permutation as its exclusive source")
+
+    repeat_axis = next(i for i, (before, after) in enumerate(zip(input_shape, expanded_shape)) if before != after)
+    permuted = values[permuted_ref]
+    if (permuted.dtype != "bf16"
+            or permuted.raw.shape != input_shape[:repeat_axis] + input_shape[repeat_axis + 1:]):
+        raise ValueError("folded repeat must insert the broadcast axis without changing logical order")
+    original_ref, = _references(permutation["args"][0])
+    axes = target_rules["device_permutations"][site]
+    repeat_reshape_segment(input_shape, expanded_shape, output_shape,
+                           permutation=(values[original_ref].raw.shape, tuple(axes)))
+
+
+def _check_repeat_reshape_source(node, args, kwargs, producers, values, target_rules, single_reader):
+    from ..layout_transport import repeat_reshape_source
+
+    _arity(args, kwargs, 2)
+    shape, dtype = _layout_result(node)
+    refs = tuple(_references(node["args"][0]))
+    expand = producers.get(refs[0]) if len(refs) == 1 else None
+    if expand is None or expand["target"] != "aten.expand.default" or expand["id"] not in single_reader:
+        raise ValueError("repeated reshape needs an authenticated expand operand with an exclusive reader")
+    expand_args = expand.get("args", [])
+    expand_kwargs = expand.get("kwargs", {})
+    _arity(expand_args, expand_kwargs, 2, allowed=("implicit",))
+    incoming = tuple(_references(expand_args[0]))
+    operand = values[incoming[0]] if len(incoming) == 1 else None
+    expanded = args[0]
+    if (dtype != "bf16" or not isinstance(operand, Tensor) or operand.dtype != dtype
+            or not isinstance(expanded, Tensor) or expanded.dtype != dtype
+            or expand_kwargs.get("implicit", False) is not False):
+        raise ValueError("repeated reshape requires BF16 source boundaries and an explicit expand")
+    claims = target_rules.get("device_repeat_reshape_inputs", {})
+    sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
+    claim = claims.get(sites[0]) if len(sites) == 1 else None
+    if not isinstance(claim, list) or any(type(n) is not int for n in claim) or tuple(claim) != operand.raw.shape:
+        raise ValueError("claimed repeated reshape differs from the expand input shape")
+    repeat_reshape_source(operand.raw.shape, expanded.raw.shape, shape, expand_args[1], node["args"][1])
+    folded_site = target_rules.get("device_repeat_reshape_permutations", {}).get(sites[0])
+    if folded_site is not None:
+        _check_repeated_permutation(folded_site, producers[incoming[0]], operand.raw.shape, expanded.raw.shape,
+                                    shape, producers, values, target_rules, single_reader)
+
+
 def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     if row.plan == "staged_row":
         data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
@@ -592,7 +646,7 @@ def _claimed_device_row(node, target_rules, target):
     return None
 
 
-def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=None):
+def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=None, single_reader=()):
     """Check the claimed standalone implementation against the saved source."""
     target = node.get("target") or ""
     row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
@@ -606,6 +660,8 @@ def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=No
         raise ValueError("operand claim requires one standalone VPU source result")
     if row.name == "concat":
         _check_concat_source(node, args, kwargs, target_rules)
+    elif row.name == "repeat_reshape":
+        _check_repeat_reshape_source(node, args, kwargs, producers, values, target_rules, single_reader)
     elif row.transport == "aligned_dma":
         _check_permutation_source(node, args, kwargs, target_rules)
     elif row.lowered or row.plan == "staged_row":
@@ -876,12 +932,18 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
         raise ValueError(f"device-placed source sites are not in the source graph: {sorted(missing)}")
     operand_maps = (target_rules or {}).get("device_source_operand_maps", {})
     literals = (target_rules or {}).get("device_source_literals", {})
-    device_sites = ((target_rules or {}).get("device_source_sites") or {}).keys()
+    device_sites = (target_rules or {}).get("device_source_sites") or {}
     if not isinstance(operand_maps, Mapping) or operand_maps.keys() - device_sites:
         raise ValueError("operand map claims require device-placed source sites")
     if ("source_literal" in (target_rules or {}) or not isinstance(literals, Mapping)
             or literals.keys() - device_sites):
         raise ValueError("literal claims require device-placed source sites")
+    folds = (target_rules or {}).get("device_repeat_reshape_permutations", {})
+    if (not isinstance(folds, Mapping)
+            or any(device_sites.get(repeat) != "repeat_reshape" or not isinstance(permute, str)
+                   or device_sites.get(permute) != "permute" for repeat, permute in folds.items())
+            or len(set(folds.values())) != len(folds)):
+        raise ValueError("folded repeat claims require distinct device-placed permutation sites")
     token = _AUDIT.set(audit)
     try:
         result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,
@@ -908,7 +970,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 raise ValueError(reason)
             op = node["op"]
             if op == "placeholder":
-                _device_site_rules(node, target_rules, (), producers, env)
+                _device_site_rules(node, target_rules, (), producers, env, single_reader=single_reader)
                 _route("input")
                 value = _input(node, constants, inputs)
                 if node.get("input_kind") == "CONSTANT_TENSOR":
@@ -916,7 +978,8 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
             else:
                 args = _resolve(node.get("args", []), env, owners)
                 kwargs = _resolve(node.get("kwargs", {}), env, owners)
-                placed = _device_site_rules(node, target_rules, args, producers, env, kwargs=kwargs)
+                placed = _device_site_rules(node, target_rules, args, producers, env, kwargs=kwargs,
+                                            single_reader=single_reader)
                 writes = _writes(node.get("target"))
                 if (op == "call_function" and not writes and not _unrepeatable(node.get("target"))
                         and all(owners.get(ref, ref) in input_free

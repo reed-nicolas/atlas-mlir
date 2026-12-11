@@ -6,6 +6,7 @@ import os
 import pytest
 import torch
 from m2m import convert
+from m2m.api import _convert_exported_program
 from m2m.ir.text import module_to_text
 from merlin.contracts import load_design
 from xdsl.dialects.builtin import ArrayAttr, StringAttr, TensorType, i8, i32
@@ -14,11 +15,12 @@ from xdsl.dialects.func import ReturnOp
 from atlas_mlir.toolchain import bin_dir, data_root
 from atlas_mlir_native import device_image
 from atlas_mlir_native.authored_application import publish_application
-from atlas_mlir_native.authored_capture import _staged_source_sites
+from atlas_mlir_native.authored_capture import _repeat_reshape_sites, _staged_source_sites
 from atlas_mlir_native.authored_images import ImageSelection
 from atlas_mlir_native.mixed import MixedProgram, _describe
 from atlas_mlir_native.mixed_authored import AuthoredSource, vpu_match
 from atlas_mlir_native.model_import import decompositions
+from atlas_mlir_native.options import CodegenOptions, codegen_options
 from atlas_mlir_native.source_ops import QuantizeActOp
 
 
@@ -120,3 +122,41 @@ def test_refused_image_preserves_original_route(tmp_path, monkeypatch, family):
     assert len(published["provider"]["images"]) == len(device_keys) - 1
     if family == "quantize_act":
         assert [row["type"]["dtype"] for row in published["outputs"][-2:]] == ["i8", "i32"]
+
+
+def test_standalone_repeat_charges_resident_dispatch(tmp_path, monkeypatch):
+    class Repeat(torch.nn.Module):
+        def forward(self, x):
+            return x.expand(1, 4, 8, 64, 64).reshape(1, 32, 64, 64)
+
+    args = (torch.ones((1, 4, 1, 64, 64), dtype=torch.bfloat16),)
+    saved = torch.export.export(Repeat(), args)
+    repeats = _repeat_reshape_sites(saved.graph.nodes)
+    (site, binding), = repeats.items()
+    imported = _convert_exported_program(saved, args, conv_lowering=None, decompositions=decompositions("chip_bf16"),
+                                         source_results=((site, 0), (binding["expand"], 0), (binding["operand"], 0)))
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(imported.module))
+    design, binaries = load_design(os.environ["MERLIN_OOT_DESIGN"]), bin_dir()
+    receipt = {"atlas": {"calls": [], "repeat_reshape_sites": repeats}}
+    proved = []
+    original_proof = device_image.prove_instruction_budget
+
+    def record(work, binaries):
+        try:
+            original_proof(work, binaries)
+        finally:
+            proved.append(json.loads((work / "instruction_bound.json").read_text()))
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", record)
+    for cap, admitted in ((5978, False), (5980, True)):
+        with codegen_options(CodegenOptions(execution_instruction_limit=cap)):
+            selection = ImageSelection(design, binaries)
+            adapter = AuthoredSource(path, arguments=imported.arguments, values=args, receipt=receipt,
+                                     image_selection=selection)
+        assert bool(adapter.layouts) is admitted
+        assert {cmd["target"] for cmd in adapter.commands} == ({"device"} if admitted else {"host"})
+        bound = proved[-1]
+        assert bound["instruction_bound"] == 5978
+        assert bound["launch_instruction_bound"] == 5980
+        assert bound["admitted"] is admitted
