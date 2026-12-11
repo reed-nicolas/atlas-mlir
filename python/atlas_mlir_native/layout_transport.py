@@ -65,6 +65,50 @@ def aligned_permutation_segment(input_shape, output_shape, axes):
     return segment
 
 
+def repeat_reshape_segment(input_shape, expanded_shape, output_shape, *, permutation=None):
+    """Repeat a dense BF16 span and merge its repeat axis into the preceding axis."""
+    if (len(input_shape) != len(expanded_shape)
+            or any(type(n) is not int or n <= 0 for shape in
+                   (input_shape, expanded_shape, output_shape) for n in shape)):
+        raise ValueError("repeated reshape needs static positive extents")
+    changed = [i for i, (a, b) in enumerate(zip(input_shape, expanded_shape)) if a != b]
+    if len(changed) != 1 or changed[0] == 0 or input_shape[changed[0]] != 1:
+        raise ValueError("repeated reshape needs one broadcast axis after a dense axis")
+    axis, = changed
+    repeat = expanded_shape[axis]
+    prefix, tail = input_shape[:axis], input_shape[axis + 1:]
+    if output_shape != (*prefix[:-1], prefix[-1] * repeat, *tail):
+        raise ValueError("repeated reshape must merge the adjacent axes in logical order")
+    block = 2 * prod(tail)
+    if block % 32:
+        raise ValueError("repeated reshape needs whole aligned DMA runs")
+    if permutation is None:
+        segment = _segment(0, (prod(prefix),), (block,), (repeat * block,), 0, 0, block)
+    else:
+        producer_shape, axes = permutation
+        dense = (*prefix, *tail)
+        source_strides = _permutation_strides(producer_shape, dense, axes, 2)
+        destination = _strides(dense, 2)
+        output_strides = tuple(stride * repeat if i < axis else stride for i, stride in enumerate(destination))
+        segment = _segment(0, dense, source_strides, output_strides, 0, 0, 2)
+    if segment["mode"] != "dma":
+        raise ValueError("repeated reshape needs whole aligned DMA runs")
+    return dict(segment, repeat=repeat, repeat_stride=block)
+
+
+def repeat_reshape_source(input_shape, expanded_shape, output_shape, expand_sizes, reshape_sizes):
+    """Authenticate the shape literals before planning a fixed repeat map."""
+    if not all(isinstance(shape, (tuple, list)) and all(type(n) is int for n in shape)
+               for shape in (expand_sizes, reshape_sizes)):
+        raise ValueError("repeated reshape needs literal shape arguments")
+    if (len(input_shape) != len(expand_sizes)
+            or tuple(n if n != -1 else dim for n, dim in zip(expand_sizes, input_shape)) != expanded_shape
+            or len(reshape_sizes) != len(output_shape) or reshape_sizes.count(-1) > 1
+            or any(n not in (-1, dim) for n, dim in zip(reshape_sizes, output_shape))):
+        raise ValueError("repeated reshape differs from its source shape arguments")
+    return repeat_reshape_segment(input_shape, expanded_shape, output_shape)
+
+
 def xlu_segment(shape, strides):
     """Tile a dense last-axis byte swap whose two matrix extents align."""
     rows, columns = shape[-2:]
@@ -104,7 +148,7 @@ def transfer_dma_bytes(segments):
     for segment in segments:
         count = prod(segment["counts"])
         size = segment["block_bytes"]
-        store += count * size
+        store += count * size * segment.get("repeat", 1)
         if segment["mode"] == "xlu":
             size = sum(span for _, _, span in _xlu_load_windows(segment["source_row_bytes"], 32))
         load += count * size
@@ -443,16 +487,23 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
         def transport(sp, dp):
             if segment["mode"] == "dma":
                 size = segment["block_bytes"]
+                copies = segment.get("repeat", 1)
+                copy_stride = segment.get("repeat_stride", 0)
+
+                def copy(source, target, count):
+                    value = load(source, count)
+                    repeat(copies, source, target, 0, copy_stride,
+                           lambda unused, destination: store(value, destination, count))
+
                 if size <= 4096:
                     for start in range(0, size, 1024):
-                        count = min(1024, size-start)
-                        store(load(add(sp, start), count), add(dp, start), count)
+                        copy(add(sp, start), add(dp, start), min(1024, size - start))
                 else:
                     count, tail = divmod(size, 1024)
                     repeat(count, sp, dp, 1024, 1024,
-                           lambda source, target: store(load(source, 1024), target, 1024))
+                           lambda source, target: copy(source, target, 1024))
                     if tail:
-                        store(load(add(sp, count*1024), tail), add(dp, count*1024), tail)
+                        copy(add(sp, count * 1024), add(dp, count * 1024), tail)
                 return
             if segment["mode"] == "ragged_xlu":
                 ragged_transport(sp, dp, segment)

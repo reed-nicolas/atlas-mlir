@@ -451,6 +451,39 @@ def _concat_sites(nodes):
     return sites
 
 
+def _repeat_reshape_sites(nodes):
+    from torch import Tensor, bfloat16
+    from torch.fx import Node
+
+    from .layout_transport import repeat_reshape_source
+
+    sites = {}
+    for node in nodes:
+        if (node.op != "call_function" or str(node.target) != "aten.reshape.default"
+                or len(node.args) != 2 or node.kwargs):
+            continue
+        expand, reshape_sizes = node.args
+        if (not isinstance(expand, Node) or str(expand.target) != "aten.expand.default"
+                or len(expand.args) != 2 or set(expand.kwargs) - {"implicit"}
+                or expand.kwargs.get("implicit", False) is not False):
+            continue
+        operand, expand_sizes = expand.args
+        if not isinstance(operand, Node) or set(expand.users) != {node}:
+            continue
+        tensors = [value.meta.get("val") for value in (operand, expand, node)]
+        if any(not isinstance(value, Tensor) or value.dtype != bfloat16 or value.device.type != "cpu"
+               for value in tensors):
+            continue
+        shapes = tuple(tuple(value.shape) for value in tensors)
+        try:
+            repeat_reshape_source(*shapes, expand_sizes, reshape_sizes)
+        except ValueError:
+            continue
+        sites[node.name] = dict(operand=operand.name, expand=expand.name,
+                                shapes=[list(shape) for shape in shapes])
+    return sites
+
+
 def _quantizer_reference_sites(saved, archive):
     sites = quantizer_sites(archive)
     bound = {}
@@ -500,6 +533,10 @@ def capture_authored(source, output):
         for name, binding in concats.items():
             source_results.add((name, 0))
             source_results.update((operand, 0) for operand in binding["operands"])
+    if repeats := _repeat_reshape_sites(live_nodes):
+        receipt["atlas"]["repeat_reshape_sites"] = repeats
+        for name, binding in repeats.items():
+            source_results.update(((name, 0), (binding["expand"], 0), (binding["operand"], 0)))
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):

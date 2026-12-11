@@ -73,6 +73,38 @@ def test_authored_permutation_requires_whole_aligned_byte_runs():
         aligned_permutation_segment((2, 3, 16), (2, 3, 16), (1, 0, 2))
 
 
+@pytest.mark.parametrize("extra_reader", [None, "p", "u", "e"])
+def test_authored_repeat_fold_binds_the_exclusive_source_permutation(extra_reader):
+    x = np.arange(2 * 3 * 16, dtype=np.uint16).reshape(2, 3, 16) * 109
+    y = x ^ 0x8080
+    graph = [_input("x", "bfloat16", x.shape), _input("y", "bfloat16", y.shape),
+             _call("p", "aten.transpose.int", [_value("x"), 0, 1], "bfloat16", (3, 2, 16)),
+             _call("q", "aten.transpose.int", [_value("y"), 0, 1], "bfloat16", (3, 2, 16)),
+             _call("u", "aten.unsqueeze.default", [_value("p"), 1], "bfloat16", (3, 1, 2, 16)),
+             _call("e", "aten.expand.default", [_value("u"), [3, 4, 2, 16]], "bfloat16", (3, 4, 2, 16)),
+             _call("r", "aten.reshape.default", [_value("e"), [12, 2, 16]], "bfloat16", (12, 2, 16)),
+             _output("r")]
+    rules = {"device_source_sites": {"p:v0": "permute", "r:v0": "repeat_reshape"},
+             "device_permutations": {"p:v0": [1, 0, 2]},
+             "device_repeat_reshape_inputs": {"r:v0": [3, 1, 2, 16]},
+             "device_repeat_reshape_permutations": {"r:v0": "p:v0"}}
+    inputs = {"x": x, "y": y}
+    if extra_reader is not None:
+        graph[-1]["args"] = [[_value("r"), _value(extra_reader)]]
+        with pytest.raises(EvaluationError, match="exclusive"):
+            evaluate(graph, {}, inputs, rules)
+        return
+
+    result = evaluate(graph, {}, inputs, rules)
+    np.testing.assert_array_equal(result.outputs.raw, np.repeat(x.transpose(1, 0, 2), 4, axis=0))
+
+    rules["device_source_sites"] = {"q:v0": "permute", "r:v0": "repeat_reshape"}
+    rules["device_permutations"] = {"q:v0": [1, 0, 2]}
+    rules["device_repeat_reshape_permutations"] = {"r:v0": "q:v0"}
+    with pytest.raises(EvaluationError, match="needs the claimed permutation as its exclusive source"):
+        evaluate(graph, {}, inputs, rules)
+
+
 def test_authored_concat_claim_binds_axis_and_whole_dma_runs():
     x = (np.arange(32, dtype=np.uint16) * 0x111).reshape(2, 16)
     y = (np.arange(64, dtype=np.uint16) * 0x551).reshape(2, 32)

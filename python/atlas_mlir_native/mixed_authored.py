@@ -6,7 +6,8 @@ from math import prod
 
 from xdsl.dialects.arith import ConstantOp
 from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32
-from xdsl.dialects.tensor import SplatOp
+from xdsl.dialects.linalg.ops import GenericOp
+from xdsl.dialects.tensor import CollapseShapeOp, EmptyOp, ExpandShapeOp, SplatOp
 from xdsl.ir import Block, BlockArgument
 from xdsl.ir.affine import AffineExpr, AffineMap
 
@@ -23,6 +24,29 @@ from .source_ops import Atlas
 def _literals(op):
     return {key.removeprefix("m2m.literal."): json.loads(value.data)
             for key, value in op.attributes.items() if key.startswith("m2m.literal.")}
+
+
+def _flat_reshape(op):
+    if not isinstance(op, ExpandShapeOp) or len(op.operands) != 1:
+        return None
+    flat = op.operands[0]
+    collapse = flat.owner
+    if (not isinstance(collapse, CollapseShapeOp) or not flat.has_one_use()
+            or collapse.attributes.get("prov.original_sites") != op.attributes.get("prov.original_sites")):
+        return None
+    source, result = collapse.operands[0], op.results[0]
+    if any(not isinstance(v.type, TensorType) or v.type.element_type != bf16
+           or not isinstance(v.type.encoding, NoneAttr) for v in (source, flat, result)):
+        return None
+    before, after = source.type.get_shape(), result.type.get_shape()
+    if (flat.type.get_shape() != (prod(before),) or prod(before) != prod(after)
+            or tuple(op.static_output_shape.get_values()) != after):
+        return None
+    for reshape, shape in ((collapse, before), (op, after)):
+        groups = tuple(tuple(i.value.data for i in group) for group in reshape.reassociation)
+        if groups != (tuple(range(len(shape))),):
+            return None
+    return source, collapse
 
 
 def _unary_body(generic):
@@ -348,7 +372,10 @@ class AuthoredSource(TypedSource):
         self.staged = {}
         self.permutation_sites = receipt["atlas"].get("permutation_sites", {})
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
+        self.repeat_reshape_sites = receipt["atlas"].get("repeat_reshape_sites", {})
         self.layouts = {}
+        self.layout_inputs = {}
+        self.vpu_matches = {}
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
@@ -410,7 +437,7 @@ class AuthoredSource(TypedSource):
         return live
 
     def _permutation_match(self, op):
-        if (op.name != "linalg.transpose" or (len(op.inputs), len(op.outputs), len(op.results)) != (1, 1, 1)
+        if (getattr(op, "name", None) != "linalg.transpose" or (len(op.inputs), len(op.outputs), len(op.results)) != (1, 1, 1)
                 or not op.results[0].uses):
             return None
         sites = op.attributes.get("prov.original_sites", ())
@@ -487,14 +514,101 @@ class AuthoredSource(TypedSource):
             return None
         return row, {"concat_axis": axis}, segments
 
+    def _repeat_reshape_match(self, op):
+        flattened = _flat_reshape(op)
+        if flattened is None:
+            return None
+        expanded, collapse = flattened
+        sites = op.attributes.get("prov.original_sites", ())
+        if len(sites) != 1:
+            return None
+        site = sites.data[0].data
+        binding = self.repeat_reshape_sites.get(site)
+        result = op.results[0]
+        if (binding is None or result not in self._live_results
+                or self._source_results.get((site, 0)) is not result):
+            return None
+
+        expand = expanded.owner
+        if (not isinstance(expand, GenericOp) or not expanded.has_one_use()
+                or _at(expand, "prov.aten") != "aten.expand.default"
+                or self._source_results.get((binding["expand"], 0)) is not expanded
+                or (len(expand.inputs), len(expand.outputs), len(expand.results)) != (1, 1, 1)
+                or expand.library_call is not None):
+            return None
+        operand, init = expand.inputs[0], expand.outputs[0]
+        if (self._source_results.get((binding["operand"], 0)) is not operand
+                or not isinstance(init.owner, EmptyOp) or init.owner.operands
+                or init.type != expanded.type or not init.has_one_use()
+                or not isinstance(operand.type, TensorType) or operand.type.element_type != bf16
+                or not isinstance(operand.type.encoding, NoneAttr)):
+            return None
+        input_shape, expanded_shape, output_shape = (value.type.get_shape() for value in (operand, expanded, result))
+        if [list(shape) for shape in (input_shape, expanded_shape, output_shape)] != binding["shapes"]:
+            return None
+        from .layout_transport import repeat_reshape_segment
+
+        try:
+            segment = repeat_reshape_segment(input_shape, expanded_shape, output_shape)
+        except ValueError:
+            return None
+        rank = len(expanded_shape)
+        source = AffineMap(rank, 0, tuple(AffineExpr.constant(0) if before != after else AffineExpr.dimension(i)
+                                          for i, (before, after) in enumerate(zip(input_shape, expanded_shape))))
+        body = expand.body.block
+        if (tuple(m.data for m in expand.indexing_maps) != (source, AffineMap.identity(rank))
+                or len(expand.iterator_types) != rank
+                or any(it.data.value != "parallel" for it in expand.iterator_types)
+                or len(body.args) != 2 or body.first_op is None or body.first_op is not body.last_op
+                or body.first_op.name != "linalg.yield" or tuple(body.first_op.operands) != (body.args[0],)):
+            return None
+        match = source_family("aten.reshape.default"), {"repeat_input_shape": list(input_shape)}, (segment,)
+        return match, (operand,), (init.owner, expand, collapse)
+
+    def _fold_repeat_permutation(self, op, repeat):
+        from .layout_transport import repeat_reshape_segment
+
+        match, (operand,), covered = repeat
+        singleton = operand.owner
+        if not operand.has_one_use() or (flattened := _flat_reshape(singleton)) is None:
+            return None
+        permuted, flatten = flattened
+        permutation = permuted.owner
+        if not permuted.has_one_use() or (producer := self._permutation_match(permutation)) is None:
+            return None
+        row, claim, _ = match
+        input_shape = operand.type.get_shape()
+        expanded_shape = covered[1].results[0].type.get_shape()
+        original = permutation.inputs[0]
+        axes = producer[1]["permutation"]
+        try:
+            segment = repeat_reshape_segment(input_shape, expanded_shape, op.results[0].type.get_shape(),
+                                             permutation=(original.type.get_shape(), tuple(axes)))
+        except ValueError:
+            return None
+        (site,) = permutation.attributes["prov.original_sites"]
+        fused = row, dict(claim, repeated_permutation=dict(site=site.data, axes=axes)), (segment,)
+        return fused, (original,), (*covered, singleton, flatten, permutation, permutation.outputs[0].owner)
+
     def covers(self, op):
         from .authored_application import _layout_parts, _layout_phase, _staged_phase
+
+        if (repeat := self._repeat_reshape_match(op)) is not None:
+            for candidate in (self._fold_repeat_permutation(op, repeat), repeat):
+                if candidate is None:
+                    continue
+                layout, operands, covered = candidate
+                if self.image_selection.allows(_layout_phase, layout, op, "proof", operation=op):
+                    self.layouts[op] = (layout, 1)
+                    self.layout_inputs[op] = operands
+                    return covered
 
         layout = self._permutation_match(op) or self._concat_match(op)
         if layout is not None:
             for parts in _layout_parts(layout[2]):
                 if self.image_selection.allows(_layout_phase, layout, op, "proof", parts=parts, operation=op):
                     self.layouts[op] = (layout, parts)
+                    self.layout_inputs[op] = tuple(op.inputs)
                     return (op.outputs[0].owner,) if op.name == "linalg.transpose" else ()
 
         if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
@@ -504,6 +618,8 @@ class AuthoredSource(TypedSource):
         return super().covers(op)
 
     def covered_inputs(self, op):
+        if op in self.layout_inputs:
+            return self.layout_inputs[op]
         return self.staged[op][2] if op in self.staged else None
 
     def implementation(self, op, decls):
