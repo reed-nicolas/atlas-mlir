@@ -64,6 +64,63 @@ def add(builder, left, right):
     return op("or", choose(inf, result, large_inf), sign), bad
 
 
+def multiply(builder, left, right):
+    """Multiply full significands into two words before one FP32 rounding."""
+    op, cmp, choose, c = builder.binary, builder.compare, builder.select, builder.constant
+
+    def imm(kind, value, bits):
+        return op(kind, value, c(bits))
+
+    def unpack(word):
+        exponent = imm("shr", word, 23)
+        normal = cmp("ne", exponent, c(0))
+        exponent = op("add", exponent, op("xor", normal, c(1)))
+        significand = op("or", imm("and", word, HIDDEN - 1), imm("shl", normal, 23))
+        for bits in (16, 8, 4, 2, 1):
+            room = cmp("ult", significand, c(HIDDEN >> (bits - 1)))
+            delta = imm("shl", room, bits.bit_length() - 1) if bits > 1 else room
+            significand = op("shl", significand, delta)
+            exponent = op("sub", exponent, delta)
+        return significand, exponent
+
+    sign = imm("and", op("xor", left, right), SIGN)
+    left = imm("and", left, MAGNITUDE)
+    right = imm("and", right, MAGNITUDE)
+    inf = c(INFINITY)
+    any_zero = op("or", cmp("eq", left, c(0)), cmp("eq", right, c(0)))
+    any_inf = op("or", cmp("eq", left, inf), cmp("eq", right, inf))
+    bad = op("or", op("or", cmp("ult", inf, left), cmp("ult", inf, right)),
+             op("and", any_inf, any_zero))
+    a, x = unpack(left)
+    b, y = unpack(right)
+
+    def step(index, words):
+        high, low, multiplier = words
+        high = op("or", imm("shl", high, 1), imm("shr", low, 31))
+        low = imm("shl", low, 1)
+        selected = op("sub", c(0), imm("shr", multiplier, 31))
+        total = op("add", low, op("and", a, selected))
+        return [op("add", high, cmp("ult", total, low)), total, imm("shl", multiplier, 1)]
+
+    high, low, _ = builder.loop("significand_product", 24, [c(0), c(0), imm("shl", b, 8)], step)
+    carry = imm("and", imm("shr", high, 15), 1)
+    shift = op("or", c(20), carry)
+    shifted_low = op("shr", low, shift)
+    value = op("or", op("shl", high, imm("and", op("sub", c(32), shift), 31)), shifted_low)
+    value = op("or", value, cmp("ne", op("shl", shifted_low, shift), low))
+    # Bias the temporary exponent by an extra 256 to compare it unsigned.
+    biased = op("add", op("add", x, y), op("add", c(256 - 127), carry))
+    tiny = cmp("ult", biased, c(257))
+    shift = choose(op("sub", c(257), biased), c(0), tiny)
+    shift = imm("and", choose(shift, c(27), cmp("ult", shift, c(27))), 31)
+    shifted = op("shr", value, shift)
+    value = op("or", shifted, cmp("ne", op("shl", shifted, shift), value))
+    exponent = choose(c(1), op("sub", biased, c(256)), tiny)
+    packed = round_pack(builder, value, exponent)
+    packed = choose(c(0), packed, any_zero)
+    return op("or", choose(inf, packed, any_inf), sign), bad
+
+
 def round_pack(builder, value, exponent):
     """Round an extended significand once, ties to even, and encode its exponent."""
     op, cmp, choose, c = builder.binary, builder.compare, builder.select, builder.constant
@@ -121,7 +178,8 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs):
                 words.append(op("shl", value, c(16)) if width == 2 else value)
             if row.fp32_binary == "sub":
                 words[1] = op("xor", words[1], c(SIGN))
-            result, invalid = add(builder, *words)
+            arithmetic = multiply if row.fp32_binary == "mul" else add
+            result, invalid = arithmetic(builder, *words)
             builder.store("result", lane, result, 4)
             return [op("or", flags[0], invalid)]
 

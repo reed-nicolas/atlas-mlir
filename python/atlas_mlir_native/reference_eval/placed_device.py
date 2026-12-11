@@ -573,7 +573,7 @@ def call(target, args, kwargs, rules):
         _rtl(rules)
         words = [value.raw if value.dtype == "f32" else value.raw.astype(np.uint32) << 16 for value in args]
         with np.errstate(invalid="ignore", over="ignore", under="ignore"):
-            operation = {"add": np.add, "sub": np.subtract}[row.fp32_binary]
+            operation = {"add": np.add, "sub": np.subtract, "mul": np.multiply}[row.fp32_binary]
             result = operation(*(value.view(np.float32) for value in words), dtype=np.float32)
         if np.any(np.isnan(result)):
             raise ValueError("FP32 binary row refuses NaNs and undefined arithmetic")

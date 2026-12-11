@@ -495,8 +495,11 @@ def check_fp32_binary_source(row, node, operands):
                    for name, required, default in row.kwargs)):
         raise ValueError("FP32 binary row requires FP32 arithmetic, float tensor operands and the declared source modifiers")
     maps = standalone_operand_maps(row, shape, tuple(dims for _, dims in operands))
-    if maps is None:
-        raise ValueError("FP32 binary row requires static compatible operand maps")
+    if maps is None or (row.fp32_binary == "mul" and not (
+            len(shape) == 4 and sorted(maps, key=lambda axes: None not in axes)
+            == [(0, 1, None, 3), (0, 1, 2, 3)]
+            and all(_dtype(dtype) == "f32" for dtype, _ in operands))):
+        raise ValueError("FP32 binary row requires its admitted static operand maps and types")
     return maps
 
 
