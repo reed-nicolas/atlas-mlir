@@ -11,12 +11,13 @@ from __future__ import annotations
 
 from functools import lru_cache
 import operator
+from math import prod
 from pathlib import Path
 import subprocess
 
 import numpy as np
 
-from ..families import BINARY_KINDS, FAMILIES, REDUCE_KINDS, UNARY_KINDS, reduction_params, source_family
+from ..families import BINARY_KINDS, FAMILIES, REDUCE_KINDS, UNARY_KINDS, bind_norm, reduction_params, source_family
 from . import device
 from .evaluator import Tensor, _dtype
 
@@ -554,6 +555,55 @@ def call(target, args, kwargs, rules):
     if not handles(target):
         raise ValueError("no placed-device source adapter for " + str(target))
     routes = rules.get("selected_routes", [])
+    row = source_family(target)
+    if row is not None and row.name == "softmax" and rules.get("authored_vpu_family") == row.name:
+        modifier = "half_to_float" if target == "aten._softmax.default" else "dtype"
+        _signature(args, kwargs, 2, 3, (modifier,))
+        value, axis = args[:2]
+        option = args[2] if len(args) > 2 else kwargs.get(modifier)
+        dtype = "f32" if (modifier == "half_to_float" and option is True) else value.dtype
+        if modifier == "dtype" and option is not None:
+            dtype = _dtype(option)
+        bits = np.moveaxis(_operand(value), axis, -1)
+        result = evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row, [bits], guarded=False)
+        return _pack(np.moveaxis(result, -1, axis), dtype)
+    if row is not None and row.plan == "staged_row" and row.name != "softmax" and rules.get("authored_vpu_family") == row.name:
+        rms = row.name == "rms_norm"
+        names = ("weight", "eps") if rms else ("weight", "bias", "eps", "cudnn_enable")
+        _signature(args, kwargs, 2, 2 + len(names), names)
+        options = dict(zip(names, args[2:]))
+        if options.keys() & kwargs.keys():
+            raise ValueError("duplicate normalization source option")
+        options.update(kwargs)
+        source, suffix = args[:2]
+        suffix = tuple(suffix)
+        if not suffix or source.raw.shape[-len(suffix):] != suffix:
+            raise ValueError("normalized shape differs from its source")
+        width = prod(suffix)
+        shape = (*source.raw.shape[:-len(suffix)], width)
+        operands = {"x": _operand(source).reshape(shape)}
+        affine = []
+        for option, name in (("weight", "w"), ("bias", "b")):
+            value = options.get(option)
+            if value is not None and value.raw.shape != suffix:
+                raise ValueError("affine shape differs from the normalized shape")
+            if value is not None:
+                affine.append(option)
+                operands[name] = _operand(value).reshape(width)
+        epsilon = options.get("eps", None if rms else 1e-5)
+        if rms and epsilon is None:
+            if source.dtype != "f32":
+                raise ValueError("authored BF16 RMSNorm requires an explicit epsilon")
+            epsilon = 2.0 ** -23
+        row = bind_norm(row, epsilon, affine)
+        result = evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row,
+                                   [operands[name] for name in row.inputs], guarded=False)
+        output = _pack(result.reshape(source.raw.shape), source.dtype)
+        if target == "aten.native_layer_norm.default":
+            keep = (*shape[:-1], *([1] * len(suffix)))
+            zeros = Tensor(np.zeros(keep, np.float32), "f32")
+            return output, zeros, zeros
+        return output
     from .stages import composite_silu_route
     composite_silu = composite_silu_route(target, routes)
     if "source_exact_float_device" in routes and not composite_silu:
@@ -574,6 +624,8 @@ def call(target, args, kwargs, rules):
     row = source_family(target)
     if row is not None and row.name == "quantize_act":
         return _quantizer(row, args, kwargs, rules)
+    if row is not None and row.plan == "staged_row":
+        raise ValueError("staged reduction requires an authored device placement")
     if row is not None:
         _signature(args, kwargs, len(row.inputs), allowed=tuple(name for name, _, _ in row.kwargs))
         if any(kwargs.get(name, default) != value for name, value, default in row.kwargs):

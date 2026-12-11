@@ -484,6 +484,107 @@ def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry):
     return _vpu(geometry, index, ports, count, width, operands, entry), [index] * launches, dma_bytes
 
 
+def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype):
+    inputs, outputs = ports
+    parts = -(-width // vpu_image.TILE)
+    tile_rows = vpu_image.LANES if width <= vpu_image.LANES else 1
+    tile_width = vpu_image.TILE // tile_rows
+    count = len(outputs)
+    mask_writes = []
+    for mask in inputs[count * len(operands):]:
+        physical = np.frombuffer(bytes.fromhex(mask["bf16_row_major"]), "<u2").reshape(32, 2, 16)
+        words = ", ".join(f"0x{word:04x}" for word in physical.transpose(1, 0, 2).flat)
+        name = f"mask_{mask['index']}"
+        mask_writes.append(f"""  static const uint16_t {name}[] = {{{words}}};
+  if (ctx->io.write(ctx->io.context, {mask['address']}u, (const uint8_t *){name}, sizeof {name})) return -2;""")
+
+    pointers, writes = [], []
+    for position, (name, value) in enumerate(operands):
+        dtype, _ = _dtype(value)
+        pointers.append(f"  const uint{16 if dtype == 'bf16' else 32}_t *{name} = inputs[{position}];")
+        source = f"{name}[offset]" if name == "x" else f"{name}[c]"
+        live = f"r < {rows}u && c < {width}u" if name == "x" else f"c < {width}u"
+        word = f"bits = {source};" if dtype == "bf16" else f"""uint32_t raw = {source};
+          if ((raw & 0x7fffffffu) > 0x7f800000u) return -2;
+          bits = (uint16_t)((raw + 0x7fffu + ((raw >> 16) & 1u)) >> 16);"""
+        offset = (f"          size_t offset = ((r / {stride}u) * {width}u + c) * {stride}u + r % {stride}u;\n"
+                  if name == "x" else "")
+        position_base = inputs[position]["address"]
+        row_coordinate = f"        size_t r = row_base + i / {tile_width}u;\n" if name == "x" else ""
+        writes.append(f"""      for (size_t i = 0; i < 1024u; ++i) {{
+        size_t c = col_base + i % {tile_width}u;
+{row_coordinate}        uint16_t bits = 0;
+        if ({live}) {{
+{offset}          {word}
+        }}
+        tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u] = bits;
+      }}
+      if (ctx->io.write(ctx->io.context, {position_base}u + t * {len(operands)}u * sizeof tile,
+                        (const uint8_t *)tile, sizeof tile)) return -2;""")
+    store = "bits" if output_dtype == "bf16" else "(uint32_t)bits << 16"
+    coordinates = f"""      size_t row_base = base + (t / {parts}u) * {tile_rows}u;
+      size_t col_base = (t % {parts}u) * 1024u;"""
+    return f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+{chr(10).join(pointers)}
+  uint{16 if output_dtype == "bf16" else 32}_t *result = outputs[0];
+  uint16_t tile[1024];
+{chr(10).join(mask_writes)}
+  for (size_t base = 0; base < {rows}u; base += {count // parts * tile_rows}u) {{
+    for (size_t t = 0; t < {count}u; ++t) {{
+{coordinates}
+{chr(10).join(writes)}
+    }}
+    int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + count}u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    for (size_t t = 0; t < {count}u; ++t) {{
+{coordinates}
+      if (ctx->io.read(ctx->io.context, {outputs[0]['address']}u + t * sizeof tile,
+                       (uint8_t *)tile, sizeof tile)) return -2;
+      for (size_t i = 0; i < 1024u; ++i) {{
+        size_t r = row_base + i / {tile_width}u, c = col_base + i % {tile_width}u;
+        if (r < {rows}u && c < {width}u) {{
+          size_t offset = ((r / {stride}u) * {width}u + c) * {stride}u + r % {stride}u;
+          uint16_t bits = tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u];
+          result[offset] = {store};
+        }}
+      }}
+    }}
+  }}
+  return 0;
+}}
+"""
+
+
+def _staged_phase(design, geometry, binaries, match, op, out, tiles, entry):
+    row, _, operands, width, stride = match
+    _, shape = _dtype(operands[0])
+    output_dtype, _ = _dtype(op.results[0])
+    rows = prod(shape) // width
+    tile_rows = vpu_image.LANES if width <= vpu_image.LANES else 1
+    groups = -(-rows // tile_rows)
+    parts = -(-width // vpu_image.TILE)
+    limit = vpu_image.staged_tile_limit(row, width, geometry) // parts
+    if limit < 1:
+        raise ValueError("a staged reduction group does not fit the TileABI windows")
+    launches = -(-groups // limit)
+    count = -(-groups // launches) * parts
+    key = row, width, count
+    if key not in tiles:
+        index = len(tiles)
+        image, ports = vpu_image.compile_staged_image(
+            row, count, design, geometry, binaries, out / f"vpu-{index}", group_width=width)
+        tiles[key] = index, image, ports, True, None
+    index, _, ports, _, _ = tiles[key]
+    source = _staged_source(index, entry, ports, rows, width, stride,
+                            tuple(zip(row.inputs, operands, strict=True)), output_dtype)
+    dma_bytes = launches * sum(port["bytes"] for port in (*ports[0], *ports[1]))
+    return source, [index] * launches, dma_bytes
+
+
 def _attention_contract(op):
     _, lhs = _dtype(op.lhs_codes)
     _, rhs = _dtype(op.rhs_codes)
@@ -709,10 +810,17 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                 reference_sites=[ops[0].attributes["m2m.fx_node"].data])
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
-            if reads != list(vpu_match(ops[0])[1][0].inputs):
-                raise ValueError("a VPU phase differs from its source operand order")
-            source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0], out.parent / "oot",
-                                                     tiles, entry)
+            if row.plan == "staged_row":
+                match = adapter.staged[ops[0]]
+                if reads != match[2]:
+                    raise ValueError("a VPU phase differs from its source operand order")
+                source, launches, dma_bytes = _staged_phase(design, geometry, binaries, match, ops[0],
+                                                           out.parent / "oot", tiles, entry)
+            else:
+                if reads != list(vpu_match(ops[0])[1][0].inputs):
+                    raise ValueError("a VPU phase differs from its source operand order")
+                source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0],
+                                                       out.parent / "oot", tiles, entry)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=dma_bytes,

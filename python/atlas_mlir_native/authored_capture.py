@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 from math import copysign, prod
+import operator
 from pathlib import Path
 import tempfile
 import tomllib
@@ -306,8 +307,12 @@ def _norm_literals(saved):
             epsilon = 2.0 ** -23
         if (isinstance(shape, (tuple, list)) and all(type(width) is int for width in shape)
                 and type(epsilon) in (int, float)):
+            primary_only = str(node.target) != "aten.native_layer_norm.default" or all(
+                use.op == "call_function" and use.target is operator.getitem and use.args[1] == 0
+                for use in node.users)
             result[node.name] = dict(target=target, shape=list(shape), epsilon=epsilon,
-                                     affine=[name for name in ("weight", "bias") if options.get(name) is not None])
+                                     affine=[name for name in ("weight", "bias") if options.get(name) is not None],
+                                     primary_only=primary_only)
     return result
 
 
@@ -349,9 +354,11 @@ def capture_authored(source, output):
         stage = work / "published"
         stage.mkdir()
         bundle = capture(workload, format="as_authored", out=stage / "bundle",
-                         decompositions=decompositions(), dialects=(Atlas,))
+                         decompositions=decompositions(receipt["atlas"].get("reduction_precision")),
+                         dialects=(Atlas,))
         model = bundle / "programs" / "forward" / "model.mlir"
         norms = _norm_literals(saved)
+        receipt["atlas"]["norm_literals"] = norms
         orders = _host_orders(parse_module(model.read_text(), dialects=(Atlas,)), norms)
         source.verify_unchanged()
         binding = {"schema": "atlas.authored_capture.v1",

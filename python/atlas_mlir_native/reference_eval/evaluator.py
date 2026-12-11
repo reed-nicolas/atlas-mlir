@@ -95,7 +95,7 @@ class EvaluationResult:
     ordinary_framework_kernels_called: bool = False
 
 
-def _unsupported(node):
+def _unsupported(node, target_rules=None):
     op, target = node.get("op"), str(node.get("target", ""))
     if op == "placeholder":
         if node.get("input_kind") not in {"USER_INPUT", "PARAMETER", "BUFFER", "CONSTANT_TENSOR"}:
@@ -114,7 +114,8 @@ def _unsupported(node):
     from . import host, device
     if target not in _BUFFER_OPS:
         target = _out_of_place(target) or target
-    if target not in _HOST_OPS | _BUFFER_OPS and not host.handles(target) and not device.handles(target):
+    if (target not in _HOST_OPS | _BUFFER_OPS and not host.handles(target) and not device.handles(target)
+            and _device_site_rules(node, target_rules, target) is None):
         return "no independent source handler"
     return None
 
@@ -229,7 +230,7 @@ def inspect_ops(nodes: Sequence[Mapping], target_rules: Mapping | None = None) -
         # Placeholder names are bindings, not operation families.
         key = str(node.get("op")) if node.get("op") in {"placeholder", "output"} else target
         counts[key] += 1
-        reason = _unsupported(node)
+        reason = _unsupported(node, target_rules)
         record = {"target": key, "first_node_id": str(node.get("id", "<missing-id>"))}
         if reason:
             record["reason"] = reason
@@ -406,7 +407,7 @@ def _device_site_rules(node, target_rules, target):
         if site in sites:
             if getattr(source_family(target), "name", None) != sites[site]:
                 raise ValueError(f"device-placed source site {site} differs from family row {sites[site]}")
-            return {**target_rules, "execution": "device"}
+            return {**target_rules, "execution": "device", "authored_vpu_family": sites[site]}
     return None
 
 
@@ -688,7 +689,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
         try:
             if seen_output:
                 raise ValueError("source node appears after output")
-            reason = _unsupported(node)
+            reason = _unsupported(node, target_rules)
             if reason:
                 raise ValueError(reason)
             op = node["op"]

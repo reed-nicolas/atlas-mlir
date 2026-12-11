@@ -11,8 +11,8 @@ pinned atlas-torchao chip profile. It admits finite BF16 inputs that produce a f
 The test checks its digest over all 65,536 input words.
 """
 
-from dataclasses import dataclass, field
-from math import prod
+from dataclasses import dataclass, field, replace
+from math import isfinite, prod
 import struct
 
 
@@ -148,6 +148,39 @@ SIGMOID_LOWERED = (
     ("arith.truncf", "linalg.yield"),
 )
 
+SOFTMAX_STEPS = (
+    ("m", "row_max", ("x", 0xFF80)),
+    ("d", "sub", ("x", "m")),
+    ("f", "max", ("d", EXP_FLOOR)),
+    ("e", "exp", ("f",)),
+    ("s", "row_sum", ("e", 0x0000)),
+    ("r", "recip", ("s",)),
+    ("y", "mul", ("e", "r")),
+)
+
+LAYERNORM_STEPS = (
+    ("s", "row_sum", ("x", 0)),
+    ("m", "mul", ("s", "inv_n")),
+    ("d", "sub", ("x", "m")),
+    ("q", "mul", ("d", "d")),
+    ("t", "row_sum", ("q", 0)),
+    ("v", "mul", ("t", "inv_n")),
+    ("p", "add", ("v", 0x3728)),
+    ("sd", "sqrt", ("p",)),
+    ("r", "recip", ("sd",)),
+    ("n", "mul", ("d", "r")),
+)
+
+RMSNORM_STEPS = (
+    ("q", "square", ("x",)),
+    ("s", "row_sum", ("q", 0)),
+    ("v", "mul", ("s", "inv_n")),
+    ("p", "add", ("v", 0x3728)),
+    ("sd", "sqrt", ("p",)),
+    ("r", "recip", ("sd",)),
+    ("n", "mul", ("x", "r")),
+)
+
 QUANTIZE_REDUCTIONS = (
     ("min_rows", "row_min", ("x", 0)),
     ("minimum", "col_min", ("min_rows", 0)),
@@ -194,6 +227,12 @@ FAMILIES = (
                     ("arith.constant",) * 4 + ("arith.mulf",) * 3
                     + ("arith.addf", "arith.mulf", "math.tanh", "arith.addf", "arith.mulf", "arith.mulf", "linalg.yield"),
                     ("arith.truncf", "linalg.yield"))),
+    Family("softmax", source="aten._softmax.default", sequence=SOFTMAX_STEPS,
+           plan="staged_row", layout="chunk_rows"),
+    Family("layer_norm", source="aten.layer_norm.default", sequence=LAYERNORM_STEPS,
+           plan="staged_row", layout="chunk_rows", params=("inv_n",)),
+    Family("rms_norm", source="aten.rms_norm.default", sequence=RMSNORM_STEPS,
+           plan="staged_row", layout="chunk_rows", params=("inv_n",)),
 )
 
 _BY_OP = {row.op: row for row in FAMILIES if row.op}
@@ -202,8 +241,27 @@ if (len({row.name for row in FAMILIES}) != len(FAMILIES) or len(_BY_OP) != sum(b
         or len(_BY_SOURCE) != sum(bool(row.source) for row in FAMILIES)):
     raise AssertionError("family names, ops, and sources must be unique")
 
+_BY_SOURCE["aten.softmax.int"] = _BY_SOURCE["aten._softmax.default"]
+_BY_SOURCE["aten.native_layer_norm.default"] = _BY_SOURCE["aten.layer_norm.default"]
+
+
+def bind_norm(row, epsilon, affine):
+    """Bind the source epsilon and select the sequence for its affine operands."""
+    if not isfinite(epsilon) or not 0 <= epsilon <= 3.3895313892515355e38:
+        raise ValueError("normalization epsilon is outside the BF16 domain")
+    bits, = struct.unpack("<I", struct.pack("<f", epsilon))
+    eps = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+    sequence = tuple((result, kind, ("v", eps) if result == "p" else operands)
+                     for result, kind, operands in row.sequence)
+    if row.name == "layer_norm" or "weight" in affine:
+        sequence += (("a", "mul", ("n", "w" if "weight" in affine else ONE)),)
+    if "bias" in affine:
+        sequence += (("y", "add", ("a", "b")),)
+    return replace(row, sequence=sequence)
+
+
 DEVICE_OPS = tuple(row.op for row in FAMILIES if row.op and row.placement == "device")
-VPU_SOURCES = tuple(row.source for row in FAMILIES if row.lowered)
+VPU_SOURCES = tuple(row.source for row in FAMILIES if row.lowered or row.plan == "staged_row")
 
 
 def family(op_name):

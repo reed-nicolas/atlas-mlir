@@ -1,12 +1,13 @@
 """Bind the typed source operations of an authenticated Atlas capture."""
 
 import json
+from math import prod
 
 from xdsl.dialects.builtin import TensorType
-from xdsl.ir import BlockArgument
+from xdsl.ir import Block, BlockArgument
 
 from .authored_quantize import plan_for
-from .families import DEVICE_OPS, VPU_SOURCES, family, source_family
+from .families import DEVICE_OPS, VPU_SOURCES, bind_norm, family, source_family
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas
 
@@ -76,6 +77,97 @@ def vpu_row(op):
     return match and match[0]
 
 
+def _staged_bounds(row, members, root, literal):
+    from m2m.ir.cpu_reduction import default_x86_bf16_layer_norm
+    from m2m.ir.decompositions import build_layer_norm_body
+    from .softmax_source import softmax_templates
+    from .authored_rmsnorm import rms_norm_body
+
+    shape = root[0].type.get_shape()
+    if not shape or any(size <= 0 for size in shape):
+        return None
+    args = Block(arg_types=[value.type for value in root]).args
+    if row.name == "softmax":
+        marked = [member for member in members if _at(member, "prov.atlas_precision") == "chip_bf16"]
+        if len(marked) != 1 or len(args) != 1:
+            return None
+        axis = int(_at(marked[0], "prov.atlas_axis") or "-1")
+        if not 0 <= axis < len(shape) or shape[axis] > 1024:
+            return None
+        templates = softmax_templates(args[0], axis)
+        return row, args, templates, shape[axis], prod(shape[axis + 1:])
+    if not literal or not literal["primary_only"]:
+        return None
+    suffix = tuple(literal["shape"])
+    limit = 2048 if row.name == "rms_norm" else 1024
+    if not suffix or shape[-len(suffix):] != suffix or prod(suffix) > limit:
+        return None
+    names = ("x", *({"weight": "w", "bias": "b"}[name] for name in literal["affine"]))
+    if len(args) != len(names) or any(value.type.get_shape() != suffix for value in root[1:]):
+        return None
+    epsilon = literal["epsilon"]
+    try:
+        row = bind_norm(row, epsilon, literal["affine"])
+    except ValueError:
+        return None
+    if row.inputs != names:
+        return None
+    operands = dict(zip(names, args, strict=True))
+    x, w, b = operands["x"], operands.get("w"), operands.get("b")
+    if row.name == "rms_norm":
+        templates = [rms_norm_body(x, w, suffix, epsilon)]
+        if len(suffix) == 1 and suffix[0] >= 8:
+            templates.append(rms_norm_body(x, w, suffix, epsilon, inner_sum=True))
+    else:
+        templates = [build_layer_norm_body(x, w, b, eps=epsilon, k=len(suffix))]
+        if len(suffix) == 1 and str(x.type.element_type) == "bf16":
+            templates.append(default_x86_bf16_layer_norm(x, w, b, epsilon))
+    return row, args, templates, prod(suffix), 1
+
+
+def staged_match(op, precision, literals):
+    from .authored_capture import _matches_computation
+
+    if precision != "chip_bf16":
+        return None
+    site = op.attributes.get("prov.original_sites")
+    if site is None or len(site) != 1 or len(op.results) != 1:
+        return None
+    literal = literals.get(site.data[0].data)
+    fused_rms = literal and literal["target"] == "aten.rms_norm.default"
+    target = literal["target"] if fused_rms else _at(op, "prov.aten")
+    row = source_family(target)
+    if row is None or row.plan != "staged_row":
+        return None
+    if op.next_op is not None and op.next_op.attributes.get("prov.original_sites") == site:
+        return None
+    members = [op]
+    previous = op.prev_op
+    while (previous is not None and previous.attributes.get("prov.original_sites") == site
+           and (fused_rms or _at(previous, "prov.aten") == target)):
+        members.append(previous)
+        previous = previous.prev_op
+    members.reverse()
+    internal = {nested for member in members for nested in member.walk()}
+    if any(use.operation not in internal for member in members[:-1]
+           for result in member.results for use in result.uses):
+        return None
+    root = list(dict.fromkeys(value for member in members for nested in member.walk()
+                              for value in nested.operands if isinstance(value.type, TensorType)
+                              and value.owner not in internal))
+    if not root or any(str(value.type.element_type) not in {"bf16", "f32"} for value in root):
+        return None
+    bounds = _staged_bounds(row, members, root, literal)
+    if bounds is None:
+        return None
+    row, args, templates, width, stride = bounds
+    for template in templates:
+        if (template is not None and template[1].type == op.results[0].type
+                and _matches_computation(members, template[0], root, args)):
+            return row, members, root, width, stride
+    return None
+
+
 class TypedSource(LinalgSource):
     dialects = (Atlas,)
     device_operations = (*DEVICE_OPS, *VPU_SOURCES)
@@ -94,7 +186,10 @@ class TypedSource(LinalgSource):
 
     def covers(self, op):
         match = vpu_match(op)
-        return () if match is None else (*match[1][:-1], *(generic.outputs[0].owner for generic in match[1]))
+        if match is None:
+            return ()
+        chain = match[1]
+        return (*chain[:-1], *(generic.outputs[0].owner for generic in chain))
 
     def implementation(self, op, decls):
         if family(op.name) is not None:
@@ -110,6 +205,9 @@ class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
     def __init__(self, path, *, arguments, values, receipt):
+        self.reduction_precision = receipt["atlas"].get("reduction_precision")
+        self.norm_literals = receipt["atlas"].get("norm_literals", {})
+        self.staged = {}
         super().__init__(path, arguments=arguments, values=values)
         calls = receipt["atlas"]["calls"]
         typed = [entry for entry in self.intrinsics.values() if family(entry[0]) is not None]
@@ -147,6 +245,18 @@ class AuthoredSource(TypedSource):
                     if value is not expected:
                         raise ValueError("Atlas operand differs from its authenticated producer result")
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
+
+    def covers(self, op):
+        if (match := staged_match(op, self.reduction_precision, self.norm_literals)) is not None:
+            self.staged[op] = match
+            return match[1][:-1]
+        return super().covers(op)
+
+    def covered_inputs(self, op):
+        return self.staged[op][2] if op in self.staged else None
+
+    def implementation(self, op, decls):
+        return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def bind(self, region):
         return self._require_deployment

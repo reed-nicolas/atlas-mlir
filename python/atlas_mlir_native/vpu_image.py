@@ -191,6 +191,7 @@ class _StagedProgram:
         partials = []
         for index, tile in enumerate(tiles):
             live = min(TILE, self.width - index * TILE)
+            # Pointwise steps can change the tail, including LayerNorm's squared centered values.
             padded = self.pad(tile, live, pad_word, rows=self.width <= LANES)
             partial = self.value(reduce(kind, padded))
             if self.width <= LANES:
@@ -285,6 +286,13 @@ def compile_image(row, tiles, design, geometry, binaries, out):
     inputs, outputs = ports(row, tiles, geometry)
     source = virtual_program(row, tiles, geometry.input_base, outputs[0]["address"])
     return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out)
+
+
+def staged_tile_limit(row, width, geometry):
+    parts = (width + TILE - 1) // TILE
+    masks = len(_StagedProgram(row, parts, width).masks)
+    slots = min((geometry.input_slots - masks) // len(row.inputs), geometry.output_slots)
+    return slots // parts * parts
 
 
 def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_width):
