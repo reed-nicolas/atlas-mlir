@@ -271,7 +271,7 @@ class TypedSource(LinalgSource):
                 return "host"
             if row.name == "quantize_act":
                 plan = plan_for(op, literals)
-                if plan is None or not plan.batches():
+                if plan is None or not (plan.batches() or plan.split()):
                     return "host"
         target = super().target(op, implementation)
         if self.image_selection is not None and target == "device" and row is not None and row.name in _DEVICE_BUILDERS:

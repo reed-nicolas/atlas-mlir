@@ -752,19 +752,36 @@ def _device_quantize_phase(tiles, op, entry, writes):
     geometry = selection.geometry
     _quantizer_contract(op)
     plan = authored_quantize.plan_for(op, _literals(op), geometry.input_base)
-    batches = plan.batches() if plan is not None else ()
-    if not batches:
-        raise ValueError("activation quantizer has no device batches")
+    if plan is None:
+        raise ValueError("activation quantizer has no device plan")
     outputs = [writes.index(result) for result in op.results]
-    helpers, launches, dispatches = {}, [], []
-    start = 0
-    for batch in batches:
-        key = ("quantizer", batch)
+
+    def materialize(image_plan):
+        key = ("quantizer", image_plan)
+
         def build(work):
-            image, ports = authored_quantize.lower_image(batch, selection.design, geometry, selection.binaries, work)
+            image, ports = authored_quantize.lower_image(image_plan, selection.design, geometry,
+                                                         selection.binaries, work)
             return image, ports, True, None, work
 
         index, _, _, _, _ = tiles.image(key, build)
+        return index
+
+    batches = plan.batches()
+    if not batches:
+        split = plan.split()
+        if not split:
+            raise ValueError("activation quantizer has no device batches")
+        partial, pack = split
+        first, second = materialize(partial), materialize(pack)
+        source = authored_quantize.split_source(partial, pack, (first, second), entry, outputs)
+        return source, ([dict(image=first, groups=1, **partial.traffic())] * (2 * pack.groups)
+                        + [dict(image=second, groups=pack.groups, **pack.traffic())])
+
+    helpers, launches, dispatches = {}, [], []
+    start = 0
+    for batch in batches:
+        index = materialize(batch)
         helper = f"{entry}_batch_{index}"
         helpers[helper] = authored_quantize.source(batch, index, helper, outputs)
         dispatches.append((helper, start))

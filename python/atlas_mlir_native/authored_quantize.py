@@ -41,6 +41,7 @@ class QuantizerImage:
     groups: int = 1
     axes: str = "all"
     dtype: str = "bf16"
+    phase = None
 
     @property
     def input_width(self):
@@ -96,6 +97,19 @@ class QuantizerImage:
             batches += (replace(self, groups=tail, elements=tail * self.group_elements),)
         return batches
 
+    def split(self):
+        # Two equal full-tile halves keep the worst-case finite scan bounded
+        # and let the pack image read each pair in one aligned transfer.
+        if self.exponent is not None or self.dtype != "bf16" or self.group_elements % (2 * vpu_image.TILE):
+            return ()
+        partial = MaximumImage(self.group_elements // 2, None, self.base)
+        pack = HeadPackImage(self.elements, None, self.base, self.groups, self.axes)
+        limit = functional_instruction_limit()
+        if (512 + partial.dynamic_group_instructions > limit or self.groups > 256
+                or 512 + self.groups * (256 + 64 * self.tiles) > limit):
+            return ()
+        return partial, pack
+
     def ports(self):
         input_bytes = self.input_width * self.padded * self.groups
         inputs = [dict(index=0, address=self.base, bytes=input_bytes, dtype=self.dtype, layout="flat")]
@@ -119,6 +133,37 @@ class QuantizerImage:
                     load_commands=self.tiles * self.groups * (1 + reread) + len(inputs) - 1,
                     store_commands=self.tiles * self.groups + 1,
                     exceptional_group_load_commands=self.tiles if reread else 0)
+
+
+class MaximumImage(QuantizerImage):
+    phase = "maximum"
+
+    def ports(self):
+        inputs, (codes, _) = super().ports()
+        return inputs, (dict(codes, bytes=32, dtype="i32"),)
+
+    def traffic(self):
+        inputs, (maximum,) = self.ports()
+        payload = inputs[0]["bytes"]
+        return dict(load_bytes=payload + sum(p["bytes"] for p in inputs[1:]), store_bytes=maximum["bytes"],
+                    load_commands=self.tiles + 2, store_commands=1,
+                    exceptional_group_load_bytes=payload, exceptional_group_load_commands=self.tiles)
+
+
+class HeadPackImage(QuantizerImage):
+    phase = "pack"
+
+    def ports(self):
+        inputs, outputs = super().ports()
+        partials = dict(inputs[1], bytes=64 * self.groups, dtype="i32")
+        change = partials["bytes"] - 128
+        return [inputs[0], partials], tuple(dict(p, address=p["address"] + change) for p in outputs)
+
+    def traffic(self):
+        inputs, outputs = self.ports()
+        return dict(load_bytes=sum(p["bytes"] for p in inputs), store_bytes=sum(p["bytes"] for p in outputs),
+                    load_commands=(self.tiles + 1) * self.groups, store_commands=self.tiles * self.groups + 1,
+                    exceptional_group_load_bytes=0, exceptional_group_load_commands=0)
 
 
 def virtual_program(plan):
@@ -191,7 +236,7 @@ def lower_image(plan, design, geometry, binaries, out):
     if plan.exponent is None:
         if not 1 <= plan.groups <= 256:
             raise ValueError("activation quantizer can store at most 256 exponents per launch")
-        source = dynamic_body.program(plan, family("atlas.quantize_act"))
+        source = dynamic_body.program(plan, family("atlas.quantize_act"), phase=plan.phase)
     else:
         source = virtual_program(plan)
     image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
@@ -250,6 +295,48 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
+def split_source(partial, pack, indices, entry, outputs):
+    reduction_inputs, (maximum,) = partial.ports()
+    inputs, (codes, exponent) = pack.ports()
+    source_port, partials = inputs
+    first, second = indices
+    masks = _mask_writes(reduction_inputs[1:])
+    return f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  const uint8_t *source = inputs[0];
+  uint8_t maximum[{maximum['bytes']}];
+{masks}
+  for (size_t chunk = 0; chunk < {2 * pack.groups}u; ++chunk) {{
+    if (ctx->io.write(ctx->io.context, {reduction_inputs[0]['address']}u,
+                      source + chunk * {reduction_inputs[0]['bytes']}u, {reduction_inputs[0]['bytes']}u)) return -2;
+    int status = atlas_host_ensure_loaded(ctx->host, tile_image_{first}, sizeof(tile_image_{first}) / sizeof(uint32_t));
+    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{first}, {len(reduction_inputs) + 1}u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    if (ctx->io.read(ctx->io.context, {maximum['address']}u, maximum, sizeof(maximum)) ||
+        ctx->io.write(ctx->io.context, {partials['address']}u + chunk * sizeof(maximum), maximum, sizeof(maximum))) return -2;
+  }}
+  if (ctx->io.write(ctx->io.context, {source_port['address']}u, source, {source_port['bytes']}u)) return -2;
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{second}, sizeof(tile_image_{second}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{second}, {len(inputs) + 2}u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+  if (ctx->io.read(ctx->io.context, {codes['address']}u, outputs[{outputs[0]}], {codes['bytes']}u)) return -2;
+  return ctx->io.read(ctx->io.context, {exponent['address']}u, outputs[{outputs[1]}], {pack.groups * 4}u) ? -2 : 0;
+}}
+"""
+
+
+def _mask_writes(ports):
+    masks = []
+    for mask, (words, port) in enumerate(zip(vpu_image.handoff_masks(), ports, strict=True)):
+        values = ", ".join(f"0x{word:04x}" for word in words)
+        masks.append(f"""  static const uint16_t mask_{mask}[] = {{{values}}};
+  if (ctx->io.write(ctx->io.context, {port['address']}u, (const uint8_t *)mask_{mask}, sizeof(mask_{mask}))) return -2;""")
+    return "\n".join(masks)
+
+
 def _dynamic_source(plan, index, entry, outputs):
     inputs, (codes, exponent) = plan.ports()
     groups, live, stride = plan.groups, plan.group_elements, plan.padded
@@ -259,11 +346,6 @@ def _dynamic_source(plan, index, entry, outputs):
         pad_write = f"""
     static const uint8_t pad[{padding}] = {{0}};
     if (ctx->io.write(ctx->io.context, address + {2 * live}u, pad, sizeof(pad))) return -2;"""
-    masks = []
-    for mask, (words, port) in enumerate(zip(vpu_image.handoff_masks(), inputs[1:], strict=True)):
-        values = ", ".join(f"0x{word:04x}" for word in words)
-        masks.append(f"""  static const uint16_t mask_{mask}[] = {{{values}}};
-  if (ctx->io.write(ctx->io.context, {port['address']}u, (const uint8_t *)mask_{mask}, sizeof(mask_{mask}))) return -2;""")
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
@@ -273,7 +355,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     const uintptr_t address = {inputs[0]['address']}u + group * {2 * stride}u;
     if (ctx->io.write(ctx->io.context, address, (const uint8_t *)(source + group * {live}u), {live * 2}u)) return -2;{pad_write}
   }}
-{chr(10).join(masks)}
+{_mask_writes(inputs[1:])}
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 2}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
