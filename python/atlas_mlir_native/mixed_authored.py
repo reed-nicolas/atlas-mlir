@@ -54,6 +54,16 @@ def _flat_reshape(op):
     return source, collapse
 
 
+def _view_proofs():
+    try:
+        from merlin.runtime import dense_views
+    except ImportError as error:
+        if error.name != "merlin.runtime":
+            raise
+        return None
+    return dense_views
+
+
 def _unary_body(generic):
     block = generic.body.block
     *computes, terminator = block.ops
@@ -510,7 +520,7 @@ class AuthoredSource(TypedSource):
 
     device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES)
 
-    def __init__(self, path, *, arguments, values, receipt, image_selection):
+    def __init__(self, path, *, arguments, values, receipt, image_selection, view_key=None):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
@@ -543,6 +553,7 @@ class AuthoredSource(TypedSource):
         self._fp32_cast_members = set()
         self._fp32_literals = {}
         self.source_results = {}
+        self.view_key = view_key
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.folded_constants = receipt["atlas"].get("folded_constants", {})
         if self.folded_constants:
@@ -1119,6 +1130,58 @@ class AuthoredSource(TypedSource):
             if not self.image_selection.allows(_device_quantize_phase, op, "proof", list(op.results), operation=op):
                 return "host"
         return target
+
+    @staticmethod
+    def preferred_view_key():
+        proofs = _view_proofs()
+        if proofs is not None:
+            return "affine_views" if hasattr(proofs, "forward_affine_views") else "dense_views"
+
+    def forward_affine_views(self):
+        forward = getattr(_view_proofs(), "forward_affine_views", None)
+        if forward is None:
+            return self.commands, {}
+        return forward(self.commands, self.returns, self.slots, self.nodes, self._accept_view)
+
+    def _accept_view(self, reader, slot, offset, index_shape, strides):
+        from merlin.runtime.abi import Param
+        from merlin.runtime.static import ALIGNMENT
+        from merlin.runtime.view_map import dense_strides
+
+        from .authored_quantize import view_run
+        from .source_ops import QuantizeActOp
+
+        typ = self.slots[slot].type
+        shape = typ.get_shape()
+        if strides == dense_strides(index_shape):
+            width = Param(slot, str(typ.element_type), ()).nbytes
+            return offset * width % ALIGNMENT == 0
+        op = self.nodes[reader["key"]]
+        if isinstance(op, QuantizeActOp) and self.slots[slot] is op.input:
+            plan = plan_for(op, _literals(op))
+            run = view_run(index_shape, strides)
+            return (plan is not None and plan.dtype == "bf16" and bool(plan.batches())
+                    and run >= 16 and plan.group_elements % run == 0)
+        # Only the standalone BF16 VPU rows stage mapped operands. Other device
+        # phases read dense spans and keep their materialized operands.
+        if any(op in claims for claims in (self.staged, self.layouts, self.gathers, self.qk_scales,
+                                           self.fp32_binaries, self.fp32_casts, self._fp32_cast_members)):
+            return False
+        match = self.vpu_matches.get(op)
+        return (index_shape == shape and match is not None and not getattr(match[0], "cast", None)
+                and self.slots[slot] in match[1][0].inputs)
+
+    def forward_dense_views(self):
+        # Authored device callbacks expose dense, read-only input pointers and
+        # separate output pointers. Keep the typed SSA operands for row binding.
+        try:
+            from merlin.runtime.dense_views import forward_dense_views
+        except ModuleNotFoundError as error:
+            if error.name != "merlin.runtime.dense_views":
+                raise
+            # The released Merlin pin predates static alias bindings.
+            return self.commands, {}
+        return forward_dense_views(self.commands, self.returns, self.slots, self.nodes)
 
     def bind(self, region):
         return self._require_deployment
