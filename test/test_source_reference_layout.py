@@ -150,8 +150,20 @@ def test_authored_byte_swap_checks_the_complete_map():
 
     graph[0]["results"][0].update(dtype="bfloat16", shape=list(shape))
     graph[1]["results"][0].update(dtype="bfloat16", shape=list(output_shape))
-    with pytest.raises(EvaluationError, match="whole aligned DMA runs"):
+    with pytest.raises(EvaluationError, match="one matrix of whole 16 by 16 tiles"):
         evaluate(graph, {}, {"x": data.astype(np.uint16)}, rules)
+
+
+def test_authored_word_gather_preserves_bf16_bits():
+    shape = (1, 32, 16)
+    words = (np.arange(np.prod(shape), dtype=np.uint16) * 0x111).reshape(shape)
+    words[0, 1, :4] = [0x8000, 0x7f81, 0x0001, 0xff80]
+    graph = [_input("x", "bfloat16", shape),
+             _call("p", "aten.transpose.int", [_value("x"), -2, -1], "bfloat16", (1, 16, 32)),
+             _output("p")]
+    rules = {"device_source_sites": {"p:v0": "permute"}, "device_permutations": {"p:v0": [0, 2, 1]}}
+    result = evaluate(graph, {}, {"x": words}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, words.swapaxes(-1, -2))
 
 
 class SourceExpandAsTest(TestCase):

@@ -119,18 +119,26 @@ def xlu_segment(shape, strides):
                 source_row_bytes=rows, output_row_bytes=columns)
 
 
-def byte_swap_segment(input_shape, output_shape, axes):
-    """Plan a byte transpose with aligned source rows and a dense destination."""
-    strides = _permutation_strides(input_shape, output_shape, axes, 1)
+def _inner_swap_shape(input_shape, output_shape, axes, width):
+    strides = _permutation_strides(input_shape, output_shape, axes, width)
     strides = tuple(stride for extent, stride in zip(output_shape, strides, strict=True) if extent != 1)
     shape = tuple(extent for extent in output_shape if extent != 1)
-    if len(shape) < 2 or shape[-2] % 32:
-        raise ValueError("device byte transpose needs 32-aligned source rows")
+    if len(shape) < 2:
+        raise ValueError("device inner transpose needs two non-singleton axes")
     rows, columns = shape[-2:]
-    matrix_bytes = rows * columns
-    source = _strides((*shape[:-2], columns, rows))
+    source = _strides((*shape[:-2], columns, rows), width)
     if strides != (*source[:-2], source[-1], source[-2]):
-        raise ValueError("device byte transpose needs an unchanged dense prefix and exactly one inner swap")
+        raise ValueError("device inner transpose needs an unchanged dense prefix and exactly one inner swap")
+    return shape
+
+
+def byte_swap_segment(input_shape, output_shape, axes):
+    """Plan a byte transpose with aligned source rows and a dense destination."""
+    shape = _inner_swap_shape(input_shape, output_shape, axes, 1)
+    rows, columns = shape[-2:]
+    if rows % 32:
+        raise ValueError("device byte transpose needs 32-aligned source rows")
+    matrix_bytes = rows * columns
     # Every prefix matrix owns the same disjoint dense span in both buffers.
     matrices = prod(shape[:-2])
     if columns % 32 == 0:
@@ -144,6 +152,22 @@ def byte_swap_segment(input_shape, output_shape, axes):
                 source_strides=[matrix_bytes, 32], output_strides=[matrix_bytes, columns * 32],
                 source_offset=0, output_offset=0, block_bytes=columns * 32,
                 source_row_bytes=rows, output_row_bytes=columns)
+
+
+def bf16_permutation_segment(input_shape, output_shape, axes):
+    """Prefer aligned runs, or gather intact BF16 words in 16 by 16 tiles."""
+    try:
+        return aligned_permutation_segment(input_shape, output_shape, axes)
+    except ValueError:
+        shape = _inner_swap_shape(input_shape, output_shape, axes, 2)
+    if len(shape) != 2 or any(extent % 16 for extent in shape):
+        raise ValueError("device word transpose needs one matrix of whole 16 by 16 tiles")
+    rows, columns = shape
+    return dict(input=0, mode="word_gather", counts=[rows // 16, columns // 16],
+                source_strides=[32, rows * 32], output_strides=[columns * 32, 32],
+                source_offset=0, output_offset=0, block_bytes=512,
+                source_row_bytes=rows * 2, output_row_bytes=columns * 2,
+                input_span_bytes=rows * columns * 2)
 
 
 def _xlu_load_windows(row_bytes, rows):
@@ -425,6 +449,22 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
             store(restore(output_slot), destination)
         repeat(rows, constant(0), dp, 8, 32, publish)
 
+    def word_gather(sp, dp, segment):
+        # One beat from each input row supplies sixteen intact words. Fill
+        # all sixteen rows in scratch before publishing any output beat.
+        for row in range(16):
+            value = load(add(sp, row * segment["source_row_bytes"]))
+            save(value, source_slot)
+            if row == 0:
+                save(value, transpose_slot)
+                save(value, output_slot)
+            for column in range(16):
+                scalar_copy(source_slot, column * 2, transpose_slot, column * 32 + row * 2, 2)
+        for row in range(16):
+            for word in range(8):
+                scalar_copy(transpose_slot, row * 32 + word * 4, output_slot, word * 4, 4)
+            store(restore(output_slot), add(dp, row * segment["output_row_bytes"]))
+
     def repeat(count, source, destination, source_stride, destination_stride, body):
         nonlocal current
         if count == 1:
@@ -536,6 +576,9 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
                 return
             if segment["mode"] == "ragged_xlu":
                 ragged_transport(sp, dp, segment)
+                return
+            if segment["mode"] == "word_gather":
+                word_gather(sp, dp, segment)
                 return
             # Assemble and transpose the existing strided 32x32 raw tile.
             transposed = xlu_tile(sp, segment["source_row_bytes"])

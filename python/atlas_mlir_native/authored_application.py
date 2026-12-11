@@ -628,8 +628,10 @@ def _layout_image(selection, segments, out):
 
     from .layout_transport import virtual_transfers
 
-    input_sizes = tuple(prod(segment["counts"]) * segment["block_bytes"] for segment in segments)
-    size = sum(count * segment.get("repeat", 1) for count, segment in zip(input_sizes, segments, strict=True))
+    moved_bytes = tuple(prod(segment["counts"]) * segment["block_bytes"] for segment in segments)
+    input_sizes = tuple(segment.get("input_span_bytes", count)
+                        for segment, count in zip(segments, moved_bytes, strict=True))
+    size = sum(count * segment.get("repeat", 1) for count, segment in zip(moved_bytes, segments, strict=True))
     src = selection.geometry.input_base
     dst = src + sum(input_sizes)
     addresses = tuple(accumulate(input_sizes[:-1], initial=src))
@@ -643,16 +645,60 @@ def _layout_image(selection, segments, out):
 
 
 def _layout_parts(segments):
-    # Count independent dense matrices so each dispatch uses disjoint source and result spans.
-    xlu = len(segments) == 1 and segments[0]["mode"] in ("xlu", "ragged_xlu")
-    matrices = segments[0]["counts"][0] if xlu else 1
-    return (parts for parts in range(1, matrices + 1) if matrices % parts == 0)
+    if len(segments) != 1 or segments[0]["mode"] == "dma":
+        return (1,)
+    segment, = segments
+    groups = segment["counts"][0]
+    if segment["mode"] == "word_gather":
+        from .limits import functional_instruction_limit
+
+        # Two scalar accesses per gathered halfword, two per copied 32-bit
+        # word and 32 DMA operations make up the minimum work of each tile.
+        minimum = prod(segment["counts"]) * (2 * 256 + 2 * 128 + 32)
+        first = -(-minimum // functional_instruction_limit())
+    else:
+        first = 1
+    return (parts for parts in range(first, groups + 1) if groups % parts == 0)
+
+
+def _word_gather_phase(tiles, match, op, entry, segment, parts):
+    from .layout_transport import transfer_dma_bytes
+
+    groups, *counts = segment["counts"]
+    groups_per_part = groups // parts
+    key = _layout_key(match, op)
+    launches, calls = [], []
+    for part in range(parts):
+        stripe = dict(segment, counts=[groups_per_part, *counts],
+                      source_offset=part * groups_per_part * segment["source_strides"][0])
+        index, _, ((source,), output), _, _ = tiles.image(
+            (key, parts, part), lambda work, stripe=stripe: _layout_image(tiles.selection, (stripe,), work))
+        launches.append(index)
+        calls.append(f"""
+  status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 2u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+  if (ctx->io.read(ctx->io.context, {output['address']}u,
+                   (uint8_t *)outputs[0] + {part * output['bytes']}u, {output['bytes']}u)) return -2;""")
+    c_source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  if (ctx->io.write(ctx->io.context, {source['address']}u, inputs[0], {source['bytes']}u)) return -2;
+  int status;
+{''.join(calls)}
+  return 0;
+}}
+"""
+    return c_source, launches, transfer_dma_bytes((segment,))
 
 
 def _layout_phase(tiles, match, op, entry, *, parts=1):
     from .layout_transport import transfer_dma_bytes
 
     _, _, segments = match
+    if segments[0]["mode"] == "word_gather":
+        return _word_gather_phase(tiles, match, op, entry, segments[0], parts)
     if parts > 1:
         matrices, *tiles_per_matrix = segments[0]["counts"]
         segments = (dict(segments[0], counts=[matrices // parts, *tiles_per_matrix]),)

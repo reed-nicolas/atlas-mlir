@@ -516,7 +516,7 @@ def _permutation_sites(nodes):
     from torch import Tensor, bfloat16, uint8
     from torch.fx import Node
 
-    from .layout_transport import aligned_permutation_segment, byte_swap_segment
+    from .layout_transport import bf16_permutation_segment, byte_swap_segment
 
     sites = {}
     for node in nodes:
@@ -534,7 +534,7 @@ def _permutation_sites(nodes):
         input_shape, output_shape = tuple(data.shape), tuple(result.shape)
         try:
             axes = permutation_axes(target, node.args, node.kwargs, len(input_shape))
-            planner = byte_swap_segment if data.dtype == uint8 else aligned_permutation_segment
+            planner = byte_swap_segment if data.dtype == uint8 else bf16_permutation_segment
             planner(input_shape, output_shape, axes)
         except ValueError:
             continue
