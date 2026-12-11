@@ -404,9 +404,9 @@ def _device_site_rules(node, target_rules, target):
     sites = (target_rules or {}).get("device_source_sites") or {}
     for site in _sites(node):
         if site in sites:
-            if getattr(source_family(target), "name", None) != sites[site]:
+            if source_family(target, sites[site]) is None:
                 raise ValueError(f"device-placed source site {site} differs from family row {sites[site]}")
-            return {**target_rules, "execution": "device"}
+            return {**target_rules, "execution": "device", "source_family": sites[site]}
     return None
 
 
@@ -420,8 +420,9 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
         _route("stages")
         return stages.call(target, args, kwargs, target_rules)
     if (target_rules or {}).get("execution") == "device" and placed_device.handles(target):
+        value = placed_device.call(target, args, kwargs, target_rules)
         _route("placed_device")
-        return placed_device.call(target, args, kwargs, target_rules)
+        return value
     if device.handles(target):
         if ((target_rules or {}).get("execution") == "host" and
                 ((target_rules or {}).get("authenticated_placement") or "selected_routes" in (target_rules or {}))):
