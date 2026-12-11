@@ -35,6 +35,7 @@ class Family:
     plan: str = ""
     axes: str = ""
     layout: str = ""
+    transport: str = ""
     params: tuple = ()
     inputs: tuple = field(init=False, default=())
 
@@ -355,6 +356,7 @@ FAMILIES = (
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
     Family("rms_norm", source="aten.rms_norm.default", sequence=RMSNORM_STEPS,
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
+    Family("permute", source="aten.permute.default", transport="aligned_dma"),
 )
 
 _BY_OP = {row.op: row for row in FAMILIES if row.op}
@@ -375,6 +377,7 @@ _BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.lo
 
 _BY_SOURCE["aten.softmax.int"] = _BY_SOURCE["aten._softmax.default"]
 _BY_SOURCE["aten.native_layer_norm.default"] = _BY_SOURCE["aten.layer_norm.default"]
+_BY_SOURCE["aten.transpose.int"] = _BY_SOURCE["aten.permute.default"]
 
 
 def bind_norm(row, epsilon, affine):
@@ -394,6 +397,7 @@ def bind_norm(row, epsilon, affine):
 
 DEVICE_OPS = tuple(row.op for row in FAMILIES if row.op and row.placement == "device")
 VPU_SOURCES = tuple(_BY_IMPLEMENTATION)
+LAYOUT_SOURCES = tuple(row.source for row in FAMILIES if row.transport)
 
 
 def family(op_name):
@@ -407,10 +411,10 @@ def vpu_family(implementation):
 
 
 def source_families(target):
-    """VPU rows declared for this FX target."""
+    """Device rows declared for this FX target."""
     return _BY_SOURCE.get(target, ())
 
 
 def source_family(target, name=None):
-    """The named VPU row for this FX target, or its default row."""
+    """The named device row for this FX target, or its default row."""
     return next((row for row in source_families(target) if name is None or row.name == name), None)

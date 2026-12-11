@@ -1,5 +1,6 @@
 """Capture an authenticated native Atlas export as a model2MLIR bundle."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 from math import copysign, prod
@@ -29,7 +30,7 @@ from .export_loader import ExportBundle, load_export
 from .families import bf16_literal_word, source_family
 from .mixed import digest
 from .model_import import decompositions
-from .reference_eval.evaluator import check_staged_source
+from .reference_eval.evaluator import check_staged_source, permutation_axes
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
@@ -376,6 +377,43 @@ def _norm_literals(saved):
     return result
 
 
+def _live_export_nodes(saved):
+    # Capture temporarily adds source bindings to the outputs. Discover dead
+    # code before that can make an otherwise unused result live.
+    graph = deepcopy(saved.graph)
+    graph.eliminate_dead_code()
+    return graph.nodes
+
+
+def _permutation_sites(nodes):
+    from torch import Tensor, bfloat16
+    from torch.fx import Node
+
+    from .layout_transport import aligned_permutation_segment
+
+    sites = {}
+    for node in nodes:
+        target = str(node.target)
+        row = source_family(target) if node.op == "call_function" else None
+        if (row is None or row.transport != "aligned_dma"
+                or not node.args or not isinstance(node.args[0], Node)):
+            continue
+        operand = node.args[0]
+        data, result = operand.meta.get("val"), node.meta.get("val")
+        if any(not isinstance(value, Tensor) or value.dtype != bfloat16 or value.device.type != "cpu"
+               for value in (data, result)):
+            continue
+        input_shape, output_shape = tuple(data.shape), tuple(result.shape)
+        try:
+            axes = permutation_axes(target, node.args, node.kwargs, len(input_shape))
+            aligned_permutation_segment(input_shape, output_shape, axes)
+        except ValueError:
+            continue
+        sites[node.name] = dict(target=target, operand=operand.name, axes=list(axes),
+                                input_shape=list(input_shape), output_shape=list(output_shape))
+    return sites
+
+
 def _quantizer_reference_sites(saved, archive):
     sites = quantizer_sites(archive)
     bound = {}
@@ -413,9 +451,12 @@ def capture_authored(source, output):
     receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
     native_sites = {call["node_id"] for call in calls}
-    source_results = sorted({(value["node_id"], value["result_index"])
-                             for call in calls for value in call["operands"]
-                             if value["input_index"] is None and value["node_id"] not in native_sites})
+    source_results = {(value["node_id"], value["result_index"]) for call in calls for value in call["operands"]
+                      if value["input_index"] is None and value["node_id"] not in native_sites}
+    if permutations := _permutation_sites(_live_export_nodes(saved)):
+        receipt["atlas"]["permutation_sites"] = permutations
+        for name, binding in permutations.items():
+            source_results.update(((name, 0), (binding["operand"], 0)))
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):
@@ -430,7 +471,7 @@ def capture_authored(source, output):
         (work / "workload.toml").write_text(config)
         workload = _SavedWorkload("atlas_authored", work, "saved:forward", 0, {},
                                   config=tomllib.loads(config),
-                                  programs=(Program("forward", saved, inputs, source_results=tuple(source_results)),))
+                                  programs=(Program("forward", saved, inputs, source_results=tuple(sorted(source_results))),))
         stage = work / "published"
         stage.mkdir()
         bundle = capture(workload, format="as_authored", out=stage / "bundle",

@@ -41,6 +41,38 @@ def _layout_only(placement):
     return decisions
 
 
+@pytest.mark.parametrize(("target", "literals"), [
+    ("aten.permute.default", [[1, 0, 2]]),
+    ("aten.transpose.int", [-3, -2]),
+])
+def test_authored_permutation_claim_binds_the_source_axes(target, literals):
+    shape = (2, 2, 16)
+    words = np.arange(np.prod(shape), dtype=np.uint16).reshape(shape) * 0x111
+    words[0, 1, :4] = [0x8000, 0x7f81, 0x0001, 0xff80]
+    graph = [_input("x", "bfloat16", shape),
+             _call("p", target, [_value("x"), *literals], "bfloat16", shape), _output("p")]
+    rules = {"device_source_sites": {"p:v0": "permute"}, "device_permutations": {"p:v0": [1, 0, 2]}}
+    result = evaluate(graph, {}, {"x": words}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, words.transpose((1, 0, 2)))
+
+    for axes in ([0, 1, 2], [True, 0, 2], None):
+        rules["device_permutations"]["p:v0"] = axes
+        with pytest.raises(EvaluationError, match="claimed device permutation differs"):
+            evaluate(graph, {}, {"x": words}, rules)
+
+
+def test_authored_permutation_requires_whole_aligned_byte_runs():
+    from atlas_mlir_native.layout_transport import aligned_permutation_segment
+
+    plan = aligned_permutation_segment((2, 3, 1, 16), (3, 2, 1, 16), (1, 0, 2, 3))
+    assert plan["mode"] == "dma" and plan["block_bytes"] == 32
+    assert plan["source_strides"] == [32, 96] and plan["output_strides"] == [64, 32]
+    with pytest.raises(ValueError, match="whole aligned DMA runs"):
+        aligned_permutation_segment((2, 3, 15), (3, 2, 15), (1, 0, 2))
+    with pytest.raises(ValueError, match="complete dimension permutation"):
+        aligned_permutation_segment((2, 3, 16), (2, 3, 16), (1, 0, 2))
+
+
 class SourceExpandAsTest(TestCase):
     def check(self, x, other, placement):
         dtype = {torch.bfloat16: "bfloat16", torch.float32: "float32", torch.int64: "int64"}[x.dtype]

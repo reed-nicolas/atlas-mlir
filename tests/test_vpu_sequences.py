@@ -77,7 +77,7 @@ def test_tensor_subtraction_uses_its_family_row(penguin_rules):
 
 
 def test_row_targets_leave_the_per_target_maps():
-    sources = {row.source for row in FAMILIES if row.source}
+    sources = {row.source for row in FAMILIES if row.source and not row.transport}
     assert not sources & (placed._BINARY.keys() | placed._UNARY.keys())
     assert all(placed.handles(source) for source in sources)
 

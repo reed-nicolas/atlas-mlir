@@ -263,6 +263,23 @@ def _axis(value, rank, *, insert=False):
     return value % extent
 
 
+def permutation_axes(target, args, kwargs, rank):
+    """Resolve the static source axes in output-to-input order."""
+    if target == "aten.transpose.int":
+        _arity(args, kwargs, 3)
+        first, second = (_axis(axis, rank) for axis in args[1:])
+        axes = list(range(rank))
+        axes[first], axes[second] = axes[second], axes[first]
+        return tuple(axes)
+    _arity(args, kwargs, 2)
+    if not isinstance(args[1], (tuple, list)):
+        raise ValueError("permutation requires a static axis list")
+    axes = tuple(_axis(axis, rank) for axis in args[1])
+    if sorted(axes) != list(range(rank)):
+        raise ValueError("permutation must use every source axis once")
+    return axes
+
+
 def _select_indices(shape, dim, index):
     axis = _axis(dim, len(shape))
     extent = shape[axis]
@@ -455,6 +472,22 @@ def check_staged_source(node, data_shape, operand_dtypes):
         raise ValueError("staged VPU operands must have BF16 source dtype")
 
 
+def _check_permutation_source(node, args, kwargs, target_rules):
+    shape = _vpu_result_shape(node, staged=False)
+    if not args or not isinstance(args[0], Tensor) or args[0].dtype != "bf16":
+        raise ValueError("device permutation requires a BF16 source operand")
+    input_shape = args[0].raw.shape
+    axes = permutation_axes(node["target"], args, kwargs, len(input_shape))
+    if tuple(input_shape[axis] for axis in axes) != shape:
+        raise ValueError("device permutation result differs from the source axes")
+    claims = target_rules.get("device_permutations", {})
+    sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
+    claimed = claims.get(sites[0]) if len(sites) == 1 else None
+    if (not isinstance(claimed, list) or any(type(axis) is not int for axis in claimed)
+            or tuple(claimed) != axes):
+        raise ValueError("claimed device permutation differs from the saved source axes")
+
+
 def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     if row.plan == "staged_row":
         data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
@@ -522,7 +555,7 @@ def _claimed_device_row(node, target_rules, target):
 
 
 def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=None):
-    """Check authored VPU source types before selecting device arithmetic."""
+    """Check the claimed standalone implementation against the saved source."""
     target = node.get("target") or ""
     row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
     if row is None:
@@ -533,7 +566,9 @@ def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=No
     claimed_sites = [site for site in _sites(node) if site in operand_maps or site in literals]
     if claimed_sites and (not row.lowered or len(claimed_sites) != 1):
         raise ValueError("operand claim requires one standalone VPU source result")
-    if row.lowered or row.plan == "staged_row":
+    if row.transport == "aligned_dma":
+        _check_permutation_source(node, args, kwargs, target_rules)
+    elif row.lowered or row.plan == "staged_row":
         claims = {}
         if claimed_sites:
             site, = claimed_sites
@@ -625,13 +660,8 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
         _arity(args, kwargs, 3 if target == "aten.transpose.int" else 2, allowed=("implicit",) if target == "aten.expand.default" else ())
         if target == "aten.unsqueeze.default":
             raw = np.expand_dims(value.raw, _axis(args[1], value.raw.ndim, insert=True))
-        elif target == "aten.transpose.int":
-            raw = np.swapaxes(value.raw, _axis(args[1], value.raw.ndim), _axis(args[2], value.raw.ndim))
-        elif target == "aten.permute.default":
-            dims = tuple(_axis(x, value.raw.ndim) for x in args[1])
-            if len(dims) != value.raw.ndim or len(set(dims)) != len(dims):
-                raise ValueError("permutation must use every source axis once")
-            raw = value.raw.transpose(dims)
+        elif target in {"aten.transpose.int", "aten.permute.default"}:
+            raw = value.raw.transpose(permutation_axes(target, args, kwargs, value.raw.ndim))
         elif target in {"aten.reshape.default", "aten.view.default"}:
             if target == "aten.view.default" and not value.raw.flags.c_contiguous:
                 raise ValueError("noncontiguous source view has no admitted stride proof")

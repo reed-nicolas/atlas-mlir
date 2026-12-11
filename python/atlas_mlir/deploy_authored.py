@@ -145,6 +145,10 @@ class AuthoredStages:
                     for site in call['source_sites']}
         if literals:
             selected['device_source_literals'] = literals
+        permutations = {site: call['permutation'] for call in deployment['calls'] if 'permutation' in call
+                        for site in call['source_sites']}
+        if permutations:
+            selected['device_permutations'] = permutations
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']
