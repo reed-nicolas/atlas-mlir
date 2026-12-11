@@ -42,6 +42,41 @@ def test_vpu_match_checks_ordered_affine_maps():
     assert vpu_match(binary(other_shape, [_broadcast_map(other_shape, shape), identity])) is None
 
 
+@pytest.mark.parametrize(("name", "compute_op"), [("add", arith.AddfOp), ("mul", arith.MulfOp)])
+@pytest.mark.parametrize("position", [0, 1])
+def test_vpu_literal_requires_authenticated_single_use_constant_and_splat(name, compute_op, position):
+    from m2m.ir.decompositions import _elementwise, _splat_scalar
+    from xdsl.ir import Block
+
+    from atlas_mlir_native.mixed_authored import vpu_match
+
+    kind = builtin.TensorType(builtin.bf16, (3, 4))
+    lhs, = Block(arg_types=[kind]).args
+    (constant, splat), rhs = _splat_scalar(1.5, kind)
+
+    def compute(values, _):
+        instruction = compute_op(*values)
+        return [instruction], instruction.result
+
+    operands = [rhs, lhs] if position == 0 else [lhs, rhs]
+    (_, op), _ = _elementwise(operands, kind, compute)
+    for member in (constant, splat, op):
+        member.attributes["prov.original_sites"] = builtin.ArrayAttr([builtin.StringAttr(name)])
+        member.attributes["prov.aten"] = builtin.StringAttr(f"aten.{name}.Tensor")
+    literal = {"operand": position, "dtype": "bf16", "bits": 0x3fc0}
+    assert vpu_match(op, literal)[0].name == name
+    assert vpu_match(op) is None
+    assert vpu_match(op, {**literal, "bits": 0x3f80}) is None
+    assert vpu_match(op, {**literal, "dtype": "f32"}) is None
+    assert vpu_match(op, {**literal, "operand": 1 - position}) is None
+
+    another_splat = splat.clone()
+    assert vpu_match(op, literal) is None
+    another_splat.erase()
+    _elementwise(operands, kind, compute)
+    assert vpu_match(op, literal) is None
+
+
 def test_native_fma_requires_host_support(monkeypatch):
     triple = "x86_64-linux-gnu"
     arg = arith.ConstantOp(builtin.FloatAttr(1.0, builtin.f32))

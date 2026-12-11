@@ -18,7 +18,7 @@ import subprocess
 import numpy as np
 
 from ..families import (
-    BINARY_KINDS, FAMILIES, REDUCE_KINDS, UNARY_KINDS, bind_norm, reduction_params, source_family,
+    BINARY_KINDS, FAMILIES, REDUCE_KINDS, UNARY_KINDS, bind_norm, bind_vpu_literal, reduction_params, source_family,
     standalone_operand_maps,
 )
 from . import device
@@ -565,7 +565,7 @@ def call(target, args, kwargs, rules):
     routes = rules.get("selected_routes", [])
     selected_family = rules.get("source_family")
     row = source_family(target, selected_family)
-    if row is not None and row.name == "softmax" and selected_family == row.name:
+    if row is not None and row.name == "softmax" and selected_family is not None:
         modifier = "half_to_float" if target == "aten._softmax.default" else "dtype"
         _signature(args, kwargs, 2, 3, (modifier,))
         value, axis = args[:2]
@@ -576,7 +576,7 @@ def call(target, args, kwargs, rules):
         bits = np.moveaxis(_operand(value), axis, -1)
         result = evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row, [bits], guarded=False)
         return _pack(np.moveaxis(result, -1, axis), dtype)
-    if row is not None and row.plan == "staged_row" and selected_family == row.name:
+    if row is not None and row.plan == "staged_row" and selected_family is not None:
         rms = row.name == "rms_norm"
         names = ("weight", "eps") if rms else ("weight", "bias", "eps", "cudnn_enable")
         _signature(args, kwargs, 2, 2 + len(names), names)
@@ -650,16 +650,18 @@ def call(target, args, kwargs, rules):
             raise ValueError("placed-device scalar literal differs from its selected family")
         if any(kwargs.get(name, default) != value for name, value, default in row.kwargs):
             raise ValueError("placed-device scalar modifier is unqualified")
-        values = args[:count]
-        if row.lowered and selected_family == row.name:
+        literal = rules.get("source_literal")
+        values = args[:count] if literal is None else (args[1 - literal["operand"]],)
+        if row.lowered and selected_family is not None:
             if any(not isinstance(value, Tensor) or value.dtype != "bf16" for value in values):
                 raise ValueError("authored elementwise VPU row requires BF16 tensors")
             shapes = tuple(value.raw.shape for value in values)
             shape = np.broadcast_shapes(*shapes)
-            maps = standalone_operand_maps(row, shape, shapes)
-            identity = (tuple(range(len(shape))),) * count
-            if maps is None or rules.get("source_operand_maps", identity) != maps:
+            maps = standalone_operand_maps(row, shape, shapes + ((shape,) if literal is not None else ()))
+            if maps is None or rules["source_operand_maps"] != maps:
                 raise ValueError("authored elementwise VPU operand maps differ from source tensors")
+        if literal is not None:
+            row = bind_vpu_literal(row, literal)
         operands = [_operand(value) for value in values]
         rtl = _rtl(rules, _row_tables(row.sequence))
         result = evaluate_sequence(rtl, row, operands, guarded=not row.arithmetic_sha256)

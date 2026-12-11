@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import family, vpu_family
+from .families import bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
@@ -434,12 +434,11 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _vpu_write(position, operands, shape, axes):
+def _vpu_write(position, operands, shape, axes, identity):
     slot = f"slots[j * {operands}u + {position}u]"
-    if axes == tuple(range(len(shape))):
+    if axes == identity:
         return f"""      if (live && ctx->io.write(ctx->io.context, {slot},
                                 (const uint8_t *)(operand_{position} + start), live * 2u)) return -2;"""
-    # Project each flat result element onto the compact, row-major operand.
     offset = " + ".join(
         f"(flat / {prod(shape[axis + 1:])}u % {shape[axis]}u) * "
         f"{prod(shape[later] for later in axes[index + 1:] if later is not None)}u"
@@ -453,13 +452,14 @@ def _vpu_write(position, operands, shape, axes):
 
 
 def _vpu(geometry, index, ports, shape, width, maps, entry):
-    """Stream COUNT BF16 elements of each operand through a VPU image of WIDTH tiles per launch."""
+    """Stream the live BF16 operands through a VPU image of width tiles per launch."""
     inputs, output = ports
     tile = geometry.result_bytes // 2
     count, operands = prod(shape), len(maps)
     slots = ", ".join(f"{port['address']}u" for port in sorted(inputs, key=lambda port: port["index"]))
-    writes = "\n".join(_vpu_write(i, operands, shape, axes) for i, axes in enumerate(maps))
-    scratch = f"\n  uint16_t tile[{tile}];" if any(axes != tuple(range(len(shape))) for axes in maps) else ""
+    identity = tuple(range(len(shape)))
+    writes = "\n".join(_vpu_write(i, operands, shape, axes, identity) for i, axes in enumerate(maps))
+    scratch = f"\n  uint16_t tile[{tile}];" if any(axes != identity for axes in maps) else ""
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
@@ -484,13 +484,16 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry, *, operand_maps):
+def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry, *, operand_maps, literal=None):
     shape = op.results[0].type.get_shape()
+    if literal is not None:
+        row = bind_vpu_literal(row, literal)
+        operand_maps = (operand_maps[1 - literal["operand"]],)
     count = prod(shape)
     needed = -(-count // (geometry.result_bytes // 2))
     launches = -(-needed // vpu_image.max_tiles(row, geometry))
     width = -(-needed // launches)
-    key = row.name, width
+    key = row.name, width, row.sequence
     if key not in tiles:
         index = len(tiles)
         image, (inputs, outputs) = vpu_image.compile_image(row, width, design, geometry, binaries,
@@ -856,15 +859,21 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                 source, launches, dma_bytes = _staged_phase(design, geometry, binaries, match, ops[0],
                                                            out.parent / "oot", tiles, entry)
             else:
-                _, chain = vpu_match(ops[0])
-                if reads != list(chain[0].inputs):
+                literal = adapter.vpu_literal(ops[0])
+                _, chain = vpu_match(ops[0], literal)
+                operands = list(chain[0].inputs)
+                if literal is not None:
+                    operands.pop(literal["operand"])
+                if reads != operands:
                     raise ValueError("a VPU phase differs from its source operand order")
                 maps = vpu_operand_maps(row, chain[0])
                 shape = ops[0].results[0].type.get_shape()
-                if any(axes != tuple(range(len(shape))) for axes in maps):
+                if maps != (tuple(range(len(shape))),) * len(maps):
                     calls[index]["source_operand_maps"] = maps
+                if literal is not None:
+                    calls[index]["source_literal"] = literal
                 source, launches, dma_bytes = _vpu_phase(design, geometry, binaries, row, ops[0], out.parent / "oot",
-                                                         tiles, entry, operand_maps=maps)
+                                                         tiles, entry, operand_maps=maps, literal=literal)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=dma_bytes,

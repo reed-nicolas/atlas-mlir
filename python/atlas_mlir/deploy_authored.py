@@ -140,6 +140,10 @@ class AuthoredStages:
                 for site in call['source_sites']}
         if maps:
             selected['device_source_operand_maps'] = maps
+        literals = {site: call['source_literal'] for call in deployment['calls'] if 'source_literal' in call
+                    for site in call['source_sites']}
+        if literals:
+            selected['device_source_literals'] = literals
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']

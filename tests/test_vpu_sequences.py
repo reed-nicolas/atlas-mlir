@@ -159,7 +159,7 @@ def test_staged_softmax_claim_refuses_non_bf16_boundaries(monkeypatch, source_dt
     ("mul", (0x3fc0, 0x4000), 0x4040),
     ("relu", (0x8000,), 0x0000),
 ])
-def test_contraction_fed_standalone_source_requires_same_shape_bf16(penguin_rules, producer, name, words, expected):
+def test_contraction_fed_standalone_source_requires_admitted_bf16_operands(penguin_rules, producer, name, words, expected):
     from atlas_mlir_native.reference_eval import evaluator
 
     target = ROWS[name].source
@@ -218,6 +218,68 @@ def test_standalone_projection_claims_check_source_order_and_shapes(
     with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
         evaluator._device_site_rules(
             node, {**rules, "device_source_operand_maps": {"math": maps}}, args, producers, {})
+
+
+@pytest.mark.parametrize("maps", [
+    [[False, True], [False, True]],
+    [[0.0, 1.0], [0.0, 1.0]],
+])
+def test_standalone_projection_claims_require_integer_axes(maps):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    refs = ["value:x", "value:w"]
+    producers = {ref: {"results": [{"id": ref}]} for ref in refs}
+    node = {"target": "aten.add.Tensor", "args": [{"value_id": ref} for ref in refs],
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": [2, 3]}]}
+    args = [Tensor(np.zeros((2, 3), np.uint16), "bf16") for _ in refs]
+    rules = {"device_source_sites": {"math": "add"}, "device_source_operand_maps": {"math": maps}}
+    with pytest.raises(ValueError, match="operand maps differ from the admitted source shapes"):
+        evaluator._device_site_rules(node, rules, args, producers, {})
+
+
+def test_standalone_literal_claim_checks_bf16_source_and_runs_selected_row(penguin_rules):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    target = "aten.add.Tensor"
+    lhs = Tensor(np.array([0x4000], np.uint16), "bf16")
+    producers = {"value:x": {"results": [{"id": "value:x"}]}}
+    result = {"id": "value:math", "dtype": "bf16", "shape": [1]}
+    refs = {"value_id": "value:x"}
+    node = {"target": target, "args": [refs, 1.5], "results": [result]}
+    literal = {"operand": 1, "dtype": "bf16", "bits": 0x3fc0}
+    rules = {**penguin_rules, "device_source_sites": {"math": "add"}}
+    declared = {**rules, "device_source_literals": {"math": literal}}
+    selected = evaluator._device_site_rules(node, declared, [lhs, 1.5], producers, {})
+    np.testing.assert_array_equal(evaluator._call(target, [lhs, 1.5], {}, selected).raw, [0x4060])
+    with pytest.raises(ValueError, match="literal claims require device-placed source sites"):
+        evaluator.evaluate([], {}, {}, {"source_literal": literal})
+
+    for changed in ({**literal, "bits": 0x3f80}, {**literal, "dtype": "f32"}, None):
+        with pytest.raises(ValueError, match="BF16 source value or dtype"):
+            evaluator._device_site_rules(
+                node, {**rules, "device_source_literals": {"math": changed}}, [lhs, 1.5], producers, {})
+    for rhs in (1.702, refs):
+        with pytest.raises(ValueError, match="BF16 source value or dtype"):
+            evaluator._device_site_rules({**node, "args": [refs, rhs]}, declared, [lhs, rhs], producers, {})
+    with pytest.raises(ValueError, match="operands must have the BF16 result's dtype"):
+        evaluator._device_site_rules(node, declared, [Tensor(np.zeros(1, np.uint32), "f32"), 1.5], producers, {})
+    with pytest.raises(ValueError, match="requires one CPU BF16 source result"):
+        evaluator._device_site_rules(
+            {**node, "results": [{**result, "dtype": "f32"}]}, declared, [lhs, 1.5], producers, {})
+
+
+def test_standalone_literal_claim_refuses_scalar_mul_with_fp32_opmath():
+    from atlas_mlir_native.reference_eval import evaluator
+
+    ref = "value:x"
+    producers = {ref: {"results": [{"id": ref}]}}
+    node = {"target": "aten.mul.Tensor", "args": [{"value_id": ref}, 1.5],
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": [1]}]}
+    args = [Tensor(np.array([0x4000], np.uint16), "bf16"), 1.5]
+    rules = {"device_source_sites": {"math": "mul"},
+             "device_source_literals": {"math": {"operand": 1, "dtype": "bf16", "bits": 0x3fc0}}}
+    with pytest.raises(ValueError, match="requires BF16 scalar computation"):
+        evaluator._device_site_rules(node, rules, args, producers, {})
 
 
 @pytest.mark.parametrize(("name", "producer_target", "literals", "kwargs", "word", "expected"), [
