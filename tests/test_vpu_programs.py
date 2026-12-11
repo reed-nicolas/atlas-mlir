@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -85,6 +86,28 @@ def test_sequence_program_equals_its_steps(target, tmp_path, row):
 def jtag_target(target):
     design, binaries, geometry = target
     return design, binaries, replace(geometry, input_base=SOC.memory_region("atlas_data").base)
+
+
+@pytest.mark.parametrize("name", ["silu", "gelu_none", "gelu_tanh"])
+def test_activation_image_matches_chip_on_every_bf16_word(target, tmp_path, name):
+    import torch
+
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from chip import chip_coverage, chip_ops
+    from reference import ref_loader
+
+    assert not ref_loader.check_pins()
+    row = next(row for row in FAMILIES if row.name == name)
+    router = SimpleNamespace(vpu=chip_ops.ChipVPU(), dec=chip_coverage._decomp())
+    operation = row.source.split(".")[1]
+    handler = chip_coverage._silu if operation == "silu" else chip_coverage._gelu
+    kwargs = {key: value for key, value, _ in row.kwargs}
+    words = torch.from_numpy(WORDS.view(np.int16)).view(torch.bfloat16)
+    expected = handler(router, None, operation, (words,), kwargs).view(torch.int16).numpy().view(np.uint16)
+    got = run(target, row.sequence, [WORDS], tmp_path / name, arithmetic_sha256=row.arithmetic_sha256)
+    np.testing.assert_array_equal(got, expected)
 
 
 def test_jtag_unary_image_passes_digest(jtag_target, tmp_path):
