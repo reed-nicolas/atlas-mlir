@@ -5,12 +5,7 @@ from math import gcd, prod
 from .layout_transport import _segment, _strides
 
 
-VIEW_FAMILIES = {
-    "aten.slice.Tensor": "materialize_slice",
-    "aten.select.int": "materialize_select",
-    "aten.unsqueeze.default": "materialize_unsqueeze",
-    "aten.expand_as.default": "materialize_expand",
-}
+VIEW_FAMILIES = {"aten.slice.Tensor", "aten.select.int", "aten.unsqueeze.default", "aten.expand_as.default"}
 
 
 def view_geometry(target, shape, result, args, kwargs):

@@ -85,8 +85,8 @@ def match_gather(op, claim, source_results, constants):
     if (source is None or source_results.get((site.data, 0)) is not output or list(op.inputs) != indices
             or not all(isinstance(value.type, TensorType) and str(value.type.element_type) == _STORAGE[dtype]
                        for value in (source, output))
-            or not all(value is not None and isinstance(value.type, TensorType)
-                       and str(value.type.element_type) == "i64" for value in indices)):
+            or not all(isinstance(value.type, TensorType) and str(value.type.element_type) == "i64"
+                       for value in indices)):
         return None
     source_shape, shape = source.type.get_shape(), output.type.get_shape()
     live = "mapping" not in claim
