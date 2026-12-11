@@ -18,6 +18,7 @@ import struct
 
 
 PYTORCH_RNE = "pytorch-f32-to-bf16-rne-v1"
+RAW_BF16_WIDEN = "bf16-to-f32-raw-shift-v1"
 
 
 @dataclass(frozen=True)
@@ -267,6 +268,9 @@ FAMILIES = (
     Family("f32_to_bf16", source="aten.to.dtype", lowered=(("arith.truncf", "linalg.yield"),),
            cast=("f32", "bf16", PYTORCH_RNE),
            standalone_device_producers=("qk_matmul", "pv_matmul")),
+    Family("bf16_to_f32", source="aten.to.dtype", lowered=(("arith.extf", "linalg.yield"),),
+           cast=("bf16", "f32", RAW_BF16_WIDEN),
+           standalone_device_producers=("qlinear", "qconv2d")),
     Family("quantize_act", "atlas.quantize_act", source="atlas.quantize_act.default",
            kwargs=(("rule", "ref", None), ("code_dtype", "uint8", None)), sequence=QUANTIZE_REDUCTIONS,
            plan="tile", axes=QUANTIZE_ROW.axes, layout="flat"),
