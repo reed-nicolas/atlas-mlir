@@ -119,20 +119,31 @@ def xlu_segment(shape, strides):
                 source_row_bytes=rows, output_row_bytes=columns)
 
 
-def aligned_byte_swap_segment(input_shape, output_shape, axes):
-    """Prove an aligned transpose of the last two non-singleton byte axes."""
+def byte_swap_segment(input_shape, output_shape, axes):
+    """Plan a byte transpose with aligned source rows and a dense destination."""
     strides = _permutation_strides(input_shape, output_shape, axes, 1)
     strides = tuple(stride for extent, stride in zip(output_shape, strides, strict=True) if extent != 1)
     shape = tuple(extent for extent in output_shape if extent != 1)
-    if len(shape) < 2 or any(extent % 32 for extent in shape[-2:]):
-        raise ValueError("device byte transpose needs two 32-aligned matrix axes")
+    if len(shape) < 2 or shape[-2] % 32:
+        raise ValueError("device byte transpose needs 32-aligned source rows")
     rows, columns = shape[-2:]
     matrix_bytes = rows * columns
     source = _strides((*shape[:-2], columns, rows))
     if strides != (*source[:-2], source[-1], source[-2]):
         raise ValueError("device byte transpose needs an unchanged dense prefix and exactly one inner swap")
     # Every prefix matrix owns the same disjoint dense span in both buffers.
-    return xlu_segment((prod(shape[:-2]), rows, columns), (matrix_bytes, 1, rows))
+    matrices = prod(shape[:-2])
+    if columns % 32 == 0:
+        return xlu_segment((matrices, rows, columns), (matrix_bytes, 1, rows))
+    # Each slab publishes 32 dense result rows. The indexed scratch accesses
+    # use signed 12-bit offsets within a group of four result rows.
+    last_word = (3 * columns + min(columns, 32) - 1) // 4 * 4
+    if last_word > 2047:
+        raise ValueError("ragged XLU layout exceeds indexed slot encoding")
+    return dict(input=0, mode="ragged_xlu", counts=[matrices, rows // 32],
+                source_strides=[matrix_bytes, 32], output_strides=[matrix_bytes, columns * 32],
+                source_offset=0, output_offset=0, block_bytes=columns * 32,
+                source_row_bytes=rows, output_row_bytes=columns)
 
 
 def _xlu_load_windows(row_bytes, rows):
@@ -143,7 +154,7 @@ def _xlu_load_windows(row_bytes, rows):
 
 
 def transfer_dma_bytes(segments):
-    """Return total load and store traffic for an aligned layout image."""
+    """Return total DRAM load and store traffic for a layout image."""
     load, store = 0, 0
     for segment in segments:
         count = prod(segment["counts"])
@@ -151,6 +162,11 @@ def transfer_dma_bytes(segments):
         store += count * size * segment.get("repeat", 1)
         if segment["mode"] == "xlu":
             size = sum(span for _, _, span in _xlu_load_windows(segment["source_row_bytes"], 32))
+        elif segment["mode"] == "ragged_xlu":
+            full_tiles, tail = divmod(segment["output_row_bytes"], 32)
+            row_bytes = segment["source_row_bytes"]
+            size = full_tiles * sum(span for _, _, span in _xlu_load_windows(row_bytes, 32))
+            size += sum(span for _, _, span in _xlu_load_windows(row_bytes, tail))
         load += count * size
     return load + store
 
@@ -303,11 +319,12 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
         lines.append(f'  {token} = "atlas.virtual_slot_store"({current}, {target_memory}, {value}{index}) {{kind = "{kind}", byte_offset = {target_offset} : i32}} : ({state}, {spill}, i32{index_type}) -> {state}')
         current = token
 
-    def scalar_word(memory, offset, index=None):
+    def scalar_word(memory, offset, index=None, width=4):
         nonlocal current
         token, value = fresh("s"), fresh("word")
         operand, index_type = (f", {index}", ", i32") if index is not None else ("", "")
-        lines.append(f'  {token}, {value} = "atlas.virtual_slot_load"({current}, {memory}{operand}) {{kind = "lw", byte_offset = {offset} : i32}} : ({state}, {spill}{index_type}) -> ({state}, i32)')
+        kind = {1: "lbu", 2: "lhu", 4: "lw"}[width]
+        lines.append(f'  {token}, {value} = "atlas.virtual_slot_load"({current}, {memory}{operand}) {{kind = "{kind}", byte_offset = {offset} : i32}} : ({state}, {spill}{index_type}) -> ({state}, i32)')
         current = token
         return value
 
@@ -354,12 +371,24 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
             save(value, transpose_slot)
 
             def pack_rows(source_index, target_index):
+                tail_bytes = tile_rows % 4
+                byte_index = binary("shli", source_index, constant(2)) if tail_bytes & 1 else None
+                half_index = binary("shli", source_index, constant(1)) if tail_bytes >= 2 else None
                 cached_words = {}
                 for destination, parts, written in _ragged_transpose_tile_words(rows, tile_rows):
                     packed = None
                     for offset, shift, mask in parts:
                         if offset not in cached_words:
-                            cached_words[offset] = scalar_word(transpose_slot, offset, source_index)
+                            # The gather names only live bytes. Narrow the last
+                            # load so even its scratch read omits XLU padding.
+                            live = min(4, tile_rows - offset % 32)
+                            width = 2 if live == 3 else live
+                            index = {1: byte_index, 2: half_index, 4: source_index}[width]
+                            word = scalar_word(transpose_slot, offset, index, width)
+                            if live == 3:
+                                last = scalar_word(transpose_slot, offset + 2, byte_index, 1)
+                                word = binary("ori", word, binary("shli", last, constant(16)))
+                            cached_words[offset] = word
                         word = cached_words[offset]
                         if shift:
                             word = binary("shli" if shift > 0 else "shrui", word, constant(abs(shift)))

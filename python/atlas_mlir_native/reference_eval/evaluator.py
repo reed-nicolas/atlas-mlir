@@ -532,7 +532,7 @@ def _layout_result(node):
 
 
 def _check_permutation_source(node, args, kwargs, target_rules):
-    from ..layout_transport import aligned_byte_swap_segment, aligned_permutation_segment
+    from ..layout_transport import aligned_permutation_segment, byte_swap_segment
 
     shape, dtype = _layout_result(node)
     if not args or not isinstance(args[0], Tensor) or dtype not in {"bf16", "u8"} or args[0].dtype != dtype:
@@ -547,7 +547,7 @@ def _check_permutation_source(node, args, kwargs, target_rules):
     if (not isinstance(claimed, list) or any(type(axis) is not int for axis in claimed)
             or tuple(claimed) != axes):
         raise ValueError("claimed device permutation differs from the saved source axes")
-    planner = aligned_byte_swap_segment if dtype == "u8" else aligned_permutation_segment
+    planner = byte_swap_segment if dtype == "u8" else aligned_permutation_segment
     planner(input_shape, shape, axes)
 
 

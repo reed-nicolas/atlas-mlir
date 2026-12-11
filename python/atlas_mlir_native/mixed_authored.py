@@ -605,10 +605,10 @@ class AuthoredSource(TypedSource):
         if (list(axes) != binding["axes"] or list(input_shape) != binding["input_shape"]
                 or list(output_shape) != binding["output_shape"]):
             return None
-        from .layout_transport import aligned_byte_swap_segment, aligned_permutation_segment
+        from .layout_transport import aligned_permutation_segment, byte_swap_segment
 
         try:
-            planner = aligned_byte_swap_segment if dtype == "u8" else aligned_permutation_segment
+            planner = byte_swap_segment if dtype == "u8" else aligned_permutation_segment
             segment = planner(input_shape, output_shape, axes)
         except ValueError:
             return None

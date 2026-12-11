@@ -644,7 +644,7 @@ def _layout_image(selection, segments, out):
 
 def _layout_parts(segments):
     # Count independent dense matrices so each dispatch uses disjoint source and result spans.
-    xlu = len(segments) == 1 and segments[0]["mode"] == "xlu"
+    xlu = len(segments) == 1 and segments[0]["mode"] in ("xlu", "ragged_xlu")
     matrices = segments[0]["counts"][0] if xlu else 1
     return (parts for parts in range(1, matrices + 1) if matrices % parts == 0)
 

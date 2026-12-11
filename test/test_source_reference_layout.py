@@ -126,7 +126,7 @@ def test_authored_concat_claim_binds_axis_and_whole_dma_runs():
         evaluate(graph, {}, {"x": x[:, :15], "y": y}, rules)
 
 
-def test_authored_byte_swap_checks_the_complete_aligned_map():
+def test_authored_byte_swap_checks_the_complete_map():
     shape = (2, 64, 1, 32)
     output_shape = (2, 32, 1, 64)
     data = (np.arange(np.prod(shape), dtype=np.uint16) * 33).astype(np.uint8).reshape(shape)
@@ -139,8 +139,14 @@ def test_authored_byte_swap_checks_the_complete_aligned_map():
 
     graph[0]["results"][0]["shape"] = [2, 63, 1, 32]
     graph[1]["results"][0]["shape"] = [2, 32, 1, 63]
-    with pytest.raises(EvaluationError, match="two 32-aligned matrix axes"):
-        evaluate(graph, {}, {"x": data[:, :63]}, rules)
+    tail = data[:, :63]
+    result = evaluate(graph, {}, {"x": tail}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, tail.transpose((0, 3, 2, 1)))
+
+    graph[0]["results"][0]["shape"] = [2, 63, 1, 31]
+    graph[1]["results"][0]["shape"] = [2, 31, 1, 63]
+    with pytest.raises(EvaluationError, match="32-aligned source rows"):
+        evaluate(graph, {}, {"x": tail[..., :31]}, rules)
 
     graph[0]["results"][0].update(dtype="bfloat16", shape=list(shape))
     graph[1]["results"][0].update(dtype="bfloat16", shape=list(output_shape))
