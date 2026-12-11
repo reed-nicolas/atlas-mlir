@@ -29,6 +29,7 @@ class ImageSelection:
         self._images = {}
         self._refusals = {}
         self.optional = {}
+        self.streams = set()
         self.excluded = set()
         self.candidates = ImageTiles(self, building=True)
 
@@ -58,6 +59,9 @@ class ImageSelection:
         largest = max((key for key in tiles if key in optional_keys), key=footprint, default=None)
         if largest is None:
             return False
+        if largest in self.streams:
+            self._refusals[largest] = "streamed tiles exceed the on-chip window"
+            return True
         self.excluded.update(op for op, keys in active.items() if largest in keys)
         return True
 
@@ -121,6 +125,15 @@ class ImageTiles(dict):
             if parameter is not None:
                 self.parameter_images[placed_key] = (key, parameter, build)
         return self[placed_key]
+
+    def admits(self, key, build):
+        """Prove an optional image whose caller keeps a smaller proved schedule."""
+        try:
+            self.selection._prove(key, build)
+        except (ValueError, CalledProcessError):
+            return False
+        self.selection.streams.add(key)
+        return True
 
     def bind_parameters(self, base, offsets):
         for placed_key, (key, parameter, build) in self.parameter_images.items():

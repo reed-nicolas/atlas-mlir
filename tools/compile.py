@@ -72,10 +72,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     geometry = TileABI.selected(design, binaries)
     readout = context.get("atlas_authored_readout")
     load_sides = context.get("atlas_load_sides", 0)
+    tile_count = context.get("atlas_tile_count", 1)
     if readout not in (None, "partial", "scale", "bias", "qk_scale"):
         raise ValueError("unsupported authored contraction readout")
     if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
         raise ValueError("unsupported authored side load mask")
+    if type(tile_count) is not int or tile_count < 1 or (tile_count > 1 and readout is None):
+        raise ValueError("unsupported authored tile count")
     if readout in ("scale", "bias", "qk_scale"):
         products["VMUL_BF16"] = 1
         products["VADD_BF16"] = int(readout == "bias")
@@ -103,7 +106,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
               ["--allow-unregistered-dialect"])
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if readout is not None:
-            options += f" authored-readout={readout} load-sides={load_sides}"
+            options += f" authored-readout={readout} load-sides={load_sides} tile-count={tile_count}"
         lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
