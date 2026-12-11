@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import prod
 from typing import Any
 
 import contextvars
@@ -675,7 +676,10 @@ def check_fp32_binary_source(row, node, operands, *, literal=None, exact_integer
     scalar_mul = (row.fp32_binary == "mul" and result_dtype == "bf16" and dims == (shape, ())
                   and (types == ("bf16", "bf16") and literal is None
                        or types == ("bf16", "f32") and literal is not None))
-    integer_mul = (row.fp32_binary == "mul" and result_dtype == "f32" and exact_integer
+    # The device converts the broadcast singleton directly from the full
+    # signed INT64 domain with RNE before the FP32 multiply.
+    integer_scalar = literal is None and prod(dims[0]) == 1 and dims[1] == shape
+    integer_mul = (row.fp32_binary == "mul" and result_dtype == "f32" and (exact_integer or integer_scalar)
                    and types == ("i64", "f32"))
     if maps is None or not (normal or scalar_mul or integer_mul or inplace_add):
         raise ValueError("FP32 binary row requires its admitted static operand maps and types")
@@ -816,6 +820,12 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
         if claimed_sites:
             raise ValueError("FP32 multiply by one has a fixed identity operand map")
         check_fp32_mul_one_source(node, operand, literal, producers[ref].get("target"))
+    elif row.fp32_binary == "integral_exp2":
+        _arity(args, kwargs, 1)
+        source = _tensor(args[0])
+        if (source.dtype != "f32" or source.raw.shape != _vpu_result_shape(node, dtype="f32")
+                or claimed_sites):
+            raise ValueError("integral exp2 requires one shape-preserving FP32 operand")
     elif row.fp32_binary:
         literal = (args[1] if len(args) == 2 and type(args[1]) in (int, float)
                    and np.isfinite(args[1]) and abs(args[1]) <= np.finfo(np.float32).max else None)
