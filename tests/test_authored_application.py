@@ -403,3 +403,155 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     corrupted.write(None, 0x40018, 1)
     with pytest.raises(AssertionError, match="device VMEM sides differ"):
         corrupted.finish()
+
+
+def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
+    import ctypes as ct
+    from hashlib import sha256
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    import numpy as np
+    from merlin.contracts import load_design
+
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import _linear, _row_batches, _tile_source, _tiles
+    from atlas_mlir_native.authored_images import ImageSelection, ImageTiles
+    from tools.check_delay_floors import check_image
+    from tools.run_model_images import EXACT, bind
+
+    design_path = os.environ.get("MERLIN_OOT_DESIGN")
+    if not design_path:
+        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    design = load_design(design_path)
+    root = data_root()
+    bind(EXACT, root)
+    from penguin_runtime import PenguinFunctionalRuntime
+
+    selection = ImageSelection(design, bin_dir())
+    geometry = selection.geometry
+    # Five row tiles with a ragged tail, two ragged column slices, and a
+    # ragged K tail in one 64-panel segment: batches of two, two, and one.
+    m, n, k = 4 * 32 + 9, 33, 2048 - 5
+    masks = (3, 0)
+    batched_tiles = ImageTiles(selection, building=True)
+    plan = _row_batches(batched_tiles, k, bias=True, masks=masks, row_tiles=5)
+    count, admitted = plan
+    assert count == 2 and set(admitted) == {2}
+    images_by_use = {(2, mask): batched_tiles.image(*admitted[2][mask])[0] for mask in masks}
+    single = _tiles(batched_tiles, k, bias=True, first_masks=(0,))
+    images_by_use[1, 0] = single[0][1][0]
+    # A window too small for two tiles of this reduction keeps today's launches.
+    narrow = ImageSelection(design, bin_dir())
+    narrow.geometry = type(geometry)(**{**asdict(geometry), "input_slots": 96})
+    assert _row_batches(ImageTiles(narrow, building=True), k, bias=True, masks=masks, row_tiles=5) is None
+
+    single_tiles = ImageTiles(selection, building=True)
+    selected = _tiles(single_tiles, k, bias=True, first_masks=masks)
+
+    def library(name, tiles, linear):
+        _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
+        plans = {}
+        for raw, (inputs, outputs), sides in zip(images, ports, residency, strict=True):
+            assert not check_image(design, raw)
+            outputs = (outputs,) if isinstance(outputs, dict) else outputs
+            plans[sha256(raw).hexdigest()] = dict(
+                input_addresses=[p["address"] for p in inputs], input_payload_bytes=[p["bytes"] for p in inputs],
+                output_addresses=[outputs[0]["address"]], resident_vmem=sides,
+                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"])
+        source = tmp_path / f"{name}.c"
+        source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
+                          + _tile_source(geometry, images, ports, vpu, residency, tiles) + linear + '''
+int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write write,
+        atlas_tile_read read, const void *const *inputs, void *const *outputs) {
+  atlas_host host;
+  atlas_host_map map = {0x20000, 0x40000, 0x20000};
+  atlas_host_mmio mmio = {read32, write32, 0};
+  atlas_host_memory memory = {1, 0, 0};
+  atlas_authored_context ctx = {.host = &host, .io = {write, read, 0}, .polls = 16};
+  int status = atlas_host_init(&host, map, mmio, memory);
+  return status ? status : phase(&ctx, inputs, outputs);
+}
+''')
+        shared = source.with_suffix(".so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-I", root / "runtime", source,
+                        root / "runtime/atlas_host.c", "-o", shared], check=True)
+        return ct.CDLL(str(shared)).run, list(images), plans
+
+    shape, linear = (m, n, k, None), SimpleNamespace(bias=True)
+    batched = library("batched", batched_tiles, _linear(geometry, shape, linear, single, True, "phase",
+                                                       batched=(count, images_by_use)))
+    reference = library("single", single_tiles, _linear(geometry, shape, linear, selected, True, "phase"))
+
+    rng = np.random.default_rng(7)
+    codes = np.array([0] + [c for c in range(256) if 8 <= c & 0x7f < 127], dtype=np.uint8)
+    lhs = rng.choice(codes, (m, k)).astype(np.uint8)
+    rhs = rng.choice(codes, (n, k)).astype(np.uint8)
+    # Exact cancellation and a sign-only difference in the last row tile.
+    lhs[-1] = lhs[0]
+    rhs[1, :] = rhs[0, :] ^ 0x80
+    rhs[1, rhs[0, :] == 0] = 0
+    activation_exp = np.array(-9, dtype=np.int32)
+    exponent = (np.arange(n, dtype=np.int32) // 2 % 3 - 1).reshape(n, 1)
+    bias = (np.arange(n, dtype=np.uint16) * 0x0101 % 0x3f00).astype("<u2")
+    bias[:2] = 0
+
+    def execute(entry, values):
+        run, images, plans = entry
+        deployment = dict(provider={}, calls=[dict(launches_per_invocation=0)])
+        runtime = PenguinFunctionalRuntime(root, None, images, tmp_path / f"run-{len(os.listdir(tmp_path))}",
+                                           image_plans=plans, memory_base=geometry.input_base,
+                                           trace_payloads=False, deployment=deployment)
+        run.argtypes = [*map(type, runtime.callbacks), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
+        result = np.zeros((m, n), dtype="<u2")
+        args = (ct.c_void_p * 5)(*(x.ctypes.data for x in (values, activation_exp, rhs, exponent, bias)))
+        assert run(*runtime.callbacks, args, (ct.c_void_p * 1)(result.ctypes.data)) == 0, runtime.errors
+        return result, runtime.finish()
+
+    expected, single_record = execute(reference, lhs)
+    actual, batched_record = execute(batched, lhs)
+    np.testing.assert_array_equal(actual, expected)
+    assert np.count_nonzero(expected) > m * n // 2
+    nonzero = expected[:, 0] != 0
+    np.testing.assert_array_equal(expected[nonzero, 1], expected[nonzero, 0] ^ 0x8000)
+    assert len(single_record["launches"]) == 2 * 5 and len(batched_record["launches"]) == 2 * 3
+    weights = 64
+    assert single_record["dma_bounds"]["commands"] == {"load": 2 * (5 * 2 * weights + 2), "store": 2 * 5}
+    assert batched_record["dma_bounds"]["commands"] == {
+        "load": 2 * (2 * 3 * weights + 2 * weights + 2), "store": 2 * 5}
+
+    # A one-byte activation change in the second tile of the first batch
+    # changes exactly that output row, identically on both paths.
+    mutated = lhs.copy()
+    mutated[33, 7] ^= 0x01
+    changed, _ = execute(batched, mutated)
+    reference_changed, _ = execute(reference, mutated)
+    np.testing.assert_array_equal(changed, reference_changed)
+    assert {int(row) for row in np.nonzero((changed != actual).any(axis=1))[0]} == {33}
+
+
+def test_row_batch_compiler_exhaustion_is_a_recorded_refusal(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import model_executor
+    from atlas_mlir_native.authored_application import _row_batches
+    from atlas_mlir_native.authored_images import ImageSelection, ImageTiles
+
+    geometry = TileABI(32, 32, 32, 1024, 2, 128, 128, 131072, 0x90000000)
+    attempts = []
+
+    def exhausted(design, geometry, panels, seeded, job, **kwargs):
+        attempts.append(kwargs["rows"])
+        raise RuntimeError("VMEM spill frame exhausted")
+
+    monkeypatch.setattr(model_executor, "_compile", exhausted)
+    selection = ImageSelection.__new__(ImageSelection)
+    selection.__dict__.update(design=SimpleNamespace(), binaries=Path("."), onchip=False, geometry=geometry,
+                              memory=None, _images={}, _refusals={})
+    assert _row_batches(ImageTiles(selection, building=True), 64, bias=False, masks=(1, 0), row_tiles=8) is None
+    # Binary search from the window bound: each refused size is tried once.
+    assert attempts == [5, 3, 2]
+    assert all("independent output tiles" in reason for reason in selection._refusals.values())
+    assert _row_batches(ImageTiles(selection, building=False), 64, bias=False, masks=(1, 0), row_tiles=8) is None
+    assert attempts == [5, 3, 2]

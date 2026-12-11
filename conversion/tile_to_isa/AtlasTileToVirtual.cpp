@@ -68,7 +68,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
         (!packed && tileCount != 1) ||
         (packed &&
-        (source.getNumResults() != 1 || !ret.getOperand(0).getDefiningOp<MXU1MatmulOp>() ||
+        ((scoreScale && source.getNumResults() != 1) ||
+         !llvm::all_of(ret.getOperands(), [](Value v) { return v.getDefiningOp<MXU1MatmulOp>(); }) ||
          (readout != "partial" && readout != "scale" && readout != "bias" && !scoreScale)))) {
       source.emitError("invalid authored contraction readout");
       return signalPassFailure();
@@ -132,7 +133,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(abi.inputBase));
     lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(abi.outputBase));
     if (packed) {
-      lowered->setAttr("atlas.output_dram_bytes", b.getI64IntegerAttr(tileCount * kAtlasBF16TileBytes));
+      // Independent output tiles of one image occupy consecutive BF16 frames,
+      // repeated for each streamed tile.
+      lowered->setAttr("atlas.output_dram_bytes",
+                       b.getI64IntegerAttr(int64_t(tileCount) * source.getNumResults() * kAtlasBF16TileBytes));
       lowered->setAttr("atlas.contraction_side_frame", b.getUnitAttr());
     }
     lowered->setAttr("atlas.retain_bf16_accumulators", b.getUnitAttr());
@@ -244,16 +248,22 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       state = load.getNext();
       return load.getValue();
     };
+    // A packed FP8 operand shared by consecutive independent output tiles
+    // (one weight panel) is transferred once and reused by each product.
+    llvm::DenseMap<unsigned, Value> packedFP8;
     auto valueOf = [&](Value v) -> Value {
       if (auto arg = dyn_cast<BlockArgument>(v)) {
         unsigned i = arg.getArgNumber();
         if (packed) {
           if (isTile(v.getType(), true))
             return loadBF16(i);
+          if (Value loaded = packedFP8.lookup(i))
+            return loaded;
           auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state,
                                                 streamed(inputPointer, addresses[i], abi.inputBase),
                                                 constant(kAtlasRegisterBytes));
           state = load.getNext();
+          packedFP8[i] = load.getValue();
           return load.getValue();
         }
         if (isTile(v.getType(), true)) {

@@ -79,9 +79,6 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         raise ValueError("unsupported authored side load mask")
     if type(tile_count) is not int or tile_count < 1 or (tile_count > 1 and readout is None):
         raise ValueError("unsupported authored tile count")
-    if readout in ("scale", "bias", "qk_scale"):
-        products["VMUL_BF16"] = 1
-        products["VADD_BF16"] = int(readout == "bias")
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -114,6 +111,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                        else len(abi["inputs"]) * geometry.result_bytes)
         if input_bytes > geometry.input_slots * geometry.result_bytes or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
+        if readout in ("scale", "bias", "qk_scale"):
+            # Each independent output tile applies its own terminal readout; a
+            # streamed image emits its per-tile body once inside the counted loop.
+            results = len(abi["outputs"]) // tile_count
+            products["VMUL_BF16"] = results
+            products["VADD_BF16"] = results * int(readout == "bias")
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
         image, words, counts = virtual_to_image(work, lower, emit, design, [p.name for p in policy.passes],
