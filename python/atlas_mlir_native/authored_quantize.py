@@ -1,8 +1,10 @@
 from dataclasses import dataclass, replace
+from functools import cache
 import json
 from math import prod
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 
 from . import dynamic_body, vpu_image
 from .families import family
@@ -60,7 +62,11 @@ class QuantizerImage:
     def batches(self):
         limit = functional_instruction_limit()
         if self.exponent is not None:
-            return (self,) if 512 + 256 * self.tiles <= limit else ()
+            # Fixed-scale PACK carries only the DMA pointers and tile index.
+            # Allow 64 words per iteration for its counted header, loads,
+            # PACK, stores, waits and delay slots, plus setup, tail and exit.
+            # compile_image still proves the actual lowered control flow.
+            return (self,) if 512 + 64 * self.tiles <= limit else ()
         # Charge setup once and reserve room for every tile and every lane of
         # the exceptional branch. Each emitted launch also needs a CFG proof.
         capacity = min(256, (limit - 512) // self.dynamic_group_instructions)
@@ -146,7 +152,11 @@ def compile_image(plan, design, geometry, binaries, out):
     opt, emit = (Path(binaries).resolve() / name for name in ("atlas-opt", "atlas-emit"))
     subprocess.run([opt, "--verify-atlas-timing", "machine.mlir", "-o", "/dev/null"], cwd=out, check=True)
     physical = json.loads(subprocess.check_output([emit, "--program-json", "machine.mlir"], cwd=out, text=True))
-    bound = instruction_bound(source, (out / "machine.mlir").read_text(), physical)
+    limit = functional_instruction_limit()
+    bound = instruction_bound(source, (out / "machine.mlir").read_text(), physical, max_instructions=limit)
+    # Resident IMEM dispatch executes a JAL and its delay-slot NOP before the image.
+    bound["launch_instruction_bound"] = bound["instruction_bound"] + 2
+    bound["admitted"] &= bound["launch_instruction_bound"] <= limit
     (out / "instruction_bound.json").write_text(json.dumps(bound, indent=2) + "\n")
     if not bound["admitted"]:
         raise ValueError("quantizer exceeds its functional instruction budget")
@@ -155,6 +165,49 @@ def compile_image(plan, design, geometry, binaries, out):
                                                       exponent=plan.exponent, groups=plan.groups, axes=plan.axes,
                                                       dma=plan.traffic()), indent=2) + "\n")
     return image, (inputs, outputs)
+
+
+def placement_proof(design, manifest):
+    @cache
+    def target():
+        from atlas_mlir.deploy_authored import deployment_design
+        from atlas_mlir.toolchain import bin_dir
+        from .soc import SOC
+        from .tile_abi import TileABI
+
+        selected = design if design is not None else deployment_design(None)
+        if selected.sha256 != manifest["design_sha256"]:
+            raise ValueError("quantizer proof requires the compiled Atlas design")
+        binaries = bin_dir()
+        geometry = TileABI.selected(selected, binaries)
+        memory = SOC.memory_region("atlas_data") if manifest.get("onchip") else None
+        if memory is not None:
+            geometry = replace(geometry, input_base=memory.base)
+        return selected, geometry, binaries, memory
+
+    @cache
+    def proved(image):
+        selected, geometry, binaries, _ = target()
+        with TemporaryDirectory(prefix="atlas-quantizer-proof-") as directory:
+            try:
+                compile_image(image, selected, geometry, binaries, Path(directory) / "image")
+            except (ValueError, subprocess.CalledProcessError):
+                return False
+        return True
+
+    @cache
+    def prove(plan):
+        images = plan.batches()
+        if not images:
+            return False
+        _, geometry, _, memory = target()
+        images = tuple(replace(image, base=geometry.input_base) for image in images)
+        if memory is not None and any(p["address"] + p["bytes"] > memory.end
+                                      for image in images for p in image.ports()[1]):
+            return False
+        return all(proved(image) for image in images)
+
+    return prove
 
 
 def source(plan, index, entry, outputs):

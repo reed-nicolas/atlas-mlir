@@ -248,6 +248,7 @@ class TypedSource(LinalgSource):
     dialects = (Atlas,)
     device_operations = (*DEVICE_OPS, *VPU_SOURCES)
     vpu_literals = {}
+    quantizer_proof = None
 
     def vpu_literal(self, op):
         sites = op.attributes.get("prov.original_sites", ())
@@ -263,7 +264,7 @@ class TypedSource(LinalgSource):
                 return "host"
             if row.name == "quantize_act":
                 plan = plan_for(op, literals)
-                if plan is None or not plan.batches():
+                if plan is None or self.quantizer_proof is None or not self.quantizer_proof(plan):
                     return "host"
         return super().target(op, implementation)
 
@@ -292,12 +293,13 @@ class TypedSource(LinalgSource):
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
-    def __init__(self, path, *, arguments, values, receipt):
+    def __init__(self, path, *, arguments, values, receipt, quantizer_proof=None):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.staged = {}
+        self.quantizer_proof = quantizer_proof
         super().__init__(path, arguments=arguments, values=values)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
