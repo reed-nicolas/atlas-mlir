@@ -780,8 +780,10 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                         if override is not None and str(override).lower() != capability:
                             raise ValueError("source_cpu_capability override conflicts with the authenticated capture")
                         rules = {**(rules or {}), "source_cpu_capability": capability}
-                    value = _call(node["target"], args, kwargs, rules,
-                                  capture_order=host_orders.get(node["id"]) if host_orders is not None else None,
+                    orders = host_orders or {}
+                    order = next((orders[site] for site in (node["id"], *_sites(node))
+                                  if site in orders), None)
+                    value = _call(node["target"], args, kwargs, rules, capture_order=order,
                                   require_capture_order=host_orders is not None)
             _bind(node, value, env, owners)
             if (op == "call_function" and node["target"] in _FRESH_RESULT_OPS and isinstance(value, Tensor)

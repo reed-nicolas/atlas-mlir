@@ -98,6 +98,7 @@ class AuthoredStages:
 
     def reference(self, context):
         from atlas_mlir_native.reference_eval.device import MODEL_REVISION
+        from atlas_mlir_native.reference_eval.source_io import export_nodes
 
         out = context['out']
         root = out / 'reference'
@@ -114,17 +115,31 @@ class AuthoredStages:
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
-        sites = {site: call['family'] for call in deployment['calls'] if 'family' in call
-                 for site in call.get('reference_sites', call['source_sites'])}
+        source = context['authored_export']
+        binding = context['authored_capture_binding']
+        sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
+                 for site in call['source_sites']}
+        selected_quantizers = {site for call in deployment['calls'] if call.get('family') == 'quantize_act'
+                               for site in call['source_sites']}
+        if selected_quantizers:
+            check_hashes(context['authored_hashes'])
+            source.verify_unchanged()
+            target = 'atlas.quantize_act.default'
+            calls = json.loads(binding.read_text())['adapter']['atlas']['calls']
+            captured = [call['node_id'] for call in calls if call['target'] == target]
+            serialized = [node['id'] for node in export_nodes(source.graph_path) if node['target'] == target]
+            if not selected_quantizers <= set(captured):
+                raise Refusal('selected activation quantizer is absent from the authenticated capture')
+            # Earlier exports omit node names. The authenticated capture preserves source quantizer order.
+            sites.update((site, 'quantize_act') for name, site in zip(captured, serialized, strict=True)
+                         if name in selected_quantizers)
         if sites:
             selected['device_source_sites'] = sites
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']
         rules.write_text(json.dumps(selected, indent=2) + '\n')
-        source = context['authored_export']
         source.verify_unchanged()
-        binding = context['authored_capture_binding']
         deployment_stages.evaluate_authored(source.root, rules, root, out / 'reference.log',
                                             binding, context['authored_hashes'][str(binding)])
         if math:
