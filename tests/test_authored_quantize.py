@@ -10,9 +10,13 @@ import torch
 
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir.torchao import activate
+from atlas_mlir_native import device_image
+from atlas_mlir_native.authored_images import ImageSelection
 from atlas_mlir_native.authored_quantize import QuantizerImage, compile_image
 from atlas_mlir_native.limits import functional_instruction_limit
+from atlas_mlir_native.mixed_authored import AuthoredSource
 from atlas_mlir_native.reference_eval import device
+from atlas_mlir_native.source_ops import QuantizeActOp
 from atlas_mlir_native.tile_abi import TileABI
 from atlas_mlir_native.vpu_image import handoff_masks
 
@@ -61,6 +65,46 @@ def test_static_edges_match_atlas_torchao(target, quantize, tmp_path, exponent):
                                       "static", "tensor", "ref", exponent, "uint8")
     np.testing.assert_array_equal(codes, ref_codes.numpy())
     np.testing.assert_array_equal(exponents, [ref_exponent.item()])
+
+
+def test_large_static_quantizer_has_one_proved_launch(target, tmp_path):
+    plan = QuantizerImage(12 * 1024 * 1024, -8, target[1].input_base)
+    assert plan.batches() == (plan,)
+    out = tmp_path / "image"
+    _, (_, (_, exponent)) = compile_image(plan, *target, out)
+    proof = json.loads((out / "instruction_bound.json").read_text())
+    assert proof["admitted"] and proof["instruction_bound"] <= 512 + 64 * plan.tiles
+    assert exponent["bytes"] == 32 and plan.groups == 1
+
+
+def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monkeypatch):
+    from xdsl.dialects.builtin import StringAttr, TensorType, bf16, i8, i32
+    from xdsl.ir import Block
+
+    from atlas_mlir_native.authored_application import _quantize_phase
+
+    shape = (12, 1024, 1024)
+    source, = Block(arg_types=[TensorType(bf16, shape)]).args
+    attrs = {f"m2m.literal.{key}": StringAttr(json.dumps(value)) for key, value in
+             dict(mode="static", reduce="tensor", rule="ref", static_exp=-8, code_dtype="uint8").items()}
+    op = QuantizeActOp.build(operands=[source], result_types=[TensorType(i8, shape), TensorType(i32, ())],
+                             attributes=attrs)
+    design, _, binaries = target
+    adapter = AuthoredSource.__new__(AuthoredSource)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "device"
+    failed = []
+
+    def reject(*args, **kwargs):
+        failed.append(args)
+        raise ValueError("injected instruction budget rejection")
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", reject)
+    adapter.image_selection = ImageSelection(design, binaries)
+    assert adapter.target(op, op.name) == "host"
+    assert len(failed) == 1
+    phase = _quantize_phase("test_pack", op, list(op.results))
+    assert "outputs[0]" in phase and "outputs[1]" in phase
 
 
 @pytest.mark.parametrize("width", [31, 1057])
