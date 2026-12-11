@@ -111,13 +111,42 @@ def test_device_sites_take_their_row_and_check_its_source(penguin_rules):
     from atlas_mlir_native.reference_eval import evaluator
 
     sites = {**penguin_rules, "execution": "host", "device_source_sites": {"relu": "relu"}}
-    relu, add = ({"id": "source_node_1", "results": [{"id": f"value:{site}"}]} for site in ("relu", "add"))
-    assert evaluator._device_site_rules(relu, sites, "aten.relu.default")["execution"] == "device"
-    assert evaluator._device_site_rules(add, sites, "aten.add.Tensor") is None
+    source = {"id": "x", "results": [{"id": "value:x"}]}
+    relu = {"target": "aten.relu.default", "args": [{"value_id": "value:x"}],
+            "results": [{"id": "value:relu", "dtype": "bf16", "shape": [1]}]}
+    args = [Tensor(np.array([0x3f80], np.uint16), "bf16")]
+    producers = {"value:x": source}
+    assert evaluator._device_site_rules(relu, sites, args, producers, {})["execution"] == "device"
+    assert evaluator._device_site_rules(source, sites, args, producers, {}) is None
+    with pytest.raises(ValueError, match="operand comes from an Atlas device operation"):
+        evaluator._device_site_rules(relu, sites, args, {"value:x": {**source, "target": "atlas.qlinear.default"}}, {})
     with pytest.raises(ValueError, match="differs from family row"):
-        evaluator._device_site_rules(relu, sites, "aten.add.Tensor")
+        evaluator._device_site_rules({**relu, "target": "aten.add.Tensor"}, sites, args, producers, {})
     with pytest.raises(ValueError, match="not in the source graph"):
         evaluator.evaluate([{"id": "x", "op": "placeholder"}], {}, {}, sites)
+
+
+@pytest.mark.parametrize(("name", "producer_target", "literals", "kwargs", "word", "expected"), [
+    ("gelu_none", None, (), {}, 0x3f80, 0x3f57),
+    ("pow3", None, (3,), {}, 0x4000, 0x4100),
+    ("pow2", None, (2,), {}, 0x4000, 0x4080),
+    ("silu", "atlas.qlinear.default", (), {}, 0x0080, 0x0040),
+    ("gelu_tanh", "atlas.qlinear.default", (), {"approximate": "tanh"}, 0x4000, 0x3ffa),
+])
+def test_standalone_device_site_admits_selected_source_row(penguin_rules, name, producer_target,
+                                                         literals, kwargs, word, expected):
+    from atlas_mlir_native.reference_eval import evaluator
+
+    target = ROWS[name].source
+    rules = {**penguin_rules, "execution": "host", "device_source_sites": {"math": name}}
+    node = {"target": target, "args": [{"value_id": "value:x"}, *literals], "kwargs": kwargs,
+            "results": [{"id": "value:math", "dtype": "bf16", "shape": [1]}]}
+    producers = {"value:x": {"id": "x", "target": producer_target, "results": [{"id": "value:x"}]}}
+    x = Tensor(np.array([word], np.uint16), "bf16")
+    args = [x, *literals]
+    selected = evaluator._device_site_rules(node, rules, args, producers, {})
+    assert selected["authored_vpu_family"] == selected["source_family"] == name
+    np.testing.assert_array_equal(evaluator._call(target, args, kwargs, selected).raw, [expected])
 
 
 @pytest.mark.parametrize("name, expected", [("exp2", 0x4000), ("log2", 0x0000)])

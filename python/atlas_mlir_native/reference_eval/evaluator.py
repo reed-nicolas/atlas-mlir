@@ -115,7 +115,7 @@ def _unsupported(node, target_rules):
     if target not in _BUFFER_OPS:
         target = _out_of_place(target) or target
     if (target not in _HOST_OPS | _BUFFER_OPS and not host.handles(target) and not device.handles(target)
-            and _device_site_rules(node, target_rules, target) is None):
+            and _claimed_device_row(node, target_rules, target) is None):
         return "no independent source handler"
     return None
 
@@ -398,18 +398,88 @@ def _sites(node):
     return [str(result.get("id", "")).removeprefix("value:") for result in node.get("results") or ()]
 
 
-def _device_site_rules(node, target_rules, target):
-    """Device rules for a source node the deployment placed on the VPU (by its result site), after checking its row."""
+_FORWARDED_VPU_OPERANDS = frozenset({
+    "aten.alias.default", "aten.clone.default", "aten.contiguous.default", "aten.detach.default",
+    "aten.detach_.default", "aten.dropout.default", "aten.lift_fresh_copy.default",
+})
+
+
+_TYPE_PRESERVING_FORWARDS = frozenset({
+    "aten.flatten.using_ints", "aten.repeat.default", "aten.repeat_interleave.self_int",
+    "aten.reshape.default", "aten.to.dtype", "aten.to.dtype_layout", "aten.view.default",
+})
+
+
+def _standalone_operand(argument, producers, values, row):
+    from ..families import family
+
+    ref, = _references(argument)
+    producer = producers[ref]
+    while producer.get("target") in _FORWARDED_VPU_OPERANDS | _TYPE_PRESERVING_FORWARDS:
+        incoming, = _references(producer["args"][0])
+        if producer["target"] in _TYPE_PRESERVING_FORWARDS:
+            source, result = values[incoming], values[ref]
+            if source.dtype != result.dtype or source.raw.shape != result.raw.shape:
+                break
+        ref, producer = incoming, producers[incoming]
+    target = (producer.get("target") or "").removesuffix(".default")
+    producer_row = family(target)
+    if (producer_row is not None and producer_row.placement == "device"
+            and producer_row.name not in row.standalone_device_producers):
+        raise ValueError("standalone VPU operand comes from an Atlas device operation")
+    results = producer.get("results", ())
+    return results[0]["id"] if len(results) == 1 else ref
+
+
+def _check_standalone_source(node, args, producers, values, row):
+    results = node["results"]
+    if (len(results) != 1 or node.get("result_container")
+            or _dtype(results[0]["dtype"]) != "bf16"
+            or results[0].get("device") not in (None, "cpu")):
+        raise ValueError("standalone VPU row requires one CPU BF16 source result")
+    shape = tuple(results[0]["shape"])
+    if any(type(size) is not int or size <= 0 for size in shape):
+        raise ValueError("standalone VPU row requires static positive tensor extents")
+
+    count = len(row.inputs)
+    source_args, kwargs = node.get("args", ()), node.get("kwargs", {})
+    _arity(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
+    if any(kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
+        raise ValueError("standalone VPU row requires the declared source keyword values")
+    if any(type(actual) not in (int, float) or actual != expected
+           for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
+        raise ValueError("standalone VPU row requires the declared source scalar literals")
+    if any(not isinstance(value, Tensor) or value.dtype != "bf16" or value.raw.shape != shape
+           for value in args[:count]):
+        raise ValueError("standalone VPU operands must have the BF16 result's shape and dtype")
+    operands = [_standalone_operand(arg, producers, values, row) for arg in source_args[:count]]
+    if len(set(operands)) != count:
+        raise ValueError("standalone VPU row requires distinct source operands")
+
+
+def _claimed_device_row(node, target_rules, target):
+    """Match the source operation to its claimed row without resolving operands."""
     from ..families import source_family
 
     sites = (target_rules or {}).get("device_source_sites") or {}
     for site in _sites(node):
         if site in sites:
-            if source_family(target, sites[site]) is None:
+            row = source_family(target, sites[site])
+            if row is None or row.name != sites[site]:
                 raise ValueError(f"device-placed source site {site} differs from family row {sites[site]}")
-            return {**target_rules, "execution": "device",
-                    "authored_vpu_family": sites[site], "source_family": sites[site]}
+            return row
     return None
+
+
+def _device_site_rules(node, target_rules, args, producers, values):
+    """Check standalone operands before selecting device arithmetic."""
+    target = node.get("target") or ""
+    row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
+    if row is None:
+        return None
+    if row.lowered:
+        _check_standalone_source(node, args, producers, values, row)
+    return {**target_rules, "execution": "device", "authored_vpu_family": row.name, "source_family": row.name}
 
 
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
@@ -685,6 +755,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
           buffers, single_reader, input_free, tainted):
     output, seen_output = None, False
     fresh = set()
+    producers = {} if (target_rules or {}).get("device_source_sites") else None
     for node in nodes:
         if audit is not None:
             audit.begin(node)
@@ -696,6 +767,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 raise ValueError(reason)
             op = node["op"]
             if op == "placeholder":
+                _device_site_rules(node, target_rules, (), producers, env)
                 _route("input")
                 value = _input(node, constants, inputs)
                 if node.get("input_kind") == "CONSTANT_TENSOR":
@@ -703,6 +775,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
             else:
                 args = _resolve(node.get("args", []), env, owners)
                 kwargs = _resolve(node.get("kwargs", {}), env, owners)
+                placed = _device_site_rules(node, target_rules, args, producers, env)
                 writes = _writes(node.get("target"))
                 if (op == "call_function" and not writes and not _unrepeatable(node.get("target"))
                         and all(owners.get(ref, ref) in input_free
@@ -739,7 +812,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                     source = owners.get(key, key)
                     if source not in single_reader or key not in fresh:
                         raise ValueError("in-place source op is admitted only on a computed value with fresh storage that no other node reads")
-                    rules = _device_site_rules(node, target_rules, _out_of_place(node["target"])) or (
+                    rules = placed or (
                         decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
                         if decisions else target_rules)
                     value = _call(_out_of_place(node["target"]), args, kwargs, rules)
@@ -772,7 +845,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                         if type(dim) is not int:
                             raise ValueError("axis must be an integer")
                         value = Tensor(storage[0].copy(), dtype)
-                elif (placed := _device_site_rules(node, target_rules, node["target"])) is not None:
+                elif placed is not None:
                     value = _call(node["target"], args, kwargs, placed)
                 else:
                     rules = (decisions.node_rules(node, target_rules or {}, input_free=node["id"] in input_free)
@@ -789,6 +862,9 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                     value = _call(node["target"], args, kwargs, rules, capture_order=order,
                                   require_capture_order=host_orders is not None)
             _bind(node, value, env, owners)
+            if producers is not None:
+                producers[node["id"]] = node
+                producers.update((result["id"], node) for result in node.get("results", ()))
             if (op == "call_function" and node["target"] in _FRESH_RESULT_OPS and isinstance(value, Tensor)
                     and not any(_root(value.raw) is _root(operand.raw)
                                 or np.may_share_memory(value.raw, operand.raw)
