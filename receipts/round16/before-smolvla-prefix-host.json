@@ -1,0 +1,47 @@
+{
+  "model": "smolvla-prefix",
+  "side": "before",
+  "deployment_sha256": "c95d6f29af28250056d30743c42491cd03ff4bb4f48b36bc2f5fea8e09e4efb9",
+  "driver_sha256": "874e12389f2e208b641feda718c46a7871c20cfe4799143fc86096c6df2be2da",
+  "counted_driver_sha256": "e8ec4f73e2b36b3bdd9d45eb8413fdf44b6c115e4899b336cd8e281d0db92ed8",
+  "one_time_parameter_load_bytes": 252961664,
+  "parameter_address": 2776252096,
+  "driver_window": {
+    "address": 2415919104,
+    "bytes": 805306368
+  },
+  "window_required_bytes": 613294656,
+  "image_reserve_bytes": 256672,
+  "unique_weight_panels": 239094,
+  "unique_weight_panel_bytes": 244832256,
+  "invocations": [
+    {
+      "classified_write_bytes": 22621532544,
+      "activation_bytes": 15077889798,
+      "write_bytes": 22621532544,
+      "imem_write_bytes": 741380,
+      "launches": 599931,
+      "read_bytes": 5788482091,
+      "closed_derivation_bytes": 3145728,
+      "compiler_constant_bytes": 854016,
+      "immutable_parameter_bytes": 7538950144,
+      "fixed_scale_bytes": 598016,
+      "live_scale_bytes": 65664,
+      "padding_bytes": 29178
+    },
+    {
+      "classified_write_bytes": 22621532544,
+      "activation_bytes": 15077889798,
+      "write_bytes": 22621532544,
+      "imem_write_bytes": 779044,
+      "launches": 599931,
+      "read_bytes": 5788482091,
+      "closed_derivation_bytes": 3145728,
+      "compiler_constant_bytes": 854016,
+      "immutable_parameter_bytes": 7538950144,
+      "fixed_scale_bytes": 598016,
+      "live_scale_bytes": 65664,
+      "padding_bytes": 29178
+    }
+  ]
+}

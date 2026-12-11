@@ -1,0 +1,45 @@
+{
+  "model": "dit-step",
+  "side": "before",
+  "deployment_sha256": "a166595f08a83377c3cac6d5d0f7112caee8caa15e04b5d5684b5555e787cf93",
+  "driver_sha256": "3d1b79faa734d0f1132ebc278e718ae785275db0fe4f2e8c5894eed3d5ff36d8",
+  "counted_driver_sha256": "73f79afc3ac4b001451d527eb2d41a80be2d8add9841321b182c9686042d0b1b",
+  "one_time_parameter_load_bytes": 100861568,
+  "parameter_address": 2416758272,
+  "driver_window": {
+    "address": 2415919104,
+    "bytes": 805306368
+  },
+  "window_required_bytes": 101700736,
+  "image_reserve_bytes": 70448,
+  "unique_weight_panels": 98208,
+  "unique_weight_panel_bytes": 100564992,
+  "invocations": [
+    {
+      "classified_write_bytes": 212903808,
+      "immutable_parameter_bytes": 101251648,
+      "write_bytes": 212903808,
+      "compiler_constant_bytes": 150784,
+      "imem_write_bytes": 94252,
+      "launches": 3027,
+      "read_bytes": 11289072,
+      "activation_bytes": 111400400,
+      "fixed_scale_bytes": 94784,
+      "padding_bytes": 48,
+      "live_scale_bytes": 6144
+    },
+    {
+      "classified_write_bytes": 212903808,
+      "immutable_parameter_bytes": 101251648,
+      "write_bytes": 212903808,
+      "compiler_constant_bytes": 150784,
+      "imem_write_bytes": 29504,
+      "launches": 3027,
+      "read_bytes": 11289072,
+      "activation_bytes": 111400400,
+      "fixed_scale_bytes": 94784,
+      "padding_bytes": 48,
+      "live_scale_bytes": 6144
+    }
+  ]
+}

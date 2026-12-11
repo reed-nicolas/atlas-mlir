@@ -1,0 +1,3 @@
+tmp/native/bin/atlas-opt: OK
+tmp/native/bin/atlas-emit: OK
+penguin/target/release/npu-model-rs: OK

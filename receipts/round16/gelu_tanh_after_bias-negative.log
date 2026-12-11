@@ -1,0 +1,2 @@
+RUN negative gelu_tanh_after_bias on d4be9e0878cdbcf6b1275c96687d9776f7c9318e24d70a94cb4ad6b9a1e838fd
+PASS gelu_tanh_after_bias negative MISMATCH

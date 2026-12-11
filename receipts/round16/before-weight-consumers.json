@@ -1,0 +1,4919 @@
+{
+  "tinyllama": {
+    "weight_tensors": 155,
+    "dense_weight_bytes": 1034420224,
+    "weight_panel_bytes": 2068840448,
+    "returned_weight_slots": [],
+    "phase_uses": {
+      "arg101": [
+        [
+          243,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg103": [
+        [
+          246,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg105": [
+        [
+          253,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg107": [
+        [
+          257,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg109": [
+        [
+          261,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg111": [
+        [
+          292,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg113": [
+        [
+          299,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg115": [
+        [
+          302,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg117": [
+        [
+          305,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg119": [
+        [
+          312,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg121": [
+        [
+          316,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg123": [
+        [
+          320,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg125": [
+        [
+          351,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg127": [
+        [
+          358,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg129": [
+        [
+          361,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg131": [
+        [
+          364,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg133": [
+        [
+          371,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg135": [
+        [
+          375,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg137": [
+        [
+          379,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg139": [
+        [
+          410,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg141": [
+        [
+          417,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg143": [
+        [
+          420,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg145": [
+        [
+          423,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg147": [
+        [
+          430,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg149": [
+        [
+          434,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg151": [
+        [
+          438,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg153": [
+        [
+          469,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg155": [
+        [
+          476,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg157": [
+        [
+          479,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg159": [
+        [
+          482,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg161": [
+        [
+          489,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg163": [
+        [
+          493,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg165": [
+        [
+          497,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg167": [
+        [
+          528,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg169": [
+        [
+          535,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg171": [
+        [
+          538,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg173": [
+        [
+          541,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg175": [
+        [
+          548,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg177": [
+        [
+          552,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg179": [
+        [
+          556,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg181": [
+        [
+          587,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg183": [
+        [
+          594,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg185": [
+        [
+          597,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg187": [
+        [
+          600,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg189": [
+        [
+          607,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg191": [
+        [
+          611,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg193": [
+        [
+          615,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg195": [
+        [
+          646,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg197": [
+        [
+          653,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg199": [
+        [
+          656,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg201": [
+        [
+          659,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg203": [
+        [
+          666,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg205": [
+        [
+          670,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg207": [
+        [
+          674,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg209": [
+        [
+          705,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg211": [
+        [
+          712,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg213": [
+        [
+          715,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg215": [
+        [
+          718,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg217": [
+        [
+          725,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg219": [
+        [
+          729,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg221": [
+        [
+          733,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg223": [
+        [
+          764,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg225": [
+        [
+          771,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg227": [
+        [
+          774,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg229": [
+        [
+          777,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg231": [
+        [
+          784,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg233": [
+        [
+          788,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg235": [
+        [
+          792,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg237": [
+        [
+          823,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg239": [
+        [
+          830,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg241": [
+        [
+          833,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg243": [
+        [
+          836,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg245": [
+        [
+          843,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg247": [
+        [
+          847,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg249": [
+        [
+          851,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg251": [
+        [
+          882,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg253": [
+        [
+          889,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg255": [
+        [
+          892,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg257": [
+        [
+          895,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg259": [
+        [
+          902,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg261": [
+        [
+          906,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg263": [
+        [
+          910,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg265": [
+        [
+          941,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg267": [
+        [
+          948,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg269": [
+        [
+          951,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg271": [
+        [
+          954,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg273": [
+        [
+          961,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg275": [
+        [
+          965,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg277": [
+        [
+          969,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg279": [
+        [
+          1000,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg281": [
+        [
+          1007,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg283": [
+        [
+          1010,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg285": [
+        [
+          1013,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg287": [
+        [
+          1020,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg289": [
+        [
+          1024,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg291": [
+        [
+          1028,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg293": [
+        [
+          1059,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg295": [
+        [
+          1066,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg297": [
+        [
+          1069,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg299": [
+        [
+          1072,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg301": [
+        [
+          1079,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg303": [
+        [
+          1083,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg305": [
+        [
+          1087,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg307": [
+        [
+          1118,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg309": [
+        [
+          1125,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg311": [
+        [
+          1128,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg313": [
+        [
+          1131,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg315": [
+        [
+          1138,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg317": [
+        [
+          1142,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg319": [
+        [
+          1146,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg321": [
+        [
+          1177,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg323": [
+        [
+          1184,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg325": [
+        [
+          1187,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg327": [
+        [
+          1190,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg329": [
+        [
+          1197,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg331": [
+        [
+          1201,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg333": [
+        [
+          1205,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg335": [
+        [
+          1236,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg337": [
+        [
+          1243,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg339": [
+        [
+          1246,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg341": [
+        [
+          1249,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg343": [
+        [
+          1256,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg345": [
+        [
+          1260,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg347": [
+        [
+          1264,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg349": [
+        [
+          1295,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg351": [
+        [
+          1302,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg353": [
+        [
+          1305,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg355": [
+        [
+          1308,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg361": [
+        [
+          1315,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg49": [
+        [
+          17,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg51": [
+        [
+          21,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg53": [
+        [
+          25,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg55": [
+        [
+          56,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg57": [
+        [
+          63,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg59": [
+        [
+          66,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg61": [
+        [
+          69,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg63": [
+        [
+          76,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg65": [
+        [
+          80,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg67": [
+        [
+          84,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg69": [
+        [
+          115,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg71": [
+        [
+          122,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg73": [
+        [
+          125,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg75": [
+        [
+          128,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg77": [
+        [
+          135,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg79": [
+        [
+          139,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg81": [
+        [
+          143,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg83": [
+        [
+          174,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg85": [
+        [
+          181,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg87": [
+        [
+          184,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg89": [
+        [
+          187,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg91": [
+        [
+          194,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg93": [
+        [
+          198,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg95": [
+        [
+          202,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg97": [
+        [
+          233,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg99": [
+        [
+          240,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ]
+    }
+  },
+  "smolvla-prefix": {
+    "weight_tensors": 181,
+    "dense_weight_bytes": 244832256,
+    "weight_panel_bytes": 6371457024,
+    "returned_weight_slots": [],
+    "phase_uses": {
+      "arg171": [
+        [
+          6,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          547,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg173": [
+        [
+          11,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          552,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg175": [
+        [
+          16,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          557,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg177": [
+        [
+          36,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          577,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg179": [
+        [
+          41,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          582,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg181": [
+        [
+          45,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          586,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg183": [
+        [
+          50,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          591,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg185": [
+        [
+          55,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          596,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg187": [
+        [
+          60,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          601,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg189": [
+        [
+          80,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          621,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg191": [
+        [
+          85,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          626,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg193": [
+        [
+          89,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          630,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg195": [
+        [
+          94,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          635,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg197": [
+        [
+          99,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          640,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg199": [
+        [
+          104,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          645,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg201": [
+        [
+          124,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          665,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg203": [
+        [
+          129,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          670,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg205": [
+        [
+          133,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          674,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg207": [
+        [
+          138,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          679,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg209": [
+        [
+          143,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          684,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg211": [
+        [
+          148,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          689,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg213": [
+        [
+          168,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          709,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg215": [
+        [
+          173,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          714,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg217": [
+        [
+          177,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          718,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg219": [
+        [
+          182,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          723,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg221": [
+        [
+          187,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          728,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg223": [
+        [
+          192,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          733,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg225": [
+        [
+          212,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          753,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg227": [
+        [
+          217,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          758,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg229": [
+        [
+          221,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          762,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg231": [
+        [
+          226,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          767,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg233": [
+        [
+          231,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          772,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg235": [
+        [
+          236,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          777,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg237": [
+        [
+          256,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          797,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg239": [
+        [
+          261,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          802,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg241": [
+        [
+          265,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          806,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg243": [
+        [
+          270,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          811,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg245": [
+        [
+          275,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          816,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg247": [
+        [
+          280,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          821,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg249": [
+        [
+          300,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          841,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg251": [
+        [
+          305,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          846,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg253": [
+        [
+          309,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          850,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg255": [
+        [
+          314,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          855,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg257": [
+        [
+          319,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          860,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg259": [
+        [
+          324,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          865,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg261": [
+        [
+          344,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          885,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg263": [
+        [
+          349,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          890,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg265": [
+        [
+          353,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          894,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg267": [
+        [
+          358,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          899,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg269": [
+        [
+          363,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          904,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg271": [
+        [
+          368,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          909,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg273": [
+        [
+          388,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          929,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg275": [
+        [
+          393,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          934,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg277": [
+        [
+          397,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          938,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg279": [
+        [
+          402,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          943,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg281": [
+        [
+          407,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          948,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg283": [
+        [
+          412,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          953,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg285": [
+        [
+          432,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          973,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg287": [
+        [
+          437,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          978,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg289": [
+        [
+          441,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          982,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg291": [
+        [
+          446,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          987,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg293": [
+        [
+          451,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          992,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg295": [
+        [
+          456,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          997,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg297": [
+        [
+          476,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1017,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg299": [
+        [
+          481,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1022,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg301": [
+        [
+          485,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1026,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg303": [
+        [
+          490,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1031,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg305": [
+        [
+          495,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1036,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg307": [
+        [
+          500,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1041,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg309": [
+        [
+          520,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1061,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg311": [
+        [
+          525,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1066,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg313": [
+        [
+          529,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1070,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg315": [
+        [
+          1093,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg317": [
+        [
+          1096,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg319": [
+        [
+          1099,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg321": [
+        [
+          1135,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg323": [
+        [
+          1142,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg325": [
+        [
+          1145,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg327": [
+        [
+          1148,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg329": [
+        [
+          1155,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg331": [
+        [
+          1158,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg333": [
+        [
+          1161,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg335": [
+        [
+          1197,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg337": [
+        [
+          1204,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg339": [
+        [
+          1207,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg341": [
+        [
+          1210,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg343": [
+        [
+          1217,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg345": [
+        [
+          1220,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg347": [
+        [
+          1223,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg349": [
+        [
+          1259,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg351": [
+        [
+          1266,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg353": [
+        [
+          1269,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg355": [
+        [
+          1272,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg357": [
+        [
+          1279,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg359": [
+        [
+          1282,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg361": [
+        [
+          1285,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg363": [
+        [
+          1321,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg365": [
+        [
+          1328,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg367": [
+        [
+          1331,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg369": [
+        [
+          1334,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg371": [
+        [
+          1341,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg373": [
+        [
+          1344,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg375": [
+        [
+          1347,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg377": [
+        [
+          1383,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg379": [
+        [
+          1390,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg381": [
+        [
+          1393,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg383": [
+        [
+          1396,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg385": [
+        [
+          1403,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg387": [
+        [
+          1406,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg389": [
+        [
+          1409,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg391": [
+        [
+          1445,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg393": [
+        [
+          1452,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg395": [
+        [
+          1455,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg397": [
+        [
+          1458,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg399": [
+        [
+          1465,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg401": [
+        [
+          1468,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg403": [
+        [
+          1471,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg405": [
+        [
+          1507,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg407": [
+        [
+          1514,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg409": [
+        [
+          1517,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg411": [
+        [
+          1520,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg413": [
+        [
+          1527,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg415": [
+        [
+          1530,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg417": [
+        [
+          1533,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg419": [
+        [
+          1569,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg421": [
+        [
+          1576,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg423": [
+        [
+          1579,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg425": [
+        [
+          1582,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg427": [
+        [
+          1589,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg429": [
+        [
+          1592,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg431": [
+        [
+          1595,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg433": [
+        [
+          1631,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg435": [
+        [
+          1638,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg437": [
+        [
+          1641,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg439": [
+        [
+          1644,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg441": [
+        [
+          1651,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg443": [
+        [
+          1654,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg445": [
+        [
+          1657,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg447": [
+        [
+          1693,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg449": [
+        [
+          1700,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg451": [
+        [
+          1703,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg453": [
+        [
+          1706,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg455": [
+        [
+          1713,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg457": [
+        [
+          1716,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg459": [
+        [
+          1719,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg461": [
+        [
+          1755,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg463": [
+        [
+          1762,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg465": [
+        [
+          1765,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg467": [
+        [
+          1768,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg469": [
+        [
+          1775,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg471": [
+        [
+          1778,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg473": [
+        [
+          1781,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg475": [
+        [
+          1817,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg477": [
+        [
+          1824,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg479": [
+        [
+          1827,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg481": [
+        [
+          1830,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg483": [
+        [
+          1837,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg485": [
+        [
+          1840,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg487": [
+        [
+          1843,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg489": [
+        [
+          1879,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg491": [
+        [
+          1886,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg493": [
+        [
+          1889,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg495": [
+        [
+          1892,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg497": [
+        [
+          1899,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg499": [
+        [
+          1902,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg501": [
+        [
+          1905,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg503": [
+        [
+          1941,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg505": [
+        [
+          1948,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg507": [
+        [
+          1951,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg509": [
+        [
+          1954,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg511": [
+        [
+          1961,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg513": [
+        [
+          1964,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg515": [
+        [
+          1967,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg517": [
+        [
+          2003,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg519": [
+        [
+          2010,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg521": [
+        [
+          2013,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg523": [
+        [
+          2016,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg525": [
+        [
+          2023,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg527": [
+        [
+          2026,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg529": [
+        [
+          539,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ],
+        [
+          1080,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg531": [
+        [
+          1084,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ]
+    }
+  },
+  "smolvla-denoise": {
+    "weight_tensors": 116,
+    "dense_weight_bytes": 99823360,
+    "weight_panel_bytes": 210587648,
+    "returned_weight_slots": [],
+    "phase_uses": {
+      "arg101": [
+        [
+          286,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg103": [
+        [
+          289,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg105": [
+        [
+          327,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg107": [
+        [
+          334,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg109": [
+        [
+          337,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg111": [
+        [
+          340,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg113": [
+        [
+          349,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg115": [
+        [
+          352,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg117": [
+        [
+          355,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg119": [
+        [
+          381,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg121": [
+        [
+          388,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg123": [
+        [
+          391,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg125": [
+        [
+          394,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg127": [
+        [
+          401,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg129": [
+        [
+          404,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg131": [
+        [
+          407,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg133": [
+        [
+          445,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg135": [
+        [
+          452,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg137": [
+        [
+          455,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg139": [
+        [
+          458,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg141": [
+        [
+          467,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg143": [
+        [
+          470,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg145": [
+        [
+          473,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg147": [
+        [
+          499,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg149": [
+        [
+          506,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg151": [
+        [
+          509,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg153": [
+        [
+          512,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg155": [
+        [
+          519,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg157": [
+        [
+          522,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg159": [
+        [
+          525,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg161": [
+        [
+          563,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg163": [
+        [
+          570,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg165": [
+        [
+          573,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg167": [
+        [
+          576,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg169": [
+        [
+          585,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg171": [
+        [
+          588,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg173": [
+        [
+          591,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg175": [
+        [
+          617,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg177": [
+        [
+          624,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg179": [
+        [
+          627,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg181": [
+        [
+          630,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg183": [
+        [
+          637,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg185": [
+        [
+          640,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg187": [
+        [
+          643,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg189": [
+        [
+          681,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg191": [
+        [
+          688,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg193": [
+        [
+          691,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg195": [
+        [
+          694,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg197": [
+        [
+          703,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg199": [
+        [
+          706,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg201": [
+        [
+          709,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg203": [
+        [
+          735,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg205": [
+        [
+          742,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg207": [
+        [
+          745,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg209": [
+        [
+          748,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg211": [
+        [
+          755,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg213": [
+        [
+          758,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg215": [
+        [
+          761,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg217": [
+        [
+          799,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg219": [
+        [
+          806,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg221": [
+        [
+          809,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg223": [
+        [
+          812,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg225": [
+        [
+          821,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg227": [
+        [
+          824,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg229": [
+        [
+          827,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg231": [
+        [
+          853,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg233": [
+        [
+          860,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg235": [
+        [
+          863,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg237": [
+        [
+          866,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg239": [
+        [
+          873,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg241": [
+        [
+          876,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg243": [
+        [
+          879,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg245": [
+        [
+          917,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg247": [
+        [
+          924,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg249": [
+        [
+          927,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg251": [
+        [
+          930,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg253": [
+        [
+          939,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg255": [
+        [
+          942,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg257": [
+        [
+          945,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg259": [
+        [
+          971,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg261": [
+        [
+          978,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg263": [
+        [
+          981,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg265": [
+        [
+          984,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg267": [
+        [
+          993,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg37": [
+        [
+          1,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg39": [
+        [
+          6,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg41": [
+        [
+          10,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg43": [
+        [
+          47,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg45": [
+        [
+          50,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg47": [
+        [
+          53,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg49": [
+        [
+          91,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg51": [
+        [
+          98,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg53": [
+        [
+          101,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg55": [
+        [
+          104,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg57": [
+        [
+          113,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg59": [
+        [
+          116,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg61": [
+        [
+          119,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg63": [
+        [
+          145,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg65": [
+        [
+          152,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg67": [
+        [
+          155,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg69": [
+        [
+          158,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg71": [
+        [
+          165,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg73": [
+        [
+          168,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg75": [
+        [
+          171,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg77": [
+        [
+          209,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg79": [
+        [
+          216,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg81": [
+        [
+          219,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg83": [
+        [
+          222,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg85": [
+        [
+          231,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg87": [
+        [
+          234,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg89": [
+        [
+          237,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg91": [
+        [
+          263,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg93": [
+        [
+          270,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg95": [
+        [
+          273,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg97": [
+        [
+          276,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg99": [
+        [
+          283,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ]
+    }
+  },
+  "dit-step": {
+    "weight_tensors": 34,
+    "dense_weight_bytes": 100539392,
+    "weight_panel_bytes": 100564992,
+    "returned_weight_slots": [],
+    "phase_uses": {
+      "arg101": [
+        [
+          310,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg103": [
+        [
+          318,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg105": [
+        [
+          350,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg109": [
+        [
+          360,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg111": [
+        [
+          363,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg113": [
+        [
+          368,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg35": [
+        [
+          5,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg37": [
+        [
+          8,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg39": [
+        [
+          12,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg41": [
+        [
+          15,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg43": [
+        [
+          23,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg45": [
+        [
+          55,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg49": [
+        [
+          65,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg51": [
+        [
+          68,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg53": [
+        [
+          74,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg55": [
+        [
+          82,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg57": [
+        [
+          114,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg61": [
+        [
+          124,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg63": [
+        [
+          127,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg65": [
+        [
+          133,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg67": [
+        [
+          141,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg69": [
+        [
+          173,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg73": [
+        [
+          183,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg75": [
+        [
+          186,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg77": [
+        [
+          192,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg79": [
+        [
+          200,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg81": [
+        [
+          232,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg85": [
+        [
+          242,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg87": [
+        [
+          245,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg89": [
+        [
+          251,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg91": [
+        [
+          259,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg93": [
+        [
+          291,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg97": [
+        [
+          301,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ],
+      "arg99": [
+        [
+          304,
+          "device",
+          [
+            "atlas.qlinear"
+          ]
+        ]
+      ]
+    }
+  }
+}
