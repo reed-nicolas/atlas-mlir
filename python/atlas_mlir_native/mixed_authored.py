@@ -269,7 +269,7 @@ class TypedSource(LinalgSource):
 
     def covers(self, op):
         literal = self.vpu_literal(op)
-        match = vpu_match(op, literal)
+        match = self._vpu_match(op, literal)
         if match is None:
             return ()
         chain = match[1]
@@ -279,12 +279,15 @@ class TypedSource(LinalgSource):
             covered += (splat.input.owner, splat)
         return covered
 
+    def _vpu_match(self, op, literal):
+        return vpu_match(op, literal)
+
     def implementation(self, op, decls):
         if family(op.name) is not None:
             return op.name
         if op.name.startswith("atlas."):
             raise ValueError(f"unsupported authored mixed operation {op.name}")
-        if (match := vpu_match(op, self.vpu_literal(op))) is not None:
+        if (match := self._vpu_match(op, self.vpu_literal(op))) is not None:
             return vpu_implementation(match[0])
         return super().implementation(op, decls)
 
@@ -292,12 +295,14 @@ class TypedSource(LinalgSource):
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
-    def __init__(self, path, *, arguments, values, receipt):
+    def __init__(self, path, *, arguments, values, receipt, image_selection):
+        self.image_selection = image_selection
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.staged = {}
+        self.vpu_matches = {}
         super().__init__(path, arguments=arguments, values=values)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
@@ -338,16 +343,47 @@ class AuthoredSource(TypedSource):
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
 
     def covers(self, op):
+        from .authored_application import _staged_phase
+
         if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
-            self.staged[op] = match
-            return match[1][:-1]
+            if self.image_selection.allows(_staged_phase, match, op, "proof"):
+                self.staged[op] = match
+                return match[1][:-1]
         return super().covers(op)
+
+    def _vpu_match(self, op, literal):
+        from .authored_application import _vpu_phase
+
+        if op not in self.vpu_matches:
+            match = super()._vpu_match(op, literal)
+            if match is not None:
+                row, chain = match
+                if not self.image_selection.allows(_vpu_phase, row, op, "proof",
+                                                   operand_maps=vpu_operand_maps(row, chain[0]), literal=literal):
+                    match = None
+            self.vpu_matches[op] = match
+        return self.vpu_matches[op]
 
     def covered_inputs(self, op):
         return self.staged[op][2] if op in self.staged else None
 
     def implementation(self, op, decls):
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
+
+    def target(self, op, implementation):
+        from .authored_application import _DEVICE_BUILDERS, _device_quantize_phase
+
+        target = super().target(op, implementation)
+        row = family(implementation)
+        if target == "device" and row is not None:
+            if row.name == "quantize_act":
+                if not self.image_selection.allows(_device_quantize_phase, op, "proof", list(op.results)):
+                    return "host"
+            else:
+                # A typed contraction already is the original MXU1 route.
+                # Prove it here and surface any error before writing the placement.
+                _DEVICE_BUILDERS[row.name](self.image_selection.candidates, self, op, "proof")
+        return target
 
     def bind(self, region):
         return self._require_deployment
