@@ -3,9 +3,10 @@
 import json
 from functools import cached_property
 from math import prod
+import struct
 
 from xdsl.dialects.arith import ConstantOp, FastMathFlagsAttr
-from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32
+from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32, i64
 from xdsl.dialects.linalg.ops import GenericOp
 from xdsl.dialects.tensor import CollapseShapeOp, EmptyOp, ExpandShapeOp, SplatOp
 from xdsl.ir import Block, BlockArgument
@@ -14,7 +15,7 @@ from xdsl.ir.affine import AffineExpr, AffineMap
 from .authored_quantize import plan_for
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    DEVICE_OPS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, FP32_MUL_ONE, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -67,7 +68,7 @@ def vpu_operand_maps(row, op):
                                    tuple(value.type.get_shape() for value in op.inputs))
 
 
-def _stage(op, body, site, shape, operand_maps):
+def _stage(op, body, site, shape, operand_maps, *, direct_binary=True):
     """Check one parallel generic with the admitted operand maps and a fresh output."""
     if (op.name != "linalg.generic" or len(op.outputs) != 1 or len(op.results) != 1
             or not isinstance(op.results[0].type, TensorType)):
@@ -76,7 +77,7 @@ def _stage(op, body, site, shape, operand_maps):
     ops = tuple(block.ops)
     if tuple(inner.name for inner in ops) != body:
         return False
-    if len(op.inputs) == 2:
+    if direct_binary and len(op.inputs) == 2:
         if len(ops) != 2:
             return False
         compute, terminator = ops
@@ -120,7 +121,10 @@ def _match(op, row, site, literal):
             return None
         chain.insert(0, producer)
     result = op.results[0].type
-    input_dtype, result_dtype = row.cast[:2] if row.cast else ("bf16", "bf16")
+    # Saved FX distinguishes uint8 and bool; the lowered element types are signless.
+    storage_type = {"u8": "i8", "bool": "i1"}
+    input_dtype, result_dtype = (tuple(storage_type.get(dtype, dtype) for dtype in row.cast[:2])
+                                 if row.cast else ("bf16", "bf16"))
     if not isinstance(result, TensorType) or str(result.element_type) != result_dtype:
         return None
     inputs = chain[0].inputs
@@ -142,10 +146,18 @@ def _match(op, row, site, literal):
         return None
     if row.cast:
         block = op.body.block
-        cast, yielded = block.ops
-        if (len(block.args) != 2 or str(block.args[0].type) != input_dtype or str(block.args[1].type) != result_dtype
+        *prefix, cast, yielded = block.ops
+        if (op.library_call is not None or len(block.args) != 2
+                or str(block.args[0].type) != input_dtype or str(block.args[1].type) != result_dtype
                 or str(cast.results[0].type) != result_dtype or tuple(yielded.operands) != tuple(cast.results)):
             return None
+        if row.name == "f32_to_bool":
+            zero, = prefix
+            if (not isinstance(zero.value, FloatAttr) or zero.value.type != f32
+                    or zero.value.value.data != 0 or cast.predicate.value.data != 13
+                    or cast.fastmath != FastMathFlagsAttr("none")
+                    or tuple(cast.operands) != (block.args[0], zero.results[0])):
+                return None
     if literal is not None:
         position = literal["operand"]
         if (not row.standalone_broadcast or type(position) is not int or position not in (0, 1)
@@ -186,24 +198,99 @@ def vpu_row(op):
     return match and match[0]
 
 
-def _qk_scale_match(op, source_sites):
+def _site(op):
+    sites = op.attributes.get("prov.original_sites", ())
+    return sites.data[0].data if len(sites) == 1 else None
+
+
+def _fp32_binary_match(op, sites, producers, *, narrow=False):
+    if (op.name != "linalg.generic" or op.library_call is not None
+            or len(op.inputs) != 2 or len(set(op.inputs)) != 2 or len(op.results) != 1):
+        return None
+    site = op.attributes.get("prov.original_sites", ())
+    if len(site) != 1 or (binding := sites.get(site.data[0].data)) is None:
+        return None
+    if narrow != binding.get("narrow", False):
+        return None
+    result = op.results[0].type
+    operands = binding["operands"]
+    if len(operands) != (1 if "literal" in binding else 2):
+        return None
+    if (not isinstance(result, TensorType) or result.element_type not in ((f32, bf16) if narrow else (f32,))
+            or any(not isinstance(value.type, TensorType) or value.type.element_type not in (f32, bf16, i64)
+                   or value.type.encoding != result.encoding for value in op.inputs)
+            or any(value is not producers.get((name, 0))
+                   for value, name in zip(op.inputs, operands))):
+        return None
+    types = tuple(value.type.element_type for value in op.inputs)
+    if list(map(str, types)) != binding["types"]:
+        return None
+    row = next((row for row in source_families(_at(op, "prov.aten"))
+                if row.fp32_binary and row.name == binding["family"]), None)
+    if row is None:
+        return None
+    shape = result.get_shape()
+    maps = vpu_operand_maps(row, op)
+    logical = tuple(tuple(axes) for axes in binding["maps"])
+    literal = binding.get("literal")
+    if literal is not None:
+        splat = op.inputs[1].owner
+        if not isinstance(splat, SplatOp) or splat.dynamicSizes or not op.inputs[1].has_one_use():
+            return None
+        scalar = splat.input
+        constant = scalar.owner
+        if (not isinstance(constant, ConstantOp) or not scalar.has_one_use() or scalar.type != f32
+                or not isinstance(constant.value, FloatAttr)
+                or struct.unpack("<I", struct.pack("<f", constant.value.value.data))[0] != literal
+                or any(member.attributes.get("prov.original_sites") != site for member in (constant, splat))):
+            return None
+    actual_maps = (logical[0], tuple(range(len(shape)))) if literal is not None else logical
+    arithmetic_type = result.element_type
+    promote = {bf16: "arith.extf", i64: "arith.sitofp"}
+    indices = [index for index, dtype in enumerate(types) if dtype != arithmetic_type]
+    if any(types[index] not in promote for index in indices):
+        return None
+    body = tuple(promote[types[index]] for index in indices) + (f"arith.{row.fp32_binary}f", "linalg.yield")
+    if (maps != actual_maps
+            or not _stage(op, body, site, shape, maps, direct_binary=False)):
+        return None
+    block = op.body.block
+    operands = list(block.args[:2])
+    *promotions, compute, terminator = block.ops
+    for cast, index in zip(promotions, indices, strict=True):
+        if tuple(cast.operands) != (operands[index],) or cast.results[0].type != arithmetic_type:
+            return None
+        operands[index] = cast.results[0]
+    if (tuple(arg.type for arg in block.args) != (*types, arithmetic_type)
+            or tuple(compute.operands) != tuple(operands) or compute.results[0].type != arithmetic_type
+            or tuple(terminator.operands) != tuple(compute.results)
+            or compute.fastmath != FastMathFlagsAttr("none")):
+        return None
+    return row, logical
+
+
+def _fp32_literal_match(op, row, source_sites, producers=None):
     if (not source_sites or op.name != "linalg.generic" or op.library_call is not None
-            or _at(op, "prov.aten") != QK_SCALE.source or len(op.inputs) != 2):
+            or _at(op, "prov.aten") != row.source or len(op.inputs) != 2):
         return None
     site = op.attributes.get("prov.original_sites", ())
     if len(site) != 1 or (producer_site := source_sites.get(site.data[0].data)) is None:
         return None
     scores, literal = op.inputs
     producer, splat = scores.owner, literal.owner
-    if (not isinstance(producer, QKMatmulOp) or not scores.has_one_use()
-            or [name.data for name in producer.attributes.get("prov.original_sites", ())] != [producer_site]
-            or getattr(splat, "name", None) != "tensor.splat" or not literal.has_one_use()):
+    if row is QK_SCALE:
+        if (not isinstance(producer, QKMatmulOp) or not scores.has_one_use()
+                or [name.data for name in producer.attributes.get("prov.original_sites", ())] != [producer_site]):
+            return None
+    elif scores is not producers.get((producer_site, 0)):
+        return None
+    if not isinstance(splat, SplatOp) or splat.dynamicSizes or not literal.has_one_use():
         return None
     scalar, = splat.operands
     constant = scalar.owner
     if (not isinstance(constant, ConstantOp) or not scalar.has_one_use()
-            or not isinstance(constant.value, FloatAttr) or scalar.type != f32
-            or constant.value.value.data != QK_SCALE.literals[0][1]):
+            or not isinstance(constant.value, FloatAttr) or constant.value.type != f32 or scalar.type != f32
+            or constant.value.value.data != row.literals[0][1]):
         return None
     result = scores.type
     if (not isinstance(result, TensorType) or result.element_type != f32 or literal.type != result
@@ -219,6 +306,10 @@ def _qk_scale_match(op, source_sites):
             or product.results[0].type != f32 or product.fastmath != FastMathFlagsAttr("none")):
         return None
     return producer, constant, splat, op.outputs[0].owner
+
+
+def _qk_scale_match(op, source_sites):
+    return _fp32_literal_match(op, QK_SCALE, source_sites)
 
 
 def _staged_bounds(row, members, root, literal):
@@ -373,7 +464,9 @@ class TypedSource(LinalgSource):
             match = vpu_match(op, literal)
             if match is not None:
                 row, chain = match
-                if row.cast:
+                if row.name in INTEGER_CASTS and not self._authenticated_integer_cast(op, row):
+                    match = None
+                elif row.cast:
                     shape = op.results[0].type.get_shape()
                     if selection is None or not selection.allows(_cast_phase, row, shape, "proof", operation=op):
                         match = None
@@ -383,6 +476,9 @@ class TypedSource(LinalgSource):
                     match = None
             self.vpu_matches[op] = match
         return self.vpu_matches[op]
+
+    def _authenticated_integer_cast(self, op, row):
+        return False
 
     def implementation(self, op, decls):
         if family(op.name) is not None:
@@ -413,13 +509,22 @@ class AuthoredSource(TypedSource):
         self.layout_inputs = {}
         self.vpu_matches = {}
         self.qk_scales = {}
+        self.fp32_binaries = {}
+        self.fp32_mul_one_sites = receipt["atlas"].get("fp32_mul_one_sites", {})
+        self.fp32_binary_sites = receipt["atlas"].get("fp32_binary_sites", {})
+        self.fp32_cast_sites = receipt["atlas"].get("fp32_cast_sites", {})
+        self._fp32_cast_cover = {}
+        self._fp32_cast_inputs = {}
+        self._fp32_cast_members = set()
+        self._fp32_literals = {}
+        self.source_results = {}
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [op for op in self.block.ops if family(op.name) is not None]
         if len(calls) != len(typed):
             raise ValueError("typed Atlas operation count differs from authenticated source")
-        producers = self._source_results.copy()
+        producers = self.source_results
         for op, call in zip(typed, calls, strict=True):
             if (f"{op.name}.default" != call["target"]
                     or op.attributes["m2m.schema"].data != call["schema"]
@@ -449,21 +554,6 @@ class AuthoredSource(TypedSource):
             qualify_onchip(self)
 
     @cached_property
-    def _source_results(self):
-        producers = {}
-        block = self.block
-        for op in (block.parent_op(), *block.ops):
-            results = block.args if op is block.parent_op() else op.results
-            for binding in op.attributes.get("prov.source_results", ()):
-                fields = binding.data
-                key = (fields["site"].data, fields["index"].value.data)
-                position = fields["position"].value.data
-                if key in producers or not 0 <= position < len(results):
-                    raise ValueError("ambiguous or invalid imported source result")
-                producers[key] = results[position]
-        return producers
-
-    @cached_property
     def _live_results(self):
         # Prepared authored tensors use SSA. Trace real consumers, including
         # region captures, independently of the retained source bindings.
@@ -490,8 +580,8 @@ class AuthoredSource(TypedSource):
         elements = {"bf16": ("bf16",), "u8": ("i8", "ui8")}.get(dtype, ())
         if (row is None or row.transport != "aligned_dma"
                 or source_family(_at(op, "prov.aten")) != row
-                or self._source_results.get((binding["operand"], 0)) is not operand
-                or self._source_results.get((site, 0)) is not result
+                or self.source_results.get((binding["operand"], 0)) is not operand
+                or self.source_results.get((site, 0)) is not result
                 or getattr(init.owner, "name", None) != "tensor.empty" or init.owner.operands
                 or init.type != result.type or not init.has_one_use()
                 or any(not isinstance(typ, TensorType) or str(typ.element_type) not in elements
@@ -532,8 +622,8 @@ class AuthoredSource(TypedSource):
         width = binding["width"]
         dtype = {2: bf16, 4: f32}.get(width)
         if (dtype is None or len(set(operands)) != len(operands)
-                or self._source_results.get((site, 0)) is not result
-                or tuple(self._source_results.get((name, 0)) for name in binding["operands"]) != operands
+                or self.source_results.get((site, 0)) is not result
+                or tuple(self.source_results.get((name, 0)) for name in binding["operands"]) != operands
                 or any(not isinstance(value.type, TensorType) or value.type.element_type != dtype
                        or not isinstance(value.type.encoding, NoneAttr) for value in (*operands, result))):
             return None
@@ -563,18 +653,18 @@ class AuthoredSource(TypedSource):
         binding = self.repeat_reshape_sites.get(site)
         result = op.results[0]
         if (binding is None or result not in self._live_results
-                or self._source_results.get((site, 0)) is not result):
+                or self.source_results.get((site, 0)) is not result):
             return None
 
         expand = expanded.owner
         if (not isinstance(expand, GenericOp) or not expanded.has_one_use()
                 or _at(expand, "prov.aten") != "aten.expand.default"
-                or self._source_results.get((binding["expand"], 0)) is not expanded
+                or self.source_results.get((binding["expand"], 0)) is not expanded
                 or (len(expand.inputs), len(expand.outputs), len(expand.results)) != (1, 1, 1)
                 or expand.library_call is not None):
             return None
         operand, init = expand.inputs[0], expand.outputs[0]
-        if (self._source_results.get((binding["operand"], 0)) is not operand
+        if (self.source_results.get((binding["operand"], 0)) is not operand
                 or not isinstance(init.owner, EmptyOp) or init.owner.operands
                 or init.type != expanded.type or not init.has_one_use()
                 or not isinstance(operand.type, TensorType) or operand.type.element_type != bf16
@@ -627,12 +717,116 @@ class AuthoredSource(TypedSource):
         fused = row, dict(claim, repeated_permutation=dict(site=site.data, axes=axes)), (segment,)
         return fused, (original,), (*covered, singleton, flatten, permutation, permutation.outputs[0].owner)
 
-    def _place(self):
+    def bind_source(self, block):
         self.qk_scales.clear()
-        super()._place()
+        self.fp32_binaries.clear()
+        self._fp32_cast_cover.clear()
+        self._fp32_cast_inputs.clear()
+        self._fp32_cast_members.clear()
+        self._fp32_literals.clear()
+        self.source_results.clear()
+        self.vpu_matches.clear()
+        self.image_selection.optional.clear()
+        producers = self.source_results
+        for op, results in [(block.parent_op(), block.args), *((op, op.results) for op in block.ops)]:
+            for binding in op.attributes.get("prov.source_results", ()):
+                fields = binding.data
+                key = (fields["site"].data, fields["index"].value.data)
+                position = fields["position"].value.data
+                if key in producers or not 0 <= position < len(results):
+                    raise ValueError("ambiguous or invalid imported source result")
+                producers[key] = results[position]
+            if family(op.name) is not None:
+                site, = op.attributes["prov.original_sites"]
+                for index, value in enumerate(results):
+                    producers[(site.data, index)] = value
+        self._bind_fp32_opmath(block)
+
+    def _bind_fp32_opmath(self, block):
+        for op in block.ops:
+            site = _site(op)
+            binding = self.fp32_binary_sites.get(site, {})
+            literal = binding.get("literal")
+            narrow = binding.get("narrow", False)
+            if (op.name != "linalg.generic" or len(op.results) != 1 or len(op.outputs) != 1
+                    or not isinstance(op.results[0].type, TensorType) or not (narrow or literal is not None)):
+                continue
+            arithmetic = op
+            members = [op.outputs[0].owner]
+            if narrow:
+                if self.source_results.get((site, 0)) is not op.results[0]:
+                    continue
+                if op.results[0].type.element_type != bf16:
+                    continue
+                if len(op.inputs) == 1:
+                    shape = op.results[0].type.get_shape()
+                    if (op.library_call is not None or not op.inputs[0].has_one_use()
+                            or not _stage(op, ("arith.truncf", "linalg.yield"), op.attributes["prov.original_sites"],
+                                          shape, (tuple(range(len(shape))),)) or not _unary_body(op)):
+                        continue
+                    arithmetic = op.inputs[0].owner
+                    if arithmetic.name != "linalg.generic" or len(arithmetic.outputs) != 1:
+                        continue
+                    members.extend((arithmetic, arithmetic.outputs[0].owner))
+            match = _fp32_binary_match(arithmetic, self.fp32_binary_sites, self.source_results, narrow=narrow)
+            if match is None:
+                continue
+            if narrow and match[0].fp32_binary == "add" and not arithmetic.inputs[0].has_one_use():
+                continue
+            inputs = tuple(arithmetic.inputs[:len(binding["operands"])])
+            if literal is not None:
+                splat = arithmetic.inputs[1].owner
+                members.extend((splat, splat.input.owner))
+            if not self._allows_fp32(match, op, inputs=inputs, literal=literal):
+                continue
+            self.fp32_binaries[op] = match
+            self._fp32_cast_cover[op] = tuple(members)
+            self._fp32_cast_inputs[op] = inputs
+            self._fp32_cast_members.update(members)
+            self._fp32_literals[op] = literal
+
+    def _fp32_candidate(self, op):
+        if op in self._fp32_cast_members or op in self._fp32_cast_cover:
+            return None
+        match = _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)
+        if match is not None and "literal" not in self.fp32_binary_sites[_site(op)]:
+            return match, (op.outputs[0].owner,)
+        literal = _fp32_literal_match(op, FP32_MUL_ONE, self.fp32_mul_one_sites, self.source_results)
+        if literal is not None:
+            identity = tuple(range(len(op.results[0].type.get_shape())))
+            return (FP32_MUL_ONE, (identity,)), literal[1:]
+        return None
+
+    def _checked_cast(self, op, kind):
+        if getattr(op, "name", None) != "linalg.generic" or op.library_call is not None:
+            return None
+        site = _site(op)
+        binding = self.fp32_cast_sites.get(site)
+        if (binding is None or binding["family"] != kind
+                or (match := vpu_match(op)) is None or match[0].name != kind
+                or op.results[0] is not self.source_results.get((site, 0))
+                or tuple(binding["shape"]) != op.results[0].type.get_shape()):
+            return None
+        return binding
+
+    def _authenticated_integer_cast(self, op, row):
+        binding = self._checked_cast(op, row.name)
+        return binding is not None and op.inputs[0] is self.source_results.get((binding["operand"], 0))
+
+    def _allows_qk_scale(self, op, producer):
+        from .authored_application import _attention_phase
+
+        selection = self.image_selection
+        return selection is not None and selection.allows(_attention_phase, self, producer, "proof", operation=op, score_scale=True)
+
+    def _allows_fp32(self, match, op, **layout):
+        from .authored_application import _fp32_phase
+
+        selection = self.image_selection
+        return selection is not None and selection.allows(_fp32_phase, match, op, "proof", operation=op, **layout)
 
     def covers(self, op):
-        from .authored_application import _attention_phase, _layout_parts, _layout_phase, _staged_phase
+        from .authored_application import _layout_parts, _layout_phase
 
         if (repeat := self._repeat_reshape_match(op)) is not None:
             for candidate in (self._fold_repeat_permutation(op, repeat), repeat):
@@ -652,23 +846,41 @@ class AuthoredSource(TypedSource):
                     self.layout_inputs[op] = tuple(op.inputs)
                     return (op.outputs[0].owner,) if op.name == "linalg.transpose" else ()
 
-        if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None:
-            producer = match[0]
-            if self.image_selection.allows(_attention_phase, self, producer, "proof", operation=op, score_scale=True):
-                self.qk_scales[op] = producer
-                return match
-        if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
-            if self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
+        if op in self._fp32_cast_cover:
+            return self._fp32_cast_cover[op]
+        if op in self._fp32_cast_members:
+            return ()
+        if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None and self._allows_qk_scale(op, match[0]):
+            self.qk_scales[op] = match[0]
+            return match
+        candidate = self._fp32_candidate(op)
+        if candidate is not None:
+            match, members = candidate
+            if self._allows_fp32(match, op):
+                self.fp32_binaries[op] = match
+                return members
+        match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
+        if match is not None:
+            from .authored_application import _staged_phase
+
+            if self.image_selection is not None and self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
                 self.staged[op] = match
                 return match[1][:-1]
         return super().covers(op)
 
     def covered_inputs(self, op):
+        if op in self._fp32_cast_inputs:
+            return self._fp32_cast_inputs[op]
         if op in self.qk_scales:
             return self.qk_scales[op].operands
         if op in self.layout_inputs:
             return self.layout_inputs[op]
+        if (match := self.fp32_binaries.get(op)) is not None:
+            return list(op.inputs[:len(match[1])])
         return self.staged[op][2] if op in self.staged else None
+
+    def fp32_layout(self, op):
+        return dict(inputs=self._fp32_cast_inputs.get(op), literal=self._fp32_literals.get(op))
 
     def implementation(self, op, decls):
         if op in self.layouts:
@@ -676,6 +888,8 @@ class AuthoredSource(TypedSource):
             return match[0].source
         if op in self.qk_scales:
             return vpu_implementation(QK_SCALE)
+        if op in self.fp32_binaries:
+            return vpu_implementation(self.fp32_binaries[op][0])
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def target(self, op, implementation):

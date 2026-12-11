@@ -315,15 +315,18 @@ def _round_f32_to_bf16(raw):
     return (rounded >> np.uint32(16)).astype(np.uint16)
 
 
-_CAST_TARGETS = frozenset({"aten.to.dtype", "aten.to.dtype_layout", "aten._to_copy.default"})
+_CAST_TARGETS = frozenset({"aten.to.dtype", "aten.to.device", "aten.to.dtype_layout", "aten._to_copy.default"})
 
 
 def _conversion_dtype(target, args, kwargs):
     kwargs = dict(kwargs)
-    if target == "aten.to.dtype":
-        _arity(args, kwargs, 2, 5, ("non_blocking", "copy", "memory_format"))
-        dtype = args[1]
-        for key, value in zip(("non_blocking", "copy", "memory_format"), args[2:]):
+    if target in ("aten.to.dtype", "aten.to.device"):
+        positional = 3 if target == "aten.to.device" else 2
+        _arity(args, kwargs, positional, positional + 3, ("non_blocking", "copy", "memory_format"))
+        if target == "aten.to.device":
+            kwargs["device"] = str(args[1])
+        dtype = args[positional - 1]
+        for key, value in zip(("non_blocking", "copy", "memory_format"), args[positional:]):
             if key in kwargs:
                 raise ValueError("duplicate source conversion option")
             kwargs[key] = value
@@ -339,6 +342,19 @@ def _conversion_dtype(target, args, kwargs):
     return _dtype(dtype)
 
 
+def check_cast_source(row, node, args, kwargs, operand):
+    """Check the saved CPU conversion and its unchanged tensor shape."""
+    source_dtype, result_dtype, _ = row.cast
+    shape = _vpu_result_shape(node, dtype=result_dtype)
+    if (node["target"] not in _CAST_TARGETS or operand is None
+            or _dtype(operand[0]) != source_dtype or tuple(operand[1]) != shape
+            or (node["target"] not in ("aten.to.dtype", "aten.to.device") and kwargs.get("dtype") is None)):
+        raise ValueError("cast requires its selected source dtype and unchanged shape")
+    if _conversion_dtype(node["target"], args, kwargs) != result_dtype:
+        raise ValueError("standalone cast dtype differs from the selected row")
+    return shape
+
+
 def _convert(value, dtype, *, cast_policy=None):
     value, dtype = _tensor(value), _dtype(dtype)
     if value.dtype == dtype:
@@ -352,6 +368,8 @@ def _convert(value, dtype, *, cast_policy=None):
         return Tensor(raw != 0, "bool")
     if value.dtype == "i64" and dtype == "i32":
         return Tensor(value.raw.astype(np.int32), "i32")
+    if value.dtype == "u8" and dtype == "i64":
+        return Tensor(value.raw.astype(np.int64), "i64")
     if value.dtype in {"i64", "i32", "u8", "bool"} and dtype == "f32":
         return Tensor(value.raw.astype(np.float32), "f32")
     if value.dtype == "f32" and dtype == "bf16":
@@ -606,6 +624,56 @@ def _check_repeat_reshape_source(node, args, kwargs, producers, values, target_r
                                     shape, producers, values, target_rules, single_reader)
 
 
+def check_fp32_binary_source(row, node, operands, *, literal=None, exact_integer=False, producer_targets=()):
+    """Validate the saved, static FP32 boundary for a scalar-lowered binary row."""
+    from ..families import standalone_operand_maps
+
+    result_dtype = _dtype(node["results"][0]["dtype"])
+    shape = _vpu_result_shape(node, dtype=result_dtype)
+    kwargs = node.get("kwargs", {})
+    if not shape or len(operands) != 2 or not all(operands):
+        raise ValueError("FP32 row requires two operands and a non-scalar result")
+    types = tuple(_dtype(dtype) for dtype, _ in operands)
+    dims = tuple(tuple(dims) for _, dims in operands)
+    inplace_add = (node["target"] == "aten.add_.Tensor" and row.fp32_binary == "add"
+                   and result_dtype == "bf16" and types == ("bf16", "f32") and dims == (shape, shape))
+    if ((node["target"] != row.source and not inplace_add)
+            or kwargs.keys() - {name for name, _, _ in row.kwargs}
+            or any(type(kwargs.get(name, default)) not in (int, float) or kwargs.get(name, default) != required
+                   for name, required, default in row.kwargs)):
+        raise ValueError("FP32 binary row requires its declared source operation and modifiers")
+    maps = standalone_operand_maps(row, shape, dims)
+    identity = tuple(range(len(shape)))
+    head_projection = len(shape) == 4 and maps in (
+        (identity, (0, 1, None, 3)), ((0, 1, None, 3), identity))
+    projected_product = (maps is not None and literal is None and (
+        head_projection or all(axes != identity for axes in maps)
+        or any(axes != identity and target == "aten.exp2.default"
+               for axes, target in zip(maps, producer_targets))))
+    normal = (result_dtype == "f32" and "f32" in types and set(types) <= {"f32", "bf16"}
+              and (row.fp32_binary != "mul" or types == ("f32", "f32") and projected_product))
+    scalar_mul = (row.fp32_binary == "mul" and result_dtype == "bf16" and dims == (shape, ())
+                  and (types == ("bf16", "bf16") and literal is None
+                       or types == ("bf16", "f32") and literal is not None))
+    integer_mul = (row.fp32_binary == "mul" and result_dtype == "f32" and exact_integer
+                   and types == ("i64", "f32"))
+    if maps is None or not (normal or scalar_mul or integer_mul or inplace_add):
+        raise ValueError("FP32 binary row requires its admitted static operand maps and types")
+    return maps
+
+
+def check_fp32_mul_one_source(node, operand, literal, producer_target):
+    """Bind the raw Python FP32 literal to a direct FP32 rotary trig result."""
+    from ..families import FP32_MUL_ONE
+
+    shape = _vpu_result_shape(node, dtype="f32")
+    if (node["target"] != FP32_MUL_ONE.source or node.get("kwargs")
+            or producer_target not in ("aten.sin.default", "aten.cos.default")
+            or operand is None or _dtype(operand[0]) != "f32" or operand[1] != shape
+            or type(literal) is not float or literal != FP32_MUL_ONE.literals[0][1]):
+        raise ValueError("FP32 rotary trig multiply requires the direct source and literal 1.0")
+
+
 def check_qk_scale_source(node, operand, literal, producer_target):
     """Check the saved source boundary and the exact FP32 scalar opmath."""
     from ..families import QK_SCALE
@@ -625,14 +693,14 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
 
     from ..families import bf16_literal_word, standalone_operand_maps
 
-    input_dtype, result_dtype = row.cast[:2] if row.cast else ("bf16", "bf16")
-    shape = _vpu_result_shape(node, staged=False, dtype=result_dtype)
+    input_dtype = row.cast[0] if row.cast else "bf16"
     count = len(row.inputs)
     source_args, source_kwargs = node.get("args", ()), node.get("kwargs", {})
     if row.cast:
-        if _conversion_dtype(node["target"], args, source_kwargs) != result_dtype:
-            raise ValueError("standalone cast dtype differs from the selected row")
+        operand = (args[0].dtype, args[0].raw.shape) if args and isinstance(args[0], Tensor) else None
+        shape = check_cast_source(row, node, args, kwargs, operand)
     else:
+        shape = _vpu_result_shape(node)
         _arity(args, source_kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
         if any(source_kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
             raise ValueError("standalone VPU row requires the declared source keyword values")
@@ -700,7 +768,7 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
     operand_maps = target_rules.get("device_source_operand_maps", {})
     literals = target_rules.get("device_source_literals", {})
     claimed_sites = [site for site in _sites(node) if site in operand_maps or site in literals]
-    if claimed_sites and (not row.lowered or len(claimed_sites) != 1):
+    if claimed_sites and (not (row.lowered or row.fp32_binary) or len(claimed_sites) != 1):
         raise ValueError("operand claim requires one standalone VPU source result")
     if row.name == "concat":
         _check_concat_source(node, args, kwargs, target_rules)
@@ -717,6 +785,35 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.fp32_binary == "mul_one":
+        _arity(args, kwargs, 2)
+        source = args[0]
+        operand_ref, literal = node["args"]
+        ref, = _references(operand_ref)
+        operand = (source.dtype, source.raw.shape) if isinstance(source, Tensor) else None
+        if claimed_sites:
+            raise ValueError("FP32 multiply by one has a fixed identity operand map")
+        check_fp32_mul_one_source(node, operand, literal, producers[ref].get("target"))
+    elif row.fp32_binary:
+        literal = (args[1] if len(args) == 2 and type(args[1]) in (int, float)
+                   and np.isfinite(args[1]) and abs(args[1]) <= np.finfo(np.float32).max else None)
+        exact_integer = all(np.all((value.raw >= -(1 << 24)) & (value.raw <= 1 << 24))
+                            for value in args if isinstance(value, Tensor) and value.dtype == "i64")
+        maps = check_fp32_binary_source(
+            row, node, tuple((value.dtype, value.raw.shape) if isinstance(value, Tensor) else
+                             ("f32", ()) if i == 1 and literal is not None else None
+                             for i, value in enumerate(args)), literal=literal, exact_integer=exact_integer,
+            producer_targets=tuple(producers.get(next(iter(_references(arg)), ""), {}).get("target")
+                                   for arg in node["args"]))
+        declared = operand_maps.get(claimed_sites[0]) if claimed_sites else None
+        identity = tuple(range(len(node["results"][0]["shape"])))
+        if (any(site in literals for site in claimed_sites)
+                or (declared is None and maps != (identity, identity))
+                or (declared is not None and (declared != [list(axes) for axes in maps]
+                                              or any(type(axis) is not int for axes in declared
+                                                     for axis in axes if axis is not None)))):
+            raise ValueError("FP32 binary row operand claim differs from the saved source")
+        rules["fp32_result_dtype"] = _dtype(node["results"][0]["dtype"])
     elif row.name == "qk_scale":
         _arity(args, kwargs, 2)
         source = args[0]

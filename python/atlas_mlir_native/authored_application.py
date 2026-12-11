@@ -27,7 +27,7 @@ from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
+from .families import FP32_MUL_ONE, QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
@@ -35,7 +35,7 @@ from .mixed_authored import _literals, vpu_match, vpu_operand_maps
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import QConv2DOp, QuantizeActOp
 from .static_quantize import emit_pack
-from . import authored_quantize, exact_float_application, exact_float_device, vpu_image
+from . import authored_quantize, exact_float_application, exact_float_device, fp32_image, vpu_image
 
 
 def _native_object_flags(triple, ops):
@@ -555,7 +555,7 @@ static int atlas_cast_{index}(atlas_authored_context *ctx, const uint8_t *input,
 
 
 def _cast_phase(tiles, row, shape, entry):
-    """Run the exact-float slice schedule through the shared image selection."""
+    """Publish through the same bounded exact-float schedule and leaf proofs."""
     selection = tiles.selection
     geometry = selection.geometry
     input_dtype, output_dtype, policy = row.cast
@@ -573,17 +573,23 @@ def _cast_phase(tiles, row, shape, entry):
         plan = exact_float_device.prepare_plan(body, io_memory_base=geometry.input_base)
         key = "cast", row.name, plan.count
 
-        def build(work):
+        def build(folder):
+            from merlin.compiler.semantic.target_binding import NativeCompilationError
+
             try:
-                image = exact_float_device.lower_authored_leaf(plan, selection.binaries, work)
+                exact_float_device.compile_source(None, body, target_source=data_root(), destination=folder,
+                                                  limits=None, io_memory_base=geometry.input_base,
+                                                  binaries=selection.binaries)
             except NativeCompilationError as error:
                 raise ValueError(str(error)) from error
             ports = ([dict(address=plan.input_addresses[0], bytes=plan.input_bytes)],
                      (dict(address=plan.output_address, bytes=plan.output_bytes),
                       dict(address=plan.status_address, bytes=32)))
-            return image, ports, True, None, work
+            for stage in ("virtual", "machine"):
+                (folder / f"{stage}.mlir").write_bytes((folder / f"atlas-{stage}.mlir").read_bytes())
+            return (folder / "program.bin").read_bytes(), ports, True, None, folder
 
-        index, *_ = tiles.image(key, build)
+        index, _, _, _, _ = tiles.image(key, build)
         indices.append(index)
         dma.append((plan.input_bytes * (1 + plan.requires_preflight), plan.output_bytes + 32))
     launches = [indices[call["body_index"]] for call in schedule.launches]
@@ -676,6 +682,95 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 }}
 """
     return source, [index] * parts, parts * transfer_dma_bytes(segments)
+
+
+def _fp32_phase(tiles, match, op, entry, *, inputs=None, literal=None):
+    selection = tiles.selection
+    geometry = selection.geometry
+    row, maps = match
+    shape = op.results[0].type.get_shape()
+    values = inputs if inputs is not None else op.inputs
+    widths = tuple(exact_float_device.DTYPE_WIDTHS[_dtype(value)[0]] for value in values[:len(maps)])
+    if literal is not None:
+        widths += (4,)
+    narrow = _dtype(op.results[0])[0] == "bf16"
+    output_width = 2 if narrow else 4
+    count = prod(shape)
+    lanes = fp32_image.tile_lanes(geometry, widths)
+    needed = -(-count // lanes)
+    # Bounded scalar loops leave headroom under the unchanged instruction limit.
+    # Each physical slice has two input spans, a result span and a status word.
+    max_tiles = min(1 if row.fp32_binary == "mul" else 4,
+                    geometry.input_slots // len(widths), geometry.output_slots - 1)
+    if max_tiles <= 0:
+        raise ValueError("FP32 row cannot fit the selected DMA windows")
+    launches = -(-needed // max_tiles)
+    width = -(-needed // launches)
+    key = row.name, width, widths, output_width
+
+    def build(work):
+        image, ports = fp32_image.lower_image(row, geometry, width, widths, selection.design,
+                                             selection.binaries, work, narrow=narrow)
+        return image, ports, True, None, work
+
+    index, _, (inputs, outputs), _, _ = tiles.image(key, build)
+    capacity = width * lanes
+    pointers, copies = [], []
+    for position, (axes, size, port) in enumerate(zip(maps, widths, inputs, strict=True)):
+        dtype = f"uint{size * 8}_t"
+        is_literal = literal is not None and position == len(maps) - 1
+        if not is_literal:
+            pointers.append(f"  const {dtype} *operand_{position} = inputs[{position}];")
+        offset = " + ".join(
+            f"(flat / {prod(shape[axis + 1:])}u % {shape[axis]}u) * "
+            f"{prod(shape[later] for later in axes[index + 1:] if later is not None)}u"
+            for index, axis in enumerate(axes) if axis is not None
+        ) or "0"
+        if is_literal:
+            pack = f"      for (size_t i = 0; i < words; ++i) staging.words4[i] = 0x{literal:08x}u;"
+        elif axes == tuple(range(len(shape))):
+            pack = f"      if (words) memcpy(staged, operand_{position} + base + first, words * {size}u);"
+        elif not any(axis is not None for axis in axes):
+            pack = f"      for (size_t i = 0; i < words; ++i) staging.words{size}[i] = operand_{position}[0];"
+        else:
+            pack = f"""      for (size_t i = 0; i < words; ++i) {{
+        const size_t flat = base + first + i;
+        staging.words{size}[i] = operand_{position}[{offset}];
+      }}"""
+        copies.append(f"""    for (size_t first = 0; first < {capacity}u; first += {lanes}u) {{
+      const size_t left = first >= live ? 0 : live - first;
+      const size_t words = left < {lanes}u ? left : {lanes}u;
+{pack}
+      memset(staged + words * {size}u, 0, ({lanes}u - words) * {size}u);
+      if (ctx->io.write(ctx->io.context, {port['address']}u + first * {size}u,
+                        staged, {lanes * size}u)) return -2;
+    }}""")
+    result, flag = outputs
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+{chr(10).join(pointers)}
+  uint{output_width * 8}_t *result = outputs[0];
+  union {{ uint32_t words4[{lanes}]; uint16_t words2[{lanes}];
+{f'    uint64_t words8[{lanes}];' if 8 in widths else ''}
+  }} staging;
+  uint8_t *staged = (uint8_t *)&staging;
+  uint32_t flag;
+  for (size_t base = 0; base < {count}u; base += {capacity}u) {{
+    const size_t live = {count}u - base < {capacity}u ? {count}u - base : {capacity}u;
+{chr(10).join(copies)}
+    int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    if (ctx->io.read(ctx->io.context, {flag['address']}u, (uint8_t *)&flag, sizeof flag)) return -2;
+    if (flag) return -3;
+    if (ctx->io.read(ctx->io.context, {result['address']}u, (uint8_t *)(result + base), live * {output_width}u)) return -2;
+  }}
+  return 0;
+}}
+"""
+    return source, [index] * launches, launches * sum(port["bytes"] for port in (*inputs, *outputs))
 
 
 def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype):
@@ -1102,6 +1197,19 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
                                 fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
+            entries.append((entry, None))
+        elif step.target == "device" and row is not None and row.fp32_binary:
+            op = ops[0]
+            if reads != list(adapter.covered_inputs(op)):
+                raise ValueError("FP32 phase differs from its bound source operand order")
+            match = adapter.fp32_binaries[op]
+            source, launches, dma_bytes = _fp32_phase(tiles, match, op, entry, **adapter.fp32_layout(op))
+            sources.append(source)
+            calls[index].update(family=row.name, launches_per_invocation=len(launches),
+                                dma_bytes_per_invocation=dma_bytes,
+                                source_sites=[site.data for site in op.attributes["prov.original_sites"]])
+            if row is not FP32_MUL_ONE:
+                calls[index]["source_operand_maps"] = match[1]
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":

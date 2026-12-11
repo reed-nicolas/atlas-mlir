@@ -574,6 +574,32 @@ def call(target, args, kwargs, rules):
         from .evaluator import _convert
         device._rules(rules, contraction=False)
         return _convert(args[0], row.cast[1], cast_policy=row.cast[2])
+    if row is not None and row.fp32_binary == "mul_one":
+        _rtl(rules)
+        with np.errstate(invalid="ignore"):
+            result = np.multiply(args[0].raw.view(np.float32), np.float32(args[1]), dtype=np.float32)
+        return Tensor(result.view(np.uint32), "f32")
+    if row is not None and row.fp32_binary:
+        _rtl(rules)
+        def fp32(value):
+            if not isinstance(value, Tensor):
+                return np.float32(value)
+            if value.dtype == "i64":
+                return value.raw.astype(np.float32)
+            bits = value.raw if value.dtype == "f32" else value.raw.astype(np.uint32) << 16
+            return bits.view(np.float32)
+
+        with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+            operation = {"add": np.add, "sub": np.subtract, "mul": np.multiply}[row.fp32_binary]
+            result = operation(*(fp32(value) for value in args), dtype=np.float32)
+        if np.any(np.isnan(result)):
+            raise ValueError("FP32 binary row refuses NaNs and undefined arithmetic")
+        value = Tensor(result.view(np.uint32), "f32")
+        if rules.get("fp32_result_dtype") == "bf16":
+            from .evaluator import _convert
+            from ..families import PYTORCH_RNE
+            return _convert(value, "bf16", cast_policy=PYTORCH_RNE)
+        return value
     if row is not None and row.name == "qk_scale":
         _rtl(rules)
         source, scale = args

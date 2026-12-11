@@ -19,6 +19,12 @@ import struct
 
 PYTORCH_RNE = "pytorch-f32-to-bf16-rne-v1"
 RAW_BF16_WIDEN = "bf16-to-f32-raw-shift-v1"
+INTEGER_CASTS = {
+    "u8_to_i64": ("u8", "i64", "u8-to-i64-zero-extend-v1"),
+    "i32_to_f32": ("i32", "f32", "i32-to-f32-rne-v1"),
+    "i64_to_f32": ("i64", "f32", "i64-to-f32-rne-v1"),
+    "f32_to_bool": ("f32", "bool", "f32-to-bool-unordered-nonzero-v1"),
+}
 
 
 @dataclass(frozen=True)
@@ -42,11 +48,12 @@ class Family:
     layout: str = ""
     transport: str = ""
     params: tuple = ()
+    fp32_binary: str = ""
     inputs: tuple = field(init=False, default=())
 
     @property
     def checks_source(self):
-        return bool(self.lowered or self.plan == "staged_row" or self.name == "qk_scale")
+        return bool(self.lowered or self.fp32_binary or self.plan == "staged_row" or self.name == "qk_scale")
 
     def __post_init__(self):
         if self.cast:
@@ -55,6 +62,8 @@ class Family:
             object.__setattr__(self, "inputs", ("x",))
         elif self.sequence or self.plan or self.params or self.axes or self.layout:
             object.__setattr__(self, "inputs", check_sequence(self))
+        if self.fp32_binary:
+            object.__setattr__(self, "inputs", ("x",) if self.fp32_binary == "mul_one" else ("x", "w"))
         if self.lowered and not self.cast and bool(self.bound) == bool(self.arithmetic_sha256):
             raise ValueError(f"{self.name}: expected either a host bound or a full-word digest")
         if self.arithmetic_sha256 and (self.inputs != ("x",) or self.plan):
@@ -84,6 +93,15 @@ def standalone_operand_maps(row, shape, operands):
     identity = tuple(range(rank))
     if all(operand == shape for operand in operands):
         return (identity,) * len(operands)
+    if row.fp32_binary:
+        if any(len(operand) > rank or not all(size in (1, shape[axis]) for axis, size in
+               enumerate(operand, start=rank - len(operand))) for operand in operands):
+            return None
+        if any(max(operand[axis - rank] if len(operand) >= rank - axis else 1 for operand in operands)
+               != shape[axis] for axis in identity):
+            return None
+        return tuple(tuple(None if size != shape[axis] else axis for axis, size in
+                           enumerate(operand, start=rank - len(operand))) for operand in operands)
     if not row.standalone_broadcast or operands.count(shape) != 1:
         return None
     side, = (operand for operand in operands if operand != shape)
@@ -264,6 +282,13 @@ QUANTIZE_REDUCTIONS = (
 )
 
 QUANTIZE_ROW = Family("quantize_act", sequence=QUANTIZE_REDUCTIONS, plan="tile", axes="last2", layout="flat")
+FP32_ADD = Family("fp32_add", source="aten.add.Tensor", fp32_binary="add",
+                  kwargs=(("alpha", 1, 1),))
+FP32_SUB = Family("fp32_sub", source="aten.sub.Tensor", fp32_binary="sub",
+                  kwargs=(("alpha", 1, 1),))
+FP32_MUL = Family("fp32_mul", source="aten.mul.Tensor", fp32_binary="mul")
+FP32_MUL_ONE = Family("fp32_mul_one", source="aten.mul.Tensor", fp32_binary="mul_one",
+                      literals=(("other", 1.0),))
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
 FAMILIES = (
@@ -277,6 +302,13 @@ FAMILIES = (
     Family("bf16_to_f32", source="aten.to.dtype", lowered=(("arith.extf", "linalg.yield"),),
            cast=("bf16", "f32", RAW_BF16_WIDEN),
            standalone_device_producers=("qlinear", "qconv2d")),
+    *(Family(name, source="aten.to.dtype", cast=cast, lowered=(body,))
+      for (name, cast), body in zip(INTEGER_CASTS.items(), (
+          ("arith.extui", "linalg.yield"),
+          ("arith.sitofp", "linalg.yield"),
+          ("arith.sitofp", "linalg.yield"),
+          ("arith.constant", "arith.cmpf", "linalg.yield"),
+      ), strict=True)),
     Family("quantize_act", "atlas.quantize_act", source="atlas.quantize_act.default",
            kwargs=(("rule", "ref", None), ("code_dtype", "uint8", None)), sequence=QUANTIZE_REDUCTIONS,
            plan="tile", axes=QUANTIZE_ROW.axes, layout="flat"),
@@ -293,6 +325,10 @@ FAMILIES = (
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
            standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     QK_SCALE,
+    FP32_ADD,
+    FP32_SUB,
+    FP32_MUL,
+    FP32_MUL_ONE,
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip
@@ -393,7 +429,7 @@ if len(_BY_NAME) != len(FAMILIES) or len(_BY_OP) != sum(bool(row.op) for row in 
 
 
 def vpu_implementation(row):
-    return row.source if _BY_SOURCE[row.source][0] == row else f"vpu.{row.name}"
+    return row.source if row.source and _BY_SOURCE[row.source][0] == row else f"vpu.{row.name}"
 
 
 _BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.checks_source}
@@ -403,6 +439,7 @@ _BY_SOURCE["aten.native_layer_norm.default"] = _BY_SOURCE["aten.layer_norm.defau
 _BY_SOURCE["aten._to_copy.default"] = _BY_SOURCE["aten.to.dtype"]
 _BY_SOURCE["aten.to.dtype_layout"] = _BY_SOURCE["aten.to.dtype"]
 _BY_SOURCE["aten.transpose.int"] = _BY_SOURCE["aten.permute.default"]
+_BY_SOURCE["aten.to.device"] = _BY_SOURCE["aten.to.dtype"]
 
 
 def bind_norm(row, epsilon, affine):

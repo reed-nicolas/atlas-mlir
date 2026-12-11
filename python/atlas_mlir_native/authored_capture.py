@@ -3,9 +3,10 @@
 from copy import deepcopy
 from dataclasses import dataclass
 import json
-from math import copysign, prod
+from math import copysign, isfinite, prod
 import operator
 from pathlib import Path
+import struct
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -27,10 +28,13 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
-from .families import QK_SCALE, bf16_literal_word, source_family
+from .families import FP32_MUL_ONE, QK_SCALE, bf16_literal_word, source_families, source_family
 from .mixed import digest
 from .model_import import decompositions
-from .reference_eval.evaluator import check_qk_scale_source, check_staged_source, concat_axis, permutation_axes
+from .reference_eval.evaluator import (
+    _dtype, check_cast_source, check_fp32_binary_source, check_fp32_mul_one_source, check_qk_scale_source, check_staged_source,
+    concat_axis, permutation_axes,
+)
 from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
@@ -350,17 +354,115 @@ def _vpu_literals(saved):
     return literals
 
 
-def _qk_scale_sites(saved):
+def _cast_sites(saved):
+    from torch import Tensor
+    from torch.fx import Node
+
+    def readers(node):
+        # Metadata assertions have no tensor result or payload read. The
+        # lowered edge is still required to have exactly one SSA use.
+        return [user for user in node.users
+                if user.op != "call_function" or str(user.target) != "aten._assert_tensor_metadata.default"
+                or user.users]
+
+    sites = {}
+    for node in saved.graph.nodes:
+        if node.op != "call_function" or not node.args or not isinstance(node.args[0], Node):
+            continue
+        rows = [row for row in source_families(str(node.target)) if row.cast]
+        if not rows:
+            continue
+        operand = node.args[0]
+        data, result = operand.meta.get("val"), node.meta.get("val")
+        if not all(isinstance(value, Tensor) and value.device.type == "cpu" for value in (data, result)):
+            continue
+        source = dict(target=str(node.target), results=[
+            dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
+        for row in rows:
+            try:
+                shape = check_cast_source(row, source, node.args, node.kwargs, (str(data.dtype), data.shape))
+            except ValueError:
+                continue
+            uses = readers(node)
+            sites[node.name] = dict(family=row.name, shape=shape, operand=operand.name,
+                                    operand_single_use=len(readers(operand)) == 1,
+                                    sole_reader=uses[0].name if len(uses) == 1 else None)
+            break
+    return sites
+
+
+def _fp32_binary_sites(saved):
+    from torch import Tensor, float32
+    from torch.fx import Node
+
+    sites = {}
+    for node in saved.graph.nodes:
+        if node.op != "call_function" or len(node.args) != 2 or not isinstance(node.args[0], Node):
+            continue
+        target = str(node.target)
+        inplace = target == "aten.add_.Tensor"
+        row = next((row for row in source_families("aten.add.Tensor" if inplace else target) if row.fp32_binary), None)
+        if row is None:
+            continue
+        left, right = node.args
+        if inplace and (left.op != "call_function" or str(left.target) != "atlas.qlinear.default"
+                        or tuple(left.users) != (node,) or left.target._schema.returns[0].alias_info is not None):
+            continue
+        result = node.meta.get("val")
+        literal = None
+        if not isinstance(right, Node):
+            if (row.fp32_binary != "mul" or type(right) is not float or not isfinite(right)
+                    or abs(right) > float.fromhex("0x1.fffffep127")):
+                continue
+            literal = right
+        inputs = [arg.meta.get("val") for arg in node.args if isinstance(arg, Node)]
+        if (not all(isinstance(value, Tensor) and value.device.type == "cpu" for value in (result, *inputs))
+                or any(any(type(size) is not int for size in value.shape) for value in (result, *inputs))):
+            continue
+        try:
+            types = [_dtype(value.dtype) for value in inputs]
+        except ValueError:
+            continue
+        exact_integer = (types[0] == "i64" and left.op == "call_function"
+                         and str(left.target) == "aten.arange.default" and len(left.args) == 1
+                         and type(left.args[0]) is int and 0 < left.args[0] <= 1 << 24
+                         and tuple(inputs[0].shape) == (left.args[0],)
+                         and left.kwargs.keys() <= {"dtype", "device", "pin_memory"}
+                         and left.kwargs.get("pin_memory") in (None, False))
+        if literal is not None and types[0] not in ("bf16", "i64"):
+            continue
+        source = dict(target=target, kwargs=dict(node.kwargs), results=[
+            dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
+        try:
+            operands = [(kind, tuple(value.shape)) for kind, value in zip(types, inputs, strict=True)]
+            if literal is not None:
+                types.append("f32")
+                operands.append(("f32", ()))
+            maps = check_fp32_binary_source(
+                row, source, operands, literal=literal, exact_integer=exact_integer,
+                producer_targets=tuple(str(arg.target) if isinstance(arg, Node) else None for arg in node.args))
+        except ValueError:
+            continue
+        sites[node.name] = dict(family=row.name, maps=maps, operands=[arg.name for arg in node.args if isinstance(arg, Node)],
+                                types=types)
+        if result.dtype != float32:
+            sites[node.name]["narrow"] = True
+        if literal is not None:
+            sites[node.name]["literal"] = struct.unpack("<I", struct.pack("<f", literal))[0]
+    return sites
+
+
+def _fp32_literal_sites(saved, row, check, *, single_use=False):
     from torch import Tensor
     from torch.fx import Node
 
     sites = {}
     for node in saved.graph.nodes:
-        if (node.op != "call_function" or str(node.target) != QK_SCALE.source
+        if (node.op != "call_function" or str(node.target) != row.source
                 or node.kwargs or len(node.args) != 2):
             continue
         producer, literal = node.args
-        if not isinstance(producer, Node) or producer.op != "call_function" or len(producer.users) != 1:
+        if not isinstance(producer, Node) or producer.op != "call_function" or (single_use and len(producer.users) != 1):
             continue
         data, result = producer.meta.get("val"), node.meta.get("val")
         if not isinstance(data, Tensor) or not isinstance(result, Tensor) or data.device.type != "cpu":
@@ -368,7 +470,7 @@ def _qk_scale_sites(saved):
         source = dict(target=str(node.target), results=[
             dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
         try:
-            check_qk_scale_source(source, (str(data.dtype), tuple(data.shape)), literal, str(producer.target))
+            check(source, (str(data.dtype), tuple(data.shape)), literal, str(producer.target))
         except ValueError:
             continue
         sites[node.name] = producer.name
@@ -543,7 +645,7 @@ def capture_authored(source, output):
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
         receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
-    if scales := _qk_scale_sites(saved):
+    if scales := _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True):
         receipt["atlas"]["qk_scale_sites"] = scales
     receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
@@ -564,6 +666,18 @@ def capture_authored(source, output):
         receipt["atlas"]["repeat_reshape_sites"] = repeats
         for name, binding in repeats.items():
             source_results.update(((name, 0), (binding["expand"], 0), (binding["operand"], 0)))
+    if casts := _cast_sites(saved):
+        receipt["atlas"]["fp32_cast_sites"] = casts
+        source_results = sorted(set(source_results) | {(name, 0) for name in casts}
+                                | {(entry["operand"], 0) for entry in casts.values() if entry["operand"] not in native_sites})
+    if binaries := _fp32_binary_sites(saved):
+        receipt["atlas"]["fp32_binary_sites"] = binaries
+        source_results = sorted(set(source_results) | {
+            (name, 0) for entry in binaries.values() for name in entry["operands"] if name not in native_sites}
+            | {(name, 0) for name, entry in binaries.items() if entry.get("narrow")})
+    if products := _fp32_literal_sites(saved, FP32_MUL_ONE, check_fp32_mul_one_source):
+        receipt["atlas"]["fp32_mul_one_sites"] = products
+        source_results = sorted(set(source_results) | {(name, 0) for name in products.values()})
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):

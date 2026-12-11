@@ -39,7 +39,7 @@ def _layout_selection(proof):
     def allows(phase, *args, **kwargs):
         return phase is not _layout_phase or proof(*args)
 
-    return SimpleNamespace(allows=allows, onchip=False, excluded=set())
+    return SimpleNamespace(allows=allows, onchip=False, excluded=set(), optional={})
 
 
 def test_power_literal_qualifies_only_bf16_rows():

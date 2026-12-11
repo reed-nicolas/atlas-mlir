@@ -33,6 +33,18 @@ Authored casts use the imported ATen operation with a parallel identity map, one
 
 ## Numerics
 
+Authored FP32 addition lowers to scalar integer instructions. Capture binds both saved tensor operands
+and the static broadcast maps. Placement requires the same operands and an ordinary parallel add, with
+only the importer's exact BF16 promotion allowed when one operand is BF16. The image widens such a
+word by shifting it left 16 bits, aligns the operands with guard, round and sticky bits, and rounds once
+to nearest, ties to even. Signed zero, subnormals and finite overflow follow FP32 arithmetic. NaN
+operands and opposite infinities set the device status and the caller refuses the result. The terminal
+QK image retains its BF16 transport, while the separate add handles general FP32 results and projected
+mask loads. Subtraction uses the same image arithmetic with the right operand sign bit inverted.
+Projected FP32 multiplication retains the complete 48-bit significand product in two scalar words. It then rounds
+once after normalization and, for a subnormal result, exponent adjustment. It refuses NaN operands
+and zero times infinity. Binary rows preserve the source's individual rounding points.
+
 Authored activation quantize places fixed tensor scales and BF16 dynamic head scales with `ref` arithmetic and `uint8` codes on Atlas. For a static FP32 source, each tile rounds the original FP32 words to BF16 with ties to even and canonicalizes NaNs before PACK. The chunks all use the declared tensor exponent and stitch the codes in source order.
 
 A dynamic launch carries at most 256 heads. When a whole head exceeds the launch budget, two full-tile halves can each publish an unsigned finite BF16 absolute maximum. The authored phase relays the aligned records through the existing memory callbacks after each launch completes. The PACK image merges the two maxima for each head, writes its exact signed exponent, and uses that exponent for all of its tiles. A zero maximum also represents an all-nonfinite half. The DMA declaration includes the reduction and PACK transfers and the extra scan cost for each exceptional half.
