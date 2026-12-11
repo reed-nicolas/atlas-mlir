@@ -353,6 +353,7 @@ FAMILIES = (
            plan="staged_row", layout="chunk_rows"),
     Family("layer_norm", source="aten.layer_norm.default", sequence=LAYERNORM_STEPS,
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
+    Family("permute", source="aten.permute.default"),
     Family("rms_norm", source="aten.rms_norm.default", sequence=RMSNORM_STEPS,
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
 )
@@ -373,6 +374,7 @@ def vpu_implementation(row):
 
 _BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.lowered or row.plan == "staged_row"}
 
+_BY_SOURCE["aten.transpose.int"] = _BY_SOURCE["aten.permute.default"]
 _BY_SOURCE["aten.softmax.int"] = _BY_SOURCE["aten._softmax.default"]
 _BY_SOURCE["aten.native_layer_norm.default"] = _BY_SOURCE["aten.layer_norm.default"]
 

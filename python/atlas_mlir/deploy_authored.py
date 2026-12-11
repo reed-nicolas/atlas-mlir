@@ -138,6 +138,10 @@ class AuthoredStages:
             selected['device_source_sites'] = sites
         maps = {site: call['source_operand_maps'] for call in deployment['calls'] if 'source_operand_maps' in call
                 for site in call['source_sites']}
+        permutations = {site: call['permutation'] for call in deployment['calls'] if 'permutation' in call
+                        for site in call['source_sites']}
+        if permutations:
+            selected['device_permutations'] = permutations
         if maps:
             selected['device_source_operand_maps'] = maps
         literals = {site: call['source_literal'] for call in deployment['calls'] if 'source_literal' in call

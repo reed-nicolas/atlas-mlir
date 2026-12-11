@@ -29,6 +29,49 @@ from xdsl.dialects.builtin import FloatAttr, ModuleOp, StringAttr, f32
 from xdsl.dialects.tensor import ExtractOp
 
 
+def test_byte_swap_proves_before_placement_and_binds_source(tmp_path, monkeypatch):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+    from atlas_mlir_native import authored_application
+    from atlas_mlir_native.authored_capture import _permutation_sites
+    from atlas_mlir_native.mixed import _byte_swap_proof
+
+    class Swap(torch.nn.Module):
+        def forward(self, x, other):
+            return x.transpose(-1, -2), other
+
+    inputs = (torch.ones((2, 32, 32), dtype=torch.uint8), torch.zeros((2, 32, 32), dtype=torch.uint8))
+    saved = torch.export.export(Swap(), inputs)
+    sites = _permutation_sites(saved)
+    (site, binding), = sites.items()
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=((site, 0), (binding["operand"], 0))).module
+    path = tmp_path / "program.mlir"
+    receipt = {"atlas": {"calls": [], "permutation_sites": sites}}
+
+    def transpose(candidate, proof):
+        path.write_text(module_to_text(candidate))
+        program = AuthoredSource(path, arguments=(), values=(), receipt=receipt, byte_swap_proof=proof)
+        return next(command for command in program.commands if command["op"] in
+                    ("aten.permute.default", "linalg.transpose"))
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    manifest = {"design_sha256": design.sha256}
+    assert transpose(module, _byte_swap_proof(design, manifest))["target"] == "device"
+
+    def reject(*_):
+        raise ValueError("injected image proof rejection")
+
+    monkeypatch.setattr(authored_application, "compile_byte_swap", reject)
+    fallback = transpose(module, _byte_swap_proof(design, manifest))
+    assert fallback["target"] == "host" and len(fallback["writes"]) == 1
+    changed = module.clone()
+    op, = (op for op in changed.walk() if op.name == "linalg.transpose")
+    op.operands[0] = op.parent.args[1]
+    changed.verify()
+    assert transpose(changed, lambda _: pytest.fail("forged source edge reached proof"))["target"] == "host"
+
+
 def test_power_literal_qualifies_only_bf16_rows():
     class Powers(torch.nn.Module):
         def forward(self, wide, narrow):

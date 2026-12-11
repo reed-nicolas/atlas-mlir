@@ -393,3 +393,28 @@ def compile_virtual(source, design, geometry, binaries, out):
                                             _tool_module("check_dma_ring").check_binary,
                                             _tool_module("check_delay_floors").check_image)
     return bytes(image), words, counts
+
+
+class VirtualInstructionLimit(ValueError):
+    """A verified image exceeds the permitted instruction count per launch."""
+
+
+def compile_bounded_virtual(source, design, geometry, binaries, out, *, operation):
+    """Compile a virtual image and verify timing and its dynamic instruction bound."""
+    from .limits import functional_instruction_limit
+    from .restoration_budget import instruction_bound
+
+    out = Path(out)
+    image, _, _ = compile_virtual(source, design, geometry, binaries, out)
+    opt, emit = (Path(binaries).resolve() / name for name in ("atlas-opt", "atlas-emit"))
+    machine = out / "machine.mlir"
+    subprocess.run([opt, "--verify-atlas-timing", machine.name, "-o", "/dev/null"], cwd=out, check=True)
+    physical = json.loads(subprocess.check_output([emit, "--program-json", machine.name], cwd=out, text=True))
+    limit = functional_instruction_limit()
+    bound = instruction_bound(source, machine.read_text(), physical, max_instructions=limit)
+    bound["launch_instruction_bound"] = bound["instruction_bound"] + 2
+    bound["admitted"] &= bound["launch_instruction_bound"] <= limit
+    (out / "instruction_bound.json").write_text(json.dumps(bound, indent=2) + "\n")
+    if not bound["admitted"]:
+        raise VirtualInstructionLimit(f"{operation} exceeds its functional instruction budget")
+    return image

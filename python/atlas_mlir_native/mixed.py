@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -30,6 +31,31 @@ def instruction(key, target, operation, reads, writes, *, intrinsic=False):
 def partition(commands, returns):
     """Compatibility entry point for the region partition used by Atlas mixed programs."""
     return assemble_regions(commands, returns)
+
+
+def _byte_swap_proof(design, manifest):
+    images = {}
+
+    def prove(segment):
+        from atlas_mlir.deploy_authored import deployment_design
+        from atlas_mlir.toolchain import bin_dir
+        from .authored_application import authored_geometry, compile_byte_swap
+
+        key = json.dumps(segment, sort_keys=True)
+        if key not in images:
+            selected = design if design is not None else deployment_design(None)
+            if selected.sha256 != manifest["design_sha256"]:
+                raise ValueError("byte swap proof requires the placement's Atlas design")
+            binaries = bin_dir()
+            geometry = authored_geometry(selected, binaries, manifest.get("onchip", False))
+            with tempfile.TemporaryDirectory(prefix="atlas-byte-swap-proof-") as directory:
+                try:
+                    images[key] = compile_byte_swap(selected, geometry, binaries, segment, Path(directory))
+                except (ValueError, subprocess.CalledProcessError):
+                    images[key] = None
+        return images[key]
+
+    return prove
 
 
 def _source(source, output, *, build, manifest, design=None):
@@ -79,7 +105,8 @@ def _source(source, output, *, build, manifest, design=None):
             raise ValueError("stored placement does not follow from the input MLIR and precision policy")
         if authored:
             return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
-                                  quantizer_proof=placement_proof(design, manifest))
+                                  quantizer_proof=placement_proof(design, manifest),
+                                  byte_swap_proof=_byte_swap_proof(design, manifest))
         return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)

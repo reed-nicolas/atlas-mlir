@@ -263,6 +263,23 @@ def _axis(value, rank, *, insert=False):
     return value % extent
 
 
+def permutation_axes(target, args, kwargs, rank):
+    """Resolve the static source axes in output-to-input order."""
+    if target == "aten.transpose.int":
+        _arity(args, kwargs, 3)
+        first, second = (_axis(axis, rank) for axis in args[1:])
+        axes = list(range(rank))
+        axes[first], axes[second] = axes[second], axes[first]
+        return tuple(axes)
+    _arity(args, kwargs, 2)
+    if not isinstance(args[1], (tuple, list)):
+        raise ValueError("permutation requires a static axis list")
+    axes = tuple(_axis(axis, rank) for axis in args[1])
+    if sorted(axes) != list(range(rank)):
+        raise ValueError("permutation must use every source axis once")
+    return axes
+
+
 def _select_indices(shape, dim, index):
     axis = _axis(dim, len(shape))
     extent = shape[axis]
@@ -507,6 +524,26 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     return {**claims, "source_operand_maps": maps}
 
 
+def _check_permutation_source(node, args, kwargs, target_rules):
+    from ..byte_swap import aligned_byte_swap_segment
+
+    results = node["results"]
+    if (len(results) != 1 or node.get("result_container") or results[0].get("device") not in (None, "cpu")
+            or _dtype(results[0]["dtype"]) != "u8" or not args
+            or not isinstance(args[0], Tensor) or args[0].dtype != "u8"):
+        raise ValueError("device byte swap requires matching CPU uint8 source boundaries")
+    shape = tuple(results[0]["shape"])
+    input_shape = args[0].raw.shape
+    axes = permutation_axes(node["target"], args, kwargs, len(input_shape))
+    claims = target_rules.get("device_permutations", {})
+    sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
+    claimed = claims.get(sites[0]) if len(sites) == 1 else None
+    if (not isinstance(claimed, list) or any(type(axis) is not int for axis in claimed)
+            or tuple(claimed) != axes):
+        raise ValueError("claimed device permutation differs from the saved source axes")
+    aligned_byte_swap_segment(input_shape, shape, axes)
+
+
 def _claimed_device_row(node, target_rules, target):
     """Match the source operation to its claimed row without resolving operands."""
     from ..families import source_family
@@ -542,6 +579,8 @@ def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=No
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.name == "permute":
+        _check_permutation_source(node, args, kwargs, target_rules)
     return rules
 
 
@@ -625,13 +664,8 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
         _arity(args, kwargs, 3 if target == "aten.transpose.int" else 2, allowed=("implicit",) if target == "aten.expand.default" else ())
         if target == "aten.unsqueeze.default":
             raw = np.expand_dims(value.raw, _axis(args[1], value.raw.ndim, insert=True))
-        elif target == "aten.transpose.int":
-            raw = np.swapaxes(value.raw, _axis(args[1], value.raw.ndim), _axis(args[2], value.raw.ndim))
-        elif target == "aten.permute.default":
-            dims = tuple(_axis(x, value.raw.ndim) for x in args[1])
-            if len(dims) != value.raw.ndim or len(set(dims)) != len(dims):
-                raise ValueError("permutation must use every source axis once")
-            raw = value.raw.transpose(dims)
+        elif target in {"aten.transpose.int", "aten.permute.default"}:
+            raw = value.raw.transpose(permutation_axes(target, args, kwargs, value.raw.ndim))
         elif target in {"aten.reshape.default", "aten.view.default"}:
             if target == "aten.view.default" and not value.raw.flags.c_contiguous:
                 raise ValueError("noncontiguous source view has no admitted stride proof")
@@ -812,6 +846,10 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
     if ("source_literal" in (target_rules or {}) or not isinstance(literals, Mapping)
             or literals.keys() - device_sites):
         raise ValueError("literal claims require device-placed source sites")
+    permutations = (target_rules or {}).get("device_permutations", {})
+    if not isinstance(permutations, Mapping) or permutations.keys() - {
+            site for site in device_sites if target_rules["device_source_sites"][site] == "permute"}:
+        raise ValueError("permutation claims require device-placed permutation source sites")
     token = _AUDIT.set(audit)
     try:
         result = _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisions, audit, env, owners, completed,

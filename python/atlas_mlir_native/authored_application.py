@@ -25,6 +25,7 @@ from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_expo
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
+from .memory_windows import dma_span_in_window
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import digest
 from .mixed_authored import _literals, vpu_match, vpu_operand_maps
@@ -769,6 +770,61 @@ def _device_quantize_phase(design, geometry, binaries, op, out, tiles, entry, wr
     return source, launches
 
 
+def compile_byte_swap(design, geometry, binaries, segment, out):
+    from .layout_transport import virtual_transfers
+    from .options import current_codegen_options
+
+    matrices, *counts = segment["counts"]
+    matrix_bytes = prod(counts) * segment["block_bytes"]
+    src = geometry.input_base
+    for parts in range(1, matrices + 1):
+        if matrices % parts:
+            continue
+        size = matrices // parts * matrix_bytes
+        if src % 32 or size % 32 or not dma_span_in_window(src, 2 * size):
+            continue
+        dst = src + size
+        batch = dict(segment, counts=[matrices // parts, *counts])
+        virtual = virtual_transfers((batch,), input_addresses=(src,), output_address=dst,
+                                    output_bytes=size, io_memory_base=src,
+                                    size_limit=current_codegen_options().program_size_limit_bytes)
+        try:
+            image = vpu_image.compile_bounded_virtual(virtual, design, geometry, binaries,
+                                                      out / f"parts-{parts}", operation="byte swap")
+        except vpu_image.VirtualInstructionLimit:
+            continue
+        return image, ([dict(address=src, bytes=size)], dict(address=dst, bytes=size)), parts
+    raise ValueError("byte swap exceeds the DMA window or functional instruction budget")
+
+
+def _byte_swap_phase(proved, tiles, entry):
+    image, ports, parts = proved
+    inputs, output = ports
+    source, = inputs
+    src, dst, size = source["address"], output["address"], output["bytes"]
+    key = ("byte_swap", image, src, dst, size)
+    if key not in tiles:
+        tiles[key] = len(tiles), image, ports, True, None
+    index = tiles[key][0]
+    code = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (status) return status;
+  for (size_t part = 0; part < {parts}u; ++part) {{
+    size_t offset = part * {size}u;
+    if (ctx->io.write(ctx->io.context, {src}u, (const uint8_t *)inputs[0] + offset, {size}u)) return -2;
+    status = atlas_host_start(ctx->host, tile_buffers_{index}, 2u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    if (ctx->io.read(ctx->io.context, {dst}u, (uint8_t *)outputs[0] + offset, {size}u)) return -2;
+  }}
+  return 0;
+}}
+"""
+    return code, [index] * parts
+
+
 def _attention_phase(design, geometry, adapter, operation, oot, tiles, onchip, entry):
     shape = _attention_contract(operation)
     batch, m, n, k = shape[:4]
@@ -830,11 +886,16 @@ def _host_phase(directory, entry, reads, writes, ops, profile, members):
     return phase, params, temporary_bytes
 
 
-def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
-    adapter, manifest = mixed.adapter, mixed.manifest
+def authored_geometry(design, binaries, onchip):
     geometry = TileABI.selected(design, binaries)
     if onchip:
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
+    return geometry
+
+
+def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
+    adapter, manifest = mixed.adapter, mixed.manifest
+    geometry = authored_geometry(design, binaries, onchip)
     inputs = (*adapter.inputs, *adapter.constants)
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
@@ -869,6 +930,17 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                 quantizer_launches=quantizer_launches, source_sites=[source_site.data],
                                 reference_sites=[reference_site])
             entries.append((entry, None))
+        elif step.target == "device" and ops[0] in adapter.byte_swaps:
+            op, = ops
+            if reads != list(op.inputs) or writes != list(op.results):
+                raise ValueError("device byte swap differs from its dense source boundary")
+            axes, proved = adapter.byte_swaps[op]
+            source, launches = _byte_swap_phase(proved, tiles, entry)
+            sources.append(source)
+            entries.append((entry, None))
+            site, = op.attributes["prov.original_sites"]
+            calls[index].update(family="permute", launches_per_invocation=len(launches),
+                                permutation=list(axes), source_sites=[site.data])
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":
                 match = adapter.staged[ops[0]]

@@ -44,7 +44,8 @@ _REDUCTIONS = {"aten.sum.dim_IntList", "aten.sum.default", "aten.mean.dim", "ate
 
 def handles(target):
     """Static adapter coverage; placement, rules and domains are checked later."""
-    return (source_family(target) is not None or target in _SOFTMAX or target in _BINARY or target in _UNARY
+    row = source_family(target)
+    return (row is not None and row.name != "permute" or target in _SOFTMAX or target in _BINARY or target in _UNARY
             or target in _REDUCTIONS or target == "aten.pow.Tensor_Scalar")
 
 
