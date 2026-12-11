@@ -525,7 +525,7 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
 
 
 def _check_permutation_source(node, args, kwargs, target_rules):
-    from ..byte_swap import aligned_byte_swap_segment
+    from ..byte_swap import byte_swap_segment
 
     results = node["results"]
     if (len(results) != 1 or node.get("result_container") or results[0].get("device") not in (None, "cpu")
@@ -541,7 +541,7 @@ def _check_permutation_source(node, args, kwargs, target_rules):
     if (not isinstance(claimed, list) or any(type(axis) is not int for axis in claimed)
             or tuple(claimed) != axes):
         raise ValueError("claimed device permutation differs from the saved source axes")
-    aligned_byte_swap_segment(input_shape, shape, axes)
+    byte_swap_segment(input_shape, shape, axes)
 
 
 def _claimed_device_row(node, target_rules, target):

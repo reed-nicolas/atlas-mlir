@@ -16,7 +16,11 @@ import os
 from merlin.compiler.lower.c.layout import _element_bytes, _flat_map
 from merlin.compiler.semantic.model import IndexMap, pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError, verify_native_publication
-from .layout_transport import virtual_transfers
+from .layout_transport import (
+    _ragged_transpose_tile_words as _ragged_transpose_tile_words,
+    _ragged_transpose_words as _ragged_transpose_words,
+    virtual_transfers,
+)
 from .memory_windows import dma_span_in_window
 from .binding import DRAM_BASE, TARGET_IDENTITY, TILE_BYTES, RTL_REVISION, NATIVE_CHECKS, _native_pipeline, _scheduled_virtual_pipeline, _run, dram_slots
 

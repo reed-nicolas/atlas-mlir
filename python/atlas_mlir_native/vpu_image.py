@@ -411,7 +411,10 @@ def compile_bounded_virtual(source, design, geometry, binaries, out, *, operatio
     subprocess.run([opt, "--verify-atlas-timing", machine.name, "-o", "/dev/null"], cwd=out, check=True)
     physical = json.loads(subprocess.check_output([emit, "--program-json", machine.name], cwd=out, text=True))
     limit = functional_instruction_limit()
-    bound = instruction_bound(source, machine.read_text(), physical, max_instructions=limit)
+    try:
+        bound = instruction_bound(source, machine.read_text(), physical, max_instructions=limit)
+    except (IndexError, KeyError) as error:
+        raise ValueError("lowered image is missing an instruction proof binding") from error
     bound["launch_instruction_bound"] = bound["instruction_bound"] + 2
     bound["admitted"] &= bound["launch_instruction_bound"] <= limit
     (out / "instruction_bound.json").write_text(json.dumps(bound, indent=2) + "\n")

@@ -380,7 +380,7 @@ def _permutation_sites(saved):
     from torch import Tensor, uint8
     from torch.fx import Node
 
-    from .byte_swap import aligned_byte_swap_segment
+    from .byte_swap import byte_swap_segment
 
     sites = {}
     for node in saved.graph.nodes:
@@ -398,7 +398,7 @@ def _permutation_sites(saved):
         input_shape, output_shape = tuple(data.shape), tuple(result.shape)
         try:
             axes = permutation_axes(target, node.args, node.kwargs, len(input_shape))
-            aligned_byte_swap_segment(input_shape, output_shape, axes)
+            byte_swap_segment(input_shape, output_shape, axes)
         except ValueError:
             continue
         sites[node.name] = dict(target=target, operand=operand.name, axes=list(axes),

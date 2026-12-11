@@ -382,10 +382,10 @@ class AuthoredSource(TypedSource):
         if (list(axes) != binding["axes"] or list(input_shape) != binding["input_shape"]
                 or list(output_shape) != binding["output_shape"]):
             return None
-        from .byte_swap import aligned_byte_swap_segment
+        from .byte_swap import byte_swap_segment
 
         try:
-            segment = aligned_byte_swap_segment(input_shape, output_shape, axes)
+            segment = byte_swap_segment(input_shape, output_shape, axes)
         except ValueError:
             return None
         return axes, segment
