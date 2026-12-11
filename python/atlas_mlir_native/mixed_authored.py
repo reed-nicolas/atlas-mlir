@@ -1,5 +1,6 @@
 """Bind the typed source operations of an authenticated Atlas capture."""
 
+from hashlib import sha256
 import json
 from functools import cached_property
 from math import prod
@@ -12,6 +13,7 @@ from xdsl.dialects.tensor import CollapseShapeOp, EmptyOp, ExpandShapeOp, SplatO
 from xdsl.ir import Block, BlockArgument
 from xdsl.ir.affine import AffineExpr, AffineMap
 
+from .authored_gather import gather_phase, match_gather
 from .authored_quantize import plan_for
 from .authored_rotary import match_rotary, match_split
 from .exact_float_device import MAX_SOURCE_ELEMENTS
@@ -502,6 +504,8 @@ class AuthoredSource(TypedSource):
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.qk_scale_sites = receipt["atlas"].get("qk_scale_sites", {})
+        self.gathers = {}
+        self.gather_sites = receipt["atlas"].get("static_gathers", {})
         self.staged = {}
         self.permutation_sites = receipt["atlas"].get("permutation_sites", {})
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
@@ -527,6 +531,9 @@ class AuthoredSource(TypedSource):
         self._fp32_literals = {}
         self.source_results = {}
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
+        self.folded_constants = receipt["atlas"].get("folded_constants", {})
+        if self.folded_constants:
+            self._check_constant_bindings(arguments)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [op for op in self.block.ops if family(op.name) is not None]
@@ -725,7 +732,21 @@ class AuthoredSource(TypedSource):
         fused = row, dict(claim, repeated_permutation=dict(site=site.data, axes=axes)), (segment,)
         return fused, (original,), (*covered, singleton, flatten, permutation, permutation.outputs[0].owner)
 
+    def _check_constant_bindings(self, arguments):
+        by_target = {argument.target: (self.slots[key].type, self.constants[key])
+                     for i, argument in enumerate(arguments) if (key := f"arg{i}") in self.constants}
+        storage_types = {"bool": "i1", "i64": "i64", "f32": "f32", "bf16": "bf16"}
+        for site, claim in self.folded_constants.items():
+            if "binding" not in claim:
+                continue
+            typ, value = by_target.get(claim["binding"], (None, None))
+            if (not isinstance(typ, TensorType) or str(typ.element_type) != storage_types.get(claim["dtype"])
+                    or list(value.shape) != claim["shape"]
+                    or sha256(value.tobytes(order="C")).hexdigest() != claim["sha256"]):
+                raise ValueError(f"imported constant differs from the authenticated source at {site}")
+
     def bind_source(self, block):
+        self.gathers.clear()
         self.qk_scales.clear()
         self.fp32_binaries.clear()
         self.fp32_rotaries.clear()
@@ -941,6 +962,12 @@ class AuthoredSource(TypedSource):
                     self.layout_inputs[op] = tuple(op.inputs)
                     return (op.outputs[0].owner,) if op.name == "linalg.transpose" else ()
 
+
+        if (claim := self.gather_sites.get(_site(op))) is not None:
+            match = match_gather(op, claim, self.source_results, self.constants)
+            if match is not None and self.image_selection.allows(gather_phase, match[2], "proof", operation=op):
+                self.gathers[op] = match
+                return (match[1],)
         if op in self._fp32_cast_cover:
             return self._fp32_cast_cover[op]
         if op in self._fp32_cast_members:
@@ -968,6 +995,8 @@ class AuthoredSource(TypedSource):
         return super().covers(op)
 
     def covered_inputs(self, op):
+        if op in self.gathers:
+            return (self.gathers[op][0],)
         if op in self._fp32_cast_inputs:
             return self._fp32_cast_inputs[op]
         if op in self.qk_scales:
@@ -1000,6 +1029,8 @@ class AuthoredSource(TypedSource):
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def target(self, op, implementation):
+        if op in self.gathers:
+            return "device"
         from .authored_application import _device_quantize_phase
 
         target = super().target(op, implementation)

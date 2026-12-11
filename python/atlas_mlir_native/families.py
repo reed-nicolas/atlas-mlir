@@ -331,6 +331,7 @@ FAMILIES = (
     FP32_SUB,
     FP32_MUL,
     FP32_MUL_ONE,
+    Family("static_gather", source="aten.index.Tensor"),
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip
@@ -436,6 +437,7 @@ def vpu_implementation(row):
 
 _BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.checks_source}
 
+_BY_SOURCE["aten.embedding.default"] = _BY_SOURCE["aten.index.Tensor"]
 _BY_SOURCE["aten.softmax.int"] = _BY_SOURCE["aten._softmax.default"]
 _BY_SOURCE["aten.native_layer_norm.default"] = _BY_SOURCE["aten.layer_norm.default"]
 _BY_SOURCE["aten._to_copy.default"] = _BY_SOURCE["aten.to.dtype"]

@@ -814,6 +814,15 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
                                                      for axis in axes if axis is not None)))):
             raise ValueError("FP32 binary row operand claim differs from the saved source")
         rules["fp32_result_dtype"] = _dtype(node["results"][0]["dtype"])
+    elif row.name == "static_gather":
+        from .gather_rows import check_gather_call, gather_map
+
+        site, = _sites(node)
+        source, indices = check_gather_call(target, args, kwargs)
+        result, = node["results"]
+        mapping = gather_map(target, source.raw.shape, source.dtype, indices, tuple(result["shape"]))
+        if mapping != target_rules.get("device_gather_maps", {}).get(site):
+            raise ValueError("device gather map differs from the authenticated source")
     elif row.name == "qk_scale":
         _arity(args, kwargs, 2)
         source = args[0]

@@ -1222,6 +1222,20 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         if step.target == "host" and row is not None and row.name in _HOST_BUILDERS:
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
             entries.append((entry, None))
+        elif step.target == "device" and len(ops) == 1 and ops[0] in getattr(adapter, "gathers", {}):
+            from .authored_gather import gather_phase
+
+            op, = ops
+            value, _, plan = adapter.gathers[op]
+            if reads != [value] or writes != list(op.results):
+                raise ValueError("static gather differs from its authenticated dense boundary")
+            source, launches, dma_bytes = gather_phase(tiles, plan, entry)
+            sources.append(source)
+            entries.append((entry, None))
+            site, = op.attributes["prov.original_sites"]
+            calls[index].update(family="static_gather", source_sites=[site.data],
+                                source_gather_map=adapter.gather_sites[site.data]["mapping"],
+                                launches_per_invocation=len(launches), dma_bytes_per_invocation=2 * dma_bytes)
         elif step.target == "device" and row is not None and isinstance(ops[0], QuantizeActOp):
             if len(ops) != 1 or reads != list(ops[0].operands) or set(writes) != set(ops[0].results):
                 raise ValueError("activation quantizer must publish its source operand and both results")

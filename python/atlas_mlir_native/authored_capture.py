@@ -26,6 +26,8 @@ from xdsl.ir import Block
 
 from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
+from .authored_constants import fold_constants, prove_constants
+from .authored_gather import gather_sites
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
 from .families import FP32_MUL_ONE, QK_SCALE, bf16_literal_word, source_families, source_family
@@ -678,6 +680,14 @@ def capture_authored(source, output):
     if products := _fp32_literal_sites(saved, FP32_MUL_ONE, check_fp32_mul_one_source):
         receipt["atlas"]["fp32_mul_one_sites"] = products
         source_results = sorted(set(source_results) | {(name, 0) for name in products.values()})
+    proved = prove_constants(saved.graph, source_results)
+    if gathers := gather_sites(saved.graph, proved):
+        receipt["atlas"]["static_gathers"] = gathers
+        source_results = sorted(set(source_results) | {
+            (name, 0) for site, claim in gathers.items()
+            for name in (site, claim["source"], *claim["indices"]) if name not in native_sites})
+    if constants := fold_constants(saved, source_results, proved):
+        receipt["atlas"]["folded_constants"] = constants
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]
     arguments = {spec.target for spec in saved.graph_signature.input_specs}
     if arguments.intersection(unused_meta):

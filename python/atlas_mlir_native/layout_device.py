@@ -5,7 +5,7 @@ these operations and verifies its six ordinary source contracts.
 """
 from __future__ import annotations
 
-from .binding import io_memory_base as selected_io_base
+from .native_support import io_memory_base as selected_io_base
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from math import prod
@@ -13,7 +13,6 @@ from pathlib import Path
 import json
 import os
 
-from merlin.compiler.lower.c.layout import _element_bytes, _flat_map
 from merlin.compiler.semantic.model import IndexMap, pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError, verify_native_publication
 from .layout_transport import (
@@ -21,7 +20,7 @@ from .layout_transport import (
     xlu_segment,
 )
 from .memory_windows import dma_span_in_window
-from .binding import DRAM_BASE, TARGET_IDENTITY, TILE_BYTES, RTL_REVISION, NATIVE_CHECKS, _native_pipeline, _scheduled_virtual_pipeline, _run, dram_slots
+from .native_support import DRAM_BASE, TARGET_IDENTITY, TILE_BYTES, RTL_REVISION, NATIVE_CHECKS, _native_pipeline, _scheduled_virtual_pipeline, _run, dram_slots
 
 
 def _aligned(n):
@@ -83,14 +82,32 @@ class LayoutPlan:
                     weight_conversion="none", padding="private input tail zero-filled; output tail private")
 
 
+def aligned_gather_segment(input_shape, output_shape, mapping, width):
+    """Prove a raw-byte affine gather before constructing counted transfers."""
+    if (mapping.loop_rank != len(output_shape) or len(mapping.coefficients) != len(input_shape)
+            or any(n <= 0 for n in (*input_shape, *output_shape)) or width not in (1, 4, 8)):
+        raise ValueError("invalid dense gather map or element width")
+    for size, origin, row in zip(input_shape, mapping.offsets, mapping.coefficients, strict=True):
+        deltas = [step * (extent - 1) for step, extent in zip(row, output_shape, strict=True)]
+        if (origin + sum(min(0, d) for d in deltas) < 0
+                or origin + sum(max(0, d) for d in deltas) >= size):
+            raise ValueError("gather source map leaves its tensor")
+    offset, strides = _flatten(mapping, input_shape, width)
+    segment = _segment(0, output_shape, strides, _strides(output_shape, width), offset, 0, width)
+    if segment["mode"] != "dma" or any(step < 0 for step in segment["source_strides"]):
+        raise ValueError("gather needs aligned, forward counted DMA runs")
+    return segment
+
+
 def prepare_source(source, *, io_memory_base=None):
     """Plan byte transport in an explicitly selected device I/O window."""
+    from merlin.compiler.lower.c.layout import _element_bytes, _flat_map
     from .options import current_codegen_options
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base
     if (type(io_memory_base) is not int or io_memory_base < 0 or io_memory_base % 32
             or io_memory_base + dram_slots() * TILE_BYTES > 1 << 32):
         raise ValueError("device I/O window must be 32-byte aligned within the 32-bit buffer ABI")
-    from .binding import validate_explicit_io_base
+    from .native_support import validate_explicit_io_base
     validate_explicit_io_base(io_memory_base)
     if (source.target_identity != TARGET_IDENTITY or source.lowering_policy != "diagnostic"
             or source.physical_extents or source.boundary_layouts or source.output_layouts
