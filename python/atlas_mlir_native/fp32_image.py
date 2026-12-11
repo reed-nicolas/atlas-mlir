@@ -191,6 +191,9 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=Fal
                     words.append(widen_bf16(builder, value) if width == 2 else value)
             if row.fp32_binary == "sub":
                 words[1] = op("xor", words[1], c(SIGN))
+            if row.fp32_binary == "rotary":
+                first_half = builder.compare("eq", op("and", lane, c(32)), c(0))
+                words[1] = op("xor", words[1], op("shl", first_half, c(31)))
             if row.fp32_binary == "mul_one":
                 # Multiplication by positive one preserves all bits except
                 # the quiet bit of a signaling NaN.

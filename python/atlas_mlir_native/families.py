@@ -289,6 +289,7 @@ FP32_SUB = Family("fp32_sub", source="aten.sub.Tensor", fp32_binary="sub",
 FP32_MUL = Family("fp32_mul", source="aten.mul.Tensor", fp32_binary="mul")
 FP32_MUL_ONE = Family("fp32_mul_one", source="aten.mul.Tensor", fp32_binary="mul_one",
                       literals=(("other", 1.0),))
+FP32_ROTARY = Family("fp32_rotary", fp32_binary="rotary")
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
 FAMILIES = (
@@ -325,6 +326,7 @@ FAMILIES = (
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
            standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     QK_SCALE,
+    FP32_ROTARY,
     FP32_ADD,
     FP32_SUB,
     FP32_MUL,

@@ -119,7 +119,9 @@ class AuthoredStages:
         source = context['authored_export']
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
-                 for site in call['source_sites']}
+                 for site in call.get('source_sites', ())}
+        sites.update({site: family for call in deployment['calls']
+                      for site, family in call.get('source_families', {}).items()})
         quantizers = [call for call in deployment['calls'] if call.get('family') == 'quantize_act']
         if quantizers:
             check_hashes(context['authored_hashes'])
@@ -143,11 +145,11 @@ class AuthoredStages:
         if sites or repeated_permutations:
             selected['device_source_sites'] = sites | dict.fromkeys(repeated_permutations, 'permute')
         maps = {site: call['source_operand_maps'] for call in deployment['calls'] if 'source_operand_maps' in call
-                for site in call['source_sites']}
+                for site in call.get('source_sites', ())}
         if maps:
             selected['device_source_operand_maps'] = maps
         literals = {site: call['source_literal'] for call in deployment['calls'] if 'source_literal' in call
-                    for site in call['source_sites']}
+                    for site in call.get('source_sites', ())}
         if literals:
             selected['device_source_literals'] = literals
         permutations = {site: call['permutation'] for call in deployment['calls'] if 'permutation' in call
