@@ -61,6 +61,31 @@ def aligned_permutation_segment(input_shape, output_shape, axes):
     return segment
 
 
+def concat_segments(input_shapes, output_shape, axis, width):
+    """Plan each dense input's ordered slice of a dense concat result."""
+    rank = len(output_shape)
+    if (type(axis) is not int or not 0 <= axis < rank or len(input_shapes) < 2
+            or any(type(n) is not int or n <= 0 for n in output_shape)
+            or any(len(shape) != rank or any(type(n) is not int or n <= 0 for n in shape)
+                   or any(n != output_shape[i] for i, n in enumerate(shape) if i != axis)
+                   for shape in input_shapes)
+            or sum(shape[axis] for shape in input_shapes) != output_shape[axis]):
+        raise ValueError("device concat needs static positive extents matching the source axis")
+    output_strides = _strides(output_shape, width)
+    segments, offset = [], 0
+    for index, shape in enumerate(input_shapes):
+        segments.append(_segment(index, shape, _strides(shape, width), output_strides, 0, offset, width))
+        offset += shape[axis] * output_strides[axis]
+    return tuple(segments)
+
+
+def aligned_concat_segments(input_shapes, output_shape, axis, width):
+    segments = concat_segments(input_shapes, output_shape, axis, width)
+    if any(segment["mode"] != "dma" for segment in segments):
+        raise ValueError("device concat needs whole aligned DMA runs")
+    return segments
+
+
 def _ragged_transpose_words(rows, columns=32):
     """Pack the requested output rows from cached, padded 32x32 XLU tiles.
 

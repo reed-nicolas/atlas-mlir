@@ -5,7 +5,7 @@ from functools import cached_property
 from math import prod
 
 from xdsl.dialects.arith import ConstantOp
-from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16
+from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32
 from xdsl.dialects.tensor import SplatOp
 from xdsl.ir import Block, BlockArgument
 from xdsl.ir.affine import AffineExpr, AffineMap
@@ -347,6 +347,7 @@ class AuthoredSource(TypedSource):
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.staged = {}
         self.permutation_sites = receipt["atlas"].get("permutation_sites", {})
+        self.concat_sites = receipt["atlas"].get("concat_sites", {})
         self.layouts = {}
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
@@ -448,13 +449,48 @@ class AuthoredSource(TypedSource):
             return None
         return row, {"permutation": list(axes)}, (segment,)
 
+    def _concat_match(self, op):
+        if op.name != "tensor.concat" or len(op.results) != 1 or not op.results[0].uses:
+            return None
+        sites = op.attributes.get("prov.original_sites", ())
+        if len(sites) != 1:
+            return None
+        site = sites.data[0].data
+        binding = self.concat_sites.get(site)
+        row = source_family(_at(op, "prov.aten"))
+        if binding is None or row is None or row.name != "concat" or op.results[0] not in self._live_results:
+            return None
+        result = op.results[0]
+        operands = tuple(op.operands)
+        width = binding["width"]
+        dtype = {2: bf16, 4: f32}.get(width)
+        if (dtype is None or len(set(operands)) != len(operands)
+                or self._source_results.get((site, 0)) is not result
+                or tuple(self._source_results.get((name, 0)) for name in binding["operands"]) != operands
+                or any(not isinstance(value.type, TensorType) or value.type.element_type != dtype
+                       or not isinstance(value.type.encoding, NoneAttr) for value in (*operands, result))):
+            return None
+        axis = op.dim.value.data
+        input_shapes = tuple(value.type.get_shape() for value in operands)
+        output_shape = result.type.get_shape()
+        if (axis != binding["axis"] or [list(shape) for shape in input_shapes] != binding["input_shapes"]
+                or list(output_shape) != binding["output_shape"]):
+            return None
+        from .layout_transport import aligned_concat_segments
+
+        try:
+            segments = aligned_concat_segments(input_shapes, output_shape, axis, width)
+        except ValueError:
+            return None
+        return row, {"concat_axis": axis}, segments
+
     def covers(self, op):
         from .authored_application import _layout_phase, _staged_phase
 
-        layout = self._permutation_match(op)
+        layout = self._permutation_match(op) or self._concat_match(op)
         if layout is not None and self.image_selection.allows(_layout_phase, layout, op, "proof", operation=op):
             self.layouts[op] = (layout, 1)
-            return (op.outputs[0].owner,)
+            return (op.outputs[0].owner,) if op.name == "linalg.transpose" else ()
 
         if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
             if self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):

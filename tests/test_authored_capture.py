@@ -11,7 +11,8 @@ import pytest
 import torch
 from atlas_m2m_adapter.adapter import _authored_operand_source
 from atlas_mlir_native.authored_capture import (
-    _host_orders, _live_export_nodes, _norm_literals, _permutation_sites, _staged_source_sites, capture_authored,
+    _concat_sites, _host_orders, _live_export_nodes, _norm_literals, _permutation_sites, _staged_source_sites,
+    capture_authored,
 )
 from atlas_mlir_native.mixed import compile_mixed, load_mixed
 from atlas_mlir_native.mixed_authored import AuthoredSource, staged_match
@@ -117,6 +118,51 @@ def _assert_dead_layouts_stay_host(tmp_path, saved, inputs, source_results, site
     program = AuthoredSource(path, arguments=(), values=(), receipt={"atlas": {"calls": [], **sites}},
                              image_selection=_layout_selection(lambda *_: pytest.fail("a dead layout reached proof")))
     assert [command["op"] for command in program.commands if command["target"] == "device"] == ["aten.relu.default"]
+
+
+def test_authored_concat_binds_ordered_typed_operands(tmp_path):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+
+    class Join(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.cat((x, y), dim=-1)
+
+    inputs = (torch.zeros((2, 16), dtype=torch.bfloat16), torch.ones((2, 16), dtype=torch.bfloat16))
+    saved = torch.export.export(Join(), inputs)
+    sites = _concat_sites(_live_export_nodes(saved))
+    (site, binding), = sites.items()
+    source_results = tuple((name, 0) for name in (site, *binding["operands"]))
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                       source_results=source_results).module
+    path = tmp_path / "program.mlir"
+    receipt = {"atlas": {"calls": [], "concat_sites": sites}}
+
+    def placements(candidate):
+        path.write_text(module_to_text(candidate))
+        program = AuthoredSource(path, arguments=(), values=(), receipt=receipt, image_selection=_layout_selection(lambda *_: True))
+        return [command["op"] for command in program.commands if command["target"] == "device"]
+
+    assert placements(module) == ["aten.cat.default"]
+    op, = (op for op in module.walk() if op.name == "tensor.concat")
+    op.operands = tuple(reversed(op.operands))
+    module.verify()
+    assert placements(module) == []
+
+
+def test_authored_dead_concat_chain_stays_out_of_placement(tmp_path):
+    class DeadConcats(torch.nn.Module):
+        def forward(self, x, y, z):
+            torch.cat((torch.cat((x, y), dim=-1), x), dim=-1)
+            return z.relu()
+
+    inputs = tuple(torch.ones((2, 16), dtype=torch.bfloat16) for _ in range(3))
+    saved = torch.export.export(DeadConcats(), inputs)
+    sites = _concat_sites(saved.graph.nodes)
+    assert len(sites) == 2
+    assert _concat_sites(_live_export_nodes(saved)) == {}
+    source_results = {(name, 0) for site, binding in sites.items() for name in (site, *binding["operands"])}
+    _assert_dead_layouts_stay_host(tmp_path, saved, inputs, source_results, {"concat_sites": sites})
 
 
 @pytest.mark.parametrize("precision", [None, "chip_bf16"])

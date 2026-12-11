@@ -73,6 +73,27 @@ def test_authored_permutation_requires_whole_aligned_byte_runs():
         aligned_permutation_segment((2, 3, 16), (2, 3, 16), (1, 0, 2))
 
 
+def test_authored_concat_claim_binds_axis_and_whole_dma_runs():
+    x = (np.arange(32, dtype=np.uint16) * 0x111).reshape(2, 16)
+    y = (np.arange(64, dtype=np.uint16) * 0x551).reshape(2, 32)
+    x[1, :4] = [0x8000, 0x7f81, 0x0001, 0xff80]
+    graph = [_input("x", "bfloat16", x.shape), _input("y", "bfloat16", y.shape),
+             _call("c", "aten.cat.default", [[_value("x"), _value("y")], -1], "bfloat16", (2, 48)),
+             _output("c")]
+    rules = {"device_source_sites": {"c:v0": "concat"}, "device_concat_axes": {"c:v0": 1}}
+    result = evaluate(graph, {}, {"x": x, "y": y}, rules)
+    np.testing.assert_array_equal(result.outputs.raw, np.concatenate([x, y], axis=1))
+    for axis in (0, True, None):
+        rules["device_concat_axes"]["c:v0"] = axis
+        with pytest.raises(EvaluationError, match="claimed device concat differs"):
+            evaluate(graph, {}, {"x": x, "y": y}, rules)
+    rules["device_concat_axes"]["c:v0"] = 1
+    graph[0]["results"][0]["shape"] = [2, 15]
+    graph[2]["results"][0]["shape"] = [2, 47]
+    with pytest.raises(EvaluationError, match="whole aligned DMA runs"):
+        evaluate(graph, {}, {"x": x[:, :15], "y": y}, rules)
+
+
 class SourceExpandAsTest(TestCase):
     def check(self, x, other, placement):
         dtype = {torch.bfloat16: "bfloat16", torch.float32: "float32", torch.int64: "int64"}[x.dtype]

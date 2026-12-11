@@ -280,6 +280,14 @@ def permutation_axes(target, args, kwargs, rank):
     return axes
 
 
+def concat_axis(args, kwargs, rank):
+    """Resolve the static source concat axis, including the default."""
+    _arity(args, kwargs, 1, 2, ("dim",))
+    if len(args) == 2 and "dim" in kwargs:
+        raise ValueError("duplicate tensor sequence dimension")
+    return _axis(args[1] if len(args) == 2 else kwargs.get("dim", 0), rank)
+
+
 def _select_indices(shape, dim, index):
     axis = _axis(dim, len(shape))
     extent = shape[axis]
@@ -515,6 +523,29 @@ def _check_permutation_source(node, args, kwargs, target_rules):
         raise ValueError("claimed device permutation differs from the saved source axes")
 
 
+def _check_concat_source(node, args, kwargs, target_rules):
+    from ..layout_transport import aligned_concat_segments
+
+    results = node["results"]
+    if len(results) != 1 or node.get("result_container") or results[0].get("device") not in (None, "cpu"):
+        raise ValueError("device concat requires one CPU tensor result")
+    dtype = _dtype(results[0]["dtype"])
+    width = {"bf16": 2, "f32": 4}.get(dtype)
+    if (width is None or not args or not isinstance(args[0], (tuple, list))
+            or any(not isinstance(arg, Tensor) or arg.dtype != dtype for arg in args[0])):
+        raise ValueError("device concat requires matching BF16 or FP32 operands")
+    operands = set(_references(node["args"][0]))
+    if len(operands) != len(args[0]):
+        raise ValueError("device concat requires distinct source operand bindings")
+    shape = tuple(results[0]["shape"])
+    axis = concat_axis(args, kwargs, len(shape))
+    sites = [site for site in _sites(node) if site in target_rules["device_source_sites"]]
+    claim = target_rules.get("device_concat_axes", {}).get(sites[0]) if len(sites) == 1 else None
+    if type(claim) is not int or claim != axis:
+        raise ValueError("claimed device concat differs from the saved source axis")
+    aligned_concat_segments(tuple(arg.raw.shape for arg in args[0]), shape, axis, width)
+
+
 def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     if row.plan == "staged_row":
         data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
@@ -600,7 +631,9 @@ def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=No
     claimed_sites = [site for site in _sites(node) if site in operand_maps or site in literals]
     if claimed_sites and (not row.lowered or len(claimed_sites) != 1):
         raise ValueError("operand claim requires one standalone VPU source result")
-    if row.transport == "aligned_dma":
+    if row.name == "concat":
+        _check_concat_source(node, args, kwargs, target_rules)
+    elif row.transport == "aligned_dma":
         _check_permutation_source(node, args, kwargs, target_rules)
     elif row.lowered or row.plan == "staged_row":
         claims = {}

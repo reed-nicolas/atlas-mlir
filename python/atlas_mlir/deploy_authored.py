@@ -149,6 +149,10 @@ class AuthoredStages:
                         for site in call['source_sites']}
         if permutations:
             selected['device_permutations'] = permutations
+        concat_axes = {site: call['concat_axis'] for call in deployment['calls'] if 'concat_axis' in call
+                       for site in call['source_sites']}
+        if concat_axes:
+            selected['device_concat_axes'] = concat_axes
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']
