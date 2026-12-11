@@ -14,6 +14,7 @@ from xdsl.ir import Block, BlockArgument
 from xdsl.ir.affine import AffineExpr, AffineMap
 
 from .authored_gather import gather_phase, match_gather
+from .live_gather_device import live_gather_phase
 from .authored_quantize import plan_for
 from .authored_rotary import match_rotary, match_split
 from .exact_float_device import MAX_SOURCE_ELEMENTS
@@ -505,7 +506,7 @@ class AuthoredSource(TypedSource):
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.qk_scale_sites = receipt["atlas"].get("qk_scale_sites", {})
         self.gathers = {}
-        self.gather_sites = receipt["atlas"].get("static_gathers", {})
+        self.gather_sites = {**receipt["atlas"].get("static_gathers", {}), **receipt["atlas"].get("live_gathers", {})}
         self.staged = {}
         self.permutation_sites = receipt["atlas"].get("permutation_sites", {})
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
@@ -965,7 +966,8 @@ class AuthoredSource(TypedSource):
 
         if (claim := self.gather_sites.get(_site(op))) is not None:
             match = match_gather(op, claim, self.source_results, self.constants)
-            if match is not None and self.image_selection.allows(gather_phase, match[2], "proof", operation=op):
+            phase = gather_phase if "mapping" in claim else live_gather_phase
+            if match is not None and self.image_selection.allows(phase, match[2], "proof", operation=op):
                 self.gathers[op] = match
                 return (match[1],)
         if op in self._fp32_cast_cover:
@@ -996,7 +998,7 @@ class AuthoredSource(TypedSource):
 
     def covered_inputs(self, op):
         if op in self.gathers:
-            return (self.gathers[op][0],)
+            return self.gathers[op][0]
         if op in self._fp32_cast_inputs:
             return self._fp32_cast_inputs[op]
         if op in self.qk_scales:

@@ -167,12 +167,16 @@ class AuthoredStages:
 
         gather_maps = {site: call['source_gather_map'] for call in deployment['calls']
                        if call.get('family') == 'static_gather' for site in call['source_sites']}
-        if gather_maps:
+        live_gathers = {site for site, family in sites.items() if family == 'live_gather'}
+        if gather_maps or live_gathers:
             atlas = json.loads(binding.read_text())['adapter']['atlas']
             if any(atlas.get('static_gathers', {}).get(site, {}).get('mapping') != axes
                    for site, axes in gather_maps.items()):
                 raise Refusal('published gather maps differ from the authenticated capture')
-            selected['device_gather_maps'] = gather_maps
+            if live_gathers - atlas.get('live_gathers', {}).keys():
+                raise Refusal('published live gathers differ from the authenticated capture')
+            if gather_maps:
+                selected['device_gather_maps'] = gather_maps
         if math := context['authored_host_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']

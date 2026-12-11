@@ -1,4 +1,4 @@
-"""Match authenticated static gathers and publish the proved counted DMA image."""
+"""Match authenticated leading-axis gathers and publish counted DMA images."""
 
 from math import prod
 from types import SimpleNamespace
@@ -7,11 +7,11 @@ from merlin.compiler.semantic.model import IndexMap
 from xdsl.dialects.builtin import TensorType
 from xdsl.ir import Block, BlockArgument
 
-from .reference_eval.gather_rows import ELEMENT_BYTES, TARGETS, gather_map
+from .reference_eval.gather_rows import ELEMENT_BYTES, TARGETS, gather_map, live_gather
 
 
-def gather_sites(graph, proved):
-    """Admit only a literal or closed index cone. Fixture values never qualify."""
+def gather_sites(graph, proved, *, live=False):
+    """Find dense source gathers. Fixture values never qualify."""
     from torch import Tensor
     from torch.fx import Node
 
@@ -24,23 +24,34 @@ def gather_sites(graph, proved):
         source, index = node.args
         indices = (index,) if target == "aten.embedding.default" else index
         if not isinstance(indices, (tuple, list)) or not indices or any(
-                not isinstance(item, Node) or item not in proved for item in indices):
+                not isinstance(item, Node) for item in indices):
             continue
         data, result = source.meta.get("val"), node.meta.get("val")
         if (not isinstance(data, Tensor) or not isinstance(result, Tensor) or data.dtype != result.dtype
                 or data.device.type != "cpu" or not data.is_contiguous() or not result.is_contiguous()):
             continue
         from .reference_eval.evaluator import _dtype
-
         try:
             dtype = _dtype(data.dtype)
-            mapping = gather_map(target, tuple(data.shape), dtype, [proved[item].raw for item in indices],
-                                 tuple(result.shape))
-            _plan(tuple(data.shape), tuple(result.shape), IndexMap.from_record(mapping), dtype)
+            record = dict(target=target, source=source.name, indices=[item.name for item in indices], dtype=dtype)
+            if live:
+                if len(indices) != 1 or indices[0] in proved:
+                    continue
+                index_value = indices[0].meta.get("val")
+                if (not isinstance(index_value, Tensor) or _dtype(index_value.dtype) != "i64"
+                        or index_value.device.type != "cpu" or not index_value.is_contiguous()):
+                    continue
+                live_gather(target, tuple(data.shape), dtype, tuple(index_value.shape), tuple(result.shape))
+            else:
+                if any(item not in proved for item in indices):
+                    continue
+                mapping = gather_map(target, tuple(data.shape), dtype, [proved[item].raw for item in indices],
+                                     tuple(result.shape))
+                _plan(tuple(data.shape), tuple(result.shape), IndexMap.from_record(mapping), dtype)
+                record["mapping"] = mapping
         except ValueError:
             continue
-        sites[node.name] = dict(target=target, source=source.name, indices=[item.name for item in indices],
-                                dtype=dtype, mapping=mapping)
+        sites[node.name] = record
     return sites
 
 
@@ -72,16 +83,25 @@ def match_gather(op, claim, source_results, constants):
     indices = [source_results.get((name, 0)) for name in claim["indices"]]
     output = op.results[0]
     if (source is None or source_results.get((site.data, 0)) is not output or list(op.inputs) != indices
-            or any(not isinstance(value, BlockArgument) or f"arg{value.index}" not in constants for value in indices)
             or not all(isinstance(value.type, TensorType) and str(value.type.element_type) == _STORAGE[dtype]
-                       for value in (source, output))):
+                       for value in (source, output))
+            or not all(value is not None and isinstance(value.type, TensorType)
+                       and str(value.type.element_type) == "i64" for value in indices)):
         return None
     source_shape, shape = source.type.get_shape(), output.type.get_shape()
+    live = "mapping" not in claim
     try:
-        mapping = gather_map(target, source_shape, dtype, [constants[f"arg{i.index}"] for i in indices], shape)
-        if mapping != claim["mapping"]:
-            return None
-        plan = _plan(source_shape, shape, IndexMap.from_record(mapping), dtype)
+        if live:
+            index, = indices
+            plan = live_gather(target, source_shape, dtype, index.type.get_shape(), shape)
+        else:
+            if any(not isinstance(value, BlockArgument) or f"arg{value.index}" not in constants
+                   for value in indices):
+                return None
+            mapping = gather_map(target, source_shape, dtype, [constants[f"arg{i.index}"] for i in indices], shape)
+            if mapping != claim["mapping"]:
+                return None
+            plan = _plan(source_shape, shape, IndexMap.from_record(mapping), dtype)
     except ValueError:
         return None
     # Match the pinned importer's full body, including the captured source
@@ -94,7 +114,7 @@ def match_gather(op, claim, source_results, constants):
     if (not op.outputs[0].has_one_use()
             or not _matches_computation((empty, op), expected.ops, given, args)):
         return None
-    return source, empty, plan
+    return (source, *indices) if live else (source,), empty, plan
 
 
 def gather_phase(tiles, plan, entry):

@@ -823,6 +823,15 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
         mapping = gather_map(target, source.raw.shape, source.dtype, indices, tuple(result["shape"]))
         if mapping != target_rules.get("device_gather_maps", {}).get(site):
             raise ValueError("device gather map differs from the authenticated source")
+    elif row.name == "live_gather":
+        from .gather_rows import check_gather_call, live_gather
+
+        source, indices = check_gather_call(target, args, kwargs)
+        index, = indices
+        result, = node["results"]
+        if index.dtype != np.dtype("int64") or _dtype(result["dtype"]) != source.dtype:
+            raise ValueError("live gather requires INT64 indices and unchanged element type")
+        live_gather(target, source.raw.shape, source.dtype, index.shape, tuple(result["shape"]))
     elif row.name == "qk_scale":
         _arity(args, kwargs, 2)
         source = args[0]
@@ -835,6 +844,16 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
 
 def _call(target, args, kwargs, target_rules=None, *, capture_order=None, require_capture_order=False):
     from . import host, device, placed_device
+    if (target_rules or {}).get("source_family") in {"static_gather", "live_gather"}:
+        from .gather_rows import check_gather_call
+
+        source, indices = check_gather_call(target, args, kwargs)
+        for index, extent in zip(indices, source.raw.shape):
+            minimum = 0 if target == "aten.embedding.default" else -extent
+            if np.any((index < minimum) | (index >= extent)):
+                raise ValueError("gather index is outside the source table")
+        _route("placed_device")
+        return Tensor(source.raw[tuple(indices)].copy(order="C"), source.dtype)
     if capture_order is not None:
         _route("host")
         return host.call(target, args, kwargs, target_rules, capture_order=capture_order)

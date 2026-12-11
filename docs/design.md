@@ -37,6 +37,21 @@ cast. The image reads or writes dense BF16 at that boundary and uses the
 standalone conversion arithmetic. The compiler commits the coverage only after
 the folded image passes the DMA, timing, memory and instruction-count checks.
 
+Authored live gathers bind one dense leading-axis INT64 index tensor to the
+imported embedding or advanced-index body. The image DMA-loads the indices
+into VMEM and reads each as two scalar words. The preflight checks both words
+before any table access. Embedding admits nonnegative indices and advanced
+indexing also supports the source's negative-index wrapping. An invalid slice
+stores a nonzero status word and skips every data transfer to the result.
+The caller reads the logical result only after every slice returns zero.
+
+Aligned rows use counted row DMA. Four-byte rows use an aligned beat and a
+scalar extract, or a VMEM lookup when the complete table fits in a 2 KiB slot.
+The latter groups output rows into aligned DMA stores. Placement caps
+row-wise DMA at 64 indices and cached lookups at 131,072 indices, with at
+most 8,192 per launch. The shared image gate proves the actual trip counts,
+transfer bounds and instruction budget for each published slice.
+
 ## Numerics
 
 Authored FP32 addition lowers to scalar integer instructions. Capture binds both saved tensor operands

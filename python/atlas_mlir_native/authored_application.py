@@ -1224,18 +1224,24 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             entries.append((entry, None))
         elif step.target == "device" and len(ops) == 1 and ops[0] in getattr(adapter, "gathers", {}):
             from .authored_gather import gather_phase
+            from .live_gather_device import live_gather_phase
 
             op, = ops
-            value, _, plan = adapter.gathers[op]
-            if reads != [value] or writes != list(op.results):
-                raise ValueError("static gather differs from its authenticated dense boundary")
-            source, launches, dma_bytes = gather_phase(tiles, plan, entry)
+            operands, _, plan = adapter.gathers[op]
+            if tuple(reads) != operands or writes != list(op.results):
+                raise ValueError("gather differs from its authenticated dense boundary")
+            site, = op.attributes["prov.original_sites"]
+            claim = adapter.gather_sites[site.data]
+            if "mapping" in claim:
+                source, launches, dma_bytes = gather_phase(tiles, plan, entry)
+                details = dict(family="static_gather", source_gather_map=claim["mapping"],
+                               dma_bytes_per_invocation=2 * dma_bytes)
+            else:
+                source, launches, dma_bytes = live_gather_phase(tiles, plan, entry)
+                details = dict(family="live_gather", dma_bytes_per_invocation=dma_bytes)
             sources.append(source)
             entries.append((entry, None))
-            site, = op.attributes["prov.original_sites"]
-            calls[index].update(family="static_gather", source_sites=[site.data],
-                                source_gather_map=adapter.gather_sites[site.data]["mapping"],
-                                launches_per_invocation=len(launches), dma_bytes_per_invocation=2 * dma_bytes)
+            calls[index].update(details, source_sites=[site.data], launches_per_invocation=len(launches))
         elif step.target == "device" and row is not None and isinstance(ops[0], QuantizeActOp):
             if len(ops) != 1 or reads != list(ops[0].operands) or set(writes) != set(ops[0].results):
                 raise ValueError("activation quantizer must publish its source operand and both results")
