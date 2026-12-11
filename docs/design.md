@@ -38,7 +38,7 @@ word by shifting it left 16 bits, aligns the operands with guard, round and stic
 to nearest, ties to even. Signed zero, subnormals and finite overflow follow FP32 arithmetic. NaN
 operands and opposite infinities set the device status and the caller refuses the result. The terminal
 QK image retains its BF16 transport, while the separate add handles general FP32 results and projected
-mask loads.
+mask loads. Subtraction uses the same image arithmetic with the right operand sign bit inverted.
 
 Authored activation quantize places BF16 inputs with `ref` arithmetic and `uint8` codes on Atlas for static tensor and dynamic head scales. A dynamic launch carries at most 256 whole heads and must pass the functional instruction proof (1,000,000 instructions by default). A head that cannot fit one launch and dynamic tensor scales use the host packer. The DMA declaration counts both BF16 sweeps for a multi-tile head and publishes the additional read cost for each exceptional head.
 

@@ -277,6 +277,8 @@ QUANTIZE_REDUCTIONS = (
 QUANTIZE_ROW = Family("quantize_act", sequence=QUANTIZE_REDUCTIONS, plan="tile", axes="last2", layout="flat")
 FP32_ADD = Family("fp32_add", source="aten.add.Tensor", fp32_binary="add",
                   kwargs=(("alpha", 1, 1),))
+FP32_SUB = Family("fp32_sub", source="aten.sub.Tensor", fp32_binary="sub",
+                  kwargs=(("alpha", 1, 1),))
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
 FAMILIES = (
@@ -307,6 +309,7 @@ FAMILIES = (
            standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     QK_SCALE,
     FP32_ADD,
+    FP32_SUB,
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip

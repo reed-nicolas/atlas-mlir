@@ -119,6 +119,8 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs):
             for slot, width in zip(("left", "right"), widths, strict=True):
                 value = builder.load(slot, lane, width)
                 words.append(op("shl", value, c(16)) if width == 2 else value)
+            if row.fp32_binary == "sub":
+                words[1] = op("xor", words[1], c(SIGN))
             result, invalid = add(builder, *words)
             builder.store("result", lane, result, 4)
             return [op("or", flags[0], invalid)]
