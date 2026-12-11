@@ -4,7 +4,7 @@ import json
 from functools import cached_property
 from math import prod
 
-from xdsl.dialects.arith import ConstantOp
+from xdsl.dialects.arith import ConstantOp, FastMathFlagsAttr
 from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32
 from xdsl.dialects.linalg.ops import GenericOp
 from xdsl.dialects.tensor import CollapseShapeOp, EmptyOp, ExpandShapeOp, SplatOp
@@ -14,11 +14,11 @@ from xdsl.ir.affine import AffineExpr, AffineMap
 from .authored_quantize import plan_for
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    DEVICE_OPS, LAYOUT_SOURCES, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
-from .source_ops import Atlas
+from .source_ops import Atlas, QKMatmulOp
 
 
 def _literals(op):
@@ -184,6 +184,41 @@ def vpu_match(op, literal=None):
 def vpu_row(op):
     match = vpu_match(op)
     return match and match[0]
+
+
+def _qk_scale_match(op, source_sites):
+    if (not source_sites or op.name != "linalg.generic" or op.library_call is not None
+            or _at(op, "prov.aten") != QK_SCALE.source or len(op.inputs) != 2):
+        return None
+    site = op.attributes.get("prov.original_sites", ())
+    if len(site) != 1 or (producer_site := source_sites.get(site.data[0].data)) is None:
+        return None
+    scores, literal = op.inputs
+    producer, splat = scores.owner, literal.owner
+    if (not isinstance(producer, QKMatmulOp) or not scores.has_one_use()
+            or [name.data for name in producer.attributes.get("prov.original_sites", ())] != [producer_site]
+            or getattr(splat, "name", None) != "tensor.splat" or not literal.has_one_use()):
+        return None
+    scalar, = splat.operands
+    constant = scalar.owner
+    if (not isinstance(constant, ConstantOp) or not scalar.has_one_use()
+            or not isinstance(constant.value, FloatAttr) or scalar.type != f32
+            or constant.value.value.data != QK_SCALE.literals[0][1]):
+        return None
+    result = scores.type
+    if (not isinstance(result, TensorType) or result.element_type != f32 or literal.type != result
+            or any(member.attributes.get("prov.original_sites") != site for member in (constant, splat))):
+        return None
+    shape = result.get_shape()
+    identity = tuple(range(len(shape)))
+    if (not _stage(op, ("arith.mulf", "linalg.yield"), site, shape, (identity, identity))
+            or op.results[0].type != result):
+        return None
+    product = op.body.block.first_op
+    if (tuple(arg.type for arg in op.body.block.args) != (f32, f32, f32)
+            or product.results[0].type != f32 or product.fastmath != FastMathFlagsAttr("none")):
+        return None
+    return producer, constant, splat, op.outputs[0].owner
 
 
 def _staged_bounds(row, members, root, literal):
@@ -369,6 +404,7 @@ class AuthoredSource(TypedSource):
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
         self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
+        self.qk_scale_sites = receipt["atlas"].get("qk_scale_sites", {})
         self.staged = {}
         self.permutation_sites = receipt["atlas"].get("permutation_sites", {})
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
@@ -376,14 +412,15 @@ class AuthoredSource(TypedSource):
         self.layouts = {}
         self.layout_inputs = {}
         self.vpu_matches = {}
+        self.qk_scales = {}
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
-        typed = [entry for entry in self.intrinsics.values() if family(entry[0]) is not None]
+        typed = [op for op in self.block.ops if family(op.name) is not None]
         if len(calls) != len(typed):
             raise ValueError("typed Atlas operation count differs from authenticated source")
         producers = self._source_results.copy()
-        for (_, _, op), call in zip(typed, calls, strict=True):
+        for op, call in zip(typed, calls, strict=True):
             if (f"{op.name}.default" != call["target"]
                     or op.attributes["m2m.schema"].data != call["schema"]
                     or [site.data for site in op.attributes["prov.original_sites"]] != [call["node_id"]]
@@ -590,8 +627,12 @@ class AuthoredSource(TypedSource):
         fused = row, dict(claim, repeated_permutation=dict(site=site.data, axes=axes)), (segment,)
         return fused, (original,), (*covered, singleton, flatten, permutation, permutation.outputs[0].owner)
 
+    def _place(self):
+        self.qk_scales.clear()
+        super()._place()
+
     def covers(self, op):
-        from .authored_application import _layout_parts, _layout_phase, _staged_phase
+        from .authored_application import _attention_phase, _layout_parts, _layout_phase, _staged_phase
 
         if (repeat := self._repeat_reshape_match(op)) is not None:
             for candidate in (self._fold_repeat_permutation(op, repeat), repeat):
@@ -611,6 +652,11 @@ class AuthoredSource(TypedSource):
                     self.layout_inputs[op] = tuple(op.inputs)
                     return (op.outputs[0].owner,) if op.name == "linalg.transpose" else ()
 
+        if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None:
+            producer = match[0]
+            if self.image_selection.allows(_attention_phase, self, producer, "proof", operation=op, score_scale=True):
+                self.qk_scales[op] = producer
+                return match
         if (match := staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)) is not None:
             if self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
                 self.staged[op] = match
@@ -618,6 +664,8 @@ class AuthoredSource(TypedSource):
         return super().covers(op)
 
     def covered_inputs(self, op):
+        if op in self.qk_scales:
+            return self.qk_scales[op].operands
         if op in self.layout_inputs:
             return self.layout_inputs[op]
         return self.staged[op][2] if op in self.staged else None
@@ -626,6 +674,8 @@ class AuthoredSource(TypedSource):
         if op in self.layouts:
             match, _ = self.layouts[op]
             return match[0].source
+        if op in self.qk_scales:
+            return vpu_implementation(QK_SCALE)
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def target(self, op, implementation):

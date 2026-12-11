@@ -27,7 +27,7 @@ from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import bind_vpu_literal, family, vpu_family
+from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
@@ -133,7 +133,7 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0):
     inputs, outputs = abi["inputs"], abi["outputs"]
     fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
     bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
-    sides = {"partial": 0, "scale": 1, "bias": 2}[readout]
+    sides = {"partial": 0, "scale": 1, "bias": 2, QK_SCALE.name: 1}[readout]
     expected_inputs = [fp8] * (2 * panels) + [bf16] * int(seeded)
     slots = [slot for slot in range(2) if load_sides & (1 << slot)]
     expected_inputs += [("bf16", "channels", geometry.tile_n * 2)] * len(slots)
@@ -159,7 +159,7 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0):
     return (inputs, outputs[0]), residency
 
 
-def _tiles(tiles, k, *, bias, first_masks):
+def _tiles(tiles, k, *, bias, first_masks, score_scale=False):
     from .model_executor import _compile
 
     selection = tiles.selection
@@ -180,10 +180,11 @@ def _tiles(tiles, k, *, bias, first_masks):
         return tiles.image(key, build)[0]
 
     segments = list(geometry.segments(k))
+    terminal = QK_SCALE.name if score_scale else "bias" if bias else "scale"
     return [
         (panels, {mask: image(panels, seeded, readout, mask) for mask in masks})
         for (panels, seeded), readout, masks in zip(
-            segments, ["partial"] * (len(segments) - 1) + ["bias" if bias else "scale"],
+            segments, ["partial"] * (len(segments) - 1) + [terminal],
             [first_masks] + [(0,)] * (len(segments) - 1), strict=True)
     ]
 
@@ -947,12 +948,12 @@ def _device_quantize_phase(tiles, op, entry, writes):
     return source, launches
 
 
-def _attention_phase(tiles, adapter, operation, entry):
+def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False):
     geometry = tiles.selection.geometry
     shape = _attention_contract(operation)
     batch, m, n, k = shape[:4]
     reuse = m > geometry.tile_m or n > geometry.tile_n or (batch > 1 and all(shape[4]))
-    selected = _tiles(tiles, k, bias=False, first_masks=(1, 0) if reuse else (1,))
+    selected = _tiles(tiles, k, bias=False, first_masks=(1, 0) if reuse else (1,), score_scale=score_scale)
     launches = [images[int(row == col == 0 and (matrix == 0 or not all(shape[4])))] if len(images) > 1
                 else next(iter(images.values()))
                 for matrix in range(batch) for row in range(0, m, geometry.tile_m)
@@ -1091,6 +1092,16 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                                 dma_bytes_per_invocation=load_bytes + store_bytes,
                                 dma_load_bytes_per_invocation=load_bytes, dma_store_bytes_per_invocation=store_bytes,
                                 source_sites=[site.data for site in op.attributes["prov.original_sites"]])
+            entries.append((entry, None))
+        elif step.target == "device" and row is QK_SCALE:
+            producer = adapter.qk_scales[ops[0]]
+            if reads != list(producer.operands):
+                raise ValueError("QK score scale differs from its contraction's operand order")
+            source, launches = _attention_phase(tiles, adapter, producer, entry, score_scale=True)
+            sources.append(source)
+            calls[index].update(family=row.name, launches_per_invocation=len(launches),
+                                source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
+                                fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":

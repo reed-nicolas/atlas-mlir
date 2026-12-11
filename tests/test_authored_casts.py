@@ -46,14 +46,14 @@ def test_authored_cast_uses_the_shared_source_claim_check(name, target):
     node, args = cast_to(dst)
     producers = {ref: {"results": [{"id": ref}]}}
     rules = {"device_source_sites": {"cast": name}}
-    selected = _device_site_rules(node, rules, args, producers, {})
+    selected = _device_site_rules(node, rules, args, node["kwargs"], producers, {})
     assert selected["source_family"] == name
     with pytest.raises(ValueError, match="dtype differs from the selected row"):
         wrong, wrong_args = cast_to(src)
-        _device_site_rules(wrong, rules, wrong_args, producers, {})
+        _device_site_rules(wrong, rules, wrong_args, wrong["kwargs"], producers, {})
     with pytest.raises(ValueError, match="operand maps differ"):
         forged = {**rules, "device_source_operand_maps": {"cast": [[False]]}}
-        _device_site_rules(node, forged, args, producers, {})
+        _device_site_rules(node, forged, args, node["kwargs"], producers, {})
 
 
 @pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),

@@ -483,7 +483,7 @@ def _standalone_operand(argument, producers, values, row):
     return results[0]["id"] if len(results) == 1 else ref
 
 
-def _vpu_result_shape(node, *, staged, dtype="bf16"):
+def _vpu_result_shape(node, *, staged=False, dtype="bf16"):
     kind = "staged" if staged else "standalone"
     results = node["results"]
     expected_results = 3 if staged and node["target"] == "aten.native_layer_norm.default" else 1
@@ -494,7 +494,6 @@ def _vpu_result_shape(node, *, staged, dtype="bf16"):
     shape = tuple(results[0]["shape"])
     if any(type(size) is not int or size <= 0 for size in shape):
         raise ValueError(f"{kind} VPU row requires static positive tensor extents")
-
     return shape
 
 
@@ -607,6 +606,17 @@ def _check_repeat_reshape_source(node, args, kwargs, producers, values, target_r
                                     shape, producers, values, target_rules, single_reader)
 
 
+def check_qk_scale_source(node, operand, literal, producer_target):
+    """Check the saved source boundary and the exact FP32 scalar opmath."""
+    from ..families import QK_SCALE
+
+    shape = _vpu_result_shape(node, dtype="f32")
+    if (node["target"] != QK_SCALE.source or producer_target != "atlas.qk_matmul.default"
+            or operand is None or _dtype(operand[0]) != "f32" or operand[1] != shape
+            or type(literal) is not float or literal != QK_SCALE.literals[0][1]):
+        raise ValueError("QK scale requires the matching FP32 QK source and literal 0.125")
+
+
 def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     if row.plan == "staged_row":
         data_shape = args[0].raw.shape if args and isinstance(args[0], Tensor) else None
@@ -618,13 +628,13 @@ def _check_vpu_source(node, args, kwargs, producers, values, row, claims):
     input_dtype, result_dtype = row.cast[:2] if row.cast else ("bf16", "bf16")
     shape = _vpu_result_shape(node, staged=False, dtype=result_dtype)
     count = len(row.inputs)
-    source_args, kwargs = node.get("args", ()), node.get("kwargs", {})
+    source_args, source_kwargs = node.get("args", ()), node.get("kwargs", {})
     if row.cast:
-        if _conversion_dtype(node["target"], args, kwargs) != result_dtype:
+        if _conversion_dtype(node["target"], args, source_kwargs) != result_dtype:
             raise ValueError("standalone cast dtype differs from the selected row")
     else:
-        _arity(args, kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
-        if any(kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
+        _arity(args, source_kwargs, count + len(row.literals), allowed=tuple(name for name, _, _ in row.kwargs))
+        if any(source_kwargs.get(name, default) != expected for name, expected, default in row.kwargs):
             raise ValueError("standalone VPU row requires the declared source keyword values")
         if any(type(actual) not in (int, float) or actual != expected
                for actual, (_, expected) in zip(args[count:], row.literals, strict=True)):
@@ -680,7 +690,7 @@ def _claimed_device_row(node, target_rules, target):
     return None
 
 
-def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=None, single_reader=()):
+def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, single_reader=()):
     """Check the claimed standalone implementation against the saved source."""
     target = node.get("target") or ""
     row = _claimed_device_row(node, target_rules, _out_of_place(target) or target)
@@ -707,6 +717,13 @@ def _device_site_rules(node, target_rules, args, producers, values, *, kwargs=No
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.name == "qk_scale":
+        _arity(args, kwargs, 2)
+        source = args[0]
+        operand_ref, literal = node["args"]
+        ref, = _references(operand_ref)
+        operand = (source.dtype, source.raw.shape) if isinstance(source, Tensor) else None
+        check_qk_scale_source(node, operand, literal, producers[ref].get("target"))
     return rules
 
 
@@ -991,7 +1008,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
                 raise ValueError(reason)
             op = node["op"]
             if op == "placeholder":
-                _device_site_rules(node, target_rules, (), producers, env, single_reader=single_reader)
+                _device_site_rules(node, target_rules, (), {}, producers, env, single_reader=single_reader)
                 _route("input")
                 value = _input(node, constants, inputs)
                 if node.get("input_kind") == "CONSTANT_TENSOR":
@@ -999,7 +1016,7 @@ def _walk(nodes, constants, inputs, target_rules, host_orders, observer, decisio
             else:
                 args = _resolve(node.get("args", []), env, owners)
                 kwargs = _resolve(node.get("kwargs", {}), env, owners)
-                placed = _device_site_rules(node, target_rules, args, producers, env, kwargs=kwargs,
+                placed = _device_site_rules(node, target_rules, args, kwargs, producers, env,
                                             single_reader=single_reader)
                 writes = _writes(node.get("target"))
                 if (op == "call_function" and not writes and not _unrepeatable(node.get("target"))

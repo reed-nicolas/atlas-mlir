@@ -44,6 +44,10 @@ class Family:
     params: tuple = ()
     inputs: tuple = field(init=False, default=())
 
+    @property
+    def checks_source(self):
+        return bool(self.lowered or self.plan == "staged_row" or self.name == "qk_scale")
+
     def __post_init__(self):
         if self.cast:
             if self.sequence or len(self.cast) != 3 or len(self.lowered) != 1:
@@ -260,6 +264,7 @@ QUANTIZE_REDUCTIONS = (
 )
 
 QUANTIZE_ROW = Family("quantize_act", sequence=QUANTIZE_REDUCTIONS, plan="tile", axes="last2", layout="flat")
+QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
 FAMILIES = (
     Family("qlinear", "atlas.qlinear"),
@@ -287,6 +292,7 @@ FAMILIES = (
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),),
            lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
            standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
+    QK_SCALE,
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip
@@ -390,7 +396,7 @@ def vpu_implementation(row):
     return row.source if _BY_SOURCE[row.source][0] == row else f"vpu.{row.name}"
 
 
-_BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.lowered or row.plan == "staged_row"}
+_BY_IMPLEMENTATION = {vpu_implementation(row): row for row in FAMILIES if row.checks_source}
 
 _BY_SOURCE["aten.softmax.int"] = _BY_SOURCE["aten._softmax.default"]
 _BY_SOURCE["aten.native_layer_norm.default"] = _BY_SOURCE["aten.layer_norm.default"]
