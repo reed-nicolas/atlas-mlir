@@ -243,6 +243,7 @@ class AuthoredSource(TypedSource):
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged = {}
         super().__init__(path, arguments=arguments, values=values)
+        self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [entry for entry in self.intrinsics.values() if family(entry[0]) is not None]
         if len(calls) != len(typed):

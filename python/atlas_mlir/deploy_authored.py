@@ -98,7 +98,7 @@ class AuthoredStages:
 
     def reference(self, context):
         from atlas_mlir_native.reference_eval.device import MODEL_REVISION
-        from atlas_mlir_native.reference_eval.source_io import export_nodes
+        from atlas_mlir_native.reference_eval.export_io import quantizer_sites
 
         out = context['out']
         root = out / 'reference'
@@ -119,20 +119,21 @@ class AuthoredStages:
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
                  for site in call['source_sites']}
-        selected_quantizers = {site for call in deployment['calls'] if call.get('family') == 'quantize_act'
-                               for site in call['source_sites']}
-        if selected_quantizers:
+        quantizers = [call for call in deployment['calls'] if call.get('family') == 'quantize_act']
+        if quantizers:
             check_hashes(context['authored_hashes'])
             source.verify_unchanged()
-            target = 'atlas.quantize_act.default'
-            calls = json.loads(binding.read_text())['adapter']['atlas']['calls']
-            captured = [call['node_id'] for call in calls if call['target'] == target]
-            serialized = [node['id'] for node in export_nodes(source.graph_path) if node['target'] == target]
-            if not selected_quantizers <= set(captured):
-                raise Refusal('selected activation quantizer is absent from the authenticated capture')
-            # Earlier exports omit node names. The authenticated capture preserves source quantizer order.
-            sites.update((site, 'quantize_act') for name, site in zip(captured, serialized, strict=True)
-                         if name in selected_quantizers)
+            atlas = json.loads(binding.read_text())['adapter']['atlas']
+            captured = atlas['quantizer_reference_sites']
+            serialized = set(quantizer_sites(source.graph_path).values())
+            if len(captured) != len(serialized) or set(captured.values()) != serialized:
+                raise Refusal('authenticated activation quantizers differ from the serialized export')
+            for call in quantizers:
+                source_site, = call['source_sites']
+                reference_site = captured.get(source_site)
+                if reference_site is None or call['reference_sites'] != [reference_site] or reference_site in sites:
+                    raise Refusal('selected activation quantizer differs from its authenticated reference site')
+                sites[reference_site] = 'quantize_act'
         if sites:
             selected['device_source_sites'] = sites
         if math := context['authored_host_math']:
