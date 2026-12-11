@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from merlin.contracts import isa
+from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
 from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
 from merlin.runtime.host_phase import HostProfile
@@ -22,6 +23,7 @@ from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
+from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
@@ -32,7 +34,7 @@ from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import QConv2DOp, QuantizeActOp
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
-from . import authored_quantize, vpu_image
+from . import authored_quantize, exact_float_application, exact_float_device, vpu_image
 
 
 def _native_object_flags(triple, ops):
@@ -330,6 +332,8 @@ static inline int atlas_readout_admitted(uint16_t result, uint16_t bias) {{
         access.extend(f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}" for p in outputs)
         parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
         if standalone:
+            if key[0] == "cast":
+                parts.append(_cast_launch(index, inputs[0], *outputs))
             continue
         output, = outputs
         panels, seeded, _, _ = key
@@ -503,6 +507,80 @@ def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry, *, operan
     operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
     return _vpu(geometry, index, ports, shape, width, operand_maps, entry), [index] * launches, dma_bytes
+
+
+def _cast_launch(index, source, result, status):
+    """Stage and read a leaf at the authored application's normal tile ABI."""
+    return f"""
+static int atlas_cast_{index}(atlas_authored_context *ctx, const uint8_t *input, uint8_t *output,
+                              size_t input_bytes, size_t output_bytes) {{
+  static const uint8_t zeros[2048] = {{0}};
+  uint32_t status_word;
+  const size_t pad = {source['bytes']}u - input_bytes;
+  if (ctx->io.write(ctx->io.context, {source['address']}u, input, input_bytes)) return -2;
+  if (pad && ctx->io.write(ctx->io.context, {source['address']}u + input_bytes, zeros, pad)) return -2;
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 3u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+  if (ctx->io.read(ctx->io.context, {status['address']}u, (uint8_t *)&status_word, sizeof status_word)) return -2;
+  if (status_word) return -1;
+  return ctx->io.read(ctx->io.context, {result['address']}u, output, output_bytes) ? -2 : 0;
+}}
+"""
+
+
+def _cast_phase(geometry, binaries, row, shape, out, tiles, entry):
+    """Publish through the same bounded exact-float schedule and leaf proofs."""
+    input_dtype, output_dtype, policy = row.cast
+    # The matcher has already proved identical dense logical maps. Flattening
+    # permits one image per slice length, independent of the original rank.
+    shape = (prod(shape),)
+    arg = SemanticNode("x", "input", (), TensorType(shape, input_dtype, "raw-bit-pattern"), effect="input")
+    cast = SemanticNode("y", row.name, ("x",), TensorType(shape, output_dtype, "raw-bit-pattern"),
+                        (("numeric_semantics", policy),), index_maps=pointwise_identity_maps(1, 1))
+    request = KernelRequest((arg, cast), ("y",), ("external",), (("x", "external"),), TARGET_IDENTITY,
+                            lowering_policy="diagnostic")
+    schedule = exact_float_application.prepare_plan(request, io_memory_base=geometry.input_base)
+    indices, dma = [], []
+    for body in schedule.bodies:
+        plan = exact_float_device.prepare_plan(body, io_memory_base=geometry.input_base)
+        key = "cast", row.name, plan.count
+        if key not in tiles:
+            index = len(tiles)
+            folder = out / f"cast-{index}"
+            exact_float_device.compile_source(None, body, target_source=data_root(), destination=folder,
+                                              limits=None, io_memory_base=geometry.input_base, binaries=binaries)
+            ports = ([dict(address=plan.input_addresses[0], bytes=plan.input_bytes)],
+                     (dict(address=plan.output_address, bytes=plan.output_bytes),
+                      dict(address=plan.status_address, bytes=32)))
+            tiles[key] = index, (folder / "program.bin").read_bytes(), ports, True, None
+        indices.append(tiles[key][0])
+        dma.append((plan.input_bytes * (1 + plan.requires_preflight), plan.output_bytes + 32))
+    launches = [indices[call["body_index"]] for call in schedule.launches]
+    loops = []
+    for body_index in range(len(schedule.bodies)):
+        # A uniform schedule uses at most one full body and one shorter tail.
+        calls = [call for call in schedule.launches if call["body_index"] == body_index]
+        call = calls[0]
+        in_bytes, out_bytes = call["input_bytes"], call["output_bytes"]
+        loops.append(f"""
+  for (size_t slice = 0; slice < {len(calls)}u; ++slice) {{
+    int status = atlas_cast_{indices[body_index]}(context,
+        input + {call['input_offset_bytes']}u + slice * {in_bytes}u,
+        output + {call['output_offset_bytes']}u + slice * {out_bytes}u, {in_bytes}u, {out_bytes}u);
+    if (status) return status;
+  }}""")
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  const uint8_t *input = inputs[0];
+  uint8_t *output = outputs[0];
+{''.join(loops)}
+  return 0;
+}}
+"""
+    traffic = [dma[call["body_index"]] for call in schedule.launches]
+    return source, launches, tuple(map(sum, zip(*traffic)))
 
 
 def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype):
@@ -850,6 +928,19 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
                                 dma_bytes_per_invocation=finite, dma_max_bytes_per_invocation=finite + extra,
                                 quantizer_launches=quantizer_launches, source_sites=[source_site.data],
                                 reference_sites=[reference_site])
+            entries.append((entry, None))
+        elif step.target == "device" and row is not None and row.cast:
+            op, = ops
+            match = vpu_match(op)
+            if match is None or match[0] != row or reads != list(op.inputs) or writes != list(op.results):
+                raise ValueError("authored cast differs from the placed typed source")
+            source, launches, (load_bytes, store_bytes) = _cast_phase(
+                geometry, binaries, row, op.results[0].type.get_shape(), out.parent / "oot", tiles, entry)
+            sources.append(source)
+            calls[index].update(family=row.name, launches_per_invocation=len(launches),
+                                dma_bytes_per_invocation=load_bytes + store_bytes,
+                                dma_load_bytes_per_invocation=load_bytes, dma_store_bytes_per_invocation=store_bytes,
+                                source_sites=[site.data for site in op.attributes["prov.original_sites"]])
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":

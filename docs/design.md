@@ -27,6 +27,8 @@ Authored softmax, LayerNorm, and single-site RMSNorm require the captured chip B
 
 Atlas supplies the region plan today through a priority order and a selected fusion list. That grouping is temporary. Its replacement is declared implementation families with Merlin selecting the cover.
 
+Authored FP32-to-BF16 uses the imported ATen cast with a parallel identity map, one typed `arith.truncf`, and a fresh result. The exact-float publisher bounds and checks each slice with the same native emitter used for standalone exact-float requests. Atlas uses unsigned word arithmetic for round-to-nearest-even and canonicalizes FP32 NaNs to C10's `0x7fc0`. Merlin keeps slice results in its application workspace until the full invocation succeeds.
+
 ## Numerics
 
 Authored activation quantize places BF16 inputs with `ref` arithmetic and `uint8` codes on Atlas for static tensor and dynamic head scales. A dynamic launch carries at most 256 whole heads and must pass the functional instruction proof (1,000,000 instructions by default). A head that cannot fit one launch and dynamic tensor scales use the host packer. The DMA declaration counts both BF16 sweeps for a multi-tile head and publishes the additional read cost for each exceptional head.
