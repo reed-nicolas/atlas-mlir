@@ -737,14 +737,26 @@ def _device_quantize_phase(design, geometry, binaries, op, out, tiles, entry, wr
     batches = plan.batches()
     outputs = [writes.index(result) for result in op.results]
     helpers, launches, dispatches = {}, [], []
-    start = 0
-    for batch in batches:
-        key = ("quantizer", batch)
+
+    def materialize(image_plan):
+        key = ("quantizer", image_plan)
         if key not in tiles:
             index = len(tiles)
-            image, ports = authored_quantize.compile_image(batch, design, geometry, binaries, out / f"quantizer-{index}")
+            image, ports = authored_quantize.compile_image(image_plan, design, geometry, binaries,
+                                                           out / f"quantizer-{index}")
             tiles[key] = index, image, ports, True, None
-        index, _, _, _, _ = tiles[key]
+        return tiles[key][0]
+
+    if not batches:
+        partial, pack = plan.split()
+        first, second = materialize(partial), materialize(pack)
+        source = authored_quantize.split_source(partial, pack, (first, second), entry, outputs)
+        return source, ([dict(image=first, groups=1, **partial.traffic())] * (2 * pack.groups)
+                        + [dict(image=second, groups=pack.groups, **pack.traffic())])
+
+    start = 0
+    for batch in batches:
+        index = materialize(batch)
         helper = f"{entry}_batch_{index}"
         helpers[helper] = authored_quantize.source(batch, index, helper, outputs)
         dispatches.append((helper, start))

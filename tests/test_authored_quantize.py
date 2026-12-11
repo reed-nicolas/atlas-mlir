@@ -209,3 +209,24 @@ def test_dynamic_capacity_estimate_bounds_emitted_program(target, tmp_path, widt
     compile_image(plan, *target, out)
     proof = json.loads((out / "instruction_bound.json").read_text())
     assert proof["admitted"] and proof["instruction_bound"] <= 512 + capacity * per_group
+
+
+def test_split_head_proof_requires_both_images(target, monkeypatch):
+    design, geometry, binaries = target
+    plan = QuantizerImage(12 * 65536, None, geometry.input_base, 12, "last2")
+    assert not plan.batches()
+    partial, pack = plan.split()
+    assert partial.elements == 32768 and pack.elements == plan.elements
+    assert placement_proof(design, {"design_sha256": design.sha256})(plan)
+
+    calls = []
+
+    def reject_pack(image, *args):
+        calls.append(image.phase)
+        if image.phase == "pack":
+            raise ValueError("quantizer exceeds its functional instruction budget")
+        return compile_image(image, *args)
+
+    monkeypatch.setattr(authored_quantize, "compile_image", reject_pack)
+    assert not placement_proof(design, {"design_sha256": design.sha256})(plan)
+    assert calls == ["maximum", "pack"]
