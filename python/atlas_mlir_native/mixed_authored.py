@@ -5,12 +5,13 @@ from math import prod
 
 from xdsl.dialects.arith import ConstantOp
 from xdsl.dialects.builtin import FloatAttr, TensorType, bf16
+from xdsl.dialects.tensor import SplatOp
 from xdsl.ir import Block, BlockArgument
 from xdsl.ir.affine import AffineExpr, AffineMap
 
 from .authored_quantize import plan_for
 from .families import (
-    DEVICE_OPS, VPU_SOURCES, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -69,7 +70,21 @@ def _stage(op, body, site, shape, operand_maps):
             and all(it.data.value == "parallel" for it in op.iterator_types))
 
 
-def _match(op, row, site):
+def _literal_splat(value, result, site, literal):
+    splat = value.owner
+    if (not isinstance(splat, SplatOp) or value.type != result or splat.dynamicSizes
+            or not value.has_one_use() or splat.attributes.get("prov.original_sites") != site):
+        return False
+    scalar = splat.input
+    constant = scalar.owner
+    return (isinstance(constant, ConstantOp) and scalar.type == bf16 and scalar.has_one_use()
+            and constant.attributes.get("prov.original_sites") == site
+            and isinstance(constant.value, FloatAttr)
+            and constant.value.type == bf16 and literal["dtype"] == "bf16" and type(literal["bits"]) is int
+            and literal["bits"] == bf16_literal_word(constant.value.value.data))
+
+
+def _match(op, row, site, literal):
     if not row.lowered or row.literals and _literals(op) != dict(row.literals):
         return None
     chain = [op]
@@ -96,6 +111,13 @@ def _match(op, row, site):
         return None
     if row.arithmetic_sha256 and any(not _unary_body(generic) for generic in chain):
         return None
+    if literal is not None:
+        position = literal["operand"]
+        if (not row.standalone_broadcast or type(position) is not int or position not in (0, 1)
+                or inputs[1 - position].type != result
+                or not _literal_splat(inputs[position], result, site, literal)):
+            return None
+        inputs = (inputs[1 - position],)
     if row.literals and chain[0].body.block.last_op.prev_op.name == "math.powf":
         compute = chain[0].body.block.last_op.prev_op
         base, exponent = compute.operands
@@ -113,13 +135,13 @@ def _match(op, row, site):
     return row, chain
 
 
-def vpu_match(op):
+def vpu_match(op, literal=None):
     """(row, chain) for a standalone BF16 element-wise source op ending at OP, or None."""
     site = op.attributes.get("prov.original_sites")
     if op.name != "linalg.generic" or site is None or len(site) != 1:
         return None
     for row in source_families(_at(op, "prov.aten")):
-        if (match := _match(op, row, site)) is not None:
+        if (match := _match(op, row, site, literal)) is not None:
             return match
     return None
 
@@ -225,6 +247,13 @@ def staged_match(op, precision, literals, source_sites):
 class TypedSource(LinalgSource):
     dialects = (Atlas,)
     device_operations = (*DEVICE_OPS, *VPU_SOURCES)
+    vpu_literals = {}
+
+    def vpu_literal(self, op):
+        sites = op.attributes.get("prov.original_sites", ())
+        if self.vpu_literals and len(sites) == 1:
+            site, = sites
+            return self.vpu_literals.get(site.data)
 
     def target(self, op, implementation):
         row = family(implementation)
@@ -239,19 +268,24 @@ class TypedSource(LinalgSource):
         return super().target(op, implementation)
 
     def covers(self, op):
-        match = vpu_match(op)
+        literal = self.vpu_literal(op)
+        match = vpu_match(op, literal)
         if match is None:
             return ()
         chain = match[1]
-        return (*chain[:-1], *(generic.outputs[0].owner for generic in chain))
+        covered = (*chain[:-1], *(generic.outputs[0].owner for generic in chain))
+        if literal is not None:
+            splat = chain[0].inputs[literal["operand"]].owner
+            covered += (splat.input.owner, splat)
+        return covered
 
     def implementation(self, op, decls):
         if family(op.name) is not None:
             return op.name
         if op.name.startswith("atlas."):
             raise ValueError(f"unsupported authored mixed operation {op.name}")
-        if (row := vpu_row(op)) is not None:
-            return vpu_implementation(row)
+        if (match := vpu_match(op, self.vpu_literal(op))) is not None:
+            return vpu_implementation(match[0])
         return super().implementation(op, decls)
 
 
@@ -262,6 +296,7 @@ class AuthoredSource(TypedSource):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
+        self.vpu_literals = receipt["atlas"].get("vpu_literals", {})
         self.staged = {}
         super().__init__(path, arguments=arguments, values=values)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
