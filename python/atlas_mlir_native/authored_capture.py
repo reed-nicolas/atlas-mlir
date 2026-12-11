@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 from math import copysign, prod
+from operator import getitem
 from pathlib import Path
 import tempfile
 import tomllib
@@ -26,6 +27,7 @@ from atlas_m2m_adapter import atlas_fp8_adapter
 from .export_loader import ExportBundle, load_export
 from .mixed import digest
 from .model_import import decompositions
+from .reference_eval.export_io import quantizer_sites
 from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
     MEAN_TARGETS,
@@ -212,6 +214,22 @@ def _host_orders(module):
     return orders
 
 
+def _quantizer_reference_sites(saved, archive):
+    sites = quantizer_sites(archive)
+    bound = {}
+    for node in saved.graph.nodes:
+        if node.op != "call_function" or str(node.target) != "atlas.quantize_act.default":
+            continue
+        results = {user.args[1]: user.name for user in node.users if user.target is getitem}
+        if (len(node.users) != 2 or results.keys() != {0, 1}
+                or (site := sites.pop((results[0], results[1]), None)) is None):
+            raise ValueError("captured quantizer differs from its serialized result binding")
+        bound[node.name] = site
+    if sites:
+        raise ValueError("serialized quantizer is missing from the captured graph")
+    return bound
+
+
 def capture_authored(source, output):
     """Publish the typed capture and its source binding together in a fresh directory."""
     from m2m.capture import capture
@@ -227,6 +245,7 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    receipt["atlas"]["quantizer_reference_sites"] = _quantizer_reference_sites(saved, source.graph_path)
     calls = receipt["atlas"]["calls"]
     native_sites = {call["node_id"] for call in calls}
     source_results = sorted({(value["node_id"], value["result_index"])
