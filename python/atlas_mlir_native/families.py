@@ -30,6 +30,7 @@ class Family:
     declared: tuple = ()
     arithmetic_sha256: str = ""
     literals: tuple = ()
+    standalone_device_producers: tuple = ()
     plan: str = ""
     axes: str = ""
     layout: str = ""
@@ -285,17 +286,17 @@ FAMILIES = (
            lowered=(("arith.constant", "math.powf", "linalg.yield"),),
            arithmetic_sha256="7badbc5277c26e3ef3329c52dbfcfd35000ef98bdeb69ceba98a3da7b3873db4"),
     Family("silu", source="aten.silu.default", sequence=(*SIGMOID_STEPS, ("y", "mul", ("x", "s"))),
-           lowered=SIGMOID_LOWERED,
+           lowered=SIGMOID_LOWERED, standalone_device_producers=("qlinear",),
            arithmetic_sha256="0243686f28718512cfe22cf01367ce36a4a3f80b81cd339be29467e9b4e98e9d"),
     Family("gelu_tanh", source="aten.gelu.default", kwargs=(("approximate", "tanh", "none"),),
-           sequence=GELU_STEPS,
+           sequence=GELU_STEPS, standalone_device_producers=("qlinear",),
            lowered=(("arith.extf", "linalg.yield"),
                     ("arith.constant",) * 4 + ("arith.mulf",) * 3
                     + ("arith.addf", "arith.mulf", "math.tanh", "arith.addf", "arith.mulf", "arith.mulf", "linalg.yield"),
                     ("arith.truncf", "linalg.yield")),
            arithmetic_sha256="ca2fe59039497b5dc9230127bf78bda35ece32e0a03a54c1753aee599973db07"),
     Family("gelu_none", source="aten.gelu.default", kwargs=(("approximate", "none", "none"),),
-           sequence=GELU_STEPS,
+           sequence=GELU_STEPS, standalone_device_producers=("qlinear",),
            lowered=(("arith.extf", "linalg.yield"),
                     ("arith.constant",) * 3 + ("arith.mulf", "math.erf", "arith.addf",
                                               "arith.mulf", "arith.mulf", "linalg.yield"),

@@ -88,7 +88,8 @@ def _match(op, row, site):
             return None
     for value in inputs:
         producer = family(getattr(value.owner, "name", None))
-        if ((producer is not None and producer.placement == "device")
+        if ((producer is not None and producer.placement == "device"
+             and producer.name not in row.standalone_device_producers)
                 or getattr(value.owner, "attributes", {}).get("prov.original_sites") == site):
             return None
     return row, chain
