@@ -1,5 +1,5 @@
 """Exact float routes using counted tile and lane loops in common virtual IR."""
-from .scalar_ssa import ScalarBuilder
+from .scalar_ssa import ScalarBuilder, round_f32_to_bf16
 
 S='!atlas.virtual_state'
 T='!atlas.virtual_bf16'
@@ -314,8 +314,7 @@ def signed_integer_to_f32(builder, low, high):
 
 def narrow_bf16(builder, word, *, canonical_nan):
     op, c = builder.binary, builder.constant
-    odd = op("and", op("shr", word, c(16)), c(1))
-    rounded = op("shr", op("add", word, op("add", odd, c(0x7fff))), c(16))
+    rounded = round_f32_to_bf16(builder, word)
     if canonical_nan:
         magnitude = op("and", word, c(0x7fffffff))
         nan = builder.compare("ult", c(0x7f800000), magnitude)
