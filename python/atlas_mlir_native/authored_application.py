@@ -1,4 +1,4 @@
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from dataclasses import asdict
 from hashlib import sha256
 from itertools import count
@@ -171,9 +171,11 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, r
     return (inputs, outputs[0] if count == 1 else outputs), residency
 
 
-def _row_tiles(tiles, panels, readout, masks, count):
+def _row_tiles(tiles, panels, readout, masks, count, *, layout_optional=False):
     """Prove one image per side mask computing `count` consecutive independent
-    output tiles of one column slice, or return None if the gate refuses one."""
+    output tiles of one column slice, or return None if the gate refuses one.
+    A layout-optional batch exceeds the boundary window, so a linked DDR layout
+    overflow may refuse it in favor of a smaller one."""
     from .model_executor import _compile
 
     selection = tiles.selection
@@ -196,12 +198,31 @@ def _row_tiles(tiles, panels, readout, masks, count):
         return run
 
     keys = {mask: ((panels, False, readout, mask, 1, count), build(mask)) for mask in masks}
+    if any(key in tiles.layout_refusals for key, _ in keys.values()):
+        return None
     try:
         for key, run in keys.values():
             selection._prove(key, run)
     except (ValueError, subprocess.CalledProcessError):
         return None
+    if layout_optional:
+        tiles.layout_streams.update(key for key, _ in keys.values())
     return keys
+
+
+def _search_counts(low, high, limit, admit):
+    """Bisect an inclusive interval, then extend it only when its upper bound passes."""
+    top = high
+    while True:
+        while low <= high:
+            count = (low + high) // 2
+            if admit(count):
+                low = count + 1
+            else:
+                high = count - 1
+        if low <= top or top >= limit:
+            return low - 1
+        top = high = min(max(2 * top, low), limit)
 
 
 def _row_batches(tiles, k, *, bias, masks, row_tiles):
@@ -228,30 +249,31 @@ def _row_batches(tiles, k, *, bias, masks, row_tiles):
     window = geometry.input_slots * geometry.result_bytes - side
     high = max(1, min(row_tiles, geometry.output_slots, window // (panels * geometry.register_bytes) - 1))
     limit = high if tiles.selection.onchip else row_tiles
-    admitted, low, top = {}, 1, high
+    admitted = {}
     if whole:
-        if (keys := _row_tiles(tiles, panels, readout, masks, 1)) is None:
+        if (keys := _row_tiles(tiles, panels, readout, masks, 1, layout_optional=True)) is None:
             return None
         admitted[1] = keys
-    while True:
-        while low < high:
-            count = (low + high + 1) // 2
-            if (keys := _row_tiles(tiles, panels, readout, masks, count)) is None:
-                high = count - 1
-            else:
-                admitted[count], low = keys, count
-        if low < top or top >= limit:
-            break
-        # Every count through the window bound was admitted: double past it.
-        top = high = min(2 * low, limit)
+
+    def admit(count):
+        if (keys := _row_tiles(tiles, panels, readout, masks, count, layout_optional=whole or count > high)) is None:
+            return False
+        admitted[count] = keys
+        return True
+
+    low = _search_counts(2, high, limit, admit)
     if low < 2 and not whole:
         return None
     tail = row_tiles % low
     if tail > 1 and tail not in admitted:
-        if (keys := _row_tiles(tiles, panels, readout, masks, tail)) is None:
+        if (keys := _row_tiles(tiles, panels, readout, masks, tail, layout_optional=whole or tail > high)) is None:
             return None
         admitted[tail] = keys
     return low, admitted
+
+
+# Layout refusals from every planner share one set; each planner reads only its own key type.
+_ColumnKey = namedtuple("_ColumnKey", "panels seeded readout sides count rows")
 
 
 def _column_image(tiles, panels, readout, mask, count, rows):
@@ -274,7 +296,7 @@ def _column_image(tiles, panels, readout, mask, count, rows):
         ports, residency = _tile_ports(abi, geometry, panels, False, readout, mask, count, rows, stream_sides=True)
         return raw, ports, False, residency, root
 
-    return (panels, False, readout, mask, count, rows), build
+    return _ColumnKey(panels, False, readout, mask, count, rows), build
 
 
 def _column_streams(tiles, k, *, bias, col_tiles, row_sizes):
@@ -295,10 +317,10 @@ def _column_streams(tiles, k, *, bias, col_tiles, row_sizes):
     readout = "bias" if bias else "scale"
     mask = 1 + 2 * bias
     limit = col_tiles
-    for p, seeded, kind, sides, size, rows in tiles.layout_refusals:
-        if (p, seeded, kind, sides) == (panels, False, readout, mask) and rows in row_sizes:
+    for key in tiles.layout_refusals:
+        if isinstance(key, _ColumnKey) and key[:4] == (panels, False, readout, mask) and key.rows in row_sizes:
             # Halve a refused group so repeated layout retries shrink geometrically.
-            limit = min(limit, size // 2)
+            limit = min(limit, key.count // 2)
 
     def plan(count):
         admitted = {}
@@ -1565,24 +1587,28 @@ def _device_quantize_phase(tiles, op, entry, writes):
 
 def _attention_groups(tiles, panels, tiles_per_scale, score_scale):
     readout = QK_SCALE.name if score_scale else "scale"
+    geometry = tiles.selection.geometry
+    window = min(geometry.output_slots, (geometry.input_slots * geometry.result_bytes - geometry.tile_n * 2)
+                 // (2 * panels * geometry.register_bytes))
+    best, high = None, min(tiles_per_scale, window)
+    limit = high if tiles.selection.onchip else tiles_per_scale
 
     def plan(count):
         sizes = [count] * (tiles_per_scale // count) + [tiles_per_scale % count] * bool(tiles_per_scale % count)
         images = {(size, int(not position)): _tile_image(tiles, panels, False, readout, int(not position), size)
                   for position, size in enumerate(sizes)}
-        admitted = all(tiles.admits(*image) for (size, _), image in images.items() if size > 1)
+        admitted = all(tiles.admits(*image, layout_optional=size > high)
+                       for (size, _), image in images.items() if size > 1)
         return (sizes, images) if admitted else None
 
-    geometry = tiles.selection.geometry
-    window = min(geometry.output_slots, (geometry.input_slots * geometry.result_bytes - geometry.tile_n * 2)
-                 // (2 * panels * geometry.register_bytes))
-    best, low, high = None, 2, min(tiles_per_scale, window)
-    while low <= high:
-        middle = (low + high) // 2
-        if candidate := plan(middle):
-            best, low = candidate, middle + 1
-        else:
-            high = middle - 1
+    def admit(count):
+        nonlocal best
+        if candidate := plan(count):
+            best = candidate
+            return True
+        return False
+
+    _search_counts(2, high, limit, admit)
     if best is None:
         return None
     sizes, images = best

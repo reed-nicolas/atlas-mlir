@@ -53,7 +53,8 @@ class ImageSelection:
             active = {op: keys for op, keys in self.optional.items() if op not in self.excluded}
             optional_keys = {key for keys in active.values() for key in keys}
         else:
-            optional_keys = tiles.layout_streams
+            # A packed row batch places its layout-optional image with resident weights.
+            optional_keys = tiles.layout_streams | {(*key, "resident") for key in tiles.layout_streams}
 
         def footprint(key):
             _, image, (_, outputs), _, _ = tiles[key]
@@ -64,7 +65,7 @@ class ImageSelection:
         if largest is None:
             return False
         if not self.onchip:
-            tiles.layout_refusals.add(largest)
+            tiles.layout_refusals.add(largest[:-1] if largest[-1] == "resident" else largest)
         elif largest in self.streams:
             self._refusals[largest] = "streamed tiles exceed the on-chip window"
         else:
@@ -159,6 +160,8 @@ class ImageTiles(dict):
 
     def admits(self, key, build, *, layout_optional=False):
         """Prove an optional image whose caller keeps a smaller proved schedule."""
+        if key in self.layout_refusals:
+            return False
         try:
             self.selection._prove(key, build)
         except (ValueError, CalledProcessError):
