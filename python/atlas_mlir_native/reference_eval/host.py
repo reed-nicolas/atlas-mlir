@@ -34,7 +34,7 @@ _UNARY = {"aten.neg.default": "neg", "aten.abs.default": "abs",
           "aten.logical_not.default": "logical_not"}
 _MATH = {f"aten.{op}.default": name for op, name in
          (("sin", "sinf"), ("cos", "cosf"), ("exp", "expf"), ("log", "logf"),
-          ("rsqrt", "rsqrtf"), ("sqrt", "sqrtf"), ("tanh", "tanhf"), ("erf", "erff"))}
+          ("rsqrt", "rsqrtf"), ("sqrt", "sqrtf"), ("tanh", "tanhf"), ("erf", "erff"), ("exp2", "exp2f"))}
 _REDUCTIONS = {"aten.sum.default", "aten.sum.dim_IntList", "aten.mean.default",
                "aten.mean.dim", "aten.amax.default", "aten.amin.default"}
 _COMPOSITES = {"aten.softmax.int", "aten._softmax.default", "aten.silu.default", "aten.sigmoid.default",
@@ -274,7 +274,7 @@ def _ordered(rules, target):
     return order
 
 
-def _host_math(function, raw, rules):
+def _host_math(function, raw, rules, *, prefix=()):
     config = (rules or {}).get("host_math")
     if not isinstance(config, Mapping) or not {"binding_path", "build_dir"} <= config.keys():
         raise ValueError(f"{function} requires the merlin.runtime.host_math binding_path/build_dir and shared policy")
@@ -304,7 +304,7 @@ def _host_math(function, raw, rules):
     raw = np.asarray(raw, dtype=np.uint32)
     result = np.empty(raw.shape, np.uint32)
     for index in np.ndindex(result.shape):
-        result[index] = engine.call_bits(function, int(raw[index]))
+        result[index] = engine.call_bits(function, *prefix, int(raw[index]))
     return result.view(np.float32)
 
 
@@ -312,6 +312,10 @@ def _unary_math(function, value, rules):
     value = _tensor(value)
     if value.dtype not in {"f32", "bf16"}:
         raise ValueError("host transcendental requires F32 or BF16 input")
+    if function == "exp2f":
+        # Correctly rounded pow(2, x) is exp2(x); use the admitted binary ABI.
+        return _pack(_host_math("powf", _numbers(value).view(np.uint32), rules,
+                               prefix=(0x40000000,)), value.dtype)
     return _pack(_host_math(function, _numbers(value).view(np.uint32), rules), value.dtype)
 
 

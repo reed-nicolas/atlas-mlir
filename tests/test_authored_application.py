@@ -608,3 +608,25 @@ def test_row_batches_run_a_split_reduction_whole_only_in_ddr(monkeypatch):
     assert authored_application._row_batches(tiles, 65 * 32, bias=False, masks=(1,), row_tiles=1)[0] == 1
     monkeypatch.setattr(authored_application, "_row_tiles", lambda *args: None)
     assert authored_application._row_batches(tiles, 65 * 32, bias=False, masks=(1,), row_tiles=1) is None
+
+
+def test_host_exp2_uses_qualified_powf(tmp_path):
+    from atlas_mlir_native.authored_host import static_host_ir
+
+    source = tmp_path / 'source.mlir'
+    source.write_text('''module {
+      func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+        %out = tensor.empty() : tensor<4xf32>
+        %y = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>,
+          affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]}
+          ins(%x: tensor<4xf32>) outs(%out: tensor<4xf32>) {
+          ^bb0(%a: f32, %b: f32):
+            %r = math.exp2 %a : f32
+            linalg.yield %r : f32
+          } -> tensor<4xf32>
+        return %y : tensor<4xf32>
+      }}''')
+    buffered, _ = static_host_ir(source)
+    text = buffered.read_text()
+    assert 'math.exp2' not in text
+    assert 'math.powf' in text

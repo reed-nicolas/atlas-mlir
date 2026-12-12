@@ -9,6 +9,9 @@ from merlin.runtime.abi import signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, outline_host, place_host_temporaries
 from xdsl.dialects.func import FuncOp
+from xdsl.dialects.arith import ConstantOp
+from xdsl.dialects.builtin import FloatAttr, f32
+from xdsl.dialects.math import Exp2Op, PowFOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp
 from xdsl.dialects.memref import CopyOp, MemRef
 from xdsl.rewriter import Rewriter
@@ -29,6 +32,11 @@ def static_host_ir(ir):
     function, = (op for op in mod.body.block.ops if isinstance(op, FuncOp) and op.body.blocks)
     temporary_bytes = place_host_temporaries(function)
     for op in list(mod.walk()):
+        if isinstance(op, Exp2Op) and op.result.type == f32:
+            # The qualified supplier has correctly rounded powf: 2**x has
+            # exactly the exp2 result, including underflow and special values.
+            two = ConstantOp(FloatAttr(2.0, f32))
+            Rewriter.replace_op(op, [two, PowFOp(two, op.operands[0])])
         if isinstance(op, CopyOp):
             Rewriter.replace_op(op, LinalgCopyOp([op.source], [op.destination], res=[]))
     header, body = module_to_text(mod).split("\n", 1)
