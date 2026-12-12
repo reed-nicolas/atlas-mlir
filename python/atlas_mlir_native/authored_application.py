@@ -1551,7 +1551,8 @@ def _packed_parameters(mixed, selection):
     adapter = mixed.adapter
     consumers = defaultdict(list)
     for region, step in zip(mixed.manifest["regions"], mixed.graph.steps, strict=True):
-        slots = set(step.inputs).intersection(adapter.constants)
+        storage = [mixed.graph.storage(slot) for slot in step.inputs]
+        slots = set(storage).intersection(adapter.constants)
         if not slots:
             continue
         keys = region["operations"]
@@ -1559,7 +1560,7 @@ def _packed_parameters(mixed, selection):
         operation = adapter.nodes[keys[0]] if (step.target == "device" and row is not None
                                                 and row.name in ("qlinear", "qconv2d")) else None
         for slot in slots:
-            eligible = (operation is not None and step.inputs.count(slot) == 1
+            eligible = (operation is not None and storage.count(slot) == 1 and slot in step.inputs
                         and adapter.slots[slot] is operation.rhs_codes)
             consumers[slot].append(operation if eligible else None)
     packed = set()
