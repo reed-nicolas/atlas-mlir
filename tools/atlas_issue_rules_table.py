@@ -94,7 +94,7 @@ def derive(texts) -> dict:
         overwrite = max(feed + c * skew + hold + 1 - (a + s + c) for c in range(R))
         # in-flight matmuls: each spans [0, out+R) and the source port admits one per R cycles
         capacity = math.ceil((out + R) / R)
-        t["kMxuTiming"].append(((out + 1, a + s + R), feed, a + R - 1, capacity, overwrite,
+        t["kMxuTiming"].append(((out + 1, a + s + R), feed, a + R, capacity, overwrite,
                                 ((a, a + R - 1), (a + s, a + s + R - 1), (a + s, a + s + R - 1), (a, a + R - 1))))
         # the rule orders a weight push before a matmul (RAW per column) or another push (WeightWrite held R cycles)
         raw_w.append(max(max(a + s + c + 1 - (feed + c * skew) for c in range(R)), R))
@@ -103,7 +103,7 @@ def derive(texts) -> dict:
         # from out, a second push takes AccLoadPath from a+s
         raw_acc.append(max(s + 1, a + s + R - out, R))
     t["kMxuSourceReadAge"], t["kMxuPushResultAge"], t["kMxuPopResultAge"] = a, a + s, a + s
-    t["kMxu1WeightUseAfterPush"], t["kMxu1AccumulatorUseAfterPush"] = raw_w[1], raw_acc[1]
+    t["kMxu1WeightUseAfterPush"], t["kMxu1AccumulatorUseAfterPush"] = raw_w[1], max(raw_acc[1], a + s + R)
     # VPU (VpuConfig::default)
     V = {n: field(vpu, "pub fn default(rows: u32)", n, R)
          for n in ("sram_latency", "lane_latency", "row_sum_latency", "unpack_latency")}
