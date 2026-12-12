@@ -80,6 +80,55 @@ def test_no_pattern_or_opaque_fallback_for_external_call(calculation, tmp_path):
     assert not out.exists()
 
 
+def test_dense_manifest_reloads_after_merlin_gains_affine_views(tmp_path, monkeypatch):
+    from merlin.runtime import dense_views
+
+    from atlas_mlir_native import mixed
+    from atlas_mlir_native.mixed_authored import AuthoredSource
+
+    class Source(AuthoredSource):
+        device_operations = ("func.call",)
+
+        def implementation(self, op, decls):
+            return op.name if op.name in self.device_operations else None
+
+    source = tmp_path / "views.mlir"
+    source.write_text("""builtin.module {
+      func.func private @make() -> tensor<2x4xi32>
+      func.func private @read(tensor<8xi32>, tensor<1x4xi32>) -> tensor<4xi32>
+      func.func @main() -> tensor<4xi32> {
+        %base = func.call @make() : () -> tensor<2x4xi32>
+        %flat = tensor.collapse_shape %base [[0, 1]] {prov.aten = "aten.reshape.default"}
+          : tensor<2x4xi32> into tensor<8xi32>
+        %half = tensor.extract_slice %base[1, 0] [1, 4] [1, 1] {prov.aten = "aten.slice.Tensor"}
+          : tensor<2x4xi32> to tensor<1x4xi32>
+        %out = func.call @read(%flat, %half) : (tensor<8xi32>, tensor<1x4xi32>) -> tensor<4xi32>
+        func.return %out : tensor<4xi32>
+      }
+    }""")
+    # Isolate the typed placement from capture and target image preparation.
+    def typed_source(path, _output, *, build, manifest, design, view_key=None):
+        return Source(path, arguments=(), values=(), receipt={"atlas": {"calls": []}},
+                      image_selection=SimpleNamespace(onchip=False, excluded=frozenset(), optional=set()),
+                      view_key=Source.preferred_view_key() if build else view_key)
+
+    monkeypatch.setattr(mixed, "_source", typed_source)
+    design = SimpleNamespace(sha256="test")
+    output = tmp_path / "dense"
+    with monkeypatch.context() as old_merlin:
+        old_merlin.delattr(dense_views, "forward_affine_views")
+        compile_mixed(source, output, design=design)
+        old_manifest = load_mixed(source, output).manifest
+
+    assert load_mixed(source, output).manifest == old_manifest
+    assert old_manifest["dense_views"] == {"op1_0": "op0_0"}
+    assert "affine_views" not in old_manifest
+
+    upgraded = tmp_path / "affine"
+    compile_mixed(source, upgraded, design=design)
+    assert set(load_mixed(source, upgraded).manifest["affine_views"]) == {"op1_0", "op2_0"}
+
+
 def test_runtime_forwards_and_reuses_live_results(calculation, tmp_path):
     """Caller-owned state and an untouched return both survive a compiled phase."""
     _, design, _ = calculation

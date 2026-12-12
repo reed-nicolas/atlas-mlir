@@ -32,7 +32,7 @@ def partition(commands, returns):
     return assemble_regions(commands, returns)
 
 
-def _source(source, output, *, build, manifest, design=None):
+def _source(source, output, *, build, manifest, design=None, view_key=None):
     if manifest["format"] in {"linalg", "bundle", "authored_bundle"}:
         from .mixed_linalg import LinalgSource, lower
         authored = manifest["format"] == "authored_bundle"
@@ -87,18 +87,29 @@ def _source(source, output, *, build, manifest, design=None):
                 raise ValueError("selected design differs from linked authored placement")
             selection = ImageSelection(design, bin_dir(), onchip=manifest.get("onchip", False),
                                        target_memory=manifest.get("target_memory"))
+            if build:
+                view_key = AuthoredSource.preferred_view_key()
             return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
-                                  image_selection=selection)
+                                  image_selection=selection, view_key=view_key)
         return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)
 
 
-def _describe(adapter):
+def _describe(adapter, *, view_key=None):
     commands = adapter.commands
-    regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings))
-    return {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
-            "regions": regions, "returns": adapter.returns}
+    aliases = {}
+    forward = getattr(adapter, f"forward_{view_key}", None)
+    if forward is not None:
+        commands, aliases = forward()
+    edges = {"aliases": aliases} if aliases else {}
+    regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings), **edges)
+    description = {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
+                   "regions": regions, "returns": adapter.returns}
+    if forward is not None:
+        # An empty map still identifies the proof used during on-chip layout selection.
+        description[view_key] = aliases
+    return description
 
 
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None, program=None,
@@ -146,7 +157,7 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
         source_file = source if linalg else bundle_path if bundle else source / "model.pt2"
         manifest["source_sha256"] = digest(source_file)
         manifest["mlir_sha256"] = adapter.mlir_sha256
-        manifest.update(_describe(adapter))
+        manifest.update(_describe(adapter, view_key=getattr(adapter, "view_key", None)))
         path = stage / "program.json"
         path.write_text(json.dumps(manifest, indent=1) + "\n")
         mixed = MixedProgram(adapter, manifest, digest(path)) if authored else None
@@ -161,8 +172,10 @@ class MixedProgram:
         self.source_mlir_sha256 = adapter.mlir_sha256
         self.manifest = manifest
         self.program_sha256 = program_sha
+        aliases = manifest.get("affine_views", manifest.get("dense_views"))
+        edges = {"aliases": aliases} if aliases else {}
         self.graph = link_regions(manifest["regions"], manifest["returns"], adapter.bind,
-                                  inputs=(*manifest["inputs"], *manifest["bindings"]))
+                                  inputs=(*manifest["inputs"], *manifest["bindings"]), **edges)
 
     def run(self, inputs, executor):
         if self.manifest["design_sha256"] != executor.design.sha256:
@@ -193,8 +206,15 @@ def load_mixed(source, output, *, design=None):
                    else source / ("bundle.json" if manifest["format"] in {"bundle", "authored_bundle"} else "model.pt2"))
     if digest(source_file) != manifest["source_sha256"]:
         raise ValueError("mixed program source digest changed")
-    adapter = _source(source, output, build=False, manifest=manifest, design=design)
-    if adapter.mlir_sha256 != manifest["mlir_sha256"] or any(
-            manifest[key] != value for key, value in _describe(adapter).items()):
+    # Authenticate the placement using the proof format selected at build time.
+    view_keys = {"dense_views", "affine_views"} & manifest.keys()
+    if len(view_keys) > 1:
+        raise ValueError("mixed program carries multiple view formats")
+    view_key = next(iter(view_keys), None)
+    adapter = _source(source, output, build=False, manifest=manifest, design=design, view_key=view_key)
+    description = _describe(adapter, view_key=view_key)
+    if (adapter.mlir_sha256 != manifest["mlir_sha256"]
+            or any(manifest.get(key) != value for key, value in description.items())
+            or any(manifest[key] != description.get(key) for key in view_keys)):
         raise ValueError("mixed program differs from the linked source or SSA placement")
     return MixedProgram(adapter, manifest, digest(path))
