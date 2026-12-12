@@ -34,7 +34,7 @@ python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
 python -m pip check
 ```
 
-The extra pins Merlin, model2MLIR, and xDSL 0.72.0. Keep the Torch 2.11 exporter
+The extra pins Merlin, model2MLIR, and xDSL 0.75.0. Keep the Torch 2.11 exporter
 and the Python 3.14 numerical checker in their own environments. The standalone capture API uses
 `atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
 the native OOT tools.

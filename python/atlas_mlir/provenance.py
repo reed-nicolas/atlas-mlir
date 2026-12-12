@@ -44,7 +44,7 @@ def _requirements(extra="capture"):
 
 
 INSTALL_URLS = install_urls(_requirements())
-OOT_XDSL = "0.72.0"
+OOT_XDSL = "0.75.0"
 CAPTURE_XDSL = "0.68.0"
 OOT_EXPORTER = "eea3faeedf42bf48673a353e86424443fd7990f4"
 PINS = {

@@ -35,8 +35,8 @@ device stream and its DRAM ABI. Build, replay and contract details are in the
 
 ## Build
 
-Use MLIR and LLVM from one installation (tested with LLVM/MLIR 23.0.0git,
-`a47bddccec30255619bb8c37fa59700e661d4e66`). The build also needs CMake, Ninja
+Use MLIR and LLVM from one installation (tested with LLVM/MLIR 24.0.0git,
+`eec153d7cb0fd334d6e1f71d66bbfa3619333809`). The build also needs CMake, Ninja
 (or `-G "Unix Makefiles"` in place of `-G Ninja`), and a C/C++ compiler.
 
 ```sh
