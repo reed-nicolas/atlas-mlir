@@ -947,7 +947,8 @@ def test_ddr_publication_replans_column_streams(tmp_path, monkeypatch, columns, 
                               constants=dict(w=np.zeros((columns, 1), np.uint8), we=np.zeros((columns, 1), np.int32)),
                               nodes={"linear": linear}, intrinsics={"linear": ("atlas.qlinear",)})
     step = SimpleNamespace(target="device", inputs=reads, outputs=adapter.returns, release=())
-    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=[step]), program_sha256="test",
+    graph = SimpleNamespace(steps=[step], aliases={}, storage=lambda slot: slot)
+    mixed = SimpleNamespace(adapter=adapter, graph=graph, program_sha256="test",
                             manifest={"regions": [{"operations": ["linear"]}]})
     if with_gather:
         table_shape, result_shape = (8, 16), (1, 16)
@@ -1119,7 +1120,8 @@ def test_ddr_publication_refuses_a_vpu_stream_with_column_streams(tmp_path, monk
         intrinsics={"linear": ("atlas.qlinear",), "add": (vpu_implementation(row),)})
     steps = [SimpleNamespace(target="device", inputs=reads, outputs=("out",), release=()),
              SimpleNamespace(target="device", inputs=("lhs", "rhs"), outputs=("sum",), release=())]
-    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=steps), program_sha256="test",
+    graph = SimpleNamespace(steps=steps, aliases={}, storage=lambda slot: slot)
+    mixed = SimpleNamespace(adapter=adapter, graph=graph, program_sha256="test",
                             manifest={"regions": [{"operations": ["linear"]}, {"operations": ["add"]}]})
     if packed:
         narrow, narrow_exp = Block(arg_types=[TensorType(i8, (16, 1)), TensorType(i32, (16, 1))]).args
