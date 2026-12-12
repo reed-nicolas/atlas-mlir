@@ -1,6 +1,7 @@
 """Prove authored launch images before their operations claim device placement."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
@@ -27,6 +28,7 @@ class ImageSelection:
         else:
             self.memory = deployment_ddr({"target_memory": target_memory})[0]
         self._images = {}
+        self.bounds = {}
         self._refusals = {}
         self.optional = {}
         self.streams = set()
@@ -74,6 +76,8 @@ class ImageSelection:
                     image, ports, standalone, resident, lowered = build(Path(directory) / "image")
                     self._check_frame(image, ports)
                     device_image.prove_instruction_budget(lowered, self.binaries)
+                    proof = json.loads((lowered / "instruction_bound.json").read_text())
+                    self.bounds[key] = proof["launch_instruction_bound"]
             except (ValueError, CalledProcessError) as error:
                 self._refusals[key] = str(error)
                 raise
@@ -111,6 +115,7 @@ class ImageTiles(dict):
         self.selection = selection
         self.building = building
         self.parameter_images = {}
+        self.bounds = {}
 
     def image(self, key, build, *, parameter=None):
         placed_key = (*key, parameter) if parameter is not None else key
@@ -122,6 +127,7 @@ class ImageTiles(dict):
             else:
                 image = self.selection._images[key]
             self[placed_key] = (len(self), *image)
+            self.bounds[placed_key] = self.selection.bounds[key]
             if parameter is not None:
                 self.parameter_images[placed_key] = (key, parameter, build)
         return self[placed_key]
@@ -143,3 +149,4 @@ class ImageTiles(dict):
             if outputs != image[1][1]:
                 raise ValueError("binding a parameter changed the planned staging footprint")
             self[placed_key] = (index, *image)
+            self.bounds[placed_key] = self.selection.bounds[(*key, address)]

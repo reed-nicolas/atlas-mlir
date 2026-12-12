@@ -12,6 +12,7 @@ def prepare_c_package(source, compiled, name, *, target_source):
     from merlin.compiler.lower.c.dispatch import c_source_pair
     from merlin.compiler.schedule.launch_schedule import make_launch_schedule
     from .c_runtime import RUNTIME_SHARED_FILES
+    from .limits import functional_instruction_limit
     from .quantized_loop_c import prepare_c_package as prepare_child
     from .quantized_row_blocks import verify_publication
     from .slice_dispatch import render_slice_dispatch
@@ -29,7 +30,7 @@ def prepare_c_package(source, compiled, name, *, target_source):
         proof_path=compiled/row['path']/'restoration-instruction-bound.json'
         proof=json.loads(proof_path.read_text())
         if (proof.get('admitted') is not True or type(proof.get('instruction_bound')) is not int
-                or not 0<proof['instruction_bound']<=1000000):
+                or not 0<proof['instruction_bound']<=functional_instruction_limit()):
             raise ValueError('row-block child lacks an admitted default instruction bound')
         bounds.append(dict(index=index,path=row['path'],binary_sha256=row['binary_sha256'],
             instruction_bound=proof['instruction_bound'],bound_sha256=sha256(proof_path.read_bytes()).hexdigest()))
@@ -105,7 +106,7 @@ def prepare_c_package(source, compiled, name, *, target_source):
     record=dict(kind='already_quantized',schema='atlas.quantized_row_blocks_c_package.v1',
         execution_route='checked_counted_row_blocks',restoration_placement='device',
         launches_per_invocation=len(schedule.launches),device_launch_schedule=launch_schedule,
-        total_counted_launches=len(schedule.launches),instruction_limit_per_launch=1000000,
+        total_counted_launches=len(schedule.launches),instruction_limit_per_launch=functional_instruction_limit(),
         counted_child_instruction_bounds=bounds,max_child_instruction_bound=max(row['instruction_bound'] for row in bounds),
         native_program_paths=[row['path'] for row in manifest['segments']],
         workspace_bytes=workspace_bytes,source_workspace_bytes=1,

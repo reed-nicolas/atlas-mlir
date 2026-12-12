@@ -1,11 +1,17 @@
-"""Default functional execution budget shared by target audit tools."""
-DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT = 1_000_000
+"""Per-launch execution budget and the host poll budget derived from it."""
+DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT = 4_000_000
+# The budget saved publications were proved and batched under; replay keeps it.
+FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT = 1_000_000
+# Penguin's run bound; measured launches range from 3.3 to 92.6 cycles per instruction.
+MAX_CYCLES_PER_INSTRUCTION = 100
+# Assumed: the BUSY poll path retires at least 19 instructions, including a fence and an uncached MMIO load.
+MIN_CYCLES_PER_POLL = 10
 
 
 def functional_instruction_limit(limits=None):
     """Resolve a software execution budget, independently of physical IMEM.
 
-    Merlin owns the optional invocation setting; the target supplies the legacy
+    Merlin owns the optional invocation setting; the target supplies the
     default. A target API caller can further constrain an invocation. Every
     accepted image still requires an independently proved finite dynamic bound
     and the unchanged RTL instruction-memory capacity check.
@@ -18,3 +24,10 @@ def functional_instruction_limit(limits=None):
     if type(value) is not int or value <= 0:
         raise ValueError("functional instruction limit must be a positive integer")
     return min(value, selected)
+
+
+def host_poll_budget(instruction_bound):
+    """Polls a host waits before TIMEOUT so a launch within the proved bound always finishes first."""
+    if type(instruction_bound) is not int or instruction_bound <= 0:
+        raise ValueError("host poll budget requires a positive proved instruction bound")
+    return -(-instruction_bound * MAX_CYCLES_PER_INSTRUCTION // MIN_CYCLES_PER_POLL)

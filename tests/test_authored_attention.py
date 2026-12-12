@@ -178,6 +178,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_streamed_score_images_stay_within_the_proved_bounds():
     from merlin.contracts import load_design
 

@@ -36,3 +36,10 @@ def admitted():
             half = len(words) // 2
             return np.concatenate([keep(function, words[:half]), keep(function, words[half:])])
     return keep
+
+
+@pytest.fixture
+def frozen_instruction_cap(monkeypatch):
+    """Run a test calibrated to the legacy per-launch cap under that frozen reference."""
+    from atlas_mlir_native import limits
+    monkeypatch.setattr(limits, "DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT", limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)

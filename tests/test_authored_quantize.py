@@ -78,6 +78,7 @@ def test_large_static_quantizer_has_one_proved_launch(target, tmp_path):
 
 
 @pytest.mark.parametrize("kind,elements,reject_at", [("bf16", 12 * 1024 * 1024, 1), ("f32", 32768, 2)])
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monkeypatch, kind, elements, reject_at):
     from xdsl.dialects.builtin import StringAttr, TensorType, bf16, f32, i8, i32
     from xdsl.ir import Block
@@ -192,6 +193,7 @@ def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, width):
     (48, 12608, (2,) * 24),
     (8, 1536, (8,)),
 ])
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_dynamic_head_batches(groups, width, expected):
     plan = QuantizerImage(groups * width, None, 0, groups, "last2")
     batches = plan.batches()
@@ -215,6 +217,7 @@ def test_dynamic_capacity_estimate_bounds_emitted_program(target, tmp_path, widt
     assert proof["admitted"] and proof["instruction_bound"] <= 512 + capacity * per_group
 
 
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_split_head_proof_requires_both_images(target, monkeypatch):
     from xdsl.dialects.builtin import StringAttr, TensorType, bf16, i8, i32
     from xdsl.ir import Block
