@@ -8,13 +8,13 @@
 
 typedef struct {
   uint32_t words[32], status, retired, marker, sequence;
-  unsigned writes, starts, cache_after;
+  unsigned writes, starts, cache_after, busy;
   int cache_fails;
 } device;
 
 static uint32_t read32(void *context, uintptr_t address) {
   device *d = context;
-  if (address == ATLAS_CSR_BASE + ATLAS_CSR_STATUS) return d->status;
+  if (address == ATLAS_CSR_BASE + ATLAS_CSR_STATUS) return d->busy ? (--d->busy, 0) : d->status;
   if (address == ATLAS_CSR_BASE + ATLAS_CSR_RETIRED) return d->retired;
   assert(address == ATLAS_CSR_BASE + ATLAS_CSR_DBG0);
   return d->marker;
@@ -124,11 +124,13 @@ int main(void) {
   uint64_t wait_ticks = h.timings.wait_ticks;
   assert(atlas_host_wait(&h, 2) == ATLAS_HOST_TIMEOUT);
   assert(h.timings.wait_ticks == wait_ticks + 1);
+  assert(h.timings.wait_polls == 2 && h.timings.wait_polls_max == 2);
   retained(&h, &buffer, &d);
   d.status = 0;
   assert(atlas_host_poll(&h) == ATLAS_HOST_BUSY);
   d.status = 3;
   assert(atlas_host_wait(&h, 1) == ATLAS_HOST_BAD_HALT);
+  assert(h.timings.wait_polls == 3 && h.timings.wait_polls_max == 2);
   assert(d.cache_after == 0);
   retained(&h, &buffer, &d);
   reset_quiescent(&h, &d);
@@ -141,14 +143,23 @@ int main(void) {
   assert(atlas_host_wait(&h, 1) == ATLAS_HOST_CACHE_ERROR);
   retained(&h, &buffer, &d);
   d.cache_fails = 0;
-  assert(atlas_host_wait(&h, 1) == ATLAS_HOST_OK);
+  d.busy = 2;
+  assert(atlas_host_wait(&h, 5) == ATLAS_HOST_OK);
   assert(!h.active && d.cache_after == 2);
+  assert(h.timings.wait_polls == 7 && h.timings.wait_polls_max == 3);
+  assert(atlas_host_wait(&h, 5) == ATLAS_HOST_NOT_READY);
+  assert(h.timings.wait_polls == 7 && h.timings.wait_polls_max == 3);
   assert(h.image_loads == 5 && h.imem_words_written == 25 && d.writes == 25);
   assert(atlas_host_invalidate_program(&h) == ATLAS_HOST_OK);
   assert(!h.raw_completion && !h.program_loaded && !h.resident_words);
   assert(atlas_host_ensure_loaded(&h, program, 2) == ATLAS_HOST_OK);
   assert(atlas_host_ensure_loaded(&h, identical, 2) == ATLAS_HOST_OK);
   assert(h.image_loads == 6 && h.image_reuses == 2 && h.imem_words_written == 27);
+  assert(atlas_host_set_clock(&h, 0, 0) == ATLAS_HOST_OK);
+  assert(atlas_host_load_raw(&h, program, 2) == ATLAS_HOST_OK);
+  assert(atlas_host_start(&h, &buffer, 1) == ATLAS_HOST_OK);
+  assert(atlas_host_wait(&h, 4) == ATLAS_HOST_TIMEOUT);
+  assert(h.timings.wait_polls == 4 && h.timings.wait_polls_max == 4 && !h.timings.wait_ticks);
   puts("atlas-host-runtime-merge: PASS");
   return 0;
 }

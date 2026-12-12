@@ -415,20 +415,28 @@ atlas_host_result atlas_host_poll(atlas_host *host) {
   return ATLAS_HOST_OK;
 }
 
-static atlas_host_result wait_program(atlas_host *host, size_t max_polls) {
+static atlas_host_result wait_program(atlas_host *host, size_t max_polls, size_t *polls) {
   if (!host || !host->active)
     return ATLAS_HOST_NOT_READY;
-  for (size_t poll = 0; poll < max_polls; ++poll) {
-    atlas_host_result result = atlas_host_poll(host);
+  atlas_host_result result = ATLAS_HOST_BUSY;
+  size_t poll = 0;
+  for (; poll < max_polls; ++poll) {
+    result = atlas_host_poll(host);
     if (result != ATLAS_HOST_BUSY)
-      return result;
+      break;
   }
-  return ATLAS_HOST_TIMEOUT;
+  *polls = poll + (result != ATLAS_HOST_BUSY);
+  return result == ATLAS_HOST_BUSY ? ATLAS_HOST_TIMEOUT : result;
 }
 
 atlas_host_result atlas_host_wait(atlas_host *host, size_t max_polls) {
   uint64_t begin = clock_now(host);
-  atlas_host_result result = wait_program(host, max_polls);
+  size_t polls = 0;
+  atlas_host_result result = wait_program(host, max_polls, &polls);
   if (host && host->clock) host->timings.wait_ticks += clock_now(host) - begin;
+  if (host) {
+    host->timings.wait_polls += polls;
+    if (polls > host->timings.wait_polls_max) host->timings.wait_polls_max = polls;
+  }
   return result;
 }

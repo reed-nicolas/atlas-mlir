@@ -43,6 +43,13 @@ static void number(uint64_t n) {
   char s[21]; unsigned i=sizeof(s)-1; s[i]=0;
   do { s[--i]=(char)('0'+n%10); n/=10; } while(n); emit(s+i);
 }
+#ifdef ATLAS_F2_PMU
+static void wait_record(void) {
+  emit(RECORD_TAG " WAIT TICKS "); number(host.timings.wait_ticks);
+  emit(" POLLS "); number(host.timings.wait_polls);
+  emit(" MAXPOLLS "); number(host.timings.wait_polls_max); emit("\n");
+}
+#endif
 static uint64_t cycles(void *unused) {
   (void)unused; uint64_t n; __asm__ volatile("rdcycle %0":"=r"(n)); return n;
 }
@@ -98,11 +105,15 @@ int main(void) {
   if(result<0) { emit("-"); number((uint64_t)-(int64_t)result); }
   else number((uint64_t)result);
   emit(" CYCLES "); number(elapsed); emit("\n");
+#ifdef ATLAS_F2_PMU
+  if(result) wait_record();
+#endif
   if(result) return 1; fence();
 #ifdef ATLAS_F2_PMU
   for(unsigned i=0;i<TILE_PMU_COUNTER_COUNT;i++) {
     emit(RECORD_TAG " PMU "); emit(atlas_pmu_events[i]); emit(" "); number(tile_pmu_read_counter(TILE_PMU_BASE,i)); emit("\n");
   }
+  wait_record();
 #endif
   for(size_t i=0;i<merlin_deployment_hash_count;i++) {
     merlin_sha256 hash; unsigned char value[32]; char hex[65];

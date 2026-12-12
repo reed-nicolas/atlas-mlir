@@ -47,7 +47,7 @@ typedef struct {
  * The owner records the clock unit and execution platform with measurements. */
 typedef uint64_t (*atlas_host_read_clock)(void *context);
 typedef struct {
-  uint64_t load_ticks, start_ticks, wait_ticks;
+  uint64_t load_ticks, start_ticks, wait_ticks, wait_polls, wait_polls_max;
 } atlas_host_timings;
 
 typedef enum {

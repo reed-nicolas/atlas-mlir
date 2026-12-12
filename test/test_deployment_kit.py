@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -251,9 +253,55 @@ class KitTests(unittest.TestCase):
         runner = json.loads((self.context['kit'] / 'manifest.json').read_text())['runner']
         self.assertEqual(runner, dict(schema='atlas.kit.v1', record_tag=RECORD_TAG))
         self.assertTrue(_HARNESS.startswith('#define RECORD_TAG "%s"\n' % RECORD_TAG))
-        for record in ('STATUS ', 'HASH ', 'COMPLETE\\n'):
+        for record in ('STATUS ', 'WAIT TICKS ', 'HASH ', 'COMPLETE\\n'):
             self.assertEqual(_HARNESS.count('emit(RECORD_TAG " ' + record + '")'), 1)
         self.assertNotIn(RECORD_TAG + ' ', _HARNESS)
+
+    def test_f2_wait_record_follows_status_on_failure_and_the_pmu_lines_on_success(self):
+        main = _HARNESS[_HARNESS.index('int main(void)'):]
+        failure = '#ifdef ATLAS_F2_PMU\n  if(result) wait_record();\n#endif\n  if(result) return 1;'
+        self.assertIn('emit(" CYCLES "); number(elapsed); emit("\\n");\n' + failure, main)
+        self.assertIn('\n  }\n  wait_record();\n#endif\n  for(size_t i=0;i<merlin_deployment_hash_count;i++)', main)
+        self.assertLess(main.index('emit(RECORD_TAG " PMU ")'), main.index('\n  wait_record();'))
+        start = _HARNESS.index('static void emit(')
+        end = _HARNESS.index('#endif\n', _HARNESS.index('static void wait_record(')) + len('#endif\n')
+        functions = _HARNESS[start:end]
+        runtime = Path(__file__).resolve().parents[1] / 'runtime'
+        program = '''#define RECORD_TAG "%s"
+#include <string.h>
+#include <unistd.h>
+#include "atlas_host.h"
+static atlas_host host;
+static ssize_t _write(int fd, const void *s, size_t n) { return write(fd, s, n); }
+%s
+static uint32_t status = 5;
+static uint32_t read32(void *context, uintptr_t address) { (void)context; (void)address; return status; }
+static void write32(void *context, uintptr_t address, uint32_t value) { (void)context; (void)address; (void)value; }
+static uint64_t tick(void *context) { return ++*(uint64_t *)context; }
+int main(void) {
+  static const uint32_t program[] = {0x13, 0x73};
+  uint64_t ticks = 0;
+  atlas_host_buffer buffer = {0x90000000, 32, ATLAS_HOST_DEVICE_WRITE};
+  if (atlas_host_init(&host, (atlas_host_map){ATLAS_IMEM_BASE, ATLAS_CSR_BASE, 128},
+                      (atlas_host_mmio){read32, write32, 0}, (atlas_host_memory){1, 0, 0}) ||
+      atlas_host_set_clock(&host, tick, &ticks) || atlas_host_load_raw(&host, program, 2) ||
+      atlas_host_start(&host, &buffer, 1))
+    return 1;
+  status = 0;
+  if (atlas_host_wait(&host, 3) != ATLAS_HOST_TIMEOUT || atlas_host_wait(&host, 2) != ATLAS_HOST_TIMEOUT)
+    return 1;
+  wait_record();
+  return 0;
+}
+''' % (RECORD_TAG, functions)
+        compiler = shutil.which('gcc') or shutil.which('cc')
+        self.assertIsNotNone(compiler, 'a host C compiler is required')
+        (self.root / 'wait.c').write_text(program)
+        subprocess.run([compiler, '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-DATLAS_F2_PMU', '-O2', '-Wall', '-Werror',
+                        '-I', str(runtime), '-o', str(self.root / 'wait'), str(self.root / 'wait.c'),
+                        str(runtime / 'atlas_host.c')], check=True)
+        output = subprocess.run([str(self.root / 'wait')], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(output, RECORD_TAG + ' WAIT TICKS 2 POLLS 5 MAXPOLLS 3\n')
 
     def test_multiple_outputs_preserve_every_reference_byte(self):
         second = np.array([11, 17, 19], dtype=np.uint8)

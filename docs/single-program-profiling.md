@@ -150,6 +150,8 @@ Passing a null callback disables timing. Setting the callback resets totals.
 - `load_ticks`: IMEM loading, including MMIO callbacks and failed attempts.
 - `start_ticks`: pre-launch cache operations and the launch protocol.
 - `wait_ticks`: synchronous polling and output-cache synchronization, including timeouts.
+- `wait_polls`: polls issued by synchronous waits, counted with or without a clock.
+- `wait_polls_max`: the most polls a single synchronous wait issued.
 
 Image reuse does not invoke the loader. Use the load/reuse/launch counters to
 distinguish cold and resident execution. Standalone `poll` calls are not timed
