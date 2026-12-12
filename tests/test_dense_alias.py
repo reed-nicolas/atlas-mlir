@@ -1,4 +1,4 @@
-"""Eligibility at public and materialized host boundaries."""
+"""Same-order dense views, from capture eligibility to driver binding."""
 from types import SimpleNamespace
 
 import pytest
@@ -64,9 +64,8 @@ def test_driver_producer_lifetime_native_reader_and_return():
     bound, returns, _ = bind_driver(graph, ('v','answer'), ('x',), types, entries, {'v':'s'})
     assert returns==('s','answer') and all('s' not in step.release for step in bound.steps)
     wrong=dict(types, s=Param('s','f32',(9,)))
-    try: bind_driver(graph, ('answer',), ('x',), wrong, entries, {'v':'s'})
-    except ValueError: pass
-    else: raise AssertionError('extent mismatch admitted')
+    with pytest.raises(ValueError):
+        bind_driver(graph, ('answer',), ('x',), wrong, entries, {'v':'s'})
 
 
 def test_prepared_ir_authenticates_source_result_order_and_encoding():

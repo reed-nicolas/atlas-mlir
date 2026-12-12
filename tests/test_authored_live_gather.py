@@ -24,7 +24,8 @@ def test_live_gather_reads_i64_and_refuses_invalid_words(tmp_path, target, shape
     _, [image_id], traffic = live_gather_phase(tiles, plan, "gather")
     index, image, ([table, index_port], (output, status)), _, _ = next(iter(tiles.values()))
     assert index == image_id
-    table_data = np.random.default_rng(42).integers(0, 256, plan.table_bytes, dtype=np.uint8).view(storage).reshape(shape)
+    table_data = (np.random.default_rng(42).integers(0, 256, plan.table_bytes, dtype=np.uint8)
+                  .view(storage).reshape(shape))
     binary = penguin_identity()["binary"]
 
     def execute(values):
