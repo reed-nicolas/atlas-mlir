@@ -1,13 +1,15 @@
 # Compile a placed program on Atlas
 
-Merlin passes a single straight-line entry function containing
-`merlin_iface.tile` operations. The Atlas compiler consumes its input, output
-and intermediate SSA values. Each operation selects the model47 MXU1 contract
-for one 32×32×32 tile. The optional third operand is the prior BF16 partial
-for an ordered K32 continuation. The host owns input encoding and surrounding
-work. On authored deployment, the terminal image applies BF16 scale with VMUL
-and optional intrinsic bias with VADD. The raw tile interface supplies the
-partial to its caller for surrounding arithmetic.
+Merlin passes a single straight-line entry function. Atlas accepts three entry
+contracts. A raw entry holds `merlin_iface.tile` operations, and the Atlas
+compiler consumes its input, output and intermediate SSA values. Each raw
+operation selects the model47 MXU1 contract for one 32×32×32 tile. The optional
+third operand is the prior BF16 partial for an ordered K32 continuation. A
+quantizer entry and a scaled entry each hold one bound operation, described
+[below](#bound-entries). The host owns input encoding and surrounding work. On
+the legacy authored route, the terminal image applies BF16 scale with VMUL and
+optional intrinsic bias with a truncating VADD. The raw tile interface supplies
+the partial to its caller for surrounding arithmetic.
 
 ## Python environments
 
@@ -61,9 +63,9 @@ change its design digest while leaving the hardware contract unchanged.
 | --- | --- |
 | `merlin-oot.json` | Merlin discovers the target, accepted forms and mappings, compiler entry point, and lowering stages. |
 | `global-opt/` | Merlin reads the placement plan and numerical admission schemes. Atlas reads the native pass list and applies it to the selected graph. |
-| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered pure `atlas_tile.mxu1_matmul` verifier and op. |
-| `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
-| `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout, and store operations. Authored images use packed FP8 input ports and add VMUL and optional VADD at terminal readout. Terminal images read scale and bias from private VMEM. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
+| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered pure `atlas_tile.mxu1_matmul`, `atlas_tile.mxu1_scaled_matmul`, and `atlas_tile.vpu_quantize_static` verifiers and ops. |
+| `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. It refuses a quantizer scale code outside 0 through 254, since E8M0 code 255 encodes no scale. |
+| `conversion/tile_to_isa/` | For a bound entry, `tools/compile.py` reads its one operation from the converted `tile.mlir`. The Python PACK builder lowers `atlas_tile.vpu_quantize_static` with the operation's scale code. The activation and weight operands of `atlas_tile.mxu1_scaled_matmul` become one `atlas_tile.mxu1_matmul` in `contraction.mlir`, which this pass lowers with the scale readout, or with the bias readout when the operation has a bias. For other entries this pass lowers `tile.mlir` itself. The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout, and store operations. Legacy authored images use packed FP8 input ports, add VMUL and optional VADD at terminal readout, and read scale and bias from private VMEM. Bound scaled images use raw FP8 ports and load their 64-byte scale and bias ports on every call. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
 | `dialect/isa/`, `conversion/isa_to_llvm/` | The Atlas dialect and LLVM lowering point to their canonical sources in `include/Atlas/` and `lib/`. |
 | `tests/test_merlin_oot_compiler.py` | Exercises the native dialect verifier, checked manifest entry, memory map and allocation-sensitive fusions. |
 
@@ -80,6 +82,48 @@ build/bin/atlas-opt examples/handoff/merlin_tile/continuation.mlir \
   --atlas-compile-unscheduled | build/bin/atlas-emit -
 ```
 
+## Bound entries
+
+Merlin also passes one bound operation alone in its entry function, pinned to
+the Atlas spec design that declares it. A bound entry must be
+canonical. Its stamped `merlin_iface.program` names the function, the operation
+reads the function arguments in declared order, and the function returns the
+operation's results in declared order. `tools/compile.py` and the input
+conversion refuse any other entry, including a dead, exchanged or reordered
+value. The default deployment does not bind these contracts yet. It keeps the
+legacy capture, so the images below are reachable only through this compile
+command.
+
+A quantizer entry is one `merlin_iface.tile` on the `vpu_quantize_static` map.
+It converts to `atlas_tile.vpu_quantize_static` and lowers to the static PACK
+image (VLOAD, VFP8PACK, VSTORE) with its configured scale code. Its input port
+is the flat BF16 tile, 2,048 bytes. The caller zero-fills any bytes between
+the live elements and the image's padded element count. Its outputs are the flat
+E4M3 codes, 1,024 bytes, and the E8M0 scale. The scale is one logical unsigned
+byte (`ui8`, layout `e8m0`) at byte 0 of a 32-byte DMA frame whose other bytes
+are zero.
+
+A scaled entry is one `merlin_iface.scaled_tile` on `mxu1_matmul`. Its operands
+are the activation codes, the activation E8M0 scale, the weight codes, the
+weight row exponents and an optional BF16 bias. It converts to
+`atlas_tile.mxu1_scaled_matmul`. The image inputs are the two row-major FP8
+ports of 1,024 bytes and a 64-byte channel port, where the caller folds both
+scales into 32 BF16 words `2^(activation exponent + row exponent)`. A bias adds
+a 64-byte port with its 32 BF16 channels. The output is the 2,048-byte result
+in column halves. The image multiplies the readout by the scale words with VMUL
+and adds the bias with the truncating VADD of the legacy authored QLinear route
+in the [numerical contract](fp8-numerical-contract.md#authored-deployment-readout),
+which the spec's `mxu1_matmul` scale policy declares as `bias_add: binary32_toward_zero`.
+
+The image receives prepared scale words, so its caller admits each call within
+that scale policy. The activation E8M0 code is 0 through 254, so the activation
+exponent is in [-127, 127]. Each weight row exponent is in [-127, 127], and each
+exponent sum is in [-133, 127]. Before VADD, every restored product word must be
+zero or finite normal BF16, and the bias must be finite BF16. The legacy route
+admits finite subnormal outputs, but that rule does not extend to bound images.
+
+## Compile command
+
 For a Merlin-placed program, invoke the manifest's compile command with the
 context emitted by Merlin. The driver publishes the output directory once the
 whole compile succeeds.
@@ -90,22 +134,26 @@ python tools/compile.py interface.mlir --context context.json --out compiled
 
 `compiled/input.mlir` is the program used for this compile.
 `tile.mlir`, `virtual.mlir`, `optimized.mlir`, `machine.mlir` and `llvm.mlir`
-show the successive stages. `program.bin` is the emitted sequence of
+show the successive stages. A scaled bound entry adds `contraction.mlir`
+between `tile.mlir` and `virtual.mlir`. `program.bin` is the emitted sequence of
 little-endian 32-bit device words. `abi.json` gives the address, size,
 order and layout of each argument and result. FP8 arguments are row-major
-A[M,K] and W[N,K]. Authored images pack each FP8 port into 1,024 bytes. An
-optional BF16 seed follows the FP8 panels. Each BF16 seed or result uses 2,048
+A[M,K] and W[N,K]. Legacy authored images pack each FP8 port into 1,024
+bytes. An optional BF16 seed follows the FP8 panels. Each BF16 seed or result uses 2,048
 bytes and places each 16-column half in its own 1,024-byte register image.
-When a scale or bias slice first becomes live, the generated callback writes
-its 64-byte channel vector to a DMA input port in the declared device window.
+In legacy images, when a scale or bias slice first becomes live, the generated
+callback writes its 64-byte channel vector to a DMA input port in the declared
+device window.
 The first image DMA-loads the vector and copies its raw words across the rows
 of a private VMEM tile. Terminal images read the resident tile. Linear and
 convolution reuse a channel slice across M32 tiles and a scalar scale across
 the invocation. Attention reuses one scale tile across the output tiles of
 each matrix, or across the invocation when both exponents are scalar.
 [AtlasTarget.h](../include/Atlas/AtlasTarget.h) places the side slots at the
-end of program VMEM. Authored images pin both slots against spill allocation,
-including across intermediate K images. `compile.json` records the pass order,
+end of program VMEM. Legacy authored images pin both slots against spill
+allocation, including across intermediate K images. A bound scaled image keeps
+no side tile across images. It DMA-loads its 64-byte scale port, and its
+64-byte bias port when present, on every call. `compile.json` records the pass order,
 input and
 image digests, and the number of words. Before publication the driver decodes
 and re-encodes every emitted word against the selected design’s `isa.py`,

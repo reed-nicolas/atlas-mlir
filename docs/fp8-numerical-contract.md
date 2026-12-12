@@ -142,9 +142,18 @@ scaled BF16 words to F32. PV requires zero `pop_shift`.
 
 The signed exponent sum must be in `[-133, 127]`, including for a zero
 accumulator. The compiler checks known sums, and generated host C checks
-actual sums. The domain admits finite BF16 outputs including subnormals and
-signed zeros, with finite bias when present. At either signed maximum finite
+actual sums. The legacy authored domain admits finite BF16 outputs including
+subnormals and signed zeros, with finite bias when present. At either signed maximum finite
 BF16 result, a same-sign bias of magnitude at least `2^119` is refused.
+
+A bound scaled tile, `merlin_iface.scaled_tile` on `mxu1_matmul`, applies the
+same VMUL and VADD with a narrower domain from the mapping's scale policy. The
+activation E8M0 code is 0 through 254, so the activation exponent is in
+[-127, 127]. Each weight row exponent is in [-127, 127], and each exponent sum
+is in [-133, 127]. Before VADD, every restored product word must be zero or
+finite normal BF16, and the bias must be finite BF16. The policy declares the
+bias add as `binary32_toward_zero`, the FP32 add and chop above. The image
+receives prepared scale words, so its caller checks these bounds.
 
 ## ReLU coordination
 

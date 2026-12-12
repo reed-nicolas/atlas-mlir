@@ -28,4 +28,20 @@ def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
                        Optional<AtlasTileTensor<BF16>>:$partial);
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
+
+def AtlasTile_VPUQuantizeStaticOp : AtlasTile_Op<"vpu_quantize_static", [Pure]> {
+  let summary = "One static E4M3FN quantization of a BF16 tile with its declared E8M0 scale";
+  let arguments = (ins AtlasTileTensor<BF16>:$source, I64Attr:$scale_code);
+  let results = (outs AtlasTileTensor<F8E4M3FN>:$result, StaticShapeTensorOf<[UI8]>:$scale);
+}
+
+def AtlasTile_MXU1ScaledMatmulOp : AtlasTile_Op<"mxu1_scaled_matmul", [Pure]> {
+  let summary = "One MXU1 K32 contraction read out through its operand scales and optional BF16 bias";
+  let arguments = (ins AtlasTileTensor<F8E4M3FN>:$activation,
+                       StaticShapeTensorOf<[UI8]>:$activation_scale,
+                       AtlasTileTensor<F8E4M3FN>:$weight,
+                       StaticShapeTensorOf<[I32]>:$weight_exponent,
+                       Optional<StaticShapeTensorOf<[BF16]>>:$bias);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
 #endif

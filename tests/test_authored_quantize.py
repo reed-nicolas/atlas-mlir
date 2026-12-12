@@ -392,3 +392,27 @@ int main(void) {{
             baseline = codes.copy()
         else:
             assert np.flatnonzero(codes != baseline).tolist() == ([] if case == "outside" else [32])
+
+
+def test_bound_quantizer_image_matches_the_reference_on_consumed_words(target, tmp_path):
+    activate()
+    import reference.ref_numerics as rn
+    from algos.granularity import scale_exp
+
+    rng = np.random.default_rng(5)
+    values = torch.from_numpy(rng.uniform(-3, 3, (32, 32)).astype(np.float32)).to(torch.bfloat16)
+    words = values.view(torch.int16).numpy().view("<u2").reshape(-1)
+    words[:6] = (0, 0x8000, 1, 0x807F, 0x3F88, 0xC03F)
+    exponent = int(scale_exp(torch.from_numpy(words.view(np.int16)).view(torch.bfloat16), None, "ref"))
+    plan = QuantizerImage(words.size, exponent, target[1].input_base, code=True)
+    image, ((source,), (codes, scale)) = compile_image(plan, *target, tmp_path / "image")
+    assert (scale["dtype"], scale["layout"], scale["bytes"]) == ("ui8", "e8m0", 32)
+    model, _ = device.penguin()
+    run = model.run_program(image, interlocked=True, scratch=tmp_path, dram=[(source["address"], words.tobytes())],
+                            dump_dram=[(port["address"], port["bytes"]) for port in (source, codes, scale)])
+    assert run.halted and run.halt in ("ecall", "ebreak"), (run.stop, run.error)
+    consumed = torch.from_numpy(np.frombuffer(run.dram[0], np.int16)[:words.size].copy()).view(torch.bfloat16)
+    expected = int(scale_exp(consumed, None, "ref"))
+    np.testing.assert_array_equal(np.frombuffer(run.dram[1], np.uint8)[:words.size],
+                                  rn.e4m3_vpack(consumed, torch.tensor(expected, dtype=torch.int32)).numpy().reshape(-1))
+    assert list(np.frombuffer(run.dram[2], np.uint8)) == [expected + 127] + [0] * 31
