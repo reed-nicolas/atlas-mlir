@@ -153,6 +153,7 @@ class ImageTiles(dict):
         placed = (*key, "resident")
         if placed not in self:
             self[placed] = (len(self), *self.selection.resident_weights(key))
+            self.bounds[placed] = self.selection.bounds[placed]
         return self[placed]
 
     def admits(self, key, build):
