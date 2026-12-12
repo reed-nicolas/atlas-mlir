@@ -630,3 +630,269 @@ def test_host_exp2_uses_qualified_powf(tmp_path):
     text = buffered.read_text()
     assert 'math.exp2' not in text
     assert 'math.powf' in text
+
+
+def test_column_streams_bisect_to_the_gate_only_in_ddr(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import authored_application
+    from atlas_mlir_native.authored_images import ImageTiles
+
+    geometry = TileABI(32, 32, 32, 1024, 2, 128, 128, 131072, 0x90000000)
+    attempts = []
+
+    def prove(key, build):
+        attempts.append((key[4], key[5]))
+        if key[4] > 5:
+            raise ValueError("launch exceeded the instruction budget")
+
+    monkeypatch.setattr(authored_application, "_column_image",
+                        lambda tiles, panels, readout, mask, count, rows: ((panels, False, readout, mask, count, rows), None))
+    monkeypatch.setattr(authored_application, "_row_tiles",
+                        lambda tiles, panels, readout, masks, rows: {masks[0]: ((panels, False, readout, masks[0], 1, rows), None)})
+    selection = SimpleNamespace(geometry=geometry, onchip=True, _prove=prove)
+    tiles = ImageTiles(selection, building=True)
+    assert authored_application._column_streams(tiles, 64, bias=True, col_tiles=11, row_sizes=[2, 1]) is None
+    assert attempts == []
+    selection.onchip = False
+    # Eleven slices: all eleven and six are refused; five leave a one-slice tail.
+    count, admitted = authored_application._column_streams(tiles, 64, bias=True, col_tiles=11, row_sizes=[2, 1])
+    assert count == 5 and sorted(admitted) == [(1, 1), (1, 2), (5, 1), (5, 2)]
+    assert admitted[1, 2][0] == (2, False, "bias", 3, 1, 2) and admitted[5, 1][0] == (2, False, "bias", 3, 5, 1)
+    assert [count for count, _ in attempts] == [11, 5, 5, 6, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5]
+    # A one-slice layer, or a refusal at two slices, keeps one launch per slice.
+    assert authored_application._column_streams(tiles, 64, bias=False, col_tiles=1, row_sizes=[1]) is None
+    selection._prove = lambda key, build: (_ for _ in ()).throw(ValueError("refused"))
+    assert authored_application._column_streams(tiles, 64, bias=False, col_tiles=3, row_sizes=[1]) is None
+
+
+@pytest.mark.parametrize(("columns", "window_bytes", "staging", "with_gather"), [
+    (33, 13_312, [8320, 4160], False),
+    (97, 18_432, [16640, 8320], False),
+    (33, 13_312, [8320, 4160], True),
+])
+def test_ddr_publication_replans_column_streams(tmp_path, monkeypatch, columns, window_bytes, staging, with_gather):
+    from dataclasses import replace
+    import json
+    import os
+    from types import SimpleNamespace
+
+    import numpy as np
+    from merlin.contracts import load_design
+    from merlin.compiler.semantic.model import IndexMap
+    from xdsl.dialects.builtin import ArrayAttr, BFloat16Type, StringAttr, TensorType, UnregisteredOp, i8, i32
+    from xdsl.ir import Block
+
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_gather import _plan, gather_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.reference_eval.gather_rows import gather_map
+    from atlas_mlir_native.soc import SOC
+    from atlas_mlir_native.source_ops import QLinearOp, QuantizeActOp
+
+    design_path = os.environ.get("MERLIN_OOT_DESIGN")
+    if not design_path:
+        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    design, binaries = load_design(design_path), bin_dir()
+    base = SOC.memory_region("ddr").base
+    capacity = TileABI.selected(design, binaries).input_base - base + window_bytes
+    profile = dict(profile="test-ddr", agfi="test", profile_sha256="0" * 64, base=base,
+                   capacity_bytes=capacity, evidence="synthetic test window")
+    selection = ImageSelection(design, binaries, target_memory=profile)
+
+    def literals(**values):
+        return {"m2m.literal." + key: StringAttr(json.dumps(value)) for key, value in values.items()}
+
+    bf16 = BFloat16Type()
+    x, w, we = Block(arg_types=[TensorType(bf16, (1, 1)), TensorType(i8, (columns, 1)),
+                                TensorType(i32, (columns, 1))]).args
+    pack = QuantizeActOp.build(operands=[x], result_types=[TensorType(i8, (1, 1)), TensorType(i32, ())],
+                               attributes=literals(mode="static", reduce="tensor", rule="ref",
+                                                   code_dtype="uint8", static_exp=-6))
+    linear = QLinearOp.build(operands=[*pack.results, w, we, None], result_types=[TensorType(bf16, (1, columns))],
+                             attributes=literals(out_dtype="bfloat16", weight_format="atlas_e4m3"))
+    reads = ("codes", "exp", "w", "we")
+    adapter = SimpleNamespace(image_selection=selection, inputs=reads[:2], returns=("out",),
+                              slots=dict(zip((*reads, "out"), (*linear.operands, linear.result), strict=True)),
+                              constants=dict(w=np.zeros((columns, 1), np.uint8), we=np.zeros((columns, 1), np.int32)),
+                              nodes={"linear": linear}, intrinsics={"linear": ("atlas.qlinear",)})
+    step = SimpleNamespace(target="device", inputs=reads, outputs=adapter.returns, release=())
+    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=[step]), program_sha256="test",
+                            manifest={"regions": [{"operations": ["linear"]}]})
+    if with_gather:
+        table_shape, result_shape = (8, 16), (1, 16)
+        table, = Block(arg_types=[TensorType(i32, table_shape)]).args
+        gather = UnregisteredOp.with_name("test.gather").create(
+            result_types=[TensorType(i32, result_shape)],
+            attributes={"prov.original_sites": ArrayAttr([StringAttr("gather")])})
+        mapping = gather_map("aten.embedding.default", table_shape, "i32", [np.array([0], dtype=np.int64)],
+                             result_shape)
+        plan = _plan(table_shape, result_shape, IndexMap.from_record(mapping), "i32")
+        assert selection.allows(gather_phase, plan, "proof", parameter="table")
+        adapter.slots.update(table=table, gathered=gather.results[0])
+        adapter.constants["table"] = np.arange(128, dtype=np.int32).reshape(table_shape)
+        adapter.returns += ("gathered",)
+        adapter.nodes["gather"] = gather
+        adapter.gathers = {gather: ((table,), None, plan)}
+        adapter.gather_sites = {"gather": {"mapping": mapping}}
+        mixed.graph.steps.append(SimpleNamespace(target="device", inputs=("table",), outputs=("gathered",), release=()))
+        mixed.manifest["regions"].append({"operations": ["gather"]})
+    layout, static_driver = app._layout, app.static_driver
+    attempts = []
+
+    def record_layout(adapter, types, tiles, **kwargs):
+        attempts.append(max(port["address"] + port["bytes"] - selection.geometry.input_base
+                            for _, _, (_, outputs), _, _ in tiles.values()
+                            for port in ((outputs,) if isinstance(outputs, dict) else outputs)))
+        assert kwargs["workspace_bytes"] == 4608
+        return layout(adapter, types, tiles, **kwargs)
+
+    monkeypatch.setattr(app, "_layout", record_layout)
+    monkeypatch.setattr(app, "static_driver",
+                        lambda *args, **kwargs: replace(static_driver(*args, **kwargs), workspace_bytes=4608))
+    out = tmp_path / "application"
+    app.publish_application(mixed, design, out, clock=1, binaries=binaries, runtime=data_root() / "runtime",
+                            target_memory=profile)
+    assert attempts == staging
+    deployment = json.loads((out / "deployment.json").read_text())
+    assert deployment["window_required_bytes"] + deployment["window_image_reserve_bytes"] <= window_bytes
+    assert len(deployment["provider"]["images"]) == 1 + with_gather
+    assert deployment["calls"][0] == dict(placement="accelerator", context_index=0, launches_per_invocation=2)
+    if with_gather:
+        call = deployment["calls"][1]
+        assert call["table_parameter"] == "table" and call["launches_per_invocation"] == 1
+        plan = json.loads((out / "tiles/1/execution_plan.json").read_text())
+        # At the same allocation offset, the two-slice attempt would bind the table past DDR.
+        table_offset = plan["input_addresses"][0] - selection.geometry.input_base
+        assert table_offset == 9344 and plan["input_payload_bytes"] == [512]
+        assert table_offset + staging[0] - staging[1] == 13504 > window_bytes
+
+
+def test_column_streams_load_their_own_sides_and_match_single_tiles(tmp_path):
+    import ctypes as ct
+    from hashlib import sha256
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    import numpy as np
+    from merlin.contracts import load_design
+
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import (
+        _column_image, _column_linear, _column_streams, _linear, _row_tiles, _tile_source, _tiles)
+    from atlas_mlir_native.authored_images import ImageSelection, ImageTiles
+    from tools.check_delay_floors import check_image
+    from tools.run_model_images import EXACT, bind
+
+    design_path = os.environ.get("MERLIN_OOT_DESIGN")
+    if not design_path:
+        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    design = load_design(design_path)
+    root = data_root()
+    bind(EXACT, root)
+    from penguin_runtime import PenguinFunctionalRuntime
+
+    selection = ImageSelection(design, bin_dir())
+    geometry = selection.geometry
+    # Three row tiles with a ragged last tile, seven column slices with a
+    # ragged last slice, and a ragged K tail. Row batches of two and one tile
+    # stream three, three, and one column slices, each with its own scale and bias.
+    m, n, k = 2 * 32 + 9, 6 * 32 + 7, 8 * 32 - 5
+    panels, width, row_count = 8, 3, 2
+    streamed = ImageTiles(selection, building=True)
+    assert _column_streams(streamed, k, bias=True, col_tiles=7, row_sizes=[2, 1])[0] == 7
+    admitted = {(size, rows): _column_image(streamed, panels, "bias", 3, size, rows)
+                for size in (3,) for rows in (2, 1)}
+    admitted.update({(1, rows): _row_tiles(streamed, panels, "bias", (3,), rows)[3] for rows in (2, 1)})
+    used = [(min(width, 7 - first), min(row_count, 3 - row)) for first in range(0, 7, width)
+            for row in range(0, 3, row_count)]
+    images_by_use = {use: streamed.image(*admitted[use])[0] for use in dict.fromkeys(used)}
+    inputs, outputs = streamed[admitted[3, 2][0]][2]
+    assert len(inputs) == 3 * (3 * panels + 2) and len(outputs) == 3 * 2
+    frame = inputs[3 * panels + 2]["address"] - inputs[0]["address"]
+    assert [p["address"] - inputs[0]["address"] for p in inputs if p["layout"] == "channels"] == [
+        tile * frame + 3 * panels * 1024 + side * 64 for tile in range(3) for side in range(2)]
+
+    single_tiles = ImageTiles(selection, building=True)
+    selected = _tiles(single_tiles, k, bias=True, first_masks=(3, 0))
+
+    def library(name, tiles, linear):
+        _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
+        plans = {}
+        for raw, (inputs, outputs), sides in zip(images, ports, residency, strict=True):
+            assert not check_image(design, raw)
+            outputs = (outputs,) if isinstance(outputs, dict) else outputs
+            plans[sha256(raw).hexdigest()] = dict(
+                input_addresses=[p["address"] for p in inputs], input_payload_bytes=[p["bytes"] for p in inputs],
+                output_addresses=[outputs[0]["address"]], resident_vmem=sides,
+                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"])
+        source = tmp_path / f"{name}.c"
+        source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
+                          + _tile_source(geometry, images, ports, vpu, residency, tiles) + linear + '''
+int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write write,
+        atlas_tile_read read, const void *const *inputs, void *const *outputs) {
+  atlas_host host;
+  atlas_host_map map = {0x20000, 0x40000, 0x20000};
+  atlas_host_mmio mmio = {read32, write32, 0};
+  atlas_host_memory memory = {1, 0, 0};
+  atlas_authored_context ctx = {.host = &host, .io = {write, read, 0}, .polls = 16};
+  int status = atlas_host_init(&host, map, mmio, memory);
+  return status ? status : phase(&ctx, inputs, outputs);
+}
+''')
+        shared = source.with_suffix(".so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-I", root / "runtime", source,
+                        root / "runtime/atlas_host.c", "-o", shared], check=True)
+        return ct.CDLL(str(shared)).run, list(images), plans
+
+    shape, linear = (m, n, k, None), SimpleNamespace(bias=True)
+    columns = library("columns", streamed, _column_linear(geometry, shape, linear, True, "phase", widen=False,
+                                                          width=width, row_count=row_count, images=images_by_use))
+    reference = library("single", single_tiles, _linear(geometry, shape, linear, selected, True, "phase"))
+
+    rng = np.random.default_rng(11)
+    codes = np.array([0] + [c for c in range(256) if 8 <= c & 0x7f < 127], dtype=np.uint8)
+    lhs = rng.choice(codes, (m, k)).astype(np.uint8)
+    rhs = rng.choice(codes, (n, k)).astype(np.uint8)
+    # A sign-only difference between channels of different column slices.
+    rhs[100, :] = rhs[0, :] ^ 0x80
+    rhs[100, rhs[0, :] == 0] = 0
+    activation_exp = np.array(-9, dtype=np.int32)
+    exponent = (np.arange(n, dtype=np.int32) // 2 % 3 - 1).reshape(n, 1)
+    exponent[100] = exponent[0]
+    bias = (np.arange(n, dtype=np.uint16) * 0x0101 % 0x3f00).astype("<u2")
+    bias[0] = bias[100] = 0
+
+    def execute(entry, values, weights):
+        run, images, plans = entry
+        deployment = dict(provider={}, calls=[dict(launches_per_invocation=0)])
+        runtime = PenguinFunctionalRuntime(root, None, images, tmp_path / f"run-{len(os.listdir(tmp_path))}",
+                                           image_plans=plans, memory_base=geometry.input_base,
+                                           memory_bytes=1 << 20, trace_payloads=False, deployment=deployment)
+        run.argtypes = [*map(type, runtime.callbacks), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
+        result = np.zeros((m, n), dtype="<u2")
+        args = (ct.c_void_p * 5)(*(x.ctypes.data for x in (values, activation_exp, weights, exponent, bias)))
+        assert run(*runtime.callbacks, args, (ct.c_void_p * 1)(result.ctypes.data)) == 0, runtime.errors
+        return result, runtime.finish()
+
+    expected, single_record = execute(reference, lhs, rhs)
+    actual, columns_record = execute(columns, lhs, rhs)
+    np.testing.assert_array_equal(actual, expected)
+    assert np.count_nonzero(expected) > m * n // 2
+    nonzero = expected[:, 0] != 0
+    np.testing.assert_array_equal(expected[nonzero, 100], expected[nonzero, 0] ^ 0x8000)
+    assert len(single_record["launches"]) == 7 * 3 and len(columns_record["launches"]) == 3 * 2
+
+    # One-byte changes in a weight row of the fourth slice and in one
+    # activation row change exactly that channel and that row on both paths.
+    # The new code (4.0 or 8.0) is far from the old one, so BF16 rounding keeps the change.
+    for values, weights, axis, index in ((lhs, rhs.copy(), 0, 100), (lhs.copy(), rhs, 1, 40)):
+        changed_values = values if axis else weights
+        row = 40 if axis else 100
+        changed_values[row, 7] = 0x48 if changed_values[row, 7] != 0x48 else 0x50
+        changed, _ = execute(columns, values, weights)
+        reference_changed, _ = execute(reference, values, weights)
+        np.testing.assert_array_equal(changed, reference_changed)
+        assert {int(i) for i in np.nonzero((changed != actual).any(axis=axis))[0]} == {index}
