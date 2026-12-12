@@ -11,6 +11,7 @@ import tempfile
 import tomllib
 from types import SimpleNamespace
 
+from m2m.export import fuse_decomposed_rms_norms
 from m2m.ir import cpu_reduction
 from m2m.ir.cpu_reduction import avx512_bf16_matvec, default_x86_inner_sum, default_x86_softmax
 from m2m.ir.decompositions import (
@@ -724,6 +725,8 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    if rms_norm_sources := fuse_decomposed_rms_norms(saved):
+        receipt["atlas"]["rms_norm_sources"] = rms_norm_sources
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
         receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)

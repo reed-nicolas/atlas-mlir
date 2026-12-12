@@ -9,6 +9,8 @@ import zipfile
 
 import numpy as np
 
+from .rms_norm_sites import fuse_claimed_rms_norms
+
 
 SOFTMAX_TARGETS = {"aten._softmax.default", "aten.softmax.int"}
 RMS_NORM_TARGET = "aten.rms_norm.default"
@@ -52,7 +54,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def export_capture_rules(path, binding_sha256, inventory, nodes):
+def export_capture_rules(path, binding_sha256, inventory, nodes, device_sites=()):
     binding = checked_path(path)
     raw = binding.read_bytes()
     if sha256(raw).hexdigest() != binding_sha256:
@@ -77,6 +79,7 @@ def export_capture_rules(path, binding_sha256, inventory, nodes):
     if live := atlas.get("live_gathers"):
         authenticate_live_gathers(nodes, live)
 
+    fuse_claimed_rms_norms(nodes, {*orders, *device_sites}, atlas.get("rms_norm_sources"))
     targets = {site: node["target"] for node in nodes if node["op"] == "call_function"
                for site in (node["id"], *_sites(node))}
     for site, order in orders.items():
