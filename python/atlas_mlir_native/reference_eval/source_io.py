@@ -77,6 +77,8 @@ def export_capture_rules(path, binding_sha256, inventory, nodes):
     if live := atlas.get("live_gathers"):
         authenticate_live_gathers(nodes, live)
 
+    from .rms_norm_sites import fuse_claimed_rms_norms
+    fuse_claimed_rms_norms(nodes, orders)
     targets = {site: node["target"] for node in nodes if node["op"] == "call_function"
                for site in (node["id"], *_sites(node))}
     for site, order in orders.items():

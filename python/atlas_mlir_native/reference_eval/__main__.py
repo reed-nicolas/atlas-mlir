@@ -40,7 +40,7 @@ def main():
     if args.target_rules:
         record["target_rules_sha256"] = digest(args.target_rules)
     package = Path(__file__).parents[1]
-    evaluator_files = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py")
+    evaluator_files = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py", "rms_norm_sites.py")
     implementation_hashes = {name: digest(package / name)
                              for name in ("authored_readout.py", "families.py", "layout_transport.py",
                                           *(f"reference_eval/{file}" for file in evaluator_files))}
@@ -107,6 +107,8 @@ def main():
                 nodes, constants, inputs = export_sources(bundle)
                 capability, host_orders = export_capture_rules(args.export_capture_binding, args.receipt_sha256,
                                                                bundle.inventory, nodes)
+                from .rms_norm_sites import fuse_claimed_rms_norms
+                fuse_claimed_rms_norms(nodes, rules.get("device_source_sites") or {})
                 record["export_capture_binding_sha256"] = args.receipt_sha256
                 record["host_orders"] = host_orders
                 declared = rules.get("source_cpu_capability")
