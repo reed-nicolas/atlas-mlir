@@ -80,6 +80,8 @@ When a QK or PV reduction fits one image, consecutive output tiles that share a 
 
 A packed contraction image reads every operand panel and writes every result frame by DMA through private staging, so in DDR its boundary may extend past the 262,144-byte input window. There, consecutive output tiles of one column slice run in one image up to the largest count the image gate admits, and a reduction that the window would split into seeded segments runs whole in one image. On chip, the windows are device memory, and both bounds stay. A refused image keeps the windowed schedule.
 
+In DDR, consecutive 32-column slices of one contraction also share a launch. A counted loop in the image repeats one row batch per slice: each slice loads its own weight panels, scale, and bias, and applies the unchanged unseeded reduction and terminal readout, so every output word is the same as with one launch per slice. The resident side frame keeps the last slice's scale and bias. The image gate proves the longest such run, and its column tail, against the instruction budget, IMEM, and every DMA span in the deployment memory. A refused run keeps one launch per slice.
+
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 
 ## Pipelines

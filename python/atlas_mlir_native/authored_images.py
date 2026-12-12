@@ -49,8 +49,11 @@ class ImageSelection:
         return True
 
     def exclude_largest(self, tiles):
-        active = {op: keys for op, keys in self.optional.items() if op not in self.excluded}
-        optional_keys = {key for keys in active.values() for key in keys}
+        if self.onchip:
+            active = {op: keys for op, keys in self.optional.items() if op not in self.excluded}
+            optional_keys = {key for keys in active.values() for key in keys}
+        else:
+            optional_keys = tiles.layout_streams
 
         def footprint(key):
             _, image, (_, outputs), _, _ = tiles[key]
@@ -60,10 +63,12 @@ class ImageSelection:
         largest = max((key for key in tiles if key in optional_keys), key=footprint, default=None)
         if largest is None:
             return False
-        if largest in self.streams:
+        if not self.onchip:
+            tiles.layout_refusals.add(largest)
+        elif largest in self.streams:
             self._refusals[largest] = "streamed tiles exceed the on-chip window"
-            return True
-        self.excluded.update(op for op, keys in active.items() if largest in keys)
+        else:
+            self.excluded.update(op for op, keys in active.items() if largest in keys)
         return True
 
     def _prove(self, key, build):
@@ -128,11 +133,14 @@ class ImageTiles(dict):
         self.building = building
         self.parameter_images = {}
         self.packed_weights = set()
+        self.layout_streams = set()
+        self.layout_refusals = set()
 
     def image(self, key, build, *, parameter=None):
         placed_key = (*key, parameter) if parameter is not None else key
         if placed_key not in self:
-            if self.building:
+            # A new DDR schedule can select a fallback image that placement never needed.
+            if self.building or self.layout_refusals:
                 image = self.selection._prove(key, build)
             elif key in self.selection._refusals:
                 raise ValueError(self.selection._refusals[key])
@@ -149,13 +157,13 @@ class ImageTiles(dict):
             self[placed] = (len(self), *self.selection.resident_weights(key))
         return self[placed]
 
-    def admits(self, key, build):
+    def admits(self, key, build, *, layout_optional=False):
         """Prove an optional image whose caller keeps a smaller proved schedule."""
         try:
             self.selection._prove(key, build)
         except (ValueError, CalledProcessError):
             return False
-        self.selection.streams.add(key)
+        (self.layout_streams if layout_optional else self.selection.streams).add(key)
         return True
 
     def bind_parameters(self, base, offsets):
