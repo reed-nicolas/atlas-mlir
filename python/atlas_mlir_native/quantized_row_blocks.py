@@ -15,6 +15,7 @@ from merlin.compiler.semantic.target_binding import NativeCompilationError, veri
 
 from .already_quantized import QuantizedPlan, prepare_source
 from .binding import AtlasNativeBinding, TILE_BYTES, dram_slots
+from .limits import functional_instruction_limit
 from .quantized_loop_sizing import size_counted, selected_route
 
 
@@ -55,7 +56,7 @@ class RowBlockSchedule:
             input_node_ids=list(self.plan.input_ids), output_node_ids=list(self.source.outputs),
             shape=[self.plan.m, self.plan.n, self.plan.k], batch_shape=list(self.plan.batch_shape),
             block_rows=self.block_rows, row_partition=list(self.row_partition), io_memory_bytes=self.io_memory_bytes,
-            profile_sha256=self.profile_sha256, functional_instruction_limit=1000000,
+            profile_sha256=self.profile_sha256, functional_instruction_limit=functional_instruction_limit(),
             bodies=[dict(index=i, path=f'segments/body_{i:03d}', request_digest=body.digest(),
                          shape=list(body.node(self.plan.output_id).type.shape))
                     for i, body in enumerate(self.bodies)],

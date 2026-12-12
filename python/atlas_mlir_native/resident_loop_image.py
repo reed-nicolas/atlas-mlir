@@ -19,6 +19,7 @@ from merlin.compiler.semantic.target_binding import verify_native_publication
 from .already_quantized import prepare_source
 from .binding import TARGET_IDENTITY, NATIVE_PIPELINES
 from .quantized_loop import execution_layout, virtual_source
+from .limits import functional_instruction_limit
 from .options import current_codegen_options
 
 
@@ -137,7 +138,7 @@ class ResidentLoopImage:
         bound = json.loads((root/'restoration-instruction-bound.json').read_bytes())
         if (bound.get('admitted') is not True
                 or type(bound.get('instruction_bound')) is not int
-                or bound['instruction_bound'] > (options.execution_instruction_limit or 1000000)
+                or bound['instruction_bound'] > functional_instruction_limit()
                 or options.program_size_limit_bytes is not None
                 and len(self._binary) > options.program_size_limit_bytes):
             raise ValueError('resident template exceeds current instruction or image budget')

@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from merlin.compiler.semantic.target_binding import NativeCompilationError
+from .limits import functional_instruction_limit, host_poll_budget
 from .soc import HOST_STACK_BYTES, SOC, carrier_clock
 
 
@@ -413,7 +414,7 @@ def deployment_requirements(regions, native_root, *, soc=None):
                 host_map=dict(imem_address=imem.base, imem_bytes=imem.capacity_bytes,
                               csr_address=soc.resource("atlas.csr").address),
                 imem_address_convention="host_map.imem_address + image.imem_offset_bytes",
-                max_polls=10000000,
+                max_polls=host_poll_budget(functional_instruction_limit()),
                 transport_timeout_seconds=60, transport_clock_hz_bound=1_000_000_000,
                 runtime=dict(host_type="atlas_host", io_type="atlas_tile_memory_io",
                              start="atlas_host_start", wait="atlas_host_wait",
