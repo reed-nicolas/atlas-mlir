@@ -13,7 +13,7 @@ namespace {
 // Identity of the arithmetic, bound ISA and memories implemented by this
 // compiler. Merlin separately verifies each input's design and contract pins.
 constexpr llvm::StringLiteral implementedContract =
-    "66ff436c64dfdf7f218ecee308a595c3c6ef2c62c3a82ed1202dc0e00b93f155";
+    "410585c4ace4b8b7c457d7e03355a46a38d9a2b69390e4c7932a318c79fe6cd2";
 
 struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MerlinInputToTile)
