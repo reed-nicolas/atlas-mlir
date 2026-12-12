@@ -1,0 +1,56 @@
+"""The virtual-to-image back half shared by every Atlas device program.
+
+tools/compile.py lowers a Merlin tile to virtual Atlas IR and calls
+`virtual_to_image`; the VPU emitter does the same from its own virtual IR.
+"""
+from __future__ import annotations
+
+from collections import Counter
+import struct
+import subprocess
+
+from merlin.contracts import isa
+from merlin.contracts.forbidden import forbidden
+
+
+def checked_image(design, words, products):
+    modes = design.isa["instructions"]
+    disallowed = forbidden(design)
+    counts = Counter()
+    image = bytearray()
+    for encoded in words:
+        word = int(encoded, 16)
+        name, operands = isa.decode(modes, word)
+        if name in disallowed:
+            raise ValueError(disallowed[name].why())
+        if isa.encode(modes, name, operands) != word:
+            raise ValueError(f"native word {word:08x} differs from the declared encoding of {name}")
+        counts[name] += 1
+        image.extend(struct.pack("<I", word))
+    for name, required in products.items():
+        if counts[name] != required:
+            raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
+    return image, dict(sorted(counts.items()))
+
+
+def virtual_to_image(work, lower, emit, design, passes, products, geometry, check_binary):
+    """Lower `work/virtual.mlir` to a checked image in `work/program.bin`.
+
+    `lower(src, dest, names)` runs atlas-opt in `work`, `passes` are the
+    policy's optimization passes, and `check_binary` is the DMA ring check.
+    Returns the image, its words, and its instruction counts.
+    """
+    lower("virtual.mlir", "optimized.mlir", passes)
+    lower("optimized.mlir", "machine.mlir", ["atlas-compile-unscheduled"])
+    lower("machine.mlir", "llvm.mlir", ["convert-atlas-to-llvm"])
+    words = subprocess.check_output([emit, "machine.mlir"], cwd=work, text=True).splitlines()
+    image, counts = checked_image(design, words, products)
+    if not image:
+        raise ValueError("native emitter returned no instructions")
+    if len(image) > geometry.imem_bytes:
+        raise ValueError("emitted image exceeds selected instruction memory capacity")
+    dma = check_binary(image)
+    if dma["status"] != "PASS":
+        raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
+    (work / "program.bin").write_bytes(image)
+    return image, words, counts
