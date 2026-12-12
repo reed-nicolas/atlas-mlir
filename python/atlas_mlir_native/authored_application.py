@@ -694,6 +694,36 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
+def _ddr_vpu_count(tiles, needed, today, candidate):
+    """Try today's proved count first, then grow only in DDR.
+
+    Every attempted body goes through the shared image gate. A refusal leaves
+    the last proved schedule available; on chip we retain indexed windows.
+    """
+    if tiles.selection.onchip or needed <= today:
+        return None
+    low, high = today, min(2 * today, needed)
+    best = None
+    while True:
+        key, build = candidate(high)
+        if tiles.admits(key, build):
+            low, best = high, (high, key, build)
+            if low == needed:
+                break
+            high = min(2 * low, needed)
+        else:
+            high -= 1
+            while low < high:
+                count = (low + high + 1) // 2
+                key, build = candidate(count)
+                if tiles.admits(key, build):
+                    low, best = count, (count, key, build)
+                else:
+                    high = count - 1
+            break
+    return best if best and -(-needed // best[0]) < -(-needed // today) else None
+
+
 def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
     selection = tiles.selection
     geometry = selection.geometry
@@ -716,6 +746,18 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
         frame = (inputs, dict(outputs[0], bytes=width * geometry.result_bytes))
         return image, frame, True, None, work
 
+    # Prove the existing indexed schedule before considering an optional stream.
+    selection._prove(key, build)
+    def candidate(size):
+        def stream(work):
+            image, (inputs, outputs) = vpu_image.compile_stream_image(
+                row, size, selection.design, geometry, selection.binaries, work)
+            return image, (inputs, dict(outputs[0], bytes=size * geometry.result_bytes)), True, None, work
+        return ("vpu-stream", row.name, size, row.sequence), stream
+    plan = _ddr_vpu_count(tiles, needed, width, candidate)
+    if plan is not None:
+        width, key, build = plan
+        launches = -(-needed // width)
     index, _, ports, _, _ = tiles.image(key, build)
     operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
@@ -1138,6 +1180,17 @@ def _staged_phase(tiles, match, op, entry):
             row, count, selection.design, geometry, selection.binaries, work, group_width=width)
         return image, ports, True, None, work
 
+    selection._prove(key, build)
+    def candidate(size):
+        def stream(work):
+            image, ports = vpu_image.compile_stream_image(
+                row, size * parts, selection.design, geometry, selection.binaries, work, group_width=width)
+            return image, ports, True, None, work
+        return ("staged-stream", row, width, size * parts), stream
+    plan = _ddr_vpu_count(tiles, groups, count // parts, candidate)
+    if plan is not None:
+        group_count, key, build = plan
+        launches = -(-groups // group_count)
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype)

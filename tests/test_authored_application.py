@@ -630,3 +630,18 @@ def test_host_exp2_uses_qualified_powf(tmp_path):
     text = buffered.read_text()
     assert 'math.exp2' not in text
     assert 'math.powf' in text
+
+
+@pytest.mark.parametrize('onchip,cap,expected', [(True, 20, None), (False, 20, 20), (False, 4, None)])
+def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap, expected):
+    from types import SimpleNamespace
+    from atlas_mlir_native.authored_application import _ddr_vpu_count
+
+    tried = []
+    def admits(key, build):
+        tried.append(key)
+        return key <= cap
+    tiles = SimpleNamespace(selection=SimpleNamespace(onchip=onchip), admits=admits)
+    plan = _ddr_vpu_count(tiles, 40, 4, lambda size: (size, None))
+    assert (None if plan is None else plan[0]) == expected
+    assert (not tried) if onchip else tried[0] == 8
