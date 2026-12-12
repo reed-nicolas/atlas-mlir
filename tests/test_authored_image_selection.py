@@ -6,6 +6,7 @@ import os
 import pytest
 import torch
 from m2m import convert
+from m2m.api import _convert_exported_program
 from m2m.ir.text import module_to_text
 from merlin.contracts import load_design
 from xdsl.dialects.builtin import ArrayAttr, StringAttr, TensorType, bf16, f32, i8, i32
@@ -13,12 +14,12 @@ from xdsl.dialects.func import ReturnOp
 
 from atlas_mlir.deploy_session import SessionStages
 from atlas_mlir.toolchain import bin_dir, data_root
-from atlas_mlir_native import device_image
+from atlas_mlir_native import authored_application, device_image
 from atlas_mlir_native.authored_application import publish_application
-from atlas_mlir_native.authored_capture import _staged_source_sites, _vpu_literals
+from atlas_mlir_native.authored_capture import _permutation_sites, _repeat_reshape_sites, _staged_source_sites, _vpu_literals
 from atlas_mlir_native.authored_images import ImageSelection
 from atlas_mlir_native.mixed import MixedProgram, _describe, digest
-from atlas_mlir_native.mixed_authored import AuthoredSource, vpu_match
+from atlas_mlir_native.mixed_authored import AuthoredSource, TypedSource, vpu_match
 from atlas_mlir_native.model_import import decompositions
 from atlas_mlir_native.options import CodegenOptions, codegen_options
 from atlas_mlir_native.prepare_native import ApplicationSource, storage
@@ -270,3 +271,142 @@ def test_f2_refusal_precedes_placement(tmp_path, monkeypatch, limit, image_count
         stages.build(bundle)
     published = json.loads((tmp_path / "compiled/application/deployment.json").read_text())
     assert len(published["provider"]["images"]) == image_count
+
+
+def test_refused_cast_tail_preserves_host_route(tmp_path, monkeypatch):
+    class CastAndRelu(torch.nn.Module):
+        def forward(self, x, y):
+            return x.to(torch.bfloat16), y.relu()
+
+    args = (torch.ones(2 * 26_112 + 35), torch.ones((2, 16), dtype=torch.bfloat16))
+    saved = torch.export.export(CastAndRelu(), args)
+    imported = convert(saved, args)
+    receipt = dict(atlas=dict(calls=[]))
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(imported.module))
+    design, binaries = load_design(os.environ["MERLIN_OOT_DESIGN"]), bin_dir()
+    original_proof = device_image.prove_instruction_budget
+    proved = []
+
+    def record(work, binaries):
+        original_proof(work, binaries)
+        proved.append((work / "virtual.mlir").read_text())
+
+    def bind():
+        return AuthoredSource(path, arguments=imported.arguments, values=args, receipt=receipt,
+                              image_selection=ImageSelection(design, binaries))
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", record)
+    admitted = bind()
+    cast, = (cmd["key"] for cmd in admitted.commands if cmd["target"] == "device"
+             and vpu_match(admitted.nodes[cmd["key"]])[0].cast)
+    cast_keys = [key for key in admitted.image_selection.candidates if key[0] == "cast"]
+    assert [key[-1] for key in cast_keys] == [26_112, 35]
+    assert len(proved) == len(admitted.image_selection.candidates) == 3
+    tail = proved[admitted.image_selection.candidates[cast_keys[-1]][0]]
+    refusals = []
+
+    def refuse(work, binaries):
+        if (work / "virtual.mlir").read_text() == tail:
+            refusals.append(work)
+            raise ValueError("injected cast tail proof refusal")
+        original_proof(work, binaries)
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", refuse)
+    fallback = bind()
+    assert len(refusals) == 1
+    assert next(cmd["target"] for cmd in fallback.commands if cmd["key"] == cast) == "host"
+    unproved = TypedSource(path, arguments=imported.arguments, values=args)
+    assert next(cmd["target"] for cmd in unproved.commands if cmd["key"] == cast) == "host"
+    assert fallback.returns == admitted.returns
+    mixed = MixedProgram(fallback, _describe(fallback), "test")
+    out = tmp_path / "application"
+    publish_application(mixed, design, out, clock=1, binaries=binaries, runtime=data_root() / "runtime")
+    published = json.loads((out / "deployment.json").read_text())
+    assert len(published["provider"]["images"]) == 1
+
+
+def test_standalone_repeat_charges_resident_dispatch(tmp_path, monkeypatch):
+    class Repeat(torch.nn.Module):
+        def forward(self, x):
+            return x.expand(1, 4, 8, 64, 64).reshape(1, 32, 64, 64)
+
+    args = (torch.ones((1, 4, 1, 64, 64), dtype=torch.bfloat16),)
+    saved = torch.export.export(Repeat(), args)
+    repeats = _repeat_reshape_sites(saved.graph.nodes)
+    (site, binding), = repeats.items()
+    imported = _convert_exported_program(saved, args, conv_lowering=None, decompositions=decompositions("chip_bf16"),
+                                         source_results=((site, 0), (binding["expand"], 0), (binding["operand"], 0)))
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(imported.module))
+    design, binaries = load_design(os.environ["MERLIN_OOT_DESIGN"]), bin_dir()
+    receipt = {"atlas": {"calls": [], "repeat_reshape_sites": repeats}}
+    proved = []
+    original_proof = device_image.prove_instruction_budget
+
+    def record(work, binaries):
+        try:
+            original_proof(work, binaries)
+        finally:
+            proved.append(json.loads((work / "instruction_bound.json").read_text()))
+
+    monkeypatch.setattr(device_image, "prove_instruction_budget", record)
+    for cap, admitted in ((5978, False), (5980, True)):
+        with codegen_options(CodegenOptions(execution_instruction_limit=cap)):
+            selection = ImageSelection(design, binaries)
+            adapter = AuthoredSource(path, arguments=imported.arguments, values=args, receipt=receipt,
+                                     image_selection=selection)
+        assert bool(adapter.layouts) is admitted
+        assert {cmd["target"] for cmd in adapter.commands} == ({"device"} if admitted else {"host"})
+        bound = proved[-1]
+        assert bound["instruction_bound"] == 5978
+        assert bound["launch_instruction_bound"] == 5980
+        assert bound["admitted"] is admitted
+
+
+@pytest.mark.parametrize("family", ["repeat_reshape", "permutation"])
+def test_onchip_layout_overflow_retries_on_host(tmp_path, monkeypatch, family):
+    class Layout(torch.nn.Module):
+        def forward(self, x):
+            if family == "repeat_reshape":
+                return x.expand(1, 4, 8, 4, 16).reshape(1, 32, 4, 16)
+            return x.transpose(0, 1)
+
+    shape = (1, 4, 1, 4, 16) if family == "repeat_reshape" else (2, 3, 16)
+    args = (torch.ones(shape, dtype=torch.bfloat16),)
+    saved = torch.export.export(Layout(), args)
+    capture = _repeat_reshape_sites if family == "repeat_reshape" else _permutation_sites
+    bindings = capture(saved.graph.nodes)
+    (site, binding), = bindings.items()
+    sources = [(site, 0), (binding["operand"], 0)]
+    if family == "repeat_reshape":
+        sources.append((binding["expand"], 0))
+    imported = _convert_exported_program(saved, args, conv_lowering=None, decompositions=decompositions(),
+                                         source_results=tuple(sources))
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(imported.module))
+    selection = ImageSelection(load_design(os.environ["MERLIN_OOT_DESIGN"]), bin_dir(), onchip=True)
+    attempted = []
+
+    def size_application(mixed, _out, *, clock, runtime, tiles, window_only):
+        assert window_only
+        adapter = mixed.adapter
+        if not attempted:
+            (op, (match, parts)), = adapter.layouts.items()
+            attempted.append(op)
+            authored_application._layout_phase(tiles, match, op, "proof", parts=parts)
+            raise authored_application.DeviceWindowOverflow("injected linked window overflow")
+        assert not adapter.layouts
+        attempted.append(None)
+
+    monkeypatch.setattr(authored_application, "_publish_application", size_application)
+    adapter = AuthoredSource(path, arguments=imported.arguments, values=args,
+                             receipt={"atlas": {"calls": [], f"{family}_sites": bindings}},
+                             image_selection=selection)
+    assert len(attempted) == 2, "an optional layout must retry after window overflow"
+    op, retry = attempted
+    assert retry is None and op in selection.excluded
+    assert op not in adapter.layout_inputs
+    command, = (cmd for cmd in adapter.commands if adapter.nodes[cmd["key"]] is op)
+    assert command["target"] == "host"
+    assert tuple(adapter.slots[key] for key in command["reads"]) == tuple(op.operands)

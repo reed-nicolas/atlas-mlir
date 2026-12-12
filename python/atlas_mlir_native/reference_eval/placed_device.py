@@ -44,7 +44,8 @@ _REDUCTIONS = {"aten.sum.dim_IntList", "aten.sum.default", "aten.mean.dim", "ate
 
 def handles(target):
     """Static adapter coverage; placement, rules and domains are checked later."""
-    return (source_family(target) is not None or target in _SOFTMAX or target in _BINARY or target in _UNARY
+    row = source_family(target)
+    return (row is not None and not row.transport or target in _SOFTMAX or target in _BINARY or target in _UNARY
             or target in _REDUCTIONS or target == "aten.pow.Tensor_Scalar")
 
 
@@ -540,15 +541,19 @@ def _masked_scores(args, kwargs, rules):
 def _quantizer(row, args, kwargs, rules):
     x, mode, reduction, rule, static, code_dtype, tag, rows = device._arguments(
         args, kwargs, ("x", "mode", "reduce", "rule", "static_exp", "code_dtype", "tag", "rows"), ("", 32))
-    words = device._typed(x, "bf16")
+    if not isinstance(x, Tensor) or x.dtype not in {"bf16", "f32"}:
+        raise ValueError("selected activation quantizer requires BF16 or FP32 source bytes")
+    words = x.raw
     if (not words.size or (rule, code_dtype) != ("ref", "uint8") or not isinstance(tag, str)
             or type(rows) is not int or rows < 1):
-        raise ValueError("selected activation quantizer differs from its BF16 source contract")
+        raise ValueError("selected activation quantizer differs from its source contract")
     device._rules(rules, contraction=False)
     if mode == "static" and reduction == "tensor" and type(static) is int and -127 <= static <= 127:
+        if x.dtype == "f32":
+            words = device.bf16_bits(words.view(np.float32))
         codes = device.pack_bf16(words, static + 127)
         exponents = np.asarray(static, np.int32)
-    elif mode == "dynamic" and static is None and reduction == "head":
+    elif x.dtype == "bf16" and mode == "dynamic" and static is None and reduction == "head":
         outer, width = row.group_shape(words.shape)
         shape = outer + (1,) * (words.ndim - len(outer))
         codes, exponents = evaluate_sequence(_rtl(rules), row, (words.reshape(-1, width),), guarded=False)
@@ -565,6 +570,44 @@ def call(target, args, kwargs, rules):
     routes = rules.get("selected_routes", [])
     selected_family = rules.get("source_family")
     row = source_family(target, selected_family)
+    if row is not None and row.cast and selected_family is not None:
+        from .evaluator import _convert
+        device._rules(rules, contraction=False)
+        return _convert(args[0], row.cast[1], cast_policy=row.cast[2])
+    if row is not None and row.fp32_binary == "mul_one":
+        _rtl(rules)
+        with np.errstate(invalid="ignore"):
+            result = np.multiply(args[0].raw.view(np.float32), np.float32(args[1]), dtype=np.float32)
+        return Tensor(result.view(np.uint32), "f32")
+    if row is not None and row.fp32_binary:
+        _rtl(rules)
+        def fp32(value):
+            if not isinstance(value, Tensor):
+                return np.float32(value)
+            if value.dtype == "i64":
+                return value.raw.astype(np.float32)
+            bits = value.raw if value.dtype == "f32" else value.raw.astype(np.uint32) << 16
+            return bits.view(np.float32)
+
+        with np.errstate(invalid="ignore", over="ignore", under="ignore"):
+            operation = {"add": np.add, "sub": np.subtract, "mul": np.multiply}[row.fp32_binary]
+            result = operation(*(fp32(value) for value in args), dtype=np.float32)
+        if np.any(np.isnan(result)):
+            raise ValueError("FP32 binary row refuses NaNs and undefined arithmetic")
+        value = Tensor(result.view(np.uint32), "f32")
+        if rules.get("fp32_result_dtype") == "bf16":
+            from .evaluator import _convert
+            from ..families import PYTORCH_RNE
+            return _convert(value, "bf16", cast_policy=PYTORCH_RNE)
+        return value
+    if row is not None and row.name == "qk_scale":
+        _rtl(rules)
+        source, scale = args
+        magnitude = source.raw & 0x7fffffff
+        if np.any((source.raw & 0xffff) | (magnitude >= 0x7f800000)
+                  | ((magnitude != 0) & (magnitude < 0x02000000))):
+            raise ValueError("QK scale readout requires widened finite BF16 with a normal or zero FP32 product")
+        return Tensor(np.multiply(source.raw.view(np.float32), np.float32(scale)), "f32")
     if row is not None and row.name == "softmax" and selected_family is not None:
         modifier = "half_to_float" if target == "aten._softmax.default" else "dtype"
         _signature(args, kwargs, 2, 3, (modifier,))
