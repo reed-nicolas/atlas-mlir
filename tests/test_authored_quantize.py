@@ -257,3 +257,50 @@ def test_split_head_proof_requires_both_images(target, monkeypatch):
     assert proof_ports == [list(partial.ports()[1]), list(pack.ports()[1])]
     phase = _quantize_phase("test_pack", op, list(op.results))
     assert "outputs[0]" in phase and "outputs[1]" in phase
+
+
+def test_repeated_head_staging_reads_the_original_words(tmp_path):
+    import shutil
+    import subprocess
+
+    from atlas_mlir_native.authored_quantize import _write_input, view_run
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("C compiler is required")
+    index_shape, strides = (2, 3, 32), (32, 0, 1)
+    assert view_run(index_shape, strides) == 32
+    code = _write_input("32u", 96, "96u", (index_shape, strides), "  ")
+    path = tmp_path / "stage.c"
+    path.write_text("""
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static uint16_t input[64], output[112];
+typedef struct { struct { void *context; int (*write)(void *, size_t, const uint8_t *, size_t); } io; } context;
+static int write(void *opaque, size_t address, const uint8_t *value, size_t bytes) {
+  (void)opaque;
+  if (address < 32 || address + bytes > sizeof output) return -1;
+  memcpy((uint8_t *)output + address, value, bytes);
+  return 0;
+}
+static int stage(context *ctx, const uint16_t *source) {
+""" + code + """
+  return 0;
+}
+int main(void) {
+  context ctx = {{0, write}};
+  for (size_t i = 0; i < 64; ++i) input[i] = (uint16_t)i;
+  if (stage(&ctx, input)) return 1;
+  ((uint8_t *)input)[66] ^= 128;
+  if (stage(&ctx, input)) return 1;
+  for (size_t i = 0; i < 16; ++i) if (output[i]) return 1;
+  for (size_t i = 0; i < 96; ++i) if (output[16 + i] != input[32 + i % 32]) return 1;
+  return 0;
+}
+""")
+    binary = tmp_path / "stage"
+    subprocess.run([cc, "-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", path, "-o", binary],
+                   check=True)
+    subprocess.run([binary], check=True)
