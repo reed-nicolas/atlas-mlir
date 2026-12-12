@@ -55,52 +55,29 @@ ctest --test-dir build --output-on-failure
 Set `LD_LIBRARY_PATH=/path/to/compiler/lib:$LD_LIBRARY_PATH` when it differs
 from the system runtime; check with `build/bin/atlas-opt --version`.
 
-`ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532` with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
+`ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `PENGUIN_PIN` in [`penguin_model.py`](python/atlas_mlir/exactness/penguin_model.py), the one record of that pin, with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
 
-The LEGACY test modules in `test/legacy-npu-model-tests.txt` still need `npu_model`. CTest registers them, with the label `legacy-npu-model`, only when `-DATLAS_NPU_MODEL_ROOT` names an `npu_model` checkout (tested at `b97b2f5` with Python 3.14), and adds that path to `PYTHONPATH`. Install its dependencies before configuring.
+The modules in `test/merlin-frontend-api-tests.txt` run on penguin-perfmodel or need no model but import the Merlin frontend API that the pinned Merlin no longer has, so CTest registers them only when `ATLAS_MERLIN_FRONTEND_SRC` names a Merlin `src` folder that has it, such as an export of Merlin 14449d5. The modules in `test/merlin-application-api-tests.txt` also need the application adapter port before CTest can register them.
 
 CTest runs the portable tests with no hardware. Tests that run the RTL need
-`ATLAS_RTL_ROOT`, `ATLAS_MODEL_ROOT`, `ATLAS_ASSEMBLER_ROOT`, `ATLAS_ARC_MODEL`,
-`ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
+`ATLAS_RTL_ROOT`, `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
 
-The full native/evaluator suite also needs the selected Merlin source and, for
-the LEGACY tests, an unpacked `npu_model` source tree with its Python dependencies. In particular,
-the arithmetic checks read `tests/rtl/arithmetic.json`; a model wheel alone
-does not include that reference fixture. Select these before running CTest:
+The full native suite also needs the selected Merlin source:
 
 ```sh
 export MERLIN_NATIVE_ROOT=/path/to/merlin
-export NPU_MODEL_ROOT=/path/to/npu_model
-export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT:$NPU_MODEL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-These are test dependencies; ordinary compilation does not consume the model
-or its reference results. Hardware and model-execution tests remain opt-in.
+Hardware and model-execution tests remain opt-in.
 
 The full native C export tests also need Clang with RISC-V target support, both
 on `PATH` and in `ATLAS_LLVM_BIN`. The native independence test uses
 `merlin-targetgen` beside the selected Python interpreter or on `PATH`.
 
-`ATLAS_ASSEMBLER_ROOT` selects the directory containing `atlas_asm.py`.
-The shared test helper runs canonical npu_model assembly in a Python 3.14
-subprocess; CTest keeps its own Python interpreter and test dependencies.
-The tests that use it are LEGACY tests.
-Initialize Atlas's `npu-model` submodule and install `uv`, then prepare its
-locked dependencies outside the source tree:
-
-```sh
-export ATLAS_ASSEMBLER_ROOT=/path/to/atlas-npu/baremetal
-export NPU_MODEL_DIR=/path/to/atlas-npu/npu-model
-export UV_PROJECT_ENVIRONMENT="$PWD/out/assembler-venv"
-uv sync --locked --no-install-project --project "$NPU_MODEL_DIR" --python 3.14
-ctest --test-dir build --output-on-failure
-```
-
-`NPU_MODEL_DIR` defaults to Atlas's sibling `npu-model` directory and must
-match its gitlink. A selected but missing tool or dependency fails the test.
-These assembler revisions are separate from the recorded RTL/model evidence.
+`test/atlas_assembler.py` encodes assembly with penguin-perfmodel's ISA table (`ATLAS_PENGUIN_ROOT`). It is the only assembler the tests use.
 
 ## Quick start
 
@@ -176,7 +153,7 @@ scratchpad for Puffin over JTAG and refuses an overflow. `--simulate` runs the
 packaged positive and negative in Spike. See the [deployment guide](docs/deployment.md)
 for compiler prerequisites and limits.
 
-EXACT and every staged step execute device launches in penguin-perfmodel at `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532`, built with `cargo build --release --features rtl-numerics`. Set `ATLAS_PENGUIN_ROOT` to that clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
+EXACT and every staged step execute device launches in penguin-perfmodel at `PENGUIN_PIN`, built with `cargo build --release --features rtl-numerics`. Set `ATLAS_PENGUIN_ROOT` to that clean checkout. The [exactness checker README](python/atlas_mlir/exactness/README.md) lists the other settings.
 
 For a JTAG bench handoff, run both packaged file-only checks:
 

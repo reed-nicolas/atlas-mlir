@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python/atlas_mlir/exactness"))
 import penguin_model  # noqa: E402
+import penguin_runtime  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not os.environ.get("ATLAS_PENGUIN_ROOT"), reason="ATLAS_PENGUIN_ROOT is unset")
 
@@ -72,7 +73,24 @@ def test_dma_from_vmem_bus_window_and_back_to_dram():
                                     dump_dram=[(0x8000_0000, 64)], interlocked=True)
     assert (run.halt, run.error) == ("ebreak", None)
     assert run.vmem == [payload] and run.dram == [payload]
+    assert [(row["op"], row["mem"], row["addr"], row["vmem"], row["bytes"]) for row in run.dma] == [
+        ("load", "vmem", 0x200C_0000, 0x1000, 64), ("store", "dram", 0x8000_0000, 0x1000, 64)]
     assert run.units["DMA0"]["instructions"] == 2  # dma.load and dma.store; dma.wait waits at issue
+
+
+def test_real_ddr_store_one_beat_past_window_is_refused():
+    base = 0x9000_0000
+    window = penguin_runtime.dma_window(base, 64, 64, memory="dram")
+    payload = bytes(range(64))
+    program = words(lui(1, base >> 12), addi(1, 1, 64), addi(2, 0, 64),
+                    dma(True, 1, 0, 2), dma_wait(), EBREAK)
+    run = penguin_model.run_program(program, vmem=[(0, payload)], dump_dram=[(base + 64, 64)],
+                                    interlocked=True, trace=True)
+    assert (run.halt, run.error) == ("ebreak", None)
+    assert run.dram == [payload]
+    assert penguin_runtime.check_dma_evidence(run) == {"store": 1}
+    with pytest.raises(AssertionError, match=r"DMA store leaves published window: 0x90000040\+64"):
+        penguin_runtime.check_dma_bounds(run.dma, window, launch=1)
 
 
 def test_numerics_bridge_matches_rtl_cases():

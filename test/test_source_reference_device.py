@@ -156,8 +156,7 @@ class DeviceReferenceTest(TestCase):
         args = qlinear_args([[0x38]], [[0x38]])
         cases = [("selected_unit", None, "selected_unit"), ("k_order", "K32", "k_order"),
                  ("numerics", "pytorch", "numerics=rtl"),
-                 ("reference_model_revision", "other", "pinned penguin-perfmodel"),
-                 ("npu_model_revision", "b97b2f5", "stale npu_model_revision is refused")]
+                 ("reference_model_revision", "other", "pinned penguin-perfmodel")]
         for key, value, message in cases:
             selected = rules()
             selected[key] = value

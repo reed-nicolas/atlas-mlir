@@ -1,8 +1,7 @@
 """Spill execution on penguin-perfmodel, the Atlas reference (requires ATLAS_PENGUIN_ROOT), separate from RTL checks.
 
-Ported from npu_model (numerics="rtl"; the MXU cases used randomize_init seed 187). penguin-perfmodel has no randomized
-register initialization, so VMEM is filled with 0xCD as before and every other state starts at the model's reset.
-MODEL_REVISION and model_instruction stay exported for the modules that still import them.
+Ported from npu_model (numerics="rtl"; the MXU cases used randomize_init seed 187). penguin-perfmodel starts the
+registers and MXU buffers from penguin_model.REGISTER_SEED instead, and VMEM is filled with 0xCD as before.
 """
 
 import json
@@ -27,12 +26,6 @@ from test_spill_resources import (
     scalar_pressure,
 )
 from test_virtual_spilling import ROOT, compile_program, pressure
-
-MODEL_REVISION = '337e9f249f938a1dff007ddf8a763e5cd4b3aa2b'
-
-
-from tools.model_instructions import model_instruction
-
 
 DRAM_BASE = 0x90000000
 

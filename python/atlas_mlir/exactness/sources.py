@@ -13,7 +13,6 @@ import sys
 import types
 
 RUNTIME = ("model_runtime", "penguin_model", "penguin_runtime")  # in import order: penguin_runtime imports both
-LEGACY_RUNTIME = ("model_runtime", "functional_runtime")  # LEGACY npu_model backend: functional_runtime imports model_runtime
 INTERFACES = ('check_variant_inventory', 'check_program_decode', 'model_instructions')
 
 

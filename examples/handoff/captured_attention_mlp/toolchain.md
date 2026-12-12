@@ -6,7 +6,8 @@ LLVM/MLIR 24: [llvm/llvm-project](https://github.com/llvm/llvm-project) at
 `eec153d7cb0fd334d6e1f71d66bbfa3619333809` (`24.0.0git`). Merlin's
 `tools/build-llvm.sh` checks out and verifies the pinned LLVM commit, then builds
 Clang and MLIR with the X86 and RISCV targets. It needs CMake 3.31 or newer
-(about 19 GB for source, build, and install). An existing install of the same commit works too.
+(about 19 GB for source, build, and install). An existing install of the
+same commit works too.
 
 Pass the install's `bin` directory as the third argument:
 

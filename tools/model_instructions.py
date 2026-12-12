@@ -5,15 +5,13 @@ encoder: every word the RTL-inventory decoder (tools/check_program_decode.py) ac
 under penguin-perfmodel's own ISA table (src/isa/instructions.rs, the define_isa! rows, with the slot layouts in
 src/isa/encoding.rs) as the same operation, and must re-encode from its penguin operands to the identical word.
 
-model_instruction(row, inventory, isa=None) keeps its signature. With isa=None (or a PenguinISA) it returns a
-PenguinInstruction record. LEGACY: when the caller passes npu_model's isa_definition module, or isa is None and
-ATLAS_REFERENCE_MODEL=npu_model, it builds and re-encodes an npu_model instruction object as before.
+model_instruction(row, inventory, isa=None) returns a PenguinInstruction record, binding against isa (a PenguinISA)
+or, by default, the ISA table of the checkout at ATLAS_PENGUIN_ROOT.
 """
 
 from dataclasses import dataclass, field
 from functools import lru_cache
 from hashlib import sha256
-import inspect
 import os
 from pathlib import Path
 import re
@@ -99,7 +97,7 @@ class PenguinISA:
 
 @dataclass(frozen=True)
 class PenguinInstruction:
-    """A word as penguin-perfmodel decodes it. to_bytecode() mirrors the LEGACY npu_model object's method."""
+    """A word as penguin-perfmodel decodes it."""
     word: int
     variant: str
     mnemonic: str
@@ -153,21 +151,11 @@ def penguin_isa(root=None):
     return _load(str(Path(root).resolve()))
 
 
-def _legacy_selected(isa):
-    if isa is None:
-        return os.environ.get("ATLAS_REFERENCE_MODEL") == "npu_model"
-    return not isinstance(isa, PenguinISA)
-
-
 def model_instruction(row, inventory, isa=None):
     """Bind a decoded instruction and require an identical re-encoded word.
 
     Decode uses the existing RTL inventory, independently of the emitter and its JSON operand annotations.
     """
-    if _legacy_selected(isa):
-        if isa is None:
-            from npu_model.configs import isa_definition as isa
-        return _legacy_model_instruction(row, inventory, isa)
     table = isa or penguin_isa()
     mode, word = row["mode_id"], row["word_u32"]
     variant = next(v for v in inventory["variants"] if v["id"] == mode)
@@ -203,40 +191,3 @@ def program_bytes(instructions):
         else:
             words.append(item.to_bytecode())
     return b"".join(struct.pack("<I", word) for word in words)
-
-
-def _legacy_model_instruction(row, inventory, isa):
-    """LEGACY npu_model path: build an npu_model instruction object and require its encoding to equal the word."""
-    from npu_model.isa import SBType, SType, UJType, UType, VIType
-
-    mode = row["mode_id"]
-    variant = next(v for v in inventory["variants"] if v["id"] == mode)
-    name = mode.removesuffix("_ANY") if mode.startswith("DMA_") else variant["model_classes"][0]
-    cls, word = getattr(isa, name), row["word_u32"]
-    operands = {
-        "rd": (word >> 7) & 31,
-        "rs1": (word >> 15) & 31,
-        "rs2": (word >> 20) & 31,
-        "vd": (word >> 7) & 63,
-        "vs1": (word >> 13) & 63,
-        "es1": (word >> 13) & 63,
-        "vs2": (word >> 19) & 63,
-        "ch": (word >> 12) & 7,
-    }
-    if issubclass(cls, SBType):
-        immediate = row["fields"]["offset_bytes"]
-    elif issubclass(cls, UJType):
-        immediate = row["fields"]["offset"]
-    elif issubclass(cls, SType):
-        immediate = ((word >> 25) << 5) | ((word >> 7) & 31)
-    elif issubclass(cls, VIType):
-        immediate = word >> 16
-    elif issubclass(cls, UType):
-        immediate = word >> 12
-    else:
-        immediate = word >> 20
-    operands["imm"] = immediate
-    instruction = cls(**{name: operands[name] for name in inspect.signature(cls).parameters})
-    if instruction.to_bytecode() != word:
-        raise ValueError(f"npu_model instruction differs from word {row['word_index']}")
-    return instruction

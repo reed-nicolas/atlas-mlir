@@ -156,26 +156,10 @@ if(NOT "${atlas_model_identity_result}" STREQUAL "0")
     "with an rtl-numerics release build.\n"
     "${atlas_model_identity_output}${atlas_model_identity_error}")
 endif()
-# LEGACY: test modules listed in test/legacy-npu-model-tests.txt still need npu_model. They are registered, with the
-# label legacy-npu-model, only when ATLAS_NPU_MODEL_ROOT names an npu_model checkout.
-set(ATLAS_NPU_MODEL_ROOT "" CACHE PATH
-  "LEGACY: npu-model checkout containing npu_model, for the tests in test/legacy-npu-model-tests.txt")
-file(STRINGS ${PROJECT_SOURCE_DIR}/test/legacy-npu-model-tests.txt atlas_legacy_tests REGEX "^test_")
-set(atlas_legacy_enabled OFF)
-if(NOT "${ATLAS_NPU_MODEL_ROOT}" STREQUAL "")
-  if(NOT EXISTS "${ATLAS_NPU_MODEL_ROOT}/npu_model/__init__.py")
-    message(FATAL_ERROR "ATLAS_NPU_MODEL_ROOT=${ATLAS_NPU_MODEL_ROOT} contains no npu_model package.")
-  endif()
-  set(atlas_legacy_enabled ON)
-else()
-  list(LENGTH atlas_legacy_tests atlas_legacy_count)
-  message(STATUS "Skipping ${atlas_legacy_count} LEGACY npu_model test modules (set ATLAS_NPU_MODEL_ROOT to run them)")
-endif()
-set(atlas_model_python_path
-  "PYTHONPATH=path_list_prepend:${ATLAS_NPU_MODEL_ROOT}")
-# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel but import the Merlin frontend API that Merlin
-# removed before every pinned revision (a break that predates penguin-perfmodel). They are registered, with the label
-# merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that still has that API.
+# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel or need no model, but they import the Merlin
+# frontend API that Merlin removed before every pinned revision (a break that predates penguin-perfmodel). They are
+# registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that
+# still has that API.
 set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
   "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
 file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
@@ -195,13 +179,11 @@ set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
-  "${atlas_model_python_path}"
-  "ATLAS_PENGUIN_ROOT=set:${ATLAS_PENGUIN_ROOT}"
-  "ATLAS_NPU_MODEL_ROOT=set:${ATLAS_NPU_MODEL_ROOT}")
+  "ATLAS_PENGUIN_ROOT=set:${ATLAS_PENGUIN_ROOT}")
+file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-application-api-tests.txt atlas_merlin_application_api_tests REGEX "^test_")
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
-  list(FIND atlas_legacy_tests ${module} atlas_legacy_index)
-  if(NOT atlas_legacy_index EQUAL -1 AND NOT atlas_legacy_enabled)
+  if(module IN_LIST atlas_merlin_application_api_tests)
     continue()
   endif()
   list(FIND atlas_merlin_api_tests ${module} atlas_merlin_api_index)
@@ -223,9 +205,6 @@ foreach(test_file IN LISTS atlas_python_tests)
     ENVIRONMENT ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
-  if(NOT atlas_legacy_index EQUAL -1)
-    set_tests_properties(atlas-python-${module} PROPERTIES LABELS legacy-npu-model)
-  endif()
   if(NOT atlas_merlin_api_index EQUAL -1)
     set_tests_properties(atlas-python-${module} PROPERTIES LABELS merlin-frontend-api)
     set_property(TEST atlas-python-${module} APPEND PROPERTY ENVIRONMENT_MODIFICATION

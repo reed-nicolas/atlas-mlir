@@ -134,7 +134,7 @@ def test_multi_trip_execution_with_changing_addresses_and_a_relocated_branch(mak
     assert [(row["image_sha256"], row["imem_entry"]) for row in record["launches"]] == [
         (digests["a0"], 2), (digests["branch"], 5), (digests["a1"], 2), (digests["branch"], 5)]
     # Jump and delay slot, then ADDI ADDI for a0/a1 or ADDI BEQ, its delay slot for the branch program. penguin-perfmodel
-    # does not count the halting ECALL (npu_model counted it: [5, 6, 5, 6]); see $LANE/DISAGREEMENTS.md.
+    # does not count the halting ECALL.
     assert [row["instructions"] for row in record["launches"]] == [4, 5, 4, 5]
     assert record["imem_residency"]["imem_words_written"] == 3 + 5 + 2 * 4 + 2
 

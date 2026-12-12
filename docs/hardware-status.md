@@ -5,13 +5,11 @@ actually compute there, and where the RTL disagrees with `npu_model`.
 
 All results are for the pinned RTL, `atlas-npu`
 `0079c0541111197741a231c002e3843fa6f545b2` (its `sp26-fp-units` submodule is
-at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it is
-compared against is `npu_model`
-`b97b2f5a97e432141c4ef8504bec396651d77a8f`, the revision pinned in
-`python/atlas_mlir/provenance.py`. Later revisions of either may behave
-differently.
+at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it was
+compared against is `npu_model` `b97b2f5a97e432141c4ef8504bec396651d77a8f`.
+Later revisions of either may behave differently.
 
-penguin-perfmodel `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532` has since replaced `npu_model` as the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and are NOT RUN on penguin-perfmodel.
+penguin-perfmodel, pinned by `PENGUIN_PIN` in `python/atlas_mlir/exactness/penguin_model.py`, has since replaced `npu_model` as the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and are NOT RUN on penguin-perfmodel.
 
 "Tested on the RTL" means: the test builds a short Atlas program from the
 dialect, checks that its words match both the RTL repo's own assembler
@@ -181,10 +179,8 @@ Set these for the Python tests in `test/`:
 | --- | --- |
 | `ATLAS_OOT_BIN_DIR` | `bin/` of this repo's build (`atlas-opt`, `atlas-emit`) |
 | `ATLAS_LLVM_BIN` | LLVM tools used to build object files (`mlir-translate`, `llc`) |
-| `ATLAS_ASSEMBLER_ROOT` | `baremetal/` of the pinned `atlas-npu` checkout |
 | `ATLAS_RTL_ROOT` | the pinned `atlas-npu` checkout |
-| `ATLAS_MODEL_ROOT` | the pinned `npu_model-atlas` checkout (inventory check only) |
-| `ATLAS_ISSUE_RULES_ROOT` | a `penguin-perfmodel` checkout (src/hardware/*.rs; staleness check of `lib/AtlasIssueRulesTable.inc` only; defaults to `ATLAS_PENGUIN_ROOT`) |
+| `ATLAS_PENGUIN_ROOT` | the pinned `penguin-perfmodel` checkout, built with `--features rtl-numerics`; its `src/hardware/*.rs` also feed the staleness check of `lib/AtlasIssueRulesTable.inc` |
 | `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE` | ARC build of the standalone `AtlasCore` from the pinned RTL: shared library and state JSON |
 | `ATLAS_MODELIR_ROOT` | ModeLIR checkout providing `mlc.backends.cosim_atlas` |
 
@@ -226,10 +222,11 @@ ATLAS_MXU0_HEAD_PAD_FIXTURE="$WORK/mxu0-head-pad" \
 `CompiledProgramScalarCoreDiagnosticTest.scala` run whole compiled programs;
 [native-merlin-binding.md](native-merlin-binding.md) covers them.
 
-`tools/check_variant_inventory.py --rtl-root ... --model-root ...` checks the
-inventory JSON against the pinned sources (bit patterns, decoder controls,
-dialect op names, test names) and exits nonzero on drift. The CTest run does
-the same when `ATLAS_RTL_ROOT` and `ATLAS_MODEL_ROOT` are set.
+`tools/check_variant_inventory.py --rtl-root ...` checks the inventory JSON
+against the pinned RTL (bit patterns, decoder controls, dialect op names, test
+names) and exits nonzero on drift. The CTest run does the same when
+`ATLAS_RTL_ROOT` is set. `tools/model_instructions.py` binds each row's
+`model_classes` to penguin-perfmodel's ISA table on every checked program.
 
 ## Limits
 

@@ -39,10 +39,10 @@ class FenceReferenceTest(unittest.TestCase):
 
     def test_selected_core_fence_has_no_scalar_frontend_stall(self) -> None:
         keys = ("ATLAS_ARC_MODEL", "ATLAS_ARC_STATE", "ATLAS_MODELIR_ROOT",
-                "ATLAS_LLVM_BIN", "ATLAS_RTL_ROOT", "ATLAS_ASSEMBLER_ROOT")
+                "ATLAS_LLVM_BIN", "ATLAS_RTL_ROOT")
         if not all(os.environ.get(key) for key in keys):
-            self.skipTest("set selected-source-linked ARC, LLVM, ModeLIR, RTL and assembler paths")
-        model, state, modelir, _, rtl, _ = (
+            self.skipTest("set selected-source-linked ARC, LLVM, ModeLIR and RTL paths")
+        model, state, modelir, _, rtl = (
             pathlib.Path(os.environ[key]).resolve(strict=True) for key in keys)
         self.assertEqual(subprocess.check_output(
             ["git", "-C", str(rtl), "rev-parse", "HEAD"], text=True).strip(), RTL_REVISION)

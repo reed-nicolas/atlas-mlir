@@ -4,11 +4,7 @@ Requires ATLAS_PENGUIN_ROOT (see python/atlas_mlir/exactness/penguin_model.py). 
 dump, so each program stores the registers it checks into VMEM with sw (scalar stores land in VMEM) and the test reads
 them back with --dump-vmem. Branch and jump immediates are in npu_model's units (2 per instruction), and links and the
 reported PC are instruction indices, as in npu_model.
-
-The LEGACY tests at the end run the same programs on npu_model's PhysicalFunctionalInterpreter as an independent
-oracle; they skip when npu_model is not importable.
 """
-import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -78,7 +74,10 @@ def test_redirects_execute_one_delay_slot_and_link_to_it():
         *stores,           # 11..19: x1..x9 to VMEM words 0..8
         ECALL,             # 20
         registers=9)
-    assert registers == [7, 0, 5, 11, 0, 11, 9, 17, 0]
+    # Registers start from penguin_model.REGISTER_SEED, so a skipped write leaves the seeded value, read here first.
+    _, seeded = run(*stores, ECALL, registers=9)
+    assert all(seeded[i] not in (0, 9, 13, 19) for i in (1, 4, 8))
+    assert registers == [7, seeded[1], 5, 11, seeded[4], 11, 9, 17, seeded[8]]
     assert (result.stop, result.halt, result.error, result.pc) == ("halt", "ecall", None, 21)
 
 
@@ -99,56 +98,3 @@ def test_control_flow_in_delay_slot_is_illegal(name, slot):
     assert result.stop == "error" and result.halt is None
     assert result.error == f"#1 {name}: control flow in a delay slot"
     assert result.instructions == 1
-
-
-# LEGACY: npu_model b97b2f5's PhysicalFunctionalInterpreter as an independent oracle for the same programs.
-legacy = pytest.mark.skipif(importlib.util.find_spec("npu_model") is None, reason="LEGACY: npu_model is not importable")
-
-
-def model_isa():
-    from npu_model.configs import isa_definition
-    return isa_definition
-
-
-def legacy_run(*instructions, **kwargs):
-    from npu_model.functional.program import FunctionalInstruction, FunctionalProgram
-    from functional_runtime import PhysicalFunctionalInterpreter
-
-    program = FunctionalProgram([FunctionalInstruction(index, instruction, index + 1, str(instruction))
-                                 for index, instruction in enumerate(instructions)])
-    return PhysicalFunctionalInterpreter().run(program, **kwargs)
-
-
-@legacy
-def test_legacy_redirects_execute_one_delay_slot_and_link_to_it():
-    isa = model_isa()
-    result = legacy_run(
-        isa.BEQ(rs1=0, rs2=0, imm=6), isa.ADDI(rd=1, rs1=0, imm=7), isa.ADDI(rd=2, rs1=0, imm=9),
-        isa.BNE(rs1=0, rs2=0, imm=6), isa.JAL(rd=3, imm=6), isa.ADDI(rd=4, rs1=0, imm=11),
-        isa.ADDI(rd=5, rs1=0, imm=13), isa.ADDI(rd=6, rs1=0, imm=11), isa.JALR(rd=7, rs1=6, imm=0),
-        isa.ADDI(rd=8, rs1=0, imm=17), isa.ADDI(rd=9, rs1=0, imm=19), isa.ECALL())
-    assert [result.state.read_xrf(index) for index in range(1, 10)] == [7, 0, 5, 11, 0, 11, 9, 17, 0]
-    assert (result.instructions_executed, result.final_pc, result.halt_reason) == (9, 12, "ecall")
-
-
-@legacy
-@pytest.mark.parametrize("name", ["ECALL", "EBREAK"])
-def test_legacy_halt_in_delay_slot_stops_before_the_target(name):
-    isa = model_isa()
-    halt = getattr(isa, name)()
-    result = legacy_run(isa.JAL(rd=0, imm=4), halt, isa.ADDI(rd=1, rs1=0, imm=1), max_instructions=2)
-    assert (result.instructions_executed, result.final_pc, result.halt_reason) == (2, 2, halt.mnemonic)
-    assert result.state.read_xrf(1) == 0
-
-
-@legacy
-@pytest.mark.parametrize("name,fields", [("BNE", dict(rs1=0, rs2=0, imm=4)), ("JAL", dict(rd=0, imm=4)),
-                                         ("JALR", dict(rd=0, rs1=0, imm=3))])
-def test_legacy_control_flow_in_delay_slot_is_illegal(name, fields, monkeypatch):
-    isa = model_isa()
-    slot = getattr(isa, name)(**fields)
-    executed = []
-    monkeypatch.setattr(slot, "exec", executed.append)
-    with pytest.raises(RuntimeError, match=f"illegal control flow '{slot.mnemonic}' in the delay slot at PC 1"):
-        legacy_run(isa.JAL(rd=0, imm=4), slot, isa.ECALL(), isa.ECALL())
-    assert not executed

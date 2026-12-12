@@ -50,10 +50,6 @@ OOT_EXPORTER = "eea3faeedf42bf48673a353e86424443fd7990f4"
 PINS = {
     **{name: re.search(r"[0-9a-f]{40}", url).group() for name, url in INSTALL_URLS.items()},
     "atlas-torchao": "6400f1258dadc7c14ce623320062adda42cd826f",
-    # The Atlas reference model (not a Python distribution; checked by exactness/penguin_model.penguin_identity).
-    "penguin-perfmodel": "bb2d5cdfb085a46ea533e5635ebd7a55ce44b532",
-    # LEGACY: npu_model, used only by the ATLAS_REFERENCE_MODEL=npu_model backend and its qualification test.
-    "npu-model": "b97b2f5a97e432141c4ef8504bec396651d77a8f",
 }
 
 
@@ -102,8 +98,7 @@ def dependency_record(name, *, required=True):
         if direct.get("dir_info", {}).get("editable"):
             root = Path(unquote(urlparse(direct["url"]).path))
             revision = _git(root, "rev-parse", "HEAD")
-            module = {"npu-model": "npu_model"}.get(name, name)
-            spec = importlib.util.find_spec(module)
+            spec = importlib.util.find_spec(name)
             if spec is None or not spec.origin or not Path(spec.origin).resolve().is_relative_to(root):
                 raise toolchain.ToolchainError(f"imported {name} is outside its pinned editable checkout")
             if _git(root, "status", "--porcelain", "--untracked-files=no"):
