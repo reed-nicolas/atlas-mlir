@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from atlas_mlir_native import contracts
-from atlas_mlir_native.contracts import PRODUCT, QUANTIZE, contract_design, declare_contracts
+from atlas_mlir_native.contracts import PRODUCT, QUANTIZE, RELU, contract_design, contract_tables, declare_contracts
 
 
 @pytest.fixture
@@ -82,6 +82,23 @@ def test_linear_binds_the_stored_row_exponents(declared):
 def test_a_linear_call_outside_the_declared_domain_stays_unbound(declared, index, value):
     _, _, (_, declare) = declared
     assert declare((*LINEAR[:index], value, *LINEAR[index + 1:]), {}) is None
+
+
+def test_relu_on_one_bf16_tile_binds_to_vrelu_and_other_calls_stay_unbound(declared):
+    from m2m import contract_tile
+    from merlin.verification.tile import evaluator
+
+    design = declared[0]
+    kind, declare = contract_tile.binding("aten.relu.default")
+    bound = declare((_empty(torch.bfloat16, 32, 32),), {})
+    assert kind == "map" and bound.mapping == RELU and bound.operands == (0,) and not bound.configuration
+    assert bound.operand_types == bound.result_types == ("tensor<32x32xbf16>",)
+    assert declare((_empty(torch.float32, 32, 32),), {}) is None
+    assert declare((_empty(torch.bfloat16, 64, 32),), {}) is None
+    tables = contract_tables(design)
+    evaluator([design], tables)  # refuses words whose digest is not the declared table_sha256
+    words = memoryview(tables[(design.name, RELU)]).cast("H")
+    assert (words[0x3F80], words[0x8000], words[0xBF80], words[0x7FC0], words[0xFFC0]) == (0x3F80, 0, 0, 0x7FC0, 0)
 
 
 def test_declaring_a_design_again_is_idempotent_and_another_design_is_refused(design):
