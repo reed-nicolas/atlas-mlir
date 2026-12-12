@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that every producer in a straight-line Atlas image reaches its RTL floor before its first reader."""
+"""Check that Atlas producers reach their issue floors before dependent instructions."""
 
 from __future__ import annotations
 
@@ -9,6 +9,11 @@ import os
 from pathlib import Path
 import struct
 import sys
+
+if __package__:
+    from .check_program_decode import _operands
+else:
+    from check_program_decode import _operands
 
 # Floors in real issue cycles. Producer floors are atlas-npu eee27e2 baremetal/agentic/resources/isa_docs.md:35,
 # with row reductions at the top of its 32 to 37 range.
@@ -40,8 +45,14 @@ PAIR_FLOORS = {
     for user in ("VMATPUSH_AFP8", "VMATPUSH_ABF16", "VMATPOP_FP8", "VMATPOP_BF16", *_MATMULS)
 }
 _PAIRED = {producer for producer, _ in PAIR_FLOORS}
+_PAIR_DRAIN = {producer: max(floor for (mode, _), floor in PAIR_FLOORS.items() if mode == producer)
+               for producer in _PAIRED}
 _CONTROL = {"BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU", "JAL", "JALR"}
-_VMEM_READERS = ("VLOAD", "DMA_STORE_ANY")
+_HALTS = {"ECALL", "EBREAK"}
+_SCALAR_STORES = {"SB": 1, "SH": 2, "SW": 4}
+_SCALAR_LOADS = {"LB", "LH", "LW", "LBU", "LHU", "SELD"}
+_VMEM_READERS = _SCALAR_LOADS | {"VLOAD", "DMA_STORE_ANY"}
+_SCALAR_ACCESSES = _SCALAR_LOADS | _SCALAR_STORES.keys()
 
 
 def _signed12(value):
@@ -55,6 +66,35 @@ def _decode(design, image):
         raise ValueError("image length is not a whole number of words")
     modes = design.isa["instructions"]
     return [isa.decode(modes, word) for (word,) in struct.iter_unpack("<I", image)]
+
+
+def _blocks(words, image):
+    """Split before direct targets and after redirects and their slots."""
+    entries, slots = {0, len(words)}, set()
+    for pc, (name, _) in enumerate(words):
+        if name in _HALTS:
+            entries.add(pc + 1)
+        if name not in _CONTROL:
+            continue
+        if name == "JALR":
+            raise ValueError(f"word {pc}: JALR target is unknown")
+        slot = pc + 1
+        if slot >= len(words) or words[slot][0] in _CONTROL | _HALTS | {"DELAY"}:
+            raise ValueError(f"word {pc}: missing or illegal redirect delay slot")
+        word, = struct.unpack_from("<I", image, pc * 4)
+        if name == "JAL":
+            offset = _operands("atlas.jump", word, {"kind": "jal"})["offset"]
+        else:
+            offset = _operands("atlas.branch", word, {})["offset_bytes"]
+        target = pc + offset // 2
+        if not 0 <= target <= len(words):
+            raise ValueError(f"word {pc}: redirect leaves the program")
+        slots.add(slot)
+        entries.update((target, pc + 2))
+    if entries & slots:
+        raise ValueError(f"word {min(entries & slots)}: redirect targets a delay slot")
+    starts = sorted(entries)
+    return zip(starts, starts[1:])
 
 
 def _registers(row, operands, access):
@@ -72,14 +112,14 @@ def _registers(row, operands, access):
 
 
 def _vmem_ranges(design, words):
-    """[start, end) VMEM word ranges of vload, vstore, and dma.store, or None when not constant.
+    """Return VMEM byte ranges, with None for ranges that may alias anywhere.
 
-    vload and vstore start at bits 18:3 of the word address, so a 32-byte line holds 8 words, and move one MREG of
-    `tile` lines. A DMA moves the low 13 bits of its size register in bytes.
+    Scalar addresses name bytes. Vector and DMA addresses name words, and
+    vector transfers align the start to a line.
     """
     configuration = design.software["configuration"]
-    word_bytes = configuration["vmem_line_bytes"] // 8
-    register_words = configuration["tile"] * 8
+    line_bytes = configuration["vmem_line_bytes"]
+    register_bytes = configuration["tile"] * line_bytes
     scalars, ranges = {0: 0}, []
     for name, operands in words:
         rd = operands.get("rd")
@@ -92,11 +132,21 @@ def _vmem_ranges(design, words):
             value = scalars[operands["rs1"]] + scalars[operands["rs2"]]
         span = None
         if name in ("VLOAD", "VSTORE") and operands["rs1"] in scalars:
-            start = (scalars[operands["rs1"]] + _signed12(operands["immediate"]) * 32) & ~7
-            span = (start, start + register_words)
+            address = scalars[operands["rs1"]] + _signed12(operands["immediate"]) * 32
+            start = ((address >> 3) & 0xFFFF) * line_bytes
+            span = (start, start + register_bytes)
         elif name == "DMA_STORE_ANY" and {operands["local_address_register"], operands["size_register"]} <= set(scalars):
-            start = scalars[operands["local_address_register"]]
-            span = (start, start + -(-(scalars[operands["size_register"]] & 0x1FFF) // word_bytes))
+            start = scalars[operands["local_address_register"]] * (line_bytes // 8)
+            span = (start, start + (scalars[operands["size_register"]] & 0x1FFF))
+        elif name in _SCALAR_ACCESSES and operands["rs1"] in scalars:
+            if name in _SCALAR_STORES:
+                immediate = (operands["immediate_high"] << 5) | operands["immediate_low"]
+            else:
+                immediate = operands["immediate"]
+            width = _SCALAR_STORES.get(name, 4)
+            address = scalars[operands["rs1"]] + _signed12(immediate)
+            start = address & (0x1FFFFF & -width)
+            span = (start, start + width)
         ranges.append(span)
         if rd is not None and rd != 0:
             if value is None:
@@ -106,26 +156,26 @@ def _vmem_ranges(design, words):
     return ranges
 
 
-def check_image(design, image):
-    """Return one record per producer whose first reader issues before the producer's floor."""
-    words = _decode(design, image)
-    rows = {row["id"]: row for row in design.isa["instructions"]}
-    for index, (name, _) in enumerate(words):
-        if name in _CONTROL:
-            raise ValueError(f"word {index}: {name} is control flow; the floor check needs a straight-line image")
+def _check_block(design, rows, words, offset, require_drain):
     # delay imm holds the next word for imm cycles after its own (atlas-npu ScalarCore.scala:320-329).
     cost = [operands["cycles"] + 1 if name == "DELAY" else 1 for name, operands in words]
+    issues = [0]
+    for gap in cost:
+        issues.append(issues[-1] + gap)
+    end = len(words) - bool(words and words[-1][0] in _HALTS)
     ranges = _vmem_ranges(design, words)
     violations = []
     for start, (name, operands) in enumerate(words):
-        if name not in FLOORS and name not in _PAIRED:
+        store = name in _SCALAR_STORES
+        if name not in FLOORS and name not in _PAIRED and not store:
             continue
         live = _registers(rows[name], operands, "write")
-        distance = 0
         for at in range(start + 1, len(words)):
-            distance += cost[at - 1]
+            distance = issues[at] - issues[start]
             reader, reader_operands = words[at]
-            if name == "VSTORE":
+            if reader in _HALTS and require_drain:
+                break
+            if name == "VSTORE" or store:
                 stored, read = ranges[start], ranges[at]
                 hit = reader in _VMEM_READERS and (None in (stored, read)
                                                     or (stored[0] < read[1] and read[0] < stored[1]))
@@ -136,16 +186,37 @@ def check_image(design, image):
                 if name not in _PAIRED:
                     live -= writes
             if hit:
-                floor = PAIR_FLOORS.get((name, reader)) if name in _PAIRED else FLOORS[name]
+                if store:
+                    floor = 2 if reader == "DMA_STORE_ANY" else 1
+                else:
+                    floor = PAIR_FLOORS.get((name, reader)) if name in _PAIRED else FLOORS[name]
                 if floor is None:
-                    raise ValueError(f"word {at}: no floor for {reader} after {name}")
+                    raise ValueError(f"word {offset + at}: no floor for {reader} after {name}")
                 if distance < floor:
-                    violations.append(dict(word=start, producer=name, reader_word=at, reader=reader,
+                    violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
                                            distance=distance, floor=floor))
                 break
-            if name != "VSTORE" and not live:
+            if name != "VSTORE" and not store and not live:
                 break
+        if not require_drain:
+            continue
+        # A reader completing its check does not discharge an edge to another block.
+        floor = 2 if store else _PAIR_DRAIN.get(name, FLOORS.get(name, 0))
+        distance = issues[end] - issues[start]
+        if distance < floor:
+            violations.append(dict(word=offset + start, producer=name, block_end=offset + end,
+                                   distance=distance, floor=floor))
     return violations
+
+
+def check_image(design, image):
+    """Return reader and block-end floor violations."""
+    words = _decode(design, image)
+    rows = {row["id"]: row for row in design.isa["instructions"]}
+    if not any(name in _CONTROL for name, _ in words):
+        return _check_block(design, rows, words, 0, require_drain=False)
+    return [record for start, end in _blocks(words, image)
+            for record in _check_block(design, rows, words[start:end], start, require_drain=True)]
 
 
 def main():

@@ -58,6 +58,7 @@ def _compiler_inputs():
     sources = [
         ROOT / "tools/compile.py",
         ROOT / "tools/check_delay_floors.py",
+        ROOT / "tools/check_program_decode.py",
         ROOT / "merlin-oot.json",
         *sorted(_source_files(ROOT / "global-opt", ".json")),
     ]

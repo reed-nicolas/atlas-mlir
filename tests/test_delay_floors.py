@@ -117,11 +117,72 @@ def test_overwritten_result_has_no_reader(design):
     assert check(design, program) == []
 
 
-def test_control_flow_is_refused(design):
+def test_halt_in_redirect_slot_is_refused(design):
     program = [("BNE", dict(rs1=1, rs2=2, immediate_4_1=2, immediate_10_5=0, immediate_11=0, immediate_12=0)),
                ("ECALL", {})]
-    with pytest.raises(ValueError, match="straight-line"):
+    with pytest.raises(ValueError, match="illegal redirect delay slot"):
         check(design, program)
+
+
+@pytest.mark.parametrize("delay", [32, 33])
+def test_row_result_must_drain_before_a_backedge(design, delay):
+    program = [
+        ("VREDMAX_ROW_BF16", dict(destination=2, source=0)),
+        ("DELAY", dict(cycles=delay)),
+        ("JAL", dict(rd=0, immediate_10_1=1022, immediate_11=1, immediate_19_12=255, immediate_20=1)),
+        ("ADDI", dict(rd=0, rs1=0, immediate=0)),
+    ]
+    violations = check(design, program)
+    assert violations == ([dict(word=0, producer="VREDMAX_ROW_BF16", block_end=4, distance=36, floor=37)]
+                          if delay == 32 else [])
+
+
+@pytest.mark.parametrize("delay", [34, 35])
+def test_fallthrough_must_drain_at_a_branch_target(design, delay):
+    program = [
+        ("BNE", dict(rs1=1, rs2=2, immediate_4_1=4, immediate_10_5=0, immediate_11=0, immediate_12=0)),
+        ("ADDI", dict(rd=0, rs1=0, immediate=0)),
+        ("VREDMIN_ROW_BF16", dict(destination=2, source=0)),
+        ("DELAY", dict(cycles=delay)),
+        ("ADDI", dict(rd=0, rs1=0, immediate=0)),
+        ("ECALL", {}),
+    ]
+    violations = check(design, program)
+    assert violations == ([dict(word=2, producer="VREDMIN_ROW_BF16", block_end=4, distance=36, floor=37)]
+                          if delay == 34 else [])
+
+
+def test_cannot_enter_redirect_slot(design):
+    program = [
+        ("JAL", dict(rd=0, immediate_10_1=1, immediate_11=0, immediate_19_12=0, immediate_20=0)),
+        ("ADDI", dict(rd=0, rs1=0, immediate=0)),
+        ("ECALL", {}),
+    ]
+    with pytest.raises(ValueError, match="targets a delay slot"):
+        check(design, program)
+
+
+@pytest.mark.parametrize("base, idle, hit", [(0, False, True), (0, True, False), (8, False, False), (None, False, True)])
+def test_scalar_store_to_dma_store_byte_range(design, base, idle, hit):
+    program = [
+        ("ADDI", dict(rd=2, rs1=0, immediate=32)),
+        *([("ADDI", dict(rd=9, rs1=0, immediate=base))] if base is not None else []),
+        ("SW", dict(rs1=0, rs2=1, immediate_low=0, immediate_high=0)),
+        *([("ADDI", dict(rd=0, rs1=0, immediate=0))] if idle else []),
+        ("DMA_STORE_ANY", dict(host_address_register=1, channel=1, local_address_register=9, size_register=2)),
+        ("ECALL", {}),
+    ]
+    assert [row["floor"] for row in check(design, program)] == ([2] if hit else [])
+
+
+@pytest.mark.parametrize("reader, operand", [("LHU", {"rd": 1}), ("SELD", {"scale_register": 1})])
+def test_vector_store_feeds_overlapping_scalar_load(design, reader, operand):
+    program = [
+        ("VSTORE", dict(source=4, rs1=0, immediate=1)),
+        (reader, dict(**operand, rs1=0, immediate=128)),
+        ("ECALL", {}),
+    ]
+    assert [row["floor"] for row in check(design, program)] == [33]
 
 
 def test_vstore_address_uses_signed_immediates(design):

@@ -16,6 +16,7 @@ namespace {
 // Per-unit timing in cycles after issue. defUseLatency is the earliest issue gap for a consumer of the whole result;
 // a CycleWindow is an inclusive [from, to] reservation of a unit, port or bank.
 constexpr int kDefaultUnitCapacity = 1;
+constexpr int kRowReductionIssueFloor = 37;
 
 struct CycleWindow {
   int from, to;
@@ -670,7 +671,7 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     b.f.mregReads = {in.rs1, in.rs1 + 1};
     b.f.mregWrites = {in.rd, in.rd + 1};
     b.f.readRelease = t.sourceReadRelease;
-    b.f.writeRelease = t.defUseLatency - 1;
+    b.f.writeRelease = std::max(t.defUseLatency, kRowReductionIssueFloor) - 1;
     break;
   }
   case OpClass::VpuColReduce: {
@@ -857,6 +858,8 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
       int d = dataDistance(x, y, element);
       if (d == INT_MIN)
         continue;
+      if (x.res == Res::Vmem && A.opClass == OpClass::VStore && !y.write)
+        d = std::max(d, kVstoreTiming.sourceReadRelease + 1);
       EdgeKind kind = x.write && y.write ? EdgeKind::WAW
                       : x.write          ? EdgeKind::RAW
                                          : EdgeKind::WAR;
