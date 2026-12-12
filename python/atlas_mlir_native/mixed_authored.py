@@ -548,21 +548,27 @@ class AuthoredSource(TypedSource):
         self._fp32_cast_members = set()
         self._fp32_literals = {}
         self.source_results = {}
+        self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.folded_constants = receipt["atlas"].get("folded_constants", {})
         if self.folded_constants:
             self._check_constant_bindings(arguments)
-        self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [op for op in self.block.ops if family(op.name) is not None]
         if len(calls) != len(typed):
             raise ValueError("typed Atlas operation count differs from authenticated source")
         producers = self.source_results
+        from merlin.compiler.interface.tiles import configuration
+        from . import contracts
+
         for op, call in zip(typed, calls, strict=True):
-            if (f"{op.name}.default" != call["target"]
-                    or op.attributes["m2m.schema"].data != call["schema"]
-                    or [site.data for site in op.attributes["prov.original_sites"]] != [call["node_id"]]
-                    or _literals(op) != call["literals"]):
+            if op.name in contracts.SOURCES:
+                authentic = (contracts.SOURCES[op.name] == call["target"] and configuration(op)
+                             == contracts.configuration(call["target"], call["literals"]))
+            else:
+                authentic = (f"{op.name}.default" == call["target"] and _literals(op) == call["literals"]
+                             and op.attributes["m2m.schema"].data == call["schema"])
+            if not authentic or [site.data for site in op.attributes["prov.original_sites"]] != [call["node_id"]]:
                 raise ValueError("typed Atlas operation differs from authenticated source")
             for value, operand in zip(op.operands, call["operands"], strict=True):
                 if operand["input_index"] is not None:

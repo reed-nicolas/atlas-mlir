@@ -396,6 +396,36 @@ def _authored_fixture(name):
     return path
 
 
+def test_capture_keeps_the_legacy_linear_when_its_output_width_does_not_bind(tmp_path):
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class Linear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(32, 64, dtype=torch.bfloat16)
+            with torch.no_grad():
+                self.linear.weight.mul_(torch.logspace(0, 4, 64, base=2, dtype=torch.bfloat16)[:, None])
+
+        def forward(self, x):
+            return torch.relu(self.linear(x))
+
+    def factory():
+        torch.manual_seed(0)
+        return Linear()
+
+    x = torch.linspace(1, -1, 1024, dtype=torch.bfloat16).reshape(32, 32)
+    samples = [(x,), (x.flip(0),)]
+    assert export_module(factory, samples, samples, algo="atlas_v1_awq_tile_static", out_dir=tmp_path / "bundle")["ok"]
+    make_bundle_manifest(tmp_path / "bundle")
+    root = capture_authored(tmp_path / "bundle", tmp_path / "authored")
+    model = (root / "programs/forward/model.mlir").read_text()
+    assert "m2m_contract." not in model and "atlas.quantize_act" in model and "atlas.qlinear" in model
+
+
 def test_load_capture_without_quantizer_reference_sites(tmp_path):
     root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
     binding_path = root.parent / "source.json"

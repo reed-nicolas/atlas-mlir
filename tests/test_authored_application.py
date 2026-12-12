@@ -275,6 +275,97 @@ int admit(uint16_t result, uint16_t bias) { return atlas_readout_admitted(result
     np.testing.assert_array_equal(seeded, words(0x3f80).ravel())
 
 
+def test_bound_scaled_callback_admits_exactly_the_declared_domain(tmp_path):
+    import ctypes
+    from hashlib import sha256
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    import numpy as np
+    from merlin.compiler.interface.tiles import SCALED, signature, tile_op
+    from merlin.contracts import load_design
+    from xdsl.ir import Block
+
+    from atlas_mlir.exactness.sources import bind
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native import authored_application as application
+    from atlas_mlir_native.contracts import PRODUCT, contract_design
+
+    base = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    geometry = TileABI.selected(base, bin_dir())
+    root = data_root()
+    bind(root / "python/atlas_mlir/exactness", root)
+    from penguin_runtime import PenguinFunctionalRuntime
+
+    inputs, _ = signature(contract_design(base), PRODUCT, scaled=True, operands=4)
+    op = tile_op(contract_design(base), PRODUCT, list(Block(arg_types=inputs).args), name=SCALED)
+    built = {}
+
+    def image(key, build):
+        built.setdefault("image", build(tmp_path / "bound")[:2])
+        return (0, *built["image"], True, None)
+
+    tiles = SimpleNamespace(selection=SimpleNamespace(design=base, geometry=geometry, onchip=False), image=image)
+    adapter = SimpleNamespace(slots={index: value for index, value in enumerate(op.operands)},
+                              constants={2: np.zeros((32, 32), np.uint8), 3: np.zeros(32, np.int32)})
+    source, _, details = application._bound_scaled_phase(tiles, adapter, op, "bound_tile")
+    program, ports = built["image"]
+    assert details["dma_max_bytes_per_invocation"] == 2 * details["dma_bytes_per_invocation"]
+    imem, csr = application.SOC.memory_region("atlas_imem"), application.SOC.resource("atlas.csr")
+    helper = tmp_path / "bound.c"
+    helper.write_text('#include "atlas_host.h"\n#include <string.h>\n'
+                      + application._tile_source(geometry, [program], [ports], [True], [None], [("bound",)])
+                      + source + f"""
+int scales(uint8_t code, int32_t e) {{ return atlas_operand_scales_admitted(code, e); }}
+int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write write, atlas_tile_read read,
+        const void *const *inputs, void *const *outputs) {{
+  static atlas_host host;
+  static atlas_authored_context ctx;
+  atlas_host_map map = {{{imem.base}u, {csr.address}u, {imem.capacity_bytes}u}};
+  atlas_host_mmio mmio = {{read32, write32, 0}};
+  atlas_host_memory memory = {{1, 0, 0}};
+  ctx.host = &host;
+  ctx.io = (atlas_tile_memory_io){{write, read, 0}};
+  ctx.polls = 16;
+  return atlas_host_init(&host, map, mmio, memory) ? -1 : bound_tile(&ctx, inputs, outputs);
+}}
+""")
+    library = helper.with_suffix(".so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-I", root / "runtime", helper, root / "runtime/atlas_host.c",
+                    "-o", library], check=True)
+    guards = ctypes.CDLL(str(library))
+    guards.scales.argtypes = [ctypes.c_uint8, ctypes.c_int32]
+    assert [guards.scales(code, e) for code, e in ((0, 128), (254, -128), (255, 0), (0, 127), (254, -127))] == [
+        0, 0, 0, 1, 1]
+    sources, (product_port,) = ports
+    plan = dict(input_addresses=[p["address"] for p in sources], input_payload_bytes=[p["bytes"] for p in sources],
+                output_addresses=[product_port["address"]], output_bytes=product_port["bytes"], resident_vmem=None)
+
+    def run(name, activation, weight, total):
+        runtime = PenguinFunctionalRuntime(root, None, [program], tmp_path / name, memory_base=geometry.input_base,
+                                           trace_payloads=False, image_plans={sha256(program).hexdigest(): plan})
+        arrays = [np.tile(np.pad(np.array(activation, np.uint8), (0, 32 - len(activation))), (32, 1)),
+                  np.array([11], np.uint8),
+                  np.tile(np.pad(np.array(weight, np.uint8), (0, 32 - len(weight))), (32, 1)),
+                  np.full(32, total - 11 + 127, np.int32)]
+        result = np.zeros((32, 32), "<u2")
+        pointers = (ctypes.c_void_p * 4)(*(array.ctypes.data for array in arrays))
+        guards.run.argtypes = [type(callback) for callback in runtime.callbacks] + [ctypes.c_void_p] * 2
+        status = guards.run(*runtime.callbacks, pointers, (ctypes.c_void_p * 1)(result.ctypes.data))
+        launches = runtime.finish()["launches"]
+        product = np.frombuffer(runtime.memory, "<u2", count=1024, offset=product_port["address"] - geometry.input_base)
+        return status, len(launches), set(product.tolist()), set(result.ravel().tolist())
+
+    assert run("zero", [], [], -116) == (0, 2, {0}, {0})
+    assert run("tiny", [0x09, 0x08], [0x09, 0x8a], -116) == (-3, 1, {0x3680}, {0})
+    assert run("normal", [0x10], [0x10], -116) == (0, 2, {0x0080}, {0x0080})
+    assert run("rounded", [0x10, 0x08, 0x09], [0x10, 0x0a, 0x89], -116) == (-3, 1, {0x3a7f}, {0})
+    assert run("edge", [0x09, 0x08], [0x0a, 0x8b], -109) == (0, 2, {0x0080}, {0x0080})
+    assert run("subnormal", [0x09, 0x08], [0x09, 0x8a], -109) == (-3, 1, {0x3680}, {0})
+    assert run("ordinary", [0x10], [0x10], -108) == (0, 1, {0x0480}, {0x0480})
+
+
 def test_authored_linear_refuses_out_of_range_exponents_and_nonfinite_bias():
     import json
     from types import SimpleNamespace

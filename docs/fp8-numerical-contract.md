@@ -136,8 +136,8 @@ retain source-specific refusal/handling, not inherit quantizer behavior.
 
 Authored QLinear and QConv2D apply BF16 VMUL once after the final ascending
 K32 readout. They apply VADD only when an intrinsic bias is present. VMUL
-rounds to nearest even at BF16 precision. VADD adds in FP32 and truncates to
-BF16, following atlas-torchao `contraction_nt`. Authored QK and PV widen the
+rounds to nearest even at BF16 precision. On this legacy route VADD adds in
+FP32 and truncates to BF16, following atlas-torchao `contraction_nt`. Authored QK and PV widen the
 scaled BF16 words to F32. PV requires zero `pop_shift`.
 
 The signed exponent sum must be in `[-133, 127]`, including for a zero
@@ -151,6 +151,30 @@ Elsewhere the two bias roundings preserve the sign of the FP32 sum, including
 exact zero. Before attention widening, BF16 scaling and the former FP32
 scaling preserve the same sign and finiteness for the admitted K32 accumulator
 domain.
+
+A bound `merlin_iface.scaled_tile` is a separate route with two
+round-to-nearest-even stages. VMUL rounds the scaled readout to BF16. A
+composed FP32 stage then widens that word and the BF16 bias, adds them in
+binary32, and narrows the sum once to BF16 with round to nearest even. This
+follows the atlas-torchao eager QLinear, not the truncating `contraction_nt`
+route above. The route admits each operand exponent in `[-127, 127]`, with
+E8M0 code 255 refused, exponent sums in `[-133, 127]`, a finite bias, and a
+restored value before the bias that is zero or finite normal BF16, as Merlin
+declares. The reference checks the exact restored value. The host admits the
+same domain exactly. Nonzero E4M3 products are multiples of `2^-18`, so a
+nonzero BF16 readout is at least `2^-18`. For a sum above -109 the scale cannot
+round an admitted value to a subnormal word or round an inadmissible value to a
+zero or normal word, so the host refuses exactly the subnormal and nonfinite
+restored words that the image stores. For a sum `s` of at most -109 a stored
+zero or minimum normal word can come from either side of the domain. When any
+column of a call has such a sum, the callback first runs the image with unit
+scales and reads the unscaled BF16 readout. It admits each such column only
+when every readout word is zero or finite with magnitude at least
+`2^(-126 - s)`. It then runs the image with the declared scales and checks the
+stored words as before. The second launch occurs only for those calls, and the
+deployment records its traffic as `dma_max_bytes_per_invocation`. The host
+refuses the call when the stage's status word reports an invalid FP32 add or
+the result is not finite.
 
 ## ReLU coordination
 

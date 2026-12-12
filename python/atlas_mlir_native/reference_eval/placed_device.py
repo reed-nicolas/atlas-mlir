@@ -563,6 +563,43 @@ def _quantizer(row, args, kwargs, rules):
     return Tensor(codes, "u8"), Tensor(exponents, "i32")
 
 
+def _scaled_tile(args, kwargs, rules):
+    from .. import authored_readout
+    from ..families import PYTORCH_RNE
+    from .evaluator import _convert
+
+    names = ("x_codes", "x_exp", "w_codes", "w_exp", "bias", "out_dtype", "weight_format")
+    values = device._arguments(args, kwargs, names)
+    bias = values[4]
+    if rules.get("contraction_readout") != "pow2-rne-bias-trunc":
+        raise ValueError("a scaled tile requires the authored power-of-two readout")
+    lhs, rhs = (np.asarray(value.raw, np.int64) for value in (values[1], values[3]))
+    if np.any(np.abs(lhs) > 127) or np.any(np.abs(rhs) > 127):
+        raise ValueError("a scaled tile operand exponent must be in [-127, 127]")
+    zero = [Tensor(np.zeros_like(value.raw), "i32") for value in (values[1], values[3])]
+    readout = device.call("atlas.qlinear.default", [values[0], zero[0], values[2], zero[1], None, *values[5:]], {},
+                          rules)
+    words = readout.raw.astype(np.uint32)
+    values64 = (words << np.uint32(16)).view(np.float32).astype(np.float64)
+    restored = np.abs(np.ldexp(values64, lhs.reshape(-1, 1) + rhs.reshape(1, -1)))
+    outside = (restored != 0) & ((restored < 2.0 ** -126) | (restored > float.fromhex("0x1.fep127")))
+    if np.any(((words & 0x7f80) == 0x7f80) | outside):
+        raise ValueError("a scaled tile restored readout must be finite normal BF16 or zero")
+    product = device.call("atlas.qlinear.default", [*values[:4], None, *values[5:]], {}, rules)
+    if bias is None:
+        return product
+    if product.dtype != "bf16" or not isinstance(bias, Tensor) or bias.dtype != "bf16":
+        raise ValueError("a scaled tile adds a BF16 bias to a BF16 product")
+    authored_readout.check_bias(bias.raw)
+    widen = lambda words: (words.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    with np.errstate(over="ignore"):
+        total = np.add(widen(product.raw), widen(bias.raw), dtype=np.float32)
+    result = _convert(Tensor(total.view(np.uint32), "f32"), "bf16", cast_policy=PYTORCH_RNE)
+    if np.any((result.raw & 0x7fff) >= 0x7f80):
+        raise ValueError("a scaled tile result must be finite BF16")
+    return result
+
+
 def call(target, args, kwargs, rules):
     """Run a selected instruction sequence; never infer a node's placement."""
     if not handles(target):
@@ -570,6 +607,8 @@ def call(target, args, kwargs, rules):
     routes = rules.get("selected_routes", [])
     selected_family = rules.get("source_family")
     row = source_family(target, selected_family)
+    if row is not None and row.name == "scaled_tile" and selected_family is not None:
+        return _scaled_tile(args, kwargs, rules)
     if row is not None and row.cast and selected_family is not None:
         from .evaluator import _convert
         device._rules(rules, contraction=False)

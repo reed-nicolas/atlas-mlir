@@ -44,7 +44,7 @@ class AuthoredStages:
 
         source = load_export(export)
         from atlas_mlir_native.authored_capture import capture_authored
-        bundle = capture_authored(source, out / 'capture')
+        bundle = capture_authored(source, out / 'capture', self.design)
         return source, bundle, out
 
     def build(self, arguments):
