@@ -5,6 +5,9 @@ import pytest
 from atlas_mlir_native.reference_eval.rms_norm_sites import fuse_claimed_rms_norms
 
 
+SOURCES = {"rms_norm_default": ["to_1", "check", "mul", "rsqrt", "add", "mean", "pow_1", "to"]}
+
+
 def _value(name, dtype, shape=(2, 8)):
     return {"id": "value:" + name, "dtype": dtype, "shape": list(shape), "device": "cpu", "storage_offset": 0}
 
@@ -41,7 +44,7 @@ def _trace(exponent=2, axis=-1, extra_reader=False, input_dtype="bfloat16"):
 
 def test_claimed_chain_becomes_one_unweighted_rms_norm():
     nodes = _trace()
-    sites = fuse_claimed_rms_norms(nodes, {"rms_norm_default": "torch-default-x86-f32-inner-mean-v1"})
+    sites = fuse_claimed_rms_norms(nodes, {"rms_norm_default": "torch-default-x86-f32-inner-mean-v1"}, SOURCES)
     assert sites == {"rms_norm_default": ["to", "pow_1", "mean", "add", "rsqrt", "mul", "check", "to_1"]}
     assert [node["id"] for node in nodes] == ["x", "w", "rms_norm_default", "mul_1", "__source_output__"]
     fused = nodes[2]
@@ -54,7 +57,7 @@ def test_claimed_chain_becomes_one_unweighted_rms_norm():
 def test_unclaimed_chain_is_unchanged():
     nodes = _trace()
     before = copy.deepcopy(nodes)
-    assert fuse_claimed_rms_norms(nodes, {"mean": "torch-default-x86-f32-inner-mean-v1"}) == {}
+    assert fuse_claimed_rms_norms(nodes, {"mean": "torch-default-x86-f32-inner-mean-v1"}, SOURCES) == {}
     assert nodes == before
 
 
@@ -63,4 +66,24 @@ def test_unclaimed_chain_is_unchanged():
 def test_claimed_site_without_exact_chain_refuses(variant):
     nodes = _trace(**variant)
     with pytest.raises(ValueError, match="no verified decomposed source chain"):
-        fuse_claimed_rms_norms(nodes, {"rms_norm_default": "rms_norm"})
+        fuse_claimed_rms_norms(nodes, {"rms_norm_default": "rms_norm"}, SOURCES)
+
+
+def test_site_binds_by_lineage_not_position():
+    native = {"id": "rms_norm_default", "op": "call_function", "target": "aten.rms_norm.default",
+              "args": [_ref("x"), [8], None, 1e-05], "kwargs": {},
+              "results": [_value("rms_norm_default", "bfloat16")]}
+    nodes = _trace()
+    nodes.insert(2, native)
+    sites = fuse_claimed_rms_norms(nodes, {"rms_norm_default": "a", "rms_norm_default_1": "a"},
+                                   {"rms_norm_default_1": SOURCES["rms_norm_default"]})
+    assert list(sites) == ["rms_norm_default_1"]
+    assert [node["id"] for node in nodes][:4] == ["x", "w", "rms_norm_default", "rms_norm_default_1"]
+
+
+@pytest.mark.parametrize("sources", [{}, {"rms_norm_default": ["to_1", "mul", "rsqrt", "add", "mean", "pow_1", "to"]},
+                                     {"rms_norm_default": ["mul_1"]}])
+def test_claimed_site_without_matching_lineage_refuses(sources):
+    nodes = _trace()
+    with pytest.raises(ValueError, match="no verified decomposed source chain"):
+        fuse_claimed_rms_norms(nodes, {"rms_norm_default": "rms_norm"}, sources)

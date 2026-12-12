@@ -725,7 +725,8 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
-    fuse_decomposed_rms_norms(saved)
+    if rms_norm_sources := fuse_decomposed_rms_norms(saved):
+        receipt["atlas"]["rms_norm_sources"] = rms_norm_sources
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
         receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)

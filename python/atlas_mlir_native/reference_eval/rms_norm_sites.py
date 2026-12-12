@@ -1,34 +1,28 @@
 """Recognize a decomposed BF16 RMSNorm in the exporter's own trace, independently of capture.
 
 A capture may bind ``(x.float() * rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)).to(bfloat16)``
-as one ``aten.rms_norm.default`` site named ``rms_norm_default``, ``rms_norm_default_1``, and so on in
-source order. The exporter's trace still holds the seven decomposed operations. This module verifies
-those seven trace nodes itself and replaces them with the one ``aten.rms_norm.default`` node they
+as one ``aten.rms_norm.default`` site, and its authenticated receipt lists, for each such site, the
+names of the exporter nodes it replaced, cast back first. The exporter's trace still holds the seven
+decomposed operations. This module verifies the chain ending at that listed cast itself, requires its
+nodes to be exactly the listed ones, and replaces them with the one ``aten.rms_norm.default`` node they
 compute, so the reference evaluates the claimed site with its own placement rules. A chain that is
-not claimed, or a claimed name without a verified chain, is never rewritten.
+not claimed is never rewritten, and a claimed site without a listed, verified chain refuses.
 """
 from __future__ import annotations
 
 from collections import defaultdict
+
+from .evaluator import _dtype, _references
 
 RMS_NORM_TARGET = "aten.rms_norm.default"
 _CASTS = {"aten.to.dtype", "aten._to_copy.default"}
 _ASSERT = "aten._assert_tensor_metadata.default"
 
 
-def site_name(index):
-    return "rms_norm_default" if index == 0 else f"rms_norm_default_{index}"
-
-
 def _ref(value):
     if isinstance(value, dict) and set(value) in ({"value_id"}, {"node_id"}):
         return value.get("value_id", value.get("node_id"))
     return None
-
-
-def _dtype(text):
-    from .evaluator import _dtype as logical
-    return logical(text)
 
 
 def _single(node):
@@ -117,16 +111,16 @@ def _chain(cast_back, by_value, users, meta):
     return None
 
 
-def fuse_claimed_rms_norms(nodes, claimed):
-    """Replace, in place, each verified decomposed chain whose source-order site name is claimed."""
+def fuse_claimed_rms_norms(nodes, claimed, sources):
+    """Replace, in place, each verified decomposed chain that ``sources`` lists for a claimed site."""
     present = {result.get("id", "").removeprefix("value:") for node in nodes for result in node.get("results") or ()}
     present.update(node["id"] for node in nodes)
     wanted = {site for site in claimed if site.startswith("rms_norm_default") and site not in present}
     if not wanted:
         return {}
-    by_value, users, meta = {}, defaultdict(list), {}
-    from .evaluator import _references
+    by_value, users, meta, by_id = {}, defaultdict(list), {}, {}
     for node in nodes:
+        by_id.setdefault(node["id"], node)
         for ref in set(_references((node.get("args", ()), node.get("kwargs", {})))):
             users[ref].append(node)
         for result in node.get("results") or ():
@@ -134,18 +128,16 @@ def fuse_claimed_rms_norms(nodes, claimed):
             meta[result["id"]] = result
         if _single(node) is not None:
             by_value.setdefault(node["id"], node)
-    found = []
-    for node in nodes:
-        if node.get("op") == "call_function" and node.get("target") in _CASTS:
-            match = _chain(node, by_value, users, meta)
-            if match is not None:
-                found.append(match)
     replacements, sites = {}, {}
-    for index, (x, width, epsilon, chain) in enumerate(found):
-        site = site_name(index)
-        if site not in wanted:
+    for site in sorted(wanted):
+        listed = (sources or {}).get(site)
+        cast_back = by_id.get(listed[0]) if isinstance(listed, list) and listed else None
+        match = None
+        if cast_back is not None and cast_back.get("op") == "call_function" and cast_back.get("target") in _CASTS:
+            match = _chain(cast_back, by_value, users, meta)
+        if match is None or sorted(node["id"] for node in match[3]) != sorted(listed):
             continue
-        cast_back = chain[-1]
+        x, width, epsilon, chain = match
         value_id = "value:" + site
         fused = {"id": site, "op": "call_function", "target": RMS_NORM_TARGET,
                  "args": [{"value_id": x}, [width], None, epsilon], "kwargs": {},

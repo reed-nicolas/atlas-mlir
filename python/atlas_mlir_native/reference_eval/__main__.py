@@ -106,9 +106,8 @@ def main():
                     raise ValueError("--evaluate-export requires --export-capture-binding and --receipt-sha256")
                 nodes, constants, inputs = export_sources(bundle)
                 capability, host_orders = export_capture_rules(args.export_capture_binding, args.receipt_sha256,
-                                                               bundle.inventory, nodes)
-                from .rms_norm_sites import fuse_claimed_rms_norms
-                fuse_claimed_rms_norms(nodes, rules.get("device_source_sites") or {})
+                                                               bundle.inventory, nodes,
+                                                               rules.get("device_source_sites") or {})
                 record["export_capture_binding_sha256"] = args.receipt_sha256
                 record["host_orders"] = host_orders
                 declared = rules.get("source_cpu_capability")
