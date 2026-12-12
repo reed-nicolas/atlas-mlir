@@ -16,7 +16,7 @@ import subprocess
 
 import numpy as np
 
-from ..families import BINARY_KINDS, FAMILIES, arity, source_family
+from ..families import BINARY_KINDS, FAMILIES, REDUCE_KINDS, UNARY_KINDS, Family, arity, check_sequence, source_family
 from . import device
 from .evaluator import Tensor, _dtype
 
@@ -68,11 +68,18 @@ class _PenguinRtl:
         x = np.asarray(x, np.uint16)
         return self._numerics.row_sum(x.reshape(-1, x.shape[-1])).reshape((*x.shape[:-1], 1))
 
+    def column_sum(self, x):
+        width = x.shape[-1]
+        return self._numerics.column_sum(x.reshape(-1, width).T).reshape((*x.shape[:-1], 1))
+
     def amax(self, x, dim):
+        return self.extremum("max", x, dim)
+
+    def extremum(self, name, x, dim):
         x = np.moveaxis(np.asarray(x, np.uint16), dim, -1)
         result = x[..., :1]
         for index in range(1, x.shape[-1]):
-            result = self._numerics.binary("max", result, x[..., index:index + 1])
+            result = self._numerics.binary(name, result, x[..., index:index + 1])
         return np.moveaxis(result, -1, dim)
 
 
@@ -184,23 +191,83 @@ def _guard(kind, bits):
 
 
 def _row_tables(sequence):
-    return tuple(dict.fromkeys(_TABLES.get(kind, kind) for _, kind, _ in sequence if kind not in BINARY_KINDS))
+    return tuple(dict.fromkeys(_TABLES.get(kind, kind) for _, kind, _ in sequence if kind in UNARY_KINDS))
 
 
 _ADMITTED_TABLES = frozenset({"rcp", "sqrt", "exp", *(name for row in FAMILIES for name in _row_tables(row.sequence))})
 
 
-def evaluate_sequence(rtl, sequence, inputs, *, guarded=True):
-    """A family row's steps (families.py) on penguin's rtl-math, from operand BF16 words to result words.
+def _logical_reduction(rtl, kind, words, pad, plan):
+    width = words.shape[-1]
+    if plan == "tile" and not kind.endswith("_sum"):
+        return rtl.extremum(kind[4:], words, -1)
+    lanes = 64 if kind == "col_sum" else 32
 
-    Every step operand passes its kind's guard and the result must be finite normal or signed zero.
-    Operands broadcast as numpy does. guarded=False skips both checks, for instruction-level tests
-    that compare every BF16 word with the device.
-    """
-    values = dict(zip(("x", "w"), inputs))
+    def stage(values):
+        count = values.shape[-1]
+        chunks = (count + lanes - 1) // lanes
+        padded = np.full((*values.shape[:-1], chunks * lanes), pad, np.uint16)
+        padded[..., :count] = values
+        operands = padded.reshape((*values.shape[:-1], chunks, lanes))
+        if kind == "row_sum":
+            return rtl.row_sum(operands)[..., 0]
+        if kind == "col_sum":
+            return rtl.column_sum(operands)[..., 0]
+        return rtl.extremum(kind[4:], operands, -1)[..., 0]
+
+    if plan == "tile":
+        if width > lanes:
+            raise ValueError(f"{kind} group does not fit one reduction")
+        return stage(words)
+    while words.shape[-1] > 1:
+        words = stage(words)
+    return words
+
+
+def evaluate_sequence(rtl, sequence, inputs, *, guarded=True, params=None):
+    """Evaluate a row on raw logical BF16 groups whose reductions use the last axis."""
+    row = sequence if isinstance(sequence, Family) else Family("", sequence=sequence)
+    check_sequence(row)
+    sequence = row.sequence
+    values = dict(zip(("x", "w", "b"), inputs))
+    values.setdefault("w", None)
+    values.setdefault("b", None)
+    params = {} if params is None else dict(params)
+    if "inv_n" in row.params:
+        params["inv_n"] = device.bf16_bits(np.float32(1.0 / values["x"].shape[-1])).item()
+    if set(params) != set(row.params) or any(type(bits) not in (int, np.uint16) or not 0 <= bits <= 0xFFFF
+                                            for bits in params.values()):
+        raise ValueError("VPU parameters differ from the resolved BF16 words in the family row")
+    values.update(params)
     for result, kind, operands in sequence:
+        if kind == "pack":
+            data, scale = operands
+            data = data if isinstance(data, int) else values[data]
+            scale = scale if isinstance(scale, int) else values[scale]
+            return device.pack_bf16(data, np.clip(scale, -127, 127) + 127), np.asarray(scale, np.int32)
+        if kind in REDUCE_KINDS:
+            source, pad = operands
+            data = np.asarray(source if isinstance(source, int) else values[source], np.uint16)
+            if not data.ndim:
+                data = np.broadcast_to(data, (*values["x"].shape[:-1], 1))
+            if not data.shape[-1]:
+                raise ValueError("VPU reduction requires a nonempty logical group")
+            values[result] = _logical_reduction(rtl, kind, data, pad, row.plan)
+            continue
+        if kind == "quantize_exponent":
+            minimum, maximum = (values[operand] if isinstance(operand, str) else operand for operand in operands)
+            magnitude = np.maximum(minimum & 0x7FFF, maximum & 0x7FFF)
+            scale = device._scale_exp(device.bf16_values(magnitude), (), "ref")
+            if np.any(magnitude >= 0x7F80):
+                finite_scale = device._scale_exp(device.bf16_values(values["x"]), (-1,), "ref")
+                scale = np.where(magnitude >= 0x7F80, finite_scale, scale)
+            values[result] = scale
+            continue
         words = [np.asarray(operand, np.uint16) if isinstance(operand, int) else values[operand]
                  for operand in operands]
+        if kind in BINARY_KINDS and any(value is None for value in words):
+            values[result], = [value for value in words if value is not None]
+            continue
         words = [_words(value) for value in np.broadcast_arrays(*(_guard(kind, value) if guarded else value
                                                                   for value in words))]
         if kind in BINARY_KINDS:
@@ -208,7 +275,7 @@ def evaluate_sequence(rtl, sequence, inputs, *, guarded=True):
         else:
             values[result] = _bits(rtl.unary(_TABLES.get(kind, kind), words[0]))
     output = values[sequence[-1][0]]
-    return _normal_result(output) if guarded else output
+    return _normal_result(output) if guarded and sequence[-1][1] != "quantize_exponent" else output
 
 
 def _reduction_operand(bits, policy):
@@ -496,7 +563,7 @@ def call(target, args, kwargs, rules):
         if any(value != admitted[name] for name, value in kwargs.items()):
             raise ValueError("placed-device scalar modifier is unqualified")
         operands = [_operand(value) for value in args]
-        return _pack(evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row.sequence, operands), _dtype_of(args))
+        return _pack(evaluate_sequence(_rtl(rules, _row_tables(row.sequence)), row, operands), _dtype_of(args))
     if target in _BINARY:
         operation = _BINARY[target]
         _signature(args, kwargs, 2, allowed=("alpha",) if operation in {"add", "sub"} else ("rounding_mode",) if operation == "div" else ())

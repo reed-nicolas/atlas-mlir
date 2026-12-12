@@ -910,6 +910,15 @@ private:
       tagTileCommand();
       return success();
     }
+    if (auto splice = dyn_cast<VirtualBF16SpliceOp>(op)) {
+      auto slot = splice.getSlot().getDefiningOp<VirtualSlotOp>();
+      unsigned base = fixed().dmaBaseReg, dst = tile(splice.getValue());
+      materializeScalar(base, slot.getSlotWord(), loc);
+      emit<VStoreOp>(loc, /*src=*/tile(splice.getRight()), base, /*offset=*/0, "raw");
+      emitCopy(dst, tile(splice.getLeft()), /*tensor=*/true, loc);
+      emit<VLoadOp>(loc, /*dst=*/dst + 1, base, /*offset=*/0, "raw");
+      return success();
+    }
     if (isAtlasSlotAccess(&op)) {
       auto source = atlasAccessedSlot(&op).getDefiningOp<VirtualSlotOp>();
       auto copyOp = dyn_cast<VirtualSlotCopyOp>(op);

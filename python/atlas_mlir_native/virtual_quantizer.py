@@ -7,6 +7,7 @@ The standard compiler owns resource placement, waits, scheduling and contracts.
 from math import gcd
 
 from .scalar_ssa import ScalarBuilder
+from .vpu_image import reduce
 
 STATE = '!atlas.virtual_state'
 BF16 = '!atlas.virtual_bf16'
@@ -120,12 +121,12 @@ def program(p):
             ds, tile = '%abs', cached_tile
         else:
             ds, tile = b.op('virtual_dma_load_bf16', ['%abs', '%aptr', c(lanes * 2)], [STATE, 'i32', 'i32'], [STATE, BF16])
-        maxrow = b.op('virtual_vpu_reduce', [tile], [BF16], [BF16], 'kind = "row_max"')
-        maxtile = b.op('virtual_vpu_reduce', [maxrow], [BF16], [BF16], 'kind = "col_max"')
+        maxrow = b.value(reduce('row_max', tile, 0, lanes), BF16)
+        maxtile = b.value(reduce('col_max', maxrow, 0, lanes), BF16)
         ds = b.save(ds, scratch, maxtile, BF16)
         ds, vmax = b.load(ds, scratch)
-        minrow = b.op('virtual_vpu_reduce', [tile], [BF16], [BF16], 'kind = "row_min"')
-        mintile = b.op('virtual_vpu_reduce', [minrow], [BF16], [BF16], 'kind = "col_min"')
+        minrow = b.value(reduce('row_min', tile, 0, lanes), BF16)
+        mintile = b.value(reduce('col_min', minrow, 0, lanes), BF16)
         ds = b.save(ds, scratch, mintile, BF16)
         ds, vmin = b.load(ds, scratch)
         vmax, vmin = b.binary('and', vmax, c(0x7fff)), b.binary('and', vmin, c(0x7fff))

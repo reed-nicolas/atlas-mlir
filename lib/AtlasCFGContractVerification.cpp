@@ -420,7 +420,8 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
                               sourceName == "atlas.virtual_dma_store_bf16_slice" ? 8 :
         sourceName == "atlas.virtual_slot_copy" ? 11 :
         sourceName == "atlas.virtual_slot_load" || sourceName == "atlas.virtual_slot_store" ? 12 :
-        sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore" ? 10 : 7;
+        sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore" ||
+            sourceName == "atlas.virtual_bf16_splice" ? 10 : 7;
     if (d.size() != fields) return bad();
     auto id = contractI32(d,"id"), owner = contractI32(d,"block");
     if (!id || !expectedOperations.count(*id) || !owner || *owner < 0 || *owner >= int32_t(blocks.size()) || contractString(d,"name").empty() || !d.getAs<DenseI32ArrayAttr>("operands") || !d.getAs<DenseI32ArrayAttr>("results") || !d.getAs<DenseI32ArrayAttr>("tile_commands") || !d.getAs<DenseI32ArrayAttr>("mxu_commands") || !sourceOperations.emplace(*id,d).second) return bad();
@@ -666,7 +667,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
         if ((slotRead || slotWrite) &&
             (name == "atlas.virtual_save" || name == "atlas.virtual_restore" ||
              name == "atlas.virtual_slot_copy" || name == "atlas.virtual_slot_load" ||
-             name == "atlas.virtual_slot_store")) {
+             name == "atlas.virtual_slot_store" || name == "atlas.virtual_bf16_splice")) {
           auto command = contractTag(op, kAtlasTagTileCommand);
           auto tiles = module->getAttrOfType<ArrayAttr>(kAtlasTileContract);
           if (!command || !tiles || *command >= int32_t(tiles.size()))
@@ -707,6 +708,11 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
         if (auto store = dyn_cast<VStoreOp>(op)) {
           int32_t expected = -1;
           if (name == "atlas.virtual_pack_fp8" && !results.empty()) expected = results[0];
+          else if (name == "atlas.virtual_bf16_splice") {
+            if (operands.size() != 2 || store.getSrc() != unsigned(values[operands[1]].reg))
+              return error("BF16 splice store must use the right operand's even register");
+            expected = operands[1];
+          }
           else if (!operands.empty()) expected = operands[0];
           if (name != "atlas.virtual_slot_copy" && !StringRef(name).starts_with("atlas.virtual_dma_load_") &&
               (expected < 0 || store.getSrc() >= kAtlasTensorRegisters || before.tensor[store.getSrc()] != expected)) return error("memory store read lost its source tensor origin");
@@ -881,6 +887,12 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
           auto unpack = dyn_cast<VPUPackOp>(op);
           if (!unpack || unpack.getDirection() != "fp8_to_bf16" ||
               !matches(s,v,v.id)) return error("PACK roundtrip result lacks both BF16 halves");
+        } else if (v.def == "atlas.virtual_bf16_splice") {
+          auto load = dyn_cast<VLoadOp>(op);
+          if (!load || v.operands.size() != 2 || load.getDst() != unsigned(v.reg + 1) ||
+              before.tensor[v.reg] != v.operands[0])
+            return error("BF16 splice lost its left even register or right reload");
+          s.tensor[v.reg] = v.id;
         } else if (v.def == "atlas.virtual_xlu_transpose") {
           auto xlu = dyn_cast<XLUTransposeOp>(op);
           if (!xlu || xlu.getDst() != unsigned(v.reg) ||

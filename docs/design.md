@@ -21,6 +21,8 @@ Atlas owns the device facts: the device families and their admission rules, the 
 
 The authored path declares the Atlas families in `python/atlas_mlir_native/families.py`, rows of plain data that the compiler, the VPU emitter, and the reference evaluator read. The older `_FAMILIES` in `compiler_interface.py` is built on `merlin.compiler.backend`, which the pinned Merlin no longer has, so it is not the live declaration. A row with a `lowered` pattern runs each standalone BF16 instance of its source op as its own VPU device region, and the reference evaluates that site with the row; an instance that reads a contraction result stays on the host until it can fold into the contraction. A standalone instance is a chain of parallel linalg.generic ops over identity maps, one per stage of the row's `lowered` with that stage's body ops, each on a fresh tensor.empty and the only reader of the previous one, all tagged with one source site of the row's source, whose first stage's distinct inputs are BF16 tensors of the result's type that neither an Atlas device operation nor the same source site (a lowered Python scalar) produced.
 
+A reduction row declares the logical axes, layout, and padding of each step. The VPU emitter applies its pointwise and reduction steps in order. When a row spans several tiles, it gathers the rounded partials in logical order in BF16 registers. The reference evaluator reduces the logical groups and pads each stage independently.
+
 Atlas supplies the region plan today through a priority order and a selected fusion list. That grouping is temporary. Its replacement is declared implementation families with Merlin selecting the cover.
 
 ## Numerics

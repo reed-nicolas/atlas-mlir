@@ -384,12 +384,12 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 def _vpu_phase(design, geometry, binaries, row, op, out, tiles, entry):
     count = prod(op.results[0].type.get_shape())
     needed = -(-count // (geometry.result_bytes // 2))
-    launches = -(-needed // vpu_image.max_tiles(row.sequence, geometry))
+    launches = -(-needed // vpu_image.max_tiles(row, geometry))
     width = -(-needed // launches)
     key = row.name, width
     if key not in tiles:
         index = len(tiles)
-        image, (inputs, outputs) = vpu_image.compile_image(row.sequence, width, design, geometry, binaries,
+        image, (inputs, outputs) = vpu_image.compile_image(row, width, design, geometry, binaries,
                                                               out / f"vpu-{index}")
         tiles[key] = index, image, (inputs, dict(outputs[0], bytes=width * geometry.result_bytes)), True
     index, _, ports, _ = tiles[key]

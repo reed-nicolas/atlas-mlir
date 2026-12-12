@@ -23,6 +23,10 @@ class Family:
     lowered: tuple = ()
     bound: tuple = ()
     declared: tuple = ()
+    plan: str = ""
+    axes: str = ""
+    layout: str = ""
+    params: tuple = ()
 
 
 ONE, NEG_ONE = 0x3F80, 0xBF80
@@ -63,6 +67,9 @@ FAMILIES = (
 
 BINARY_KINDS = ("add", "sub", "mul", "min", "max")
 UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "tanh", "sqrt")
+REDUCE_KINDS = ("row_sum", "row_min", "row_max", "col_sum", "col_min", "col_max")
+STEP_ARITY = {**dict.fromkeys(BINARY_KINDS + REDUCE_KINDS + ("quantize_exponent", "pack"), 2),
+              **dict.fromkeys(UNARY_KINDS, 1)}
 
 _BY_OP = {row.op: row for row in FAMILIES if row.op}
 _BY_SOURCE = {row.source: row for row in FAMILIES if row.source}
@@ -91,25 +98,57 @@ def arity(sequence):
 
 
 def check_sequence(sequence):
-    """Refuse a malformed sequence: unknown kinds, wrong arity, undefined or redefined names."""
-    defined = {"x", "w"}
+    """Validate a family row's step operands, results, and reduction plan."""
+    row = sequence if isinstance(sequence, Family) else Family("", sequence=sequence)
+    sequence = row.sequence
     if not sequence:
         raise ValueError("empty VPU sequence")
-    for result, kind, operands in sequence:
-        expected = 2 if kind in BINARY_KINDS else 1 if kind in UNARY_KINDS else None
+    inputs = ("x", "w", "b")
+    if any(not isinstance(name, str) or not name for name in row.params) or (
+        len(set((*inputs, *row.params))) != len(inputs) + len(row.params)
+    ):
+        raise ValueError("invalid or duplicate VPU parameter name")
+    if row.plan and (row.plan not in {"tile", "staged_row"} or row.layout not in {"flat", "chunk_rows"}
+                     or row.axes not in {"all", "last2", "dim", "normalized_shape"}):
+        raise ValueError("invalid VPU reduction plan, axes, or layout")
+    if row.plan == "staged_row" and row.layout != "chunk_rows":
+        raise ValueError("staged_row requires chunk_rows")
+    defined = dict.fromkeys((*inputs, *row.params), "bf16")
+    scalar_step = False
+    for index, (result, kind, operands) in enumerate(sequence):
+        expected = STEP_ARITY.get(kind)
         if expected is None or len(operands) != expected:
             raise ValueError(f"step {result}: unknown kind or arity {kind}/{len(operands)}")
-        for operand in operands:
-            if isinstance(operand, int):
-                if not 0 <= operand <= 0xFFFF:
-                    raise ValueError(f"step {result}: constant {operand} is not a BF16 word")
-            elif operand not in defined:
+        if kind in REDUCE_KINDS:
+            if not row.plan:
+                raise ValueError(f"step {result}: reduction requires a plan")
+            if kind.endswith("_sum") and row.layout == "flat":
+                raise ValueError(f"step {result}: flat layout admits extrema only")
+            if kind.startswith("col_") and row.plan == "staged_row":
+                raise ValueError(f"step {result}: staged_row requires a row reduction")
+            if type(operands[1]) is not int or not 0 <= operands[1] <= 0xFFFF:
+                raise ValueError(f"step {result}: pad is not a BF16 word")
+        if kind == "quantize_exponent":
+            if scalar_step:
+                raise ValueError(f"step {result}: second scalar step")
+            scalar_step = True
+        if kind == "pack" and index != len(sequence) - 1:
+            raise ValueError(f"step {result}: PACK must be final")
+        for position, operand in enumerate(operands):
+            dtype = "i32" if kind == "pack" and position == 1 else "bf16"
+            if type(operand) is int:
+                lo, hi = (-127, 127) if dtype == "i32" else (0, 0xFFFF)
+                if not lo <= operand <= hi:
+                    raise ValueError(f"step {result}: constant {operand} is outside {dtype} range")
+            elif not isinstance(operand, str) or operand not in defined:
                 raise ValueError(f"step {result}: {operand} is not defined")
+            elif defined[operand] != dtype:
+                raise ValueError(f"step {result}: {operand} requires {dtype}")
         if result in defined:
             raise ValueError(f"step {result}: redefined")
-        defined.add(result)
+        defined[result] = {"quantize_exponent": "i32", "pack": "fp8"}.get(kind, "bf16")
 
 
 for _row in FAMILIES:
     if _row.sequence:
-        check_sequence(_row.sequence)
+        check_sequence(_row)

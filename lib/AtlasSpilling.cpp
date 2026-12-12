@@ -47,12 +47,14 @@ StringRef mlir::atlas::atlasSlotKind(Type type) {
 }
 
 bool mlir::atlas::isAtlasSlotAccess(Operation *op) {
-  return isa<VirtualSaveOp, VirtualRestoreOp, VirtualSlotCopyOp, VirtualSlotLoadOp, VirtualSlotStoreOp>(op);
+  return isa<VirtualSaveOp, VirtualRestoreOp, VirtualSlotCopyOp, VirtualSlotLoadOp,
+             VirtualSlotStoreOp, VirtualBF16SpliceOp>(op);
 }
 
 Value mlir::atlas::atlasAccessedSlot(Operation *op) {
   return llvm::TypeSwitch<Operation *, Value>(op)
-      .Case<VirtualSaveOp, VirtualRestoreOp, VirtualSlotLoadOp, VirtualSlotStoreOp>([](auto x) { return x.getSlot(); })
+      .Case<VirtualSaveOp, VirtualRestoreOp, VirtualSlotLoadOp, VirtualSlotStoreOp,
+            VirtualBF16SpliceOp>([](auto x) { return x.getSlot(); })
       .Case([](VirtualSlotCopyOp copy) { return copy.getSrc(); })
       .Default([](Operation *) { return Value(); });
 }
@@ -139,6 +141,12 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
   auto slot = atlasAccessedSlot(op).getDefiningOp<VirtualSlotOp>();
   if (!slot || slot->getParentOp() != op->getParentOp())
     return op->emitOpError("VMEM access needs a slot in the same function");
+  if (isa<VirtualBF16SpliceOp>(op)) {
+    if (slot.getKind() != "raw" || slot.getPurpose() != "scratch" || slot.getWords() != kAtlasRegisterWords ||
+        !llvm::all_of(slot.getSlot().getUsers(), [](Operation *user) { return isa<VirtualBF16SpliceOp>(user); }))
+      return op->emitOpError("BF16 half splice requires a one-register raw scratch slot");
+    return success();
+  }
   if (isa<VirtualSlotLoadOp, VirtualSlotStoreOp>(op)) {
     bool load = isa<VirtualSlotLoadOp>(op);
     StringRef kind = op->getAttrOfType<StringAttr>("kind").getValue();
