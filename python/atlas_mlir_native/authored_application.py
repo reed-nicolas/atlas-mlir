@@ -964,6 +964,42 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
+_VpuStreamKey = namedtuple("_VpuStreamKey", "family count")
+
+
+def _ddr_vpu_count(tiles, needed, today, family, candidate):
+    """Grow a DDR stream of `family` from today's proved count, or return None.
+
+    Every candidate is a layout-optional image of the shared gate, so a linked
+    DDR layout overflow may refuse it. A refused count halves the next bound,
+    as for a column stream. On chip, or when no larger count is admitted, the
+    indexed schedule stays.
+    """
+    if tiles.selection.onchip:
+        return None
+    limit = min([needed, *(key.count // 2 for key in tiles.layout_refusals
+                           if isinstance(key, _VpuStreamKey) and key.family == family)])
+    if limit <= today:
+        return None
+    best, low, high = None, today, min(2 * today, limit)
+
+    def admit(count):
+        nonlocal best
+        key, build = candidate(count)
+        if not tiles.admits(key, build, layout_optional=True):
+            return False
+        best = count, key, build
+        return True
+
+    while admit(high):
+        if high == limit:
+            break
+        low, high = high, min(2 * high, limit)
+    else:
+        _search_counts(low + 1, high - 1, high - 1, admit)
+    return best if best and -(-needed // best[0]) < -(-needed // today) else None
+
+
 def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
     selection = tiles.selection
     geometry = selection.geometry
@@ -986,6 +1022,20 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
         frame = (inputs, dict(outputs[0], bytes=width * geometry.result_bytes))
         return image, frame, True, None, work
 
+    # Prove the existing indexed schedule before considering an optional stream.
+    selection._prove(key, build)
+    family = ("vpu-stream", row.name, row.sequence)
+
+    def candidate(size):
+        def stream(work):
+            image, (inputs, outputs) = vpu_image.compile_stream_image(
+                row, size, selection.design, geometry, selection.binaries, work)
+            return image, (inputs, dict(outputs[0], bytes=size * geometry.result_bytes)), True, None, work
+        return _VpuStreamKey(family, size), stream
+    plan = _ddr_vpu_count(tiles, needed, width, family, candidate)
+    if plan is not None:
+        width, key, build = plan
+        launches = -(-needed // width)
     index, _, ports, _, _ = tiles.image(key, build)
     operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
@@ -1411,11 +1461,34 @@ def _staged_phase(tiles, match, op, entry):
             row, count, selection.design, geometry, selection.binaries, work, group_width=width)
         return image, ports, True, None, work
 
+    selection._prove(key, build)
+    family = ("staged-stream", row, width)
+
+    def candidate(size):
+        def stream(work):
+            image, ports = vpu_image.compile_stream_image(
+                row, size * parts, selection.design, geometry, selection.binaries, work, group_width=width)
+            return image, ports, True, None, work
+        return _VpuStreamKey(family, size), stream
+    plan = _ddr_vpu_count(tiles, groups, count // parts, family, candidate)
+    group_count = None
+    if plan is not None:
+        group_count, key, build = plan
+        launches = -(-groups // group_count)
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype)
-    dma_bytes = launches * sum(port["bytes"] for port in (*ports[0], *ports[1]))
+    dma_bytes = launches * _staged_dma_bytes(ports, group_count)
     return source, [index] * launches, dma_bytes
+
+
+def _staged_dma_bytes(ports, groups=None):
+    """Bytes one staged launch moves. A stream reloads its masks in each of its `groups` iterations."""
+    inputs, outputs = ports
+    total = sum(port["bytes"] for port in (*inputs, *outputs))
+    if groups is None:
+        return total
+    return total + (groups - 1) * sum(port["bytes"] for port in inputs if "bf16_row_major" in port)
 
 
 def _attention_contract(op):

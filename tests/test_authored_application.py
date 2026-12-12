@@ -1052,6 +1052,116 @@ def test_ddr_publication_raises_its_first_overflow(tmp_path, monkeypatch):
         error = error.__context__
     assert chain[-1] is errors[-1]
 
+
+@pytest.mark.parametrize(("packed", "window_bytes", "staging", "launches"), [
+    (False, 800_000, [[8320, 399360], [8320, 202752]], [1, 2]),
+    (True, 744_000, [[4160, 8320, 399360], [4160, 8320, 202752], [4160, 4160, 202752],
+                     [4160, 8320, 399360], [4160, 8320, 202752], [4160, 202752]], [2, 2, 1]),
+])
+def test_ddr_publication_refuses_a_vpu_stream_with_column_streams(tmp_path, monkeypatch, packed, window_bytes,
+                                                                    staging, launches):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    import numpy as np
+    from m2m.ir.decompositions import _elementwise
+    from merlin.contracts import load_design
+    from xdsl.dialects.builtin import ArrayAttr, BFloat16Type, StringAttr, TensorType, i8, i32
+    from xdsl.ir import Block
+
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.families import FAMILIES, vpu_implementation
+    from atlas_mlir_native.soc import SOC
+    from atlas_mlir_native.source_ops import QLinearOp, QuantizeActOp
+
+    design_path = os.environ.get("MERLIN_OOT_DESIGN")
+    if not design_path:
+        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    design, binaries = load_design(design_path), bin_dir()
+    base = SOC.memory_region("ddr").base
+    capacity = TileABI.selected(design, binaries).input_base - base + window_bytes
+    profile = dict(profile="test-ddr", agfi="test", profile_sha256="0" * 64, base=base,
+                   capacity_bytes=capacity, evidence="synthetic test window")
+    selection = ImageSelection(design, binaries, target_memory=profile)
+
+    def literals(**values):
+        return {"m2m.literal." + key: StringAttr(json.dumps(value)) for key, value in values.items()}
+
+    bf16 = BFloat16Type()
+    x, w, we = Block(arg_types=[TensorType(bf16, (1, 1)), TensorType(i8, (33, 1)), TensorType(i32, (33, 1))]).args
+    pack = QuantizeActOp.build(operands=[x], result_types=[TensorType(i8, (1, 1)), TensorType(i32, ())],
+                               attributes=literals(mode="static", reduce="tensor", rule="ref",
+                                                   code_dtype="uint8", static_exp=-6))
+    linear = QLinearOp.build(operands=[*pack.results, w, we, None], result_types=[TensorType(bf16, (1, 33))],
+                             attributes=literals(out_dtype="bfloat16", weight_format="atlas_e4m3"))
+    # 65 tiles: two indexed launches of 33, or one streamed launch with twice the staging.
+    kind = TensorType(bf16, (65, 1024))
+    lhs, rhs = Block(arg_types=[kind, kind]).args
+
+    def compute(values, _):
+        instruction = arith.AddfOp(*values)
+        return [instruction], instruction.result
+
+    (_, add), _ = _elementwise([lhs, rhs], kind, compute)
+    add.attributes["prov.original_sites"] = ArrayAttr([StringAttr("add")])
+    add.attributes["prov.aten"] = StringAttr("aten.add.Tensor")
+    row = next(row for row in FAMILIES if row.name == "add")
+    reads = ("codes", "exp", "w", "we")
+    adapter = SimpleNamespace(
+        image_selection=selection, inputs=(*reads[:2], "lhs", "rhs"), returns=("out", "sum"),
+        slots=dict(zip((*reads, "out", "lhs", "rhs", "sum"), (*linear.operands, linear.result, lhs, rhs, add.results[0]),
+                       strict=True)),
+        constants=dict(w=np.zeros((33, 1), np.uint8), we=np.zeros((33, 1), np.int32)),
+        nodes={"linear": linear, "add": add}, vpu_literal=lambda op: None,
+        intrinsics={"linear": ("atlas.qlinear",), "add": (vpu_implementation(row),)})
+    steps = [SimpleNamespace(target="device", inputs=reads, outputs=("out",), release=()),
+             SimpleNamespace(target="device", inputs=("lhs", "rhs"), outputs=("sum",), release=())]
+    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=steps), program_sha256="test",
+                            manifest={"regions": [{"operations": ["linear"]}, {"operations": ["add"]}]})
+    if packed:
+        narrow, narrow_exp = Block(arg_types=[TensorType(i8, (16, 1)), TensorType(i32, (16, 1))]).args
+        resident = QLinearOp.build(operands=[*pack.results, narrow, narrow_exp, None],
+                                   result_types=[TensorType(bf16, (1, 16))],
+                                   attributes=literals(out_dtype="bfloat16", weight_format="atlas_e4m3"))
+        adapter.slots.update(narrow=narrow, narrow_exp=narrow_exp, narrow_out=resident.result)
+        adapter.constants.update(narrow=np.zeros((16, 1), np.uint8), narrow_exp=np.zeros((16, 1), np.int32))
+        adapter.returns += ("narrow_out",)
+        adapter.nodes["resident"] = resident
+        adapter.intrinsics["resident"] = ("atlas.qlinear",)
+        steps.append(SimpleNamespace(target="device", inputs=(*reads[:2], "narrow", "narrow_exp"),
+                                     outputs=("narrow_out",), release=()))
+        mixed.manifest["regions"].append({"operations": ["resident"]})
+        assert selection.allows(app._linear_phase, adapter, resident, "proof")
+    layout, publish = app._layout, app._publish_application
+    attempts, passes = [], []
+
+    def record_layout(adapter, types, tiles, **kwargs):
+        attempts.append(sorted(max(port["address"] + port["bytes"] - selection.geometry.input_base
+                                   for port in ((outputs,) if isinstance(outputs, dict) else outputs))
+                               for _, _, (_, outputs), _, _ in tiles.values()))
+        return layout(adapter, types, tiles, **kwargs)
+
+    def record_publish(*args, tiles, **kwargs):
+        passes.append(set(tiles.packed_weights))
+        return publish(*args, tiles=tiles, **kwargs)
+
+    monkeypatch.setattr(app, "_layout", record_layout)
+    monkeypatch.setattr(app, "_publish_application", record_publish)
+    out = tmp_path / "application"
+    app.publish_application(mixed, design, out, clock=1, binaries=binaries, runtime=data_root() / "runtime",
+                            target_memory=profile)
+    # Each pass first refuses the streamed add, the largest staging footprint, for its two indexed launches.
+    assert attempts == staging
+    deployment = json.loads((out / "deployment.json").read_text())
+    assert deployment["window_required_bytes"] + deployment["window_image_reserve_bytes"] <= window_bytes
+    assert [call["launches_per_invocation"] for call in deployment["calls"]] == launches
+    assert deployment["calls"][1]["family"] == "add"
+    # The packed pass runs out of refusals; the dense pass then refuses the same stream again.
+    assert passes == ([{"narrow"}] * 3 + [set()] * 3 if packed else [set()] * 2)
+
 def test_column_streams_load_their_own_sides_and_match_single_tiles(tmp_path):
     import ctypes as ct
     from hashlib import sha256
@@ -1188,3 +1298,139 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
         reference_changed, _ = execute(reference, values, weights)
         np.testing.assert_array_equal(changed, reference_changed)
         assert {int(i) for i in np.nonzero((changed != actual).any(axis=axis))[0]} == {index}
+
+
+
+@pytest.mark.parametrize("available, launches, kinds, fits", [
+    (400_000, [(1, 1, 2), (1, 2, 2), (1, 2, 2), (1, 2, 3)], ["vpu", "attention", "attention"], True),
+    (300_000, [(1, 2, 2), (1, 2, 3), (2, 2, 3)], ["attention", "column"], False)])
+def test_ddr_publication_downshifts_column_pv_and_vpu_streams_largest_first(tmp_path, monkeypatch, available,
+                                                                            launches, kinds, fits):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    import numpy as np
+    from m2m.ir.decompositions import _elementwise
+    from merlin.contracts import load_design
+    from xdsl.dialects.builtin import ArrayAttr, BFloat16Type, StringAttr, TensorType, f32, i8, i32
+    from xdsl.ir import Block
+
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.families import FAMILIES
+    from atlas_mlir_native.soc import SOC
+    from atlas_mlir_native.source_ops import PVMatmulOp, QLinearOp, QuantizeActOp
+
+    design_path = os.environ.get("MERLIN_OOT_DESIGN")
+    if not design_path:
+        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    design = load_design(design_path)
+    base = ImageSelection(design, bin_dir()).geometry.input_base
+    ddr = SOC.memory_region("ddr").base
+    profile = dict(profile="review", agfi="review", profile_sha256="0" * 64, base=ddr,
+                   capacity_bytes=base - ddr + available, evidence="synthetic capacity regression")
+    selection = ImageSelection(design, bin_dir(), target_memory=profile)
+
+    def literals(**values):
+        return {"m2m.literal." + key: StringAttr(json.dumps(value)) for key, value in values.items()}
+
+    # Eight 32-panel PV tiles share one scale, the contraction has two 32-column slices, and the add has 65 tiles.
+    pv = PVMatmulOp.build(operands=Block(arg_types=[TensorType(i8, (1, 256, 1024)), TensorType(i32, ()),
+                                                    TensorType(i8, (1, 32, 1024)), TensorType(i32, ())]).args,
+                          result_types=[TensorType(f32, (1, 256, 32))], attributes=literals(pop_shift=0))
+    bf16 = BFloat16Type()
+    x, w, we = Block(arg_types=[TensorType(bf16, (1, 1)), TensorType(i8, (33, 1)), TensorType(i32, (33, 1))]).args
+    pack = QuantizeActOp.build(operands=[x], result_types=[TensorType(i8, (1, 1)), TensorType(i32, ())],
+                               attributes=literals(mode="static", reduce="tensor", rule="ref",
+                                                   code_dtype="uint8", static_exp=-6))
+    linear = QLinearOp.build(operands=[*pack.results, w, we, None], result_types=[TensorType(bf16, (1, 33))],
+                             attributes=literals(out_dtype="bfloat16", weight_format="atlas_e4m3"))
+    kind = TensorType(bf16, (65, 1024))
+
+    def compute(values, _):
+        instruction = arith.AddfOp(*values)
+        return [instruction], instruction.result
+
+    (_, add), _ = _elementwise(list(Block(arg_types=[kind, kind]).args), kind, compute)
+    row = next(row for row in FAMILIES if row.name == "add")
+    reads = ("codes", "exp", "w", "we")
+    adapter = SimpleNamespace(slots=dict(zip(reads, linear.operands, strict=True)),
+                              constants=dict(w=np.zeros((33, 1), np.uint8), we=np.zeros((33, 1), np.int32)))
+    assert selection.allows(app._attention_phase, adapter, pv, "proof")
+    assert selection.allows(app._linear_phase, adapter, linear, "proof")
+    attempts, errors = [], []
+
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
+        _, columns = app._linear_phase(tiles, adapter, linear, "atlas_phase_0")
+        _, adds, _ = app._vpu_phase(tiles, row, add, "atlas_phase_1", operand_maps=((0, 1), (0, 1)))
+        _, attention = app._attention_phase(tiles, adapter, pv, "atlas_phase_2")
+        attempts.append((len(columns), len(adds), len(attention)))
+        try:
+            app._layout(SimpleNamespace(inputs=[], returns=[], constants={}), {}, tiles,
+                        sequences=[columns, adds, attention], clock=100_000_000, workspace_bytes=131_072, calls=[])
+        except app.DeviceWindowOverflow as error:
+            errors.append(error)
+            raise
+
+    exclude, refused = selection.exclude_largest, []
+
+    def record_exclusion(tiles):
+        before = set(tiles.layout_refusals)
+        if not exclude(tiles):
+            return False
+        key, = set(tiles.layout_refusals) - before
+        _, _, (_, outputs), _, _ = tiles[key]
+        outputs = (outputs,) if isinstance(outputs, dict) else outputs
+        kind = ("column" if isinstance(key, app._ColumnKey) else "vpu" if isinstance(key, app._VpuStreamKey)
+                else "attention")
+        refused.append((kind, max(port["address"] + port["bytes"] for port in outputs) - base))
+        return True
+
+    monkeypatch.setattr(selection, "exclude_largest", record_exclusion)
+    monkeypatch.setattr(app, "_packed_parameters", lambda *args: set())
+    monkeypatch.setattr(app, "_publish_application", publish)
+    mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
+    def publication():
+        app.publish_application(mixed, design, tmp_path / "application", clock=1, binaries=bin_dir(),
+                                runtime=None, target_memory=profile)
+
+    if fits:
+        publication()
+    else:
+        with pytest.raises(app.DeviceWindowOverflow) as raised:
+            publication()
+    # Each retry refuses the largest remaining layout-optional footprint, whichever stream owns it.
+    assert attempts == launches and [kind for kind, _ in refused] == kinds
+    assert [size for _, size in refused] == sorted((size for _, size in refused), reverse=True)
+    assert len(errors) == len(launches) - fits
+    if not fits:
+        # The first overflow is reported, with the last failure kept as its context.
+        chain, error = [], raised.value
+        while error is not None:
+            chain.append(error)
+            error = error.__context__
+        assert raised.value is errors[0] and chain[-1] is errors[-1]
+
+
+@pytest.mark.parametrize("onchip, cap, refused, expected", [
+    (True, 20, (), None), (False, 20, (), 20), (False, 4, (), None), (False, 40, (32,), 16), (False, 40, (9,), None)])
+def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap, refused, expected):
+    from types import SimpleNamespace
+    from atlas_mlir_native.authored_application import _ColumnKey, _VpuStreamKey, _ddr_vpu_count
+
+    tried = []
+
+    def admits(key, build, *, layout_optional=False):
+        assert layout_optional and key.family == ("stream",)
+        tried.append(key.count)
+        return key.count <= cap
+
+    # A linked-layout refusal halves the bound of its own family only.
+    refusals = {_VpuStreamKey(("stream",), size) for size in refused} | {
+        _VpuStreamKey(("other",), 4), _ColumnKey(2, False, "scale", 1, 2, 1), ("stream", 4)}
+    tiles = SimpleNamespace(selection=SimpleNamespace(onchip=onchip), admits=admits, layout_refusals=refusals)
+    plan = _ddr_vpu_count(tiles, 40, 4, ("stream",), lambda size: (_VpuStreamKey(("stream",), size), None))
+    assert (None if plan is None else plan[0]) == expected
+    assert tried[:1] == ([] if onchip or refused == (9,) else [8])
