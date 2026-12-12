@@ -12,6 +12,12 @@ from .soc import SOC, deployment_ddr
 from .tile_abi import TileABI
 
 
+def _footprint(tiles, key):
+    _, image, (_, outputs), _, _ = tiles[key]
+    outputs = (outputs,) if isinstance(outputs, dict) else outputs
+    return max(port["address"] + port["bytes"] for port in outputs), len(image)
+
+
 class ImageSelection:
     def __init__(self, design, binaries, *, onchip=False, target_memory=None):
         self.design = design
@@ -31,6 +37,8 @@ class ImageSelection:
         self._contractions = {}
         self.optional = {}
         self.streams = set()
+        # DDR images whose count exceeds the boundary window that bounded the earlier schedule.
+        self.extended = set()
         self.excluded = set()
         self.candidates = ImageTiles(self, building=True)
 
@@ -52,18 +60,28 @@ class ImageSelection:
         active = {op: keys for op, keys in self.optional.items() if op not in self.excluded}
         optional_keys = {key for keys in active.values() for key in keys}
 
-        def footprint(key):
-            _, image, (_, outputs), _, _ = tiles[key]
-            outputs = (outputs,) if isinstance(outputs, dict) else outputs
-            return max(port["address"] + port["bytes"] for port in outputs), len(image)
-
-        largest = max((key for key in tiles if key in optional_keys), key=footprint, default=None)
+        largest = max((key for key in tiles if key in optional_keys), key=lambda key: _footprint(tiles, key),
+                      default=None)
         if largest is None:
             return False
         if largest in self.streams:
             self._refusals[largest] = "streamed tiles exceed the on-chip window"
             return True
         self.excluded.update(op for op, keys in active.items() if largest in keys)
+        return True
+
+    def refuse_extended(self, tiles):
+        """Refuse the largest placed DDR image beyond the earlier window after the linked layout overflows.
+
+        Its planner then searches again through the shared image gate and settles on a smaller count, down to
+        the schedule the boundary window alone admits.
+        """
+        placed = {key: key[:-1] if key[-1] == "resident" else key for key in tiles}
+        largest = max((key for key, base in placed.items() if base in self.extended),
+                      key=lambda key: _footprint(tiles, key), default=None)
+        if largest is None:
+            return False
+        self._refusals[placed[largest]] = "extended image exceeds the linked DDR layout"
         return True
 
     def _prove(self, key, build):
@@ -149,13 +167,18 @@ class ImageTiles(dict):
             self[placed] = (len(self), *self.selection.resident_weights(key))
         return self[placed]
 
-    def admits(self, key, build):
-        """Prove an optional image whose caller keeps a smaller proved schedule."""
+    def admits(self, key, build, *, extended=False):
+        """Prove an optional image whose caller keeps a smaller proved schedule.
+
+        `extended` marks a DDR image larger than the boundary window admits; a linked layout overflow refuses it.
+        """
         try:
             self.selection._prove(key, build)
         except (ValueError, CalledProcessError):
             return False
         self.selection.streams.add(key)
+        if extended:
+            self.selection.extended.add(key)
         return True
 
     def bind_parameters(self, base, offsets):

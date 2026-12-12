@@ -163,9 +163,10 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, r
     return (inputs, outputs[0] if count == 1 else outputs), residency
 
 
-def _row_tiles(tiles, panels, readout, masks, count):
+def _row_tiles(tiles, panels, readout, masks, count, *, extended=False):
     """Prove one image per side mask computing `count` consecutive independent
-    output tiles of one column slice, or return None if the gate refuses one."""
+    output tiles of one column slice, or return None if the gate refuses one.
+    `extended` marks DDR images beyond the boundary window for the layout retry."""
     from .model_executor import _compile
 
     selection = tiles.selection
@@ -193,6 +194,8 @@ def _row_tiles(tiles, panels, readout, masks, count):
             selection._prove(key, run)
     except (ValueError, subprocess.CalledProcessError):
         return None
+    if extended:
+        selection.extended.update(key for key, _ in keys.values())
     return keys
 
 
@@ -237,12 +240,12 @@ def _row_batches(tiles, k, *, bias, masks, row_tiles):
     limit = high if tiles.selection.onchip else row_tiles
     admitted = {}
     if whole:
-        if (keys := _row_tiles(tiles, panels, readout, masks, 1)) is None:
+        if (keys := _row_tiles(tiles, panels, readout, masks, 1, extended=True)) is None:
             return None
         admitted[1] = keys
 
     def admit(count):
-        if (keys := _row_tiles(tiles, panels, readout, masks, count)) is None:
+        if (keys := _row_tiles(tiles, panels, readout, masks, count, extended=whole or count > high)) is None:
             return False
         admitted[count] = keys
         return True
@@ -252,7 +255,7 @@ def _row_batches(tiles, k, *, bias, masks, row_tiles):
         return None
     tail = row_tiles % low
     if tail > 1 and tail not in admitted:
-        if (keys := _row_tiles(tiles, panels, readout, masks, tail)) is None:
+        if (keys := _row_tiles(tiles, panels, readout, masks, tail, extended=whole or tail > high)) is None:
             return None
         admitted[tail] = keys
     return low, admitted
@@ -374,6 +377,9 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     if packed:
         parameters["packed_weights"] = packed
     # Gather table ports use the same read-only parameter bytes as the host bindings.
+    if cursor > window["bytes"]:
+        raise DeviceWindowOverflow("OOT application allocations exceed the DDR window"
+                                   if not onchip else "OOT application allocations exceed the device scratchpad")
     tiles.bind_parameters(parameters["address"], offsets)
     _, images, ports, _, residency = zip(*tiles.values(), strict=True)
     reservations, image_rows, plans = [], [], []
@@ -1376,17 +1382,17 @@ def _device_quantize_phase(tiles, op, entry, writes):
 def _attention_groups(tiles, panels, tiles_per_scale, score_scale):
     readout = QK_SCALE.name if score_scale else "scale"
 
-    def plan(count):
-        sizes = [count] * (tiles_per_scale // count) + [tiles_per_scale % count] * bool(tiles_per_scale % count)
-        images = {(size, int(not position)): _tile_image(tiles, panels, False, readout, int(not position), size)
-                  for position, size in enumerate(sizes)}
-        admitted = all(tiles.admits(*image) for (size, _), image in images.items() if size > 1)
-        return (sizes, images) if admitted else None
-
     geometry = tiles.selection.geometry
     window = min(geometry.output_slots, (geometry.input_slots * geometry.result_bytes - geometry.tile_n * 2)
                  // (2 * panels * geometry.register_bytes))
     best, high = None, min(tiles_per_scale, window)
+
+    def plan(count):
+        sizes = [count] * (tiles_per_scale // count) + [tiles_per_scale % count] * bool(tiles_per_scale % count)
+        images = {(size, int(not position)): _tile_image(tiles, panels, False, readout, int(not position), size)
+                  for position, size in enumerate(sizes)}
+        admitted = all(tiles.admits(*image, extended=size > high) for (size, _), image in images.items() if size > 1)
+        return (sizes, images) if admitted else None
     limit = high if tiles.selection.onchip else tiles_per_scale
 
     def admit(count):
@@ -1618,18 +1624,28 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     selection = mixed.adapter.image_selection
     if selection is None:
         raise ValueError("application placement requires an image selection target")
-    tiles = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
-    if not onchip:
-        tiles.packed_weights = _packed_parameters(mixed, selection)
-    try:
-        _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
-    except DeviceWindowOverflow:
-        if not tiles.packed_weights:
-            raise
-        # Panel padding and resident image variants must fit the existing window.
-        dense = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
-        with TemporaryDirectory(prefix="atlas-dense-parameters-") as directory:
-            _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=dense, host_root=Path(directory))
+    retried = False
+    while True:
+        tiles = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
+        # A retried planner may select counts the candidate traversal never proved.
+        tiles.building = retried
+        if not onchip:
+            tiles.packed_weights = _packed_parameters(mixed, selection)
+        try:
+            _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
+            return
+        except DeviceWindowOverflow:
+            if not onchip and selection.refuse_extended(tiles):
+                retried = True
+                continue
+            if not tiles.packed_weights:
+                raise
+            break
+    # Panel padding and resident image variants must fit the existing window.
+    dense = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
+    dense.building = retried
+    with TemporaryDirectory(prefix="atlas-dense-parameters-") as directory:
+        _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=dense, host_root=Path(directory))
 
 
 def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False, host_root=None):
