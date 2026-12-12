@@ -349,6 +349,7 @@ class TypedSource(LinalgSource):
     dialects = (Atlas,)
     device_operations = (*DEVICE_OPS, *VPU_SOURCES)
     vpu_literals = {}
+    image_selection = None
 
     def vpu_literal(self, op):
         sites = op.attributes.get("prov.original_sites", ())

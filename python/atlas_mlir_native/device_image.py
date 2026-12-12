@@ -73,13 +73,15 @@ def virtual_to_image(work, lower, emit, design, passes, products, geometry, chec
 
 
 def prove_instruction_budget(work, binaries):
-    """Check the timed machine CFG and bound every executed instruction."""
+    """Bound the timed CFG and the resident entry jump and delay slot."""
     from .restoration_budget import instruction_bound
 
     opt, emit = (Path(binaries).resolve() / name for name in ("atlas-opt", "atlas-emit"))
     subprocess.run([opt, "--verify-atlas-timing", "machine.mlir", "-o", "/dev/null"], cwd=work, check=True)
     program = json.loads(subprocess.check_output([emit, "--program-json", "machine.mlir"], cwd=work, text=True))
     bound = instruction_bound((work / "virtual.mlir").read_text(), (work / "machine.mlir").read_text(), program)
+    bound["launch_instruction_bound"] = bound["instruction_bound"] + 2
+    bound["admitted"] = bound["launch_instruction_bound"] <= bound["max_instructions"]
     (work / "instruction_bound.json").write_text(json.dumps(bound, indent=2) + "\n")
     if not bound["admitted"]:
         raise ValueError("Atlas image exceeds its functional instruction budget")
