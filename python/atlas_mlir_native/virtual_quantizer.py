@@ -50,7 +50,6 @@ class Builder(ScalarBuilder):
         return self.op('virtual_slot_load', operands, types, [STATE, 'i32'],
                        'kind = "lhu", byte_offset = 0 : i32')
 
-
     def scan(self, label, state, slot, tile, count, maximum):
         state = self.save(state, slot, tile, BF16)
 

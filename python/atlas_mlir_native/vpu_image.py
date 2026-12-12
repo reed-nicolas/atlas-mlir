@@ -1,6 +1,6 @@
 """Standalone Atlas VPU images from family sequences.
 
-Tile j of a launch reads input slots j * arity + i and writes output slot j, all in one BF16 tile layout.
+Tile j of a launch reads input slots j * len(row.inputs) + i and writes output slot j, all in one BF16 tile layout.
 """
 from __future__ import annotations
 

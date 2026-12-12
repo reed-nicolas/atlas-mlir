@@ -31,6 +31,7 @@ class Family:
     arithmetic_sha256: str = ""
     literals: tuple = ()
     standalone_device_producers: tuple = ()
+    standalone_broadcast: bool = False
     plan: str = ""
     axes: str = ""
     layout: str = ""
@@ -59,6 +60,49 @@ UNARY_KINDS = ("recip", "exp", "exp2", "square", "cube", "relu", "sin", "cos", "
 REDUCE_KINDS = ("row_sum", "row_min", "row_max", "col_sum", "col_min", "col_max")
 STEP_ARITY = {**dict.fromkeys(BINARY_KINDS + REDUCE_KINDS + ("quantize_exponent", "pack"), 2),
               **dict.fromkeys(UNARY_KINDS, 1)}
+
+
+def standalone_operand_maps(row, shape, operands):
+    """Return source-ordered affine results (output axes or None for zero)."""
+    if len(operands) != len(row.inputs) or any(size <= 0 for size in shape):
+        return None
+    rank = len(shape)
+    identity = tuple(range(rank))
+    if all(operand == shape for operand in operands):
+        return (identity,) * len(operands)
+    if not row.standalone_broadcast or operands.count(shape) != 1:
+        return None
+    side, = (operand for operand in operands if operand != shape)
+    if rank > 1 and side == shape[-1:]:
+        projected = (rank - 1,)
+    elif rank in (3, 4) and side == (shape[0], 1, *shape[2:]):
+        # Singleton token (rank 3) or singleton head (rank 4).
+        projected = (0, None, *identity[2:])
+    elif rank == 4 and side == (1, shape[1], 1, 1):
+        projected = tuple(axis if size == shape[axis] else None for axis, size in enumerate(side))
+    else:
+        return None
+    return tuple(identity if operand == shape else projected for operand in operands)
+
+
+def bf16_literal_word(value):
+    """Encode a numeric source literal that already has an exact finite BF16 value."""
+    maximum = float.fromhex("0x1.fep127")
+    if type(value) not in (int, float) or not -maximum <= value <= maximum:
+        return None
+    packed = struct.pack("<f", value)
+    low, word = struct.unpack("<HH", packed)
+    if low == 0 and struct.unpack("<f", packed)[0] == value:
+        return word
+    return None
+
+
+def bind_vpu_literal(row, literal):
+    """Bind a standalone binary operand as a BF16 word in source order."""
+    ((result, kind, _),) = row.sequence
+    word = literal["bits"]
+    operands = (word, "x") if literal["operand"] == 0 else ("x", word)
+    return replace(row, sequence=((result, kind, operands),))
 
 
 def reduction_params(row, width):
@@ -217,13 +261,16 @@ FAMILIES = (
            plan="tile", axes=QUANTIZE_ROW.axes, layout="flat"),
     Family("relu", source="aten.relu.default", sequence=(("y", "relu", ("x",)),),
            lowered=(("arith.constant", "arith.cmpf", "arith.select", "linalg.yield"),), bound=(0, 0.0),
+           standalone_device_producers=("qlinear", "qconv2d"),
            declared=(((0x8000,), 0x8000, 0x0000),)),  # -0.0 gives +0.0 on penguin and atlas-torchao --modes chip
     Family("add", source="aten.add.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "add", ("x", "w")),),
-           lowered=(("arith.addf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
+           lowered=(("arith.addf", "linalg.yield"),), bound=(1, 2.0 ** 56),
+           standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     Family("sub", source="aten.sub.Tensor", kwargs=(("alpha", 1, 1),), sequence=(("y", "sub", ("x", "w")),),
            lowered=(("arith.subf", "linalg.yield"),), bound=(1, 2.0 ** 56)),
     Family("mul", source="aten.mul.Tensor", sequence=(("y", "mul", ("x", "w")),),
-           lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0)),
+           lowered=(("arith.mulf", "linalg.yield"),), bound=(0, 0.0),
+           standalone_device_producers=("qlinear", "qconv2d"), standalone_broadcast=True),
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip

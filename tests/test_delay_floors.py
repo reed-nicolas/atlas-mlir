@@ -1,4 +1,4 @@
-"""tools/check_delay_floors.py: producers reach their RTL floor before the first reader."""
+"""Issue floors for dependent instructions and control-flow block ends."""
 
 import os
 from pathlib import Path
@@ -10,6 +10,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import check_delay_floors  # noqa: E402
+
+# Give the final instruction 95 cycles before stream end in reader-floor tests.
+_STREAM_DRAIN = ("DELAY", dict(cycles=93))
 
 
 @pytest.fixture(scope="module")
@@ -80,16 +83,259 @@ def test_matmul_after_matmul_on_one_accumulator_needs_32(design, delay, violatio
     assert found == violations
 
 
-def test_accumulating_matmul_reads_a_pushed_accumulator(design):
+@pytest.mark.parametrize("producer", ["VMATPUSH_AFP8_MXU1", "VMATPUSH_ABF16_MXU1"])
+@pytest.mark.parametrize("reader", ["VMATMUL_MXU1", "VMATMUL_ACC_MXU1"])
+@pytest.mark.parametrize("distance", [32, 33])
+def test_matmul_waits_for_a_pushed_accumulator(design, producer, reader, distance):
     program = [
-        ("VMATPUSH_ABF16_MXU1", dict(source=2, accumulator=1)),
-        ("DELAY", dict(cycles=0)),
-        ("VMATMUL_ACC_MXU1", dict(activation=0, accumulator=1, weight_slot=0)),
+        (producer, dict(source=2, accumulator=1)),
+        ("DELAY", dict(cycles=distance - 2)),
+        (reader, dict(activation=0, accumulator=1, weight_slot=0)),
         ("ECALL", {}),
     ]
     violations = check(design, program)
-    assert [(row["producer"], row["reader"], row["distance"]) for row in violations] == [
-        ("VMATPUSH_ABF16_MXU1", "VMATMUL_ACC_MXU1", 2)]
+    assert [(row["producer"], row["reader"], row["distance"], row["floor"]) for row in violations] == (
+        [(producer, reader, 32, 33)] if distance == 32 else []
+    )
+
+
+_MXU0_OPERANDS = {
+    "VMATMUL": dict(activation=0, accumulator=1, weight_slot=0),
+    "VMATMUL_ACC": dict(activation=0, accumulator=1, weight_slot=0),
+    "VMATPOP_BF16": dict(destination=32, accumulator=1),
+    "VMATPOP_FP8": dict(destination=32, accumulator=1, scale_register=0),
+    "VMATPUSH_ABF16": dict(source=2, accumulator=1),
+    "VMATPUSH_AFP8": dict(source=2, accumulator=1),
+    "VMATPUSH_W": dict(source=2, weight_slot=0),
+    "VSTORE": dict(source=32, rs1=0, immediate=0),
+    "VTRPOSE_XLU": dict(destination=2, source=32),
+    "VMOV": dict(destination=2, source=32),
+}
+
+
+def mxu0_command(name, **overrides):
+    return (f"{name}_MXU0" if name.startswith("VMAT") else name, _MXU0_OPERANDS[name] | overrides)
+
+
+@pytest.mark.parametrize("producer, user, overrides, floor", [
+    *[(producer, user, {}, floor) for producer in ("VMATMUL", "VMATMUL_ACC")
+      for user, floor in (("VMATMUL", 64), ("VMATPUSH_ABF16", 94), ("VMATPUSH_AFP8", 94), ("VMATPUSH_W", 63),
+                          ("VMATMUL_ACC", 64), ("VMATPOP_BF16", 64), ("VMATPOP_FP8", 64))],
+    *[(producer, user, dict(accumulator=0), 32)
+      for producer in ("VMATMUL", "VMATMUL_ACC", "VMATPUSH_ABF16") for user in ("VMATMUL", "VMATMUL_ACC")],
+    ("VMATPUSH_ABF16", "VMATMUL_ACC", {}, 32),
+    *[(producer, "VMATPUSH_ABF16", dict(accumulator=0), 32)
+      for producer in ("VMATMUL", "VMATMUL_ACC", "VMATPUSH_W", "VMATPUSH_AFP8", "VMATPUSH_ABF16")],
+    ("VMATPUSH_ABF16", "VMATPUSH_AFP8", dict(accumulator=0), 32),
+    ("VMATPUSH_ABF16", "VMATPUSH_W", {}, 32),
+    *[(producer, "VMATMUL_ACC", {}, 32) for producer in ("VMATPOP_BF16", "VMATPOP_FP8")],
+    *[(producer, user, dict(destination=34, accumulator=0), 32)
+      for producer in ("VMATPOP_BF16", "VMATPOP_FP8") for user in ("VMATPOP_BF16", "VMATPOP_FP8")],
+    ("VMATPOP_BF16", "VSTORE", {}, 33),
+    ("VMATPOP_BF16", "VSTORE", dict(source=33), 33),
+    ("VMATPOP_FP8", "VSTORE", {}, 33),
+    *[(producer, user, overrides, 33) for producer in ("VMATPOP_BF16", "VMATPOP_FP8")
+      for user, overrides in (("VMATMUL", dict(activation=32, accumulator=0)),
+                              ("VMATPUSH_W", dict(source=32)), ("VTRPOSE_XLU", {}), ("VMOV", {}))],
+])
+@pytest.mark.parametrize("short", [0, 1])
+def test_mxu0_pair_floors(design, producer, user, overrides, floor, short):
+    first, second = mxu0_command(producer), mxu0_command(user, **overrides)
+    program = [first, ("DELAY", dict(cycles=floor - short - 2)), second, _STREAM_DRAIN]
+    assert check(design, program) == ([dict(word=0, producer=first[0], reader_word=2, reader=second[0],
+                                            distance=floor - 1, floor=floor)] if short else [])
+
+
+def push(unit, kind, source, target):
+    field = "weight_slot" if kind == "W" else "accumulator"
+    return f"VMATPUSH_{kind}_MXU{unit}", {"source": source, field: target}
+
+
+@pytest.mark.parametrize("producer, writer", [
+    (push(0, "W", 0, 0), ("VMOV", dict(source=2, destination=0))),
+    (push(1, "W", 0, 0), ("VMATPOP_BF16_MXU0", dict(destination=0, accumulator=1))),
+    (push(0, "AFP8", 1, 0), ("VMATPOP_BF16_MXU1", dict(destination=0, accumulator=1))),
+    (push(1, "ABF16", 0, 0), ("VMATPOP_FP8_MXU0", dict(destination=1, accumulator=1, scale_register=0))),
+    (mxu0_command("VMATMUL"), ("VTRPOSE_XLU", dict(source=2, destination=0))),
+    (mxu0_command("VMATMUL_ACC"), ("VLI_ALL", dict(destination=0, immediate=0))),
+    (("VMATMUL_MXU1", dict(activation=0, accumulator=0, weight_slot=0)),
+     ("VMATPOP_FP8_MXU1", dict(destination=0, accumulator=1, scale_register=0))),
+    (("VMATMUL_ACC_MXU1", dict(activation=0, accumulator=0, weight_slot=0)),
+     ("VMOV", dict(source=2, destination=0))),
+])
+@pytest.mark.parametrize("gap", [32, 33])
+def test_mxu_source_overwrite(design, producer, writer, gap):
+    program = [producer, ("DELAY", dict(cycles=gap - 2)), writer, _STREAM_DRAIN]
+    assert check(design, program) == ([dict(word=0, producer=producer[0], reader_word=2, reader=writer[0],
+                                            distance=gap, floor=33)] if gap == 32 else [])
+
+
+@pytest.mark.parametrize("writer", [
+    ("VLOAD", dict(destination=0, rs1=0, immediate=0)),
+    ("VMOV", dict(source=0, destination=2)),
+])
+def test_mxu_source_read_allows_vload_and_disjoint_destinations(design, writer):
+    assert check(design, [push(0, "W", 0, 0), ("DELAY", dict(cycles=30)), writer, _STREAM_DRAIN]) == []
+
+
+@pytest.mark.parametrize("gap", [32, 33])
+def test_mxu_source_drains_before_successor_overwrite(design, gap):
+    nop = ("ADDI", dict(rd=0, rs1=0, immediate=0))
+    jump = ("JAL", dict(rd=0, immediate_20=0, immediate_10_1=2, immediate_11=0, immediate_19_12=0))
+    pop = ("VMATPOP_BF16_MXU1", dict(destination=0, accumulator=1))
+    program = [push(0, "W", 0, 0), ("DELAY", dict(cycles=gap - 4)), jump, nop, pop,
+               ("DELAY", dict(cycles=31)), nop, ("ECALL", {})]
+    assert check(design, program) == ([dict(word=0, producer="VMATPUSH_W_MXU0", block_end=4,
+                                            distance=32, floor=33)] if gap == 32 else [])
+
+
+@pytest.mark.parametrize("unit", [0, 1])
+@pytest.mark.parametrize("first, second", [
+    ("AFP8", "AFP8"), ("AFP8", "ABF16"), ("ABF16", "AFP8"), ("ABF16", "ABF16"),
+    ("ABF16", "W"), ("W", "ABF16"), ("W", "W"),
+])
+@pytest.mark.parametrize("target", [0, 1])
+@pytest.mark.parametrize("short", [0, 1])
+def test_push_pair_floor(design, unit, first, second, target, short):
+    producer, reader = push(unit, first, 0, 0), push(unit, second, 2, target)
+    floor = 33 if unit == 1 and second == "AFP8" and target == 0 else 32
+    gap = floor - short
+    program = [producer, ("DELAY", dict(cycles=gap - 2)), reader, ("ECALL", {})]
+    assert check(design, program) == ([dict(word=0, producer=producer[0], reader_word=2, reader=reader[0],
+                                            distance=gap, floor=floor)] if short else [])
+
+
+@pytest.mark.parametrize("unit", [0, 1])
+@pytest.mark.parametrize("first, second", [("AFP8", "W"), ("W", "AFP8")])
+@pytest.mark.parametrize("target", [0, 1])
+def test_push_streams_can_overlap(design, unit, first, second, target):
+    program = [push(unit, first, 0, 0), push(unit, second, 2, target),
+               push(1 - unit, first, 4, 0), ("ECALL", {})]
+    assert check(design, program) == []
+
+
+@pytest.mark.parametrize("producer, reader, field, floor", [
+    ("VMATPUSH_AFP8_MXU0", "VMATPUSH_AFP8_MXU0", "accumulator", 33),
+    ("VMATPUSH_AFP8_MXU1", "VMATPUSH_AFP8_MXU1", "accumulator", 33),
+    ("VMATPUSH_ABF16_MXU1", "VMATPUSH_AFP8_MXU1", "accumulator", 33),
+    *[(f"VMATPUSH_W_MXU{unit}", f"VMATPUSH_W_MXU{unit}", "weight_slot", 33) for unit in (0, 1)],
+])
+@pytest.mark.parametrize("short", [0, 1])
+def test_push_stream_drains_before_branch_target(design, producer, reader, field, floor, short):
+    jump = ("JAL", dict(rd=0, immediate_20=0, immediate_10_1=2, immediate_11=0, immediate_19_12=0))
+    gap = floor - short
+    program = [(producer, {"source": 0, field: 0}), ("DELAY", dict(cycles=gap - 4)), jump,
+               ("ADDI", dict(rd=0, rs1=0, immediate=0)), (reader, {"source": 2, field: 0}),
+               ("DELAY", dict(cycles=31)), ("ECALL", {})]
+    assert check(design, program) == ([dict(word=0, producer=producer, block_end=4,
+                                            distance=gap, floor=floor)] if short else [])
+
+
+@pytest.mark.parametrize("producer, user, overrides, gap", [
+    ("VMATMUL", "VMATPUSH_W", dict(weight_slot=1), 62),
+    ("VMATMUL", "VMATPUSH_AFP8", dict(accumulator=0), 93),
+    *[("VMATMUL", user, dict(accumulator=0), 63) for user in ("VMATMUL_ACC", "VMATPOP_BF16", "VMATPOP_FP8")],
+    ("VMATPOP_BF16", "VMATMUL_ACC", dict(accumulator=0), 31),
+    ("VMATPOP_BF16", "VSTORE", dict(source=34), 32),
+])
+def test_mxu0_resource_floors_allow_disjoint_operands(design, producer, user, overrides, gap):
+    assert check(design, [mxu0_command(producer), ("DELAY", dict(cycles=gap - 2)),
+                          mxu0_command(user, **overrides), _STREAM_DRAIN]) == []
+
+
+@pytest.mark.parametrize("gap", [93, 94])
+def test_mxu0_write_floor_survives_an_intervening_reader(design, gap):
+    program = [mxu0_command("VMATMUL"), ("DELAY", dict(cycles=62)), mxu0_command("VMATPOP_BF16"),
+               ("DELAY", dict(cycles=gap - 66)), mxu0_command("VMATPUSH_AFP8"), _STREAM_DRAIN]
+    assert [(row["reader"], row["floor"]) for row in check(design, program)] == (
+        [("VMATPUSH_AFP8_MXU0", 94)] if gap == 93 else [])
+
+
+@pytest.mark.parametrize("producer, floor", [
+    ("VMATMUL", 95), ("VMATMUL_ACC", 95), ("VMATPUSH_ABF16", 33), ("VMATPOP_BF16", 33),
+])
+@pytest.mark.parametrize("short", [0, 1])
+def test_mxu0_floors_drain_before_branch_target(design, producer, floor, short):
+    jump = ("JAL", dict(rd=0, immediate_20=0, immediate_10_1=2, immediate_11=0, immediate_19_12=0))
+    program = [mxu0_command(producer), ("DELAY", dict(cycles=floor - short - 4)), jump,
+               ("ADDI", dict(rd=0, rs1=0, immediate=0)), ("ECALL", {})]
+    assert check(design, program) == ([dict(word=0, producer=f"{producer}_MXU0", block_end=4,
+                                            distance=floor - 1, floor=floor)] if short else [])
+
+
+@pytest.mark.parametrize("producer", ["VMATMUL", "VMATMUL_ACC"])
+@pytest.mark.parametrize("halt", ["ECALL", "EBREAK"])
+@pytest.mark.parametrize("edge", ["fallthrough", "redirect"])
+@pytest.mark.parametrize("gap", [94, 95])
+def test_mxu0_matmul_drains_before_halt_successor(design, producer, halt, edge, gap):
+    nop = ("ADDI", dict(rd=0, rs1=0, immediate=0))
+    if edge == "fallthrough":
+        branch = ("BNE", dict(rs1=1, rs2=2, immediate_12=0, immediate_10_5=0,
+                              immediate_4_1=5, immediate_11=0))
+        program = [branch, nop, mxu0_command(producer), ("DELAY", dict(cycles=gap - 3)), nop, (halt, {})]
+        start, end = 2, 5
+    else:
+        jump = ("JAL", dict(rd=0, immediate_20=0, immediate_10_1=3, immediate_11=0, immediate_19_12=0))
+        program = [mxu0_command(producer), ("DELAY", dict(cycles=gap - 4)), jump, nop, nop, (halt, {})]
+        start, end = 0, 4
+    assert check(design, program) == ([dict(word=start, producer=f"{producer}_MXU0", block_end=end,
+                                            distance=gap, floor=95)] if gap == 94 else [])
+
+
+@pytest.mark.parametrize("producer", ["VMATMUL", "VMATMUL_ACC"])
+@pytest.mark.parametrize("halt", ["ECALL", "EBREAK"])
+@pytest.mark.parametrize("redirect", [False, True])
+@pytest.mark.parametrize("gap", [94, 95])
+@pytest.mark.parametrize("spacing", ["guarded_delay", "scalar_only", "unguarded_delay"])
+def test_mxu0_matmul_halt(design, producer, halt, redirect, gap, spacing):
+    nop = ("ADDI", dict(rd=0, rs1=0, immediate=0))
+    jump = ("JAL", dict(rd=0, immediate_20=0, immediate_10_1=2, immediate_11=0, immediate_19_12=0))
+    program = [jump, nop] if redirect else []
+    start = len(program)
+    program.append(mxu0_command(producer))
+    if spacing == "scalar_only":
+        program.extend([nop] * (gap - 1))
+    elif spacing == "guarded_delay":
+        program.extend([("DELAY", dict(cycles=gap - 3)), nop])
+    else:
+        program.append(("DELAY", dict(cycles=gap - 2)))
+    end = len(program)
+    program.append((halt, {}))
+    expected = dict(word=start, producer=f"{producer}_MXU0", block_end=end, distance=gap, floor=95)
+    if spacing == "unguarded_delay":
+        expected.update(distance=2, reason="halt does not wait for a preceding DELAY")
+    assert check(design, program) == ([expected] if gap == 94 or spacing == "unguarded_delay" else [])
+
+
+def test_reviewed_mxu0_halt_witness(design):
+    binary = bytes.fromhex("6f00400013000000770000146710b0051300000073000000")
+    assert check_delay_floors.check_image(design, binary) == [
+        dict(word=2, producer="VMATMUL_MXU0", block_end=5, distance=94, floor=95)
+    ]
+
+
+@pytest.mark.parametrize("producer, opcode", [("VMATMUL_MXU0", "77000014"), ("VMATMUL_ACC_MXU0", "77000018")])
+@pytest.mark.parametrize("distance, delay", [(94, "6710b005"), (95, "6710c005")])
+def test_mxu0_matmul_drains_at_straight_line_stream_end(design, producer, opcode, distance, delay):
+    binary = bytes.fromhex(opcode + delay + "13000000")
+    expected = [dict(word=0, producer=producer, block_end=3, distance=94, floor=95)] if distance == 94 else []
+    assert check_delay_floors.check_image(design, binary) == expected
+
+
+@pytest.mark.parametrize("gap", [94, 95])
+@pytest.mark.parametrize("edge", ["fallthrough", "jump", "branch"])
+def test_mxu0_matmul_drains_at_stream_end(design, gap, edge):
+    nop = ("ADDI", dict(rd=0, rs1=0, immediate=0))
+    jump = ("JAL", dict(rd=0, immediate_20=0, immediate_10_1=2, immediate_11=0, immediate_19_12=0))
+    matmul = mxu0_command("VMATMUL")
+    if edge == "fallthrough":
+        program = [jump, nop, matmul, ("DELAY", dict(cycles=gap - 3)), nop]
+        start = 2
+    else:
+        program = [matmul, ("DELAY", dict(cycles=gap - 4)), jump if edge == "jump" else branch(-2), nop]
+        start = 0
+    assert check(design, program) == ([dict(word=start, producer="VMATMUL_MXU0", block_end=len(program),
+                                            distance=94, floor=95)] if gap == 94 else [])
 
 
 def test_vpu_and_vstore_floors(design):
@@ -156,6 +402,30 @@ def branch(delta):
     delta &= 0xfff
     return ("BNE", dict(rs1=1, rs2=2, immediate_4_1=delta & 15, immediate_10_5=(delta >> 4) & 63,
                         immediate_11=(delta >> 10) & 1, immediate_12=delta >> 11))
+
+
+@pytest.mark.parametrize("first, second, target, floor", [
+    ("AFP8", "ABF16", 0, 33), ("ABF16", "ABF16", 0, 33), ("ABF16", "AFP8", 1, 33),
+    ("ABF16", "W", 0, 33), ("W", "ABF16", 0, 33),
+])
+@pytest.mark.parametrize("edge", ["redirect", "fallthrough", "backedge"])
+@pytest.mark.parametrize("short", [0, 1])
+def test_mxu1_bf16_push_pair_across_edge(design, first, second, target, floor, edge, short):
+    producer, reader = push(1, first, 0, 0), push(1, second, 2, target)
+    nop = ("ADDI", dict(rd=0, rs1=0, immediate=0))
+    drain = ("DELAY", dict(cycles=31))
+    gap = floor - short
+    if edge == "redirect":
+        program = [producer, ("DELAY", dict(cycles=gap - 4)), branch(2), nop, reader, drain]
+        word, block_end = 0, 4
+    elif edge == "fallthrough":
+        program = [branch(4), nop, producer, ("DELAY", dict(cycles=gap - 2)), reader, drain]
+        word, block_end = 2, 4
+    else:
+        program = [reader, drain, producer, ("DELAY", dict(cycles=gap - 4)), branch(-4), nop]
+        word, block_end = 2, 6
+    assert check(design, program + [("ECALL", {})]) == (
+        [dict(word=word, producer=producer[0], block_end=block_end, distance=gap, floor=floor)] if short else [])
 
 
 @pytest.mark.parametrize("distance", [36, 37])
@@ -225,31 +495,6 @@ def test_scalar_store_to_dma_store_byte_range(design, base, idle, hit):
         ("ECALL", {}),
     ]
     assert [row["floor"] for row in check(design, program)] == ([2] if hit else [])
-
-
-@pytest.mark.parametrize("reader, operand", [("LHU", {"rd": 1}), ("SELD", {"scale_register": 1})])
-@pytest.mark.parametrize("distance", [33, 34])
-def test_vector_store_feeds_overlapping_scalar_load(design, reader, operand, distance):
-    program = [
-        ("VSTORE", dict(source=4, rs1=0, immediate=1)),
-        ("DELAY", dict(cycles=distance - 2)),
-        (reader, dict(**operand, rs1=0, immediate=128)),
-        ("ECALL", {}),
-    ]
-    assert [(row["distance"], row["floor"]) for row in check(design, program)] == ([(33, 34)] if distance == 33 else [])
-
-
-@pytest.mark.parametrize("bank, distance, fails", [(0, 33, True), (0, 34, False), (1, 33, False)])
-def test_vector_store_feeds_scalar_load_in_same_bank(design, bank, distance, fails):
-    bank_bytes = design.software["configuration"]["vmem_bank_bytes"]
-    program = [
-        ("LUI", dict(rd=8, upper_immediate=(bank * bank_bytes) >> 12)),
-        ("VSTORE", dict(source=4, rs1=0, immediate=0)),
-        ("DELAY", dict(cycles=distance - 2)),
-        ("LW", dict(rd=1, rs1=8, immediate=1024)),
-        ("ECALL", {}),
-    ]
-    assert [(row["distance"], row["floor"]) for row in check(design, program)] == ([(33, 34)] if fails else [])
 
 
 @pytest.mark.parametrize("producer, operands, floor", [

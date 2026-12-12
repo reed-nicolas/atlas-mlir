@@ -127,7 +127,7 @@ def test_every_placed_row_has_a_host_bound_or_arithmetic_digest(rtl, penguin_rul
     magnitude = result & 0x7fff
     admitted = finite & ((magnitude == 0) | ((magnitude >= 0x80) & (magnitude < 0x7f80)))
     assert np.count_nonzero(admitted) == CHIP_ADMITTED[row.name]
-    rules = {**penguin_rules, "source_family": row.name}
+    rules = {**penguin_rules, "source_family": row.name, "source_operand_maps": ((0,),)}
     literals = [value for _, value in row.literals]
     actual = placed.call(row.source, [Tensor(words, "bf16"), *literals], kwargs, rules)
     np.testing.assert_array_equal(actual.raw, result)

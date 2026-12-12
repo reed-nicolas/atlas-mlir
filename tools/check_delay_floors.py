@@ -25,7 +25,6 @@ FLOORS = {
     "VTRPOSE_XLU": 64,
     **{f"{name}_MXU{unit}": 31 for unit in (0, 1)
        for name in ("VMATPUSH_W", "VMATPUSH_AFP8", "VMATPUSH_ABF16", "VMATPOP_FP8", "VMATPOP_BF16")},
-    "VMATMUL_MXU0": 95, "VMATMUL_ACC_MXU0": 95,
     "VFP8UNPACK": 65,
     "VREDSUM_ROW_BF16": 39,
     **{name: 37 for name in ("VREDMIN_ROW_BF16", "VREDMAX_ROW_BF16")},
@@ -37,7 +36,6 @@ FLOORS = {
 # accumulator push within 4 cycles is dropped (ipt/InnerProductTreesSequencer.scala:309-319). A matmul within 32 cycles
 # is dropped because the compute port takes a command only at its row boundary (:198, :309, :330, :480-486, :491-497).
 # A pop within 32 cycles of vmatmul.acc loses the accumulator read port (AccumulationBuffers.scala:96-98, :147-156).
-# Port-busy rules between commands on different accumulators are the scheduler's and are not checked here.
 _MATMULS = ("VMATMUL", "VMATMUL_ACC")
 PAIR_FLOORS = {
     (f"{producer}_MXU1", f"{user}_MXU1"):
@@ -48,6 +46,53 @@ PAIR_FLOORS = {
 _PAIRED = {producer for producer, _ in PAIR_FLOORS}
 _PAIR_DRAIN = {producer: max(floor for (mode, _), floor in PAIR_FLOORS.items() if mode == producer)
                for producer in _PAIRED}
+_MXU0_MATMULS = {f"{name}_MXU0" for name in _MATMULS}
+_MXU0_COMPLETION_FLOOR = 95
+_MXU0_POPS = {"VMATPOP_FP8_MXU0", "VMATPOP_BF16_MXU0"}
+_MXU0_BF16_PUSH = "VMATPUSH_ABF16_MXU0"
+_MXU0_PUSHES = {_MXU0_BF16_PUSH, "VMATPUSH_AFP8_MXU0", "VMATPUSH_W_MXU0"}
+_MXU1_BF16_PUSH = "VMATPUSH_ABF16_MXU1"
+_MXU1_PUSHES = {_MXU1_BF16_PUSH, "VMATPUSH_AFP8_MXU1", "VMATPUSH_W_MXU1"}
+_SINGLE_PORT_PUSHES = tuple(f"VMATPUSH_{kind}_MXU{unit}" for unit in (0, 1) for kind in ("AFP8", "W"))
+# atlas-npu eee27e2 src/main/scala/atlas/mxu/sa/SystolicArraySequencer.scala (SA).
+_MXU_PAIR_RULES = (
+    # https://github.com/ucb-bar/atlas-mlir/pull/38 qualifies matmul to pop at 64 (63 asserts).
+    # SA:250-256,289-301,454-459,536-552,616-626 and SystolicArray.scala:94-95.
+    (_MXU0_MATMULS, _MXU0_MATMULS | _MXU0_POPS, "accumulator", 64),
+    # SA:393-405,417-434,616-626 and AccumulationBuffers.scala:87-89,106-129. Write windows are +63..94 and +1..32.
+    (_MXU0_MATMULS, {_MXU0_BF16_PUSH, "VMATPUSH_AFP8_MXU0"}, "accumulator", 94),
+    # SA:119,291,295-298,646-651. The weight countdown reaches zero at issue +63.
+    (_MXU0_MATMULS, {"VMATPUSH_W_MXU0"}, "weight_slot", 63),
+    # SA:207,294,299,465-469,505-509. Both matmuls and a BF16 push occupy read port 0.
+    (_MXU0_MATMULS | {_MXU0_BF16_PUSH}, _MXU0_MATMULS, None, 32),
+    # SA:295-299. A BF16 push needs both read ports at their boundaries.
+    (_MXU0_MATMULS | _MXU0_PUSHES, {_MXU0_BF16_PUSH}, None, 32),
+    ({_MXU0_BF16_PUSH}, _MXU0_PUSHES - {_MXU0_BF16_PUSH}, None, 32),
+    # SA:454-459,536-552 and AccumulationBuffers.scala:96-98,147-156. Shared accumulator read port.
+    (_MXU0_POPS, {"VMATMUL_ACC_MXU0"}, "accumulator", 32),
+    # SA:209-210,300-301. Both pop forms occupy write port 0.
+    (_MXU0_POPS, _MXU0_POPS, None, 32),
+    # SA:522-533,670-673 and scalar/ScalarCore.scala:126-146. Popped MREGs are busy through cycle +32.
+    (_MXU0_POPS, None, "mreg", 33),
+    # SA:393-405,418-420,480-482 and ipt/InnerProductTreesSequencer.scala:423-435,451,522.
+    # Each push stream writes rows at +1..32 through one output per MXU, even across targets.
+    *(({mode}, {mode}, None, 32) for mode in _SINGLE_PORT_PUSHES),
+    # IPT:198-199,311-317. A BF16 push occupies both read ports through their boundary.
+    (_MXU1_PUSHES, {_MXU1_BF16_PUSH}, None, 32),
+    ({_MXU1_BF16_PUSH}, _MXU1_PUSHES - {_MXU1_BF16_PUSH}, None, 32),
+    # IPT:203-210,281-284,305-316. An FP8 push or matmul sees either accumulator push active through row 31.
+    ({"VMATPUSH_AFP8_MXU1", _MXU1_BF16_PUSH},
+     {"VMATPUSH_AFP8_MXU1", "VMATMUL_MXU1", "VMATMUL_ACC_MXU1"}, "accumulator", 33),
+    # The native scheduler holds MXU source MREGs through cycle +32 against overwrites.
+    (_MXU0_PUSHES | _MXU1_PUSHES | _MXU0_MATMULS | {f"{name}_MXU1" for name in _MATMULS},
+     None, "source_mreg", 33),
+)
+_MXU_RULES_BY_PRODUCER = {
+    producer: [(users, resource, floor) for producers, users, resource, floor in _MXU_PAIR_RULES if producer in producers]
+    for producer in set().union(*(producers for producers, _, _, _ in _MXU_PAIR_RULES))
+}
+_MXU_DRAIN = {producer: max(floor for _, _, floor in rules)
+              for producer, rules in _MXU_RULES_BY_PRODUCER.items()}
 _CONTROL = {"BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU", "JAL", "JALR"}
 _HALTS = {"ECALL", "EBREAK"}
 _SCALAR_STORES = {"SB": 1, "SH": 2, "SW": 4}
@@ -73,8 +118,9 @@ def _decode(design, image):
 
 
 def _blocks(words, image):
-    """Split before direct targets and after redirects and their slots."""
+    """Split at block entries and mark edges that lead directly to completion."""
     entries, slots = {0, len(words)}, set()
+    targets = {}
     for pc, (name, _) in enumerate(words):
         if name in _HALTS:
             entries.add(pc + 1)
@@ -95,11 +141,21 @@ def _blocks(words, image):
         except ValueError as error:
             raise ValueError(f"word {pc}: {error}") from error
         slots.add(slot)
+        targets[pc] = target
         entries.update((target, pc + 2))
     if entries & slots:
         raise ValueError(f"word {min(entries & slots)}: redirect targets a delay slot")
     starts = sorted(entries)
-    return zip(starts, starts[1:])
+    for start, end in zip(starts, starts[1:]):
+        redirect = end - 2
+        target = targets.get(redirect) if redirect >= start else None
+        successors = []
+        if target is not None:
+            successors.append(target)
+        if words[end - 1][0] not in _HALTS and (target is None or words[redirect][0] != "JAL"):
+            successors.append(end)
+        completion_edge = any(at == len(words) or words[at][0] in _HALTS for at in successors)
+        yield start, end, completion_edge
 
 
 def _registers(row, operands, access):
@@ -161,20 +217,66 @@ def _vmem_ranges(design, words):
     return ranges
 
 
-def _check_block(design, rows, words, offset, require_drain):
+def _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands):
+    floor = 0
+    for users, resource, minimum in rules:
+        if users is not None and reader not in users:
+            continue
+        if resource == "mreg":
+            overlap = _registers(rows[name], operands, "write") & _registers(rows[reader], reader_operands, "read")
+            if not any(file == "mreg" for file, _ in overlap):
+                continue
+        elif resource == "source_mreg":
+            if reader == "VLOAD":
+                continue
+            overlap = _registers(rows[name], operands, "read") & _registers(rows[reader], reader_operands, "write")
+            if not any(file == "mreg" for file, _ in overlap):
+                continue
+        elif resource is not None and operands[resource] != reader_operands[resource]:
+            continue
+        floor = max(floor, minimum)
+    return floor
+
+
+def _check_block(design, rows, words, offset, require_drain, completion_edge=False, halt_fallthrough=False):
     # delay imm holds the next word for imm cycles after its own (atlas-npu ScalarCore.scala:320-329).
-    cost = [operands["cycles"] + 1 if name == "DELAY" else 1 for name, operands in words]
     issues = [0]
-    for gap in cost:
-        issues.append(issues[-1] + gap)
+    violations = []
+    matmul = None
+    for at, (name, operands) in enumerate(words):
+        if name in _MXU0_MATMULS:
+            matmul = at
+        elif name in _HALTS and matmul is not None:
+            distance = issues[at] - issues[matmul]
+            record = dict(word=offset + matmul, producer=words[matmul][0], block_end=offset + at,
+                          distance=distance, floor=_MXU0_COMPLETION_FLOOR)
+            if words[at - 1][0] == "DELAY":
+                # The native verifier requires a scalar guard after a DELAY before halt.
+                record.update(distance=issues[at - 1] + 1 - issues[matmul],
+                              reason="halt does not wait for a preceding DELAY")
+                violations.append(record)
+            elif distance < _MXU0_COMPLETION_FLOOR:
+                violations.append(record)
+            matmul = None
+        issues.append(issues[-1] + (operands["cycles"] + 1 if name == "DELAY" else 1))
     end = len(words) - bool(words and words[-1][0] in _HALTS)
     ranges = _vmem_ranges(design, words)
     bank_bytes = design.software["configuration"]["vmem_bank_bytes"]
-    violations = []
     for start, (name, operands) in enumerate(words):
         store = name in _SCALAR_STORES
-        if name not in FLOORS and name not in _PAIRED and not store:
+        if name not in FLOORS and name not in _PAIRED and name not in _MXU_RULES_BY_PRODUCER and not store:
             continue
+        if name in _MXU_RULES_BY_PRODUCER:
+            rules = _MXU_RULES_BY_PRODUCER[name]
+            for at in range(start + 1, end):
+                distance = issues[at] - issues[start]
+                if distance >= _MXU_DRAIN[name]:
+                    break
+                reader, reader_operands = words[at]
+                floor = _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands)
+                if distance < floor:
+                    violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
+                                           distance=distance, floor=floor))
         if name in _BANK_FLOORS:
             floor = _BANK_FLOORS[name]
             readers = _SCALAR_ACCESSES | {"VLOAD"} if name == "VSTORE" else _SCALAR_ACCESSES
@@ -192,8 +294,10 @@ def _check_block(design, rows, words, offset, require_drain):
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
                                            distance=distance, floor=floor))
                     break
-        live = _registers(rows[name], operands, "write")
+        live = _registers(rows[name], operands, "write") if name in FLOORS or name in _PAIRED else set()
         for at in range(start + 1, len(words)):
+            if name != "VSTORE" and not store and not live:
+                break
             distance = issues[at] - issues[start]
             reader, reader_operands = words[at]
             if reader in _HALTS and require_drain:
@@ -220,18 +324,23 @@ def _check_block(design, rows, words, offset, require_drain):
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
                                            distance=distance, floor=floor))
                 break
-            if name != "VSTORE" and not store and not live:
-                break
-        if not require_drain:
+        if not require_drain or (end < len(words) and name in _MXU0_MATMULS):
             continue
         # A reader completing its check does not discharge an edge to another block.
         if store:
             floor = _SCALAR_STORE_DMA_FLOOR
         elif name == "VSTORE":
             floor = _BANK_FLOORS[name]
+        elif name in _MXU0_MATMULS and completion_edge:
+            floor = _MXU0_COMPLETION_FLOOR
         else:
-            floor = _PAIR_DRAIN.get(name, FLOORS.get(name, 0))
+            floor = max(_PAIR_DRAIN.get(name, FLOORS.get(name, 0)), _MXU_DRAIN.get(name, 0))
         distance = issues[end] - issues[start]
+        if halt_fallthrough and name in _MXU0_MATMULS and words[end - 1][0] == "DELAY":
+            violations.append(dict(word=offset + start, producer=name, block_end=offset + end,
+                                   distance=issues[end - 1] + 1 - issues[start], floor=floor,
+                                   reason="halt does not wait for a preceding DELAY"))
+            continue
         if distance < floor:
             violations.append(dict(word=offset + start, producer=name, block_end=offset + end,
                                    distance=distance, floor=floor))
@@ -243,9 +352,12 @@ def check_image(design, image):
     words = _decode(design, image)
     rows = {row["id"]: row for row in design.isa["instructions"]}
     if not any(name in _CONTROL for name, _ in words):
-        return _check_block(design, rows, words, 0, require_drain=False)
-    return [record for start, end in _blocks(words, image)
-            for record in _check_block(design, rows, words[start:end], start, require_drain=True)]
+        falls_off_end = not any(name in _HALTS for name, _ in words)
+        return _check_block(design, rows, words, 0, require_drain=falls_off_end, completion_edge=falls_off_end)
+    return [record for start, end, completion_edge in _blocks(words, image)
+            for record in _check_block(
+                design, rows, words[start:end], start, require_drain=True, completion_edge=completion_edge,
+                halt_fallthrough=end < len(words) and words[end][0] in _HALTS)]
 
 
 def main():

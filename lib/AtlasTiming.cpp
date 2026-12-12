@@ -600,6 +600,8 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
   }
   case OpClass::MatMul:
   case OpClass::MatMulAcc: {
+    // atlas-npu eee27e2 SystolicArraySequencer.scala:393-405,417-434,616-626 and
+    // AccumulationBuffers.scala:87-89,106-129. MXU0 writes at +63..94; a push starts at +1.
     CycleWindow accumulatorWrite = {mt.defUseLatency.accumulatorRow0 - 1, mt.defUseLatency.accumulatorRow0 + 30};
     b.mrows(in.rs1, false, kMxuSourceReadAge);
     b.mxuRows(Res::Weight, mxu, in.rs2, false, mt.weightReadAge);
@@ -613,6 +615,9 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     if (op.opClass == OpClass::MatMulAcc)
       b.hold(Unit::MxuAccRead, mxu * 2 + in.rd, occ.accumulatorRead);
     b.hold(Unit::MxuAccWrite, mxu * 2 + in.rd, accumulatorWrite);
+    // At the block boundary, a successor push writes its first row a cycle after issue.
+    if (mxu == 0)
+      b.f.successorAge = accumulatorWrite.to - kMxuPushResultAge;
     break;
   }
 
@@ -916,7 +921,9 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
       return -1;
     };
     bool bWeight = B.opClass == OpClass::WeightPush;
-    if (isCompute(A) && !bWeight && accOf(a) == accOf(b))
+    // https://github.com/ucb-bar/atlas-mlir/pull/38 qualifies MXU0 matmul to pop at 64 (63 asserts).
+    // SystolicArraySequencer.scala:250-256,289-301,454-459,536-552. The write-port reservations cover MXU0 pushes.
+    if (isCompute(A) && !bWeight && accOf(a) == accOf(b) && (m != 0 || !isAccPush(B)))
       consider(mt.defUseLatency.accumulatorRow0, EdgeKind::Rule,
                mx + "wait until row 0 of the matmul on acc" +
                    std::to_string(accOf(a)) + " is written");
@@ -934,6 +941,8 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
                  mx + "matmul still reading w" + std::to_string(slotOf(a)));
       if (isAccPush(A) && (isCompute(B) || B.opClass == OpClass::AccPushFp8) &&
           accOf(a) == accOf(b))
+        // InnerProductTreesSequencer.scala:281-316. Matmuls and FP8 pushes
+        // wait for either accumulator push format to finish its final beat.
         consider(kMxu1AccumulatorUseAfterPush, EdgeKind::Rule,
                  mx + "accumulator push still active on acc" +
                      std::to_string(accOf(a)));

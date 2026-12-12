@@ -3,7 +3,7 @@ import json
 from functools import partial
 
 from m2m.ir.decompositions import DecompResult, decompose_softmax, decompose_pow_tensor_scalar
-from xdsl.dialects.builtin import StringAttr
+from xdsl.dialects.builtin import StringAttr, TensorType, bf16
 
 from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .reference_eval.source_io import SOFTMAX_TARGETS
@@ -72,6 +72,9 @@ def _lower_pow(operands, meta, name):
     if len(args) == 1 and exponent is not None:
         meta = {**meta, "_fx_args": (*args, exponent)}
     result = decompose_pow_tensor_scalar(operands, meta, name)
-    if type(exponent) in (int, float):
+    # The literal qualifies standalone BF16 rows. F32 squares also appear
+    # inside the structurally matched RMSNorm decomposition.
+    typ = result.result.type
+    if isinstance(typ, TensorType) and typ.element_type == bf16 and type(exponent) in (int, float):
         result.result.owner.attributes["m2m.literal.exponent"] = StringAttr(json.dumps(exponent))
     return result

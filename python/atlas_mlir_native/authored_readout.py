@@ -5,7 +5,7 @@ EXPONENT_MIN, EXPONENT_MAX = -133, 127
 
 def check_exponents(exponent):
     if np.any((exponent < EXPONENT_MIN) | (exponent > EXPONENT_MAX)):
-        raise ValueError("authored contraction requires exponent sums in [-133, 127]")
+        raise ValueError(f"authored contraction requires exponent sums in [{EXPONENT_MIN}, {EXPONENT_MAX}]")
 
 
 def check_bias(bias):

@@ -116,7 +116,8 @@ combined exact value once gives 1+1/128 (0x3f81). This is a contract witness,
 not a result obtained from a device. A source ordinary float matmul must not
 be relabeled with this selected arithmetic without explicit authorization.
 
-On the source bias separation and host RNE route, the ordered sequence is contraction/readout, exponent restoration, output cast,
+On the source bias separation and host RNE route, the ordered sequence is
+contraction/readout, exponent restoration, output cast,
 source bias addition if present, then source activation if present. f32 output
 is exact widening of restored BF16, not f32 accumulation. The source BF16 bias
 is `RNE_BF16(cast_output(restored_readout)+bias)`. Primitive Atlas VPU addition
@@ -133,9 +134,23 @@ retain source-specific refusal/handling, not inherit quantizer behavior.
 
 ## Authored deployment readout
 
-Authored QLinear and QConv2D apply BF16 VMUL once after the final ascending K32 readout. They apply VADD only when an intrinsic bias is present. VMUL rounds to nearest even at BF16 precision. VADD adds in FP32 and truncates to BF16, following atlas-torchao `contraction_nt`. Authored QK and PV widen the scaled BF16 words to F32. PV requires zero `pop_shift`.
+Authored QLinear and QConv2D apply BF16 VMUL once after the final ascending
+K32 readout. They apply VADD only when an intrinsic bias is present. VMUL
+rounds to nearest even at BF16 precision. VADD adds in FP32 and truncates to
+BF16, following atlas-torchao `contraction_nt`. Authored QK and PV widen the
+scaled BF16 words to F32. PV requires zero `pop_shift`.
 
-The signed exponent sum must be in `[-133, 127]`, including for a zero accumulator. The compiler checks known sums, and generated host C checks actual sums. The domain admits finite BF16 outputs including subnormals and signed zeros, with finite bias when present. At either signed maximum finite BF16 result, a same-sign bias of magnitude at least `2^119` is refused. Chopping can yield this result when the former round-to-nearest host readout would overflow. The guard conservatively refuses the whole ambiguous boundary. Elsewhere the two bias roundings preserve the sign of the FP32 sum, including exact zero. Before attention widening, BF16 scaling and the former FP32 scaling preserve the same sign and finiteness for the admitted K32 accumulator domain.
+The signed exponent sum must be in `[-133, 127]`, including for a zero
+accumulator. The compiler checks known sums, and generated host C checks
+actual sums. The domain admits finite BF16 outputs including subnormals and
+signed zeros, with finite bias when present. At either signed maximum finite
+BF16 result, a same-sign bias of magnitude at least `2^119` is refused.
+Chopping can yield this result when the former round-to-nearest host readout
+would overflow. The guard conservatively refuses the whole ambiguous boundary.
+Elsewhere the two bias roundings preserve the sign of the FP32 sum, including
+exact zero. Before attention widening, BF16 scaling and the former FP32
+scaling preserve the same sign and finiteness for the admitted K32 accumulator
+domain.
 
 ## ReLU coordination
 
