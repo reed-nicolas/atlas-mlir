@@ -27,7 +27,7 @@ Use a separate interpreter with the dependencies of the pinned instruction model
 Set `ATLAS_TORCHAO_ROOT` to the checkout containing the upstream quantizer and
 integer-dot reference at commit `6400f1258dadc7c14ce623320062adda42cd826f`.
 The checker authenticates the imported npu-model sources at
-`b97b2f5a97e432141c4ef8504bec396651d77a8f`. Build the OOT native tools in
+`b97b2f5a97e432141c4ef8504bec396651d77a8f`. It still runs on npu_model as a LEGACY backend, not on penguin-perfmodel. Build the OOT native tools in
 `build/bin` or set `ATLAS_OOT_BIN_DIR` to their directory.
 
 ```sh

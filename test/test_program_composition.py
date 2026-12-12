@@ -128,7 +128,50 @@ class ProgramCompositionTest(unittest.TestCase):
         )
         self.assertNotEqual(invalid.returncode, 0)
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "enable the pinned model")
+    def test_whole_program_unroll_variants_execute_in_one_launch_penguin(self):
+        """penguin-perfmodel (run_program, interlocked) executes every unroll variant in one launch."""
+        if os.environ.get("ATLAS_RUN_NPU_MODEL") == "1":
+            self.skipTest("LEGACY npu_model selected by ATLAS_RUN_NPU_MODEL=1")
+        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
+            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel")
+        from atlas_mlir_native.looped_tiling import prepare_plan
+        from penguin_model import run_program
+        from tools.check_program_decode import decode_binary
+        from tools.model_instructions import model_instruction
+
+        from merlin.compiler.transforms.tiling import (
+            materialize_looped_mnk_inputs,
+        )
+
+        inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
+        plan = prepare_plan(source_request(1, 1, 257))
+        base = 0x90000000
+        for factor in (1, 2, 4, 8):
+            program = self.compile(composed_source(factor, 257), pipeline="mandatory")
+            binary = b"".join(struct.pack("<I", row["word_u32"]) for row in program["instructions"])
+            for row in decode_binary(inventory, binary)["instructions"]:
+                model_instruction(row, inventory)  # every word decodes and re-encodes under penguin's ISA table
+            for iteration in range(6):
+                with self.subTest(factor=factor, iteration=iteration):
+                    variant = iteration % 2
+                    a = bytes((0x38 if variant == 0 else 0x40) if i in (0, 256) else 0 for i in range(257))
+                    w = bytes((0x38 if variant == 0 else 0xB8) if i in (0, 256) else 0 for i in range(257))
+                    packed = materialize_looped_mnk_inputs(plan, {"a": a, "w": w})
+                    initial = bytearray((i * 13 + 31) % 256 for i in range(0x14000))
+                    for offset, payload in zip((0, 0x4000), packed, strict=True):
+                        initial[offset : offset + len(payload)] = payload
+                    run = run_program(binary, dram=[(base, bytes(initial))], dump_dram=[(base, len(initial))],
+                                      max_cycles=500000, interlocked=True, scratch=Path(os.environ["TMPDIR"])
+                                      if os.environ.get("TMPDIR") else None)
+                    self.assertTrue(run.halted, (run.stop, run.halt, run.error))
+                    expected = bytearray(2048)
+                    struct.pack_into("<H", expected, 0, 0x4000 if variant == 0 else 0xC080)
+                    for offset in (0x10000, 0x10800):
+                        initial[offset : offset + 2048] = expected
+                    self.assertEqual(run.dram[0], bytes(initial))
+
+    # LEGACY: npu_model Simulation, opt-in with ATLAS_RUN_NPU_MODEL=1.
+    @unittest.skipUnless(os.environ.get("ATLAS_RUN_NPU_MODEL") == "1", "LEGACY npu_model: penguin case above runs instead")
     def test_whole_program_unroll_variants_execute_in_one_launch(self):
         import torch
         from atlas_mlir_native.looped_tiling import prepare_plan

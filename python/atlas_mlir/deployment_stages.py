@@ -88,7 +88,7 @@ def _evaluate(out, destination, log, inputs=None):
 def reference(context):
     """Execute the source evaluator using authenticated placement metadata only."""
     out = context['out']
-    selected = dict(npu_model_revision='b97b2f5a97e432141c4ef8504bec396651d77a8f',
+    selected = dict(reference_model='penguin-perfmodel', reference_model_revision='bb2d5cdfb085a46ea533e5635ebd7a55ce44b532',
                     numerics='rtl', k_order='ascending-k32',
                     host_order={'default': 'lexicographic-f32', 'aten.mean.dim': 'torch-2.11-cpu-f32-sum-v1',
                                 'aten.conv2d.default': 'lexicographic-f32', 'aten.conv2d.padding': 'lexicographic-f32'})

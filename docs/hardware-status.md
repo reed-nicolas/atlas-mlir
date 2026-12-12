@@ -11,6 +11,8 @@ compared against is `npu_model`
 `python/atlas_mlir/provenance.py`. Later revisions of either may behave
 differently.
 
+penguin-perfmodel `bb2d5cdfb085a46ea533e5635ebd7a55ce44b532` has since replaced `npu_model` as the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and are NOT RUN on penguin-perfmodel.
+
 "Tested on the RTL" means: the test builds a short Atlas program from the
 dialect, checks that its words match both the RTL repo's own assembler
 (`baremetal/assembler.py`) and the object file produced through LLVM, then
@@ -132,7 +134,7 @@ jumps have one delay slot.
 
 ## RTL vs npu_model differences
 
-Where they disagree, the compiler follows the RTL.
+Where they disagree, the compiler follows the RTL. This table describes npu_model b97b2f5 and is NOT RUN on penguin-perfmodel.
 
 | Area | RTL | npu_model |
 | --- | --- | --- |
@@ -182,7 +184,7 @@ Set these for the Python tests in `test/`:
 | `ATLAS_ASSEMBLER_ROOT` | `baremetal/` of the pinned `atlas-npu` checkout |
 | `ATLAS_RTL_ROOT` | the pinned `atlas-npu` checkout |
 | `ATLAS_MODEL_ROOT` | the pinned `npu_model-atlas` checkout (inventory check only) |
-| `ATLAS_ISSUE_RULES_ROOT` | an `npu_model` checkout with `npu_model/scheduling/issue_rules.py` (staleness check of `lib/AtlasIssueRulesTable.inc` only) |
+| `ATLAS_ISSUE_RULES_ROOT` | a `penguin-perfmodel` checkout (src/hardware/*.rs; staleness check of `lib/AtlasIssueRulesTable.inc` only; defaults to `ATLAS_PENGUIN_ROOT`) |
 | `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE` | ARC build of the standalone `AtlasCore` from the pinned RTL: shared library and state JSON |
 | `ATLAS_MODELIR_ROOT` | ModeLIR checkout providing `mlc.backends.cosim_atlas` |
 

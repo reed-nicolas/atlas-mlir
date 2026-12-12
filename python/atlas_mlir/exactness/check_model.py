@@ -25,7 +25,13 @@ import time
 
 import numpy as np
 
+# LEGACY: the npu_model pin, used only when ATLAS_REFERENCE_MODEL=npu_model selects the old backend.
 PIN = "b97b2f5a97e432141c4ef8504bec396651d77a8f"
+# The reference model: penguin-perfmodel (penguin_model.PENGUIN_PIN) unless ATLAS_REFERENCE_MODEL=npu_model.
+REFERENCE_MODEL = os.environ.get("ATLAS_REFERENCE_MODEL", "penguin-perfmodel")
+if REFERENCE_MODEL not in ("penguin-perfmodel", "npu_model"):
+    raise ValueError("ATLAS_REFERENCE_MODEL must be penguin-perfmodel or npu_model")
+PENGUIN = REFERENCE_MODEL == "penguin-perfmodel"
 MEMORY_REFERENCE_SHA256 = "211081f8f356bccf397069de24f9fc328420b7589642c50f211565c0cfd78ca0"
 # Fills for the separate-window sentinel runs: a 255-byte cycle and its complement differ at every byte.
 SENTINELS = (bytes(range(1, 256)), bytes(value ^ 0xFF for value in range(1, 256)))
@@ -36,8 +42,11 @@ def digest(data):
 
 
 def model_checkout_identity():
-    """Measure the checkout supplying the imported functional model."""
-    import npu_model
+    """Measure the checkout supplying the functional model."""
+    if PENGUIN:
+        import penguin_model
+        return penguin_model.penguin_identity()
+    import npu_model  # LEGACY backend
 
     package = Path(npu_model.__file__).resolve().parent
     root = Path(subprocess.check_output(
@@ -251,9 +260,41 @@ def check_resident_counters(label, published, execution, counters):
         raise AssertionError(f"{label}: resident IMEM counters differ from the deployment record")
 
 
+class PenguinDMAAudit:
+    """DMAAudit for penguin-perfmodel: executed DMA load and store commands, counted from the model's trace.
+
+    penguin-perfmodel at its pin reports no per-command DMA addresses, so the window bounds DMAAudit checked before
+    execution are not observable here (GAPS.md); the active-window readback and immutable-range checks still apply."""
+
+    def __init__(self, *unused):
+        self.runtime = None
+        self.commands = Counter()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *unused):
+        pass
+
+    def bind(self, runtime):
+        self.runtime = runtime
+
+    def settle(self):
+        self.commands = Counter(self.runtime.dma)
+
+    def record(self):
+        return dict(scope="every executed DMA load and store, from penguin-perfmodel's trace",
+                    commands=dict(self.commands), bounds_checked_before_execution=False)
+
+
 def run_case(label, payload, library, deployment, runtime_options, images, plans, expected, output, fill=b"\0",
              arena=b"", *, atlas_root):
-    from functional_runtime import FunctionalModelRuntime, resident_schedule
+    if PENGUIN:
+        from penguin_runtime import PenguinFunctionalRuntime as FunctionalModelRuntime, resident_schedule
+        model_root, Audit = None, PenguinDMAAudit
+    else:  # LEGACY backend
+        from functional_runtime import FunctionalModelRuntime, resident_schedule
+        model_root, Audit = Path(os.environ["ATLAS_NPU_MODEL_ROOT"]), DMAAudit
     host, device = memory_windows(deployment)
     base, size = host["address"], host["bytes"]
     # Separate windows are one physical memory on the chip. The model sees device
@@ -277,7 +318,7 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
         immutable.append(deployment["resident"])
     before = [(row, ct.string_at(row["address"], row["bytes"])) for row in immutable]
     residency = resident_schedule(deployment)
-    runtime = FunctionalModelRuntime(atlas_root, Path(os.environ["ATLAS_NPU_MODEL_ROOT"]),
+    runtime = FunctionalModelRuntime(atlas_root, model_root,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
         max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True, **runtime_options,
         # The device reads the resident arena in place, so the model's device memory starts with it loaded.
@@ -289,10 +330,14 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
     library.model_counter.argtypes, library.model_counter.restype = [ct.c_uint], ct.c_uint64
     started = time.monotonic()
     # Device DMA may also read the resident arena after the window, and never store into it.
-    with DMAAudit(device["address"], device["bytes"], device["bytes"] + len(arena)) as dma:
+    with Audit(device["address"], device["bytes"], device["bytes"] + len(arena)) as dma:
+        if PENGUIN:
+            dma.bind(runtime)
         bind_status = library.model_bind(*runtime.callbacks)
         status = library.model_run() if bind_status == 0 else bind_status
         execution = runtime.finish()
+    if PENGUIN:
+        dma.settle()
     if status or not execution["launches"] or not dma.commands["load"] or not dma.commands["store"]:
         raise AssertionError(f"{label}: generated application failed: bind={bind_status}, run={status}")
     counters = dict(zip(("image_loads", "image_reuses", "imem_words_written", "launches"),
@@ -331,6 +376,7 @@ def run_case(label, payload, library, deployment, runtime_options, images, plans
         bind_status=bind_status, run_status=status, outputs=outputs, first_mismatch=mismatch,
         elapsed_seconds=time.monotonic()-started, launch_count=len(execution["launches"]),
         total_instructions=execution["total_instructions"], dma=dma.record(),
+        reference_model=REFERENCE_MODEL, total_cycles=execution.get("total_cycles"),
         host_counters=counters,
         runtime_path="execution/runtime.json", runtime_sha256=digest((output / "execution/runtime.json").read_bytes()),
         public_buffers_hashed_at_published_addresses=True, immutable_buffers_unchanged=True)
@@ -381,8 +427,9 @@ def main():
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--atlas-root", type=Path, required=True,
                         help="Atlas support files: tools/ (instruction decoder) and docs/ (variant inventory)")
-    parser.add_argument("--qualification", type=Path, required=True,
-                        help="directory with qualification.json and memory-qualification.json")
+    parser.add_argument("--qualification", type=Path, required=not PENGUIN,
+                        help="LEGACY npu_model backend only: directory with qualification.json and "
+                             "memory-qualification.json")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--flip-offset", type=int,
                         help="byte offset in the selected input; default first byte with nonzero low seven bits or zero")
@@ -427,13 +474,18 @@ def main():
     if len(rows) != 1:
         raise ValueError("negative requires exactly one bound mutation input")
     mutation = rows[0]
-    bind_sources(atlas_root, ("model_runtime", "qualified_native_dot"))
-    model_identity = model_checkout_identity()
-    options = qualified_execution_options(args.qualification / "qualification.json",
-        args.qualification / "memory-qualification.json", output / "native-cache")
-    # functional_runtime imports the rest of npu_model. Binding it last keeps the import order, and so the order of
-    # the model source hashes each execution record lists, what it was before the checker moved.
-    bind_sources(atlas_root, ("functional_runtime",))
+    if PENGUIN:
+        bind_sources(atlas_root, ("model_runtime", "penguin_model", "penguin_runtime"))
+        model_identity = model_checkout_identity()
+        options = {}
+    else:  # LEGACY backend
+        bind_sources(atlas_root, ("model_runtime", "qualified_native_dot"))
+        model_identity = model_checkout_identity()
+        options = qualified_execution_options(args.qualification / "qualification.json",
+            args.qualification / "memory-qualification.json", output / "native-cache")
+        # functional_runtime imports the rest of npu_model. Binding it last keeps the import order, and so the order
+        # of the model source hashes each execution record lists, what it was before the checker moved.
+        bind_sources(atlas_root, ("functional_runtime",))
     arena = resident_arena(deployment, application)
     window = FixedWindow(deployment["window"]["address"], deployment["window"]["bytes"] + len(arena))
     try:
@@ -488,10 +540,12 @@ def main():
         if model_checkout_identity() != model_identity:
             raise AssertionError("functional model checkout changed during execution")
         receipt = dict(schema="atlas.model_check.v1", status="PASS", model_revision=model_identity["revision"],
-            model_checkout=model_identity,
-            qualification_sha256={"qualification.json": options["execution_metadata"]["native_qualification_file_sha256"],
-                "memory-qualification.json": options["execution_metadata"]["memory_qualification_file_sha256"]},
-            backend="qualified_native", scope=manifest["scope"], positive=positive, negative=negative,
+            model_checkout=model_identity, reference_model=REFERENCE_MODEL,
+            **({} if PENGUIN else dict(qualification_sha256={
+                "qualification.json": options["execution_metadata"]["native_qualification_file_sha256"],
+                "memory-qualification.json": options["execution_metadata"]["memory_qualification_file_sha256"]})),
+            backend="penguin-perfmodel" if PENGUIN else "qualified_native", scope=manifest["scope"],
+            positive=positive, negative=negative,
             byte_flip=changed, same_application_library=True, same_instruction_images=True,
             independent_expected_unchanged=True, instruction_images=[dict(path=row["path"], sha256=row["sha256"],
                 bytes=row["bytes"]) for row in deployment["provider"]["images"]],

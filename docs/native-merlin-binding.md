@@ -322,7 +322,7 @@ the result to BF16. Small inputs can become signed zero.
 The attributed implementation is `tanh_lane.py`; `reference.py` checks the
 typed primitive and its numerical attributes. All 65,280 finite BF16 encodings
 match the TANH RTL table in pinned `npu_model`
-`337e9f249f938a1dff007ddf8a763e5cd4b3aa2b`. Nonfinite encodings are outside
+`337e9f249f938a1dff007ddf8a763e5cd4b3aa2b`. This comparison is NOT RUN on penguin-perfmodel. Nonfinite encodings are outside
 the admitted domain. The compiler never imports this model table.
 
 A generated 144-byte native program passes two input panels on that model,
@@ -604,7 +604,7 @@ object as well, set `MERLIN_RISCV_GCC` to an RV64 GCC supporting lp64d.
 
 Unit tests need Merlin and the built tools, no simulator. Compiled attention+MLP
 programs were checked with unmodified `npu_model` main
-`9e6313bddecb8ba936206eb347f5cd4e5335282c` and `numerics="rtl"`.
+`9e6313bddecb8ba936206eb347f5cd4e5335282c` and `numerics="rtl"`. The npu_model column is NOT RUN on penguin-perfmodel.
 "RTL core" is a standalone AtlasCore with a test-side TileLink DRAM responder.
 
 | Example | Unit tests | npu_model | RTL core | FPGA / SoC |

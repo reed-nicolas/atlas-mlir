@@ -330,7 +330,9 @@ def package(context, *, runner_tools: Mapping[str, Path] | None = None):
                                  carriers=settings['carriers'])
     manifest['platform_assumptions'] = dict(timeout_cycles=BOARD_TIMEOUT_CYCLES,
                                             timeout_seconds=BOARD_TIMEOUT_CYCLES / settings['clock_hz'])
-    if not jtag:
+    # Only the LEGACY npu_model checker has an arithmetic qualification to package. A penguin-perfmodel receipt has
+    # none (it computes every instruction with its own RTL numerics), and its simulation reads no qualification.
+    if not jtag and json.loads(gate.receipt.read_bytes()).get('backend') != 'penguin-perfmodel':
         qualification = json.loads(gate.receipt.read_bytes())['qualification_sha256']
         for name in ('qualification.json', 'memory-qualification.json'):
             source = context['checker_qualification'] / name

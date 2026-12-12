@@ -133,6 +133,9 @@ class KitTests(unittest.TestCase):
             self.assertFalse((self.out / 'kit').exists())
 
     def test_simulator_qualification_upgrade_boundary(self):
+        """penguin-perfmodel computes every instruction itself, so composed_sim.step_runtime no longer reads a kit's
+        npu_model simulator qualification (LEGACY; the npu_model refusals this case checked were retired with it).
+        It still binds the verified manifest digest, and neither a missing nor a damaged qualification matters."""
         qualified = json.loads(self.receipt.read_text())['qualification_sha256']
         manifest = self.root / 'manifest.json'
         program = self.root / 'image.bin'
@@ -142,28 +145,27 @@ class KitTests(unittest.TestCase):
         request = dict(manifest=str(manifest), atlas_root=str(self.root), model_root=str(self.root),
                        images=[dict(program=program, plan=plan)])
         qualification = self.context['checker_qualification']
-        qualification.rename(self.root / 'checker-files')
         runtime = Mock()
-        with patch.dict(sys.modules, functional_runtime=runtime):
+        with patch.dict(sys.modules, penguin_runtime=runtime):
             manifest.write_text('{}')
             step_runtime(request, self.out, 0, 0)
             step_runtime(dict(request, manifest_sha256=digest(manifest)), self.out, 0, 0)
-            self.assertEqual(runtime.FunctionalModelRuntime.call_count, 2)
+            self.assertEqual(runtime.PenguinFunctionalRuntime.call_count, 2)
             manifest.write_text(json.dumps(dict(simulation_qualification=qualified)))
-            with self.assertRaisesRegex(ValueError, 'runner that passes the verified manifest digest'):
-                step_runtime(request, self.out, 0, 0)
+            with self.assertRaisesRegex(ValueError, 'kit manifest changed after verification'):
+                step_runtime(dict(request, manifest_sha256=hashlib.sha256(b'{}').hexdigest()), self.out, 0, 0)
             request['manifest_sha256'] = digest(manifest)
-            with self.assertRaisesRegex(ValueError, 'missing packaged simulator qualification'):
-                step_runtime(request, self.out, 0, 0)
+            qualification.rename(self.root / 'checker-files')  # missing packaged qualification
+            step_runtime(request, self.out, 0, 0)
             (self.root / 'checker-files').rename(qualification)
             (qualification / 'qualification.json').write_text('damaged')
-            with self.assertRaisesRegex(ValueError, 'packaged simulator qualification digest differs'):
-                step_runtime(request, self.out, 0, 0)
-            manifest.write_text('{}')
-            request['manifest_sha256'] = digest(manifest)
-            with self.assertRaisesRegex(ValueError, 'missing packaged simulator qualification digests'):
-                step_runtime(request, self.out, 0, 0)
-            self.assertEqual(runtime.FunctionalModelRuntime.call_count, 2)
+            step_runtime(request, self.out, 0, 0)
+            self.assertEqual(runtime.PenguinFunctionalRuntime.call_count, 4)
+            # The runtime gets the model root, images, and plans; no qualification option reaches it.
+            args, kwargs = runtime.PenguinFunctionalRuntime.call_args
+            self.assertEqual(args[1], self.root)
+            self.assertEqual(args[2], [b'image'])
+            self.assertNotIn('math_proxy', kwargs)
     def test_inventory_tool_names_refuse_line_separators(self):
         for separator in ('\n', '\r', '\v', '\f', '\x85', '\u2028', '\u2029'):
             with self.subTest(separator=repr(separator)), self.assertRaises(Refusal):

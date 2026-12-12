@@ -25,8 +25,6 @@ def _words() -> tuple[int, ...]:
 
 class FenceReferenceTest(unittest.TestCase):
     def test_typed_words_match_selected_assembler_and_llvm_object(self) -> None:
-        if not os.environ.get("ATLAS_ASSEMBLER_ROOT"):
-            self.skipTest("set ATLAS_ASSEMBLER_ROOT for selected assembler")
         words = _words()
         self.assertEqual(len(words), 6)
         self.assertEqual(words, tuple(assembler.assemble(ASSEMBLY.read_text())))
