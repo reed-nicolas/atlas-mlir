@@ -172,3 +172,65 @@ def test_swapped_operands_give_the_swapped_result(target, tmp_path):
     got = run(target, (("y", "sub", ("w", "x")),), [X, W], tmp_path / "swapped")
     np.testing.assert_array_equal(got, numerics.binary("sub", W, X))
     assert np.all(got != numerics.binary("sub", X, W))
+
+
+@pytest.mark.parametrize('name,width', [('add', None), ('gelu_tanh', None), ('layer_norm', 768),
+                                         ('layer_norm', 2048)])
+def test_ddr_stream_matches_indexed_groups_and_executed_mutation(target, tmp_path, name, width):
+    from atlas_mlir_native.authored_images import ImageSelection
+
+    design, binaries, geometry = target
+    row = next(row for row in FAMILIES if row.name == name)
+    parts = 1 if width is None else (width + TILE - 1) // TILE
+    limit = (vpu_image.max_tiles(row, geometry) if width is None
+             else vpu_image.staged_tile_limit(row, width, geometry))
+    tiles = limit + parts
+    selection = ImageSelection(design, binaries)
+
+    def build(work):
+        image, ports = vpu_image.compile_stream_image(row, tiles, design, geometry, binaries, work,
+                                                       group_width=width)
+        return image, ports, True, None, work
+
+    stream, stream_ports, _, _ = selection._prove(('stream', name, width), build)
+    def indexed(work):
+        if width is None:
+            image, ports = vpu_image.compile_image(row, 1, design, geometry, binaries, work)
+        else:
+            image, ports = vpu_image.compile_staged_image(row, parts, design, geometry, binaries,
+                                                          work, group_width=width)
+        return image, ports, True, None, work
+
+    single, single_ports, _, _ = selection._prove(('indexed', name, width), indexed)
+    model, _ = device.penguin()
+    rng = np.random.default_rng(42)
+    values = [rng.integers(0x3e00, 0x4000, TILE, dtype=np.uint16) for _ in range(parts * len(row.inputs))]
+    mutated = [value.copy() for value in values]
+    mutated[0].view(np.uint8)[1] ^= 0x80
+
+    def execute(image, ports, groups, mutation):
+        inputs, outputs = ports
+        preload = []
+        for port in inputs:
+            index = port['index']
+            if 'bf16_row_major' in port:
+                data = np.frombuffer(bytes.fromhex(port['bf16_row_major']), '<u2').reshape(32, 2, 16)
+                payload = data.transpose(1, 0, 2).tobytes()
+            else:
+                source = mutated if mutation and index // len(values) == groups - 1 else values
+                payload = source[index % len(values)].tobytes()
+            kind, at = model.bus_target(port['address'], port['bytes'])
+            preload.append((at, payload))
+        size = len(outputs) * geometry.result_bytes
+        kind, at = model.bus_target(outputs[0]['address'], size)
+        result = model.run_program(image, scratch=tmp_path, interlocked=True, **{kind: preload,
+                                   f'dump_{kind}': [(at, size)]})
+        assert result.halted and result.halt in ('ecall', 'ebreak'), (result.stop, result.error)
+        return getattr(result, kind)[0]
+
+    groups = tiles // parts
+    expected = execute(single, single_ports, 1, False)
+    changed = execute(single, single_ports, 1, True)
+    assert changed != expected
+    assert execute(stream, stream_ports, groups, False) == expected * groups
+    assert execute(stream, stream_ports, groups, True) == expected * (groups - 1) + changed

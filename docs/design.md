@@ -80,6 +80,8 @@ When a QK or PV reduction fits one image, consecutive output tiles that share a 
 
 A packed contraction image reads every operand panel and writes every result frame by DMA through private staging, so in DDR its boundary may extend past the 262,144-byte input window. There, consecutive output tiles of one column slice run in one image up to the largest count the image gate admits, and a reduction that the window would split into seeded segments runs whole in one image. On chip, the windows are device memory, and both bounds stay. A refused image keeps the windowed schedule.
 
+Pointwise VPU images and staged row reductions also stream beyond the indexed tile windows in DDR. The planner first proves the existing indexed schedule, then grows a counted DMA loop through private staging until the shared image gate refuses it or the whole call fits. Each iteration runs the same pointwise sequence or complete staged row reduction, including its masks and rounding boundaries. On chip the indexed schedule stays; a refused stream keeps the last proved schedule.
+
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 
 ## Pipelines
