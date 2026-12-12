@@ -78,6 +78,8 @@ When an authenticated FP32 multiply by `0.125` is the sole reader of a QK result
 
 When a QK or PV reduction fits one image, consecutive output tiles that share a scale run in one launch. The host stages each tile's operand panels in the input window, and a counted loop in the image computes the tiles in order with the unchanged arithmetic and stores each result tile. The image gate proves the longest such run against the instruction budget, the DMA window, and IMEM. A refused run keeps one launch per tile.
 
+A packed contraction image reads every operand panel and writes every result frame by DMA through private staging, so in DDR its boundary may extend past the 262,144-byte input window. There, consecutive output tiles of one column slice run in one image up to the largest count the image gate admits, and a reduction that the window would split into seeded segments runs whole in one image. On chip, the windows are device memory, and both bounds stay. A refused image keeps the windowed schedule.
+
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 
 ## Pipelines

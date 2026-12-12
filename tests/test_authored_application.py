@@ -431,20 +431,22 @@ def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
 
     selection = ImageSelection(design, bin_dir())
     geometry = selection.geometry
-    # Five row tiles with a ragged tail, two ragged column slices, and a
-    # ragged K tail in one 64-panel segment: batches of two, two, and one.
+    # Five row tiles with a ragged last tile, two ragged column slices, and a
+    # ragged K tail in one 64-panel segment. The window holds two such tiles;
+    # in DDR one image streams all five, 393,344 operand bytes.
     m, n, k = 4 * 32 + 9, 33, 2048 - 5
     masks = (3, 0)
     batched_tiles = ImageTiles(selection, building=True)
     plan = _row_batches(batched_tiles, k, bias=True, masks=masks, row_tiles=5)
     count, admitted = plan
-    assert count == 2 and set(admitted) == {2}
-    images_by_use = {(2, mask): batched_tiles.image(*admitted[2][mask])[0] for mask in masks}
-    single = _tiles(batched_tiles, k, bias=True, first_masks=(0,))
-    images_by_use[1, 0] = single[0][1][0]
-    # A window too small for two tiles of this reduction keeps today's launches.
+    assert count == 5 and set(admitted) == {2, 3, 4, 5}
+    images_by_use = {(5, 3): batched_tiles.image(*admitted[5][3])[0]}
+    inputs, _ = batched_tiles[admitted[5][3][0]][2]
+    assert inputs[-1]["address"] + inputs[-1]["bytes"] - inputs[0]["address"] > geometry.input_slots * 2048
+    # On chip, a window too small for two tiles of this reduction keeps today's launches.
     narrow = ImageSelection(design, bin_dir())
     narrow.geometry = type(geometry)(**{**asdict(geometry), "input_slots": 96})
+    narrow.onchip = True
     assert _row_batches(ImageTiles(narrow, building=True), k, bias=True, masks=masks, row_tiles=5) is None
 
     single_tiles = ImageTiles(selection, building=True)
@@ -480,7 +482,7 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
         return ct.CDLL(str(shared)).run, list(images), plans
 
     shape, linear = (m, n, k, None), SimpleNamespace(bias=True)
-    batched = library("batched", batched_tiles, _linear(geometry, shape, linear, single, True, "phase",
+    batched = library("batched", batched_tiles, _linear(geometry, shape, linear, None, True, "phase",
                                                        batched=(count, images_by_use)))
     reference = library("single", single_tiles, _linear(geometry, shape, linear, selected, True, "phase"))
 
@@ -502,7 +504,7 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
         deployment = dict(provider={}, calls=[dict(launches_per_invocation=0)])
         runtime = PenguinFunctionalRuntime(root, None, images, tmp_path / f"run-{len(os.listdir(tmp_path))}",
                                            image_plans=plans, memory_base=geometry.input_base,
-                                           trace_payloads=False, deployment=deployment)
+                                           memory_bytes=1 << 20, trace_payloads=False, deployment=deployment)
         run.argtypes = [*map(type, runtime.callbacks), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
         result = np.zeros((m, n), dtype="<u2")
         args = (ct.c_void_p * 5)(*(x.ctypes.data for x in (values, activation_exp, rhs, exponent, bias)))
@@ -515,13 +517,13 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     assert np.count_nonzero(expected) > m * n // 2
     nonzero = expected[:, 0] != 0
     np.testing.assert_array_equal(expected[nonzero, 1], expected[nonzero, 0] ^ 0x8000)
-    assert len(single_record["launches"]) == 2 * 5 and len(batched_record["launches"]) == 2 * 3
+    assert len(single_record["launches"]) == 2 * 5 and len(batched_record["launches"]) == 2
     weights = 64
     assert single_record["dma_bounds"]["commands"] == {"load": 2 * (5 * 2 * weights + 2), "store": 2 * 5}
     assert batched_record["dma_bounds"]["commands"] == {
-        "load": 2 * (2 * 3 * weights + 2 * weights + 2), "store": 2 * 5}
+        "load": 2 * (5 * weights + weights + 2), "store": 2 * 5}
 
-    # A one-byte activation change in the second tile of the first batch
+    # A one-byte activation change in the second tile of the batch
     # changes exactly that output row, identically on both paths.
     mutated = lhs.copy()
     mutated[33, 7] ^= 0x01
@@ -555,3 +557,54 @@ def test_row_batch_compiler_exhaustion_is_a_recorded_refusal(monkeypatch):
     assert all("independent output tiles" in reason for reason in selection._refusals.values())
     assert _row_batches(ImageTiles(selection, building=False), 64, bias=False, masks=(1, 0), row_tiles=8) is None
     assert attempts == [5, 3, 2]
+
+
+@pytest.mark.parametrize("onchip, expected, tried", [
+    (True, 6, [4, 5, 6]),
+    (False, 20, [4, 5, 6, 9, 11, 12, 18, 21, 19, 20]),
+])
+def test_row_batches_pass_the_window_only_in_ddr(monkeypatch, onchip, expected, tried):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import authored_application
+
+    # Eight 2 KiB slots hold at most six two-panel row tiles and their weights.
+    geometry = TileABI(32, 32, 32, 1024, 2, 8, 8, 131072, 0x90000000)
+    attempts = []
+
+    def gate(tiles, panels, readout, masks, count):
+        attempts.append(count)
+        return {mask: count for mask in masks} if count <= 20 else None
+
+    monkeypatch.setattr(authored_application, "_row_tiles", gate)
+    tiles = SimpleNamespace(selection=SimpleNamespace(geometry=geometry, onchip=onchip))
+    count, admitted = authored_application._row_batches(tiles, 64, bias=False, masks=(1, 0), row_tiles=40)
+    assert count == expected and attempts == tried
+    assert max(admitted) == expected
+
+
+def test_row_batches_run_a_split_reduction_whole_only_in_ddr(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import authored_application
+
+    # 65 panels exceed one 64-panel window segment.
+    geometry = TileABI(32, 32, 32, 1024, 2, 128, 128, 131072, 0x90000000)
+    attempts = []
+
+    def gate(tiles, panels, readout, masks, count):
+        attempts.append((panels, count))
+        return {mask: count for mask in masks} if count <= 3 else None
+
+    monkeypatch.setattr(authored_application, "_row_tiles", gate)
+    tiles = SimpleNamespace(selection=SimpleNamespace(geometry=geometry, onchip=True))
+    assert authored_application._row_batches(tiles, 65 * 32, bias=False, masks=(1, 0), row_tiles=4) is None
+    assert attempts == []
+    tiles.selection.onchip = False
+    count, admitted = authored_application._row_batches(tiles, 65 * 32, bias=False, masks=(1, 0), row_tiles=4)
+    assert count == 3 and sorted(admitted) == [1, 2, 3]
+    assert attempts == [(65, 1), (65, 2), (65, 3), (65, 4)]
+    # A single row tile also runs whole; a refused whole tile keeps the segments.
+    assert authored_application._row_batches(tiles, 65 * 32, bias=False, masks=(1,), row_tiles=1)[0] == 1
+    monkeypatch.setattr(authored_application, "_row_tiles", lambda *args: None)
+    assert authored_application._row_batches(tiles, 65 * 32, bias=False, masks=(1,), row_tiles=1) is None

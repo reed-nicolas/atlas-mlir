@@ -109,7 +109,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         abi = json.loads(abi_path.read_text())
         input_bytes = (sum(port["bytes"] for port in abi["inputs"]) if readout is not None
                        else len(abi["inputs"]) * geometry.result_bytes)
-        if input_bytes > geometry.input_slots * geometry.result_bytes or len(abi["outputs"]) > geometry.output_slots:
+        # A packed DDR image addresses each operand and result frame by DMA through
+        # private staging, so only the image gate's deployment memory bounds it.
+        windowed = readout is None or context.get("atlas_placement") == "onchip"
+        if windowed and (input_bytes > geometry.input_slots * geometry.result_bytes
+                         or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         if readout in ("scale", "bias", "qk_scale"):
             # Each independent output tile applies its own terminal readout; a

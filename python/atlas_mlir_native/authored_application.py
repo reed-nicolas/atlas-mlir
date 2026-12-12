@@ -182,8 +182,8 @@ def _row_tiles(tiles, panels, readout, masks, count):
             root = job / "compiled"
             abi = json.loads((root / "abi.json").read_text())
             raw = (root / "program.bin").read_bytes()
-            ports, residency = _tile_ports(abi, geometry, panels, False, readout, mask, rows=count)
-            return raw, ports, False, residency, root
+            (inputs, outputs), residency = _tile_ports(abi, geometry, panels, False, readout, mask, rows=count)
+            return raw, (inputs, outputs if count > 1 else (outputs,)), False, residency, root
         return run
 
     keys = {mask: ((panels, False, readout, mask, 1, count), build(mask)) for mask in masks}
@@ -198,28 +198,44 @@ def _row_tiles(tiles, panels, readout, masks, count):
 def _row_batches(tiles, k, *, bias, masks, row_tiles):
     """Batch consecutive terminal output tiles of a column slice into one image.
 
-    Only an unseeded single-segment reduction qualifies: each tile then resets
+    Only an unseeded reduction in one image qualifies: each tile then resets
     its own accumulation and retains its own output, while the image transfers
-    every weight panel and side vector once. The count is the largest the DMA
-    input window allows and the shared image gate admits for every side mask.
+    every weight panel and side vector once. The count is the largest the shared
+    image gate admits for every side mask. On chip the boundary windows are the
+    device memory, so the count also stays within the DMA input window and the
+    reduction within one window segment; in DDR the image streams its operands
+    past the window, and the gate proves the instruction budget, IMEM, and every
+    DMA span against the deployment memory. A reduction the window would split
+    into seeded segments then runs whole, from a single tile upward.
     """
     geometry = tiles.selection.geometry
     segments = list(geometry.segments(k))
-    if row_tiles < 2 or len(segments) != 1:
+    whole = len(segments) > 1 and not tiles.selection.onchip
+    if not whole and (row_tiles < 2 or len(segments) != 1):
         return None
-    (panels, _), = segments
+    panels = -(-k // geometry.tile_k)
     readout = "bias" if bias else "scale"
     side = max(bin(mask).count("1") for mask in masks) * geometry.tile_n * 2
     window = geometry.input_slots * geometry.result_bytes - side
-    high = min(row_tiles, geometry.output_slots, window // (panels * geometry.register_bytes) - 1)
-    admitted, low = {}, 1
-    while low < high:
-        count = (low + high + 1) // 2
-        if (keys := _row_tiles(tiles, panels, readout, masks, count)) is None:
-            high = count - 1
-        else:
-            admitted[count], low = keys, count
-    if low < 2:
+    high = max(1, min(row_tiles, geometry.output_slots, window // (panels * geometry.register_bytes) - 1))
+    limit = high if tiles.selection.onchip else row_tiles
+    admitted, low, top = {}, 1, high
+    if whole:
+        if (keys := _row_tiles(tiles, panels, readout, masks, 1)) is None:
+            return None
+        admitted[1] = keys
+    while True:
+        while low < high:
+            count = (low + high + 1) // 2
+            if (keys := _row_tiles(tiles, panels, readout, masks, count)) is None:
+                high = count - 1
+            else:
+                admitted[count], low = keys, count
+        if low < top or top >= limit:
+            break
+        # Every count through the window bound was admitted: double past it.
+        top = high = min(2 * low, limit)
+    if low < 2 and not whole:
         return None
     tail = row_tiles % low
     if tail > 1 and tail not in admitted:
@@ -1430,11 +1446,11 @@ def _linear_phase(tiles, adapter, operation, entry):
         count, admitted = plan
         used = [(min(count, row_tiles - first), 0 if first else int(per_channel or col == 0) + bias_mask)
                 for col in range(0, n, geometry.tile_n) for first in range(0, row_tiles, count)]
-        singles = tuple(mask for mask in masks if (1, mask) in used)
+        singles = tuple(mask for mask in masks if (1, mask) in used and 1 not in admitted)
         selected = _tiles(tiles, k, bias=bias, first_masks=singles) if singles else None
         images = {}
         for size, mask in dict.fromkeys(used):
-            if size == 1:
+            if size == 1 and 1 not in admitted:
                 images[size, mask] = selected[0][1][mask]
             else:
                 key, build = admitted[size][mask]
