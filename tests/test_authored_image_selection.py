@@ -278,7 +278,7 @@ def test_refused_cast_tail_preserves_host_route(tmp_path, monkeypatch):
         def forward(self, x, y):
             return x.to(torch.bfloat16), y.relu()
 
-    args = (torch.ones(2 * 26_112 + 35), torch.ones((2, 16), dtype=torch.bfloat16))
+    args = (torch.ones(5 * 52_224 + 35), torch.ones((2, 16), dtype=torch.bfloat16))
     saved = torch.export.export(CastAndRelu(), args)
     imported = convert(saved, args)
     receipt = dict(atlas=dict(calls=[]))
@@ -301,7 +301,7 @@ def test_refused_cast_tail_preserves_host_route(tmp_path, monkeypatch):
     cast, = (cmd["key"] for cmd in admitted.commands if cmd["target"] == "device"
              and vpu_match(admitted.nodes[cmd["key"]])[0].cast)
     cast_keys = [key for key in admitted.image_selection.candidates if key[0] == "cast"]
-    assert [key[-1] for key in cast_keys] == [26_112, 35]
+    assert [key[-1] for key in cast_keys] == [52_224, 35]
     assert len(proved) == len(admitted.image_selection.candidates) == 3
     tail = proved[admitted.image_selection.candidates[cast_keys[-1]][0]]
     refusals = []

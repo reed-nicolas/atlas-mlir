@@ -58,7 +58,7 @@ def test_authored_cast_uses_the_shared_source_claim_check(name, target):
 
 @pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),
                     reason="requires pinned Penguin and Atlas tools")
-@pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 26_112), ("bf16_to_f32", 43_520)))
+@pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 52_224), ("bf16_to_f32", 43_520)))
 def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     from atlas_mlir.deploy_authored import deployment_design
     from atlas_mlir.exactness.penguin_model import penguin_identity, run_at
@@ -70,8 +70,13 @@ def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     design = deployment_design(None)
     row = source_family("aten.to.dtype", name)
     if name == "f32_to_bf16":
-        inputs = np.resize(NARROW_WORDS, cap + 35)
-        outputs = np.resize(NARROW_EXPECTED, inputs.size)
+        high = np.arange(65536, dtype=np.uint32) << 16
+        low = np.array([0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF], dtype=np.uint32)
+        rng = np.random.default_rng(20261212)
+        words = np.concatenate([(high[:, None] | low).ravel(), high | rng.integers(0, 65536, high.size, dtype=np.uint32)])
+        inputs = np.concatenate([words, rng.integers(0, 1 << 32, cap - words.size % cap + 35, dtype=np.uint32)])
+        outputs = _convert(Tensor(inputs, "f32"), "bf16", cast_policy=row.cast[2]).raw
+        assert inputs.size % cap == 35 and np.unique(outputs[-35:]).size == 35
         byte_in_slice = 2
         byte_in_result = 0
     else:
@@ -87,7 +92,7 @@ def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     assert discarded_launches == launches and discarded_traffic == traffic
     assert "outputs[0]" not in discard and "NULL, " in discard
     assert len(launches) == -(-inputs.size // cap) and len(tiles) == 2
-    assert tuple(key[-1] for key in tiles) == (cap, inputs.size - cap)
+    assert tuple(key[-1] for key in tiles) == (cap, inputs.size % cap)
     by_index = {tile[0]: tile for tile in tiles.values()}
     observed = [0, 0]
     for start, index in zip(range(0, inputs.size, cap), launches, strict=True):
