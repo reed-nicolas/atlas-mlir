@@ -153,14 +153,16 @@ def ports(geometry, tiles, widths, *, narrow=False):
     return inputs, outputs
 
 
-def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=False):
+def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=False, attributes=()):
     lanes = tile_lanes(geometry, widths)
     output_width = 2 if narrow else 4
+    flags = "".join(f"{name}, " for name in attributes)
+    extent = max(port["address"] + port["bytes"] for port in inputs) - inputs[0]["address"]
     lines = [
         "module {",
         f'  func.func @fp32_binary() -> {S} attributes '
-        f'{{atlas.input_dram_base = {inputs[0]["address"]} : i64, '
-        f'atlas.input_dram_bytes = {sum(port["bytes"] for port in inputs)} : i64, '
+        f'{{{flags}atlas.input_dram_base = {inputs[0]["address"]} : i64, '
+        f'atlas.input_dram_bytes = {extent} : i64, '
         f'atlas.output_dram_base = {outputs[0]["address"]} : i64, '
         f'atlas.output_dram_bytes = {sum(port["bytes"] for port in outputs)} : i64}} {{',
         f'    %start = "atlas.virtual_start"() : () -> {S}',

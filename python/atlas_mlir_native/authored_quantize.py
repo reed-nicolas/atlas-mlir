@@ -41,6 +41,7 @@ class QuantizerImage:
     groups: int = 1
     axes: str = "all"
     dtype: str = "bf16"
+    code: bool = False
     phase = None
 
     @property
@@ -120,8 +121,9 @@ class QuantizerImage:
                 codes += 64
         code_bytes = self.padded * self.groups
         return inputs, (dict(index=0, address=codes, bytes=code_bytes, dtype="fp8_e4m3fn", layout="flat"),
-                        dict(index=1, address=codes + code_bytes, bytes=align_dma(self.groups * 4),
-                             dtype="i32", layout="flat"))
+                        dict(index=1, address=codes + code_bytes,
+                             bytes=align_dma(self.groups * (1 if self.code else 4)),
+                             dtype="ui8" if self.code else "i32", layout="e8m0" if self.code else "flat"))
 
     def traffic(self):
         inputs, outputs = self.ports()
@@ -176,7 +178,8 @@ def virtual_program(plan):
     scale = b.constant(plan.exponent + 127)
     slot = b.slot("fp8", 256)
     state = b.clear_exponents(state, slot, b.splat(0))
-    state = b.op("virtual_slot_store", [state, slot, b.constant(plan.exponent)], [STATE, SLOT, "i32"],
+    stored = scale if plan.code else b.constant(plan.exponent)
+    state = b.op("virtual_slot_store", [state, slot, stored], [STATE, SLOT, "i32"],
                  [STATE], 'kind = "sw", byte_offset = 0 : i32')
     if plan.dtype == "f32":
         raw_slot = b.slot("bf16", 512)
@@ -268,7 +271,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
   if (ctx->io.read(ctx->io.context, {codes['address']}u, outputs[{outputs[0]}], {plan.elements}u)) return -2;
-  return ctx->io.read(ctx->io.context, {exponent['address']}u, outputs[{outputs[1]}], 4u) ? -2 : 0;
+  return ctx->io.read(ctx->io.context, {exponent['address']}u, outputs[{outputs[1]}], {1 if plan.code else 4}u) ? -2 : 0;
 }}
 """
 
