@@ -116,7 +116,8 @@ def test_weight_parameters_require_compatible_consumers(monkeypatch):
     linear = SimpleNamespace(rhs_codes=weight)
     adapter = SimpleNamespace(constants={"w": None}, slots={"w": weight}, returns=(),
                               nodes={"linear": linear}, intrinsics={"linear": ("atlas.qlinear",)})
-    graph = SimpleNamespace(steps=[SimpleNamespace(target="device", inputs=("x", "sx", "w", "sw"))] * 2)
+    graph = SimpleNamespace(steps=[SimpleNamespace(target="device", inputs=("x", "sx", "w", "sw"))] * 2,
+                            storage=lambda slot: slot)
     regions = [{"operations": ["linear"]}] * 2
     mixed = SimpleNamespace(adapter=adapter, graph=graph, manifest={"regions": regions})
     admitted = []
@@ -130,6 +131,28 @@ def test_weight_parameters_require_compatible_consumers(monkeypatch):
     regions.pop()
     adapter.returns = ("w",)
     assert not authored_application._packed_parameters(mixed, None)
+
+
+def test_weight_view_reader_keeps_the_binding_dense(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import authored_application
+
+    weight = object()
+    linear = SimpleNamespace(rhs_codes=weight)
+    adapter = SimpleNamespace(constants={"w": None, "sw": None}, slots={"w": weight, "sw": object()}, returns=(),
+                              nodes={"linear": linear, "qk": SimpleNamespace()},
+                              intrinsics={"linear": ("atlas.qlinear",), "qk": ("atlas.qk_matmul",)})
+    steps = [SimpleNamespace(target="device", inputs=("x", "sx", "w", "sw")),
+             SimpleNamespace(target="device", inputs=("q", "sq", "k", "sw"))]
+    regions = [{"operations": ["linear"]}, {"operations": ["qk"]}]
+    graph = SimpleNamespace(steps=steps, storage=lambda slot: {"k": "w"}.get(slot, slot))
+    mixed = SimpleNamespace(adapter=adapter, graph=graph, manifest={"regions": regions})
+    monkeypatch.setattr(authored_application, "_linear_phase", lambda *args: None)
+    assert not authored_application._packed_parameters(mixed, None)
+    mixed.graph = SimpleNamespace(steps=steps[:1], storage=lambda slot: slot)
+    mixed.manifest = {"regions": regions[:1]}
+    assert authored_application._packed_parameters(mixed, None) == {"w"}
 
 
 def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path):
