@@ -273,7 +273,7 @@ def _calls(program, policy, buffers, *, allow_no_native_calls=False, authored=Fa
 
 
 def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
-                      original_frontend_snapshot=None, authored=False):
+                      original_frontend_snapshot=None, authored=False, chip_bf16_capture=False):
     """Implement ``m2m.quantization_adapters`` without modifying export tensors."""
     saved = isinstance(model, torch.export.ExportedProgram)
     if not saved and (model.training or any(module.training for module in model.modules())):
@@ -393,8 +393,10 @@ def atlas_fp8_adapter(model, example_inputs, *, contract_bytes, policy_bytes,
     requirement = ("every op outside the listed sites runs in BF16 on the VPU / scalar core or the host "
                    "(src/chip/op_unit_map.py, chip_coverage)")
     options = runtime.get("chip_options")
-    if authored and requirement in runtime.get("requirements", ()) and options in (
-            {"chip_vadd": "rn", "chip_vadd_sites": "residual"}, {"chip_vadd": "trunc"}):
+    accepted = [{"chip_vadd": "rn", "chip_vadd_sites": "residual"}, {"chip_vadd": "trunc"}]
+    if saved and chip_bf16_capture:
+        accepted += [dict(option, chip_mxu="model") for option in accepted]
+    if authored and requirement in runtime.get("requirements", ()) and options in accepted:
         manifest["atlas"]["reduction_precision"] = "chip_bf16"
     json.dumps(manifest, sort_keys=True, allow_nan=False)
     return program, manifest
