@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+from check_delay_floors import check_image
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import op_name, parse
 from merlin.compiler.interface.tiles import verify_tile
@@ -102,7 +103,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")
         image, words, counts = virtual_to_image(work, lower, emit, design, [p.name for p in policy.passes],
-                                                products, geometry, check_binary)
+                                                products, geometry, check_binary, check_image)
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "design_sha256": design.sha256, "passes": passes, "knobs": policy.knob_values(),
