@@ -1,0 +1,198 @@
+{
+ "schema": "op-example2.runtime_composition.v1",
+ "program": "receipts/6184baa/program.json",
+ "program_mlir_sha256": "08511f51b22c3dbd2e3b1374158c507be3935414ce1a00066d70bd8109bb0a14",
+ "recipe_mapping": "mxu1_matmul",
+ "assemble_regions_matches_program": true,
+ "region_counts": {
+  "device": 6,
+  "host": 1
+ },
+ "graph_inputs": [
+  "arg6",
+  "arg0",
+  "arg1",
+  "arg2",
+  "arg3",
+  "arg4",
+  "arg5"
+ ],
+ "bindings": {
+  "arg0": "p_fc1_bias",
+  "arg1": "p_fc2_bias",
+  "arg2": "b_fc1_weight_codes",
+  "arg3": "b_fc1_weight_scale_exp",
+  "arg4": "b_fc2_weight_codes",
+  "arg5": "b_fc2_weight_scale_exp"
+ },
+ "returns": [
+  "op18_0"
+ ],
+ "calls": [
+  {
+   "call": 0,
+   "target": "device",
+   "operations": [
+    "op0"
+   ],
+   "op_kinds": {
+    "atlas.quantize_act": 1
+   },
+   "inputs": [
+    "arg6"
+   ],
+   "outputs": [
+    "op0_0",
+    "op0_1"
+   ],
+   "releases": [
+    "arg6"
+   ]
+  },
+  {
+   "call": 1,
+   "target": "device",
+   "operations": [
+    "op1"
+   ],
+   "op_kinds": {
+    "atlas.qlinear": 1
+   },
+   "inputs": [
+    "op0_0",
+    "op0_1",
+    "arg2",
+    "arg3",
+    "arg0"
+   ],
+   "outputs": [
+    "op1_0"
+   ],
+   "releases": [
+    "op0_0",
+    "op0_1",
+    "arg2",
+    "arg3",
+    "arg0"
+   ]
+  },
+  {
+   "call": 2,
+   "target": "device",
+   "operations": [
+    "op3"
+   ],
+   "op_kinds": {
+    "aten.relu.default": 1
+   },
+   "inputs": [
+    "op1_0"
+   ],
+   "outputs": [
+    "op3_0"
+   ],
+   "releases": [
+    "op1_0"
+   ]
+  },
+  {
+   "call": 3,
+   "target": "host",
+   "operations": [
+    "op4",
+    "op5",
+    "op6",
+    "op7",
+    "op8",
+    "op9",
+    "op10",
+    "op11",
+    "op12",
+    "op13",
+    "op14"
+   ],
+   "op_kinds": {
+    "tensor.collapse_shape": 1,
+    "arith.constant": 6,
+    "tensor.empty": 2,
+    "scf.for": 1,
+    "tensor.expand_shape": 1
+   },
+   "inputs": [
+    "op3_0"
+   ],
+   "outputs": [
+    "op14_0"
+   ],
+   "releases": [
+    "op3_0"
+   ]
+  },
+  {
+   "call": 4,
+   "target": "device",
+   "operations": [
+    "op15"
+   ],
+   "op_kinds": {
+    "atlas.quantize_act": 1
+   },
+   "inputs": [
+    "op14_0"
+   ],
+   "outputs": [
+    "op15_0",
+    "op15_1"
+   ],
+   "releases": [
+    "op14_0"
+   ]
+  },
+  {
+   "call": 5,
+   "target": "device",
+   "operations": [
+    "op16"
+   ],
+   "op_kinds": {
+    "atlas.qlinear": 1
+   },
+   "inputs": [
+    "op15_0",
+    "op15_1",
+    "arg4",
+    "arg5",
+    "arg1"
+   ],
+   "outputs": [
+    "op16_0"
+   ],
+   "releases": [
+    "op15_0",
+    "op15_1",
+    "arg4",
+    "arg5",
+    "arg1"
+   ]
+  },
+  {
+   "call": 6,
+   "target": "device",
+   "operations": [
+    "op18"
+   ],
+   "op_kinds": {
+    "aten.relu.default": 1
+   },
+   "inputs": [
+    "op16_0"
+   ],
+   "outputs": [
+    "op18_0"
+   ],
+   "releases": [
+    "op16_0"
+   ]
+  }
+ ]
+}
