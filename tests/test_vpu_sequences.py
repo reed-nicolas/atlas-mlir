@@ -331,7 +331,7 @@ def test_standalone_device_site_admits_selected_source_row(penguin_rules, name, 
 
 
 @pytest.mark.parametrize("name, expected", [("exp2", 0x4000), ("log2", 0x0000)])
-def test_device_only_math_requires_its_selected_site(penguin_rules, name, expected):
+def test_math_requires_host_supplier_or_selected_site(penguin_rules, name, expected):
     from atlas_mlir_native.reference_eval import evaluator
 
     source = ROWS[name].source
@@ -343,7 +343,8 @@ def test_device_only_math_requires_its_selected_site(penguin_rules, name, expect
     ]
     inputs = {"x": Tensor(np.array([0x3f80], np.uint16), "bf16")}
     rules = {**penguin_rules, "execution": "host"}
-    with pytest.raises(evaluator.EvaluationError, match="no independent source handler"):
+    refusal = "powf requires.*host_math" if name == "exp2" else "no independent source handler"
+    with pytest.raises(evaluator.EvaluationError, match=refusal):
         evaluator.evaluate(nodes, {}, inputs, rules)
     selected = {**rules, "device_source_sites": {"math": name}}
     result = evaluator.evaluate(nodes, {}, inputs, selected)

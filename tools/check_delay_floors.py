@@ -238,8 +238,7 @@ def _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands):
     return floor
 
 
-def _check_block(design, rows, words, offset, require_drain, completion_edge=False, halt_fallthrough=False):
-    # delay imm holds the next word for imm cycles after its own (atlas-npu ScalarCore.scala:320-329).
+def _check_block(design, rows, words, offset, require_drain, completion_edge, halt_fallthrough=False):
     issues = [0]
     violations = []
     matmul = None
@@ -258,6 +257,7 @@ def _check_block(design, rows, words, offset, require_drain, completion_edge=Fal
             elif distance < _MXU0_COMPLETION_FLOOR:
                 violations.append(record)
             matmul = None
+        # delay imm holds the next word for imm cycles after its own (atlas-npu ScalarCore.scala:320-329).
         issues.append(issues[-1] + (operands["cycles"] + 1 if name == "DELAY" else 1))
     end = len(words) - bool(words and words[-1][0] in _HALTS)
     ranges = _vmem_ranges(design, words)

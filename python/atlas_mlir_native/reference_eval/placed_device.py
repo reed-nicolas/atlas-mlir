@@ -579,6 +579,13 @@ def call(target, args, kwargs, rules):
         with np.errstate(invalid="ignore"):
             result = np.multiply(args[0].raw.view(np.float32), np.float32(args[1]), dtype=np.float32)
         return Tensor(result.view(np.uint32), "f32")
+    if row is not None and row.fp32_binary == "integral_exp2":
+        _rtl(rules)
+        exponents = args[0].raw.view(np.float32)
+        if not np.all((exponents >= -126) & (exponents <= 127) & (exponents == np.trunc(exponents))):
+            raise ValueError("integral exp2 requires exponents of normal FP32 powers of two")
+        result = np.ldexp(np.ones_like(exponents), exponents.astype(np.int32))
+        return Tensor(result.view(np.uint32), "f32")
     if row is not None and row.fp32_binary:
         _rtl(rules)
         def fp32(value):

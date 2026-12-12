@@ -15,6 +15,8 @@ def gather_sites(graph, proved, *, live=False):
     from torch import Tensor
     from torch.fx import Node
 
+    from .reference_eval.evaluator import _dtype
+
     sites = {}
     for node in graph.nodes:
         target = str(node.target)
@@ -30,7 +32,6 @@ def gather_sites(graph, proved, *, live=False):
         if (not isinstance(data, Tensor) or not isinstance(result, Tensor) or data.dtype != result.dtype
                 or data.device.type != "cpu" or not data.is_contiguous() or not result.is_contiguous()):
             continue
-        from .reference_eval.evaluator import _dtype
         try:
             dtype = _dtype(data.dtype)
             record = dict(target=target, source=source.name, indices=[item.name for item in indices], dtype=dtype)
@@ -85,8 +86,8 @@ def match_gather(op, claim, source_results, constants):
     if (source is None or source_results.get((site.data, 0)) is not output or list(op.inputs) != indices
             or not all(isinstance(value.type, TensorType) and str(value.type.element_type) == _STORAGE[dtype]
                        for value in (source, output))
-            or not all(value is not None and isinstance(value.type, TensorType)
-                       and str(value.type.element_type) == "i64" for value in indices)):
+            or not all(isinstance(value.type, TensorType) and str(value.type.element_type) == "i64"
+                       for value in indices)):
         return None
     source_shape, shape = source.type.get_shape(), output.type.get_shape()
     live = "mapping" not in claim

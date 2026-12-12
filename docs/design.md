@@ -76,6 +76,10 @@ Each admitted device route declares its arithmetic, and admission refuses inputs
 
 When an authenticated FP32 multiply by `0.125` is the sole reader of a QK result, the terminal image still rounds the intrinsic scale to BF16 first. The scalar core then subtracts three from the exponent of each finite readout word with a biased exponent of at least four. This preserves the sign and all significand bits, so widening the resulting words gives the exact FP32 product. Signed zeros pass unchanged. Any other word signals the existing readout refusal. A finite product cannot overflow because the scale is less than one.
 
+When a QK or PV reduction fits one image, consecutive output tiles that share a scale run in one launch. The host stages each tile's operand panels in the input window, and a counted loop in the image computes the tiles in order with the unchanged arithmetic and stores each result tile. The image gate proves the longest such run against the instruction budget, the DMA window, and IMEM. A refused run keeps one launch per tile.
+
+A packed contraction image reads every operand panel and writes every result frame by DMA through private staging, so in DDR its boundary may extend past the 262,144-byte input window. There, consecutive output tiles of one column slice run in one image up to the largest count the image gate admits, and a reduction that the window would split into seeded segments runs whole in one image. On chip, the windows are device memory, and both bounds stay. A refused image keeps the windowed schedule.
+
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 
 ## Pipelines

@@ -1,10 +1,11 @@
 """Exact source rules for closed integer and mask expressions."""
 
+from hashlib import sha256
 from math import prod
 
 import numpy as np
 
-from .evaluator import Tensor, _call, _dtype
+from .evaluator import Tensor, _bind, _call, _dtype, _references, _resolve, _sites
 
 # Views and Boolean conversions let a proof follow the operands of a mask row.
 # Placeholders and lifted state are deliberately absent from this vocabulary.
@@ -37,8 +38,6 @@ _ATEN_WRITERS = frozenset({
 
 def written_storage(nodes):
     """Find potential source writes without trusting claims or loading Torch schemas."""
-    from .evaluator import _references
-
     origins, written = {}, set()
     for node in nodes:
         refs = set(_references((node.get("args", ()), node.get("kwargs", {}))))
@@ -136,9 +135,6 @@ def check_constant_row(target, args, kwargs, result):
 
 def authenticate_constant_rows(nodes, claims):
     """Recompute the captured constants from the serialized source, without fixture values."""
-    from hashlib import sha256
-    from .evaluator import _bind, _references, _resolve, _sites
-
     if not claims:
         return {}
     env, owners, matched, storage = {}, {}, set(), {}

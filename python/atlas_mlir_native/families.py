@@ -63,7 +63,7 @@ class Family:
         elif self.sequence or self.plan or self.params or self.axes or self.layout:
             object.__setattr__(self, "inputs", check_sequence(self))
         if self.fp32_binary:
-            object.__setattr__(self, "inputs", ("x",) if self.fp32_binary == "mul_one" else ("x", "w"))
+            object.__setattr__(self, "inputs", ("x",) if self.fp32_binary in ("mul_one", "integral_exp2") else ("x", "w"))
         if self.lowered and not self.cast and bool(self.bound) == bool(self.arithmetic_sha256):
             raise ValueError(f"{self.name}: expected either a host bound or a full-word digest")
         if self.arithmetic_sha256 and (self.inputs != ("x",) or self.plan):
@@ -289,6 +289,7 @@ FP32_SUB = Family("fp32_sub", source="aten.sub.Tensor", fp32_binary="sub",
 FP32_MUL = Family("fp32_mul", source="aten.mul.Tensor", fp32_binary="mul")
 FP32_MUL_ONE = Family("fp32_mul_one", source="aten.mul.Tensor", fp32_binary="mul_one",
                       literals=(("other", 1.0),))
+FP32_INTEGRAL_EXP2 = Family("fp32_integral_exp2", source="aten.exp2.default", fp32_binary="integral_exp2")
 FP32_ROTARY = Family("fp32_rotary", fp32_binary="rotary")
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
@@ -418,6 +419,7 @@ FAMILIES = (
     Family("rms_norm", source="aten.rms_norm.default", sequence=RMSNORM_STEPS,
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
     Family("permute", source="aten.permute.default", transport="aligned_dma"),
+    FP32_INTEGRAL_EXP2,
     Family("concat", source="aten.cat.default", transport="aligned_dma"),
     Family("repeat_reshape", source="aten.reshape.default", transport="aligned_dma"),
     Family("materialize_slice", source="aten.slice.Tensor", transport="affine_view"),

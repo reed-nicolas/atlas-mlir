@@ -6,8 +6,6 @@ from .float_virtual import Builder, S
 from .vpu_image import compile_virtual
 
 _INDEX_WORDS_PER_TILE = 2048 // 8
-# Every emitted slice, including each tail and address variant, goes through
-# the common physical instruction proof.
 _CACHED_INDICES_PER_LAUNCH = 8192
 
 
@@ -44,9 +42,11 @@ def virtual_gather(plan, table, indices, result, status, count):
             valid = op("or", valid, wrapped)
         return [op("or", carried[0], op("xor", valid, c(1)))]
 
+    def index_tile(tile):
+        return op("add", c(indices), op("shl", tile, c((lanes * 8).bit_length() - 1)))
+
     def scan(tile, carried):
-        address = op("add", c(indices), op("shl", tile, c((lanes * 8).bit_length() - 1)))
-        b.save("indices", b.dma_load(address, lanes * 8))
+        b.save("indices", b.dma_load(index_tile(tile), lanes * 8))
         return b.loop("check_index", lanes, carried, validate)
 
     bad, = b.loop("check_tile", count // lanes, [c(0)], scan)
@@ -60,7 +60,7 @@ def virtual_gather(plan, table, indices, result, status, count):
 
     def gather(tile, unused):
         # lanes is a power of two, and lanes * width is the result stride.
-        address = op("add", c(indices), op("shl", tile, c((lanes * 8).bit_length() - 1)))
+        address = index_tile(tile)
         destination = op("add", c(result), op("shl", tile, c((lanes * width).bit_length() - 1)))
         b.save("indices", b.dma_load(address, lanes * 8))
 
@@ -93,8 +93,7 @@ def virtual_gather(plan, table, indices, result, status, count):
         return []
 
     b.loop("gather_tile", count // lanes, [], gather)
-    flag = c(0)
-    lines.append(f"    cf.br ^done({b.state},{flag} : {S},i32)")
+    lines.append(f"    cf.br ^done({b.state},{c(0)} : {S},i32)")
     lines.append(f"  ^done(%done_state: {S}, %status_code: i32):")
     b.state = "%done_state"
     b.store("status", 0, "%status_code", 4)

@@ -82,6 +82,10 @@ def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     tiles = ImageSelection(design, binaries).candidates
     binary = penguin_identity()["binary"]
     _, launches, traffic = _cast_phase(tiles, row, (inputs.size,), "test_cast")
+    discard, discarded_launches, discarded_traffic = _cast_phase(
+        tiles, row, (inputs.size,), "discard_cast", discard=True)
+    assert discarded_launches == launches and discarded_traffic == traffic
+    assert "outputs[0]" not in discard and "NULL, " in discard
     assert len(launches) == -(-inputs.size // cap) and len(tiles) == 2
     assert tuple(key[-1] for key in tiles) == (cap, inputs.size - cap)
     by_index = {tile[0]: tile for tile in tiles.values()}
