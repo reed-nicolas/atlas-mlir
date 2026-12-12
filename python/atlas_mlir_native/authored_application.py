@@ -196,6 +196,21 @@ def _row_tiles(tiles, panels, readout, masks, count):
     return keys
 
 
+def _search_counts(low, high, limit, admit):
+    """Bisect an inclusive interval, then extend it only when its upper bound passes."""
+    top = high
+    while True:
+        while low <= high:
+            count = (low + high) // 2
+            if admit(count):
+                low = count + 1
+            else:
+                high = count - 1
+        if low <= top or top >= limit:
+            return low - 1
+        top = high = min(max(2 * top, low), limit)
+
+
 def _row_batches(tiles, k, *, bias, masks, row_tiles):
     """Batch consecutive terminal output tiles of a column slice into one image.
 
@@ -220,22 +235,19 @@ def _row_batches(tiles, k, *, bias, masks, row_tiles):
     window = geometry.input_slots * geometry.result_bytes - side
     high = max(1, min(row_tiles, geometry.output_slots, window // (panels * geometry.register_bytes) - 1))
     limit = high if tiles.selection.onchip else row_tiles
-    admitted, low, top = {}, 1, high
+    admitted = {}
     if whole:
         if (keys := _row_tiles(tiles, panels, readout, masks, 1)) is None:
             return None
         admitted[1] = keys
-    while True:
-        while low < high:
-            count = (low + high + 1) // 2
-            if (keys := _row_tiles(tiles, panels, readout, masks, count)) is None:
-                high = count - 1
-            else:
-                admitted[count], low = keys, count
-        if low < top or top >= limit:
-            break
-        # Every count through the window bound was admitted: double past it.
-        top = high = min(2 * low, limit)
+
+    def admit(count):
+        if (keys := _row_tiles(tiles, panels, readout, masks, count)) is None:
+            return False
+        admitted[count] = keys
+        return True
+
+    low = _search_counts(2, high, limit, admit)
     if low < 2 and not whole:
         return None
     tail = row_tiles % low
@@ -1374,13 +1386,17 @@ def _attention_groups(tiles, panels, tiles_per_scale, score_scale):
     geometry = tiles.selection.geometry
     window = min(geometry.output_slots, (geometry.input_slots * geometry.result_bytes - geometry.tile_n * 2)
                  // (2 * panels * geometry.register_bytes))
-    best, low, high = None, 2, min(tiles_per_scale, window)
-    while low <= high:
-        middle = (low + high) // 2
-        if candidate := plan(middle):
-            best, low = candidate, middle + 1
-        else:
-            high = middle - 1
+    best, high = None, min(tiles_per_scale, window)
+    limit = high if tiles.selection.onchip else tiles_per_scale
+
+    def admit(count):
+        nonlocal best
+        if candidate := plan(count):
+            best = candidate
+            return True
+        return False
+
+    _search_counts(2, high, limit, admit)
     if best is None:
         return None
     sizes, images = best

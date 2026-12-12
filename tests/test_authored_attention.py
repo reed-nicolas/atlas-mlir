@@ -199,3 +199,57 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     assert sides["loads"] == [dict(slot=0, address=base + 12 * 1024)]
     assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 35))
     assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 36))
+
+
+@pytest.mark.parametrize("onchip, capacity, expected", [(True, 64, 3), (False, 64, 64),
+                                                       (False, 5, 5), (False, 2, 2)])
+def test_stream_search_proves_window_first(monkeypatch, onchip, capacity, expected):
+    from atlas_mlir_native import authored_application as app
+
+    probes = []
+    geometry = SimpleNamespace(output_slots=128, input_slots=128, result_bytes=2048,
+                               tile_n=32, register_bytes=1024)
+    selection = SimpleNamespace(geometry=geometry, onchip=onchip)
+
+    def admits(count, _):
+        probes.append(count)
+        return count <= capacity
+
+    tiles = SimpleNamespace(selection=selection, admits=admits, image=lambda count, _: (count,))
+    monkeypatch.setattr(app, "_tile_image", lambda tiles, panels, seeded, readout, mask, count: (count, None))
+    sizes, _ = app._attention_groups(tiles, 32, 64, False)
+    assert max(sizes) == expected
+    assert probes[:3] == [2, 2, 3]  # First and resident-side variants, then the window maximum.
+    if onchip or capacity < 3:
+        assert max(probes) <= 3
+
+
+def test_stream_search_keeps_refused_window_schedule(monkeypatch):
+    from atlas_mlir_native import authored_application as app
+
+    geometry = SimpleNamespace(output_slots=128, input_slots=128, result_bytes=2048,
+                               tile_n=32, register_bytes=1024)
+    tiles = SimpleNamespace(selection=SimpleNamespace(geometry=geometry, onchip=False),
+                            admits=lambda *args: False)
+    monkeypatch.setattr(app, "_tile_image", lambda *args: (None, None))
+    assert app._attention_groups(tiles, 32, 64, False) is None
+
+
+@pytest.mark.parametrize("high, limit, capacity, expected, probes", [
+    (3, 3, 64, 3, [2, 3]),
+    (3, 64, 5, 5, [2, 3, 5, 6]),
+    (3, 64, 2, 2, [2, 3]),
+    (1, 8, 1, 1, [2]),
+    (1, 1, 1, 1, []),
+])
+def test_count_search_preserves_initial_interval(high, limit, capacity, expected, probes):
+    from atlas_mlir_native.authored_application import _search_counts
+
+    observed = []
+
+    def admit(count):
+        observed.append(count)
+        return count <= capacity
+
+    assert _search_counts(2, high, limit, admit) == expected
+    assert observed == probes
