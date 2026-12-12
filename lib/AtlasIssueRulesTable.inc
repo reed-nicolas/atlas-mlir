@@ -10,12 +10,12 @@ constexpr VstoreTiming kVstoreTiming = {1, 3, 32, {0, 34}, {3, 34}};
 constexpr MxuTiming kMxuTiming[] = {
     // {accumulatorRow0, poppedMreg}, weightReadAge, sourceReadRelease, computeCapacity, weightOverwriteAfterCompute,
     // {sourcePorts, resultPorts, pushStream, accumulatorRead}
-    {{64, 33}, 1, 31, 3, 63, {{0, 31}, {1, 32}, {1, 32}, {0, 31}}}, // MXU0
-    {{4, 33}, 1, 31, 2, 32, {{0, 31}, {1, 32}, {1, 32}, {0, 31}}},  // MXU1
+    {{64, 33}, 1, 32, 3, 63, {{0, 31}, {1, 32}, {1, 32}, {0, 31}}}, // MXU0
+    {{4, 33}, 1, 32, 2, 32, {{0, 31}, {1, 32}, {1, 32}, {0, 31}}},  // MXU1
 };
 constexpr int kMxuSourceReadAge = 0, kMxuPushResultAge = 1, kMxuPopResultAge = 1;
 // Earliest matmul or push on an MXU1 weight slot or accumulator after a push into it (RAW and port holds).
-constexpr int kMxu1WeightUseAfterPush = 32, kMxu1AccumulatorUseAfterPush = 32;
+constexpr int kMxu1WeightUseAfterPush = 32, kMxu1AccumulatorUseAfterPush = 33;
 constexpr VpuTiming kVpuElementwiseTiming = {{0, 32, 1}, {2, 34, 1}, 63, 66};
 constexpr VpuTiming kVpuPackTiming = {{0, 32, 1}, {3, 0, 2}, 63, 66};
 constexpr VpuTiming kVpuUnpackTiming = {{0, 0, 1}, {3, 35, 1}, 31, 67};
