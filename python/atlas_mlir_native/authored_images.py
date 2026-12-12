@@ -28,6 +28,7 @@ class ImageSelection:
             self.memory = deployment_ddr({"target_memory": target_memory})[0]
         self._images = {}
         self._refusals = {}
+        self._contractions = {}
         self.optional = {}
         self.streams = set()
         self.excluded = set()
@@ -74,11 +75,26 @@ class ImageSelection:
                     image, ports, standalone, resident, lowered = build(Path(directory) / "image")
                     self._check_frame(image, ports)
                     device_image.prove_instruction_budget(lowered, self.binaries)
+                    if not standalone and isinstance(key[0], int) and key[-1] != "resident":
+                        self._contractions[key] = (lowered / "virtual.mlir").read_text()
             except (ValueError, CalledProcessError) as error:
                 self._refusals[key] = str(error)
                 raise
             self._images[key] = image, ports, standalone, resident
         return self._images[key]
+
+    def resident_weights(self, key):
+        from .authored_weights import resident_image
+
+        image = self._images[key]
+        panels, _, _, _, count, *rows = key
+        if count != 1:
+            raise ValueError("resident weights require one column tile per image")
+        rows = rows[0] if rows else 1
+        inputs = image[1][0]
+        weights = [inputs[panel * (rows + 1) + rows]["address"] for panel in range(panels)]
+        placed = (*key, "resident")
+        return self._prove(placed, lambda work: resident_image(self, image, self._contractions[key], weights, work))
 
     def _check_frame(self, image, ports):
         capacity = min(self.geometry.imem_bytes, SOC.memory_region("atlas_imem").capacity_bytes)
@@ -111,6 +127,7 @@ class ImageTiles(dict):
         self.selection = selection
         self.building = building
         self.parameter_images = {}
+        self.packed_weights = set()
 
     def image(self, key, build, *, parameter=None):
         placed_key = (*key, parameter) if parameter is not None else key
@@ -125,6 +142,12 @@ class ImageTiles(dict):
             if parameter is not None:
                 self.parameter_images[placed_key] = (key, parameter, build)
         return self[placed_key]
+
+    def resident(self, key):
+        placed = (*key, "resident")
+        if placed not in self:
+            self[placed] = (len(self), *self.selection.resident_weights(key))
+        return self[placed]
 
     def admits(self, key, build):
         """Prove an optional image whose caller keeps a smaller proved schedule."""

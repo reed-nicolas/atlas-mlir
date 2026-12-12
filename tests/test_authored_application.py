@@ -106,6 +106,53 @@ def test_reindexed_k64_operand_swap_is_refused():
         _tile_ports(abi, geometry, 2, False, "scale")
 
 
+
+def test_weight_parameters_require_compatible_consumers(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import authored_application
+
+    weight = object()
+    linear = SimpleNamespace(rhs_codes=weight)
+    adapter = SimpleNamespace(constants={"w": None}, slots={"w": weight}, returns=(),
+                              nodes={"linear": linear}, intrinsics={"linear": ("atlas.qlinear",)})
+    graph = SimpleNamespace(steps=[SimpleNamespace(target="device", inputs=("x", "sx", "w", "sw"))] * 2)
+    regions = [{"operations": ["linear"]}] * 2
+    mixed = SimpleNamespace(adapter=adapter, graph=graph, manifest={"regions": regions})
+    admitted = []
+    monkeypatch.setattr(authored_application, "_linear_phase", lambda tiles, adapter, operation, entry:
+                        admitted.append(operation))
+    assert authored_application._packed_parameters(mixed, None) == {"w"}
+    assert admitted == [linear, linear]
+    graph.steps[1] = SimpleNamespace(target="host", inputs=("w",))
+    assert not authored_application._packed_parameters(mixed, None)
+    graph.steps.pop()
+    regions.pop()
+    adapter.returns = ("w",)
+    assert not authored_application._packed_parameters(mixed, None)
+
+
+def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import authored_application
+
+    selection = SimpleNamespace(publication=lambda *args, **kwargs: SimpleNamespace(packed_weights=set()))
+    mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
+    attempts = []
+
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None):
+        attempts.append((tiles.packed_weights, host_root))
+        if tiles.packed_weights:
+            raise authored_application.DeviceWindowOverflow("packed weights exceed the window")
+
+    monkeypatch.setattr(authored_application, "_packed_parameters", lambda *args: {"weight"})
+    monkeypatch.setattr(authored_application, "_publish_application", publish)
+    authored_application.publish_application(mixed, None, tmp_path / "application", clock=1,
+                                             binaries=None, runtime=None)
+    assert attempts[0] == ({"weight"}, None)
+    assert attempts[1][0] == set() and attempts[1][1] is not None
+
 def test_emitted_readout_edges_and_seed(tmp_path):
     import ctypes
     from hashlib import sha256
@@ -415,7 +462,9 @@ def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
     import numpy as np
     from merlin.contracts import load_design
 
+    from atlas_mlir.exactness.check_model import FixedWindow
     from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_weights import pack
     from atlas_mlir_native.authored_application import _linear, _row_batches, _tile_source, _tiles
     from atlas_mlir_native.authored_images import ImageSelection, ImageTiles
     from tools.check_delay_floors import check_image
@@ -462,6 +511,10 @@ def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
                 input_addresses=[p["address"] for p in inputs], input_payload_bytes=[p["bytes"] for p in inputs],
                 output_addresses=[outputs[0]["address"]], resident_vmem=sides,
                 output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"])
+            for port in inputs:
+                if "weight_descriptor" in port:
+                    plans[sha256(raw).hexdigest()]["weight_descriptor"] = dict(
+                        address=port["address"], **port["weight_descriptor"])
         source = tmp_path / f"{name}.c"
         source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
                           + _tile_source(geometry, images, ports, vpu, residency, tiles) + linear + '''
@@ -486,6 +539,11 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
                                                        batched=(count, images_by_use)))
     reference = library("single", single_tiles, _linear(geometry, shape, linear, selected, True, "phase"))
 
+    resident_tiles = ImageTiles(selection, building=False)
+    resident_by_use = {(5, 3): resident_tiles.resident(admitted[5][3][0])[0]}
+    resident = library("resident", resident_tiles, _linear(geometry, shape, linear, None, True, "phase",
+        batched=(count, resident_by_use), packed=True))
+
     rng = np.random.default_rng(7)
     codes = np.array([0] + [c for c in range(256) if 8 <= c & 0x7f < 127], dtype=np.uint8)
     lhs = rng.choice(codes, (m, k)).astype(np.uint8)
@@ -499,21 +557,41 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     bias = (np.arange(n, dtype=np.uint16) * 0x0101 % 0x3f00).astype("<u2")
     bias[:2] = 0
 
-    def execute(entry, values):
+    def execute(entry, values, packed=False):
         run, images, plans = entry
         deployment = dict(provider={}, calls=[dict(launches_per_invocation=0)])
-        runtime = PenguinFunctionalRuntime(root, None, images, tmp_path / f"run-{len(os.listdir(tmp_path))}",
-                                           image_plans=plans, memory_base=geometry.input_base,
-                                           memory_bytes=1 << 20, trace_payloads=False, deployment=deployment)
-        run.argtypes = [*map(type, runtime.callbacks), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
-        result = np.zeros((m, n), dtype="<u2")
-        args = (ct.c_void_p * 5)(*(x.ctypes.data for x in (values, activation_exp, rhs, exponent, bias)))
-        assert run(*runtime.callbacks, args, (ct.c_void_p * 1)(result.ctypes.data)) == 0, runtime.errors
-        return result, runtime.finish()
+        staging = 1 << 20
+        weight = geometry.input_base + staging
+        immutable = {}
+        window = None
+        if packed:
+            data = pack(rhs, geometry)
+            deployment["parameters"] = dict(address=weight, packed_weights={"rhs": {"offset": 0, "bytes": len(data)}})
+            immutable = dict(immutable_loads=[(weight, data)], capacity_base=geometry.input_base,
+                             capacity_bytes=staging + len(data))
+            window = FixedWindow(weight, staging)
+        try:
+            runtime = PenguinFunctionalRuntime(root, None, images, tmp_path / f"run-{len(os.listdir(tmp_path))}",
+                                               image_plans=plans, memory_base=geometry.input_base,
+                                               memory_bytes=staging, trace_payloads=False, deployment=deployment,
+                                               **immutable)
+            run.argtypes = [*map(type, runtime.callbacks), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
+            result = np.zeros((m, n), dtype="<u2")
+            args = (ct.c_void_p * 5)(values.ctypes.data, activation_exp.ctypes.data,
+                                     weight if packed else rhs.ctypes.data, exponent.ctypes.data, bias.ctypes.data)
+            assert run(*runtime.callbacks, args, (ct.c_void_p * 1)(result.ctypes.data)) == 0, runtime.errors
+            return result, runtime.finish()
+        finally:
+            if window is not None:
+                window.close()
 
     expected, single_record = execute(reference, lhs)
     actual, batched_record = execute(batched, lhs)
     np.testing.assert_array_equal(actual, expected)
+    resident_actual, resident_record = execute(resident, lhs, packed=True)
+    np.testing.assert_array_equal(resident_actual, expected)
+    assert len(resident_record["launches"]) == len(batched_record["launches"])
+    assert resident_record["dma_bounds"]["bytes"]["load"] == batched_record["dma_bounds"]["bytes"]["load"] + 64
     assert np.count_nonzero(expected) > m * n // 2
     nonzero = expected[:, 0] != 0
     np.testing.assert_array_equal(expected[nonzero, 1], expected[nonzero, 0] ^ 0x8000)
@@ -530,6 +608,8 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     changed, _ = execute(batched, mutated)
     reference_changed, _ = execute(reference, mutated)
     np.testing.assert_array_equal(changed, reference_changed)
+    resident_changed, _ = execute(resident, mutated, packed=True)
+    np.testing.assert_array_equal(resident_changed, reference_changed)
     assert {int(row) for row in np.nonzero((changed != actual).any(axis=1))[0]} == {33}
 
 

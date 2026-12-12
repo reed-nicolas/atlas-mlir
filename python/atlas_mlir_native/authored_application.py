@@ -1,3 +1,4 @@
+from collections import defaultdict
 from dataclasses import asdict
 from hashlib import sha256
 from struct import iter_unpack
@@ -35,7 +36,7 @@ from .mixed_authored import _literals, vpu_match, vpu_operand_maps
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import QConv2DOp, QuantizeActOp
 from .static_quantize import emit_pack
-from . import authored_quantize, dense_alias, exact_float_application, exact_float_device, fp32_image, vpu_image
+from . import authored_quantize, authored_weights, dense_alias, exact_float_application, exact_float_device, fp32_image, vpu_image
 
 
 def _native_object_flags(triple, ops):
@@ -263,11 +264,16 @@ def _tile_image(tiles, panels, seeded, readout, mask, count=1):
     return (panels, seeded, readout, mask, count), build
 
 
-def _tiles(tiles, k, *, bias, first_masks, score_scale=False):
+def _tiles(tiles, k, *, bias, first_masks, score_scale=False, resident=False):
     segments = list(tiles.selection.geometry.segments(k))
     terminal = QK_SCALE.name if score_scale else "bias" if bias else "scale"
+
+    def image(panels, seeded, readout, mask):
+        key, build = _tile_image(tiles, panels, seeded, readout, mask)
+        return (tiles.resident(key) if resident else tiles.image(key, build))[0]
+
     return [
-        (panels, {mask: tiles.image(*_tile_image(tiles, panels, seeded, readout, mask))[0] for mask in masks})
+        (panels, {mask: image(panels, seeded, readout, mask) for mask in masks})
         for (panels, seeded), readout, masks in zip(
             segments, ["partial"] * (len(segments) - 1) + [terminal],
             [first_masks] + [(0,)] * (len(segments) - 1), strict=True)
@@ -341,12 +347,20 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
               for i, slot in enumerate(adapter.inputs)]
     outputs = [public(slot, i, "output") for i, slot in enumerate(adapter.returns)]
     params, offsets = bytearray(), {}
+    packed = {}
     for slot, value in adapter.constants.items():
         offsets[slot] = len(params)
-        params.extend(value.tobytes(order="C"))
+        if slot in tiles.packed_weights:
+            physical = authored_weights.pack(value, selection.geometry)
+            packed[slot] = dict(offset=len(params), bytes=len(physical), shape=list(value.shape))
+            params.extend(physical)
+        else:
+            params.extend(value.tobytes(order="C"))
         params.extend(bytes(_align(len(params)) - len(params)))
     parameters = dict(**allocate("parameters", len(params), "immutable_parameters"), path="handoff/parameters.bin",
                       sha256=sha256(params).hexdigest())
+    if packed:
+        parameters["packed_weights"] = packed
     # Gather table ports use the same read-only parameter bytes as the host bindings.
     tiles.bind_parameters(parameters["address"], offsets)
     _, images, ports, _, residency = zip(*tiles.values(), strict=True)
@@ -366,6 +380,9 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
                           output_addresses=[image_outputs[0]["address"]], output_bytes=output_end - image_outputs[0]["address"]))
         if sides is not None:
             plans[-1]["resident_vmem"] = sides
+        for port in image_inputs:
+            if "weight_descriptor" in port:
+                plans[-1]["weight_descriptor"] = dict(address=port["address"], **port["weight_descriptor"])
     image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
     if cursor + image_bytes > window["bytes"]:
         target = "device scratchpad" if onchip else "DDR window"
@@ -392,8 +409,12 @@ _SIDE_NAMES = ("tile_scale", "tile_bias")
 
 def _tile_source(geometry, images, ports, vpu, residency, keys):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
-    stream = max((key[4] * (key[5] if len(key) > 5 else 1)
-                  for key, standalone in zip(keys, vpu, strict=True) if not standalone), default=1)
+    contractions = [key[:-1] if key[-1] == "resident" else key
+                    for key, standalone in zip(keys, vpu, strict=True) if not standalone]
+    stream = max((key[4] * (key[5] if len(key) > 5 else 1) for key in contractions), default=1)
+    # Keep the ownership records alive when atlas_host_wait times out.
+    packed = any(not standalone and key[-1] == "resident" for key, standalone in zip(keys, vpu, strict=True))
+    owned_buffers = "\n  atlas_host_buffer weight_buffers[3];" if packed else ""
     panel = ""
     if not all(vpu):
         panel = f"""static void atlas_panel(uint8_t *dst, const uint8_t *src, size_t stride, size_t offset,
@@ -411,7 +432,7 @@ typedef struct {{
   atlas_tile_memory_io io;
   size_t polls;
   uint8_t operand[{geometry.register_bytes}];
-  uint16_t result[{rows * cols * stream}];
+  uint16_t result[{rows * cols * stream}];{owned_buffers}
 }} atlas_authored_context;
 {panel}static inline float atlas_float(uint32_t bits) {{
   float result;
@@ -436,6 +457,11 @@ static inline int atlas_readout_admitted(uint16_t result, uint16_t bias) {{
         outputs = (outputs,) if isinstance(outputs, dict) else outputs
         symbol = f"tile_image_{index}"
         parts.append(program_array(symbol, image))
+        if not standalone and key[-1] == "resident":
+            panels, seeded, _, _, _, *row_count = key[:-1]
+            parts.append(_row_tile_function(geometry, index, symbol, inputs, outputs, resident, panels,
+                                            row_count[0] if row_count else 1, 3, packed=True, seeded=seeded))
+            continue
         access = [f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_READ}}" for p in inputs]
         access.extend(f"{{{p['address']}u, {p['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}" for p in outputs)
         parts.append(f"static const atlas_host_buffer tile_buffers_{index}[] = {{{', '.join(access)}}};")
@@ -511,11 +537,13 @@ static int atlas_tiles_{index}(atlas_authored_context *ctx, const uint8_t *const
 """
 
 
-def _row_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count, buffers):
+def _row_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count, buffers, *,
+                       packed=False, seeded=False):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     calls = [f"  if (activation_rows <= {(count - 1) * rows}u) return -2;"]
-    for position, port in enumerate(inputs[:(count + 1) * panels]):
-        panel, tile = divmod(position, count + 1)
+    operand_ports = (port for port in inputs if port.get("index", (count + 1) * panels) < (count + 1) * panels)
+    for port in operand_ports:
+        panel, tile = divmod(port["index"], count + 1)
         if tile < count:
             source = f"activation + {tile * rows}u * stride"
             active = f"activation_rows - {tile * rows}u < {rows}u ? activation_rows - {tile * rows}u : {rows}u"
@@ -523,6 +551,9 @@ def _row_tile_function(geometry, index, symbol, inputs, outputs, resident, panel
         else:
             calls.append(f"  atlas_panel(ctx->operand, weight, stride, offset + {panel * width}u, weight_rows, {cols}u);")
         calls.append(f"  if (ctx->io.write(ctx->io.context, {port['address']}u, ctx->operand, {port['bytes']}u)) return -2;")
+    if seeded:
+        seed, = (p for p in inputs if p.get("index") == (count + 1) * panels)
+        calls.append(f"  if (ctx->io.write(ctx->io.context, {seed['address']}u, (const uint8_t *)ctx->result, {seed['bytes']}u)) return -2;")
     side_args = ""
     for load in resident["loads"]:
         name = _SIDE_NAMES[load["slot"]]
@@ -532,12 +563,26 @@ def _row_tile_function(geometry, index, symbol, inputs, outputs, resident, panel
     total = last["address"] + last["bytes"] - first["address"]
     if total != count * geometry.result_bytes:
         raise ValueError("independent output tiles must occupy consecutive result frames")
+    launch_buffers = f"tile_buffers_{index}"
+    if packed:
+        descriptor, = (p for p in inputs if "weight_descriptor" in p)
+        lower, length = (descriptor["weight_descriptor"][name] for name in ("lower", "bytes"))
+        beat = authored_weights.BEAT
+        staged = min(p["address"] for p in inputs)
+        calls.append(f"""  (void)weight_rows;
+  const uintptr_t panel = (uintptr_t)weight + offset / {width}u * {geometry.register_bytes}u;
+  const uint32_t command[{beat // 4}] = {{(uint32_t)((panel - {lower}u) / {beat}u)}};
+  if (ctx->io.write(ctx->io.context, {descriptor['address']}u, (const uint8_t *)command, sizeof command)) return -2;
+  ctx->weight_buffers[0] = (atlas_host_buffer){{{staged}u, {first['address'] - staged}u, ATLAS_HOST_DEVICE_READ}};
+  ctx->weight_buffers[1] = (atlas_host_buffer){{panel, {length}u, ATLAS_HOST_DEVICE_READ}};
+  ctx->weight_buffers[2] = (atlas_host_buffer){{{first['address']}u, {total}u, ATLAS_HOST_DEVICE_WRITE}};""")
+        launch_buffers = "ctx->weight_buffers"
     return f"""
 static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activation, const uint8_t *weight,
                              size_t stride, size_t offset, size_t activation_rows, size_t weight_rows{side_args}) {{
 {chr(10).join(calls)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
-  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {buffers}u);
+  if (!status) status = atlas_host_start(ctx->host, {launch_buffers}, {buffers}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
   return ctx->io.read(ctx->io.context, {first['address']}u, (uint8_t *)ctx->result, {total}u) ? -2 : 0;
@@ -545,13 +590,13 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
 """
 
 
-def _tile_calls(geometry, k, selected, side_mask):
+def _tile_calls(geometry, k, selected, side_mask, weight_stride):
     calls, offset = [], 0
     for panels, images in selected:
         variants = []
         for mask, index in images.items():
             sides = "".join(f", {name}" for slot, name in enumerate(_SIDE_NAMES) if mask & (1 << slot))
-            variants.append((mask, f"atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u, "
+            variants.append((mask, f"atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {weight_stride}u, "
                                    f"{k}u, {offset}u, mr, nr{sides})"))
         if len(variants) > 1:
             calls.append(f"      const unsigned side_mask = {side_mask};")
@@ -564,7 +609,7 @@ def _tile_calls(geometry, k, selected, side_mask):
     return "\n".join(calls)
 
 
-def _batched_calls(geometry, k, batched):
+def _batched_calls(geometry, k, batched, weight_stride):
     """Dispatch a row batch to the image for its tile count and side mask."""
     rows = geometry.tile_m
     calls = ["      const unsigned side_mask = row ? 0u : first_mask;",
@@ -573,12 +618,12 @@ def _batched_calls(geometry, k, batched):
         sides = "".join(f", {name}" for slot, name in enumerate(_SIDE_NAMES) if mask & (1 << slot))
         prefix = "if" if len(calls) == 2 else "else if"
         calls.append(f"      {prefix} (tiles == {count}u && side_mask == {mask}u) status = atlas_tile_{index}("
-                     f"ctx, activation + row * {k}u, weight + col * {k}u, {k}u, 0u, mr, nr{sides});")
+                     f"ctx, activation + row * {k}u, weight + col * {weight_stride}u, {k}u, 0u, mr, nr{sides});")
     calls.append("      else return -2;\n      if (status) return status;")
     return "\n".join(calls)
 
 
-def _linear(geometry, shape, linear, selected, per_channel, entry, *, widen=False, batched=None):
+def _linear(geometry, shape, linear, selected, per_channel, entry, *, widen=False, batched=None, packed=False):
     m, n, k, spatial = shape
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
@@ -587,14 +632,15 @@ def _linear(geometry, shape, linear, selected, per_channel, entry, *, widen=Fals
     result_value = "(uint32_t)word << 16" if widen else "word"
     scale_mask = "1u" if per_channel else "(col == 0)"
     step, physical_tile = rows, ""
+    weight_stride = _align(k, geometry.tile_k) if packed else k
     if batched is None:
-        calls = _tile_calls(geometry, k, selected, f"row ? 0u : {scale_mask} + {2 if bias else 0}u")
+        calls = _tile_calls(geometry, k, selected, f"row ? 0u : {scale_mask} + {2 if bias else 0}u", weight_stride)
         row_index = "i"
     else:
         count, batched = batched
         step = count * rows
         calls = (f"      const unsigned first_mask = {scale_mask} + {2 if bias else 0}u;\n"
-                 + _batched_calls(geometry, k, batched))
+                 + _batched_calls(geometry, k, batched, weight_stride))
         physical_tile = f"(i / {rows}u) * {rows * cols}u + "
         row_index = f"(i % {rows}u)"
     bias_input = (f"const uint16_t *bias = inputs[4];\n  uint16_t tile_bias[{cols}];"
@@ -738,12 +784,12 @@ static int atlas_cast_{index}(atlas_authored_context *ctx, const uint8_t *input,
   if (status) return status;
   if (ctx->io.read(ctx->io.context, {status['address']}u, (uint8_t *)&status_word, sizeof status_word)) return -2;
   if (status_word) return -1;
-  return ctx->io.read(ctx->io.context, {result['address']}u, output, output_bytes) ? -2 : 0;
+  return output_bytes && ctx->io.read(ctx->io.context, {result['address']}u, output, output_bytes) ? -2 : 0;
 }}
 """
 
 
-def _cast_phase(tiles, row, shape, entry):
+def _cast_phase(tiles, row, shape, entry, *, discard=False):
     """Publish through the same bounded exact-float schedule and leaf proofs."""
     selection = tiles.selection
     geometry = selection.geometry
@@ -788,17 +834,20 @@ def _cast_phase(tiles, row, shape, entry):
         calls = [call for call in schedule.launches if call["body_index"] == body_index]
         call = calls[0]
         in_bytes, out_bytes = call["input_bytes"], call["output_bytes"]
+        destination = ("NULL" if discard else
+                       f"output + {call['output_offset_bytes']}u + slice * {out_bytes}u")
         loops.append(f"""
   for (size_t slice = 0; slice < {len(calls)}u; ++slice) {{
     int status = atlas_cast_{indices[body_index]}(context,
         input + {call['input_offset_bytes']}u + slice * {in_bytes}u,
-        output + {call['output_offset_bytes']}u + slice * {out_bytes}u, {in_bytes}u, {out_bytes}u);
+        {destination}, {in_bytes}u, {0 if discard else out_bytes}u);
     if (status) return status;
   }}""")
+    output_binding = "(void)outputs;" if discard else "uint8_t *output = outputs[0];"
     source = f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   const uint8_t *input = inputs[0];
-  uint8_t *output = outputs[0];
+  {output_binding}
 {''.join(loops)}
   return 0;
 }}
@@ -1169,7 +1218,7 @@ def _attention(geometry, shape, selected, entry):
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
     first_matrix = " && !matrix" if all(shared) else ""
-    calls = _tile_calls(geometry, k, selected, f"!row && !col{first_matrix}")
+    calls = _tile_calls(geometry, k, selected, f"!row && !col{first_matrix}", k)
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
@@ -1424,7 +1473,7 @@ def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False):
     return _attention(geometry, shape, selected, entry), launches
 
 
-def _linear_phase(tiles, adapter, operation, entry):
+def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
     geometry = tiles.selection.geometry
     quantizer = operation.lhs_codes.owner
     if not isinstance(quantizer, QuantizeActOp):
@@ -1447,28 +1496,62 @@ def _linear_phase(tiles, adapter, operation, entry):
         used = [(min(count, row_tiles - first), 0 if first else int(per_channel or col == 0) + bias_mask)
                 for col in range(0, n, geometry.tile_n) for first in range(0, row_tiles, count)]
         singles = tuple(mask for mask in masks if (1, mask) in used and 1 not in admitted)
-        selected = _tiles(tiles, k, bias=bias, first_masks=singles) if singles else None
+        selected = _tiles(tiles, k, bias=bias, first_masks=singles, resident=packed) if singles else None
         images = {}
         for size, mask in dict.fromkeys(used):
             if size == 1 and 1 not in admitted:
                 images[size, mask] = selected[0][1][mask]
             else:
                 key, build = admitted[size][mask]
-                images[size, mask] = tiles.image(key, build)[0]
+                images[size, mask] = (tiles.resident(key) if packed else tiles.image(key, build))[0]
         launches = [images[use] for use in used]
         return _linear(geometry, shape, operation, selected, per_channel, entry, widen=widen,
-                       batched=(count, images)), launches
-    selected = _tiles(tiles, k, bias=bias, first_masks=masks)
+                       batched=(count, images), packed=packed), launches
+    selected = _tiles(tiles, k, bias=bias, first_masks=masks, resident=packed)
     launches = [images[0 if row else int(per_channel or col == 0) + bias_mask] if len(images) > 1
                 else next(iter(images.values()))
                 for col in range(0, n, geometry.tile_n) for row in range(0, m, geometry.tile_m)
                 for _, images in selected]
-    return _linear(geometry, shape, operation, selected, per_channel, entry, widen=widen), launches
+    return _linear(geometry, shape, operation, selected, per_channel, entry, widen=widen, packed=packed), launches
 
 
 _HOST_BUILDERS = {"quantize_act": _quantize_phase}
 _DEVICE_BUILDERS = {"qlinear": _linear_phase, "qconv2d": _linear_phase,
                     "qk_matmul": _attention_phase, "pv_matmul": _attention_phase}
+
+
+def _packed_parameters(mixed, selection):
+    """Admit a packed representation only when it serves every placed user."""
+    from .authored_images import ImageTiles
+
+    adapter = mixed.adapter
+    consumers = defaultdict(list)
+    for region, step in zip(mixed.manifest["regions"], mixed.graph.steps, strict=True):
+        slots = set(step.inputs).intersection(adapter.constants)
+        if not slots:
+            continue
+        keys = region["operations"]
+        row = family(adapter.intrinsics.get(keys[0], ("",))[0]) if len(keys) == 1 else None
+        operation = adapter.nodes[keys[0]] if (step.target == "device" and row is not None
+                                                and row.name in ("qlinear", "qconv2d")) else None
+        for slot in slots:
+            eligible = (operation is not None and step.inputs.count(slot) == 1
+                        and adapter.slots[slot] is operation.rhs_codes)
+            consumers[slot].append(operation if eligible else None)
+    packed = set()
+    for slot, uses in consumers.items():
+        if slot in adapter.returns or None in uses:
+            continue
+        planned = ImageTiles(selection, building=False)
+        try:
+            for operation in uses:
+                _linear_phase(planned, adapter, operation, "packed_weight_probe")
+            for key in planned:
+                selection.resident_weights(key)
+        except (ValueError, subprocess.CalledProcessError):
+            continue
+        packed.add(slot)
+    return packed
 
 
 def _host_phase(directory, entry, reads, writes, ops, profile, members):
@@ -1520,14 +1603,25 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     if selection is None:
         raise ValueError("application placement requires an image selection target")
     tiles = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
-    _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
+    if not onchip:
+        tiles.packed_weights = _packed_parameters(mixed, selection)
+    try:
+        _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
+    except DeviceWindowOverflow:
+        if not tiles.packed_weights:
+            raise
+        # Panel padding and resident image variants must fit the existing window.
+        dense = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
+        with TemporaryDirectory(prefix="atlas-dense-parameters-") as directory:
+            _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=dense, host_root=Path(directory))
 
 
-def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False):
+def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False, host_root=None):
     adapter, manifest = mixed.adapter, mixed.manifest
     layouts = getattr(adapter, "layouts", {})
     selection = tiles.selection
     geometry = selection.geometry
+    host_root = out.parent if host_root is None else host_root
     inputs = (*adapter.inputs, *adapter.constants)
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
@@ -1597,10 +1691,12 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         elif step.target == "device" and row is not None and row.cast:
             op, = ops
             match = vpu_match(op)
-            if match is None or match[0] != row or reads != list(op.inputs) or writes != list(op.results):
+            if (match is None or match[0] != row or reads != list(op.inputs)
+                    or writes not in ([], list(op.results))):
                 raise ValueError("authored cast differs from the placed typed source")
+            # A fused consumer may leave the placed cast without a live result.
             source, launches, (load_bytes, store_bytes) = _cast_phase(
-                tiles, row, op.results[0].type.get_shape(), entry)
+                tiles, row, op.results[0].type.get_shape(), entry, discard=not writes)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=load_bytes + store_bytes,
@@ -1692,12 +1788,17 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                 raise ValueError("authored contraction differs from placed operand order")
             if row is None or row.placement != "device":
                 raise ValueError("the Atlas device phase requires one typed contraction")
-            source, launches = _DEVICE_BUILDERS[row.name](tiles, adapter, ops[0], entry)
+            parameter = step.inputs[2] if row.name in ("qlinear", "qconv2d") else None
+            if parameter in tiles.packed_weights:
+                source, launches = _linear_phase(tiles, adapter, ops[0], entry, packed=True)
+                calls[index]["weight_parameter"] = parameter
+            else:
+                source, launches = _DEVICE_BUILDERS[row.name](tiles, adapter, ops[0], entry)
             sources.append(source)
             calls[index]["launches_per_invocation"] = len(launches)
             entries.append((entry, None))
         else:
-            phase, params, temporary_bytes = _host_phase(out.parent / f"host-{index}", entry, reads, writes,
+            phase, params, temporary_bytes = _host_phase(host_root / f"host-{index}", entry, reads, writes,
                                                           ops, HostProfile.load(runtime.parent), members)
             phases.append(phase)
             entries.append((entry, params))
