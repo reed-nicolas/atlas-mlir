@@ -15,6 +15,8 @@ def gather_sites(graph, proved, *, live=False):
     from torch import Tensor
     from torch.fx import Node
 
+    from .reference_eval.evaluator import _dtype
+
     sites = {}
     for node in graph.nodes:
         target = str(node.target)
@@ -30,7 +32,6 @@ def gather_sites(graph, proved, *, live=False):
         if (not isinstance(data, Tensor) or not isinstance(result, Tensor) or data.dtype != result.dtype
                 or data.device.type != "cpu" or not data.is_contiguous() or not result.is_contiguous()):
             continue
-        from .reference_eval.evaluator import _dtype
         try:
             dtype = _dtype(data.dtype)
             record = dict(target=target, source=source.name, indices=[item.name for item in indices], dtype=dtype)

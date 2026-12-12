@@ -5,6 +5,9 @@ from math import prod
 
 import numpy as np
 
+from .constant_rows import written_storage
+from .evaluator import _arity, _dtype, _references, _resolve, _sites, _tensor
+
 
 TARGETS = frozenset({"aten.index.Tensor", "aten.embedding.default"})
 ELEMENT_BYTES = {"bool": 1, "u8": 1, "i32": 4, "i64": 8, "f32": 4}
@@ -82,8 +85,6 @@ def gather_map(target, input_shape, dtype, indices, result_shape):
 
 
 def check_gather_call(target, args, kwargs):
-    from .evaluator import _arity, _tensor
-
     _arity(args, kwargs, 2)
     source, index = args
     indices = [index] if target == "aten.embedding.default" else index
@@ -93,9 +94,6 @@ def check_gather_call(target, args, kwargs):
 
 
 def authenticate_gather_rows(nodes, claims, constants):
-    from .constant_rows import written_storage
-    from .evaluator import _arity, _dtype, _references, _resolve, _sites, _tensor
-
     if not claims:
         return
     written = written_storage(nodes)
@@ -135,8 +133,6 @@ def authenticate_gather_rows(nodes, claims, constants):
 
 def authenticate_live_gathers(nodes, claims):
     """Bind the table and index edges to the original export without reading their values."""
-    from .evaluator import _arity, _dtype, _references, _sites
-
     metadata = {result["id"]: result for node in nodes for result in node.get("results", ())}
     checked = set()
     for node in nodes:
