@@ -256,7 +256,7 @@ def _compile_source(snapshot, source, plan, *, target_source, destination, limit
     except (ValueError, KeyError, IndexError) as error:
         raise NativeCompilationError('resource_limit', 'quantized loop instruction bound is unproved: '+str(error)) from error
     if not bound['admitted']:
-        raise NativeCompilationError('resource_limit', 'quantized loop worst-case instruction bound exceeds 1000000: '+str(bound['instruction_bound']))
+        raise NativeCompilationError('resource_limit', 'quantized loop worst-case instruction bound exceeds '+str(bound['max_instructions'])+': '+str(bound['instruction_bound']))
     bound['scalar_fallback_tile_budget'] = fallback_tiles(plan)
     bound['restoration_admission'] = layout['restoration_admission']
     def encoded(value):

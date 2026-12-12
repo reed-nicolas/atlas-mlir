@@ -12,7 +12,7 @@ from math import prod
 import re
 
 
-from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT as MAX_INSTRUCTIONS
+from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT as MAX_INSTRUCTIONS
 # Full scalar admission remains available for small images. Larger images have
 # an explicit zero fallback budget and report a domain/resource refusal instead.
 MAX_SCALAR_TILES = 2

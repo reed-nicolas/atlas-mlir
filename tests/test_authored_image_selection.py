@@ -2,6 +2,8 @@
 
 import json
 import os
+from pathlib import Path
+import re
 
 import pytest
 import torch
@@ -14,7 +16,7 @@ from xdsl.dialects.func import ReturnOp
 
 from atlas_mlir.deploy_session import SessionStages
 from atlas_mlir.toolchain import bin_dir, data_root
-from atlas_mlir_native import authored_application, device_image
+from atlas_mlir_native import authored_application, device_image, limits
 from atlas_mlir_native.authored_application import publish_application
 from atlas_mlir_native.authored_capture import _permutation_sites, _repeat_reshape_sites, _staged_source_sites, _vpu_literals
 from atlas_mlir_native.authored_images import ImageSelection
@@ -236,6 +238,7 @@ def test_onchip_window_preserves_host_pack(tmp_path):
     published = json.loads((out / "deployment.json").read_text())
     assert len(published["provider"]["images"]) == 1
     assert published["window_required_bytes"] + published["window_image_reserve_bytes"] <= published["window"]["bytes"]
+    assert published["max_polls"] == limits.host_poll_budget(max(selection.bounds.values())) == limits.LEGACY_MAX_POLLS
 
 
 @pytest.mark.parametrize("limit, image_count", [(None, 2), (37, 1)])
@@ -273,6 +276,7 @@ def test_f2_refusal_precedes_placement(tmp_path, monkeypatch, limit, image_count
     assert len(published["provider"]["images"]) == image_count
 
 
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_refused_cast_tail_preserves_host_route(tmp_path, monkeypatch):
     class CastAndRelu(torch.nn.Module):
         def forward(self, x, y):
@@ -362,6 +366,7 @@ def test_standalone_repeat_charges_resident_dispatch(tmp_path, monkeypatch):
         assert bound["instruction_bound"] == 5978
         assert bound["launch_instruction_bound"] == 5980
         assert bound["admitted"] is admitted
+        assert (5980 in selection.bounds.values()) is admitted
 
 
 @pytest.mark.parametrize("family", ["repeat_reshape", "permutation"])
@@ -410,3 +415,27 @@ def test_onchip_layout_overflow_retries_on_host(tmp_path, monkeypatch, family):
     command, = (cmd for cmd in adapter.commands if adapter.nodes[cmd["key"]] is op)
     assert command["target"] == "host"
     assert tuple(adapter.slots[key] for key in command["reads"]) == tuple(op.operands)
+
+
+def test_host_poll_budget_outlasts_every_proved_launch():
+    for bound in (1, 9, 10, 999_999, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT,
+                  limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT + 2):
+        polls = limits.host_poll_budget(bound)
+        assert polls >= limits.LEGACY_MAX_POLLS
+        assert polls * limits.MIN_CYCLES_PER_POLL >= bound * limits.MAX_CYCLES_PER_INSTRUCTION
+        if bound > limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT:
+            assert (polls - 1) * limits.MIN_CYCLES_PER_POLL < bound * limits.MAX_CYCLES_PER_INSTRUCTION
+        else:
+            assert polls == limits.LEGACY_MAX_POLLS
+    assert limits.host_poll_budget(1) == 10_000_000
+    assert limits.host_poll_budget(limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT + 1) == 10_000_010
+    for bad in (0, -1, 1.0, None, True):
+        with pytest.raises(ValueError):
+            limits.host_poll_budget(bad)
+
+
+def test_instruction_cap_is_spelled_only_in_limits():
+    literal = re.compile(r"(?<![\w.])1_?000_?000(?![\w])")
+    root = Path(limits.__file__).parent
+    assert [path.name for path in sorted(root.glob("*.py"))
+            if path.name != "limits.py" and literal.search(path.read_text())] == []

@@ -178,7 +178,8 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     np.testing.assert_array_equal(result, expected)
 
 
-def test_streamed_score_images_stay_within_the_proved_bounds():
+@pytest.mark.parametrize("instruction_cap, admitted", [("frozen", 35), ("default", 141)], indirect=["instruction_cap"])
+def test_streamed_score_images_stay_within_the_proved_bounds(instruction_cap, admitted):
     from merlin.contracts import load_design
 
     from atlas_mlir.toolchain import bin_dir
@@ -197,5 +198,5 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     assert [port["address"] for port in inputs] == [base + 1024 * i for i in range(13)]
     assert [port["address"] for port in outputs] == [base + 12 * 1024 + 64 + 2048 * i for i in range(3)]
     assert sides["loads"] == [dict(slot=0, address=base + 12 * 1024)]
-    assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 35))
-    assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 36))
+    assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, admitted))
+    assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, admitted + 1))

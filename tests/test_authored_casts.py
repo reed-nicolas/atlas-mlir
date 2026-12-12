@@ -58,8 +58,10 @@ def test_authored_cast_uses_the_shared_source_claim_check(name, target):
 
 @pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),
                     reason="requires pinned Penguin and Atlas tools")
-@pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 26_112), ("bf16_to_f32", 43_520)))
-def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
+@pytest.mark.parametrize(("name", "cap", "instruction_cap"), (
+    ("f32_to_bf16", 26_112, "frozen"), ("f32_to_bf16", 43_520, "default"),
+    ("bf16_to_f32", 43_520, "frozen"), ("bf16_to_f32", 43_520, "default")), indirect=["instruction_cap"])
+def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap, instruction_cap):
     from atlas_mlir.deploy_authored import deployment_design
     from atlas_mlir.exactness.penguin_model import penguin_identity, run_at
     from atlas_mlir.toolchain import bin_dir

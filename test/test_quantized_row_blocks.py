@@ -76,6 +76,20 @@ class QuantizedRowBlocksTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rows.schedule_for_rows(source, 64, row_partition=(64, 4, 1))
 
+    def test_saved_schedule_replays_against_its_recorded_instruction_limit(self):
+        from atlas_mlir_native import limits
+        source = source_request(70, 3, 32, ())
+        live = rows.schedule_for_rows(source, 64, row_partition=(64, 4, 2))
+        self.assertEqual(live.record()['functional_instruction_limit'], limits.functional_instruction_limit())
+        saved = rows.schedule_for_rows(source, 64, row_partition=(64, 4, 2),
+                                       instruction_limit=limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+        self.assertEqual(saved.instruction_limit, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+        self.assertEqual(saved.record(), dict(live.record(),
+                         functional_instruction_limit=limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT))
+        for bad in (0, -1, 1.0, True):
+            with self.assertRaises(ValueError):
+                rows.schedule_for_rows(source, 64, instruction_limit=bad)
+
     def test_only_explicit_one_row_refusal_allows_NoFittingRowBlock(self):
         source = source_request(35, 3, 32, ())
         seen = []

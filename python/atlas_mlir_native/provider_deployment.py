@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from merlin.compiler.semantic.target_binding import NativeCompilationError
+from .limits import functional_instruction_limit, host_poll_budget
 from .soc import HOST_STACK_BYTES, SOC, carrier_clock
 
 
@@ -44,6 +45,21 @@ def _check_dma_ring(programs, refuse):
         lines = (result.stdout + result.stderr).splitlines()
         refuse("DMA ring order check failed: " + "; ".join(lines[:3] or [f"exit {result.returncode}"]),
                "unqualified_target")
+
+
+def _wait_bound(root, program_paths):
+    """The largest launch bound the host waits for: the cap, or a larger saved region proof."""
+    bounds = [functional_instruction_limit()]
+    for relative in {path for paths in program_paths for path in paths}:
+        proof_path = root / relative / "restoration-instruction-bound.json"
+        if proof_path.is_file():
+            proof = json.loads(proof_path.read_bytes())
+            bound = proof.get("instruction_bound")
+            if type(bound) is not int or bound <= 0:
+                raise NativeCompilationError("unsupported_semantics",
+                                             "deployment: saved region instruction bound is not a positive integer")
+            bounds.append(bound)
+    return max(bounds)
 
 
 def deployment_requirements(regions, native_root, *, soc=None):
@@ -413,7 +429,7 @@ def deployment_requirements(regions, native_root, *, soc=None):
                 host_map=dict(imem_address=imem.base, imem_bytes=imem.capacity_bytes,
                               csr_address=soc.resource("atlas.csr").address),
                 imem_address_convention="host_map.imem_address + image.imem_offset_bytes",
-                max_polls=10000000,
+                max_polls=host_poll_budget(_wait_bound(root, program_paths)),
                 transport_timeout_seconds=60, transport_clock_hz_bound=1_000_000_000,
                 runtime=dict(host_type="atlas_host", io_type="atlas_tile_memory_io",
                              start="atlas_host_start", wait="atlas_host_wait",

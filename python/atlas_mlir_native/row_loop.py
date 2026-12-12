@@ -29,7 +29,7 @@ from .binding import (
 )
 from .resident_graph import is_staged_bf16, staged_memory_plan
 from .row_softmax import prepare_row_softmax
-from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
+from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
 from .work_budget import CountedWorkExhausted
 
 ROW_LOOP_COLUMN_TILES_PER_LAUNCH = 512
@@ -50,7 +50,7 @@ class RowLoopPlan:
     output_bytes: int
     scratch_bytes: int
     io_memory_base: int = DRAM_BASE
-    dispatch_instruction_budget: int = DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
+    dispatch_instruction_budget: int = FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT
     static_output_exponent: int | None = None
 
     @property
@@ -65,7 +65,7 @@ class RowLoopPlan:
         # the same checked image in every synchronous invocation.
         if self.tiling.source.nodes[-1].op == "rmsnorm":
             return self.groups
-        multiplier = max(1, self.dispatch_instruction_budget // DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT)
+        multiplier = max(1, self.dispatch_instruction_budget // FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
         tiles = ROW_LOOP_COLUMN_TILES_PER_LAUNCH * multiplier
         limit = max(1, tiles // self.tiling.column_tiles)
         return next(count for count in range(min(self.groups, limit), 0, -1)
@@ -76,7 +76,7 @@ class RowLoopPlan:
         return self.groups // self.groups_per_launch
 
     def execution_record(self):
-        version = 1 if self.dispatch_instruction_budget == DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT else 2
+        version = 1 if self.dispatch_instruction_budget == FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT else 2
         result = {**self.record(), "schema": f"atlas.row_loop_execution_plan.v{version}",
                   "launches_per_invocation": self.launches}
         if self.launches > 1:
@@ -113,7 +113,7 @@ class RowLoopPlan:
     def record(self):
         from .row_output_quantize import record
 
-        explicit = self.dispatch_instruction_budget != DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
+        explicit = self.dispatch_instruction_budget != FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT
         return {
             "schema": "atlas.row_loop_plan.v2" if explicit else "atlas.row_loop_plan.v1",
             **({"dispatch_instruction_budget": self.dispatch_instruction_budget} if explicit else {}),
@@ -373,7 +373,7 @@ def verify_row_loop(source, compiled, *, target_source, io_memory_base=None, sta
     # Historical artifacts used the fixed legacy envelope even if their
     # execution proof selected a larger budget. Preserve that source replay.
     plan = prepare_plan(source, io_memory_base=io_memory_base,
-        instruction_budget=execution.get("dispatch_instruction_budget", DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT),
+        instruction_budget=execution.get("dispatch_instruction_budget", FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT),
         static_output_exponent=static_output_exponent)
     body = plan.tiling.regions[0].request
     body_manifest = json.loads((compiled / "body/manifest.json").read_text())

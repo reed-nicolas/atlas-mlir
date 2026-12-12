@@ -242,6 +242,8 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
         images, output / "execution", memory_base=device["address"], memory_bytes=staging_bytes, image_plans=plans,
         dma_memory=memory, deployment=deployment,
         max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
+        # Checked per launch: a launch the host would stop waiting for fails here, at 10 cycles per poll.
+        max_cycles=10 * deployment["max_polls"],
         **initial_loads,
         **(dict(resident_images=residency) if residency else {}))
     library.model_bind.argtypes = [type(callback) for callback in runtime.callbacks]
@@ -293,6 +295,8 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
         elapsed_seconds=time.monotonic()-started, launch_count=len(execution["launches"]),
         total_instructions=execution["total_instructions"], dma=dma,
         reference_model=REFERENCE_MODEL, total_cycles=execution.get("total_cycles"),
+        max_polls=deployment["max_polls"], max_launch_cycles=execution.get("max_launch_cycles"),
+        max_launch_cycles_per_instruction=execution.get("max_launch_cycles_per_instruction"),
         host_counters=counters,
         runtime_path="execution/runtime.json", runtime_sha256=digest((output / "execution/runtime.json").read_bytes()),
         public_buffers_hashed_at_published_addresses=True, immutable_buffers_unchanged=True)

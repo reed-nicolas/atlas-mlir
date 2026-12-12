@@ -515,6 +515,10 @@ class PenguinFunctionalRuntime:
             dma_bounds=self.dma_record(), register_seed=penguin_model.REGISTER_SEED,
             total_instructions=sum(item["instructions"] for item in self.launches),
             total_cycles=sum(item["cycles"] for item in self.launches),
+            max_cycles_per_launch=self.max_cycles,
+            max_launch_cycles=max((item["cycles"] for item in self.launches), default=0),
+            max_launch_cycles_per_instruction=max((item["cycles"] / item["instructions"] for item in self.launches
+                                                   if item["instructions"]), default=0),
             image_plan_sha256={digest: sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                                for digest, plan in self.image_plans.items()})
         if self.residency is not None:

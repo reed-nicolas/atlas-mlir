@@ -18,6 +18,8 @@ def prepare_c_package(source, compiled, name, *, target_source):
 
     compiled=Path(compiled)
     schedule,manifest=verify_publication(source,compiled,target_source=target_source)
+    # Children replay against the per-launch cap the publication recorded, not the invocation's.
+    limit=schedule.instruction_limit
     leaves=[];bounds=[]
     for index,(body,row) in enumerate(zip(schedule.bodies,manifest['segments'],strict=True)):
         child_name=name+f'_body_{index:03d}'
@@ -29,7 +31,7 @@ def prepare_c_package(source, compiled, name, *, target_source):
         proof_path=compiled/row['path']/'restoration-instruction-bound.json'
         proof=json.loads(proof_path.read_text())
         if (proof.get('admitted') is not True or type(proof.get('instruction_bound')) is not int
-                or not 0<proof['instruction_bound']<=1000000):
+                or not 0<proof['instruction_bound']<=limit):
             raise ValueError('row-block child lacks an admitted default instruction bound')
         bounds.append(dict(index=index,path=row['path'],binary_sha256=row['binary_sha256'],
             instruction_bound=proof['instruction_bound'],bound_sha256=sha256(proof_path.read_bytes()).hexdigest()))
@@ -105,7 +107,7 @@ def prepare_c_package(source, compiled, name, *, target_source):
     record=dict(kind='already_quantized',schema='atlas.quantized_row_blocks_c_package.v1',
         execution_route='checked_counted_row_blocks',restoration_placement='device',
         launches_per_invocation=len(schedule.launches),device_launch_schedule=launch_schedule,
-        total_counted_launches=len(schedule.launches),instruction_limit_per_launch=1000000,
+        total_counted_launches=len(schedule.launches),instruction_limit_per_launch=limit,
         counted_child_instruction_bounds=bounds,max_child_instruction_bound=max(row['instruction_bound'] for row in bounds),
         native_program_paths=[row['path'] for row in manifest['segments']],
         workspace_bytes=workspace_bytes,source_workspace_bytes=1,

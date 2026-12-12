@@ -15,6 +15,7 @@ from merlin.compiler.semantic.target_binding import NativeCompilationError, veri
 
 from .already_quantized import QuantizedPlan, prepare_source
 from .binding import AtlasNativeBinding, TILE_BYTES, dram_slots
+from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
 from .quantized_loop_sizing import size_counted, selected_route
 
 
@@ -48,6 +49,12 @@ class RowBlockSchedule:
     launches: tuple[dict, ...]
     io_memory_bytes: int
     profile_sha256: str
+    # The per-launch cap the schedule's children were proved under; a saved publication replays against its own.
+    instruction_limit: int | None = None
+
+    def __post_init__(self):
+        if self.instruction_limit is None:
+            object.__setattr__(self, 'instruction_limit', functional_instruction_limit())
 
     def record(self):
         return dict(schema='atlas.quantized_row_block_schedule.v1',
@@ -55,7 +62,7 @@ class RowBlockSchedule:
             input_node_ids=list(self.plan.input_ids), output_node_ids=list(self.source.outputs),
             shape=[self.plan.m, self.plan.n, self.plan.k], batch_shape=list(self.plan.batch_shape),
             block_rows=self.block_rows, row_partition=list(self.row_partition), io_memory_bytes=self.io_memory_bytes,
-            profile_sha256=self.profile_sha256, functional_instruction_limit=1000000,
+            profile_sha256=self.profile_sha256, functional_instruction_limit=self.instruction_limit,
             bodies=[dict(index=i, path=f'segments/body_{i:03d}', request_digest=body.digest(),
                          shape=list(body.node(self.plan.output_id).type.shape))
                     for i, body in enumerate(self.bodies)],
@@ -118,8 +125,10 @@ def _child(plan, batch, first, rows):
     return child, slices
 
 
-def schedule_for_rows(source, block_rows, *, row_partition=None):
+def schedule_for_rows(source, block_rows, *, row_partition=None, instruction_limit=None):
     """Rebuild a recorded partition for export, without compiler invocations."""
+    if instruction_limit is not None and (type(instruction_limit) is not int or instruction_limit <= 0):
+        raise ValueError('row-block instruction limit must be a positive integer')
     plan = prepare_source(source)
     if plan.epilogue_precision is not None:
         raise NativeCompilationError('unsupported_semantics',
@@ -153,7 +162,8 @@ def schedule_for_rows(source, block_rows, *, row_partition=None):
                 output_bytes=rows * plan.n * width))
             first += rows
     return RowBlockSchedule(source, plan, block_rows, row_partition, tuple(bodies), tuple(launches),
-                            dram_slots() * TILE_BYTES, AtlasNativeBinding.profile().digest())
+                            dram_slots() * TILE_BYTES, AtlasNativeBinding.profile().digest(),
+                            functional_instruction_limit() if instruction_limit is None else instruction_limit)
 
 
 def _counted(sizing):
@@ -265,7 +275,8 @@ def verify_publication(source, compiled, *, target_source):
             or any((root / name).is_symlink() for name in expected)):
         raise ValueError('row-block publication inventory differs')
     record = json.loads((root / 'row-block-schedule.json').read_text())
-    schedule = schedule_for_rows(source, record['block_rows'], row_partition=record['row_partition'])
+    schedule = schedule_for_rows(source, record['block_rows'], row_partition=record['row_partition'],
+        instruction_limit=record.get('functional_instruction_limit', FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT))
     if (record != schedule.record()
             or json.loads((root / 'source-request.json').read_text()) != source.record()
             or json.loads((root / 'already-quantized-plan.json').read_text()) != schedule.plan.record()):
