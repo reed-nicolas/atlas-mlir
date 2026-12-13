@@ -48,9 +48,10 @@ The caller reads the logical result only after every slice returns zero.
 Aligned rows use counted row DMA. Four-byte rows use an aligned beat and a
 scalar extract, or a VMEM lookup when the complete table fits in a 2 KiB slot.
 The latter groups output rows into aligned DMA stores. Placement caps
-row-wise DMA at 64 indices and cached lookups at 131,072 indices, with at
-most 8,192 per launch. The shared image gate proves the actual trip counts,
-transfer bounds and instruction budget for each published slice.
+row-wise DMA at 64 indices and cached lookups at 131,072 indices. A cached
+lookup halves its slice until the shared image gate proves it. The gate proves
+the actual trip counts, transfer bounds and instruction budget for each
+published slice.
 
 ## Numerics
 
@@ -84,7 +85,7 @@ In DDR, consecutive 32-column slices of one contraction also share a launch. A c
 
 These DDR images may exceed what the boundary window admits: row batches and QK or PV runs longer than the window bound, whole reductions, column streams, and cast slices. Each is layout optional. When the linked layout of workspace, public buffers, parameters, and instruction images overflows DDR, publication refuses the placed layout-optional image with the largest staging footprint and plans the application again through the image gate. Refusals from every planner share one set, and each planner reads only its own key type. A column stream then halves its width, and the other planners skip the refused image and settle on a smaller count. A cast uses its streamed slices only when every one of them, tail included, passes the image gate and no layout refusal names it; otherwise it halves the streamed frame and tries again, and it keeps its windowed slices once the frame reaches the window envelope or no longer saves a launch. This repeats until the layout fits or only the windowed schedule remains. Allocations are checked against the window before parameter rebinding, and the layout including images is checked after it.
 
-Pointwise VPU images and staged row reductions also stream beyond the indexed tile windows in DDR. The planner first proves the existing indexed schedule, then grows a counted DMA loop through private staging until the shared image gate refuses it or the whole call fits. Each iteration runs the same pointwise sequence or complete staged row reduction, including its masks and rounding boundaries. On chip the indexed schedule stays; a refused stream keeps the last proved schedule. Each stream is layout optional in the same linked-DDR retry: a refused stream halves its bound like a column stream, down to the indexed schedule. A streamed staged reduction reloads its masks in every group, and its published DMA bytes count them that way.
+Pointwise VPU images, FP32 pointwise rows, and staged row reductions also stream beyond the indexed tile windows in DDR. The planner first proves the existing indexed schedule, then grows a counted DMA loop through private staging until the shared image gate refuses it or the whole call fits, then evens the count over the same number of launches when the gate admits that. Each iteration runs the same pointwise sequence or complete staged row reduction, including its masks and rounding boundaries. On chip the indexed schedule stays; a refused stream keeps the last proved schedule. Each stream is layout optional in the same linked-DDR retry: a refused stream halves its bound like a column stream, down to the indexed schedule. A streamed staged reduction reloads its masks in every group, and its published DMA bytes count them that way.
 
 When no larger count cuts launches, the planner also proves the stream at the indexed count of two or more tiles or groups and keeps it when its image is smaller; a staged stream must also move no more DMA bytes, so masked reductions of several groups keep the indexed image. The stream is layout optional in the same retry, and a refusal keeps the indexed image. Because smaller images can let a linked layout fit, a plan that keeps any such stream is checked against the indexed plan: publication sizes the layout once more without same-count streams, and if that search refuses different images, it publishes again from the indexed plan's refusals; if the indexed plan does not fit, publication reports its overflow. Launches and DMA bytes then equal the indexed plan's, and only image words change.
 

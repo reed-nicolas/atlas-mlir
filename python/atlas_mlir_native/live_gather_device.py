@@ -1,12 +1,12 @@
 """Counted gathers with an INT64 preflight and private DMA results."""
 
 from math import gcd
+from subprocess import CalledProcessError
 
 from .float_virtual import Builder, S
 from .vpu_image import compile_virtual
 
 _INDEX_WORDS_PER_TILE = 2048 // 8
-_CACHED_INDICES_PER_LAUNCH = 8192
 
 
 def virtual_gather(plan, table, indices, result, status, count):
@@ -110,23 +110,32 @@ def live_gather_phase(tiles, plan, entry, *, parameter=None):
     result_base = index_base + plan.count * 8
     result_bytes = plan.count * plan.row_bytes
     status = result_base + result_bytes
-    batch = _CACHED_INDICES_PER_LAUNCH if plan.cached else plan.count
     commands, launches = [], []
     row_load_bytes = plan.table_bytes if plan.cached else plan.count * max(32, plan.row_bytes)
 
-    for first in range(0, plan.count, batch):
-        count = min(batch, plan.count - first)
+    def candidate(first, count):
         indices = index_base + first * 8
         result = result_base + first * plan.row_bytes
 
-        def build(work, table=table, indices=indices, result=result, count=count):
+        def build(work, table=table):
             ports = ([dict(address=table, bytes=plan.table_bytes), dict(address=indices, bytes=count * 8)],
                      (dict(address=result, bytes=count * plan.row_bytes), dict(address=status, bytes=32)))
             virtual = virtual_gather(plan, table, indices, result, status, count)
             image, _, _ = compile_virtual(virtual, selection.design, selection.geometry, selection.binaries, work)
             return image, ports, True, None, work
 
-        index, _, _, _, _ = tiles.image(("live_gather", plan, first, count), build, parameter=parameter)
+        return ("live_gather", plan, first, count), build
+
+    batch = plan.count
+    while plan.cached and batch > 8:
+        try:
+            selection._prove(*candidate(0, batch))
+            break
+        except (ValueError, CalledProcessError):
+            batch = -(-batch // 16) * 8
+
+    for first in range(0, plan.count, batch):
+        index, _, _, _, _ = tiles.image(*candidate(first, min(batch, plan.count - first)), parameter=parameter)
         launches.append(index)
         commands.append(f"""
   status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));

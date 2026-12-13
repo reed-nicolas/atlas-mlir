@@ -1495,7 +1495,7 @@ def test_same_count_streams_keep_the_indexed_layout_refusals(tmp_path, monkeypat
 
 @pytest.mark.parametrize("onchip, cap, refused, prefer, expected", [
     (True, 20, (), True, None), (False, 20, (), False, 20), (False, 4, (), False, None), (False, 4, (), True, 4),
-    (False, 40, (32,), False, 16), (False, 40, (9,), False, None), (False, 40, (9,), True, 4),
+    (False, 40, (32,), False, 14), (False, 40, (9,), False, None), (False, 40, (9,), True, 4),
     (False, 40, (7,), True, None)])
 def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap, refused, prefer, expected):
     from types import SimpleNamespace
