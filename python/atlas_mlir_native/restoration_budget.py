@@ -493,3 +493,84 @@ def instruction_bound(source, machine, program, *, max_instructions=None,
                 loops=[dict(header=header, trip_count=loop_trips[header], **final_proofs[header], blocks=sorted(members))
                        for header, members in sorted(loops.items())],
                 blocks=blocks)
+
+
+_SCALAR_WRITERS = frozenset({'atlas.alu_imm', 'atlas.alu_reg', 'atlas.csr', 'atlas.jump', 'atlas.scalar_load',
+                             'atlas.upper'})
+_OTHER_OPERATIONS = frozenset({'atlas.branch', 'atlas.delay', 'atlas.dma', 'atlas.dma_config', 'atlas.dma_wait',
+                               'atlas.fence', 'atlas.mxu_matmul', 'atlas.mxu_pop', 'atlas.mxu_push',
+                               'atlas.scalar_store', 'atlas.trap', 'atlas.vli', 'atlas.vload', 'atlas.vpu_binary',
+                               'atlas.vpu_pack', 'atlas.vpu_reduce', 'atlas.vpu_unary', 'atlas.vstore',
+                               'atlas.xlu_transpose'})
+
+
+def dma_byte_bound(program, blocks):
+    """Bound the DMA bytes of one launch, or return None when an operation, control word, or transfer size is not
+    proved, so that publication refuses the image.
+
+    Constant propagation over the emitted words, delay slots included, must give each DMA size register one value
+    on every path from the entry; each transfer is charged that size at its block's proved maximum visits, so
+    data-dependent paths count whether or not an input takes them.
+    """
+    words = program['instructions']
+    visits = {row['block']: row['maximum_visits'] for row in blocks}
+
+    def successors(index):
+        word = words[index]
+        control = word['control']
+        if control['kind'] == 'trap':
+            return []
+        if control['kind'] in ('conditional_direct', 'jump_direct'):
+            return [control['delay_slot_word_index']]
+        if control['kind'] != 'sequential':
+            raise ValueError('DMA bound: unrecognized physical control')
+        if 'delay_slot_for_word_index' in word:
+            owner = words[word['delay_slot_for_word_index']]['control']
+            return [owner['target_word_index']] + ([owner['fallthrough_word_index']]
+                                                   if owner['kind'] == 'conditional_direct' else [])
+        return [index + 1]
+
+    def step(word, state):
+        fields, operation = word['fields'], word['operation']
+        if operation not in _SCALAR_WRITERS | _OTHER_OPERATIONS:
+            raise ValueError('DMA bound: unrecognized operation ' + operation)
+        if operation not in _SCALAR_WRITERS or fields['dst'] == 0:
+            return state
+        state = dict(state)
+        value = None
+        if operation == 'atlas.upper' and fields['kind'] == 'lui':
+            value = (fields['immediate'] << 12) & 0xffffffff
+        elif operation == 'atlas.alu_imm' and fields['kind'] == 'addi':
+            source = 0 if fields['src'] == 0 else state.get(fields['src'])
+            value = None if source is None else (source + fields['immediate']) & 0xffffffff
+        if value is None:
+            state.pop(fields['dst'], None)
+        else:
+            state[fields['dst']] = value
+        return state
+
+    entry = program['entry_word_index']
+    reaching, pending = {entry: {}}, [entry]
+    try:
+        while pending:
+            index = pending.pop()
+            after = step(words[index], reaching[index])
+            for target in successors(index):
+                if (type(target) is not int or not 0 <= target < len(words) or
+                        words[target].get('delay_slot_for_word_index', index) != index):
+                    raise ValueError('DMA bound: unrecognized physical target')
+                merged = after if target not in reaching else {
+                    register: value for register, value in reaching[target].items() if after.get(register) == value}
+                if target not in reaching or merged != reaching[target]:
+                    reaching[target] = merged
+                    pending.append(target)
+    except ValueError:
+        return None
+    total = 0
+    for index, word in enumerate(words):
+        if word['operation'] == 'atlas.dma':
+            size = reaching.get(index, {}).get(word['fields']['size'])
+            if not size:
+                return None
+            total += size * visits[word['fields']['atlas.virtual_cfg_block']]
+    return total

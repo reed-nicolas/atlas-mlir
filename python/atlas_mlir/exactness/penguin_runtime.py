@@ -9,7 +9,10 @@ back with --dump-dram or --dump-vmem and checked against the image's declared ou
 keep their DMA-initialized side tiles in program VMEM across launches.
 
 Each DMA transfer must stay inside the declared bus window and VMEM, with DDR loads also allowed in the resident
-arena. A violation fails the launch before its memory is taken back.
+arena. A violation fails the launch before its memory is taken back. Each launch also runs within the limits its
+image's plan publishes: the proved instruction bound, a simulation cycle budget equal to that image's own host wait in
+Atlas cycles, and the proved DMA bytes, which publication keeps within what the measured link moves in that budget. The
+deployment's max_polls, the wait of its largest image, is the host's separate hardware timeout and is not simulated.
 
 What penguin-perfmodel computes is what the gate checks.
 """
@@ -136,27 +139,47 @@ def resident_schedule(deployment):
     return dict(starts=schedule, imem_words=imem_words)
 
 
+def check_launch_limits(plan):
+    """Refuse a plan without valid proved launch limits; plans published before DMA bounds must be regenerated."""
+    if "launch_dma_byte_bound" not in plan:
+        raise AssertionError("execution plan predates proved DMA bounds; regenerate the bundle with the current "
+                             "compiler")
+    if any(type(plan.get(key)) is not int or plan[key] <= 0
+           for key in ("launch_instruction_bound", "launch_cycle_budget", "launch_dma_byte_budget")) or (
+            type(plan["launch_dma_byte_bound"]) is not int
+            or not 0 <= plan["launch_dma_byte_bound"] <= plan["launch_dma_byte_budget"]):
+        raise AssertionError("every compiled image must publish its proved launch limits")
+
+
+def plans_by_image(images, plans):
+    """Key each image's plan by its digest after checking it, refusing identical bytes published with plans whose JSON
+    differs, types included."""
+    table = {}
+    for raw, plan in zip(images, plans, strict=True):
+        check_launch_limits(plan)
+        digest = sha256(raw).hexdigest()
+        if json.dumps(table.setdefault(digest, plan), sort_keys=True) != json.dumps(plan, sort_keys=True):
+            raise AssertionError("identical image bytes publish conflicting plans")
+    return table
+
+
 class PenguinFunctionalRuntime:
     """The generated host's callback ABI, with every launch executed by penguin-perfmodel."""
 
     def __init__(self, atlas_root: Path, model_root: Path | None, images: list[bytes], output: Path,
-                 *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
+                 *, memory_bytes=262144, memory_base=None, image_plans=None,
                  trace_payloads=True, compact_dram_prefix=None, immutable_loads=(), capacity_base=None,
-                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None,
+                 capacity_bytes=None, resident_images=None, dma_memory=None, dma_limits=None,
                  deployment=None):
         from tools.check_program_decode import decode_binary
 
         if type(memory_bytes) is not int or memory_bytes <= 0:
             raise ValueError("memory_bytes must be a positive integer")
-        if type(max_instructions) is not int or max_instructions <= 0:
-            raise ValueError("max_instructions must be a positive integer")
         if type(trace_payloads) is not bool:
             raise ValueError("trace_payloads must be Boolean")
         self.model_root = Path(model_root) if model_root else penguin_model.penguin_root()
         self.identity = penguin_model.penguin_identity(self.model_root)
         self.binary = Path(self.identity["binary"])
-        # A bound always applies, so a body that loops cannot hang the gate: 100 cycles per budgeted instruction.
-        self.max_cycles = 100 * max_instructions if max_cycles is None else max_cycles
         self.inventory = json.loads((Path(atlas_root) / "docs/selected-variant-inventory.json").read_text())
         self.images = {sha256(raw).hexdigest(): (raw, decode_binary(self.inventory, raw)) for raw in images}
         for raw, decoded in self.images.values():
@@ -166,6 +189,8 @@ class PenguinFunctionalRuntime:
         self.image_plans = json.loads(json.dumps(image_plans or {}))
         if set(self.image_plans) != set(self.images):
             raise AssertionError("functional execution requires every compiled image's output footprint")
+        for plan in self.image_plans.values():
+            check_launch_limits(plan)
         self.output = Path(output)
         self.output.mkdir(parents=True, exist_ok=True)
         self.base = 0x90000000 if memory_base is None else memory_base
@@ -199,7 +224,6 @@ class PenguinFunctionalRuntime:
         self.packed_weight_ranges = sorted((parameters["address"] + row["offset"],
                                             parameters["address"] + row["offset"] + row["bytes"])
                                            for row in parameters.get("packed_weights", {}).values())
-        self.max_instructions = max_instructions
         self.resident_vmem = None
         self.live_sides = set()
         self.call_starts = set()
@@ -337,10 +361,10 @@ class PenguinFunctionalRuntime:
         raw = b"".join((imem[i] or 0).to_bytes(4, "little") for i in range(end))
         return raw, digest, entry
 
-    def _diagnose_resident_exit(self, raw, entry, memory):
+    def _diagnose_resident_exit(self, raw, entry, memory, max_cycles):
         """Name a resident start that left its body: the words between the entry sequence and the body are zero and
         halt as illegal, and a re-entry into words 0 and 1 shows in the trace (a short traced rerun)."""
-        run = penguin_model.run_program(raw, max_cycles=min(self.max_cycles, 100_000),
+        run = penguin_model.run_program(raw, max_cycles=min(max_cycles, 100_000),
                                         interlocked=True, trace=True, binary=self.binary,
                                         scratch=self.output, **memory)
         pcs = [int(pc) for pc in _PC.findall(run.trace or "")]
@@ -390,17 +414,20 @@ class PenguinFunctionalRuntime:
             _, offset = penguin_model.bus_target(_SIDE_FRAME_BASE, _SIDE_FRAME_BYTES)
             memory.setdefault("vmem", []).append((offset, self.resident_vmem))
             memory.setdefault("dump_vmem", []).append((offset, _SIDE_FRAME_BYTES))
-        run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=True,
+        limits = self.image_plans[digest]
+        run = penguin_model.run_program(raw, max_cycles=limits["launch_cycle_budget"], interlocked=True,
                                         trace=True, binary=self.binary, scratch=self.output, **memory)
         if not run.halted or run.halt not in ("ebreak", "ecall"):
             if entry is not None:
-                self._diagnose_resident_exit(raw, entry, memory)
+                self._diagnose_resident_exit(raw, entry, memory, limits["launch_cycle_budget"])
             raise AssertionError(f"generated image failed to halt normally: stop={run.stop} halt={run.halt} "
                                  f"error={run.error}")
-        if run.instructions > self.max_instructions:
-            raise AssertionError("launch exceeded the instruction budget")
+        if run.instructions > limits["launch_instruction_bound"]:
+            raise AssertionError("launch exceeded its proved instruction bound")
         listed = check_dma_evidence(run)
         self.check_dma(run.dma, active)
+        if sum(row["bytes"] for row in run.dma) > limits["launch_dma_byte_bound"]:
+            raise AssertionError("launch DMA exceeds its proved bound")
         if packed:
             cursor = weight
             for address, length in sorted((row["addr"], row["bytes"]) for row in run.dma
@@ -506,7 +533,8 @@ class PenguinFunctionalRuntime:
         record = dict(backend="penguin-perfmodel", numerics="rtl", model_revision=after["revision"],
             model_identity=after, interlocked=True,
             arithmetic="penguin-perfmodel rtl-numerics executing the published IMEM words",
-            timing="penguin-perfmodel cycles per launch (reported; not part of the exactness verdict)",
+            timing=("penguin-perfmodel cycles per launch; a launch that exceeds its image's simulation cycle budget "
+                    "fails, and the deployment-wide host poll budget is a separate hardware wait not simulated here"),
             errors=self.errors, launches=self.launches, transfers=self.transfers, trace_payloads=self.trace_payloads,
             compact_dram_prefix=self.compact_dram_prefix, host_memory_bytes=len(self.memory),
             memory_audit=("per-image active device prefix with hard model bounds" if self.compact_dram_prefix

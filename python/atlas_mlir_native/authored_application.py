@@ -31,7 +31,7 @@ from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
-from .limits import functional_instruction_limit, host_poll_budget
+from .limits import functional_instruction_limit, host_poll_budget, launch_limits
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
 from .mixed_authored import _literals, vpu_match, vpu_operand_maps
@@ -483,8 +483,11 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     tiles.bind_parameters(parameters["address"], offsets)
     _, images, ports, _, residency = zip(*tiles.values(), strict=True)
     reservations, image_rows, plans = [], [], []
-
-    for index, ((image_inputs, image_outputs), raw, sides) in enumerate(zip(ports, images, residency, strict=True)):
+    missing = set(tiles) - set(tiles.bounds)
+    if missing:
+        raise ValueError("placed image lacks a proved launch bound")
+    for index, (key, (image_inputs, image_outputs), raw, sides) in enumerate(zip(tiles, ports, images, residency,
+                                                                                strict=True)):
         image_outputs = (image_outputs,) if isinstance(image_outputs, dict) else image_outputs
         output_end = max(p["address"] + p["bytes"] for p in image_outputs)
         folder = f"tiles/{index}"
@@ -495,7 +498,8 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
                                upload_convention="counted_ensure_loaded"))
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in image_inputs],
                           input_payload_bytes=[p["bytes"] for p in image_inputs],
-                          output_addresses=[image_outputs[0]["address"]], output_bytes=output_end - image_outputs[0]["address"]))
+                          output_addresses=[image_outputs[0]["address"]], output_bytes=output_end - image_outputs[0]["address"],
+                          **launch_limits(tiles.bounds[key], tiles.dma_bounds.get(key))))
         if sides is not None:
             plans[-1]["resident_vmem"] = sides
         for port in image_inputs:
@@ -510,9 +514,6 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     imem_policy = _imem_policy(selection.design, image_rows, images, sequences, imem.capacity_bytes // 4)
     if imem_policy:
         provider["imem_residency"] = imem_policy
-    missing = set(tiles) - set(tiles.bounds)
-    if missing:
-        raise ValueError("placed image lacks a proved launch bound")
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
                       host_linker_abi="symbolic_reservations_v1", host_allocation=host, host_map=host_map,
                       inputs=inputs, outputs=outputs, hash_ranges=outputs, allocations=allocations,

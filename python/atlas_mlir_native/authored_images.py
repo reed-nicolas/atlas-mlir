@@ -29,6 +29,7 @@ class ImageSelection:
             self.memory = deployment_ddr({"target_memory": target_memory})[0]
         self._images = {}
         self.bounds = {}
+        self.dma_bounds = {}
         self._refusals = {}
         self._contractions = {}
         self.optional = {}
@@ -87,6 +88,7 @@ class ImageSelection:
                         self._contractions[key] = (lowered / "virtual.mlir").read_text()
                     proof = json.loads((lowered / "instruction_bound.json").read_text())
                     self.bounds[key] = proof["launch_instruction_bound"]
+                    self.dma_bounds[key] = proof["launch_dma_byte_bound"]
             except (ValueError, CalledProcessError) as error:
                 self._refusals[key] = str(error)
                 raise
@@ -141,6 +143,7 @@ class ImageTiles(dict):
         self.layout_streams = set()
         self.layout_refusals = set()
         self.bounds = {}
+        self.dma_bounds = {}
         self.same_count = True
         self.same_count_streams = set()
 
@@ -156,6 +159,7 @@ class ImageTiles(dict):
                 image = self.selection._images[key]
             self[placed_key] = (len(self), *image)
             self.bounds[placed_key] = self.selection.bounds[key]
+            self.dma_bounds[placed_key] = self.selection.dma_bounds[key]
             if parameter is not None:
                 self.parameter_images[placed_key] = (key, parameter, build)
         return self[placed_key]
@@ -165,6 +169,7 @@ class ImageTiles(dict):
         if placed not in self:
             self[placed] = (len(self), *self.selection.resident_weights(key))
             self.bounds[placed] = self.selection.bounds[placed]
+            self.dma_bounds[placed] = self.selection.dma_bounds[placed]
         return self[placed]
 
     def admits(self, key, build, *, layout_optional=False):
@@ -187,3 +192,4 @@ class ImageTiles(dict):
                 raise ValueError("binding a parameter changed the planned staging footprint")
             self[placed_key] = (index, *image)
             self.bounds[placed_key] = self.selection.bounds[(*key, address)]
+            self.dma_bounds[placed_key] = self.selection.dma_bounds[(*key, address)]

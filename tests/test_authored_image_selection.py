@@ -1,5 +1,6 @@
 """A refused lowered proof leaves the original authored graph runnable."""
 
+from fractions import Fraction
 from hashlib import sha256
 import json
 import os
@@ -213,7 +214,7 @@ def test_refused_image_preserves_original_route(tmp_path, monkeypatch, family):
         assert [row["type"]["dtype"] for row in published["outputs"][-2:]] == ["i8", "i32"]
 
 
-def test_onchip_window_preserves_host_pack(tmp_path):
+def test_onchip_window_preserves_host_pack(tmp_path, monkeypatch):
     class Probes(torch.nn.Module):
         def forward(self, x, y):
             return y.relu()
@@ -241,6 +242,10 @@ def test_onchip_window_preserves_host_pack(tmp_path):
     placed = {row["sha256"] for row in published["provider"]["images"]}
     bound, = (selection.bounds[key] for key, (image, *_) in selection._images.items() if sha256(image).hexdigest() in placed)
     assert published["max_polls"] == limits.host_poll_budget(bound) < limits.host_poll_budget(max(selection.bounds.values()))
+    monkeypatch.setattr(limits, "LINK_BYTES_PER_CYCLE", Fraction(0))
+    with pytest.raises(ValueError, match="DMA bound exceeds what the measured link moves"):
+        publish_application(MixedProgram(adapter, _describe(adapter), "test"), design, tmp_path / "refused", clock=1,
+                            binaries=binaries, runtime=data_root() / "runtime", onchip=True)
 
 
 @pytest.mark.parametrize("limit, image_count", [(None, 2), (37, 1)])
@@ -419,6 +424,21 @@ def test_onchip_layout_overflow_retries_on_host(tmp_path, monkeypatch, family):
     assert tuple(adapter.slots[key] for key in command["reads"]) == tuple(op.operands)
 
 
+def test_an_instruction_limit_setting_stays_within_the_retired_instruction_counter():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from atlas_mlir_native.options import current_codegen_options
+
+    ceiling = limits.RETIRED_INSTRUCTION_MAX
+    for setting, expected in ((ceiling + 1, ceiling), (1 << 40, ceiling), (500, 500)):
+        with codegen_options(replace(current_codegen_options(), execution_instruction_limit=setting)):
+            assert limits.functional_instruction_limit() == expected
+            for saved in (limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT, 128_000_000):
+                assert limits.functional_instruction_limit(SimpleNamespace(functional_instruction_limit=saved)) == min(
+                    saved, expected)
+
+
 def test_host_poll_budget_outlasts_every_proved_launch(tmp_path):
     for bound in (1, 13, 14, 999_999, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT,
                   limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT + 2):
@@ -426,21 +446,24 @@ def test_host_poll_budget_outlasts_every_proved_launch(tmp_path):
         cycles = limits.POLL_MARGIN * limits.CYCLES_PER_INSTRUCTION * bound
         assert polls * limits.CYCLES_PER_POLL >= cycles > (polls - 1) * limits.CYCLES_PER_POLL
     assert limits.host_poll_budget(1) == 77
-    assert limits.host_poll_budget(limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT) == 9_856_000_000
+    assert limits.host_poll_budget(limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT) == 330_712_481_715
     for bad in (0, -1, 1.0, None, True, limits.HOST_SIZE_MAX // 77 + 1):
         with pytest.raises(ValueError):
             limits.host_poll_budget(bad)
-    for polls, compiles in ((limits.host_poll_budget(80_361_999), True), (limits.HOST_SIZE_MAX, True),
-                            (limits.HOST_SIZE_MAX + 1, False)):
+    for polls, compiles, march, mabi in ((limits.host_poll_budget(80_361_999), True, "rv64imafd", "lp64d"),
+                                         (limits.HOST_SIZE_MAX, True, "rv64imafd", "lp64d"),
+                                         (limits.HOST_SIZE_MAX + 1, False, "rv64imafd", "lp64d"),
+                                         (limits.host_poll_budget(80_361_999), False, "rv32imac", "ilp32")):
         header, _ = authored_application._driver(dict(outputs=[], provider={}, max_polls=polls,
             host_map=dict(imem_address=0, csr_address=0, imem_bytes=4)), dict(address=0, bytes=0), [])
         lines = [line for line in header.splitlines() if "MAX_POLLS" in line]
         source = tmp_path / "polls.c"
         source.write_text("#include <stddef.h>\n#include <stdint.h>\n" + "\n".join(lines) +
                           "\nsize_t polls(void) { return MERLIN_DEPLOYMENT_MAX_POLLS; }\n")
-        built = subprocess.run(["riscv64-unknown-elf-gcc", "-march=rv64imafd", "-mabi=lp64d", "-std=c11",
+        built = subprocess.run(["riscv64-unknown-elf-gcc", f"-march={march}", f"-mabi={mabi}", "-std=c11",
                                 "-Werror", "-c", source, "-o", tmp_path / "polls.o"], capture_output=True)
         assert (built.returncode == 0) is compiles and polls > 0xFFFFFFFF
+        assert mabi != "ilp32" or b"host poll budget exceeds size_t" in built.stderr
 
 
 def test_provider_wait_covers_every_checked_placed_bound(tmp_path):

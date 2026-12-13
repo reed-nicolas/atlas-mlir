@@ -5,6 +5,7 @@ from atlas_mlir.deploy_authored import deployment_design
 from atlas_mlir.exactness.penguin_model import penguin_identity, run_program
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.authored_images import ImageSelection
+from atlas_mlir_native.limits import launch_limits
 from atlas_mlir_native.live_gather_device import live_gather_phase
 from atlas_mlir_native.reference_eval.gather_rows import live_gather
 
@@ -90,8 +91,9 @@ def test_invalid_index_in_last_slice_prevents_staging_and_dma(tmp_path):
             input_payload_bytes=[port["bytes"] for port in inputs],
             output_addresses=[result["address"]],
             output_bytes=status["address"] + status["bytes"] - result["address"],
+            **launch_limits(tiles.bounds[key], tiles.dma_bounds[key]),
         )
-        for image, (inputs, (result, status)) in zip(images, ports, strict=True)
+        for key, image, (inputs, (result, status)) in zip(tiles, images, ports, strict=True)
     }
     base = selection.geometry.input_base
     last_status = ports[-1][1][1]

@@ -139,7 +139,8 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     rt.active_bytes = {"image": WINDOW}
     rt.ranges = {"image": []}
     rt.memory = bytearray(WINDOW)
-    rt.max_cycles = rt.max_instructions = 100
+    rt.image_plans = {"image": dict(launch_instruction_bound=100, launch_cycle_budget=100,
+                                    launch_dma_byte_bound=WINDOW, launch_dma_byte_budget=WINDOW)}
     rt.binary = rt.output = None
     rt.compact_dram_prefix = False
     rt.resident_vmem = None

@@ -7,6 +7,7 @@ import pytest
 from xdsl.dialects import arith, builtin, math
 
 from atlas_mlir_native.authored_application import _native_object_flags, _tile_ports
+from atlas_mlir_native.limits import launch_limits
 from atlas_mlir_native.tile_abi import TileABI
 
 
@@ -221,6 +222,7 @@ def test_emitted_readout_edges_and_seed(tmp_path):
     from atlas_mlir.exactness.sources import bind
     from atlas_mlir_native.authored_application import _tile_source
     from atlas_mlir_native.authored_readout import check_exponents, check_result
+    from atlas_mlir_native.device_image import prove_instruction_budget
     from atlas_mlir_native.model_executor import _compile
     from tools.check_delay_floors import check_image
 
@@ -241,6 +243,9 @@ def test_emitted_readout_edges_and_seed(tmp_path):
         image = (folder / "compiled/program.bin").read_bytes()
         abi = json.loads((folder / "compiled/abi.json").read_text())
         assert not check_image(design, image)
+        prove_instruction_budget(folder / "compiled", bin_dir())
+        proof = json.loads((folder / "compiled/instruction_bound.json").read_text())
+        abi["limits"] = launch_limits(proof["launch_instruction_bound"], proof["launch_dma_byte_bound"])
         return image, abi
 
     def words(value):
@@ -253,7 +258,7 @@ def test_emitted_readout_edges_and_seed(tmp_path):
         plan = dict(input_addresses=[p["address"] for p in abi["inputs"]],
                     input_payload_bytes=[p["bytes"] for p in abi["inputs"]],
                     output_addresses=[output["address"]], output_bytes=output["bytes"],
-                    resident_vmem=abi["resident_vmem"])
+                    resident_vmem=abi["resident_vmem"], **abi["limits"])
         runtime = PenguinFunctionalRuntime(root, None, [image], tmp_path / "edge-execution",
                                            memory_base=geometry.input_base, trace_payloads=False,
                                            image_plans={sha256(image).hexdigest(): plan})
@@ -372,6 +377,7 @@ def test_authored_linear_refuses_out_of_range_exponents_and_nonfinite_bias():
 def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail):
     import ctypes as ct
     from hashlib import sha256
+    import json
     import os
     import subprocess
     from types import SimpleNamespace
@@ -391,7 +397,7 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
     design = load_design(design_path)
     root = data_root()
     bind(EXACT, root)
-    from penguin_runtime import PenguinFunctionalRuntime
+    from penguin_runtime import PenguinFunctionalRuntime, _NOP, _jal_x0, plans_by_image
 
     selection = ImageSelection(design, bin_dir())
     geometry = selection.geometry
@@ -400,11 +406,11 @@ def test_packed_sides_load_once_per_channel_slice_across_split_k(tmp_path, tail)
     selected = _tiles(tiles, k, bias=True, first_masks=(3, 0))
     _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
     plans = {}
-    for raw, (inputs, output), sides in zip(images, ports, residency, strict=True):
+    for key, raw, (inputs, output), sides in zip(tiles, images, ports, residency, strict=True):
         assert not check_image(design, raw)
         plans[sha256(raw).hexdigest()] = dict(input_addresses=[p["address"] for p in inputs],
             input_payload_bytes=[p["bytes"] for p in inputs], output_addresses=[output["address"]],
-            output_bytes=output["bytes"], resident_vmem=sides)
+            output_bytes=output["bytes"], resident_vmem=sides, **launch_limits(tiles.bounds[key], tiles.dma_bounds[key]))
 
     source = tmp_path / "phase.c"
     source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
@@ -494,16 +500,60 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     ]
     assert offset % 4096 == 0
     mutant = partial[:-4] + b"".join(word.to_bytes(4, "little") for word in writes) + partial[-4:]
-    corrupted = PenguinFunctionalRuntime(root, None, [mutant], tmp_path / "corruption",
-                                         image_plans={sha256(mutant).hexdigest(): plan},
-                                         memory_base=geometry.input_base, trace_payloads=False)
-    corrupted.memory[:] = runtime.memory
-    corrupted.resident_vmem = runtime.resident_vmem
-    for index in range(0, len(mutant), 4):
-        corrupted.write(None, 0x20000 + index, int.from_bytes(mutant[index:index + 4], "little"))
-    corrupted.write(None, 0x40018, 1)
+
+    def launch(raw, limits):
+        checked = PenguinFunctionalRuntime(root, None, [raw], tmp_path / f"limits-{len(os.listdir(tmp_path))}",
+                                           image_plans={sha256(raw).hexdigest(): dict(plan, **limits)},
+                                           memory_base=geometry.input_base, trace_payloads=False)
+        checked.memory[:] = runtime.memory
+        checked.resident_vmem = runtime.resident_vmem
+        for index in range(0, len(raw), 4):
+            checked.write(None, 0x20000 + index, int.from_bytes(raw[index:index + 4], "little"))
+        checked.write(None, 0x40018, 1)
+        return checked.finish()
+
     with pytest.raises(AssertionError, match="device VMEM sides differ"):
-        corrupted.finish()
+        launch(mutant, launch_limits(plan["launch_instruction_bound"] + len(writes), plan["launch_dma_byte_bound"]))
+
+    # Each launch runs within its own published limits: one instruction or DMA byte over fails, and so does a
+    # launch that never halts within the host's wait.
+    record = launch(partial, {})
+    executed, moved = record["launches"][0]["instructions"], sum(record["dma_bounds"]["bytes"].values())
+    assert executed <= plan["launch_instruction_bound"] and 0 < moved <= plan["launch_dma_byte_bound"]
+    launch(partial, launch_limits(executed, moved))
+    with pytest.raises(AssertionError, match="exceeded its proved instruction bound"):
+        launch(partial, launch_limits(executed - 1, moved))
+    with pytest.raises(AssertionError, match="DMA exceeds its proved bound"):
+        launch(partial, launch_limits(executed, moved - 1))
+    spin = partial[:-4] + _jal_x0(0).to_bytes(4, "little") + _NOP.to_bytes(4, "little")
+    with pytest.raises(AssertionError, match="stop=max_cycles"):
+        launch(spin, launch_limits(executed, moved))
+    with pytest.raises(AssertionError, match="identical image bytes publish conflicting plans"):
+        plans_by_image([partial, partial], [dict(plan), dict(plan, **launch_limits(executed, moved))])
+    assert plans_by_image([partial, partial], [plan, dict(plan)]) == {sha256(partial).hexdigest(): plan}
+    # Each plan is checked before identical bytes collapse, and plans compare as JSON with their types.
+    invalid = dict(plan, launch_dma_byte_bound=float(plan["launch_dma_byte_bound"]))
+    retyped = dict(plan, output_bytes=float(plan["output_bytes"]))
+    for pair in ([plan, invalid], [invalid, plan]):
+        with pytest.raises(AssertionError, match="must publish its proved launch limits"):
+            plans_by_image([partial, partial], pair)
+    for pair in ([plan, retyped], [retyped, plan]):
+        with pytest.raises(AssertionError, match="identical image bytes publish conflicting plans"):
+            plans_by_image([partial, partial], pair)
+    # Plans saved before proved DMA bounds (b45e4ba) or before any launch limits are refused before launch.
+    for index, saved in enumerate((
+            {key: value for key, value in plan.items() if key != "launch_dma_byte_bound"},
+            {key: value for key, value in plan.items() if not key.startswith("launch_")})):
+        path = tmp_path / f"saved-{index}" / "execution_plan.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(saved))
+        replayed = json.loads(path.read_text())
+        with pytest.raises(AssertionError, match="predates proved DMA bounds; regenerate the bundle"):
+            plans_by_image([partial], [replayed])
+        with pytest.raises(AssertionError, match="predates proved DMA bounds; regenerate the bundle"):
+            PenguinFunctionalRuntime(root, None, [partial], tmp_path / f"saved-{index}" / "execution",
+                                     image_plans={sha256(partial).hexdigest(): replayed},
+                                     memory_base=geometry.input_base, trace_payloads=False)
 
 
 def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
@@ -558,13 +608,14 @@ def test_row_batches_share_weights_and_match_single_tiles(tmp_path):
     def library(name, tiles, linear):
         _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
         plans = {}
-        for raw, (inputs, outputs), sides in zip(images, ports, residency, strict=True):
+        for key, raw, (inputs, outputs), sides in zip(tiles, images, ports, residency, strict=True):
             assert not check_image(design, raw)
             outputs = (outputs,) if isinstance(outputs, dict) else outputs
             plans[sha256(raw).hexdigest()] = dict(
                 input_addresses=[p["address"] for p in inputs], input_payload_bytes=[p["bytes"] for p in inputs],
                 output_addresses=[outputs[0]["address"]], resident_vmem=sides,
-                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"])
+                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"],
+                **launch_limits(tiles.bounds[key], tiles.dma_bounds[key]))
             for port in inputs:
                 if "weight_descriptor" in port:
                     plans[sha256(raw).hexdigest()]["weight_descriptor"] = dict(
@@ -1227,13 +1278,14 @@ def test_column_streams_load_their_own_sides_and_match_single_tiles(tmp_path):
     def library(name, tiles, linear):
         _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
         plans = {}
-        for raw, (inputs, outputs), sides in zip(images, ports, residency, strict=True):
+        for key, raw, (inputs, outputs), sides in zip(tiles, images, ports, residency, strict=True):
             assert not check_image(design, raw)
             outputs = (outputs,) if isinstance(outputs, dict) else outputs
             plans[sha256(raw).hexdigest()] = dict(
                 input_addresses=[p["address"] for p in inputs], input_payload_bytes=[p["bytes"] for p in inputs],
                 output_addresses=[outputs[0]["address"]], resident_vmem=sides,
-                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"])
+                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"],
+                **launch_limits(tiles.bounds[key], tiles.dma_bounds[key]))
         source = tmp_path / f"{name}.c"
         source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
                           + _tile_source(geometry, images, ports, vpu, residency, tiles) + linear + '''
@@ -1493,6 +1545,7 @@ def test_same_count_streams_keep_the_indexed_layout_refusals(tmp_path, monkeypat
     near, profile = selection_for(tied_need)
     near._images.update(wide._images)
     near.bounds.update(wide.bounds)
+    near.dma_bounds.update(wide.dma_bounds)
     final = []
 
     def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None, window_only=False):

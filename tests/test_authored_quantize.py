@@ -1,3 +1,4 @@
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,10 @@ import torch
 
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import device_image
+from atlas_mlir_native import device_image, limits
 from atlas_mlir_native.authored_images import ImageSelection
 from atlas_mlir_native.authored_quantize import QuantizerImage, compile_image
-from atlas_mlir_native.limits import functional_instruction_limit
+from atlas_mlir_native.limits import functional_instruction_limit, launch_limits
 from atlas_mlir_native.mixed_authored import AuthoredSource
 from atlas_mlir_native.reference_eval import device
 from atlas_mlir_native.source_ops import QuantizeActOp
@@ -138,7 +139,7 @@ def test_fp32_static_pack_rounds_before_packing(target, quantize, tmp_path):
 
 
 @pytest.mark.parametrize("width", [31, 1057])
-def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, width):
+def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, monkeypatch, width):
     from atlas_mlir_native import families
     from atlas_mlir_native.reference_eval import placed_device
 
@@ -154,7 +155,7 @@ def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, width):
     plan = QuantizerImage(inputs.size, None, target[1].input_base, len(inputs), "last2")
     image, ports = compile_image(plan, *target, tmp_path / "image")
     proof = json.loads((tmp_path / "image" / "instruction_bound.json").read_text())
-    baseline = None
+    baseline, moved = None, {}
     for case in ("original", "one-byte", "finite"):
         words = inputs.copy()
         if case == "one-byte":
@@ -181,6 +182,25 @@ def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, width):
             baseline = codes.copy()
         elif case == "one-byte":
             assert np.flatnonzero(codes != baseline).tolist() == [8 * width]
+        moved[case] = sum(row["bytes"] for row in run.dma)
+        assert moved[case] <= proof["launch_dma_byte_bound"]
+
+    # The DMA proof charges the exceptional rereads that the finite input never takes, so publication refuses a link
+    # that moves only what that input needs, although executing it would pass.
+    traffic = plan.traffic()
+    assert proof["launch_dma_byte_bound"] == (traffic["load_bytes"] + traffic["store_bytes"]
+                                              + plan.groups * traffic["exceptional_group_load_bytes"])
+    assert moved["finite"] == traffic["load_bytes"] + traffic["store_bytes"]
+    assert (moved["finite"] < moved["original"] < proof["launch_dma_byte_bound"]) is (plan.tiles > 1)
+    with pytest.raises(ValueError, match="has no proved DMA bound"):
+        launch_limits(proof["launch_instruction_bound"], None)
+    if plan.tiles > 1:
+        cycles = limits.host_poll_budget(proof["launch_instruction_bound"]) * limits.CYCLES_PER_POLL
+        monkeypatch.setattr(limits, "LINK_BYTES_PER_CYCLE", Fraction(moved["finite"], cycles))
+        assert launch_limits(proof["launch_instruction_bound"], moved["finite"])["launch_dma_byte_budget"] == moved[
+            "finite"]
+        with pytest.raises(ValueError, match="DMA bound exceeds what the measured link moves"):
+            launch_limits(proof["launch_instruction_bound"], proof["launch_dma_byte_bound"])
 
 
 @pytest.mark.parametrize("groups,width,frozen,default", [

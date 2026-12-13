@@ -14,7 +14,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 BASE = 0x90000000
 IMEM, START, STATUS = 0x20000, 0x40018, 0x40008
-PLAN = dict(output_addresses=[BASE + 64], output_bytes=4, input_addresses=[BASE], input_payload_bytes=[4])
+PLAN = dict(output_addresses=[BASE + 64], output_bytes=4, input_addresses=[BASE], input_payload_bytes=[4],
+            launch_instruction_bound=1000, launch_cycle_budget=100000, launch_dma_byte_bound=256,
+            launch_dma_byte_budget=256)
 
 
 needs_penguin = pytest.mark.skipif(not os.environ.get("ATLAS_PENGUIN_ROOT"), reason="ATLAS_PENGUIN_ROOT is unset")
@@ -108,7 +110,7 @@ def make(tmp_path):
             starts=[(digests[name], entry) for name, entry in schedule], imem_words=imem_words)
         runtime = penguin_runtime.PenguinFunctionalRuntime(
             ROOT, None, published, tmp_path / f"execution-{next(counter)}", memory_base=BASE, memory_bytes=256,
-            image_plans={digest: PLAN for digest in digests.values()}, resident_images=resident, max_cycles=100000,
+            image_plans={digest: PLAN for digest in digests.values()}, resident_images=resident,
             deployment=deployment)
         return runtime, Host(runtime), words, digests
 

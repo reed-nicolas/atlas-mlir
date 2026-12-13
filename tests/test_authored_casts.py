@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from atlas_mlir_native.families import source_family
+from atlas_mlir_native.limits import launch_limits
 from atlas_mlir_native.reference_eval.evaluator import Tensor, _convert, _device_site_rules
 
 
@@ -156,11 +157,12 @@ def test_ddr_cast_streams_every_slice_in_order_past_the_window(tmp_path):
         phase, launches, traffic = _cast_phase(tiles, row, (size,), "phase")
         _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
         plans = {}
-        for raw, (inputs, outputs) in zip(images, ports, strict=True):
+        for key, raw, (inputs, outputs) in zip(tiles, images, ports, strict=True):
             plans[sha256(raw).hexdigest()] = dict(
                 input_addresses=[p["address"] for p in inputs], input_payload_bytes=[p["bytes"] for p in inputs],
                 output_addresses=[outputs[0]["address"]], resident_vmem=None,
-                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"])
+                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"],
+                **launch_limits(tiles.bounds[key], tiles.dma_bounds[key]))
         source = tmp_path / f"{name}.c"
         source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
                           + _tile_source(geometry, images, ports, vpu, residency, tiles) + phase + '''

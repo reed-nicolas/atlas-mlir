@@ -564,7 +564,7 @@ def resident_schedule(deployment):
 
 
 def step_runtime(request, work, base, size, *, dma_memory=None, dma_limits=None, resident_images=None):
-    from penguin_runtime import PenguinFunctionalRuntime
+    from penguin_runtime import PenguinFunctionalRuntime, plans_by_image
 
     if 'manifest' in request:
         raw = safe_path(request['manifest']).read_bytes()
@@ -577,11 +577,10 @@ def step_runtime(request, work, base, size, *, dma_memory=None, dma_limits=None,
     if resident_images is None:
         resident_images = resident_schedule(deployment)
     images = [safe_path(row['program']).read_bytes() for row in request['images']]
-    plans = {hashlib.sha256(raw).hexdigest(): json.loads(safe_path(row['plan']).read_text())
-             for raw, row in zip(images, request['images'])}
+    plans = plans_by_image(images, [json.loads(safe_path(row['plan']).read_text()) for row in request['images']])
     return PenguinFunctionalRuntime(safe_path(request['atlas_root']), safe_path(request['model_root']), images,
         work / 'execution', memory_base=base, memory_bytes=size,
-        image_plans=plans, max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
+        image_plans=plans, trace_payloads=False, compact_dram_prefix=True,
         resident_images=resident_images, dma_memory=dma_memory, dma_limits=dma_limits, deployment=deployment)
 
 

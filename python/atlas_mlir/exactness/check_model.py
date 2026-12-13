@@ -210,7 +210,7 @@ def device_initial_loads(deployment, device, arena=b""):
 
 def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
              atlas_root):
-    from penguin_runtime import PenguinFunctionalRuntime, resident_schedule
+    from penguin_runtime import PenguinFunctionalRuntime, plans_by_image, resident_schedule
 
     host, device = memory_windows(deployment)
     base, size = host["address"], host["bytes"]
@@ -239,9 +239,10 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
     staging_bytes, initial_loads = device_initial_loads(deployment, device, arena)
     runtime = PenguinFunctionalRuntime(atlas_root, None,
-        images, output / "execution", memory_base=device["address"], memory_bytes=staging_bytes, image_plans=plans,
+        images, output / "execution", memory_base=device["address"], memory_bytes=staging_bytes,
+        image_plans=plans_by_image(images, plans),
         dma_memory=memory, deployment=deployment,
-        max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
+        trace_payloads=False, compact_dram_prefix=True,
         **initial_loads,
         **(dict(resident_images=residency) if residency else {}))
     library.model_bind.argtypes = [type(callback) for callback in runtime.callbacks]
@@ -347,13 +348,13 @@ def main():
     for row in manifest["expected_hashes"]:
         if digest(expected[next(item["index"] for item in deployment["outputs"] if item["id"] == row["name"])]) != row["sha256"]:
             raise AssertionError("frozen expected hash differs from bundle")
-    images, plans = [], {}
+    images, plans = [], []
     for row in deployment["provider"]["images"]:
         raw = (application / row["path"]).read_bytes()
         if digest(raw) != row["sha256"] or len(raw) != row["bytes"]:
             raise AssertionError("instruction image changed")
         images.append(raw)
-        plans[digest(raw)] = json.loads((application / Path(row["path"]).parent / "execution_plan.json").read_text())
+        plans.append(json.loads((application / Path(row["path"]).parent / "execution_plan.json").read_text()))
     host_math = manifest.get("host_math")
     library_path, build = build_library(bundle, output, host_math)
     write_json(output / "host-build.json", build)
