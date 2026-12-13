@@ -1137,13 +1137,18 @@ class AuthoredSource(TypedSource):
                 self.fp32_binaries[op] = match
                 return members
         match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
-        if match is not None:
+        if match is not None and self.image_selection is not None:
             from .authored_application import _staged_phase
 
-            if self.image_selection is not None and self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
-                self.staged[op] = match
-                return match[1][:-1]
+            if self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):
+                self.offers[op] = (match[1], match[0].source, match)
         return super().covers(op)
+
+    def accept(self, op, match):
+        from .authored_application import _staged_phase
+
+        self.image_selection.allows(_staged_phase, match, op, "proof", operation=op)
+        self.staged[op] = match
 
     def _host_storage(self, producer):
         """Dense views forward only public or host-produced storage."""
