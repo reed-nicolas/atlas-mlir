@@ -894,10 +894,10 @@ def test_ddr_layout_retry_shares_refusals_between_attention_and_columns(monkeypa
 
 
 @pytest.mark.parametrize(("columns", "window_bytes", "staging", "with_gather", "packed"), [
-    (33, 13_312, [8320, 4160], False, False),
-    (97, 18_432, [16640, 8320], False, False),
-    (33, 13_312, [8320, 4160], True, False),
-    (33, 12_288, [8320, 4160, 8320, 4160], False, True),
+    (33, 13_312, [7296, 4160], False, False),
+    (97, 18_432, [13568, 7296], False, False),
+    (33, 12_288, [7296, 4160], True, False),
+    (33, 12_288, [7296, 4160, 7296, 4160], False, True),
 ])
 def test_ddr_publication_replans_column_streams(tmp_path, monkeypatch, columns, window_bytes, staging, with_gather,
                                                 packed):
@@ -1022,7 +1022,7 @@ def test_ddr_publication_replans_column_streams(tmp_path, monkeypatch, columns, 
         # At the same allocation offset, the two-slice attempt would bind the table past DDR.
         table_offset = plan["input_addresses"][0] - selection.geometry.input_base
         assert table_offset == 9344 and plan["input_payload_bytes"] == [512]
-        assert table_offset + staging[0] - staging[1] == 13504 > window_bytes
+        assert table_offset + staging[0] - staging[1] == 12480 > window_bytes
 
 
 def test_ddr_publication_raises_its_first_overflow(tmp_path, monkeypatch):
@@ -1054,9 +1054,9 @@ def test_ddr_publication_raises_its_first_overflow(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("packed", "window_bytes", "staging", "launches"), [
-    (False, 800_000, [[8320, 399360], [8320, 202752]], [1, 2]),
-    (True, 744_000, [[4160, 8320, 399360], [4160, 8320, 202752], [4160, 4160, 202752],
-                     [4160, 8320, 399360], [4160, 8320, 202752], [4160, 202752]], [2, 2, 1]),
+    (False, 800_000, [[7296, 399360], [7296, 202752]], [1, 2]),
+    (True, 744_000, [[4160, 7296, 399360], [4160, 7296, 202752], [4160, 4160, 202752],
+                     [4160, 7296, 399360], [4160, 7296, 202752], [4160, 202752]], [2, 2, 1]),
 ])
 def test_ddr_publication_refuses_a_vpu_stream_with_column_streams(tmp_path, monkeypatch, packed, window_bytes,
                                                                     staging, launches):
@@ -1204,10 +1204,10 @@ def test_column_streams_load_their_own_sides_and_match_single_tiles(tmp_path):
             for row in range(0, 3, row_count)]
     images_by_use = {use: streamed.image(*admitted[use])[0] for use in dict.fromkeys(used)}
     inputs, outputs = streamed[admitted[3, 2][0]][2]
-    assert len(inputs) == 3 * (3 * panels + 2) and len(outputs) == 3 * 2
-    frame = inputs[3 * panels + 2]["address"] - inputs[0]["address"]
+    assert len(inputs) == 2 * panels + 3 * (panels + 2) and len(outputs) == 3 * 2
+    frame = inputs[3 * panels + 2]["address"] - inputs[2 * panels]["address"]
     assert [p["address"] - inputs[0]["address"] for p in inputs if p["layout"] == "channels"] == [
-        tile * frame + 3 * panels * 1024 + side * 64 for tile in range(3) for side in range(2)]
+        3 * panels * 1024 + tile * frame + side * 64 for tile in range(3) for side in range(2)]
 
     single_tiles = ImageTiles(selection, building=True)
     selected = _tiles(single_tiles, k, bias=True, first_masks=(3, 0))

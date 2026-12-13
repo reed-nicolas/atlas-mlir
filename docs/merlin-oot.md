@@ -101,9 +101,10 @@ its 64-byte channel vector to a DMA input port in the declared device window.
 The first image DMA-loads the vector and copies its raw words across the rows
 of a private VMEM tile. Terminal images read the resident tile. A batch of
 tiles shares one side-vector frame after all of its tiles, loaded once. A DDR
-column stream instead ends each slice's frame with that slice's vectors and
-reloads them for every slice, so the resident tile keeps the last slice's
-vectors. Linear and convolution reuse a channel slice across M32 tiles and a
+column stream instead places the row batch's activation panels once, ahead of
+the slice frames, and every slice reads them; each slice's frame holds that
+slice's weight panels and then its vectors, reloaded for every slice, so the
+resident tile keeps the last slice's vectors. Linear and convolution reuse a channel slice across M32 tiles and a
 scalar scale across the invocation. Attention reuses one scale tile across the
 output tiles of each matrix, or across the invocation when both exponents are
 scalar.
