@@ -928,6 +928,12 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
       }
       if (auto jump = dyn_cast<JumpOp>(op)) {
         if (op->hasAttr("atlas.branch_trampoline")) return success();
+        if (op->hasAttr(kAtlasFallthroughExit)) {
+          if (jump.getKind() != "jal" || jump.getDst() != 0 || target(op) != ops.size()) return error("fallthrough exit does not jump to the end of the image");
+          if (!block.edges.empty()) return error("source block exits before its source edge");
+          for (int32_t expected : block.operations) if (!s.done.test(expected)) return error("source return skips an operation");
+          return success();
+        }
         auto id = contractTag(op,kAtlasTagCFGEdge); if (!id || jump.getKind() != "jal" || jump.getDst() != 0 || edges[*id].from != block.id || target(op) != starts[edges[*id].to]) return error("source edge target differs or redirect is unowned");
       }
       if (isa<TrapOp>(op)) { if (!block.edges.empty()) return error("source block exits before its source edge"); for (int32_t expected : block.operations) if (!s.done.test(expected)) return error("source return skips an operation"); }
@@ -939,7 +945,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
       Operation *op = ops[pc];
       if (failed(transfer(pc,s,diagnose))) return failure();
       if (width == 2 && isa<BranchOp,JumpOp>(op) && failed(transfer(pc+1,s,diagnose))) return failure();
-      if (!isa<JumpOp>(op) || op->hasAttr("atlas.branch_trampoline")) return success();
+      if (!isa<JumpOp>(op) || op->hasAttr("atlas.branch_trampoline") || op->hasAttr(kAtlasFallthroughExit)) return success();
       auto error = [&](StringRef message) -> LogicalResult {
         if (diagnose) return op->emitOpError("CFG contract ") << message;
         return failure();
@@ -975,7 +981,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
     if (block.edges.empty()) {
       bool returned = false;
       for (size_t pc = 0; pc < ops.size(); ++pc)
-        returned |= reached[pc] && isa<TrapOp>(ops[pc]);
+        returned |= reached[pc] && (isa<TrapOp>(ops[pc]) || ops[pc]->hasAttr(kAtlasFallthroughExit));
       if (!returned) return module.emitOpError("CFG contract source return has no emitted exit");
     }
     for (int32_t e : block.edges) {

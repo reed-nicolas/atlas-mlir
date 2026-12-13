@@ -324,6 +324,14 @@ pass that edits the marker stream must keep fields, words, and indexes
 consistent (the finalizer rejects mismatches) and regenerate the word map.
 Editing words inside the final inline-assembly string skips every check.
 
+## Region fragments
+
+`python/atlas_mlir_native/region_image.py` joins fragment images into one region image by plain concatenation. Every fragment compiles and is proved alone. A function with `atlas.fallthrough_exit` ends in a fallthrough exit instead of the completion epilogue. Lowering emits a release point, a read of the read-only status CSR tagged `atlas.complete`, then a JAL to the word after the image. The release point has the same role as the completion epilogue's release. The stream checks require a DMA.WAIT for every pending channel before it, and timing makes it wait until all earlier fixed-latency work has completed. Timing then stalls a post-release pad of 37 cycles (`kAtlasFallthroughExitPad`) between the release point and the JAL. The pad is margin and does not stand in for any floor. The floor check on the joined image is what proves each seam, and the gate runs it.
+
+`atlas-emit --fragment-receipt machine.mlir` reports what the proofs of one fragment establish. It gives the SHA-256 of the emitted words, exits, halts, completions, entry arguments, DRAM loads and stores, output bytes written on every exit, VMEM writes, and timing premises. For pinned side slots it reports the words saved on every path to every exit with no later write, the resident reads, and any resident read that a write in the same fragment may precede. The gate does not take receipts or bounds from its caller. For every fragment it repeats the receipt and the instruction-bound proof from the fragment's compile directory and refuses a fragment whose bytes or receipt differ.
+
+The gate refuses any fragment whose timing proof takes a premise from outside the image, such as an `atlas.dram_contract`. A region launches once and completes once, from its last fragment. The host status checks at that completion (halted with ECALL and the launch's DBG0 sequence, see [host launch](host-launch.md)) are the only completion checks for every fragment, so a region runner must keep them before it publishes any output.
+
 ## Limits
 
 - Machine operations describe physical 32×32 tiles. The native source bridge

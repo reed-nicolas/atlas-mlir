@@ -409,7 +409,8 @@ bool argumentMailbox(const AtlasVerificationContext &ctx, DMAOp dma) {
 // instructions. Tensor arithmetic and runtime input values are not evaluated.
 bool initializedOutputReads(const AtlasVerificationContext &ctx,
                             CapturedAddressProof &source, DictionaryAttr cfg,
-                            ArrayAttr dma, uint64_t first, uint64_t end) {
+                            ArrayAttr dma, uint64_t first, uint64_t end,
+                            llvm::BitVector *exitWritten = nullptr) {
   atlasProofInvocation(AtlasProofKind::CapturedInitialization);
   std::map<int32_t, DictionaryAttr> transfers, operations;
   for (Attribute a : cfg.getAs<ArrayAttr>("operations")) {
@@ -513,6 +514,7 @@ bool initializedOutputReads(const AtlasVerificationContext &ctx,
   std::map<std::vector<uint64_t>, llvm::BitVector> entries;
   std::map<std::vector<uint64_t>, unsigned> stateIDs;
   AtlasProofStateGraph graph;
+  bool exited = false;
   pending.push_back({0, arguments, initialized, std::nullopt});
   while (!pending.empty() && remaining) {
     auto current = std::move(pending.front()); pending.pop_front();
@@ -559,7 +561,12 @@ bool initializedOutputReads(const AtlasVerificationContext &ctx,
       }
     }
     const auto &b = source.blocks[block];
-    if (b.edges.empty()) continue;
+    if (b.edges.empty()) {
+      if (exitWritten && !exited) *exitWritten = initialized;
+      else if (exitWritten) *exitWritten &= initialized;
+      exited = true;
+      continue;
+    }
     auto enqueue = [&](int edge) {
       const auto &next = source.edges[edge];
       std::vector<std::optional<uint32_t>> incoming;
@@ -587,7 +594,9 @@ bool initializedOutputReads(const AtlasVerificationContext &ctx,
 }
 } // namespace
 
-LogicalResult mlir::atlas::verifyAtlasBoundedDMAAddresses(const AtlasVerificationContext &ctx) {
+LogicalResult mlir::atlas::verifyAtlasBoundedDMAAddresses(
+    const AtlasVerificationContext &ctx,
+    llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>> *written) {
   ModuleOp module = ctx.module;
   auto dma = module->getAttrOfType<ArrayAttr>(kAtlasDMAContract);
   if (!dma) return success(); // The ordinary DMA verifier diagnoses absence.
@@ -746,7 +755,15 @@ LogicalResult mlir::atlas::verifyAtlasBoundedDMAAddresses(const AtlasVerificatio
     if (!bound || bound->first != uint32_t(*first) || uint64_t(bound->last)+uint32_t(*size) > (1ULL<<32) ||
         uint64_t(bound->last)-bound->first+uint32_t(*size) != uint32_t(*span)) return fail(bound ? "incorrect address interval" : "unproved source recurrence");
   }
-  if (readsOutput && !initializedOutputReads(ctx, source, cfg, dma, outputFirst, outputEnd))
+  llvm::BitVector exitWritten;
+  if ((readsOutput || (written && explicitBuffer)) &&
+      !initializedOutputReads(ctx, source, cfg, dma, outputFirst, outputEnd,
+                              written ? &exitWritten : nullptr))
     return module.emitOpError("source CFG does not prove output reads initialized within the scalar work limit");
+  for (int beat = exitWritten.find_first(); written && beat >= 0; beat = exitWritten.find_next(beat)) {
+    uint64_t at = outputFirst + uint64_t(beat) * 32;
+    if (!written->empty() && written->back().second == at) written->back().second = at + 32;
+    else written->push_back({at, at + 32});
+  }
   return failure(source.exhausted());
 }

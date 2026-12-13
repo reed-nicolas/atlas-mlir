@@ -2,6 +2,7 @@
 #define ATLAS_ADDRESS_ANALYSIS_H
 
 #include "mlir/IR/Value.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/Support/LogicalResult.h"
 #include <cstdint>
 #include <optional>
@@ -26,7 +27,10 @@ std::optional<I32AddressSpan> provenI32AddressSpan(Value value, Operation *use);
 std::optional<I32AddressSpan> provenI32UnsignedRange(Value value, Operation *use);
 // Independent replay over captured source CFG records, before accepting any
 // dynamic address in a generated stream. Physical origins are checked by CFG.
-LogicalResult verifyAtlasBoundedDMAAddresses(const AtlasVerificationContext &ctx);
+// `written` receives the output bytes every exit has stored, as [first, end).
+LogicalResult verifyAtlasBoundedDMAAddresses(
+    const AtlasVerificationContext &ctx,
+    llvm::SmallVectorImpl<std::pair<uint64_t, uint64_t>> *written = nullptr);
 std::optional<int32_t> atlasCFGValueID(Value value);
 } // namespace mlir::atlas
 #endif
