@@ -539,6 +539,64 @@ def _norm_literals(saved):
     return result
 
 
+def _rms_norm_candidates(saved):
+    """Decomposed BF16 RMSNorms by terminal cast, for the staged row to select or decline."""
+    from torch import Tensor, strided
+
+    casts = _cast_sites(saved)
+
+    def dense(node):
+        value = node.meta.get("val")
+        return isinstance(value, Tensor) and value.layout is strided and value.is_contiguous()
+
+    def readers(node):
+        value, users = node.meta["val"], []
+        actual = dict(size=tuple(value.shape), stride=value.stride(), dtype=value.dtype, device=value.device,
+                      layout=value.layout)
+        for user in node.users:
+            if str(user.target) != "aten._assert_tensor_metadata.default":
+                users.append(user)
+                continue
+            fields = dict(zip(("size", "stride", "dtype"), user.args[1:])) | dict(user.kwargs)
+            if user.users or user.args[0] is not node or any(
+                    expected is not None and (name not in actual or actual[name] != (
+                        tuple(expected) if name in ("size", "stride") else expected))
+                    for name, expected in fields.items()):
+                return []
+        return users
+
+    candidates = {}
+    for wide in saved.graph.nodes:
+        if casts.get(wide.name, {}).get("family") != "bf16_to_f32" or not dense(wide) or not dense(wide.args[0]):
+            continue
+        shape, chain = tuple(wide.meta["val"].shape), [wide]
+        for target in ("aten.pow.Tensor_Scalar", "aten.mean.dim", "aten.add.Tensor", "aten.rsqrt.default",
+                       "aten.mul.Tensor", None):
+            users = readers(chain[-1])
+            if len(users) != (2 if chain[-1] is wide else 1):
+                break
+            following = [user for user in users if target is None or str(user.target) == target and not user.kwargs]
+            if len(following) != 1 or following[0].args[0] is not (wide if target == "aten.mul.Tensor" else chain[-1]):
+                break
+            chain.append(following[0])
+        else:
+            _, square, mean, shifted, inverse, normalized, terminal = chain
+            axes = mean.args[1] if len(mean.args) == 3 else None
+            if (shape and all(type(size) is int and size > 0 for size in shape)
+                    and square.args[1:] == (2,) and type(square.args[1]) is int and axes is not None
+                    and mean.args[2] is True and isinstance(axes, (list, tuple)) and len(axes) == 1
+                    and type(axes[0]) is int and axes[0] in (-1, len(shape) - 1)
+                    and len(shifted.args) == 2 and type(shifted.args[1]) in (int, float)
+                    and inverse.args == (shifted,) and normalized.args == (wide, inverse)
+                    and casts.get(terminal.name, {}).get("family") == "f32_to_bf16"
+                    and casts[terminal.name]["operand"] == normalized.name and dense(terminal)):
+                candidates[terminal.name] = dict(
+                    target="aten.rms_norm.default", shape=[shape[-1]],
+                    epsilon=float(shifted.args[1]), affine=[], primary_only=True,
+                    cover=[node.name for node in chain])
+    return candidates
+
+
 def _live_export_nodes(saved):
     # Capture temporarily adds source bindings to the outputs. Discover dead
     # code before that can make an otherwise unused result live.
@@ -724,8 +782,10 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    candidates = {}
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
-        receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved)
+        candidates = _rms_norm_candidates(saved)
+        receipt["atlas"]["staged_source_sites"] = _staged_source_sites(saved) | dict.fromkeys(candidates, "rms_norm")
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
     if scales := _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True):
         receipt["atlas"]["qk_scale_sites"] = scales
@@ -806,7 +866,7 @@ def capture_authored(source, output):
                          decompositions=decompositions(receipt["atlas"].get("reduction_precision")),
                          dialects=(Atlas,))
         model = bundle / "programs" / "forward" / "model.mlir"
-        norms = _norm_literals(saved)
+        norms = _norm_literals(saved) | candidates
         receipt["atlas"]["norm_literals"] = norms
         orders = _host_orders(parse_module(model.read_text(), dialects=(Atlas,)), norms)
         source.verify_unchanged()

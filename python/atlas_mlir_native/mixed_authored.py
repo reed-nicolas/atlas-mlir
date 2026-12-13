@@ -391,6 +391,7 @@ def staged_match(op, precision, literals, source_sites):
     name = site.data[0].data
     literal = literals.get(name)
     fused_rms = literal and literal["target"] == "aten.rms_norm.default"
+    cover = set(literal.get("cover", (name,))) if fused_rms else {name}
     target = literal["target"] if fused_rms else _at(op, "prov.aten")
     row = source_family(target)
     if row is None or row.plan != "staged_row" or source_sites.get(name) != row.name:
@@ -399,11 +400,14 @@ def staged_match(op, precision, literals, source_sites):
         return None
     members = [op]
     previous = op.prev_op
-    while (previous is not None and previous.attributes.get("prov.original_sites") == site
-           and (fused_rms or _at(previous, "prov.aten") == target)):
+    while previous is not None and (
+            _site(previous) in cover and (fused_rms or _at(previous, "prov.aten") == target)
+            or len(cover) > 1 and isinstance(previous, EmptyOp) and "prov.original_sites" not in previous.attributes):
         members.append(previous)
         previous = previous.prev_op
     members.reverse()
+    if {_site(member) for member in members} - {None} != cover:
+        return None
     internal = {nested for member in members for nested in member.walk()}
     if any(use.operation not in internal for member in members[:-1]
            for result in member.results for use in result.uses):
@@ -1127,7 +1131,8 @@ class AuthoredSource(TypedSource):
                 self.fp32_binaries[op] = match
                 return members
         match = staged_match(op, self.reduction_precision, self.norm_literals, self.staged_source_sites)
-        if match is not None:
+        claimed = (self._fp32_cast_cover, self._fp32_cast_members, self._rotary_cover, self._rotary_members)
+        if match is not None and not any(member in fp32 for member in match[1] for fp32 in claimed):
             from .authored_application import _staged_phase
 
             if self.image_selection is not None and self.image_selection.allows(_staged_phase, match, op, "proof", operation=op):

@@ -52,7 +52,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def export_capture_rules(path, binding_sha256, inventory, nodes):
+def export_capture_rules(path, binding_sha256, inventory, nodes, device_sites=None):
     binding = checked_path(path)
     raw = binding.read_bytes()
     if sha256(raw).hexdigest() != binding_sha256:
@@ -76,6 +76,7 @@ def export_capture_rules(path, binding_sha256, inventory, nodes):
         authenticate_gather_rows(nodes, atlas.get("static_gathers", {}), constants)
     if live := atlas.get("live_gathers"):
         authenticate_live_gathers(nodes, live)
+    _bind_rms_norm_terminals(nodes, device_sites or {}, atlas.get("reduction_precision"))
 
     targets = {site: node["target"] for node in nodes if node["op"] == "call_function"
                for site in (node["id"], *_sites(node))}
@@ -84,6 +85,48 @@ def export_capture_rules(path, binding_sha256, inventory, nodes):
         if target not in HOST_ORDER_TARGETS.get(order, ()):
             raise ValueError(f"reference cannot reproduce captured host order {order!r} at {site} ({target})")
     return json.loads(bundle)["environment"]["cpu_capability"], orders
+
+
+def _bind_rms_norm_terminals(nodes, device_sites, precision):
+    """Bind each BF16 cast claimed as an RMSNorm to the norm its source edges compute."""
+    from .evaluator import _CAST_TARGETS, _conversion_dtype, _dtype, _resolve, _sites
+
+    by_value = {result["id"]: node for node in nodes for result in node.get("results") or ()}
+
+    def read(ref, targets, dtype):
+        node = by_value.get(ref["value_id"]) if isinstance(ref, dict) and set(ref) == {"value_id"} else None
+        result, = node["results"]
+        if (node["target"] not in targets or _dtype(result["dtype"]) != dtype
+                or (_conversion_dtype(node["target"], [None, *_resolve(node["args"][1:], {}, {})],
+                                      _resolve(node["kwargs"], {}, {})) != dtype
+                    if node["target"] in _CAST_TARGETS else node.get("kwargs"))):
+            raise ValueError
+        return node["args"], result
+
+    for terminal in nodes:
+        if (terminal.get("op") != "call_function" or terminal["target"] not in _CAST_TARGETS
+                or "rms_norm" not in {device_sites.get(site) for site in _sites(terminal)}):
+            continue
+        if precision != "chip_bf16":
+            raise ValueError("a decomposed RMSNorm claim requires the authenticated chip policy")
+        try:
+            (product, *_), output = read({"value_id": terminal["results"][0]["id"]}, _CAST_TARGETS, "bf16")
+            (wide, inverse), _ = read(product, {"aten.mul.Tensor"}, "f32")
+            (shifted,), _ = read(inverse, {"aten.rsqrt.default"}, "f32")
+            (mean, epsilon), _ = read(shifted, {"aten.add.Tensor"}, "f32")
+            (square, axes, keep), _ = read(mean, {"aten.mean.dim"}, "f32")
+            (base, exponent), _ = read(square, {"aten.pow.Tensor_Scalar"}, "f32")
+            (x, *_), _ = read(wide, _CAST_TARGETS, "f32")
+            shape = by_value[x["value_id"]]["results"][0]["shape"]
+            valid = (base == wide and type(exponent) is int and exponent == 2 and keep is True
+                     and axes in ([-1], [len(shape) - 1]) and type(axes[0]) is int
+                     and type(epsilon) in (int, float) and output["shape"] == shape
+                     and _dtype(by_value[x["value_id"]]["results"][0]["dtype"]) == "bf16")
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError("claimed RMSNorm terminal differs from its source chain")
+        terminal.update(target=RMS_NORM_TARGET, args=[x, [shape[-1]], None, float(epsilon)], kwargs={})
 
 
 def capture_sources(path, *, receipt_sha256):

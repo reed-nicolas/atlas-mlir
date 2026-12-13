@@ -10,12 +10,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from atlas_m2m_adapter.adapter import _authored_operand_source
+from atlas_mlir_native import authored_capture
 from atlas_mlir_native.authored_capture import (
     _affine_view_sites, _concat_sites, _host_orders, _live_export_nodes, _norm_literals, _permutation_sites,
     _staged_source_sites, capture_authored,
 )
 from atlas_mlir_native.mixed import compile_mixed, load_mixed
-from atlas_mlir_native.mixed_authored import AuthoredSource, staged_match
+from atlas_mlir_native.mixed_authored import AuthoredSource, _site, staged_match
 from atlas_mlir_native.model_import import decompositions
 from atlas_mlir_native.reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN, DEFAULT_X86_F32_MEAN,
@@ -269,6 +270,41 @@ def test_staged_rmsnorm_admits_bf16_boundaries_with_f32_intermediates():
     assert any(getattr(typ, "element_type", None) == f32 for op in members for typ in op.result_types)
 
 
+def _false_assertion(saved):
+    check = next(node for node in saved.graph.nodes if str(node.target) == "aten._assert_tensor_metadata.default"
+                 and node.args[0].name == "mul")
+    check.kwargs = {**check.kwargs, "dtype": torch.bfloat16}
+
+
+@pytest.mark.parametrize("width, change, admitted", [
+    (64, None, 1), (4, None, 1), (64, "cube", 0), (64, "first_axis", 0), (64, "swapped", 0), (64, "wide_read", 0),
+    (64, "mean_read", 0), (64, "transposed", 0), (64, "fp32", 0), (64, _false_assertion, 0),
+])
+def test_decomposed_rmsnorm_is_a_candidate_only_for_the_exact_chain(width, change, admitted):
+    class Decomposed(torch.nn.Module):
+        def forward(self, x):
+            wide = (x.t() if change == "transposed" else x).to(torch.float32)
+            mean = wide.pow(3 if change == "cube" else 2).mean(0 if change == "first_axis" else -1, keepdim=True)
+            inverse = torch.rsqrt(mean + 1e-6)
+            out = (inverse * wide if change == "swapped" else wide * inverse).to(torch.bfloat16)
+            return (out, wide) if change == "wide_read" else (out, mean) if change == "mean_read" else out
+
+    x = torch.randn(width, width).to(torch.float32 if change == "fp32" else torch.bfloat16)
+    saved = torch.export.export(Decomposed(), (x,))
+    if callable(change):
+        change(saved)
+        assert not authored_capture._rms_norm_candidates(saved)
+        return
+    candidates = authored_capture._rms_norm_candidates(saved)
+    module = convert(saved, (x,), decompositions=decompositions("chip_bf16")).module
+    literals = _norm_literals(saved) | candidates
+    sites = _staged_source_sites(saved) | dict.fromkeys(candidates, "rms_norm")
+    selected = [match for op in module.walk() if (match := staged_match(op, "chip_bf16", literals, sites))]
+    assert len(candidates) == len(selected) == admitted
+    assert all(row.name == "rms_norm" and {_site(op) for op in members} - {None} == set(candidates["to_1"]["cover"])
+               for row, members, *_ in selected)
+
+
 def test_bind_host_orders_from_captured_lowerings(monkeypatch, tmp_path):
     class Probes(torch.nn.Module):
         def forward(self, x, lhs, weight):
@@ -441,3 +477,52 @@ def test_mixed_compiler_binds_both_split_results(tmp_path):
         with pytest.raises(ValueError, match="authenticated producer result"):
             compile_mixed(root, tmp_path / f"rebound_{i}", **options)
         use["result_index"] = original
+
+
+def _chip_capture(monkeypatch, tmp_path, model, x):
+    graph = tmp_path / "model.pt2"
+    torch.export.save(torch.export.export(model, (x,)), graph)
+    (tmp_path / "manifest.json").write_text("{}")
+    (tmp_path / "policy.json").write_text("{}")
+    source = SimpleNamespace(export_dir=tmp_path, graph_path=graph, inventory={}, verify_unchanged=lambda: None)
+    atlas = {"calls": [], "reduction_precision": "chip_bf16"}
+    monkeypatch.setattr(authored_capture, "load_export", lambda _: source)
+    monkeypatch.setattr(authored_capture, "load_saved_program", lambda _: (torch.export.load(graph), (x,)))
+    monkeypatch.setattr(authored_capture, "atlas_fp8_adapter", lambda saved, *_, **__: (saved, {"atlas": atlas}))
+    return authored_capture.capture_authored("export", tmp_path / "out"), graph
+
+
+def test_chained_rmsnorms_bind_original_source_results(monkeypatch, tmp_path):
+    from atlas_mlir_native.export_loader import TensorRecord
+    from atlas_mlir_native.reference_eval.export_io import export_sources
+
+    class Chained(torch.nn.Module):
+        def forward(self, x):
+            for _ in range(2):
+                wide = x.to(torch.float32)
+                x = (wide * torch.rsqrt(wide.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+            return x
+
+    x = torch.randn(4, 64).to(torch.bfloat16)
+    bundle, graph = _chip_capture(monkeypatch, tmp_path, Chained(), x)
+    binding = bundle.parent / "source.json"
+    staged = json.loads(binding.read_text())["adapter"]["atlas"]["staged_source_sites"]
+    claims = {site: family for site, family in staged.items() if family == "rms_norm"}
+    raw = tmp_path / "x.raw"
+    raw.write_bytes(x.view(torch.int16).numpy().tobytes())
+    fixture = SimpleNamespace(inputs=[TensorRecord("x", "BF16", (4, 64), raw, 0, raw.stat().st_size)])
+    nodes, _, _ = export_sources(SimpleNamespace(graph_path=graph, fixtures=[fixture], verify_unchanged=lambda: None))
+    with pytest.raises(ValueError, match="differs from its source chain"):
+        export_capture_rules(binding, digest(binding), {}, nodes, {"to": "rms_norm"})
+    record = json.loads(binding.read_text())
+    policy = record["adapter"]["atlas"].pop("reduction_precision")
+    binding.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="chip policy"):
+        export_capture_rules(binding, digest(binding), {}, nodes, claims)
+    record["adapter"]["atlas"]["reduction_precision"] = policy
+    binding.write_text(json.dumps(record))
+    export_capture_rules(binding, digest(binding), {}, nodes, claims)
+    norms = [node for node in nodes if node["target"] == "aten.rms_norm.default"]
+    assert [node["args"] for node in norms] == [[{"value_id": f"value:{x}"}, [64], None, 1e-6] for x in ("x", "to_1")]
+    assert [node["results"][0]["id"] for node in norms] == ["value:to_1", "value:to_3"]
+    assert '"pow_1"' in (bundle / "programs/forward/model.mlir").read_text()
