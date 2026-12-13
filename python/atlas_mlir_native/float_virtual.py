@@ -104,8 +104,8 @@ class Builder(ScalarBuilder):
             try:
                 for start in range(0, 32, 4):
                     words = [self.load('left', (base, lane), 4) for lane in range(start, start + 4)]
-                    for lane, word in enumerate(words, start):
-                        self.store('result', (base, lane), narrow(word), 2)
+                    for lane, value in enumerate([narrow(word) for word in words], start):
+                        self.store('result', (base, lane), value, 2)
             finally:
                 self.lane_constants = None
             return []
