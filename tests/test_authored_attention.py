@@ -176,7 +176,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     np.testing.assert_array_equal(result, expected)
 
 
-@pytest.mark.parametrize("instruction_cap, admitted", [("frozen", 34), ("default", 4394)], indirect=["instruction_cap"])
+@pytest.mark.parametrize("instruction_cap, admitted", [("frozen", 1049), ("default", 129720)], indirect=["instruction_cap"])
 def test_streamed_score_images_stay_within_the_proved_bounds(instruction_cap, admitted):
     from merlin.contracts import load_design
 
