@@ -978,20 +978,29 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 _VpuStreamKey = namedtuple("_VpuStreamKey", "family count")
 
 
-def _ddr_vpu_count(tiles, needed, today, family, candidate):
+def _ddr_vpu_count(tiles, needed, today, family, candidate, prefer):
     """Grow a DDR stream of `family` from today's proved count, or return None.
 
     Every candidate is a layout-optional image of the shared gate, so a linked
     DDR layout overflow may refuse it. A refused count halves the next bound,
-    as for a column stream. On chip, or when no larger count is admitted, the
-    indexed schedule stays.
+    as for a column stream. When the tiles admit same-count streams, a launch
+    tie keeps a stream of more than one tile at today's count if `prefer`
+    accepts it. On chip, or otherwise, the indexed schedule stays.
     """
     if tiles.selection.onchip:
         return None
     limit = min([needed, *(key.count // 2 for key in tiles.layout_refusals
                            if isinstance(key, _VpuStreamKey) and key.family == family)])
-    if limit <= today:
+
+    def tie():
+        key, build = candidate(today)
+        if today > 1 and tiles.same_count and tiles.admits(key, build, layout_optional=True) and prefer(key, build):
+            tiles.same_count_streams.add(key)
+            return today, key, build
         return None
+
+    if limit <= today:
+        return tie() if limit == today else None
     best, low, high = None, today, min(2 * today, limit)
 
     def admit(count):
@@ -1008,7 +1017,7 @@ def _ddr_vpu_count(tiles, needed, today, family, candidate):
         low, high = high, min(2 * high, limit)
     else:
         _search_counts(low + 1, high - 1, high - 1, admit)
-    return best if best and -(-needed // best[0]) < -(-needed // today) else None
+    return best if best and -(-needed // best[0]) < -(-needed // today) else tie()
 
 
 def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
@@ -1034,7 +1043,7 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
         return image, frame, True, None, work
 
     # Prove the existing indexed schedule before considering an optional stream.
-    selection._prove(key, build)
+    words = len(selection._prove(key, build)[0])
     family = ("vpu-stream", row.name, row.sequence)
 
     def candidate(size):
@@ -1043,7 +1052,8 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
                 row, size, selection.design, geometry, selection.binaries, work)
             return image, (inputs, dict(outputs[0], bytes=size * geometry.result_bytes)), True, None, work
         return _VpuStreamKey(family, size), stream
-    plan = _ddr_vpu_count(tiles, needed, width, family, candidate)
+    plan = _ddr_vpu_count(tiles, needed, width, family, candidate,
+                          lambda k, b: len(selection._prove(k, b)[0]) < words)
     if plan is not None:
         width, key, build = plan
         launches = -(-needed // width)
@@ -1488,7 +1498,7 @@ def _staged_phase(tiles, match, op, entry):
             row, count, selection.design, geometry, selection.binaries, work, group_width=width)
         return image, ports, True, None, work
 
-    selection._prove(key, build)
+    indexed, indexed_ports, *_ = selection._prove(key, build)
     family = ("staged-stream", row, width)
 
     def candidate(size):
@@ -1497,7 +1507,12 @@ def _staged_phase(tiles, match, op, entry):
                 row, size * parts, selection.design, geometry, selection.binaries, work, group_width=width)
             return image, ports, True, None, work
         return _VpuStreamKey(family, size), stream
-    plan = _ddr_vpu_count(tiles, groups, count // parts, family, candidate)
+
+    def prefer(k, b):
+        stream, stream_ports, *_ = selection._prove(k, b)
+        return (len(stream) < len(indexed)
+                and _staged_dma_bytes(stream_ports, count // parts) <= _staged_dma_bytes(indexed_ports))
+    plan = _ddr_vpu_count(tiles, groups, count // parts, family, candidate, prefer)
     group_count = None
     if plan is not None:
         group_count, key, build = plan
@@ -1906,9 +1921,9 @@ def _host_phase(directory, entry, reads, writes, ops, profile, members):
     return phase, params, temporary_bytes
 
 
-def _retry_layout(make_tiles, publish, *, replan=None):
+def _retry_layout(make_tiles, publish, *, replan=None, refusals=None):
     """Refuse layout-optional images until the layout fits, or raise the first overflow with the last as context."""
-    refusals, first = set(), None
+    refusals, first = set() if refusals is None else refusals, None
     for attempt in count():
         tiles = make_tiles()
         tiles.layout_refusals = refusals
@@ -1955,14 +1970,25 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         return
 
     def publish(packed, host_root=None):
-        def packed_tiles():
-            tiles = make_tiles()
-            tiles.packed_weights = packed
-            return tiles
+        host_phases, attempts = {}, []
 
-        host_phases = {}
-        _retry_layout(packed_tiles, lambda tiles, _: _publish_application(
-            mixed, out, clock=clock, runtime=runtime, tiles=tiles, host_phases=host_phases, host_root=host_root))
+        def run(refusals, same_count=True, **options):
+            def packed_tiles():
+                tiles = make_tiles()
+                tiles.packed_weights, tiles.same_count = packed, same_count
+                attempts.append(tiles)
+                return tiles
+
+            _retry_layout(packed_tiles, lambda tiles, _: _publish_application(
+                mixed, out, clock=clock, runtime=runtime, tiles=tiles, host_phases=host_phases, host_root=host_root,
+                **options), refusals=refusals)
+
+        run(refusals := set())
+        # Smaller same-count images must not change a layout refusal; the indexed plan decides them.
+        if attempts[-1].same_count_streams:
+            run(indexed := set(), same_count=False, window_only=True)
+            if indexed != refusals:
+                run(indexed)
 
     packed = _packed_parameters(mixed, selection)
     try:
