@@ -39,6 +39,13 @@ def test_narrowing_is_the_identity_on_admitted_readout_words():
     assert (narrowed[~admitted] != words[~admitted]).sum() == 253
 
 
+def test_widening_is_exact_on_every_bf16_word():
+    row = source_family("aten.to.dtype", "bf16_to_f32")
+    words = np.arange(1 << 16, dtype=np.uint32)
+    widened = _convert(Tensor(words.astype(np.uint16), "bf16"), "f32", cast_policy=row.cast[2]).raw
+    np.testing.assert_array_equal(widened, words << 16)
+
+
 @pytest.mark.parametrize("name", ("f32_to_bf16", "bf16_to_f32"))
 @pytest.mark.parametrize("target", ("aten.to.dtype", "aten._to_copy.default"))
 def test_authored_cast_uses_the_shared_source_claim_check(name, target):
@@ -318,7 +325,7 @@ def test_fp32_cast_fold_requires_exact_edges_and_image_proof(tmp_path, refusal):
     binding = {"atlas": {"calls": [], "fp32_binary_sites": {
         "sum": dict(family="fp32_add", maps=[[0, 1], [0, 1]], operands=["widen", "right"], types=["f32", "f32"]),
     }, "fp32_cast_sites": {
-        "widen": dict(family="bf16_to_f32", shape=shape, operand="left",
+        "widen": dict(family="bf16_to_f32", shape=shape, operand="left", operand_single_use=True,
                       sole_reader="elsewhere" if refusal == "source_binding" else "sum"),
         "narrow": dict(family="f32_to_bf16", shape=shape, operand="sum",
                        operand_single_use=refusal != "source_binding"),
@@ -347,7 +354,8 @@ def test_fp32_cast_fold_requires_exact_edges_and_image_proof(tmp_path, refusal):
 
 
 @pytest.mark.parametrize("refusal", (None, "declined", "extra_reader", "source_binding", "producer"))
-def test_attention_readout_cast_fold_is_offered_for_its_sole_reader(tmp_path, monkeypatch, refusal):
+@pytest.mark.parametrize("producer", ("pv", "add"))
+def test_readout_cast_fold_is_offered_for_its_sole_reader(tmp_path, monkeypatch, producer, refusal):
     from m2m.ir.decompositions import _elementwise
     from xdsl.dialects import arith, builtin, func
     from xdsl.ir import Block, Region
@@ -361,9 +369,14 @@ def test_attention_readout_cast_fold_is_offered_for_its_sole_reader(tmp_path, mo
     str_attr, array = builtin.StringAttr, builtin.ArrayAttr
     exponent = builtin.TensorType(builtin.i32, ())
     wide, narrow = builtin.TensorType(builtin.f32, shape), builtin.TensorType(builtin.bf16, shape)
-    block = Block(arg_types=(builtin.TensorType(builtin.i8, (2, 3, 4)), exponent,
-                             builtin.TensorType(builtin.i8, (2, 5, 4)), exponent, wide))
-    names = ("p", "pe", "v", "ve", "x")
+    source_type, cast_type = (wide, narrow) if producer == "pv" else (narrow, wide)
+    if producer == "pv":
+        block = Block(arg_types=(builtin.TensorType(builtin.i8, (2, 3, 4)), exponent,
+                                 builtin.TensorType(builtin.i8, (2, 5, 4)), exponent, wide))
+        names = ("p", "pe", "v", "ve", "x")
+    else:
+        block = Block(arg_types=(narrow, narrow, narrow))
+        names = ("a", "b", "x")
 
     def result_binding(name, position=0):
         return builtin.DictionaryAttr({
@@ -372,26 +385,38 @@ def test_attention_readout_cast_fold_is_offered_for_its_sole_reader(tmp_path, mo
             "position": builtin.IntegerAttr(position, 64),
         })
 
-    schema = "atlas::pv_matmul(Tensor p_codes, Tensor p_exp, Tensor vt_codes, Tensor v_exp, SymInt pop_shift=0) -> Tensor"
-    pv = PVMatmulOp.build(operands=block.args[:4], result_types=[wide], attributes={
-        "m2m.schema": str_attr(schema), "m2m.literal.pop_shift": str_attr("0"), "code_dtype": str_attr("uint8"),
-        "exponent_dtype": str_attr("int32"), "weight_format": str_attr("atlas_e4m3"),
-        "prov.original_sites": array([str_attr("pv")]), "prov.aten": str_attr("atlas.pv_matmul.default"),
-    })
-    block.add_op(pv)
+    def generic(name, target, inputs, kind, compute):
+        def body(values, _):
+            insn = compute(*values)
+            return [insn], insn.results[0]
+        ops, value = _elementwise(inputs, kind, body)
+        ops[-1].attributes.update({
+            "prov.aten": str_attr(target),
+            "prov.original_sites": array([str_attr(name)]),
+            "prov.source_results": array([result_binding(name)]),
+        })
+        block.add_ops(ops)
+        return value
 
-    def body(values, _):
-        insn = arith.TruncFOp(values[0], builtin.bf16)
-        return [insn], insn.results[0]
-
-    ops, narrowed = _elementwise([block.args[4] if refusal == "producer" else pv.results[0]], narrow, body)
-    ops[-1].attributes.update({
-        "prov.aten": str_attr("aten.to.dtype"),
-        "prov.original_sites": array([str_attr("narrow")]),
-        "prov.source_results": array([result_binding("narrow")]),
-    })
-    block.add_ops(ops)
-    returns = [narrowed, pv.results[0]] if refusal in ("extra_reader", "producer") else [narrowed]
+    calls = []
+    if producer == "pv":
+        schema = "atlas::pv_matmul(Tensor p_codes, Tensor p_exp, Tensor vt_codes, Tensor v_exp, SymInt pop_shift=0) -> Tensor"
+        pv = PVMatmulOp.build(operands=block.args[:4], result_types=[wide], attributes={
+            "m2m.schema": str_attr(schema), "m2m.literal.pop_shift": str_attr("0"), "code_dtype": str_attr("uint8"),
+            "exponent_dtype": str_attr("int32"), "weight_format": str_attr("atlas_e4m3"),
+            "prov.original_sites": array([str_attr("pv")]), "prov.aten": str_attr("atlas.pv_matmul.default"),
+        })
+        block.add_op(pv)
+        result = pv.results[0]
+        calls.append(dict(target="atlas.pv_matmul.default", schema=schema, node_id="pv", literals={"pop_shift": 0},
+                          operands=[dict(input_index=None, node_id=name, result_index=0) for name in names[:4]]))
+        cast = lambda value: arith.TruncFOp(value, builtin.bf16)
+    else:
+        result = generic("add", "aten.add.Tensor", list(block.args[:2]), narrow, arith.AddfOp)
+        cast = lambda value: arith.ExtFOp(value, builtin.f32)
+    family = "f32_to_bf16" if producer == "pv" else "bf16_to_f32"
+    casted = generic("cast", "aten.to.dtype", [block.args[-1] if refusal == "producer" else result], cast_type, cast)
+    returns = [casted, result] if refusal in ("extra_reader", "producer") else [casted]
     block.add_op(func.ReturnOp(*returns))
     source = func.FuncOp("forward", ([arg.type for arg in block.args], [value.type for value in returns]), Region(block))
     source.attributes["prov.source_results"] = array([result_binding(name, i) for i, name in enumerate(names)])
@@ -399,11 +424,9 @@ def test_attention_readout_cast_fold_is_offered_for_its_sole_reader(tmp_path, mo
     with path.open("w") as stream:
         Printer(stream=stream, print_generic_format=True).print_op(builtin.ModuleOp([source]))
 
-    call = dict(target="atlas.pv_matmul.default", schema=schema, node_id="pv", literals={"pop_shift": 0},
-                operands=[dict(input_index=None, node_id=name, result_index=0) for name in names[:4]])
-    binding = {"atlas": {"calls": [call], "fp32_cast_sites": {
-        "narrow": dict(family="f32_to_bf16", shape=shape, operand="x" if refusal == "producer" else "pv",
-                       operand_single_use=refusal != "source_binding"),
+    binding = {"atlas": {"calls": calls, "fp32_cast_sites": {
+        "cast": dict(family=family, shape=shape, operand="x" if refusal == "producer" else producer,
+                     operand_single_use=refusal != "source_binding"),
     }}}
 
     class Selection:
@@ -428,13 +451,13 @@ def test_attention_readout_cast_fold_is_offered_for_its_sole_reader(tmp_path, mo
     assert len(offered) == (refusal in (None, "declined"))
     if refusal is None:
         command, = selected
-        assert command["op"] == "atlas.pv_matmul" and command["reads"] == ["arg0", "arg1", "arg2", "arg3"]
-        assert adapter.slots[command["writes"][0]].type == narrow
-        cast, = adapter.readout_casts
-        assert cast is adapter.nodes[command["key"]] and adapter.readout_casts[cast].name == "atlas.pv_matmul"
+        root = adapter.nodes[command["key"]]
+        assert command["reads"] == [f"arg{i}" for i in range(len(names) - 1)]
+        assert command["op"] == adapter.implementation(adapter.readout_casts[root], adapter._decls)
+        assert adapter.slots[command["writes"][0]].type == cast_type
+        assert list(adapter.readout_casts) == [root] and adapter.readout_casts[root].results[0].type == source_type
     else:
-        assert [command["op"] for command in selected] == ["atlas.pv_matmul", "aten.to.dtype"]
-        assert not adapter.readout_casts
+        assert len(selected) == 2 and not adapter.readout_casts
 
 
 @pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),

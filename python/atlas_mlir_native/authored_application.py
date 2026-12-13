@@ -942,7 +942,7 @@ def _vpu_write(position, operands, shape, axes, identity):
       if (live && ctx->io.write(ctx->io.context, {slot}, (const uint8_t *)tile, live * 2u)) return -2;"""
 
 
-def _vpu(geometry, index, ports, shape, width, maps, entry):
+def _vpu(geometry, index, ports, shape, width, maps, entry, *, widen=False):
     """Stream the live BF16 operands through a VPU image of width tiles per launch."""
     inputs, output = ports
     tile = geometry.result_bytes // 2
@@ -951,11 +951,17 @@ def _vpu(geometry, index, ports, shape, width, maps, entry):
     identity = tuple(range(len(shape)))
     writes = "\n".join(_vpu_write(i, operands, shape, axes, identity) for i, axes in enumerate(maps))
     scratch = f"\n  uint16_t tile[{tile}];" if any(axes != identity for axes in maps) else ""
+    widening = """
+    for (size_t i = live; i-- > 0;) {
+      uint16_t word;
+      memcpy(&word, (const uint8_t *)(result + base) + 2u * i, sizeof word);
+      result[base + i] = atlas_float((uint32_t)word << 16);
+    }""" if widen else ""
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   {' '.join(f'const uint16_t *operand_{i} = inputs[{i}];' for i in range(operands))}
-  uint16_t *result = outputs[0];{scratch}
+  {"float" if widen else "uint16_t"} *result = outputs[0];{scratch}
   static const uint64_t slots[] = {{{slots}}};  /* vpu_image.ports: input slot j * operands + i */
   for (size_t base = 0; base < {count}u; base += {width * tile}u) {{
     for (size_t j = 0; j < {width}u; ++j) {{
@@ -968,7 +974,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
     if (status) return status;
     const size_t live = {count}u - base < {width * tile}u ? {count}u - base : {width * tile}u;
-    if (ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)(result + base), live * 2u)) return -2;
+    if (ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)(result + base), live * 2u)) return -2;{widening}
   }}
   return 0;
 }}
@@ -1011,7 +1017,7 @@ def _ddr_vpu_count(tiles, needed, today, family, candidate):
     return best if best and -(-needed // best[0]) < -(-needed // today) else None
 
 
-def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
+def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None, widen=False):
     selection = tiles.selection
     geometry = selection.geometry
     shape = op.results[0].type.get_shape()
@@ -1050,7 +1056,8 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None):
     index, _, ports, _, _ = tiles.image(key, build)
     operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
-    return _vpu(geometry, index, ports, shape, width, operand_maps, entry), [index] * launches, dma_bytes
+    source = _vpu(geometry, index, ports, shape, width, operand_maps, entry, widen=widen)
+    return source, [index] * launches, dma_bytes
 
 
 def _cast_launch(index, source, result, status):
@@ -2136,7 +2143,8 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                     calls[index]["source_operand_maps"] = maps
                 if literal is not None:
                     calls[index]["source_literal"] = literal
-                source, launches, dma_bytes = _vpu_phase(tiles, row, ops[0], entry, operand_maps=maps, literal=literal)
+                source, launches, dma_bytes = _vpu_phase(tiles, row, ops[0], entry, operand_maps=maps, literal=literal,
+                                                         widen=cast is not None)
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=dma_bytes,

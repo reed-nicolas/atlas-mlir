@@ -1439,3 +1439,69 @@ def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap
     plan = _ddr_vpu_count(tiles, 40, 4, ("stream",), lambda size: (_VpuStreamKey(("stream",), size), None))
     assert (None if plan is None else plan[0]) == expected
     assert tried[:1] == ([] if onchip or refused == (9,) else [8])
+
+
+@pytest.mark.parametrize("widen", [False, True])
+def test_vpu_callback_reads_back_bf16_or_widened_words(tmp_path, widen):
+    import ctypes
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _vpu
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("host C compiler is unavailable")
+    ports = ([dict(index=0, address=0), dict(index=1, address=64)], dict(address=512))
+    c = r"""
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef struct { int (*write)(void *, uint64_t, const uint8_t *, size_t);
+                 int (*read)(void *, uint64_t, uint8_t *, size_t); void *context; } atlas_io;
+typedef struct { atlas_io io; void *host; int polls; } atlas_authored_context;
+static uint8_t memory[1024];
+static const uint32_t tile_image_0[1];
+static const int tile_buffers_0[2];
+static inline float atlas_float(uint32_t bits) {
+  float value;
+  memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+static int io_write(void *context, uint64_t address, const uint8_t *data, size_t bytes) {
+  memcpy(memory + address, data, bytes);
+  return 0;
+}
+static int io_read(void *context, uint64_t address, uint8_t *data, size_t bytes) {
+  memcpy(data, memory + address, bytes);
+  return 0;
+}
+static int atlas_host_ensure_loaded(void *host, const uint32_t *image, size_t words) { return 0; }
+static int atlas_host_start(void *host, const int *buffers, size_t count) {
+  memcpy(memory + 512, memory, 8);
+  memcpy(memory + 520, memory + 64, 8);
+  return 0;
+}
+static int atlas_host_wait(void *host, int polls) { return 0; }
+"""
+    source, library = tmp_path / "vpu.c", tmp_path / "vpu.so"
+    geometry = SimpleNamespace(result_bytes=8)
+    source.write_text(c + _vpu(geometry, 0, ports, (2, 5), 2, ((0, 1),), "vpu", widen=widen) + r"""
+int run(const uint16_t *input, void *output) {
+  atlas_authored_context ctx = {{io_write, io_read, 0}, 0, 0};
+  const void *inputs[] = {input};
+  void *outputs[] = {output};
+  return vpu(&ctx, inputs, outputs);
+}
+""")
+    subprocess.run([cc, "-O2", "-Wall", "-Werror", "-Wno-unused-parameter", "-shared", "-fPIC", str(source),
+                    "-o", str(library)], check=True)
+    run = ctypes.CDLL(str(library)).run
+    run.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    words = np.array([0x0000, 0x8000, 0x0001, 0x7f7f, 0x7f80, 0xff80, 0x7fc1, 0xffff, 0x3f80, 0xbf81], np.uint16)
+    result = np.zeros((2, 5), np.uint32 if widen else np.uint16)
+    assert run(words.ctypes.data, result.ctypes.data) == 0
+    np.testing.assert_array_equal(result.ravel(), words.astype(np.uint32) << 16 if widen else words)

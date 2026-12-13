@@ -1052,13 +1052,23 @@ class AuthoredSource(TypedSource):
             self._fp32_cast_members.update(covered)
 
     def _readout_cast(self, op):
-        """An attention readout publishes finite BF16 words, where narrowing its sole FP32 use is the identity."""
-        binding = self._checked_cast(op, "f32_to_bf16")
+        """A readout may store the words of its sole reader cast where that cast is exact on every stored word.
+
+        Attention readouts publish finite BF16 words, which narrowing returns unchanged, and widening any BF16 word is
+        exact, so a pointwise VPU row's readout may widen.
+        """
+        binding = self._checked_cast(op, "f32_to_bf16") or self._checked_cast(op, "bf16_to_f32")
         if binding is None or not binding["operand_single_use"] or not op.inputs[0].has_one_use():
             return None
         producer = op.inputs[0].owner
         if op.inputs[0] is not self.source_results.get((binding["operand"], 0)):
             return None
+        if binding["family"] == "bf16_to_f32":
+            row = (self.vpu_matches.get(producer) or (None,))[0]
+            if (row is None or not row.sequence or row.plan == "staged_row" or row.fp32_binary
+                    or self.implementation(producer, self._decls) != vpu_implementation(row)):
+                return None
+            return producer, (*TypedSource.covers(self, producer), producer)
         if producer in self.qk_scales:
             return producer, (*_qk_scale_match(producer, self.qk_scale_sites), producer)
         if getattr(producer, "name", None) in ("atlas.qk_matmul", "atlas.pv_matmul"):
