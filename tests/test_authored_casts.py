@@ -218,6 +218,43 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
         assert len(record["launches"]) == 3
 
 
+@pytest.mark.skipif(not os.getenv("ATLAS_OOT_BIN_DIR"), reason="requires Atlas tools")
+@pytest.mark.parametrize("refusal", ("every", "proof", "layout"))
+def test_refused_ddr_cast_stream_steps_down_above_the_window(monkeypatch, refusal):
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import exact_float_application, exact_float_device, limits
+    from atlas_mlir_native.authored_application import _cast_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+
+    plan, frames, probed = exact_float_application.prepare_plan, [], []
+
+    def recorded(source, **kwargs):
+        schedule = plan(source, **kwargs)
+        frame = kwargs.get("io_memory_bytes") or exact_float_device.prepare_source_plan(
+            source, io_memory_base=kwargs["io_memory_base"]).descriptor()["io_memory_bytes"]
+        frames.append((frame, len(schedule.launches)))
+        return schedule
+
+    def launches(prepare):
+        tiles = ImageSelection(deployment_design(None), bin_dir()).candidates
+        prepare(tiles)
+        frames.clear()
+        row = source_family("aten.to.dtype", "bf16_to_f32")
+        return len(_cast_phase(tiles, row, (1 << 20,), "phase")[1])
+
+    monkeypatch.setattr(limits, "DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT", 128_000_000)
+    monkeypatch.setattr(exact_float_application, "prepare_plan", recorded)
+    window = launches(lambda tiles: setattr(tiles, "admits", lambda key, build, **_: probed.append(key) or False))
+    (floor, expected), *streams = frames
+    assert window == expected and len(streams) > 1 and all(frame > floor for frame, _ in streams)
+    if refusal == "every":
+        return
+    refuse = {"proof": lambda tiles: tiles.selection._refusals.update({probed[0]: "injected proof refusal"}),
+              "layout": lambda tiles: tiles.layout_refusals.add(probed[0])}[refusal]
+    assert streams[0][1] <= launches(refuse) < window
+
+
 @pytest.mark.parametrize("refusal", (None, "extra_reader", "source_binding", "image"))
 def test_fp32_cast_fold_requires_exact_edges_and_image_proof(tmp_path, refusal):
     from m2m.ir.decompositions import _elementwise

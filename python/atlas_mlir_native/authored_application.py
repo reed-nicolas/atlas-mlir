@@ -1103,10 +1103,15 @@ def _cast_phase(tiles, row, shape, entry, *, discard=False):
     window = None
     if not selection.onchip:
         frame = selection.memory.end - base
-        stream = exact_float_application.prepare_plan(request, io_memory_base=base, io_memory_bytes=frame)
-        if len(stream.launches) < len(schedule.launches) and all(
-                tiles.admits(*leaf(body, frame)[1:], layout_optional=True) for body in stream.bodies):
-            schedule, window = stream, frame
+        floor = exact_float_device.prepare_source_plan(request, io_memory_base=base).descriptor()["io_memory_bytes"]
+        while frame > floor:
+            stream = exact_float_application.prepare_plan(request, io_memory_base=base, io_memory_bytes=frame)
+            if len(stream.launches) >= len(schedule.launches):
+                break
+            if all(tiles.admits(*leaf(body, frame)[1:], layout_optional=True) for body in stream.bodies):
+                schedule, window = stream, frame
+                break
+            frame //= 2
     indices, dma = [], []
     for body in schedule.bodies:
         plan, key, build = leaf(body, window)
