@@ -1,7 +1,9 @@
 """A refused lowered proof leaves the original authored graph runnable."""
 
+from hashlib import sha256
 import json
 import os
+import subprocess
 
 import pytest
 import torch
@@ -14,7 +16,7 @@ from xdsl.dialects.func import ReturnOp
 
 from atlas_mlir.deploy_session import SessionStages
 from atlas_mlir.toolchain import bin_dir, data_root
-from atlas_mlir_native import authored_application, device_image
+from atlas_mlir_native import authored_application, device_image, limits
 from atlas_mlir_native.authored_application import publish_application
 from atlas_mlir_native.authored_capture import _permutation_sites, _repeat_reshape_sites, _staged_source_sites, _vpu_literals
 from atlas_mlir_native.authored_images import ImageSelection
@@ -236,6 +238,9 @@ def test_onchip_window_preserves_host_pack(tmp_path):
     published = json.loads((out / "deployment.json").read_text())
     assert len(published["provider"]["images"]) == 1
     assert published["window_required_bytes"] + published["window_image_reserve_bytes"] <= published["window"]["bytes"]
+    placed = {row["sha256"] for row in published["provider"]["images"]}
+    bound, = (selection.bounds[key] for key, (image, *_) in selection._images.items() if sha256(image).hexdigest() in placed)
+    assert published["max_polls"] == limits.host_poll_budget(bound) < limits.host_poll_budget(max(selection.bounds.values()))
 
 
 @pytest.mark.parametrize("limit, image_count", [(None, 2), (37, 1)])
@@ -273,6 +278,7 @@ def test_f2_refusal_precedes_placement(tmp_path, monkeypatch, limit, image_count
     assert len(published["provider"]["images"]) == image_count
 
 
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_refused_cast_tail_preserves_host_route(tmp_path, monkeypatch):
     class CastAndRelu(torch.nn.Module):
         def forward(self, x, y):
@@ -362,6 +368,7 @@ def test_standalone_repeat_charges_resident_dispatch(tmp_path, monkeypatch):
         assert bound["instruction_bound"] == 5978
         assert bound["launch_instruction_bound"] == 5980
         assert bound["admitted"] is admitted
+        assert (5980 in selection.bounds.values()) is admitted
 
 
 @pytest.mark.parametrize("family", ["repeat_reshape", "permutation"])
@@ -410,3 +417,73 @@ def test_onchip_layout_overflow_retries_on_host(tmp_path, monkeypatch, family):
     command, = (cmd for cmd in adapter.commands if adapter.nodes[cmd["key"]] is op)
     assert command["target"] == "host"
     assert tuple(adapter.slots[key] for key in command["reads"]) == tuple(op.operands)
+
+
+def test_host_poll_budget_outlasts_every_proved_launch(tmp_path):
+    for bound in (1, 13, 14, 999_999, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT,
+                  limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT + 2):
+        polls = limits.host_poll_budget(bound)
+        cycles = limits.POLL_MARGIN * limits.CYCLES_PER_INSTRUCTION * bound
+        assert polls * limits.CYCLES_PER_POLL >= cycles > (polls - 1) * limits.CYCLES_PER_POLL
+    assert limits.host_poll_budget(1) == 77
+    assert limits.host_poll_budget(limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT) == 9_856_000_000
+    for bad in (0, -1, 1.0, None, True, limits.HOST_SIZE_MAX // 77 + 1):
+        with pytest.raises(ValueError):
+            limits.host_poll_budget(bad)
+    for polls, compiles in ((limits.host_poll_budget(80_361_999), True), (limits.HOST_SIZE_MAX, True),
+                            (limits.HOST_SIZE_MAX + 1, False)):
+        header, _ = authored_application._driver(dict(outputs=[], provider={}, max_polls=polls,
+            host_map=dict(imem_address=0, csr_address=0, imem_bytes=4)), dict(address=0, bytes=0), [])
+        lines = [line for line in header.splitlines() if "MAX_POLLS" in line]
+        source = tmp_path / "polls.c"
+        source.write_text("#include <stddef.h>\n#include <stdint.h>\n" + "\n".join(lines) +
+                          "\nsize_t polls(void) { return MERLIN_DEPLOYMENT_MAX_POLLS; }\n")
+        built = subprocess.run(["riscv64-unknown-elf-gcc", "-march=rv64imafd", "-mabi=lp64d", "-std=c11",
+                                "-Werror", "-c", source, "-o", tmp_path / "polls.o"], capture_output=True)
+        assert (built.returncode == 0) is compiles and polls > 0xFFFFFFFF
+
+
+def test_provider_wait_covers_every_checked_placed_bound(tmp_path):
+    from merlin.compiler.semantic.target_binding import NativeCompilationError
+    from atlas_mlir_native.provider_deployment import _max_polls
+
+    def placed(relative, name, bound, cap, admitted=True):
+        (tmp_path / relative).mkdir(exist_ok=True)
+        (tmp_path / relative / name).write_text(json.dumps(dict(instruction_bound=bound, max_instructions=cap,
+                                                                admitted=admitted)))
+        return relative
+
+    cap = limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
+    small = placed("small", "pointwise-instruction-bound.json", 37, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+    placed("small", "restoration-instruction-bound.json", 41, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+    resident = placed("resident", "layout-instruction-bound.json", cap, cap)
+    saved = placed("saved", "row-loop-instruction-bound.json", 2 * cap, 2 * cap)
+    assert _max_polls(tmp_path, [[small], []], 0) == limits.host_poll_budget(41)
+    assert _max_polls(tmp_path, [[resident], [small, resident]], 2) == limits.host_poll_budget(cap + 2)
+    assert _max_polls(tmp_path, [[small], [saved]], 0) == limits.host_poll_budget(2 * cap)
+    (tmp_path / "unproved").mkdir()
+    placed("above", "float-instruction-bound.json", cap + 1, cap)
+    placed("refused", "quantizer-instruction-bound.json", 5, 10, admitted=False)
+    placed("huge", "instruction-bound.json", limits.HOST_SIZE_MAX, limits.HOST_SIZE_MAX)
+    for bad in ("unproved", "above", "refused", "huge"):
+        with pytest.raises(NativeCompilationError):
+            _max_polls(tmp_path, [[small], [bad]], 0)
+
+
+def test_provider_and_counted_row_block_paths_refuse_above_the_frozen_cap(tmp_path, monkeypatch):
+    import importlib
+    import re
+    from merlin.compiler.semantic.target_binding import NativeCompilationError
+    from atlas_mlir_native import quantized_row_blocks_c
+    from atlas_mlir_native.provider_deployment import deployment_requirements
+
+    refused = re.escape(f"qualified only up to {limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT:,} instructions per launch, "
+                        f"and the effective limit is {limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT:,}")
+    for call in (lambda: deployment_requirements([], tmp_path),
+                 lambda: importlib.import_module("atlas_mlir_native.quantized_row_blocks"),
+                 lambda: importlib.import_module("atlas_mlir_native.quantized_loop_c"),
+                 lambda: quantized_row_blocks_c.prepare_c_package(None, tmp_path, "rows", target_source=tmp_path)):
+        with pytest.raises(NativeCompilationError, match=refused):
+            call()
+    monkeypatch.setattr(limits, "DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT", limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+    limits.require_frozen_instruction_limit("provider placement")

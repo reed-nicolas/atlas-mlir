@@ -11,6 +11,7 @@ from math import prod
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 
 from atlas_mlir_native.options import current_codegen_options
 from merlin.compiler.semantic.search.exploration import SearchLimits
@@ -75,7 +76,7 @@ class SizingFailure:
     counted_work: bool = False
 
 
-def untimed_bound(source, report):
+def untimed_bound(source, report, max_instructions=None):
     """Use the existing spill-aware CFG proof, without inventing word costs."""
     if (report.get('schema') != 'atlas.virtual_resource_plan.v1'
             or report.get('planning_succeeded') is not True
@@ -95,7 +96,7 @@ def untimed_bound(source, report):
         words.extend({'word_index': start + i,
                       'fields': {'atlas.virtual_cfg_block': index}} for i in range(count))
     # These count-only rows are never an executable image or native evidence.
-    bound = instruction_bound(source, report['cfg_contract'], {'instructions': words})
+    bound = instruction_bound(source, report['cfg_contract'], {'instructions': words}, max_instructions=max_instructions)
     bound['exceeds_physical_instruction_limit'] = not bound.pop('admitted')
     bound.update(kind='untimed_rejection_lower_bound', machine_artifact_qualified=False)
     return bound
@@ -337,7 +338,7 @@ def _evidence_names(reason, record):
     return tuple(names)
 
 
-def _check_construction_evidence(plan, compiled, sizing, route, role, manifest):
+def _check_construction_evidence(plan, compiled, sizing, route, role, manifest, limit):
     """Rederive a refusal from source-bound evidence in a real native leaf."""
     from .quantized_loop import execution_layout, virtual_source
 
@@ -370,7 +371,7 @@ def _check_construction_evidence(plan, compiled, sizing, route, role, manifest):
             or identity.get('profile_sha256') != AtlasNativeBinding.profile().digest()
             or identity.get('search_limits') != asdict(SearchLimits())
             or identity.get('compiler_proof_limits') != 'defaults'
-            or identity.get('physical_instruction_limit') != functional_instruction_limit()
+            or identity.get('physical_instruction_limit') != limit
             or any(identity.get('tool_sha256',{}).get(name) != manifest.get(name.replace('-','_')+'_sha256')
                    for name in ('atlas-opt','atlas-emit'))):
         raise ValueError('quantized construction evidence source or settings differ')
@@ -380,7 +381,7 @@ def _check_construction_evidence(plan, compiled, sizing, route, role, manifest):
         raise ValueError('quantized construction report is not unqualified planning evidence')
     reason = route['reason']
     if reason in {'untimed_instruction_bound','physical_instruction_bound'}:
-        untimed = untimed_bound(virtual,report)
+        untimed = untimed_bound(virtual,report,limit)
         if (json.loads(payloads['untimed-bound.json']) != untimed
                 or sizing.get('untimed_instruction_bound') != untimed['instruction_bound']
                 or sizing.get('resource_prepared_virtual_sha256') != sha256(payloads['resource-virtual.mlir']).hexdigest()):
@@ -407,7 +408,7 @@ def _check_construction_evidence(plan, compiled, sizing, route, role, manifest):
             or receipt.get('verifier_limits') != 'compiler defaults'):
         raise ValueError('quantized construction checked lowering receipt differs')
     if reason == 'physical_instruction_bound':
-        actual = instruction_bound(virtual,machine,program)
+        actual = instruction_bound(virtual,machine,program,max_instructions=limit)
         if (json.loads(payloads['checked/physical-bound.json']) != actual or actual['admitted']
                 or sizing.get('physical_instruction_bound') != actual['instruction_bound']):
             raise ValueError('quantized construction physical proof differs')
@@ -519,8 +520,8 @@ def publication_record(record):
     return result
 
 
-def selected_route(plan, compiled):
-    """Check source/profile and native identities of the published choice."""
+def selected_route(plan, compiled, *, instruction_limit=None):
+    """Check source/profile and native identities of the published choice under its recorded instruction limit."""
     from .already_quantized import _native_bodies
     from .quantized_loop import _execution_geometry
 
@@ -539,9 +540,11 @@ def selected_route(plan, compiled):
             or route.get('sizing_sha256') != sha256(raw).hexdigest()
             or sizing.get('native_publication') is not False):
         raise ValueError('quantized route selection identity differs')
+    limit = functional_instruction_limit(SimpleNamespace(functional_instruction_limit=route.get('physical_instruction_limit')
+        if instruction_limit is None else instruction_limit))
     for key,expected in dict(source_request_digest=plan.source.digest(),
             target_identity=plan.source.target_identity,selected_io_memory_bytes=dram_slots()*TILE_BYTES,
-            physical_instruction_limit=functional_instruction_limit()).items():
+            physical_instruction_limit=limit).items():
         if route.get(key) != expected or sizing.get(key) != expected:
             raise ValueError('quantized route differs from source or selected profile: '+key)
     if (route.get('route') not in {'counted','k32_tiles'} or route['route'] != sizing.get('route')
@@ -559,9 +562,9 @@ def selected_route(plan, compiled):
     if route['route'] == 'counted':
         bound = json.loads((compiled/'restoration-instruction-bound.json').read_text())
         if (route['reason'] != 'physical_bound_admitted' or bound.get('admitted') is not True
-                or bound.get('max_instructions') != functional_instruction_limit()
+                or bound.get('max_instructions') != limit
                 or type(bound.get('instruction_bound')) is not int
-                or not 0 < bound['instruction_bound'] <= functional_instruction_limit()
+                or not 0 < bound['instruction_bound'] <= limit
                 or sizing.get('physical_instruction_bound') != bound['instruction_bound']):
             raise ValueError('counted publication lacks its physical bound')
         manifest = json.loads((compiled/'manifest.json').read_text())
@@ -571,7 +574,7 @@ def selected_route(plan, compiled):
             request_digest=plan.source.digest(),target_identity=plan.source.target_identity)
         actual = instruction_bound((compiled/'atlas-virtual.mlir').read_text(),
             (compiled/'atlas-machine.mlir').read_text(),
-            json.loads((compiled/'physical-program.json').read_text()), schema=bound['schema'])
+            json.loads((compiled/'physical-program.json').read_text()), schema=bound['schema'], max_instructions=limit)
         actual['scalar_fallback_tile_budget'] = fallback_tiles(plan)
         from .quantized_loop import execution_layout, virtual_source
         execution = json.loads((compiled/'execution_plan.json').read_text())
@@ -591,10 +594,10 @@ def selected_route(plan, compiled):
         elif reason in {'untimed_instruction_bound','physical_instruction_bound'}:
             key = 'untimed_instruction_bound' if reason.startswith('untimed') else 'physical_instruction_bound'
             value = sizing.get(key)
-            admitted = type(value) is int and value > functional_instruction_limit()
+            admitted = type(value) is int and value > limit
         elif reason == 'encoded_instruction_memory':
-            count,limit = sizing.get('encoded_words',sizing.get('planned_words')),sizing.get('program_word_limit')
-            admitted = type(count) is int and type(limit) is int and 0 < limit <= 32768 and count > limit
+            count,words = sizing.get('encoded_words',sizing.get('planned_words')),sizing.get('program_word_limit')
+            admitted = type(count) is int and type(words) is int and 0 < words <= 32768 and count > words
         else:
             admitted = False
         if not admitted or getattr(plan,'epilogue_precision',None) is not None:
@@ -610,7 +613,7 @@ def selected_route(plan, compiled):
             verify_native_publication(compiled/role,manifest,engine='merlin_native',
                 request_digest=body.digest(),target_identity=plan.source.target_identity)
             if index == 0:
-                _check_construction_evidence(plan,compiled,sizing,route,role,manifest)
+                _check_construction_evidence(plan,compiled,sizing,route,role,manifest,limit)
             expected.append(dict(path=role,manifest_sha256=_digest(path),
                                  binary_sha256=manifest['binary_sha256']))
     if route.get('programs') != expected:

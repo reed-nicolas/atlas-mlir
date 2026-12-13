@@ -9,6 +9,8 @@ from pathlib import Path
 from merlin.compiler.semantic.model import KernelRequest
 from merlin.compiler.semantic.target_binding import verify_native_publication
 
+from .limits import require_frozen_instruction_limit
+require_frozen_instruction_limit("counted quantized export")
 from .already_quantized import prepare_source
 from .binding import TARGET_IDENTITY
 from .exponent_restoration import EXPONENT_PAGE_PAYLOAD_BYTES
@@ -310,6 +312,7 @@ def finalize_resident_c_package(state, *, target_source=None):
 
 def prepare_c_package(source, compiled, name, *, target_source, _resident_runtime=None):
     """Export one checked contraction image and preserve dense source inputs."""
+    require_frozen_instruction_limit("counted quantized export")
     if (Path(compiled)/'row-block-manifest.json').is_file():
         from .quantized_row_blocks_c import prepare_c_package as prepare_rows
         return prepare_rows(source, compiled, name, target_source=target_source)

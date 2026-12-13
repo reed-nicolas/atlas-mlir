@@ -95,7 +95,7 @@ static __attribute__((unused)) int atlas_float_dispatch(const atlas_float_plan *
 
 def max_leaf_elements(plan):
     """Scale the conservative slice policy; prove the actual image separately."""
-    from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
+    from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
     from .options import current_codegen_options
 
     budget = functional_instruction_limit()
@@ -109,7 +109,7 @@ def max_leaf_elements(plan):
         tiles = max(1, (budget - CAST_FIXED_INSTRUCTIONS) // tile_charge)
         full_tile_lanes = TILE_BYTES // max(plan.width, plan.output_width)
         return tiles * full_tile_lanes
-    factor = max(1, budget // DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT)
+    factor = max(1, budget // FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
     maximum = MAX_LEAF_ELEMENTS[plan.op] * factor
     if plan.op in ('bf16_add', 'bf16_sub'):
         # One route word per tile in the private 2-KiB admission table.

@@ -117,3 +117,37 @@ def test_real_oversized_panel_uses_checked_paired_candidate():
         selected = size_counted(plan, target_source=ROOT, operand_reuse='panel-cache')
         assert selected.record()['route'] == 'counted'
         assert selected.record()['operand_reuse_requested'] == 'paired-cache'
+
+
+@pytest.mark.parametrize('recorded', (1_000_000, 128_000_000))
+def test_encoded_imem_refusal_replays_under_its_recorded_instruction_limit(tmp_path, recorded):
+    from atlas_mlir_native import quantized_loop_sizing as sizing
+    from atlas_mlir_native.already_quantized import _native_bodies
+    from atlas_mlir_native.binding import TILE_BYTES, dram_slots, io_memory_base
+    from atlas_mlir_native.quantized_loop import _execution_geometry
+
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    for name in ('atlas-opt', 'atlas-emit'):
+        (tools / name).write_bytes(name.encode())
+    with codegen_options(replace(current_codegen_options(), io_memory_bytes=67108864)), \
+            patch.dict('os.environ', ATLAS_OOT_BIN_DIR=str(tools)), \
+            patch.object(sizing, 'verify_native_publication'), \
+            patch.object(sizing, '_check_construction_evidence') as evidence:
+        plan = plan_for(4, 256, 2048)
+        for role, _ in _native_bodies(plan):
+            (tmp_path / role).mkdir()
+            (tmp_path / role / 'manifest.json').write_text(json.dumps(dict(
+                io_memory_bytes=dram_slots() * TILE_BYTES, binary_sha256='0' * 64, stage_artifacts={},
+                atlas_opt_sha256=sizing._digest(tools / 'atlas-opt'), atlas_emit_sha256=sizing._digest(tools / 'atlas-emit'))))
+        _, end = _execution_geometry(plan)
+        record = dict(schema='atlas.quantized_counted_sizing.v1', native_publication=False, route='k32_tiles',
+                      reason='encoded_instruction_memory', source_request_digest=plan.source.digest(),
+                      target_identity=plan.source.target_identity, selected_io_memory_bytes=dram_slots() * TILE_BYTES,
+                      physical_instruction_limit=recorded, counted_frame_bytes=end - io_memory_base(),
+                      io_memory_base=io_memory_base(), planned_words=32769, program_word_limit=32768)
+        saved = SimpleNamespace(record=lambda: record, read=lambda name: name.encode())
+        with codegen_options(replace(current_codegen_options(), execution_instruction_limit=recorded)):
+            sizing.publish_route(plan, tmp_path, saved, target_source=tmp_path)
+        assert sizing.selected_route(plan, tmp_path) == 'k32_tiles'
+        assert evidence.call_args.args[-1] == recorded
