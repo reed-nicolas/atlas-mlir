@@ -34,9 +34,13 @@ expected and do not establish a K-unrolling speedup.
 ## Compose looped virtual regions
 
 `--compose-atlas-program` takes an ordered list of virtual functions in the
-module attribute `atlas.program_entries`. Each function must return one virtual
-state and use explicit DMA with bounded output storage. Their output ranges must
-form one contiguous interval; the pass cannot grant write permission to gaps
+module attribute `atlas.program_entries`. Each function returns its virtual
+state, then the values it hands to the next entry, which takes them as its
+arguments; the first entry takes none and the last hands none. Handed values
+cross block arguments, so the spill pass keeps them in VMEM. Entries use
+explicit DMA with bounded output storage, and an entry that stores nothing needs
+no output range. Each entry's declaration of a pinned slot becomes one slot.
+Their output ranges must form one contiguous interval; the pass cannot grant write permission to gaps
 between buffers. Indexed local ports and calls are rejected. Matching target
 attributes are preserved, and the smallest supplied code-size ceiling applies
 to the joined program. The pass clones regions and threads state through MLIR block

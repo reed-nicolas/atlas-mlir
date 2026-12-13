@@ -396,6 +396,88 @@ def _authored_fixture(name):
     return path
 
 
+def test_capture_keeps_the_legacy_linear_when_its_output_width_does_not_bind(tmp_path):
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class Linear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(32, 64, dtype=torch.bfloat16)
+            with torch.no_grad():
+                self.linear.weight.mul_(torch.logspace(0, 4, 64, base=2, dtype=torch.bfloat16)[:, None])
+
+        def forward(self, x):
+            return torch.relu(self.linear(x))
+
+    def factory():
+        torch.manual_seed(0)
+        return Linear()
+
+    x = torch.linspace(1, -1, 1024, dtype=torch.bfloat16).reshape(32, 32)
+    samples = [(x,), (x.flip(0),)]
+    assert export_module(factory, samples, samples, algo="atlas_v1_awq_tile_static", out_dir=tmp_path / "bundle")["ok"]
+    make_bundle_manifest(tmp_path / "bundle")
+    root = capture_authored(tmp_path / "bundle", tmp_path / "authored")
+    model = (root / "programs/forward/model.mlir").read_text()
+    assert "m2m_contract." not in model and "atlas.quantize_act" in model and "atlas.qlinear" in model
+
+
+def _lone_bound_map(tmp_path):
+    """K=64 leaves the quantizer and linear unbound while the 32x32 ReLU still binds as a map."""
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    def factory():
+        torch.manual_seed(0)
+        return torch.nn.Sequential(torch.nn.Linear(64, 32, dtype=torch.bfloat16), torch.nn.ReLU())
+
+    x = torch.linspace(1, -1, 2048, dtype=torch.bfloat16).reshape(32, 64)
+    samples = [(x,), (x.flip(0),)]
+    assert export_module(factory, samples, samples, algo="atlas_v1_awq_tile_static", out_dir=tmp_path / "bundle")["ok"]
+    make_bundle_manifest(tmp_path / "bundle")
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    root = capture_authored(tmp_path / "bundle", tmp_path / "authored", design)
+    policy = json.loads((root.parent / "source.json").read_text())["adapter"]["policy_sha256"]
+    return design, compile_mixed(root, tmp_path / "mixed", design=design, program="forward", authored=True,
+                                 policy_sha=policy)
+
+
+def test_a_lone_bound_map_runs_as_its_own_atlas_image(tmp_path):
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import publish_application
+
+    design, mixed = _lone_bound_map(tmp_path)
+    assert [(row["op"], row["target"]) for row in mixed.manifest["instructions"]] == [
+        ("atlas.quantize_act", "device"), ("atlas.qlinear", "device"), ("m2m_contract.map", "device")]
+    publish_application(mixed, design, tmp_path / "application", clock=1, binaries=bin_dir(),
+                        runtime=data_root() / "runtime")
+    calls = json.loads((tmp_path / "application/deployment.json").read_text())["calls"]
+    assert [(member["family"], member["mapping"]) for call in calls for member in call.get("members", ())] == [
+        ("relu", "vpu_relu")]
+
+
+def test_a_refused_bound_map_has_no_host_route(tmp_path, monkeypatch):
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native import authored_application
+
+    def refuse(*args, **kwargs):
+        raise ValueError("injected bound image refusal")
+
+    monkeypatch.setattr(authored_application, "_connected_phase", refuse)
+    design, mixed = _lone_bound_map(tmp_path)
+    assert mixed.manifest["instructions"][-1]["target"] == "host"
+    with pytest.raises(ValueError, match="a bound contract has no host route"):
+        authored_application.publish_application(mixed, design, tmp_path / "application", clock=1,
+                                                 binaries=bin_dir(), runtime=data_root() / "runtime")
+
+
 def test_load_capture_without_quantizer_reference_sites(tmp_path):
     root = capture_authored(_authored_fixture("k64"), tmp_path / "authored")
     binding_path = root.parent / "source.json"

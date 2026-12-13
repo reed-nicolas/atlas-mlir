@@ -25,8 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 sys.path.insert(0, str(ROOT / "python"))
-from atlas_mlir_native import authored_quantize
-from atlas_mlir_native.device_image import load_policy, virtual_to_image
+from atlas_mlir_native import authored_quantize, connected
+from atlas_mlir_native.device_image import load_policy, prove_instruction_budget, virtual_to_image
 from atlas_mlir_native.soc import SOC
 from atlas_mlir_native.tile_abi import TileABI
 
@@ -42,27 +42,32 @@ def checked_input(source: Path, context: dict):
     module = parse(text)
     module.verify()
     verify(module, [design])
+    entry = list(module.ops)
     tiles = [op for op in module.walk() if op_name(op) in ("merlin_iface.tile", SCALED)]
+    dispatches = [op for op in module.walk() if op_name(op) == "merlin_iface.dispatch"]
+    if dispatches and (len(dispatches) != 1 or "mappings" not in dispatches[0].attributes
+                       or list(entry[0].body.blocks[0].ops)[0] is not dispatches[0]
+                       or len(entry[0].body.blocks[0].ops) != 2):
+        raise ValueError("a connected dispatch compiles alone as its entry's one operation")
     if not tiles:
         raise ValueError("input has no placed tile contractions")
     bound = [tile for tile in tiles if op_name(tile) == SCALED or design.is_map(tile.attributes["mapping"].data)]
-    if bound and len(tiles) != 1:
-        raise ValueError("a bound contract compiles alone")
+    if bound and len(tiles) != 1 and len(bound) != len(tiles) * len(dispatches):
+        raise ValueError("a bound contract compiles alone or connected")
     if bound:
-        entry = list(module.ops)
-        block = entry[0].body.block
+        block, outer = entry[0].body.block, dispatches[0] if dispatches else bound[0]
         if (len(entry) != 1 or module.attributes["merlin_iface.program"].data != entry[0].sym_name.data
-                or list(bound[0].operands) != list(block.args)
-                or list(block.last_op.operands) != list(bound[0].results)):
+                or list(outer.operands) != list(block.args)
+                or list(block.last_op.operands) != list(outer.results)):
             raise ValueError("a bound contract requires its canonical entry: the stamped symbol and its arguments and "
                              "results in declared order")
     policy = load_policy(ROOT)
     if context.get("knobs", {}) != policy.knob_values():
         raise ValueError("unsupported OOT knob selection")
     mappings = {tile.attributes["mapping"].data for tile in tiles}
-    if len(mappings) != 1 or not mappings.issubset(policy.manifest.tile_mappings):
+    if len(mappings) != 1 and not dispatches or not mappings.issubset(policy.manifest.tile_mappings):
         raise ValueError("a native image requires a single admitted Atlas tile mapping")
-    mapping_id, = mappings
+    mapping_id = next(iter(mappings)) if len(mappings) == 1 else None
     recipe = context.get("quantization")
     if mapping_id == "mxu0_matmul" and not recipe:
         raise ValueError("MXU0 requires the admitted raw finite FP8 recipe")
@@ -84,7 +89,7 @@ def checked_input(source: Path, context: dict):
             for role in ("first_product", "next_product"):
                 products.setdefault(roles[role], 0)
             products[roles["next_product" if len(tile.operands) == 3 else "first_product"]] += 1
-        return text, design, policy, mapping_id, products, [], bound[0]
+        return text, design, policy, mapping_id, products, [], dispatches[0] if dispatches else bound[0]
     mapping = design.software["mappings"][mapping_id]
     roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
     expected = Counter({roles["first_product"]: 0, roles["next_product"]: 0})
@@ -161,10 +166,20 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             passes.extend(name.partition("=")[0] for name in names)
 
         abi_path = work / "abi.json"
-        mapped = bound is not None and design.is_map(bound.attributes["mapping"].data)
+        chain = bound is not None and op_name(bound) == "merlin_iface.dispatch"
+        mapped = bound is not None and not chain and design.is_map(bound.attributes["mapping"].data)
+        kind = connected.KINDS.get(bound.attributes["mapping"].data) if mapped else None
         lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"], ["--allow-unregistered-dialect"])
         contraction = "tile.mlir"
-        if mapped:
+        if chain or kind not in (None, "quantize"):
+            # A lone map other than the quantizer compiles as a chain of one.
+            rows = connected.members(bound) if chain else [dict(kind=kind, op=bound, operands=[("arg", 0)])]
+            chain, mapped = True, False
+            abi = connected.compile_chain(rows, geometry, work, lower, scaled_tile_program)
+            abi_path.write_text(json.dumps(abi))
+            products["VMUL_BF16"] = sum(row["kind"] == "scaled" for row in rows)
+            products["VADD_BF16"] = sum(row["kind"] == "scaled" and len(row["op"].operands) == 5 for row in rows)
+        elif mapped:
             plan = quantizer_plan(tile_stage(work / "tile.mlir", "atlas_tile.vpu_quantize_static"), geometry)
             (work / "virtual.mlir").write_text(authored_quantize.virtual_program(plan))
             inputs, outputs = plan.ports()
@@ -178,18 +193,18 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if readout is not None:
             options += f" authored-readout={readout} load-sides={load_sides} tile-count={tile_count}"
-        if not mapped:
+        if not mapped and not chain:
             lower(contraction, "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi = json.loads(abi_path.read_text())
         input_bytes = (sum(port["bytes"] for port in abi["inputs"]) if readout is not None
                        else len(abi["inputs"]) * geometry.result_bytes)
         # A packed DDR image addresses each operand and result frame by DMA through
         # private staging, so only the image gate's deployment memory bounds it.
-        windowed = readout is None and not mapped or context.get("atlas_placement") == "onchip"
+        windowed = readout is None and not mapped and not chain or context.get("atlas_placement") == "onchip"
         if windowed and (input_bytes > geometry.input_slots * geometry.result_bytes
                          or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
-        if readout in ("scale", "bias", "qk_scale"):
+        if readout in ("scale", "bias", "qk_scale") and not chain:
             # Each independent output tile applies its own terminal readout; a
             # streamed image emits its per-tile body once inside the counted loop.
             results = len(abi["outputs"]) // tile_count
@@ -200,9 +215,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         image, words, counts, acknowledged = virtual_to_image(work, lower, emit, design, policy, products, geometry,
                                                               check_binary, check_image, mapping=mapping,
                                                               residency=residency)
-        if mapped and any(not counts.get(stage["instruction"]) for stage in
-                          design.software["mappings"][bound.attributes["mapping"].data]["stages"]):
+        maps = [row["op"] for row in rows if row["kind"] != "scaled"] if chain else [bound] if mapped else []
+        if any(not counts.get(stage["instruction"]) for op in maps
+               for stage in design.software["mappings"][op.attributes["mapping"].data]["stages"]):
             raise ValueError("the image omits an instruction its mapping declares")
+        if chain:
+            prove_instruction_budget(work, binaries)
         record = {
             "schema": "merlin.oot.compile", "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "design_sha256": design.sha256, "mapping": mapping, "passes": passes, "knobs": policy.knob_values(),

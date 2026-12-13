@@ -448,6 +448,14 @@ static inline uint16_t atlas_scale_word(int64_t exponent) {{
   if (exponent >= -126) return (uint16_t)((exponent + 127) << 7);
   return (uint16_t)(1u << (exponent - ({EXPONENT_MIN})));
 }}
+static inline int atlas_operand_scales_admitted(uint8_t code, int32_t exponent) {{
+  return code != 255u && exponent >= -127 && exponent <= 127 && atlas_scale_admitted((int64_t)code - 127 + exponent);
+}}
+static inline int atlas_restored_admitted(uint16_t word, int64_t sum) {{
+  const uint16_t magnitude = word & 0x7fffu;
+  return magnitude < 0x7f80u && (magnitude == 0u || magnitude >= 0x0080u) &&
+         !(magnitude == 0u && sum <= -116) && !(magnitude == 0x0080u && sum <= -109);
+}}
 static inline int atlas_readout_admitted(uint16_t result, uint16_t bias) {{
   const uint16_t magnitude = result & 0x7fffu;
   return magnitude < 0x7f80u &&
@@ -1541,9 +1549,232 @@ def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
     return _linear(geometry, shape, operation, selected, per_channel, entry, widen=widen, packed=packed), launches
 
 
+def _bound_program(design, ops):
+    """Bound operations as Merlin materializes them under the declared design; several run as one connected dispatch."""
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.materialize import connect, stamp
+    from merlin.compiler.interface.tiles import PINS, materialize_tiles
+    from xdsl.dialects.builtin import ModuleOp
+    from xdsl.dialects.func import FuncOp, ReturnOp
+    from xdsl.ir import Block, Region
+
+    ops = list(ops) if isinstance(ops, (list, tuple)) else [ops]
+    operands = list(dict.fromkeys(value for op in ops for value in op.operands if value.owner not in ops))
+    block = Block(arg_types=[value.type for value in operands])
+    values = dict(zip(operands, block.args, strict=True))
+    for op in ops:
+        bound = type(op).create(operands=[values[value] for value in op.operands],
+                                result_types=[value.type for value in op.results], attributes={
+            name: op.attributes[name] for name in (*PINS, "configuration") if name in op.attributes})
+        values.update(zip(op.results, bound.results, strict=True))
+        block.add_op(bound)
+    outputs = [values[value] for value in ops[-1].results]
+    block.add_op(ReturnOp(*outputs))
+    function = FuncOp("forward", ([value.type for value in operands], [value.type for value in outputs]), Region(block))
+    module = ir.parse(ir.print_generic(ModuleOp([function])))
+    materialize_tiles(module, [design], None)
+    if len(ops) > 1:
+        function = ir.entry_function(module)
+        connect(function, list(function.body.block.ops)[:-1], {})
+    stamp(module, "forward", {design.name: design.sha256})
+    return ir.print_generic(module)
+
+
+def _bound_image(tiles, op):
+    from merlin.compiler.interface.tiles import configuration
+    from merlin.contracts import write_design
+    from merlin.oot.repository import hooks, manifest
+    from merlin.oot.repository.composition import resolve
+    from merlin.oot.repository.driver import check_compile_record, run_command
+
+    selection = tiles.selection
+    if isinstance(op, (list, tuple)):
+        key = ("bound", _bound_program(selection.design, op))
+    else:
+        key = ("bound", op.name, tuple(str(value.type) for value in op.operands),
+               tuple(sorted(configuration(op).items())))
+
+    def build(work):
+        design, root = selection.design, data_root()
+        work.mkdir(parents=True)
+        write_design(design, work / "design")
+        (work / "interface.mlir").write_text(_bound_program(design, op))
+        backend = manifest.load(root)
+        context = hooks.context(hooks.load(root, backend), designs={design.name: str(work / "design")})
+        if selection.onchip:
+            context["atlas_placement"] = "onchip"
+        (work / "context.json").write_text(json.dumps(context))
+        error = run_command(backend.compile, root, {"input": str(work / "interface.mlir"), "out": str(work / "compiled"),
+                                                    "context": str(work / "context.json")}, 600.0)
+        error = error or check_compile_record(resolve(root), work / "compiled")
+        if error:
+            raise ValueError(f"bound contract compile failed: {error}")
+        compiled = work / "compiled"
+        abi = json.loads((compiled / "abi.json").read_text())
+        return (compiled / "program.bin").read_bytes(), (abi["inputs"], abi["outputs"]), True, None, compiled
+
+    return tiles.image(key, build)
+
+
+def _bound_quantize_phase(tiles, adapter, op, entry, writes=None):
+    from merlin.compiler.interface.tiles import configuration
+
+    writes = list(op.results) if writes is None else writes
+    index, _, (inputs, outputs), _, _ = _bound_image(tiles, op)
+    plan = authored_quantize.QuantizerImage(prod(op.operands[0].type.get_shape()),
+                                            configuration(op)["scale_code"] - 127,
+                                            tiles.selection.geometry.input_base, code=True)
+    if (inputs, outputs) != tuple(map(list, plan.ports())):
+        raise ValueError("bound quantizer image differs from its static pack plan")
+    traffic = plan.traffic()
+    site, = op.attributes["prov.original_sites"]
+    dma = traffic["load_bytes"] + traffic["store_bytes"]
+    source = authored_quantize.source(plan, index, entry, [writes.index(result) for result in op.results])
+    return source, [index], dict(
+        family="quantize_act", dma_bytes_per_invocation=dma, dma_max_bytes_per_invocation=dma,
+        quantizer_launches=[dict(image=index, groups=1, **traffic)],
+        reference_sites=[adapter.quantizer_reference_sites[site.data]])
+
+
+def _bound_scaled_phase(tiles, adapter, op, entry, writes=None):
+    geometry = tiles.selection.geometry
+    rows, cols = geometry.tile_m, geometry.tile_n
+    group = cols // geometry.result_registers
+    _scaled_operands(adapter, op)
+    index, _, (inputs, outputs), _, _ = _bound_image(tiles, op)
+    biased = len(op.operands) == 5
+    copies = [f"  if (ctx->io.write(ctx->io.context, {port['address']}u, {value}, {port['bytes']}u)) return -2;"
+              for port, value in zip(inputs, ("inputs[0]", "inputs[2]", "(const uint8_t *)scale", "inputs[4]"))]
+    product, = outputs
+    # The image adds the bias to the restored words, so a biased call admits only sums that keep them normal.
+    admitted = "(word & 0x7fffu) >= 0x7f80u" if biased else "!atlas_restored_admitted(word, sum[j])"
+    bias = """
+    if (sum[j] <= -109 || (((const uint16_t *)inputs[4])[j] & 0x7fffu) >= 0x7f80u) return -3;""" if biased else ""
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  const uint8_t *code = inputs[1];
+  const int32_t *sw = inputs[3];
+  uint16_t *result = outputs[0];
+  uint16_t scale[{cols}];
+  int64_t sum[{cols}];
+  for (size_t j = 0; j < {cols}u; ++j) {{
+    sum[j] = (int64_t)code[0] - 127 + sw[j];
+    if (!atlas_operand_scales_admitted(code[0], sw[j])) return -3;
+    scale[j] = atlas_scale_word(sum[j]);{bias}
+  }}
+{chr(10).join(copies)}
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+  if (ctx->io.read(ctx->io.context, {product['address']}u, (uint8_t *)ctx->result, {product['bytes']}u)) return -2;
+  for (size_t i = 0; i < {rows}u; ++i)
+    for (size_t j = 0; j < {cols}u; ++j) {{
+      const uint16_t word = ctx->result[j / {group}u * {rows * group}u + i * {group}u + j % {group}u];
+      if ({admitted}) return -3;
+      result[i * {cols}u + j] = word;
+    }}
+  return 0;
+}}
+"""
+    dma = sum(port["bytes"] for port in (*inputs, *outputs))
+    return source, [index], dict(family="scaled_tile", dma_bytes_per_invocation=dma)
+
+
+def _scaled_operands(adapter, op):
+    by_value = {value: key for key, value in adapter.slots.items()}
+    if not all(by_value[value] in adapter.constants for value in op.operands[2:]):
+        raise ValueError("a scaled tile requires immutable codes, exponents and bias")
+    weight = adapter.constants[by_value[op.operands[2]]].view(np.uint8)
+    if ((weight != 0) & ((weight & 0x7f) < 8)).any() or ((weight & 0x7f) == 127).any():
+        raise ValueError("the authored weights contain unsupported FP8 codes")
+
+
+def _connected_phase(tiles, adapter, members, entry):
+    """One Atlas image that runs a lone bound map, or the bound operations Merlin connected into one dispatch, in order."""
+    from merlin.compiler.interface.tiles import configuration
+
+    geometry = tiles.selection.geometry
+    rows, cols = geometry.tile_m, geometry.tile_n
+    group = cols // geometry.result_registers
+    by_value = {value: key for key, value in adapter.slots.items()}
+    for k, op in enumerate(members):
+        if op.name == "m2m_contract.scaled_tile":
+            _scaled_operands(adapter, op)
+            sums = configuration(members[k - 1])["scale_code"] - 127 + adapter.constants[by_value[op.operands[3]]]
+            # The image adds the bias to the restored words and a later member can mask a nonfinite one, so the
+            # sums must keep every restored word zero or finite normal.
+            if len(op.operands) == 5 and ((sums <= -109).any() or (k < len(members) - 1 and (sums > 104).any())):
+                raise ValueError("a connected biased scaled tile admits only scale sums that keep its readout normal")
+    index, _, (inputs, outputs), _, _ = _bound_image(tiles, members)
+    reads = [value for op in members for value in op.operands if value.owner not in members[:-1]]
+    declarations, writes = [], []
+    for port in inputs:
+        op = members[port["member"]]
+        value = f"inputs[{reads.index(op.operands[port['operand']])}]"
+        if port["operand"] == 3:
+            code = configuration(members[port["member"] - 1])["scale_code"]
+            name = f"scale_{port['member']}"
+            declarations.append(f"""  const int32_t *sw_{port['member']} = {value};
+  uint16_t {name}[{cols}];
+  int64_t sum_{port['member']}[{cols}];
+  for (size_t j = 0; j < {cols}u; ++j) {{
+    if (!atlas_operand_scales_admitted({code}u, sw_{port['member']}[j])) return -3;
+    sum_{port['member']}[j] = {code - 127} + (int64_t)sw_{port['member']}[j];
+    {name}[j] = atlas_scale_word(sum_{port['member']}[j]);
+  }}""")
+            value = f"(const uint8_t *){name}"
+        elif port["operand"] == 4:
+            declarations.append(f"""  for (size_t j = 0; j < {cols}u; ++j)
+    if ((((const uint16_t *){value})[j] & 0x7fffu) >= 0x7f80u) return -3;""")
+        writes.append(f"  if (ctx->io.write(ctx->io.context, {port['address']}u, {value}, {port['bytes']}u)) return -2;")
+    result, = outputs
+    last = members[-1]
+    admitted = (f"!atlas_restored_admitted(word, sum_{len(members) - 1}[j])"
+                if last.name == "m2m_contract.scaled_tile" and len(last.operands) == 4 else "(word & 0x7fffu) >= 0x7f80u")
+    position = (f"j / {group}u * {rows * group}u + i * {group}u + j % {group}u"
+                if result["layout"] == "bf16_column_halves" else f"i * {cols}u + j")
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  uint16_t *result = outputs[0];
+{chr(10).join(declarations)}
+{chr(10).join(writes)}
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+  if (ctx->io.read(ctx->io.context, {result['address']}u, (uint8_t *)ctx->result, {result['bytes']}u)) return -2;
+  for (size_t i = 0; i < {rows}u; ++i)
+    for (size_t j = 0; j < {cols}u; ++j) {{
+      const uint16_t word = ctx->result[{position}];
+      if ({admitted}) return -3;
+      result[i * {cols}u + j] = word;
+    }}
+  return 0;
+}}
+"""
+    records = []
+    for op in members:
+        site, = op.attributes["prov.original_sites"]
+        family = {"m2m_contract.quantize": "quantize_act", "m2m_contract.scaled_tile": "scaled_tile"}.get(op.name, "relu")
+        records.append(dict(family=family, source_sites=[site.data], mapping=op.attributes["mapping"].data))
+        if family == "quantize_act":
+            records[-1]["reference_sites"] = [adapter.quantizer_reference_sites[site.data]]
+    dma = sum(port["bytes"] for port in (*inputs, *outputs))
+    return source, [index], dict(members=records, dma_bytes_per_invocation=dma, dma_max_bytes_per_invocation=dma,
+                                 mappings=list(dict.fromkeys(record["mapping"] for record in records)))
+
+
+def _bound_map_phase(tiles, adapter, op, entry, writes=None):
+    return _connected_phase(tiles, adapter, [op], entry)
+
+
 _HOST_BUILDERS = {"quantize_act": _quantize_phase}
+_BOUND_BUILDERS = {"quantize": _bound_quantize_phase, "scaled_tile": _bound_scaled_phase, "map": _bound_map_phase}
 _DEVICE_BUILDERS = {"qlinear": _linear_phase, "qconv2d": _linear_phase,
-                    "qk_matmul": _attention_phase, "pv_matmul": _attention_phase}
+                    "qk_matmul": _attention_phase, "pv_matmul": _attention_phase, **_BOUND_BUILDERS}
 
 
 def _packed_parameters(mixed, selection):
@@ -1582,6 +1813,8 @@ def _packed_parameters(mixed, selection):
 
 
 def _host_phase(directory, entry, reads, writes, ops, profile, members):
+    if any(op.name.startswith("m2m_contract.") for op in ops):
+        raise ValueError("a bound contract has no host route")
     rv64, params, temporary_bytes = compile_region(directory, entry, reads, writes, ops, profile)
     objcopy = llvm_tool("llvm-objcopy")
     rv64 = rename_phase(rv64, directory, entry, objcopy)
@@ -1651,7 +1884,10 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
     geometry = selection.geometry
     host_root = out.parent if host_root is None else host_root
     inputs = (*adapter.inputs, *adapter.constants)
-    types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
+    # Bound FP8 codes and E8M0 scale codes are stored as bytes.
+    storage = {"f8E4M3FN": "i8", "ui8": "i8"}
+    types = {slot: Param(slot, storage.get(str(value.type.element_type), str(value.type.element_type)),
+                         value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, sequences = [], [], [], {}, []
     aliases = {}
@@ -1673,6 +1909,15 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             aliases[step.outputs[0]] = step.inputs[0]
             site, = op.attributes["prov.original_sites"]
             calls[index].update(elided_sites=[site.data], source_buffer=step.inputs[0])
+            entries.append((entry, None))
+        elif step.target == "device" and len(ops) == 1 and ops[0] in getattr(adapter, "connected", {}):
+            group = adapter.connected[ops[0]]
+            if (reads != [value for op in group for value in op.operands if value.owner not in group[:-1]]
+                    or writes != list(group[-1].results)):
+                raise ValueError("a connected dispatch publishes its operands and its last member's results")
+            source, launches, details = _connected_phase(tiles, adapter, group, entry)
+            sources.append(source)
+            calls[index].update(details, launches_per_invocation=len(launches))
             entries.append((entry, None))
         elif step.target == "host" and row is not None and row.name in _HOST_BUILDERS:
             sources.append(_HOST_BUILDERS[row.name](entry, ops[0], writes))
@@ -1809,6 +2054,16 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             site, = op.attributes["prov.original_sites"]
             calls[index].update(family=match[0].name, source_sites=[site.data], **match[1],
                                 launches_per_invocation=len(launches), dma_bytes_per_invocation=dma_bytes)
+        elif step.target == "device" and row is not None and row.name in _BOUND_BUILDERS:
+            op, = ops
+            if reads != list(op.operands) or set(writes) != set(op.results):
+                raise ValueError("a bound contract publishes its operands and every result")
+            source, launches, details = _BOUND_BUILDERS[row.name](tiles, adapter, op, entry, writes)
+            sources.append(source)
+            site, = op.attributes["prov.original_sites"]
+            calls[index].update(details, launches_per_invocation=len(launches), source_sites=[site.data],
+                                mapping=op.attributes["mapping"].data)
+            entries.append((entry, None))
         elif step.target == "device":
             if len(ops) != 1 or reads != list(ops[0].operands):
                 raise ValueError("authored contraction differs from placed operand order")

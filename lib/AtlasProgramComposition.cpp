@@ -229,6 +229,7 @@ struct ComposeAtlasProgramPass
     uint64_t codeBudget = std::numeric_limits<uint64_t>::max();
     SmallVector<std::pair<uint64_t, uint64_t>> outputRanges;
     NamedAttrList shared;
+    SmallVector<Type> handed;
     auto boundary = [](StringRef name) {
       return name == "atlas.input_dram_base" || name == "atlas.input_dram_bytes" ||
              name == "atlas.output_dram_base" ||
@@ -237,14 +238,16 @@ struct ComposeAtlasProgramPass
     for (Attribute entry : entries) {
       auto name = dyn_cast<StringAttr>(entry);
       auto function = name ? module.lookupSymbol<func::FuncOp>(name.getValue()) : func::FuncOp();
-      if (!function || function.isDeclaration() || function.getNumArguments() ||
-          function.getFunctionType().getNumResults() != 1 ||
-          !isa<atlas::VirtualStateType>(function.getFunctionType().getResult(0))) {
-        module.emitError("each program entry must be a defined () -> !atlas.virtual_state function");
+      auto type = function ? function.getFunctionType() : FunctionType();
+      if (!function || function.isDeclaration() || !type.getNumResults() ||
+          !isa<atlas::VirtualStateType>(type.getResult(0)) || !llvm::equal(type.getInputs(), handed)) {
+        module.emitError("each program entry must be a defined function that takes the previous entry's "
+                         "values and returns !atlas.virtual_state, then the values it hands on");
         return signalPassFailure();
       }
+      handed.assign(type.getResults().begin() + 1, type.getResults().end());
       unsigned starts = 0;
-      bool invalid = false;
+      bool invalid = false, stores = false;
       function.walk([&](Operation *op) {
         StringRef kind = op->getName().getStringRef();
         if (kind == "atlas.virtual_start") {
@@ -255,6 +258,7 @@ struct ComposeAtlasProgramPass
         // explicit DMA and cannot guess how indexed ports from different calls alias.
         invalid |= isa<func::CallOp>(op) || kind.starts_with("atlas.virtual_input_") ||
                    kind.starts_with("atlas.virtual_output_");
+        stores |= kind.starts_with("atlas.virtual_dma_store");
       });
       if (starts != 1 || invalid) {
         function.emitError("composition needs one entry start, explicit DMA and no calls");
@@ -266,9 +270,12 @@ struct ComposeAtlasProgramPass
       auto isI64 = [](IntegerAttr attr) {
         return attr && attr.getType().isSignlessInteger(64);
       };
+      // An entry that stores nothing hands its results on and needs no output permission.
+      const bool stored = stores || base || bytes;
+      if (!stored) base = bytes = IntegerAttr::get(IntegerType::get(module.getContext(), 64), 0);
       if (!isI64(input) || !isI64(base) || !isI64(bytes) ||
           input.getInt() < 0 || uint64_t(input.getInt()) >= (uint64_t(1) << 32) ||
-          base.getInt() < 0 || bytes.getInt() <= 0 ||
+          base.getInt() < 0 || (stored && bytes.getInt() <= 0) ||
           uint64_t(base.getInt()) + uint64_t(bytes.getInt()) > (uint64_t(1) << 32)) {
         function.emitError("composition requires a bounded output DRAM range");
         return signalPassFailure();
@@ -285,9 +292,11 @@ struct ComposeAtlasProgramPass
           return signalPassFailure();
         }
       }
-      outputBegin = std::min(outputBegin, uint64_t(base.getInt()));
-      outputEnd = std::max(outputEnd, uint64_t(base.getInt()) + uint64_t(bytes.getInt()));
-      outputRanges.emplace_back(base.getInt(), base.getInt() + bytes.getInt());
+      if (stored) {
+        outputBegin = std::min(outputBegin, uint64_t(base.getInt()));
+        outputEnd = std::max(outputEnd, uint64_t(base.getInt()) + uint64_t(bytes.getInt()));
+        outputRanges.emplace_back(base.getInt(), base.getInt() + bytes.getInt());
+      }
       inputBegin = std::min(inputBegin, uint64_t(input.getInt()));
       if (auto budget = function->getAttrOfType<IntegerAttr>("atlas.program_size_limit_bytes")) {
         if (!budget.getType().isSignlessInteger(64) || budget.getInt() <= 0) {
@@ -312,6 +321,15 @@ struct ComposeAtlasProgramPass
         }
       functions.push_back(function);
       originals.insert(function);
+    }
+    if (!handed.empty() || outputRanges.empty()) {
+      module.emitError("the last program entry hands nothing on, and some entry stores a result");
+      return signalPassFailure();
+    }
+    const bool handoff = llvm::any_of(functions, [](func::FuncOp f) { return f.getNumArguments(); });
+    if (handoff && shareBodies) {
+      module.emitError("shared program bodies cannot hand values between entries");
+      return signalPassFailure();
     }
     // The current memory checker accepts one output interval. Do not enlarge
     // that permission to include holes between separately declared buffers.
@@ -349,11 +367,13 @@ struct ComposeAtlasProgramPass
     Block *header = joined.addEntryBlock();
     SmallVector<Block *> starts;
     SmallVector<func::ReturnOp> returns;
+    // A pinned slot names fixed VMEM, so every entry's declaration of it is one slot.
+    SmallVector<Operation *> pinned;
     for (auto function : functions) {
       IRMapping mapping;
       function.getBody().cloneInto(&joined.getBody(), mapping);
       Block *entry = mapping.lookup(&function.getBody().front());
-      Value incoming = entry->addArgument(state, function.getLoc());
+      Value incoming = entry->insertArgument(0u, state, function.getLoc());
       starts.push_back(entry);
       SmallVector<Operation *> remove;
       for (Block &original : function.getBody()) {
@@ -367,8 +387,21 @@ struct ComposeAtlasProgramPass
           // Slots declare invocation-local storage and have no runtime
           // operands. Keep their handles dominating every cloned access in
           // the actual entry block, as the slot verifier requires.
-          if (kind == "atlas.virtual_slot")
+          if (kind == "atlas.virtual_slot") {
+            auto properties = op.getPropertiesAsAttribute();
+            auto same = llvm::find_if(pinned, [&](Operation *slot) {
+              return slot->getPropertiesAsAttribute() == properties;
+            });
+            auto flag = cast<DictionaryAttr>(properties).getAs<BoolAttr>("pinned");
+            if (flag && flag.getValue() && same != pinned.end()) {
+              op.getResult(0).replaceAllUsesWith((*same)->getResult(0));
+              remove.push_back(&op);
+              continue;
+            }
+            if (flag && flag.getValue())
+              pinned.push_back(&op);
             op.moveBefore(header, header->end());
+          }
         }
       }
       for (Operation *op : remove) op->erase();

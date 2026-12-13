@@ -26,6 +26,8 @@ from .families import (
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas, QKMatmulOp
 
+CONNECTED = "merlin_iface.dispatch"
+
 
 def _literals(op):
     return {key.removeprefix("m2m.literal."): json.loads(value.data)
@@ -455,6 +457,8 @@ class TypedSource(LinalgSource):
             # Typed contractions already use MXU1. A refusal leaves the mixed route
             # intact, and application publication still requires proved image bytes.
             if not self.image_selection.allows(_DEVICE_BUILDERS[row.name], self, op, "proof"):
+                if op.name.startswith("m2m_contract."):
+                    return "host"
                 self.unproved_contraction = True
         return target
 
@@ -509,9 +513,11 @@ class TypedSource(LinalgSource):
 class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
-    device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES, dense_alias.IMPLEMENTATION)
+    device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES, dense_alias.IMPLEMENTATION, CONNECTED)
 
     def __init__(self, path, *, arguments, values, receipt, image_selection, views=False):
+        self.program_text = path.read_text()
+        self.connected = {}
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
@@ -548,21 +554,29 @@ class AuthoredSource(TypedSource):
         self._fp32_literals = {}
         self.source_results = {}
         self.views = views
+        self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.folded_constants = receipt["atlas"].get("folded_constants", {})
         if self.folded_constants:
             self._check_constant_bindings(arguments)
-        self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
-        typed = [op for op in self.block.ops if family(op.name) is not None]
+        from merlin.compiler.interface.tiles import MAP_SOURCE, configuration
+        from . import contracts
+
+        # A bound map is a public aten call, not an Atlas call.
+        typed = [op for op in self.block.ops if family(op.name) is not None and op.name != MAP_SOURCE]
         if len(calls) != len(typed):
             raise ValueError("typed Atlas operation count differs from authenticated source")
         producers = self.source_results
+
         for op, call in zip(typed, calls, strict=True):
-            if (f"{op.name}.default" != call["target"]
-                    or op.attributes["m2m.schema"].data != call["schema"]
-                    or [site.data for site in op.attributes["prov.original_sites"]] != [call["node_id"]]
-                    or _literals(op) != call["literals"]):
+            if op.name in contracts.SOURCES:
+                authentic = (contracts.SOURCES[op.name] == call["target"] and configuration(op)
+                             == contracts.configuration(call["target"], call["literals"]))
+            else:
+                authentic = (f"{op.name}.default" == call["target"] and _literals(op) == call["literals"]
+                             and op.attributes["m2m.schema"].data == call["schema"])
+            if not authentic or [site.data for site in op.attributes["prov.original_sites"]] != [call["node_id"]]:
                 raise ValueError("typed Atlas operation differs from authenticated source")
             for value, operand in zip(op.operands, call["operands"], strict=True):
                 if operand["input_index"] is not None:
@@ -1060,9 +1074,69 @@ class AuthoredSource(TypedSource):
         selection = self.image_selection
         return selection is not None and selection.allows(_fp32_phase, match, op, "proof", operation=op, **layout)
 
+    @cached_property
+    def _connected_runs(self):
+        """Merlin's connected dispatches under the repository plan, as runs of this block's operations.
+
+        A run ends at a member whose results are read outside it, so only the last member publishes.
+        """
+        from merlin.compiler.frontend.ir import entry_function, op_name, parse
+        from merlin.compiler.interface import DISPATCH
+        from merlin.compiler.interface.materialize import connect_runs
+        from merlin.compiler.interface.tiles import materialize_tiles
+        from merlin.oot.repository import hooks, manifest
+        from atlas_mlir.toolchain import data_root
+
+        root = data_root()
+        if (not any(op.name.startswith("m2m_contract.") for op in self.block.ops)
+                or not hooks.load(root, manifest.load(root)).plan["placement"].get("connect")):
+            return {}
+        module = parse(self.program_text, dialects=self.dialects)
+        materialize_tiles(module, [self.image_selection.design], None)
+        function = entry_function(module)
+        if len(function.body.block.ops) != len(self.block.ops):
+            raise ValueError("materialized bound operations differ from the prepared program")
+        connect_runs(function, {})
+        ops, runs, position = list(self.block.ops), {}, 0
+        for placed in function.body.block.ops:
+            count = len(placed.regions[0].blocks[0].ops) - 1 if op_name(placed) == DISPATCH else 1
+            members = ops[position:position + count]
+            position += count
+            while count > 1 and members:
+                inside = set(members)
+                end = next((i for i, member in enumerate(members) if any(
+                    use.operation not in inside for result in member.results for use in result.uses)), len(members) - 1)
+                if end:
+                    runs[members[end]] = members[:end + 1]
+                members = members[end + 1:]
+        if position != len(ops):
+            raise ValueError("connected dispatches differ from the prepared program")
+        return runs
+
+    def _connected_members(self, op):
+        """Cover a connected run in order, each image the longest proved prefix of the members left."""
+        from .authored_application import _connected_phase
+
+        if op in self.connected:
+            return self.connected[op]
+        run = self._connected_runs.get(op, ())
+        while len(run) > 1:
+            group = next((run[:end] for end in range(len(run), 1, -1)
+                          if self.image_selection.allows(_connected_phase, self, run[:end], "proof",
+                                                         operation=run[end - 1])), run[:1])
+            if len(group) > 1:
+                self.connected[group[-1]] = group
+            run = run[len(group):]
+        return self.connected.get(op)
+
     def covers(self, op):
         from .authored_application import _layout_parts, _layout_phase
 
+        if self._connected_runs and any(op in run for run in self._connected_runs.values()):
+            for last in self._connected_runs:
+                self._connected_members(last)
+            if op in self.connected:
+                return tuple(self.connected[op][:-1])
         if (repeat := self._repeat_reshape_match(op)) is not None:
             for candidate in (self._fold_repeat_permutation(op, repeat), repeat):
                 if candidate is None:
@@ -1166,6 +1240,8 @@ class AuthoredSource(TypedSource):
                     inputs=self._fp32_cast_inputs.get(op), literal=self._fp32_literals.get(op))
 
     def implementation(self, op, decls):
+        if op in self.connected:
+            return CONNECTED
         if op in self.dense_aliases:
             return dense_alias.IMPLEMENTATION
         if op in self.layouts:

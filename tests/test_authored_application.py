@@ -302,6 +302,33 @@ int admit(uint16_t result, uint16_t bias) { return atlas_readout_admitted(result
     np.testing.assert_array_equal(seeded, words(0x3f80).ravel())
 
 
+def test_bound_scaled_guards_refuse_outside_the_declared_domain(tmp_path):
+    import ctypes
+    import os
+    import subprocess
+
+    from merlin.contracts import load_design
+
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import _tile_source
+
+    geometry = TileABI.selected(load_design(os.environ["MERLIN_OOT_DESIGN"]), bin_dir())
+    helper = tmp_path / "bound.c"
+    helper.write_text('#include "atlas_host.h"\n#include <string.h>\n' + _tile_source(geometry, [], [], [], [], [])
+                      + "int scales(uint8_t code, int32_t e) { return atlas_operand_scales_admitted(code, e); }\n"
+                      + "int restored(uint16_t word, int64_t sum) { return atlas_restored_admitted(word, sum); }\n")
+    library = helper.with_suffix(".so")
+    subprocess.run(["cc", "-shared", "-fPIC", "-I", data_root() / "runtime", helper, "-o", library], check=True)
+    guards = ctypes.CDLL(str(library))
+    guards.scales.argtypes = [ctypes.c_uint8, ctypes.c_int32]
+    guards.restored.argtypes = [ctypes.c_uint16, ctypes.c_int64]
+    assert [guards.scales(code, e) for code, e in ((0, 128), (254, -128), (255, 0), (0, 127), (254, -127))] == [
+        0, 0, 0, 1, 1]
+    cases = ((0x0040, -127), (0x8001, 0), (0x7f80, 0), (0x0000, -116), (0x0080, -109),
+             (0x3f80, -127), (0x8000, -115), (0x0080, -108), (0x0100, -133))
+    assert [guards.restored(word, total) for word, total in cases] == [0, 0, 0, 0, 0, 1, 1, 1, 1]
+
+
 def test_authored_linear_refuses_out_of_range_exponents_and_nonfinite_bias():
     import json
     from types import SimpleNamespace

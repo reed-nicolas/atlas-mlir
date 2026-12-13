@@ -306,6 +306,96 @@ class AtlasTileTests(unittest.TestCase):
             self.assertIn("unimplemented Atlas",
                           compile("undeclared", program(PRODUCT, True, 5, design=rounding), undeclared).stderr)
 
+    @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    def test_connected_dispatch_runs_its_members_in_order_in_one_image(self):
+        import ml_dtypes
+        import numpy as np
+        from merlin.compiler.frontend import ir
+        from merlin.compiler.interface.materialize import connect, stamp
+        from merlin.compiler.interface.tiles import SCALED, signature, tile_op
+        from merlin.contracts import load_design, write_design
+        from merlin.oot.grading.probe import _check_record
+        from merlin.oot.repository.composition import resolve
+        from merlin.oot.repository import hooks, manifest
+        from merlin.verification.tile import evaluator
+        from xdsl.dialects import builtin, func
+        from xdsl.ir import Block, Region
+        sys.path.insert(0, str(ROOT / "python"))
+        from atlas_mlir_native.contracts import PRODUCT, QUANTIZE, RELU, contract_tables
+        from atlas_mlir_native.reference_eval.device import penguin
+
+        design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]).resolve())
+        weights = signature(design, PRODUCT, scaled=True, operands=5)[0][2:]
+        block = Block(arg_types=[*signature(design, QUANTIZE, scaled=False, operands=1)[0], *weights, *weights])
+        value, members = block.args[0], []
+        for layer in range(2):
+            code = builtin.DictionaryAttr({"scale_code": builtin.IntegerAttr(120 + layer, 64)})
+            members.append(tile_op(design, QUANTIZE, [value], configuration=code))
+            members.append(tile_op(design, PRODUCT, [*members[-1].results, *block.args[1 + 3 * layer:4 + 3 * layer]],
+                                   name=SCALED))
+            members.append(tile_op(design, RELU, [members[-1].results[0]]))
+            value = members[-1].results[0]
+        block.add_ops((*members, func.ReturnOp(value)))
+        module = builtin.ModuleOp([func.FuncOp("forward", (block.arg_types, [value.type]), Region(block))])
+        dispatch = connect(module.body.block.first_op, members, {})
+        stamp(module, "forward", {design.name: design.sha256})
+
+        rng = np.random.default_rng(7)
+        arguments = [rng.uniform(-2, 2, (32, 32)).astype(ml_dtypes.bfloat16)]
+        for _ in range(2):
+            codes = rng.integers(0, 2, (32, 32)) << 7 | rng.integers(5, 9, (32, 32)) << 3 | rng.integers(0, 8, (32, 32))
+            arguments += [codes.astype(np.uint8).view(ml_dtypes.float8_e4m3fn),
+                          rng.integers(-6, -3, (32, 1)).astype(np.int32),
+                          rng.uniform(-1, 1, 32).astype(ml_dtypes.bfloat16)]
+        body = dispatch.regions[0].blocks[0]
+        env = {id(arg): array for arg, array in zip(body.args, arguments, strict=True)}
+        evaluate = evaluator([design], contract_tables(design))
+        for op in list(body.ops)[:-1]:
+            env.update((id(result), array) for result, array in zip(op.results, evaluate(op, env), strict=True))
+        expected = env[id(list(body.ops)[-1].operands[0])].view(np.uint16)
+
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as scratch:
+            temporary = Path(scratch)
+            write_design(design, temporary / "design")
+            cfg = hooks.context(hooks.load(ROOT, manifest.load(ROOT)), designs={design.name: str(temporary / "design")})
+            (temporary / "chain.mlir").write_text(ir.print_generic(module))
+            (temporary / "chain.json").write_text(json.dumps(cfg))
+            run = subprocess.run([sys.executable, ROOT / "tools/compile.py", temporary / "chain.mlir",
+                                  "--context", temporary / "chain.json", "--out", temporary / "chain"],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertFalse(_check_record(resolve(ROOT), temporary / "chain"))
+            counts = json.loads((temporary / "chain/compile.json").read_text())["device_image"]["instruction_counts"]
+            self.assertEqual([counts[name] for name in ("VFP8PACK", "VMATMUL_MXU1", "VRELU")], [2, 2, 2])
+            abi = json.loads((temporary / "chain/abi.json").read_text())
+            self.assertEqual([(p["member"], p["operand"]) for p in abi["inputs"]],
+                             [(0, 0), (1, 2), (1, 3), (1, 4), (4, 2), (4, 3), (4, 4)])
+            self.assertEqual([p["bytes"] for p in abi["inputs"] if p["operand"] == 4], [64, 64])
+            self.assertEqual([p["bytes"] for p in abi["outputs"]], [2048])
+
+            # Stage the operands as the deployment host does: scale words and the 32 bias words.
+            staged = {}
+            for port in abi["inputs"]:
+                array = arguments[1 + 3 * (port["member"] // 3) + port["operand"] - 2] if port["member"] else arguments[0]
+                if port["operand"] == 3:
+                    array = ((120 + port["member"] // 3 + array.reshape(-1)) << 7).astype(np.uint16)
+                staged[port["address"]] = np.ascontiguousarray(array).tobytes()
+            base = abi["inputs"][0]["address"]
+            memory = bytearray(abi["outputs"][0]["address"] - base)
+            for address, data in staged.items():
+                memory[address - base:address - base + len(data)] = data
+            model, _ = penguin()
+
+            def launch(memory):
+                run = model.run_program((temporary / "chain/program.bin").read_bytes(), dram=[(base, bytes(memory))],
+                                        dump_dram=[(abi["outputs"][0]["address"], 2048)], interlocked=True,
+                                        binary=Path(model.penguin_identity()["binary"]), scratch=temporary)
+                self.assertEqual(run.halt, "ecall")
+                return np.frombuffer(run.dram[0], np.uint16)
+
+            actual = launch(memory).reshape(2, 32, 16).transpose(1, 0, 2).reshape(32, 32)
+            self.assertTrue(np.array_equal(actual, expected))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,14 @@
 # Compile a placed program on Atlas
 
-Merlin passes a single straight-line entry function. Atlas accepts three entry
+Merlin passes a single straight-line entry function. Atlas accepts four entry
 contracts. A raw entry holds `merlin_iface.tile` operations, and the Atlas
 compiler consumes its input, output and intermediate SSA values. Each raw image
 selects one pinned K32 contract. MXU0 consumes raw finite FP8 tiles and rounds
 the partial to BF16 after each reduction step. The model47 MXU1 contract
 accepts an optional BF16 partial for an ordered K32 continuation. A quantizer
-entry and a scaled entry each hold one bound operation, described
-[below](#bound-entries). The host owns input encoding and surrounding work. On
+entry, a scaled entry, and a map entry each hold one bound operation, described
+[below](#bound-entries). A bound operation has no host route. The host owns
+input encoding and surrounding work. On
 the legacy authored route, the terminal image applies BF16 scale with VMUL and
 optional intrinsic bias with a truncating VADD. The raw tile interface supplies
 the partial to its caller for surrounding arithmetic.
@@ -96,9 +97,9 @@ canonical. Its stamped `merlin_iface.program` names the function, the operation
 reads the function arguments in declared order, and the function returns the
 operation's results in declared order. `tools/compile.py` and the input
 conversion refuse any other entry, including a dead, exchanged or reordered
-value. The default deployment does not bind these contracts yet. It keeps the
-legacy capture, so the images below are reachable only through this compile
-command.
+value. The authored deployment binds a quantizer and the linears that read it
+only when every such edge binds at both ends, and otherwise keeps the legacy
+capture.
 
 A quantizer entry is one `merlin_iface.tile` on the `vpu_quantize_static` map.
 It converts to `atlas_tile.vpu_quantize_static` and lowers to the static PACK
@@ -127,8 +128,35 @@ exponent is in [-127, 127]. Each weight row exponent is in [-127, 127], and each
 exponent sum is in [-133, 127]. Before VADD, every restored product word must be
 zero or finite normal BF16, and the bias must be finite BF16. The legacy route
 admits finite subnormal outputs, but that rule does not extend to bound images.
+The deployment host checks the restored words of a bias-free result. A biased
+call cannot show them, so the host admits it only with every exponent sum above
+-109, where a nonzero restored word is normal, and refuses a nonfinite result.
+
+A map entry is one `merlin_iface.tile` on any other map, such as `vpu_relu`.
+`tools/compile.py` compiles it as a connected dispatch of one member, described
+[below](#compile-command), so a lone bound map gets its own image.
+
+When the authored deployment cannot prove the image of a bound operation, it
+stops with `a bound contract has no host route` instead of lowering that
+operation on the host.
 
 ## Compile command
+
+`global-opt/plan.json` declares `"connect": true`, so Merlin runs adjacent bound
+operations as one connected `merlin_iface.dispatch` with `mappings`. The input
+conversion inlines its body. A run of plain contraction tiles then compiles as
+the same tiles did unconnected. For bound members, the compile command emits one
+image whose program entries run the members in order. A quantizer hands its FP8
+codes to the next scaled tile, whose scale and bias readout and `vpu_relu` map
+hand BF16 tiles on. A quantizer reading a readout tile first moves it from
+column halves to row-major order. Only the dispatch operands are loaded by DMA,
+and only its result tile is stored. Each member reads only
+dispatch operands and its previous member, and only the last member's result
+leaves the dispatch. The authored deployment applies Merlin's `connect_runs` to
+the prepared program and ends a run at a member whose result is read outside it.
+When a run's image is refused, it emits the longest proved prefix as one image
+and repeats on the rest. A biased scaled member before the last also needs every
+exponent sum at most 104, so a later member cannot hide a nonfinite restored word.
 
 For a Merlin-placed program, invoke the manifest's compile command with the
 context emitted by Merlin. The driver publishes the output directory once the
