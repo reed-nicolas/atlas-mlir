@@ -488,7 +488,8 @@ def _chip_capture(monkeypatch, tmp_path, model, x):
     atlas = {"calls": [], "reduction_precision": "chip_bf16"}
     monkeypatch.setattr(authored_capture, "load_export", lambda _: source)
     monkeypatch.setattr(authored_capture, "load_saved_program", lambda _: (torch.export.load(graph), (x,)))
-    monkeypatch.setattr(authored_capture, "atlas_fp8_adapter", lambda saved, *_, **__: (saved, {"atlas": atlas}))
+    adapter = {"atlas": atlas, "policy_sha256": "0" * 64}
+    monkeypatch.setattr(authored_capture, "atlas_fp8_adapter", lambda saved, *_, **__: (saved, adapter))
     return authored_capture.capture_authored("export", tmp_path / "out"), graph
 
 
@@ -526,3 +527,69 @@ def test_chained_rmsnorms_bind_original_source_results(monkeypatch, tmp_path):
     assert [node["args"] for node in norms] == [[{"value_id": f"value:{x}"}, [64], None, 1e-6] for x in ("x", "to_1")]
     assert [node["results"][0]["id"] for node in norms] == ["value:to_1", "value:to_3"]
     assert '"pow_1"' in (bundle / "programs/forward/model.mlir").read_text()
+
+
+@pytest.mark.parametrize("case", ["selected", "declined", "straddled", "overlap", "refused"])
+def test_merlin_selects_or_declines_offered_rmsnorm_covers(monkeypatch, tmp_path, case):
+    from atlas_mlir_native import authored_application, mixed_authored, mixed_linalg
+
+    class Chained(torch.nn.Module):
+        def forward(self, x):
+            for _ in range(2):
+                wide = x.to(torch.float32)
+                x = (wide * torch.rsqrt(wide.pow(2).mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+            return x
+
+    bundle, _ = _chip_capture(monkeypatch, tmp_path, Chained(), torch.randn(4, 64).to(torch.bfloat16))
+    select, bind, cover, calls, claims, attempts = (mixed_linalg.select_cover, AuthoredSource.bind_source,
+                                                    mixed_authored.TypedSource.covers, [], {}, [])
+
+    def choose(sites, rows, baseline, limit=64):
+        calls.append((rows, baseline, baseline if case == "declined" else select(sites, rows, baseline, limit)))
+        return calls[-1][2]
+
+    def bind_source(self, block):
+        bind(self, block)
+        root = next(op for op in block.ops if staged_match(op, self.reduction_precision, self.norm_literals,
+                                                           self.staged_source_sites))
+        user, = {use.operation for use in root.results[0].uses}
+        if case == "overlap":
+            self._fp32_cast_cover[user] = (root,)
+            self._fp32_cast_members.add(root)
+        elif case == "straddled":
+            claims[user] = (*cover(self, root), root)
+
+    def size(mixed, _out, *, clock, runtime, tiles, window_only):
+        attempts.append(dict(mixed.adapter.staged))
+        if len(attempts) == 1:
+            for op, match in mixed.adapter.staged.items():
+                authored_application._staged_phase(tiles, match, op, "proof")
+            raise authored_application.DeviceWindowOverflow("injected linked window overflow")
+
+    monkeypatch.setattr(mixed_linalg, "select_cover", choose)
+    monkeypatch.setattr(AuthoredSource, "bind_source", bind_source)
+    monkeypatch.setattr(mixed_authored.TypedSource, "covers",
+                        lambda self, op: (*claims.get(op, ()), *cover(self, op)))
+    monkeypatch.setattr(authored_application, "_publish_application", size)
+    binding = json.loads((bundle.parent / "source.json").read_text())
+    compile_mixed(bundle, tmp_path / "mixed", design=load_design(Path(os.environ["MERLIN_OOT_DESIGN"])),
+                  program="forward", authored=True, policy_sha=binding["adapter"]["policy_sha256"],
+                  onchip=case == "refused")
+    (rows, baseline, chosen), = calls
+    offers = [row for row in rows if row["id"] not in baseline]
+    norm = ("aten.rms_norm.default", "device", 21)
+    assert [(row["family"], row["unit"], len(row["ops"])) for row in offers] == [norm] * (1 if case == "overlap" else 2)
+    assert case == "overlap" or offers[0]["outputs"] == offers[1]["inputs"]
+    if case == "straddled":
+        assert any(set(row["ops"]) & set(offers[0]["ops"]) and set(row["ops"]) & set(offers[1]["ops"])
+                   for row in rows if row["id"] in baseline)
+    kept = case in ("declined", "overlap")
+    assert sorted(chosen) == sorted(baseline if kept else [row["id"] for row in offers])
+    placed = json.loads((tmp_path / "mixed/program.json").read_text())["instructions"]
+    if case == "refused":
+        assert [len(staged) for staged in attempts] == [2, 0]
+        assert [row["op"] for row in placed if row["target"] == "device"] == ["vpu.bf16_to_f32"] * 2
+        assert set(baseline) <= {row["key"] for row in placed}
+    else:
+        assert [(row["op"], row["target"]) for row in placed[-len(chosen):]] == [
+            (row["family"], row["unit"]) for row in rows if row["id"] in chosen]
