@@ -141,8 +141,9 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, r
     slots = [slot for slot in range(2) if load_sides & (1 << slot)]
     sides_ports = [("bf16", "channels", geometry.tile_n * 2)] * len(slots)
     if stream_sides:
-        # Each streamed tile's frame carries its own side vectors after its operands.
-        expected_inputs = ([fp8] * operands + sides_ports) * count
+        # The shared activation panels come first; each streamed tile's frame
+        # carries its own weight panels and then its side vectors.
+        expected_inputs = [fp8] * rows * panels + ([fp8] * panels + sides_ports) * count
     else:
         expected_inputs = ([fp8] * operands + [bf16] * int(seeded)) * count + sides_ports
     base = geometry.input_base
@@ -160,7 +161,7 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, r
     residency = abi.get("resident_vmem")
     frame = 2 * geometry.result_bytes
     # A streamed image that loads per-tile sides leaves the last tile's resident.
-    first_side = (count * (operands + len(slots)) - len(slots) if stream_sides
+    first_side = (len(expected_inputs) - len(slots) if stream_sides
                   else count * (operands + int(seeded)))
     loads = [dict(slot=slot, address=port[1]) for slot, port in zip(
         slots, input_rows[first_side:first_side + len(slots)], strict=True)]
@@ -708,25 +709,25 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
 
 def _column_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count, row_count, buffers):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
-    operands = (row_count + 1) * panels
-    frame = inputs[operands + len(resident["loads"])]["address"] - inputs[0]["address"]
-    writes = [f"  if (activation_rows <= {(row_count - 1) * rows}u || weight_rows <= {(count - 1) * cols}u) return -2;",
-              f"  for (size_t slice = 0; slice < {count}u; ++slice) {{",
-              f"    const uint8_t *slice_weight = weight + slice * {cols}u * stride;",
-              f"    const size_t slice_rows = weight_rows - slice * {cols}u < {cols}u ? "
-              f"weight_rows - slice * {cols}u : {cols}u;"]
-    for position, port in enumerate(inputs[:operands]):
-        panel, tile = divmod(position, row_count + 1)
-        if tile < row_count:
-            active = f"activation_rows - {tile * rows}u < {rows}u ? activation_rows - {tile * rows}u : {rows}u"
-            writes.append(f"    atlas_panel(ctx->operand, activation + {tile * rows}u * stride, stride, "
-                          f"{panel * width}u, {active}, {rows}u);")
-        else:
-            writes.append(f"    atlas_panel(ctx->operand, slice_weight, stride, {panel * width}u, slice_rows, {cols}u);")
+    shared = row_count * panels
+    frame = inputs[shared + panels + len(resident["loads"])]["address"] - inputs[shared]["address"]
+    writes = [f"  if (activation_rows <= {(row_count - 1) * rows}u || weight_rows <= {(count - 1) * cols}u) return -2;"]
+    for position, port in enumerate(inputs[:shared]):
+        panel, tile = divmod(position, row_count)
+        active = f"activation_rows - {tile * rows}u < {rows}u ? activation_rows - {tile * rows}u : {rows}u"
+        writes.append(f"  atlas_panel(ctx->operand, activation + {tile * rows}u * stride, stride, "
+                      f"{panel * width}u, {active}, {rows}u);")
+        writes.append(f"  if (ctx->io.write(ctx->io.context, {port['address']}u, ctx->operand, {port['bytes']}u)) return -2;")
+    writes.extend([f"  for (size_t slice = 0; slice < {count}u; ++slice) {{",
+                   f"    const uint8_t *slice_weight = weight + slice * {cols}u * stride;",
+                   f"    const size_t slice_rows = weight_rows - slice * {cols}u < {cols}u ? "
+                   f"weight_rows - slice * {cols}u : {cols}u;"])
+    for panel, port in enumerate(inputs[shared:shared + panels]):
+        writes.append(f"    atlas_panel(ctx->operand, slice_weight, stride, {panel * width}u, slice_rows, {cols}u);")
         writes.append(f"    if (ctx->io.write(ctx->io.context, {port['address']}u + slice * {frame}u, ctx->operand, "
                       f"{port['bytes']}u)) return -2;")
     side_args = ""
-    for load, port in zip(resident["loads"], inputs[operands:], strict=False):
+    for load, port in zip(resident["loads"], inputs[shared + panels:], strict=False):
         # The resident ABI names the last slice's sides; each slice writes its own.
         name = _SIDE_NAMES[load["slot"]]
         side_args += f", const uint16_t *{name}"
