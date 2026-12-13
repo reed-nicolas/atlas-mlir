@@ -139,6 +139,8 @@ public:
     // ABI keeps DRAM below 4 GiB, so one configuration from x0 states the
     // zero upper word every transfer relies on.
     emit<DMAConfigOp>(loc, /*channel=*/fixed().loadChannel, /*base_reg=*/0);
+    if (function->hasAttr(kAtlasFallthroughExit))
+      endLabel = newLabel();
     materializeScalar(fixed().halfSizeReg, kAtlasRegisterBytes, loc);
     if (controlBase)
       stageScalarArguments(loc);
@@ -180,6 +182,8 @@ public:
         }
       }
     }
+    if (endLabel)
+      mark(*endLabel);
     loweredWords = planned.size();
     if (planned.size() > wordLimit)
       return function.emitOpError("lowered program exceeds the ") << wordLimit << "-word policy limit";
@@ -1185,6 +1189,13 @@ private:
       currentCFGEdge.reset();
       return success();
     }
+    if (isa<func::ReturnOp>(op) && endLabel) {
+      emit<CSROp>(loc, "rrs", /*dst=*/0, /*source=*/0, /*address=*/0xc02)
+          ->setAttr("atlas.complete", boolean(true));
+      jump(*endLabel, loc);
+      planned.back()->setAttr(kAtlasFallthroughExit, UnitAttr::get(op.getContext()));
+      return success();
+    }
     if (isa<func::ReturnOp>(op)) {
       materializeScalar(fixed().haltReg, 1, loc);
       emit<CSROp>(loc, "rrw", /*dst=*/0, /*source=*/fixed().haltReg, /*address=*/0xc10)
@@ -1230,7 +1241,8 @@ private:
   LogicalResult resolveTargets() {
     for (auto [pc, label] : redirects) {
       auto found = labelPC.find(label);
-      if (found == labelPC.end() || found->second >= planned.size())
+      if (found == labelPC.end() || found->second > planned.size() ||
+          (found->second == planned.size() && label != endLabel))
         return function.emitOpError("unresolved virtual CFG target");
       int64_t offset = 2 * (static_cast<int64_t>(found->second) -
                             static_cast<int64_t>(pc));
@@ -1267,6 +1279,7 @@ private:
   int32_t currentCFGBlock = 0, nextCFGEdge = 0;
   std::optional<int32_t> currentCFGEdge;
   unsigned nextLabel = 0;
+  std::optional<unsigned> endLabel;
   unsigned nextMXUCommand = 0;
   unsigned nextTileCommand = 0;
   bool zeroTemporary = false;
