@@ -96,9 +96,9 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
 
 
 @pytest.mark.parametrize("shared, sizes, images", [
-    ((False, False), [3, 1], {(3, 1): 1, (1, 0): 0}),
-    ((True, True), [3, 3, 2], {(3, 1): 1, (3, 0): 2, (2, 0): 3}),
-    ((True, True), [8], {(8, 1): 1}),
+    ((False, False), [3, 3, 2], {3: 1, 2: 2}),
+    ((True, False), [7, 1], {7: 1, 1: 0}),
+    ((True, True), [8], {8: 1}),
 ])
 def test_streamed_attention_callback(tmp_path, shared, sizes, images):
     cc = shutil.which("cc")
@@ -110,7 +110,7 @@ def test_streamed_attention_callback(tmp_path, shared, sizes, images):
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-typedef struct { uint16_t result[64], scale[4]; size_t stages, launches; } atlas_authored_context;
+typedef struct { uint16_t result[64]; size_t launches; } atlas_authored_context;
 static float atlas_float(uint32_t bits) {
   float value;
   memcpy(&value, &bits, sizeof(value));
@@ -120,34 +120,33 @@ static uint16_t atlas_scale_word(int64_t exponent) { return (uint16_t)((exponent
 static int atlas_scale_admitted(int64_t exponent) { return exponent >= -133 && exponent <= 127; }
 static int atlas_readout_admitted(uint16_t word, uint16_t bias) { return (word & 0x7f80) != 0x7f80; }
 static void atlas_compute(atlas_authored_context *ctx, size_t slot, const uint8_t *a, const uint8_t *b,
-                          size_t k, size_t rows, size_t cols) {
+                          size_t k, size_t rows, size_t cols, const uint16_t *scale) {
   for (size_t i = 0; i < 2; ++i)
     for (size_t j = 0; j < 4; ++j) {
       float value = 0;
       for (size_t p = 0; i < rows && j < cols && p < k; ++p) value += a[i * k + p] * b[j * k + p];
-      value *= atlas_float((uint32_t)ctx->scale[j] << 16);
+      value *= atlas_float((uint32_t)scale[j] << 16);
       uint32_t bits;
       memcpy(&bits, &value, sizeof(bits));
       ctx->result[slot * 8 + (j / 2) * 4 + i * 2 + j % 2] = bits >> 16;
     }
 }
 static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, const uint8_t *b,
-                               size_t k, size_t start, size_t rows, size_t cols) {
+                               size_t k, size_t start, size_t rows, size_t cols, const uint16_t *scale) {
   ++ctx->launches;
-  atlas_compute(ctx, 0, a, b, k, rows, cols);
+  atlas_compute(ctx, 0, a, b, k, rows, cols, scale);
   return start;
 }
 """]
-    for (count, first), index in images.items():
+    for count, index in images.items():
         if count == 1:
             continue
-        side = ", const uint16_t *scale" if first else ""
-        load = "memcpy(ctx->scale, scale, sizeof(ctx->scale));\n  ++ctx->stages;" if first else ""
         c.append(f"""static int atlas_tiles_{index}(atlas_authored_context *ctx, const uint8_t *const *a,
-                              const uint8_t *const *b, size_t k, const size_t *rows, const size_t *cols{side}) {{
-  {load}
+                              const uint8_t *const *b, size_t k, const size_t *rows, const size_t *cols,
+                              const uint16_t *scale) {{
   ++ctx->launches;
-  for (size_t tile = 0; tile < {count}u; ++tile) atlas_compute(ctx, tile, a[tile], b[tile], k, rows[tile], cols[tile]);
+  for (size_t tile = 0; tile < {count}u; ++tile)
+    atlas_compute(ctx, tile, a[tile], b[tile], k, rows[tile], cols[tile], scale + tile * 4);
   return 0;
 }}
 """)
@@ -166,13 +165,12 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     result = np.empty((2, 3, 5), np.float32)
 
     class State(ctypes.Structure):
-        _fields_ = [("result", ctypes.c_uint16 * 64), ("scale", ctypes.c_uint16 * 4),
-                    ("stages", ctypes.c_size_t), ("launches", ctypes.c_size_t)]
+        _fields_ = [("result", ctypes.c_uint16 * 64), ("launches", ctypes.c_size_t)]
 
     state = State()
     inputs = (ptr * 4)(*(value.ctypes.data for value in (lhs, lhs_exp, rhs, rhs_exp)))
     assert callback(ctypes.byref(state), inputs, (ptr * 1)(result.ctypes.data)) == 0
-    assert (state.stages, state.launches) == (1 if all(shared) else 2, len(sizes) * (1 if all(shared) else 2))
+    assert state.launches == len(sizes)
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
     expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
     np.testing.assert_array_equal(result, expected)
@@ -194,14 +192,14 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     assert tiles.admits(key, build)
     _, _, (inputs, outputs), _, sides = tiles.image(key, build)
     base = geometry.input_base
-    assert [port["address"] for port in inputs] == [base + 1024 * i for i in range(13)]
-    assert [port["address"] for port in outputs] == [base + 12 * 1024 + 64 + 2048 * i for i in range(3)]
-    assert sides["loads"] == [dict(slot=0, address=base + 12 * 1024)]
-    assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 35))
-    assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 36))
+    assert [port["address"] for port in inputs] == [base + 4160 * t + 1024 * i for t in range(3) for i in range(5)]
+    assert [port["address"] for port in outputs] == [base + 3 * 4160 + 2048 * i for i in range(3)]
+    assert sides["loads"] == [dict(slot=0, address=base + 2 * 4160 + 4096)]
+    assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 34))
+    assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 35))
 
 
-@pytest.mark.parametrize("available, expected", [(600_064, None), (343_920, [3, 3, 2]), (343_856, "overflow")])
+@pytest.mark.parametrize("available, expected", [(600_064, None), (341_664, [3, 3, 2]), (341_600, "overflow")])
 def test_ddr_layout_overflow_retries_smaller_attention_streams(monkeypatch, tmp_path, available, expected):
     """A longer DDR stream that passes the image gate but overflows the linked layout shrinks toward the window schedule."""
     from merlin.contracts import load_design
@@ -267,7 +265,7 @@ def test_stream_search_proves_window_first(monkeypatch, onchip, capacity, expect
     monkeypatch.setattr(app, "_tile_image", lambda tiles, panels, seeded, readout, mask, count: (count, None))
     sizes, _ = app._attention_groups(tiles, 32, 64, False)
     assert max(sizes) == expected
-    assert probes[:3] == [2, 2, 3]  # First and resident-side variants, then the window maximum.
+    assert probes[:2] == [2, 3]
     if onchip or capacity < 3:
         assert max(probes) <= 3
 

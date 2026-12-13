@@ -80,7 +80,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         raise ValueError("unsupported authored side load mask")
     if type(tile_count) is not int or tile_count < 1 or (tile_count > 1 and readout is None):
         raise ValueError("unsupported authored tile count")
-    if type(stream_sides) is not bool or (stream_sides and (not load_sides or readout not in ("scale", "bias"))):
+    if type(stream_sides) is not bool or (stream_sides and (not load_sides or readout not in ("scale", "bias", "qk_scale"))):
         raise ValueError("unsupported authored per-tile side streaming")
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)

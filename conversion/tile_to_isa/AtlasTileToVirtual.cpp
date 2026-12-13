@@ -69,7 +69,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     const bool scoreScale = readout == "qk_scale";
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
         (!packed && tileCount != 1) ||
-        (streamSides && (!loadSides || (readout != "scale" && readout != "bias"))) ||
+        (streamSides && (!loadSides || readout == "partial")) ||
         (packed &&
         ((scoreScale && source.getNumResults() != 1) ||
          !llvm::all_of(ret.getOperands(), [](Value v) { return v.getDefiningOp<MXU1MatmulOp>(); }) ||
