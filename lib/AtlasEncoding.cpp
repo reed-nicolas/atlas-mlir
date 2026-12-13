@@ -326,9 +326,11 @@ static LogicalResult checkLLVMBlockTargets(llvm::ArrayRef<Operation *> encodedOp
     else
       continue;
     // ScalarCore.scala:269-270 applies the encoded byte displacement >> 1
-    // to its instruction-index PC. All targets must stay in this asm block.
+    // to its instruction-index PC. All targets must stay in this asm block,
+    // except a fallthrough exit to the word after it.
     int64_t target = static_cast<int64_t>(index) + offsetBytes / 2;
-    if (target < 0 || target >= static_cast<int64_t>(encodedOps.size())) {
+    int64_t size = static_cast<int64_t>(encodedOps.size());
+    if (target < 0 || target > size || (target == size && !op->hasAttr(kAtlasFallthroughExit))) {
       op->emitError("PC-relative target escapes the LLVM inline assembly block");
       return failure();
     }

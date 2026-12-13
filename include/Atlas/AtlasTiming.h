@@ -54,6 +54,7 @@ struct Instr {
   int rd = 0, rs1 = 0, rs2 = 0;
   long long imm = 0;
   bool release = false;
+  bool fallthroughExit = false;
 };
 
 long long signExtend(long long value, int bits);
