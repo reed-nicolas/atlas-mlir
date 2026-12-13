@@ -133,7 +133,7 @@ def _linear_contract(adapter, quantizer, linear):
 
 
 def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, rows=1, stream_sides=False,
-                shared=False):
+                shared=False, groups=1):
     inputs, outputs = abi["inputs"], abi["outputs"]
     fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
     bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
@@ -145,7 +145,7 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, r
         # Shared activation panels come first; each streamed tile's frame
         # carries its own panels and then its side vectors.
         own = [fp8] * (panels if shared else operands) + sides_ports
-        expected_inputs = [fp8] * rows * panels * shared + own * count
+        expected_inputs = [fp8] * groups * rows * panels * shared + own * count
     else:
         expected_inputs = ([fp8] * operands + [bf16] * int(seeded)) * count + sides_ports
     base = geometry.input_base
@@ -153,7 +153,7 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, r
     for i, port in enumerate(expected_inputs):
         input_rows.append((i, base, *port))
         base += port[2]
-    output_rows = [(i, base + i * geometry.result_bytes, *bf16) for i in range(count * rows)]
+    output_rows = [(i, base + i * geometry.result_bytes, *bf16) for i in range(count * rows * groups)]
     if (abi.get("schema") != "atlas.oot.tile-abi.v1" or abi.get("entry") != "forward"
             or abi.get("geometry") != asdict(geometry)
             or [(p["index"], p["address"], p["dtype"], p["layout"], p["bytes"]) for p in inputs]
@@ -277,12 +277,13 @@ def _row_batches(tiles, k, *, bias, masks, row_tiles):
 
 
 # Layout refusals from every planner share one set; each planner reads only its own key type.
-_ColumnKey = namedtuple("_ColumnKey", "panels seeded readout sides count rows")
+_ColumnKey = namedtuple("_ColumnKey", "panels seeded readout sides count rows groups", defaults=(1,))
 
 
-def _column_image(tiles, panels, readout, mask, count, rows):
+def _column_image(tiles, panels, readout, mask, count, rows, groups=1):
     """One image streaming `count` consecutive column slices, each a batch of
-    `rows` independent output tiles that loads its own scale and bias."""
+    `rows` independent output tiles that loads its own scale and bias, once
+    for each of `groups` consecutive row batches."""
     from .model_executor import _compile
 
     selection = tiles.selection
@@ -292,20 +293,20 @@ def _column_image(tiles, panels, readout, mask, count, rows):
         try:
             _compile(selection.design, geometry, panels, False, job, root=data_root(), onchip=selection.onchip,
                      readout=readout, load_sides=mask, tile_count=count, rows=rows, stream_sides=True,
-                     shared_activations=True)
+                     shared_activations=True, row_groups=groups)
         except RuntimeError as error:
-            raise ValueError(f"Atlas cannot lower {count} column slices of {rows} tiles: {error}") from error
+            raise ValueError(f"Atlas cannot lower {count} column slices of {groups} x {rows} tiles: {error}") from error
         root = job / "compiled"
         abi = json.loads((root / "abi.json").read_text())
         raw = (root / "program.bin").read_bytes()
         ports, residency = _tile_ports(abi, geometry, panels, False, readout, mask, count, rows, stream_sides=True,
-                                       shared=True)
+                                       shared=True, groups=groups)
         return raw, ports, False, residency, root
 
-    return _ColumnKey(panels, False, readout, mask, count, rows), build
+    return _ColumnKey(panels, False, readout, mask, count, rows, groups), build
 
 
-def _column_streams(tiles, k, *, bias, col_tiles, row_sizes):
+def _column_streams(tiles, k, *, bias, col_tiles, row_sizes, groups=1):
     """Stream consecutive column slices of a row batch through one counted image.
 
     Each slice transfers its own weight panels and side vectors and repeats
@@ -313,18 +314,21 @@ def _column_streams(tiles, k, *, bias, col_tiles, row_sizes):
     word is computed by the same products and rounding as one row batch. The
     shared image gate checks every row batch size and the column tail at each
     candidate width. A tail of one slice is a row batch that loads
-    both sides. Only DDR deployments qualify: on chip the boundary window is
-    the device memory. A refusal keeps today's schedule.
+    both sides, unless the image repeats every slice for each of `groups`
+    consecutive row batches. Only DDR deployments qualify: on chip the
+    boundary window is the device memory. A refusal keeps today's schedule.
     """
     selection = tiles.selection
-    if selection.onchip or col_tiles < 2:
+    least = 1 if groups > 1 else 2
+    if selection.onchip or col_tiles < least:
         return None
     panels = -(-k // selection.geometry.tile_k)
     readout = "bias" if bias else "scale"
     mask = 1 + 2 * bias
     limit = col_tiles
     for key in tiles.layout_refusals:
-        if isinstance(key, _ColumnKey) and key[:4] == (panels, False, readout, mask) and key.rows in row_sizes:
+        if (isinstance(key, _ColumnKey) and key[:4] == (panels, False, readout, mask) and key.rows in row_sizes
+                and key.groups == groups):
             # Halve a refused group so repeated layout retries shrink geometrically.
             limit = min(limit, key.count // 2)
 
@@ -332,22 +336,22 @@ def _column_streams(tiles, k, *, bias, col_tiles, row_sizes):
         admitted = {}
         for size in sorted({count, col_tiles % count} - {0}):
             for rows in row_sizes:
-                if size == 1:
+                if size < least:
                     if (keys := _row_tiles(tiles, panels, readout, (mask,), rows)) is None:
                         return None
                     admitted[size, rows] = keys[mask]
                     continue
-                key, build = _column_image(tiles, panels, readout, mask, size, rows)
+                key, build = _column_image(tiles, panels, readout, mask, size, rows, groups)
                 if not tiles.admits(key, build, layout_optional=True):
                     return None
                 admitted[size, rows] = key, build
         return admitted
 
-    if limit < 2:
+    if limit < least:
         return None
     if (admitted := plan(limit)) is not None:
         return limit, admitted
-    best, low, high = None, 2, limit - 1
+    best, low, high = None, least, limit - 1
     while low <= high:
         middle = (low + high) // 2
         if (admitted := plan(middle)) is not None:
@@ -528,7 +532,7 @@ def _tile_source(geometry, images, ports, vpu, residency, keys):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     contractions = [key[:-1] if key[-1] == "resident" else key
                     for key, standalone in zip(keys, vpu, strict=True) if not standalone]
-    stream = max((key[4] * (key[5] if len(key) > 5 else 1) for key in contractions), default=1)
+    stream = max((prod(key[4:]) for key in contractions), default=1)
     # Keep the ownership records alive when atlas_host_wait times out.
     packed = any(not standalone and key[-1] == "resident" for key, standalone in zip(keys, vpu, strict=True))
     owned_buffers = "\n  atlas_host_buffer weight_buffers[3];" if packed else ""
@@ -587,9 +591,9 @@ static inline int atlas_readout_admitted(uint16_t result, uint16_t bias) {{
                 parts.append(_cast_launch(index, inputs[0], *outputs))
             continue
         panels, seeded, _, _, count = key[:5]
-        if len(key) > 5 and count > 1:
+        if isinstance(key, _ColumnKey):
             parts.append(_column_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count,
-                                               key[5], len(access)))
+                                               key.rows, len(access), key.groups))
             continue
         if len(key) > 5:
             parts.append(_row_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, key[5],
@@ -712,13 +716,17 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
 """
 
 
-def _column_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count, row_count, buffers):
+def _column_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count, row_count, buffers,
+                          groups=1):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
-    shared = row_count * panels
-    frame = inputs[shared + panels + len(resident["loads"])]["address"] - inputs[shared]["address"]
-    writes = [f"  if (activation_rows <= {(row_count - 1) * rows}u || weight_rows <= {(count - 1) * cols}u) return -2;"]
+    shared = groups * row_count * panels
+    frame = (inputs[-1]["address"] + inputs[-1]["bytes"] - inputs[shared]["address"]) // count
+    writes = [f"  if (activation_rows <= {(groups * row_count - 1) * rows}u || weight_rows <= {(count - 1) * cols}u) "
+              "return -2;"]
     for position, port in enumerate(inputs[:shared]):
+        group, position = divmod(position, row_count * panels)
         panel, tile = divmod(position, row_count)
+        tile += group * row_count
         active = f"activation_rows - {tile * rows}u < {rows}u ? activation_rows - {tile * rows}u : {rows}u"
         writes.append(f"  atlas_panel(ctx->operand, activation + {tile * rows}u * stride, stride, "
                       f"{panel * width}u, {active}, {rows}u);")
@@ -741,7 +749,7 @@ def _column_tile_function(geometry, index, symbol, inputs, outputs, resident, pa
     writes.append("  }")
     first, last = outputs[0], outputs[-1]
     total = last["address"] + last["bytes"] - first["address"]
-    if total != count * row_count * geometry.result_bytes:
+    if total != count * row_count * groups * geometry.result_bytes:
         raise ValueError("streamed column slices must occupy consecutive result frames")
     return f"""
 static int atlas_cols_{index}(atlas_authored_context *ctx, const uint8_t *activation, const uint8_t *weight,
@@ -756,13 +764,13 @@ static int atlas_cols_{index}(atlas_authored_context *ctx, const uint8_t *activa
 """
 
 
-def _column_linear(geometry, shape, linear, per_channel, entry, *, widen, width, row_count, images):
-    """Dispatch each row batch over `width` column slices per launch."""
+def _column_linear(geometry, shape, linear, per_channel, entry, *, widen, width, row_count, images, groups=1):
+    """Dispatch each run of `groups` row batches over `width` column slices per launch."""
     m, n, k, spatial = shape
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
     bias = linear.bias is not None
-    span, step = width * cols, row_count * rows
+    span, step = width * cols, groups * row_count * rows
     result_word = "uint32_t" if widen else "uint16_t"
     result_value = "(uint32_t)word << 16" if widen else "word"
     sides = ", tile_scale, tile_bias" if bias else ", tile_scale"
@@ -770,9 +778,9 @@ def _column_linear(geometry, shape, linear, per_channel, entry, *, widen, width,
     for (count, tiles), index in sorted(images.items()):
         prefix = "if" if not calls else "else if"
         call = (f"atlas_cols_{index}(ctx, activation + row * {k}u, weight + col * {k}u, {k}u, mr, nr{sides})"
-                if count > 1 else
+                if count > 1 or groups > 1 else
                 f"atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u, {k}u, 0u, mr, nr{sides})")
-        calls.append(f"      {prefix} (slices == {count}u && tiles == {tiles}u) status = {call};")
+        calls.append(f"      {prefix} (slices == {count}u && tiles == {groups * tiles}u) status = {call};")
     calls.append("      else return -2;\n      if (status) return status;")
     # Side vectors for a whole run of slices exceed the host stack budget.
     bias_input = f"const uint16_t *bias = inputs[4];\n  static uint16_t tile_bias[{span}];" if bias else ""
@@ -811,7 +819,8 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
           const size_t channel = col + slice * {cols}u + j;
           for (size_t i = 0; i < mr; ++i) {{
             const size_t pixel = row + i;
-            const size_t physical = (slice * tiles + i / {rows}u) * {rows * cols}u + (j / {group}u) * {rows * group}u + (i % {rows}u) * {group}u + j % {group}u;
+            const size_t tile = i / {rows}u, batch = tiles / {groups}u;
+            const size_t physical = ((tile / batch * slices + slice) * batch + tile % batch) * {rows * cols}u + (j / {group}u) * {rows * group}u + (i % {rows}u) * {group}u + j % {group}u;
             const uint16_t word = ctx->result[physical];
             if (!atlas_readout_admitted(word, {bias_word})) return -3;
             result[{slot}] = {result_value};
@@ -1829,16 +1838,29 @@ def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
     single = len(list(geometry.segments(k))) == 1
     row_count = plan[0] if plan is not None else 1 if single else None
     col_tiles = -(-n // geometry.tile_n)
+    columns, groups = None, 1
     # Resident packed weights keep one column tile per image.
-    columns = None if row_count is None or packed else _column_streams(
-        tiles, k, bias=bias, col_tiles=col_tiles, row_sizes=sorted({row_count, row_tiles % row_count} - {0}))
+    if row_count is not None and not packed:
+        groups = -(-row_tiles // row_count)
+        # Equal row batches load each weight panel once per batch, as one launch per batch does.
+        if groups > 1 and row_tiles % groups == 0:
+            columns = _column_streams(tiles, k, bias=bias, col_tiles=col_tiles, row_sizes=[row_tiles // groups],
+                                      groups=groups)
+            if columns is not None and -(-col_tiles // columns[0]) > groups:
+                columns = None
+        if columns is None:
+            groups = 1
+            columns = _column_streams(tiles, k, bias=bias, col_tiles=col_tiles,
+                                      row_sizes=sorted({row_count, row_tiles % row_count} - {0}))
+        else:
+            row_count = row_tiles // groups
     if columns is not None:
         width, admitted = columns
         used = [(min(width, col_tiles - first), min(row_count, row_tiles - row))
-                for first in range(0, col_tiles, width) for row in range(0, row_tiles, row_count)]
+                for first in range(0, col_tiles, width) for row in range(0, row_tiles, groups * row_count)]
         images = {use: tiles.image(*admitted[use])[0] for use in dict.fromkeys(used)}
         return _column_linear(geometry, shape, operation, per_channel, entry, widen=widen, width=width,
-                              row_count=row_count, images=images), [images[use] for use in used]
+                              row_count=row_count, images=images, groups=groups), [images[use] for use in used]
     if plan is not None:
         count, admitted = plan
         used = [(min(count, row_tiles - first), 0 if first else int(per_channel or col == 0) + bias_mask)
