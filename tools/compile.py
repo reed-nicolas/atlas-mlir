@@ -124,7 +124,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             # Each independent output tile applies its own terminal readout; a
             # streamed image emits its per-tile body once inside the counted loop.
             results = len(abi["outputs"]) // tile_count
-            products["VMUL_BF16"] = results
+            products["VMUL_BF16"] = results * (6 if readout == "qk_scale" else 1)
             products["VADD_BF16"] = results * int(readout == "bias")
         abi["geometry"] = asdict(geometry)
         abi_path.write_text(json.dumps(abi, indent=2) + "\n")

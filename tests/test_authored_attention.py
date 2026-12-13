@@ -195,8 +195,8 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     assert [port["address"] for port in inputs] == [base + 4160 * t + 1024 * i for t in range(3) for i in range(5)]
     assert [port["address"] for port in outputs] == [base + 3 * 4160 + 2048 * i for i in range(3)]
     assert sides["loads"] == [dict(slot=0, address=base + 2 * 4160 + 4096)]
-    assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 34))
-    assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 35))
+    assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 1049))
+    assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 1050))
 
 
 @pytest.mark.parametrize("available, expected", [(600_064, None), (341_664, [3, 3, 2]), (341_600, "overflow")])
