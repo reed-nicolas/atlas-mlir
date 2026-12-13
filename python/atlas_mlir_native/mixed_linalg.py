@@ -6,10 +6,12 @@ import numpy as np
 import torch
 from m2m.ir.text import module_to_text, parse_module
 from merlin.compiler.frontend.ir import fp32_matmul
+from merlin.compiler.placement.selection import select_cover
 from merlin.verification.reference import evaluate_op, storage_dtype
 from .mixed import digest, instruction
 from .mixed_product import DeviceContractions
 from xdsl.dialects.builtin import StringAttr, f32
+from xdsl.ir import BlockArgument
 from xdsl.dialects.func import CallOp, FuncOp
 
 BN = "aten._native_batch_norm_legit_no_training.default"
@@ -160,9 +162,11 @@ class LinalgSource:
         block = self.block
         self.slots = {f"arg{i}": value for i, value in enumerate(block.args)}
         names = {value: key for key, value in self.slots.items()}
-        self.commands, self.nodes, self.intrinsics = [], {}, {}
+        self.commands, self.nodes, self.intrinsics, self.offers = [], {}, {}, {}
         self.bind_source(block)
         covering = {op: tuple(self.covers(op)) for op in block.ops}
+        if self.offers:
+            self._select(covering)
         covered = {inner for inners in covering.values() for inner in inners}
         for index, op in enumerate(block.ops):
             key = f"op{index}"
@@ -186,6 +190,47 @@ class LinalgSource:
             self.nodes[key] = op
             self.commands.append(instruction(key, self.target(op, implementation),
                                             implementation or op.name, reads, writes, intrinsic=bool(implementation)))
+
+    def _select(self, covering):
+        """Offer each proved cover beside the commands it replaces and keep the ones Merlin selects."""
+        ops = list(self.block.ops)
+        index = {op: i for i, op in enumerate(ops)}
+        covered = {inner for inners in covering.values() for inner in inners}
+        commands = {op: (*covering[op], op) for op in ops if op not in covered}
+        owner = {member: op for op, members in commands.items() for member in members}
+
+        def value(v):
+            return f"{f'arg{v.index}' if isinstance(v, BlockArgument) else f'{index[v.owner]}_{v.index}'}:{v.type}"
+
+        def row(key, members, unit, implementation):
+            inside = {index[member] for member in members}
+            inputs = dict.fromkeys(value(v) for member in members for inner in member.walk() for v in inner.operands
+                                   if (isinstance(v, BlockArgument) and v.owner is self.block)
+                                   or v.owner in index and index[v.owner] not in inside)
+            return {"id": key, "family": implementation, "sites": sorted(inside), "ops": sorted(inside),
+                    "unit": unit, "inputs": list(inputs), "outputs": [value(v) for v in members[-1].results]}
+
+        baseline, offers = [], []
+        for op in dict.fromkeys(owner.get(member) for members, _, _ in self.offers.values() for member in members):
+            if op is not None:
+                implementation = self.implementation(op, self._decls)
+                baseline.append(row(f"op{index[op]}", commands[op], self.target(op, implementation),
+                                    implementation or op.name))
+        for op, (members, implementation, _) in self.offers.items():
+            unit = "device" if implementation in self.device_operations else "host"
+            offers.append(row(f"offer{index[op]}", members, unit, implementation))
+        chosen = select_cover(sorted({i for r in baseline + offers for i in r["ops"]}), baseline + offers,
+                              [r["id"] for r in baseline])
+        for r in baseline:
+            if r["id"] not in chosen:
+                covering[ops[int(r["id"][2:])]] = ()
+        for op, (members, _, match) in self.offers.items():
+            if f"offer{index[op]}" in chosen:
+                self.accept(op, match)
+                covering[op] = members[:-1]
+
+    def accept(self, op, match):
+        """Keep an offered cover ending at op."""
 
     def target(self, op, implementation):
         return "device" if implementation in self.device_operations else "host"

@@ -15,8 +15,9 @@ from xdsl.dialects.builtin import StringAttr, TensorType, f32, i8, i32
 from xdsl.ir import Block
 
 
+@pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize("shared", [(False, False), (True, False), (False, True), (True, True)])
-def test_two_head_tiled_attention_callback(tmp_path, shared):
+def test_two_head_tiled_attention_callback(tmp_path, shared, narrow):
     cc = shutil.which("cc")
     if cc is None:
         pytest.skip("host C compiler is unavailable")
@@ -71,7 +72,7 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
 }
 """
     source, library = tmp_path / "attention.c", tmp_path / "attention.so"
-    source.write_text(c + _attention(geometry, shape, [(1, {1: 1, 0: 0}), (1, {0: 0})], "attention"))
+    source.write_text(c + _attention(geometry, shape, [(1, {1: 1, 0: 0}), (1, {0: 0})], "attention", narrow=narrow))
     subprocess.run([cc, "-O2", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).attention
     ptr = ctypes.c_void_p
@@ -82,7 +83,7 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
     rhs = rng.integers(0, 5, (2, 5, 3), dtype=np.uint8)
     lhs_exp = np.array(-4 if shared[0] else [-4, 2], np.int32)
     rhs_exp = np.array(2 if shared[1] else [2, 1], np.int32)
-    result = np.empty((2, 3, 5), np.float32)
+    result = np.empty((2, 3, 5), np.uint16 if narrow else np.float32)
     class State(ctypes.Structure):
         _fields_ = [("result", ctypes.c_uint16 * 8), ("scale", ctypes.c_uint16 * 4), ("stages", ctypes.c_size_t)]
 
@@ -92,15 +93,16 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
     assert state.stages == (1 if all(shared) else 2)
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
     expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
-    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(result, expected.view(np.uint32) >> 16 if narrow else expected)
 
 
+@pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize("shared, sizes, images", [
     ((False, False), [3, 3, 2], {3: 1, 2: 2}),
     ((True, False), [7, 1], {7: 1, 1: 0}),
     ((True, True), [8], {8: 1}),
 ])
-def test_streamed_attention_callback(tmp_path, shared, sizes, images):
+def test_streamed_attention_callback(tmp_path, shared, sizes, images, narrow):
     cc = shutil.which("cc")
     if cc is None:
         pytest.skip("host C compiler is unavailable")
@@ -151,7 +153,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
 }}
 """)
     source, library = tmp_path / "attention.c", tmp_path / "attention.so"
-    source.write_text("".join(c) + _streamed_attention(geometry, shape, sizes, images, "attention"))
+    source.write_text("".join(c) + _streamed_attention(geometry, shape, sizes, images, "attention", narrow=narrow))
     subprocess.run([cc, "-O2", "-Wall", "-Werror", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).attention
     ptr = ctypes.c_void_p
@@ -162,7 +164,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     rhs = rng.integers(0, 5, (2, 5, 3), dtype=np.uint8)
     lhs_exp = np.array(-4 if shared[0] else [-4, 2], np.int32)
     rhs_exp = np.array(2 if shared[1] else [2, 1], np.int32)
-    result = np.empty((2, 3, 5), np.float32)
+    result = np.empty((2, 3, 5), np.uint16 if narrow else np.float32)
 
     class State(ctypes.Structure):
         _fields_ = [("result", ctypes.c_uint16 * 64), ("launches", ctypes.c_size_t)]
@@ -173,7 +175,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     assert state.launches == len(sizes)
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
     expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
-    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(result, expected.view(np.uint32) >> 16 if narrow else expected)
 
 
 @pytest.mark.parametrize("instruction_cap, admitted", [("frozen", 1049), ("default", 129720)], indirect=["instruction_cap"])

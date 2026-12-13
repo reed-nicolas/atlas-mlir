@@ -511,6 +511,7 @@ class AuthoredSource(TypedSource):
     """Check prepared typed operations against the authenticated export binding."""
 
     device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES, dense_alias.IMPLEMENTATION)
+    readout_casts = {}
 
     def __init__(self, path, *, arguments, values, receipt, image_selection):
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
@@ -531,6 +532,7 @@ class AuthoredSource(TypedSource):
         self.dense_aliases = {}
         self.vpu_matches = {}
         self.qk_scales = {}
+        self.readout_casts = {}
         self.fp32_binaries = {}
         self.fp32_rotaries = {}
         self.fp32_split_offsets = {}
@@ -825,6 +827,7 @@ class AuthoredSource(TypedSource):
     def bind_source(self, block):
         self.gathers.clear()
         self.qk_scales.clear()
+        self.readout_casts.clear()
         self.fp32_binaries.clear()
         self.fp32_rotaries.clear()
         self.fp32_split_offsets.clear()
@@ -1048,6 +1051,20 @@ class AuthoredSource(TypedSource):
             self._fp32_cast_inputs[root] = tuple(inputs)
             self._fp32_cast_members.update(covered)
 
+    def _readout_cast(self, op):
+        """An attention readout publishes finite BF16 words, where narrowing its sole FP32 use is the identity."""
+        binding = self._checked_cast(op, "f32_to_bf16")
+        if binding is None or not binding["operand_single_use"] or not op.inputs[0].has_one_use():
+            return None
+        producer = op.inputs[0].owner
+        if op.inputs[0] is not self.source_results.get((binding["operand"], 0)):
+            return None
+        if producer in self.qk_scales:
+            return producer, (*_qk_scale_match(producer, self.qk_scale_sites), producer)
+        if getattr(producer, "name", None) in ("atlas.qk_matmul", "atlas.pv_matmul"):
+            return producer, (producer,)
+        return None
+
     def _allows_qk_scale(self, op, producer):
         from .authored_application import _attention_phase
 
@@ -1119,6 +1136,10 @@ class AuthoredSource(TypedSource):
         if (match := _qk_scale_match(op, self.qk_scale_sites)) is not None and self._allows_qk_scale(op, match[0]):
             self.qk_scales[op] = match[0]
             return match
+        if (readout := self._readout_cast(op)) is not None:
+            producer, covered = readout
+            members = (*covered, op.outputs[0].owner, op)
+            self.offers[op] = (members, self.implementation(producer, self._decls), producer)
         candidate = self._fp32_candidate(op)
         if candidate is not None:
             match, members = candidate
@@ -1134,6 +1155,9 @@ class AuthoredSource(TypedSource):
                 return match[1][:-1]
         return super().covers(op)
 
+    def accept(self, op, producer):
+        self.readout_casts[op] = producer
+
     def _host_storage(self, producer):
         """Dense views forward public or host-produced storage only; gathers are device phases via target()."""
         return isinstance(producer, Block) or (
@@ -1147,6 +1171,8 @@ class AuthoredSource(TypedSource):
             return (self.dense_aliases[op],)
         if op in self._fp32_cast_inputs:
             return self._fp32_cast_inputs[op]
+        if op in self.readout_casts:
+            return self.covered_inputs(self.readout_casts[op])
         if op in self.qk_scales:
             return self.qk_scales[op].operands
         if op in self.layout_inputs:
@@ -1172,6 +1198,8 @@ class AuthoredSource(TypedSource):
         if op in self.layouts:
             match, _ = self.layouts[op]
             return match[0].source
+        if op in self.readout_casts:
+            return self.implementation(self.readout_casts[op], decls)
         if op in self.qk_scales:
             return vpu_implementation(QK_SCALE)
         if op in self.fp32_binaries:
@@ -1183,6 +1211,7 @@ class AuthoredSource(TypedSource):
             return "device"
         from .authored_application import _device_quantize_phase
 
+        op = self.readout_casts.get(op, op)
         target = super().target(op, implementation)
         row = family(implementation)
         if target == "device" and row is not None and row.name == "quantize_act":

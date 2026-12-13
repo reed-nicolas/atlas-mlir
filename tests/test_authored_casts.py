@@ -29,6 +29,16 @@ def test_narrowing_reference_includes_c10_special_values():
     np.testing.assert_array_equal(result.raw, NARROW_EXPECTED)
 
 
+def test_narrowing_is_the_identity_on_admitted_readout_words():
+    row = source_family("aten.to.dtype", "f32_to_bf16")
+    words = np.arange(1 << 16, dtype=np.uint32)
+    admitted = (words & 0x7fff) < 0x7f80
+    narrowed = _convert(Tensor(words << 16, "f32"), "bf16", cast_policy=row.cast[2]).raw
+    assert admitted.sum() == 65_280
+    np.testing.assert_array_equal(narrowed[admitted], words[admitted])
+    assert (narrowed[~admitted] != words[~admitted]).sum() == 253
+
+
 @pytest.mark.parametrize("name", ("f32_to_bf16", "bf16_to_f32"))
 @pytest.mark.parametrize("target", ("aten.to.dtype", "aten._to_copy.default"))
 def test_authored_cast_uses_the_shared_source_claim_check(name, target):
@@ -334,6 +344,97 @@ def test_fp32_cast_fold_requires_exact_edges_and_image_proof(tmp_path, refusal):
     else:
         assert [command["op"] for command in selected] == ["vpu.bf16_to_f32", "vpu.fp32_add", "aten.to.dtype"]
         assert not adapter.fp32_casts
+
+
+@pytest.mark.parametrize("refusal", (None, "declined", "extra_reader", "source_binding", "producer"))
+def test_attention_readout_cast_fold_is_offered_for_its_sole_reader(tmp_path, monkeypatch, refusal):
+    from m2m.ir.decompositions import _elementwise
+    from xdsl.dialects import arith, builtin, func
+    from xdsl.ir import Block, Region
+    from xdsl.printer import Printer
+
+    from atlas_mlir_native import mixed_linalg
+    from atlas_mlir_native.mixed_authored import AuthoredSource
+    from atlas_mlir_native.source_ops import PVMatmulOp
+
+    shape = (2, 3, 5)
+    str_attr, array = builtin.StringAttr, builtin.ArrayAttr
+    exponent = builtin.TensorType(builtin.i32, ())
+    wide, narrow = builtin.TensorType(builtin.f32, shape), builtin.TensorType(builtin.bf16, shape)
+    block = Block(arg_types=(builtin.TensorType(builtin.i8, (2, 3, 4)), exponent,
+                             builtin.TensorType(builtin.i8, (2, 5, 4)), exponent, wide))
+    names = ("p", "pe", "v", "ve", "x")
+
+    def result_binding(name, position=0):
+        return builtin.DictionaryAttr({
+            "site": str_attr(name),
+            "index": builtin.IntegerAttr(0, 64),
+            "position": builtin.IntegerAttr(position, 64),
+        })
+
+    schema = "atlas::pv_matmul(Tensor p_codes, Tensor p_exp, Tensor vt_codes, Tensor v_exp, SymInt pop_shift=0) -> Tensor"
+    pv = PVMatmulOp.build(operands=block.args[:4], result_types=[wide], attributes={
+        "m2m.schema": str_attr(schema), "m2m.literal.pop_shift": str_attr("0"), "code_dtype": str_attr("uint8"),
+        "exponent_dtype": str_attr("int32"), "weight_format": str_attr("atlas_e4m3"),
+        "prov.original_sites": array([str_attr("pv")]), "prov.aten": str_attr("atlas.pv_matmul.default"),
+    })
+    block.add_op(pv)
+
+    def body(values, _):
+        insn = arith.TruncFOp(values[0], builtin.bf16)
+        return [insn], insn.results[0]
+
+    ops, narrowed = _elementwise([block.args[4] if refusal == "producer" else pv.results[0]], narrow, body)
+    ops[-1].attributes.update({
+        "prov.aten": str_attr("aten.to.dtype"),
+        "prov.original_sites": array([str_attr("narrow")]),
+        "prov.source_results": array([result_binding("narrow")]),
+    })
+    block.add_ops(ops)
+    returns = [narrowed, pv.results[0]] if refusal in ("extra_reader", "producer") else [narrowed]
+    block.add_op(func.ReturnOp(*returns))
+    source = func.FuncOp("forward", ([arg.type for arg in block.args], [value.type for value in returns]), Region(block))
+    source.attributes["prov.source_results"] = array([result_binding(name, i) for i, name in enumerate(names)])
+    path = tmp_path / "source.mlir"
+    with path.open("w") as stream:
+        Printer(stream=stream, print_generic_format=True).print_op(builtin.ModuleOp([source]))
+
+    call = dict(target="atlas.pv_matmul.default", schema=schema, node_id="pv", literals={"pop_shift": 0},
+                operands=[dict(input_index=None, node_id=name, result_index=0) for name in names[:4]])
+    binding = {"atlas": {"calls": [call], "fp32_cast_sites": {
+        "narrow": dict(family="f32_to_bf16", shape=shape, operand="x" if refusal == "producer" else "pv",
+                       operand_single_use=refusal != "source_binding"),
+    }}}
+
+    class Selection:
+        onchip = False
+
+        def __init__(self):
+            self.excluded = set()
+            self.optional = {}
+
+        def allows(self, *_args, **_kwargs):
+            return True
+
+    offered, choose = [], mixed_linalg.select_cover
+
+    def select_cover(sites, rows, baseline):
+        offered.extend(row for row in rows if row["id"].startswith("offer"))
+        return list(baseline) if refusal == "declined" else choose(sites, rows, baseline)
+
+    monkeypatch.setattr(mixed_linalg, "select_cover", select_cover)
+    adapter = AuthoredSource(path, arguments=(), values=(), receipt=binding, image_selection=Selection())
+    selected = [command for command in adapter.commands if command["target"] == "device"]
+    assert len(offered) == (refusal in (None, "declined"))
+    if refusal is None:
+        command, = selected
+        assert command["op"] == "atlas.pv_matmul" and command["reads"] == ["arg0", "arg1", "arg2", "arg3"]
+        assert adapter.slots[command["writes"][0]].type == narrow
+        cast, = adapter.readout_casts
+        assert cast is adapter.nodes[command["key"]] and adapter.readout_casts[cast].name == "atlas.pv_matmul"
+    else:
+        assert [command["op"] for command in selected] == ["atlas.pv_matmul", "aten.to.dtype"]
+        assert not adapter.readout_casts
 
 
 @pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),
