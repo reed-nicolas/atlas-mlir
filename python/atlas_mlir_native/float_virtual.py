@@ -112,6 +112,22 @@ class Builder(ScalarBuilder):
 
         self.loop('narrow_group', count // 32, [], group)
 
+    def widen_groups(self, count):
+        """Widen 32 BF16 lanes per iteration as 16 word pairs."""
+        def group(index, unused):
+            words = self.binary('shl', index, self.constant(4))
+            lanes = self.binary('shl', index, self.constant(5))
+            high = self.constant(0xffff0000)
+            for start in range(0, 16, 4):
+                loaded = [self.load('left', (words, pair), 4) for pair in range(start, start + 4)]
+                values = [self.binary(kind, word, operand) for word in loaded
+                          for kind, operand in (('shl', self.constant(16)), ('and', high))]
+                for lane, value in enumerate(values, 2 * start):
+                    self.store('result', (lanes, lane), value, 4)
+            return []
+
+        self.loop('widen_group', count // 32, [], group)
+
     def splat(self,bits): return self.value(f'"atlas.virtual_vpu_splat"() {{bits = {bits} : i32}} : () -> {T}')
     def vector_binary(self,kind,a,b): return self.value(f'"atlas.virtual_vpu_binary"({a},{b}) {{kind = "{kind}"}} : ({T},{T}) -> {T}')
     def dma_load(self,address,bytes_):
@@ -489,6 +505,8 @@ def virtual_program(p):
                     b.unary_word_pairs(p.op, lanes)
                 elif p.op == 'f32_to_bf16' and not expand_unary:
                     b.narrow_groups(lanes, lambda word: _compute(b, p, word))
+                elif p.op == 'bf16_to_f32' and not expand_unary:
+                    b.widen_groups(lanes)
                 elif binary or not expand_unary:
                     b.loop('scalar_lane',lanes,[],calculate)
                 else:
