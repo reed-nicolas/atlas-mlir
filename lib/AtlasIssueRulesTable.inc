@@ -5,8 +5,8 @@
 static_assert(kLineBytes == 32 && kVmemBankBytes == 262144, "issue-rules VMEM geometry changed");
 constexpr ScalarTiming kScalarTiming = {1, {0, 0}};
 constexpr ScalarLsuTiming kScalarLsuTiming = {0, 1, {1, 1}, 4, {0, 2}, {3, 3}};
-constexpr VloadTiming kVloadTiming = {1, 3, 35, {1, 32}, {1, 32}};
-constexpr VstoreTiming kVstoreTiming = {1, 3, 32, {1, 32}, {3, 34}};
+constexpr VloadTiming kVloadTiming = {1, 3, 35, {0, 34}, {1, 32}};
+constexpr VstoreTiming kVstoreTiming = {1, 3, 32, {0, 34}, {3, 34}};
 constexpr MxuTiming kMxuTiming[] = {
     // {accumulatorRow0, poppedMreg}, weightReadAge, sourceReadRelease, computeCapacity, weightOverwriteAfterCompute,
     // {sourcePorts, resultPorts, pushStream, accumulatorRead}
@@ -21,11 +21,11 @@ constexpr VpuTiming kVpuPackTiming = {{0, 32, 1}, {3, 0, 2}, 63, 66};
 constexpr VpuTiming kVpuUnpackTiming = {{0, 0, 1}, {3, 35, 1}, 31, 67};
 constexpr VpuTiming kVpuRowSumTiming = {{0, 0, 1}, {7, 7, 1}, 31, 39};
 constexpr VpuTiming kVpuRowMinMaxTiming = {{0, 0, 1}, {2, 2, 1}, 31, 34};
-constexpr VpuTiming kVpuColReduceTiming = {{0, 32, 1}, {65, 97, 1}, 63, 129};
+constexpr VpuTiming kVpuColReduceTiming = {{0, 32, 1}, {66, 98, 1}, 127, 130};
 constexpr VpuTiming kVpuLoadImmPairTiming = {{0, 0, 1}, {1, 33, 1}, 0, 65};
 constexpr VpuTiming kVpuLoadImmSingleTiming = {{0, 0, 1}, {1, 0, 1}, 0, 33};
-// penguin reads a column reduction's source once, so both compiler passes start together.
-constexpr int kVpuColReducePassInterval = 0;
+// the RTL reads a column reduction's source twice, the second pass this many cycles after the first.
+constexpr int kVpuColReducePassInterval = 64;
 constexpr unsigned kVpuIssueSlots = 2;
 constexpr const char *kVpuTwoInputOps[] = {"vadd.bf16", "vmaximum.bf16", "vminimum.bf16", "vmul.bf16", "vsub.bf16"};
 constexpr const char *kVpuSingleInputOps[] = {"vcos.bf16", "vcube.bf16", "vexp.bf16", "vexp2.bf16", "vlog2.bf16",
@@ -38,4 +38,4 @@ constexpr std::pair<const char *, int> kVpuLogicGroups[] = {{"vadd.bf16", 0}, {"
     {"vredmax.bf16", 1}, {"vminimum.bf16", 2}, {"vredmin.bf16", 2}, {"vexp.bf16", 3}, {"vexp2.bf16", 3},
     {"vcos.bf16", 4}, {"vsin.bf16", 4}, {"vcube.bf16", 5}, {"vsquare.bf16", 5}, {"vli.all", 6}, {"vli.col", 6},
     {"vli.one", 6}, {"vli.row", 6}};
-constexpr XluTiming kXluTiming = {1, 34, 32, 66, {2, 65}};
+constexpr XluTiming kXluTiming = {1, 34, 32, 66, {0, 65}};

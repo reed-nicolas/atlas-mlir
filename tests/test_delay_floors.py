@@ -38,6 +38,7 @@ def check(design, program):
 def push_then_pop(load_delay, push_delay, matmul_delay):
     return [
         ("VLOAD", dict(destination=0, rs1=0, immediate=0)),
+        ("DELAY", dict(cycles=33)),
         ("VLOAD", dict(destination=1, rs1=0, immediate=8)),
         ("DELAY", dict(cycles=load_delay)),
         ("VMATPUSH_W_MXU1", dict(source=1, weight_slot=0)),
@@ -67,7 +68,7 @@ def test_one_short_delay_fails(design, delays, producer, floor):
 @pytest.mark.parametrize("delay, violations", [(30, []), (29, [("VMATMUL_ACC_MXU1", 31, 32)])])
 def test_pop_after_accumulating_matmul_needs_32(design, delay, violations):
     program = push_then_pop(31, 29, delay)
-    program[5] = ("VMATMUL_ACC_MXU1", dict(activation=0, accumulator=0, weight_slot=0))
+    program[6] = ("VMATMUL_ACC_MXU1", dict(activation=0, accumulator=0, weight_slot=0))
     assert [(row["producer"], row["distance"], row["floor"]) for row in check(design, program)] == violations
 
 
@@ -347,6 +348,7 @@ def test_vpu_and_vstore_floors(design):
         ("VSTORE", dict(source=4, rs1=0, immediate=0)),
         ("DELAY", dict(cycles=30)),
         ("DMA_STORE_ANY", dict(host_address_register=1, channel=1, local_address_register=0, size_register=2)),
+        ("DELAY", dict(cycles=34)),
         ("ECALL", {}),
     ]
     assert [(row["producer"], row["distance"], row["floor"]) for row in check(design, program)] == [("VSTORE", 32, 33)]
@@ -444,7 +446,7 @@ def test_taken_arm_can_skip_delay(design, distance):
                                       if distance == 36 else [])
 
 
-@pytest.mark.parametrize("distance", [32, 33, 34])
+@pytest.mark.parametrize("distance", [32, 34, 35])
 def test_loop_exit_reads_a_drained_result(design, distance):
     program = [
         ("VSTORE", dict(source=4, rs1=0, immediate=0)),
@@ -452,14 +454,14 @@ def test_loop_exit_reads_a_drained_result(design, distance):
         branch(-2),
         ("ADDI", dict(rd=0, rs1=0, immediate=0)),
         ("VLOAD", dict(destination=0, rs1=0, immediate=8)),
-        ("DELAY", dict(cycles=32)),
+        ("DELAY", dict(cycles=33)),
         ("ECALL", {}),
     ]
-    assert check(design, program) == ([dict(word=0, producer="VSTORE", block_end=4, distance=distance, floor=34)]
-                                      if distance < 34 else [])
+    assert check(design, program) == ([dict(word=0, producer="VSTORE", block_end=4, distance=distance, floor=35)]
+                                      if distance < 35 else [])
 
 
-@pytest.mark.parametrize("distance", [33, 34])
+@pytest.mark.parametrize("distance", [34, 35])
 def test_vector_store_drains_before_a_reload_on_a_backedge(design, distance):
     program = [
         ("VLOAD", dict(destination=0, rs1=0, immediate=0)),
@@ -470,8 +472,91 @@ def test_vector_store_drains_before_a_reload_on_a_backedge(design, distance):
         ("ADDI", dict(rd=0, rs1=0, immediate=0)),
         ("ECALL", {}),
     ]
-    assert check(design, program) == ([dict(word=2, producer="VSTORE", block_end=6, distance=33, floor=34)]
-                                      if distance == 33 else [])
+    assert check(design, program) == ([dict(word=2, producer="VSTORE", block_end=6, distance=34, floor=35)]
+                                      if distance == 34 else [])
+
+
+@pytest.mark.parametrize("producer, operands", [
+    ("VLOAD", dict(destination=32, rs1=4, immediate=0)),
+    ("VSTORE", dict(source=62, rs1=4, immediate=0)),
+])
+@pytest.mark.parametrize("distance", [32, 34, 35])
+def test_vector_path_takes_one_command_at_a_time(design, producer, operands, distance):
+    program = [
+        (producer, operands),
+        ("ADDI", dict(rd=4, rs1=4, immediate=256)),
+        ("DELAY", dict(cycles=distance - 3)),
+        (producer, operands),
+        ("DELAY", dict(cycles=34)),
+        ("ECALL", {}),
+    ]
+    assert check(design, program) == ([dict(word=0, producer=producer, reader_word=3, reader=producer,
+                                             distance=distance, floor=35)] if distance < 35 else [])
+
+
+@pytest.mark.parametrize("producer, operands", [
+    ("VLOAD", dict(destination=32, rs1=4, immediate=0)),
+    ("VSTORE", dict(source=62, rs1=4, immediate=0)),
+])
+@pytest.mark.parametrize("delay", [None, 32, 33])
+def test_vector_path_drains_before_halt(design, producer, operands, delay):
+    program = [(producer, operands), *([("DELAY", dict(cycles=delay))] if delay is not None else []), ("ECALL", {})]
+    distance = 1 if delay is None else delay + 2
+    assert check(design, program) == ([dict(word=0, producer=producer, block_end=len(program) - 1,
+                                             distance=distance, floor=35)] if distance < 35 else [])
+
+
+@pytest.mark.parametrize("producer", ["VREDSUM_BF16", "VREDMAX_BF16", "VREDMIN_BF16"])
+@pytest.mark.parametrize("user, operands", [
+    ("VMIN_BF16", dict(destination=8, lhs=4, rhs=6)),
+    ("VREDMAX_ROW_BF16", dict(destination=8, source=4)),
+    (None, dict(destination=8, source=4)),
+])
+@pytest.mark.parametrize("distance", [128, 129])
+def test_column_reduction_holds_its_vpu_slot(design, producer, user, operands, distance):
+    user = user or producer
+    program = [
+        (producer, dict(destination=2, source=0)),
+        ("DELAY", dict(cycles=distance - 2)),
+        (user, operands),
+        ("DELAY", dict(cycles=128)),
+        ("ECALL", {}),
+    ]
+    assert check(design, program) == ([dict(word=0, producer=producer, reader_word=2, reader=user,
+                                             distance=distance, floor=129)] if distance < 129 else [])
+
+
+def test_column_reduction_leaves_the_other_slot_free(design):
+    program = [
+        ("VREDMAX_BF16", dict(destination=2, source=0)),
+        ("VEXP", dict(destination=8, source=4)),
+        ("DELAY", dict(cycles=127)),
+        ("ECALL", {}),
+    ]
+    assert check(design, program) == []
+
+
+@pytest.mark.parametrize("distance", [64, 65, 66])
+def test_xlu_takes_one_command_at_a_time(design, distance):
+    program = [
+        ("VTRPOSE_XLU", dict(destination=2, source=0)),
+        ("DELAY", dict(cycles=distance - 2)),
+        ("VTRPOSE_XLU", dict(destination=4, source=1)),
+        ("DELAY", dict(cycles=65)),
+        ("ECALL", {}),
+    ]
+    assert check(design, program) == ([dict(word=0, producer="VTRPOSE_XLU", reader_word=2, reader="VTRPOSE_XLU",
+                                             distance=distance, floor=66)] if distance < 66 else [])
+
+
+@pytest.mark.parametrize("producer, floor", [("VTRPOSE_XLU", 66), ("VREDMAX_BF16", 129)])
+@pytest.mark.parametrize("short", [None, 1, 0])
+def test_xlu_and_column_reduction_drain_before_halt(design, producer, floor, short):
+    delay = [] if short is None else [("DELAY", dict(cycles=floor - short - 2))]
+    program = [(producer, dict(destination=2, source=0)), *delay, ("ECALL", {})]
+    distance = 1 if short is None else floor - short
+    assert check(design, program) == ([dict(word=0, producer=producer, block_end=len(program) - 1,
+                                             distance=distance, floor=floor)] if distance < floor else [])
 
 
 def test_cannot_enter_redirect_slot(design):
@@ -521,6 +606,7 @@ def test_scalar_access_after_vector_bank_hold(design, producer, operands, floor,
         (producer, dict(**operands, rs1=0, immediate=0)),
         ("DELAY", dict(cycles=distance - 2)),
         (reader, dict(**operands_reader, rs1=8)),
+        ("DELAY", dict(cycles=34)),
         ("ECALL", {}),
     ]
     assert [(row["producer"], row["reader"], row["distance"], row["floor"]) for row in check(design, program)] == (
@@ -535,6 +621,7 @@ def test_vector_store_before_vector_load_in_same_bank(design, bank, distance, fa
         ("VSTORE", dict(source=4, rs1=0, immediate=0)),
         ("DELAY", dict(cycles=distance - 2)),
         ("VLOAD", dict(destination=0, rs1=8, immediate=8)),
+        ("DELAY", dict(cycles=34)),
         ("ECALL", {}),
     ]
     assert [(row["distance"], row["floor"]) for row in check(design, program)] == ([(33, 34)] if fails else [])
@@ -546,6 +633,7 @@ def test_row_sum_whole_result_floor(design, distance):
         ("VREDSUM_ROW_BF16", dict(destination=2, source=0)),
         ("DELAY", dict(cycles=distance - 2)),
         ("VREDMAX_BF16", dict(destination=4, source=2)),
+        ("DELAY", dict(cycles=127)),
         ("ECALL", {}),
     ]
     assert [(row["distance"], row["floor"]) for row in check(design, program)] == ([(38, 39)] if distance == 38 else [])
@@ -561,6 +649,7 @@ def test_vstore_address_uses_signed_immediates(design):
         ("VSTORE", dict(source=4, rs1=8, immediate=0xFF8)),
         ("DELAY", dict(cycles=20)),
         ("DMA_STORE_ANY", dict(host_address_register=1, channel=1, local_address_register=9, size_register=2)),
+        ("DELAY", dict(cycles=34)),
         ("ECALL", {}),
     ]
     assert [(row["word"], row["reader_word"], row["distance"]) for row in check(design, program)] == [(3, 5, 22)]
@@ -583,6 +672,7 @@ def test_vstore_reader_is_any_overlapping_dma(design, dma_start, dma_bytes, hit)
         ("VSTORE", dict(source=4, rs1=8, immediate=0)),
         ("DELAY", dict(cycles=0)),
         ("DMA_STORE_ANY", dict(host_address_register=1, channel=1, local_address_register=9, size_register=2)),
+        ("DELAY", dict(cycles=34)),
         ("ECALL", {}),
     ]
     assert [row["producer"] for row in check(design, program)] == (["VSTORE"] if hit else [])
