@@ -36,6 +36,24 @@ class DeviceReferenceTest(TestCase):
     def setUpClass(cls):
         cls.evidence = [device.qualify(rules(unit)) for unit in ("mxu0", "mxu1")]
 
+    def test_scaled_tile_adds_its_bias_with_the_truncating_add(self):
+        from atlas_mlir_native.reference_eval import placed_device
+
+        ones = np.zeros((32, 32), np.uint8)
+        ones[:, 0] = 0x38
+        args = qlinear_args(ones, ones)
+        args[4] = tensor(np.full(32, 0x3bc0), "bf16")
+        authored = {**rules("mxu1"), "contraction_readout": "pow2-rne-bias-trunc"}
+        chopped = device.call("atlas.qlinear.default", args, {}, authored)
+        bound = placed_device.call("atlas.qlinear.default", args, {},
+                                   {**authored, "execution": "device", "source_family": "scaled_tile"})
+        self.assertTrue(np.all(chopped.raw == 0x3f80) and np.array_equal(bound.raw, chopped.raw))
+        scaled = {**authored, "execution": "device", "source_family": "scaled_tile"}
+        for (a, b), message in (((-127, 128), "operand exponent"), ((-127, 0), "restored readout")):
+            with self.assertRaisesRegex(ValueError, message):
+                placed_device.call("atlas.qlinear.default", qlinear_args(
+                    ones, ones, exponent_a=a, exponent_b=np.full((32, 1), b)), {}, scaled)
+
     def test_qualifies_each_selected_unit_with_pinned_sources(self):
         for unit, record in zip(("mxu0", "mxu1"), self.evidence, strict=True):
             self.assertEqual(record["selected_unit"], unit)

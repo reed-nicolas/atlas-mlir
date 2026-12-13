@@ -709,10 +709,11 @@ def _quantizer_reference_sites(saved, archive):
     return bound
 
 
-def capture_authored(source, output):
+def capture_authored(source, output, design=None):
     """Publish the typed capture and its source binding together in a fresh directory."""
     from m2m.capture import capture
     from m2m.ir.text import parse_module
+    from .contracts import declare_contracts
 
     output = Path(output)
     if output.exists() or output.is_symlink():
@@ -801,6 +802,10 @@ def capture_authored(source, output):
                                   programs=(Program("forward", saved, inputs, source_results=tuple(sorted(source_results))),))
         stage = work / "published"
         stage.mkdir()
+        if design is None:
+            from atlas_mlir.deploy_authored import deployment_design
+            design = deployment_design(None)
+        declare_contracts(design, saved.graph)
         bundle = capture(workload, format="as_authored", out=stage / "bundle",
                          decompositions=decompositions(receipt["atlas"].get("reduction_precision")),
                          dialects=(Atlas,))

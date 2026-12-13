@@ -159,7 +159,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
     validate_bundle(bundle)
     lowered = dest / "lowered"
     result = lower(root, bundle, [design], lowered, check_level="none")
-    if not result["ok"] or result["programs"]["tile"]["forms"] != {"dispatch_tile": panels * rows}:
+    if (not result["ok"] or set(result["programs"]["tile"]["forms"]) != {"dispatch_tile"}
+            or (lowered / "tile/interface.mlir").read_text().count('"merlin_iface.tile"(') != panels * rows):
         raise ValueError("OOT did not place all the source contractions")
     context = lowered / "tile/context.json"
     if onchip or readout is not None:

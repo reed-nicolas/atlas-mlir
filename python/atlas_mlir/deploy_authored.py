@@ -44,7 +44,7 @@ class AuthoredStages:
 
         source = load_export(export)
         from atlas_mlir_native.authored_capture import capture_authored
-        bundle = capture_authored(source, out / 'capture')
+        bundle = capture_authored(source, out / 'capture', self.design)
         return source, bundle, out
 
     def build(self, arguments):
@@ -118,11 +118,13 @@ class AuthoredStages:
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         source = context['authored_export']
         binding = context['authored_capture_binding']
-        sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
+        # A connected call records each member it runs.
+        records = [member for call in deployment['calls'] for member in call.get('members', (call,))]
+        sites = {site: call['family'] for call in records if call.get('family') not in (None, 'quantize_act')
                  for site in call.get('source_sites', ())}
-        sites.update({site: family for call in deployment['calls']
+        sites.update({site: family for call in records
                       for site, family in call.get('source_families', {}).items()})
-        quantizers = [call for call in deployment['calls'] if call.get('family') == 'quantize_act']
+        quantizers = [call for call in records if call.get('family') == 'quantize_act']
         if quantizers:
             check_hashes(context['authored_hashes'])
             source.verify_unchanged()

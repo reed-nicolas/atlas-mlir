@@ -44,6 +44,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                              llvm::cl::desc("Resident side slots initialized by this image (bit mask)")};
   Option<unsigned> tileCount{*this, "tile-count", llvm::cl::init(1),
                              llvm::cl::desc("Consecutive packed tiles streamed by one counted loop")};
+  Option<unsigned> handedInputs{*this, "handed-inputs", llvm::cl::init(0),
+                                llvm::cl::desc("Arguments the previous program entry hands on (bit mask)")};
+  Option<bool> handResults{*this, "hand-results", llvm::cl::init(false),
+                           llvm::cl::desc("Hand the results to the next program entry instead of storing them")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AtlasDialect, arith::ArithDialect, cf::ControlFlowDialect>();
@@ -65,8 +69,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     const bool packed = !readout.empty();
     const bool scoreScale = readout == "qk_scale";
+    const bool handoff = handedInputs || handResults;
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
-        (!packed && tileCount != 1) ||
+        (!packed && tileCount != 1) || (handoff && (!packed || tileCount != 1)) ||
+        handedInputs >= (1ull << source.getNumArguments()) ||
         (packed &&
         ((scoreScale && source.getNumResults() != 1) ||
          !llvm::all_of(ret.getOperands(), [](Value v) { return v.getDefiningOp<MXU1MatmulOp>(); }) ||
@@ -78,7 +84,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     AtlasBoundaryABI abi;
     abi.inputBase = windowBase;
     abi.inputSlots = source.getNumArguments();
-    abi.outputSlots = source.getNumResults() * tileCount;
+    abi.outputSlots = handResults ? 0 : source.getNumResults() * tileCount;
     SmallVector<uint64_t> addresses;
     uint64_t cursor = abi.inputBase;
     llvm::json::Array inputs, outputs, sideLoads;
@@ -91,6 +97,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         const bool wide = isTile(arg.getType(), true);
         if (!tile)
           addresses.push_back(cursor);
+        if (handedInputs & (1u << arg.getArgNumber()))
+          continue;
         inputs.push_back(abiSlot(inputs.size(), cursor, wide));
         cursor += packed && !wide ? kAtlasRegisterBytes : kAtlasBF16TileBytes;
       }
@@ -129,14 +137,20 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto bf16 = VirtualBF16Type::get(b.getContext());
     auto wType = VirtualMXUWeightType::get(b.getContext(), unit);
     auto aType = VirtualMXUAccType::get(b.getContext(), unit);
-    auto lowered = func::FuncOp::create(b, loc, name, b.getFunctionType({}, {token}));
+    SmallVector<Type> handed, returned{token};
+    for (auto arg : source.getArguments())
+      if (handedInputs & (1u << arg.getArgNumber()))
+        handed.push_back(isTile(arg.getType(), true) ? Type(bf16) : Type(fp8));
+    if (handResults)
+      returned.append(source.getNumResults(), bf16);
+    auto lowered = func::FuncOp::create(b, loc, name, b.getFunctionType(handed, returned));
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(abi.inputBase));
-    lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(abi.outputBase));
-    if (packed) {
-      // Independent output tiles of one image occupy consecutive BF16 frames,
-      // repeated for each streamed tile.
+    if (!handResults)
+      lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(abi.outputBase));
+    if (packed && !handResults)
       lowered->setAttr("atlas.output_dram_bytes",
                        b.getI64IntegerAttr(int64_t(tileCount) * source.getNumResults() * kAtlasBF16TileBytes));
+    if (packed) {
       lowered->setAttr("atlas.contraction_side_frame", b.getUnitAttr());
     }
     lowered->setAttr("atlas.retain_bf16_accumulators", b.getUnitAttr());
@@ -254,6 +268,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto valueOf = [&](Value v) -> Value {
       if (auto arg = dyn_cast<BlockArgument>(v)) {
         unsigned i = arg.getArgNumber();
+        if (handedInputs & (1u << i))
+          return lowered.getArgument(llvm::popcount(handedInputs & ((1u << i) - 1)));
         if (packed) {
           if (isTile(v.getType(), true))
             return loadBF16(i);
@@ -311,6 +327,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       state = load.getNext();
       return load.getValue();
     };
+    SmallVector<Value> exits;
     for (auto [i, operand] : llvm::enumerate(ret.getOperands())) {
       auto value = valueOf(operand);
       if (sideCount) {
@@ -370,7 +387,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         state = restored.getNext();
         value = restored.getValue();
       }
-      if (packed)
+      if (handResults)
+        exits.push_back(value);
+      else if (packed)
         state = VirtualDMAStoreBF16Op::create(b, loc, token, state, value,
                                               streamed(outputPointer, abi.outputAddress(i), abi.outputBase),
                                               constant(kAtlasBF16TileBytes)).getNext();
@@ -388,7 +407,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       b.setInsertionPointToStart(tileExit);
       state = tileExit->getArgument(0);
     }
-    func::ReturnOp::create(b, loc, ValueRange(state));
+    exits.insert(exits.begin(), state);
+    func::ReturnOp::create(b, loc, exits);
     source.erase();
     if (!abiReport.empty()) {
       std::error_code ec;

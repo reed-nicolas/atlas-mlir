@@ -52,8 +52,16 @@ def _source(source, output, *, build, manifest, design=None, views=False):
                 raise ValueError("mixed bundle intake requires a floating or as-authored source without a capture recipe")
             program = bundle.program(manifest["bundle_program"])
             elements = frozenset({"bf16"}) if bundle.format == "as_authored" else frozenset()
-            storage_types = None
+            storage_types = verify_tiles = None
             if authored:
+                from functools import partial
+                from merlin.compiler.interface.tiles import verified_tile_values
+
+                if design is None:
+                    from atlas_mlir.deploy_authored import deployment_design
+                    design = deployment_design(None)
+                verify_tiles = partial(verified_tile_values, designs=[design], recipe=None)
+
                 def storage_types(binding):
                     dtype = binding.tensor.dtype
                     return "i8" if dtype == "ui8" else dtype
@@ -65,7 +73,7 @@ def _source(source, output, *, build, manifest, design=None, views=False):
                         or binding["adapter"]["policy_sha256"] != manifest["policy_sha256"]):
                     raise ValueError("authored Atlas source binding differs from capture or policy")
             source_text = prepare_program(program, bundle.format, elements=elements, dialects=dialects,
-                                          storage_type=storage_types).prepared_text
+                                          verify_tiles=verify_tiles, storage_type=storage_types).prepared_text
             arguments = program.arguments
             values = load_arguments(program)
         else:
@@ -80,9 +88,6 @@ def _source(source, output, *, build, manifest, design=None, views=False):
             from atlas_mlir.toolchain import bin_dir
             from .authored_images import ImageSelection
 
-            if design is None:
-                from atlas_mlir.deploy_authored import deployment_design
-                design = deployment_design(None)
             if design.sha256 != manifest["design_sha256"]:
                 raise ValueError("selected design differs from linked authored placement")
             selection = ImageSelection(design, bin_dir(), onchip=manifest.get("onchip", False),

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from atlas_mlir_native import contracts
-from atlas_mlir_native.contracts import PRODUCT, QUANTIZE, RELU, contract_tables, declare_contracts
+from atlas_mlir_native.contracts import PRODUCT, QUANTIZE, RELU, configuration, contract_tables, declare_contracts
 
 
 @pytest.fixture
@@ -53,7 +53,8 @@ def test_static_quantizer_binds_with_its_scale_code(declared):
     (_empty(torch.bfloat16, 32, 32), "static", "tensor", "ref", 128, "uint8"),
     (_empty(torch.bfloat16, 16, 32), "static", "tensor", "ref", -7, "uint8"),
     (_empty(torch.float32, 32, 32), "static", "tensor", "ref", -7, "uint8"),
-], ids=["dynamic", "per-token", "exponent-range", "partial-tile", "float32-source"])
+    (_empty(torch.bfloat16, 32, 32), "static", "tensor", "floor", -7, "uint8"),
+], ids=["dynamic", "per-token", "exponent-range", "partial-tile", "float32-source", "floor-rule"])
 def test_a_quantizer_call_outside_the_declared_domain_stays_unbound(declared, args):
     _, (_, declare), _ = declared
     assert declare(args, {}) is None
@@ -142,3 +143,43 @@ def test_two_declarations_and_two_captures_in_one_process(design, monkeypatch):
         graph = convert(torch.export.export(Linear(), (x,)), (x,))
         assert not graph.opaque_calls
         assert graph.mlir_text.count('"m2m_contract.quantize"') == graph.mlir_text.count('"m2m_contract.scaled_tile"') == 1
+
+
+def test_authenticated_calls_configure_as_declared():
+    literals = {"mode": "static", "reduce": "tensor", "rule": "ref", "code_dtype": "uint8", "static_exp": -7}
+    assert configuration("atlas.quantize_act.default", literals) == {"scale_code": 120}
+    assert configuration("atlas.quantize_act.default", {**literals, "mode": "dynamic"}) is None
+    assert configuration("atlas.qlinear.default", {"out_dtype": "bfloat16", "weight_format": "atlas_e4m3"}) == {}
+    assert configuration("atlas.qlinear.default", {"out_dtype": "bfloat16", "weight_format": "atlas_e4m3",
+                                                   "bias": None}) == {}
+    assert configuration("atlas.qlinear.default", {"out_dtype": "float32", "weight_format": "atlas_e4m3"}) is None
+
+
+@pytest.mark.parametrize("width,exponent,contracts", [(32, (32, 1), 2), (32, (), 0), (64, (64, 1), 0)],
+                         ids=["full-edge", "scalar-weight-exponent", "output-width-64"])
+def test_a_partially_bound_edge_keeps_the_legacy_capture(design, monkeypatch, width, exponent, contracts):
+    root = Path(os.environ.get("ATLAS_TORCHAO_ROOT", "/nonexistent"))
+    if not (root / "src/exporter/atlas_fx_ops.py").is_file():
+        pytest.skip("atlas-torchao exporter sources are not available")
+    monkeypatch.syspath_prepend(str(root / "src/exporter"))
+    monkeypatch.syspath_prepend(str(root / "src"))
+    import atlas_fx_ops  # noqa: F401
+    from m2m.api import convert
+    from atlas_mlir_native.model_import import decompositions
+
+    class Linear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("w", torch.diag(torch.full((32,), 0x38, dtype=torch.uint8)).repeat(width // 32, 1))
+            self.register_buffer("w_exp", torch.zeros(exponent, dtype=torch.int32))
+            self.bias = torch.nn.Parameter(torch.zeros(width, dtype=torch.bfloat16))
+
+        def forward(self, x):
+            codes, x_exp = torch.ops.atlas.quantize_act(x, "static", "tensor", "ref", -7, "uint8")
+            return torch.ops.atlas.qlinear(codes, x_exp, self.w, self.w_exp, self.bias, "bfloat16", "atlas_e4m3")
+
+    x = torch.full((32, 32), 2.0 ** -7, dtype=torch.bfloat16)
+    program = torch.export.export(Linear(), (x,))
+    declare_contracts(design, program.graph)
+    graph = convert(program, (x,), decompositions=decompositions(None))
+    assert not graph.opaque_calls and graph.mlir_text.count('"m2m_contract.') == contracts

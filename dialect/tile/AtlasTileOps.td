@@ -44,4 +44,10 @@ def AtlasTile_MXU1ScaledMatmulOp : AtlasTile_Op<"mxu1_scaled_matmul", [Pure]> {
                        Optional<StaticShapeTensorOf<[BF16]>>:$bias);
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
+
+def AtlasTile_VPUReluOp : AtlasTile_Op<"vpu_relu", [Pure]> {
+  let summary = "One VRELU of a BF16 tile";
+  let arguments = (ins AtlasTileTensor<BF16>:$source);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
 #endif

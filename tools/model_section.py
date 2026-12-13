@@ -84,7 +84,8 @@ def section(oot, spec, bundle, phase, mapping, model_python, model_root, out, fu
     record = lower(oot, captured, [design], lowered, check_level="none")
     tm, tn, tk = source["mapping_tile_mnk"]
     tile_count = (lhs.shape[1] + tk - 1) // tk
-    if not record["ok"] or record["programs"]["panel"]["forms"] != {"dispatch_tile": tile_count}:
+    if (not record["ok"] or set(record["programs"]["panel"]["forms"]) != {"dispatch_tile"}
+            or (lowered / "panel/interface.mlir").read_text().count('"merlin_iface.tile"(') != tile_count):
         raise ValueError(f"expected {tile_count} placed contraction tiles: {record}")
     program = lowered / "panel"
     compile_oot(oot, program / "interface.mlir", compiled, context=program / "context.json")
