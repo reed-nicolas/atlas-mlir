@@ -45,8 +45,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<unsigned> tileCount{*this, "tile-count", llvm::cl::init(1),
                              llvm::cl::desc("Consecutive packed tiles streamed by one counted loop")};
   Option<bool> streamSides{*this, "stream-sides", llvm::cl::init(false),
-                           llvm::cl::desc("Each streamed tile loads its own weights and side vectors inside the "
-                                          "loop and shares the activations")};
+                           llvm::cl::desc("Each streamed tile loads its own operands and side vectors inside the loop")};
+  Option<bool> sharedActivations{*this, "shared-activations", llvm::cl::init(false),
+                                 llvm::cl::desc("Streamed tiles share one set of activation panels")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AtlasDialect, arith::ArithDialect, cf::ControlFlowDialect>();
@@ -70,7 +71,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     const bool scoreScale = readout == "qk_scale";
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
         (!packed && tileCount != 1) ||
-        (streamSides && (!loadSides || (readout != "scale" && readout != "bias"))) ||
+        (streamSides && (!loadSides || readout == "partial")) || (sharedActivations && !streamSides) ||
         (packed &&
         ((scoreScale && source.getNumResults() != 1) ||
          !llvm::all_of(ret.getOperands(), [](Value v) { return v.getDefiningOp<MXU1MatmulOp>(); }) ||
@@ -88,11 +89,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     llvm::json::Array inputs, outputs, sideLoads;
     SmallVector<uint64_t, kAtlasContractionSideSlots> sideAddresses(kAtlasContractionSideSlots);
     // Without streamed sides, one shared side-vector frame follows all tiles
-    // and is loaded once. With them, the activation panels come first and are
-    // shared by every slice, and each slice's frame ends with that slice's
-    // vectors, reloaded per slice; the ABI lists the last slice's as resident.
+    // and is loaded once. With them, shared activation panels come first, and
+    // each slice's frame ends with that slice's vectors, reloaded per slice;
+    // the ABI lists the last slice's as resident.
     llvm::SmallDenseSet<unsigned> shared;
-    if (streamSides)
+    if (sharedActivations)
       for (auto tile : source.front().getOps<MXU1MatmulOp>())
         if (auto arg = dyn_cast<BlockArgument>(tile.getActivation()))
           shared.insert(arg.getArgNumber());

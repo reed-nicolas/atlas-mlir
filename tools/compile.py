@@ -74,14 +74,17 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     load_sides = context.get("atlas_load_sides", 0)
     tile_count = context.get("atlas_tile_count", 1)
     stream_sides = context.get("atlas_stream_sides", False)
+    shared_activations = context.get("atlas_shared_activations", False)
     if readout not in (None, "partial", "scale", "bias", "qk_scale"):
         raise ValueError("unsupported authored contraction readout")
     if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
         raise ValueError("unsupported authored side load mask")
     if type(tile_count) is not int or tile_count < 1 or (tile_count > 1 and readout is None):
         raise ValueError("unsupported authored tile count")
-    if type(stream_sides) is not bool or (stream_sides and (not load_sides or readout not in ("scale", "bias"))):
+    if type(stream_sides) is not bool or (stream_sides and (not load_sides or readout not in ("scale", "bias", "qk_scale"))):
         raise ValueError("unsupported authored per-tile side streaming")
+    if type(shared_activations) is not bool or (shared_activations and not stream_sides):
+        raise ValueError("unsupported authored shared activations")
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -109,6 +112,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             options += f" authored-readout={readout} load-sides={load_sides} tile-count={tile_count}"
             if stream_sides:
                 options += " stream-sides=true"
+            if shared_activations:
+                options += " shared-activations=true"
         lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
