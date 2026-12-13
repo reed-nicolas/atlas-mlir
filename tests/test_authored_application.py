@@ -1418,7 +1418,7 @@ def test_ddr_publication_downshifts_column_pv_and_vpu_streams_largest_first(tmp_
 
 
 @pytest.mark.parametrize("onchip, cap, refused, expected", [
-    (True, 20, (), None), (False, 20, (), 20), (False, 4, (), None), (False, 40, (32,), 16), (False, 40, (9,), None)])
+    (True, 20, (), None), (False, 20, (), 20), (False, 4, (), None), (False, 40, (32,), 14), (False, 40, (9,), None)])
 def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap, refused, expected):
     from types import SimpleNamespace
     from atlas_mlir_native.authored_application import _ColumnKey, _VpuStreamKey, _ddr_vpu_count

@@ -31,7 +31,7 @@ from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
-from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit, host_poll_budget
+from .limits import functional_instruction_limit, host_poll_budget
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
 from .mixed_authored import _literals, vpu_match, vpu_operand_maps
@@ -1008,6 +1008,8 @@ def _ddr_vpu_count(tiles, needed, today, family, candidate):
         low, high = high, min(2 * high, limit)
     else:
         _search_counts(low + 1, high - 1, high - 1, admit)
+    if best and (even := -(-needed // -(-needed // best[0]))) < best[0]:
+        admit(even)
     return best if best and -(-needed // best[0]) < -(-needed // today) else None
 
 
@@ -1303,22 +1305,36 @@ def _fp32_phase(tiles, match, op, entry, *,
     if rotary and lanes % 64:
         raise ValueError("FP32 rotary tile must hold a whole number of full rows")
     needed = -(-count // lanes)
-    # Bounded scalar loops leave headroom under the instruction limit; the tile count scales with it.
     # Each physical slice has two input spans, a result span and a status word.
-    scale = max(1, functional_instruction_limit() // FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
-    max_tiles = min((1 if row.fp32_binary == "mul" else 4) * scale,
-                    geometry.input_slots // len(widths), geometry.output_slots - 1)
-    if max_tiles <= 0:
+    window = min(needed, geometry.input_slots // len(widths), geometry.output_slots - 1)
+    if window <= 0:
         raise ValueError("FP32 row cannot fit the selected DMA windows")
-    launches = -(-needed // max_tiles)
-    width = -(-needed // launches)
-    key = row.name, width, widths, output_width
 
-    def build(work):
-        image, ports = fp32_image.lower_image(row, geometry, width, widths, selection.design,
-                                             selection.binaries, work, narrow=narrow)
-        return image, ports, True, None, work
+    def candidate(size):
+        def build(work):
+            image, ports = fp32_image.lower_image(row, geometry, size, widths, selection.design,
+                                                 selection.binaries, work, narrow=narrow)
+            return image, ports, True, None, work
+        return (row.name, size, widths, output_width), build
 
+    def proves(size):
+        try:
+            selection._prove(*candidate(size))
+        except (ValueError, subprocess.CalledProcessError):
+            return False
+        return True
+
+    width = window if proves(window) else _search_counts(1, window - 1, window - 1, proves)
+    if width < 1:
+        raise ValueError("FP32 tile exceeds the instruction budget")
+    width = -(-needed // -(-needed // width))
+    family = ("fp32-stream", row.name, widths, output_width)
+    plan = _ddr_vpu_count(tiles, needed, width, family,
+                          lambda size: (_VpuStreamKey(family, size), candidate(size)[1]))
+    key, build = candidate(width)
+    if plan is not None:
+        width, key, build = plan
+    launches = -(-needed // width)
     index, _, (inputs, outputs), _, _ = tiles.image(key, build)
     capacity = width * lanes
     pointers, copies = [], []
