@@ -1291,7 +1291,7 @@ def _fp32_phase(tiles, match, op, entry, *,
     needed = -(-count // lanes)
     # Bounded scalar loops leave headroom under the unchanged instruction limit.
     # Each physical slice has two input spans, a result span and a status word.
-    max_tiles = min(1 if row.fp32_binary == "mul" else 4,
+    max_tiles = min(2 if row.fp32_binary == "mul" else 4,
                     geometry.input_slots // len(widths), geometry.output_slots - 1)
     if max_tiles <= 0:
         raise ValueError("FP32 row cannot fit the selected DMA windows")

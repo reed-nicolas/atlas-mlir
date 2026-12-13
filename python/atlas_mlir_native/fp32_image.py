@@ -103,7 +103,12 @@ def multiply(builder, left, right):
         total = op("add", low, op("and", a, selected))
         return [op("add", high, cmp("ult", total, low)), total, imm("shl", multiplier, 1)]
 
-    high, low, _ = builder.loop("significand_product", 24, [c(0), c(0), imm("shl", b, 8)], step)
+    def steps(index, words):
+        for _ in range(12):
+            words = step(index, words)
+        return words
+
+    high, low, _ = builder.loop("significand_product", 2, [c(0), c(0), imm("shl", b, 8)], steps)
     carry = imm("and", imm("shr", high, 15), 1)
     shift = op("or", c(20), carry)
     shifted_low = op("shr", low, shift)
