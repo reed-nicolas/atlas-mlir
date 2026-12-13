@@ -784,7 +784,8 @@ def test_column_streams_bisect_to_the_gate_only_in_ddr(monkeypatch):
             raise ValueError("launch exceeded the instruction budget")
 
     monkeypatch.setattr(authored_application, "_column_image",
-                        lambda tiles, panels, readout, mask, count, rows: ((panels, False, readout, mask, count, rows), None))
+                        lambda tiles, panels, readout, mask, count, rows, groups: (
+                            (panels, False, readout, mask, count, rows), None))
     monkeypatch.setattr(authored_application, "_row_tiles",
                         lambda tiles, panels, readout, masks, rows: {masks[0]: ((panels, False, readout, masks[0], 1, rows), None)})
     selection = SimpleNamespace(geometry=geometry, onchip=True, _prove=prove)
@@ -1213,6 +1214,13 @@ def test_column_streams_load_their_own_sides_and_match_single_tiles(tmp_path):
     assert [p["address"] - inputs[0]["address"] for p in inputs if p["layout"] == "channels"] == [
         3 * panels * 1024 + tile * frame + side * 64 for tile in range(3) for side in range(2)]
 
+    # Three row batches of one tile in one launch per run of slices: three, three, and one.
+    grouped_tiles = ImageTiles(selection, building=True)
+    grouped_images = {(size, 1): grouped_tiles.image(*_column_image(grouped_tiles, panels, "bias", 3, size, 1, 3))[0]
+                      for size in (3, 1)}
+    inputs, outputs = grouped_tiles[_column_image(grouped_tiles, panels, "bias", 3, 3, 1, 3)[0]][2]
+    assert len(inputs) == 3 * panels + 3 * (panels + 2) and len(outputs) == 3 * 3
+
     single_tiles = ImageTiles(selection, building=True)
     selected = _tiles(single_tiles, k, bias=True, first_masks=(3, 0))
 
@@ -1248,6 +1256,9 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     shape, linear = (m, n, k, None), SimpleNamespace(bias=True)
     columns = library("columns", streamed, _column_linear(geometry, shape, linear, True, "phase", widen=False,
                                                           width=width, row_count=row_count, images=images_by_use))
+    grouped = library("grouped", grouped_tiles, _column_linear(geometry, shape, linear, True, "phase", widen=False,
+                                                               width=width, row_count=1, images=grouped_images,
+                                                               groups=3))
     reference = library("single", single_tiles, _linear(geometry, shape, linear, selected, True, "phase"))
 
     rng = np.random.default_rng(11)
@@ -1278,6 +1289,8 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     expected, single_record = execute(reference, lhs, rhs)
     actual, columns_record = execute(columns, lhs, rhs)
     np.testing.assert_array_equal(actual, expected)
+    grouped_actual, grouped_record = execute(grouped, lhs, rhs)
+    np.testing.assert_array_equal(grouped_actual, expected)
     activate()
     import torch
     from scripts.tile_flow.hw_fixtures import contraction_nt
@@ -1290,6 +1303,7 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     nonzero = expected[:, 0] != 0
     np.testing.assert_array_equal(expected[nonzero, 100], expected[nonzero, 0] ^ 0x8000)
     assert len(single_record["launches"]) == 7 * 3 and len(columns_record["launches"]) == 3 * 2
+    assert len(grouped_record["launches"]) == 3
 
     # One-byte changes in a weight row of the fourth slice and in one
     # activation row change exactly that channel and that row on both paths.
@@ -1301,6 +1315,7 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
         changed, _ = execute(columns, values, weights)
         reference_changed, _ = execute(reference, values, weights)
         np.testing.assert_array_equal(changed, reference_changed)
+        np.testing.assert_array_equal(execute(grouped, values, weights)[0], reference_changed)
         assert {int(i) for i in np.nonzero((changed != actual).any(axis=axis))[0]} == {index}
 
 

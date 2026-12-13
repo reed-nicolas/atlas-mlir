@@ -75,6 +75,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     tile_count = context.get("atlas_tile_count", 1)
     stream_sides = context.get("atlas_stream_sides", False)
     shared_activations = context.get("atlas_shared_activations", False)
+    row_groups = context.get("atlas_row_groups", 1)
     if readout not in (None, "partial", "scale", "bias", "qk_scale"):
         raise ValueError("unsupported authored contraction readout")
     if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
@@ -85,6 +86,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         raise ValueError("unsupported authored per-tile side streaming")
     if type(shared_activations) is not bool or (shared_activations and not stream_sides):
         raise ValueError("unsupported authored shared activations")
+    if type(row_groups) is not int or row_groups < 1 or (row_groups > 1 and not shared_activations):
+        raise ValueError("unsupported authored row groups")
     if context.get("atlas_placement") == "onchip":
         geometry = replace(geometry, input_base=SOC.memory_region("atlas_data").base)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
@@ -114,6 +117,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
                 options += " stream-sides=true"
             if shared_activations:
                 options += " shared-activations=true"
+            if row_groups > 1:
+                options += f" row-groups={row_groups}"
         lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
@@ -128,7 +133,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if readout in ("scale", "bias", "qk_scale"):
             # Each independent output tile applies its own terminal readout; a
             # streamed image emits its per-tile body once inside the counted loop.
-            results = len(abi["outputs"]) // tile_count
+            results = len(abi["outputs"]) // (tile_count * row_groups)
             products["VMUL_BF16"] = results * (6 if readout == "qk_scale" else 1)
             products["VADD_BF16"] = results * int(readout == "bias")
         abi["geometry"] = asdict(geometry)
