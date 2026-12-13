@@ -68,7 +68,7 @@ def _compiler_inputs():
 
 
 def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False, readout=None, load_sides=0,
-             tile_count=1, rows=1, stream_sides=False):
+             tile_count=1, rows=1, stream_sides=False, shared_activations=False):
     from m2m import convert
     from m2m.inspect import census
     from m2m.bundle import write_manifest, write_program, validate_bundle
@@ -172,6 +172,8 @@ def _compile(design, geometry, panels, seeded, dest, *, root=ROOT, onchip=False,
             record["atlas_tile_count"] = tile_count
             if stream_sides:
                 record["atlas_stream_sides"] = True
+            if shared_activations:
+                record["atlas_shared_activations"] = True
         context.write_text(json.dumps(record, indent=2) + "\n")
     oot_compile(root, lowered / "tile/interface.mlir", dest / "compiled", context=context)
 
