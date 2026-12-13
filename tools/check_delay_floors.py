@@ -101,6 +101,15 @@ _SCALAR_ACCESSES = _SCALAR_LOADS | _SCALAR_STORES.keys()
 # LSU.scala:238-329,332-350. Vector accesses end at issue +32 or +34.
 # Scalar accesses and the first VLOAD row reach VMEM at issue +1.
 _BANK_FLOORS = {"VLOAD": 32, "VSTORE": 34}
+# LSU.scala:193-203,238-311. A vector path takes a command only when idle, and stays busy through issue +34.
+# XLU.scala:137-188. The XLU takes a command only when idle, busy through issue +65.
+# vector/VectorFSM.scala:200-235,319. A column reduction holds its slot through its last write at issue +129, and
+# the FSM does not admit a two-port or same-box command before then; one issued anyway takes the free slot illegally.
+_COL_REDUCTIONS = ("VREDSUM_BF16", "VREDMAX_BF16", "VREDMIN_BF16")
+_VPU_TWO_PORT = {"VADD_BF16", "VSUB_BF16", "VMUL_BF16", "VMAX_BF16", "VMIN_BF16", "VREDSUM_ROW_BF16",
+                 "VREDMAX_ROW_BF16", "VREDMIN_ROW_BF16"}
+_PATH_FLOORS = {"VLOAD": 35, "VSTORE": 35, "VTRPOSE_XLU": 66, **{name: 129 for name in _COL_REDUCTIONS}}
+_PATH_USERS = {name: _VPU_TWO_PORT | {name} for name in _COL_REDUCTIONS}
 _SCALAR_STORE_DMA_FLOOR = 2
 
 
@@ -294,6 +303,16 @@ def _check_block(design, rows, words, offset, require_drain, completion_edge, ha
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
                                            distance=distance, floor=floor))
                     break
+        if name in _PATH_FLOORS:
+            floor = _PATH_FLOORS[name]
+            for at in range(start + 1, end):
+                distance = issues[at] - issues[start]
+                if distance >= floor:
+                    break
+                if words[at][0] in _PATH_USERS.get(name, {name}):
+                    violations.append(dict(word=offset + start, producer=name, reader_word=offset + at,
+                                           reader=words[at][0], distance=distance, floor=floor))
+                    break
         live = _registers(rows[name], operands, "write") if name in FLOORS or name in _PAIRED else set()
         for at in range(start + 1, len(words)):
             if name != "VSTORE" and not store and not live:
@@ -324,6 +343,15 @@ def _check_block(design, rows, words, offset, require_drain, completion_edge, ha
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
                                            distance=distance, floor=floor))
                 break
+        if name in _PATH_FLOORS:
+            record = dict(word=offset + start, producer=name, block_end=offset + end,
+                          distance=issues[end] - issues[start], floor=_PATH_FLOORS[name])
+            if (end < len(words) or halt_fallthrough) and words[end - 1][0] == "DELAY":
+                record.update(distance=issues[end - 1] + 1 - issues[start],
+                              reason="halt does not wait for a preceding DELAY")
+            if record["distance"] < record["floor"]:
+                violations.append(record)
+            continue
         if not require_drain or (end < len(words) and name in _MXU0_MATMULS):
             continue
         # A reader completing its check does not discharge an edge to another block.
@@ -352,8 +380,10 @@ def check_image(design, image):
     words = _decode(design, image)
     rows = {row["id"]: row for row in design.isa["instructions"]}
     if not any(name in _CONTROL for name, _ in words):
-        falls_off_end = not any(name in _HALTS for name, _ in words)
-        return _check_block(design, rows, words, 0, require_drain=falls_off_end, completion_edge=falls_off_end)
+        halt = next((at for at, (name, _) in enumerate(words) if name in _HALTS), len(words))
+        falls_off_end = halt == len(words)
+        return _check_block(design, rows, words[:halt + 1], 0, require_drain=falls_off_end,
+                            completion_edge=falls_off_end)
     return [record for start, end, completion_edge in _blocks(words, image)
             for record in _check_block(
                 design, rows, words[start:end], start, require_drain=True, completion_edge=completion_edge,
