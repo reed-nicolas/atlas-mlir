@@ -45,7 +45,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<unsigned> tileCount{*this, "tile-count", llvm::cl::init(1),
                              llvm::cl::desc("Consecutive packed tiles streamed by one counted loop")};
   Option<bool> streamSides{*this, "stream-sides", llvm::cl::init(false),
-                           llvm::cl::desc("Each streamed tile loads its own side vectors inside the loop")};
+                           llvm::cl::desc("Each streamed tile loads its own weights and side vectors inside the "
+                                          "loop and shares the activations")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AtlasDialect, arith::ArithDialect, cf::ControlFlowDialect>();
@@ -82,13 +83,19 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     abi.inputBase = windowBase;
     abi.inputSlots = source.getNumArguments();
     abi.outputSlots = source.getNumResults() * tileCount;
-    SmallVector<uint64_t> addresses;
+    SmallVector<uint64_t> addresses(source.getNumArguments());
     uint64_t cursor = abi.inputBase;
     llvm::json::Array inputs, outputs, sideLoads;
     SmallVector<uint64_t, kAtlasContractionSideSlots> sideAddresses(kAtlasContractionSideSlots);
     // Without streamed sides, one shared side-vector frame follows all tiles
-    // and is loaded once. With them, each slice's frame ends with that slice's
+    // and is loaded once. With them, the activation panels come first and are
+    // shared by every slice, and each slice's frame ends with that slice's
     // vectors, reloaded per slice; the ABI lists the last slice's as resident.
+    llvm::SmallDenseSet<unsigned> shared;
+    if (streamSides)
+      for (auto tile : source.front().getOps<MXU1MatmulOp>())
+        if (auto arg = dyn_cast<BlockArgument>(tile.getActivation()))
+          shared.insert(arg.getArgNumber());
     auto layoutSides = [&](bool first, bool last) {
       for (unsigned index = 0; index < kAtlasContractionSideSlots; ++index) {
         if (!(loadSides & (1u << index)))
@@ -103,22 +110,30 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         cursor += kAtlasContractionSideBytes;
       }
     };
-    for (unsigned tile = 0; tile < tileCount; ++tile) {
+    for (auto arg : source.getArguments())
+      if (!isTile(arg.getType(), false) && !isTile(arg.getType(), true)) {
+        source.emitError("invalid physical tile argument");
+        return signalPassFailure();
+      }
+    auto layoutArgs = [&](bool sharedArgs, bool first) {
       for (auto arg : source.getArguments()) {
-        if (!isTile(arg.getType(), false) && !isTile(arg.getType(), true)) {
-          source.emitError("invalid physical tile argument");
-          return signalPassFailure();
-        }
+        if (shared.contains(arg.getArgNumber()) != sharedArgs)
+          continue;
         const bool wide = isTile(arg.getType(), true);
-        if (!tile)
-          addresses.push_back(cursor);
+        if (first)
+          addresses[arg.getArgNumber()] = cursor;
         inputs.push_back(abiSlot(inputs.size(), cursor, wide));
         cursor += packed && !wide ? kAtlasRegisterBytes : kAtlasBF16TileBytes;
       }
+    };
+    layoutArgs(true, true);
+    const uint64_t streamBase = cursor;
+    for (unsigned tile = 0; tile < tileCount; ++tile) {
+      layoutArgs(false, !tile);
       if (streamSides)
         layoutSides(!tile, tile + 1 == tileCount);
     }
-    const uint64_t inputStride = (cursor - abi.inputBase) / tileCount;
+    const uint64_t inputStride = (cursor - streamBase) / tileCount;
     if (!streamSides)
       layoutSides(true, true);
     abi.outputBase = cursor;
@@ -193,7 +208,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         if (!address)
           continue;
         auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state,
-            streamed(pointer, address, abi.inputBase), constant(kAtlasContractionSideBytes));
+            streamed(pointer, address, streamBase), constant(kAtlasContractionSideBytes));
         state = VirtualSaveOp::create(b, loc, token, load.getNext(), channels, load.getValue()).getNext();
         state = VirtualSaveOp::create(b, loc, token, state, rows, initialized).getNext();
         for (unsigned half = 0; half < kAtlasBF16TileBytes / kAtlasRegisterBytes; ++half) {
@@ -253,7 +268,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       inputPointer = header->addArgument(b.getI32Type(), loc);
       outputPointer = header->addArgument(b.getI32Type(), loc);
       cf::BranchOp::create(b, loc, header,
-                           ValueRange{state, constant(0), constant(abi.inputBase), constant(abi.outputBase)});
+                           ValueRange{state, constant(0), constant(streamBase), constant(abi.outputBase)});
       b.setInsertionPointToStart(header);
       auto more = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, index, constant(tileCount));
       cf::CondBranchOp::create(b, loc, more, body, ValueRange{header->getArgument(0)},
@@ -265,7 +280,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       expandSides(inputPointer);
     auto loadBF16 = [&](unsigned index) {
       auto load = VirtualDMALoadBF16Op::create(b, loc, token, bf16, state,
-                                              streamed(inputPointer, addresses[index], abi.inputBase),
+                                              streamed(inputPointer, addresses[index], streamBase),
                                               constant(kAtlasBF16TileBytes));
       state = load.getNext();
       return load.getValue();
@@ -282,7 +297,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
           if (Value loaded = packedFP8.lookup(i))
             return loaded;
           auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state,
-                                                streamed(inputPointer, addresses[i], abi.inputBase),
+                                                shared.contains(i) ? constant(addresses[i])
+                                                                   : streamed(inputPointer, addresses[i], streamBase),
                                                 constant(kAtlasRegisterBytes));
           state = load.getNext();
           packedFP8[i] = load.getValue();
