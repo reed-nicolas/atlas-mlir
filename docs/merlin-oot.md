@@ -12,9 +12,8 @@ partial to its caller for surrounding arithmetic.
 
 ## Python environments
 
-The mixed graph runtime uses the `refactor/incremental-migration` checkouts of Merlin
-and the model2MLIR revision pinned by Merlin. The current OOT integration uses
-Python 3.12, PyTorch 2.10.0, TorchAO 0.16.0, and xDSL 0.75.0. Point
+The tested stack is the one atlascc installs: Python 3.12, PyTorch 2.10.0, TorchAO 0.17.0,
+and xDSL 0.75.0, with Merlin and model2MLIR at the revisions pinned by `atlas-mlir[oot]`. Point
 `MERLIN`, `MODEL2MLIR`, and `ATLAS_OOT` to the source trees.
 
 ```sh
@@ -38,9 +37,12 @@ python -m pip check
 ```
 
 That extra pins the deployment revisions of Merlin and model2MLIR with xDSL 0.75.0. Keep the Torch 2.11 exporter
-and the Python 3.14 numerical checker in their own environments. The standalone capture API uses
-`atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
+and the Python 3.14 numerical checker in their own environments. The manifest's build command uses CMake and
 the native OOT tools.
+
+The `atlas-mlir[capture]` extra and the `.github/workflows/package.yml` workflow are the separate legacy capture
+API. They pin an older Merlin and model2MLIR with xDSL 0.68.0 and Torch 2.11.0, are not part of the tested
+TorchAO 0.17 stack, and need their own environment.
 
 ## Build the native tools
 
