@@ -7,6 +7,7 @@ from math import prod
 import struct
 
 import numpy as np
+from merlin.compiler.normalize.cse import eliminate_common
 from xdsl.dialects.arith import ConstantOp, FastMathFlagsAttr
 from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32, i64
 from xdsl.dialects.linalg.ops import GenericOp
@@ -25,12 +26,19 @@ from .families import (
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
-from .source_ops import Atlas, QKMatmulOp
+from .source_ops import Atlas, QKMatmulOp, QuantizeActOp
 
 
 def _literals(op):
     return {key.removeprefix("m2m.literal."): json.loads(value.data)
             for key, value in op.attributes.items() if key.startswith("m2m.literal.")}
+
+
+def _static_quantizer(op):
+    if not isinstance(op, QuantizeActOp):
+        return False
+    plan = plan_for(op, _literals(op))
+    return plan is not None and plan.exponent is not None
 
 
 def _flat_reshape(op):
@@ -548,16 +556,34 @@ class AuthoredSource(TypedSource):
         self._fp32_cast_members = set()
         self._fp32_literals = {}
         self.source_results = {}
+        self._calls = receipt["atlas"]["calls"]
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
         self.folded_constants = receipt["atlas"].get("folded_constants", {})
         if self.folded_constants:
             self._check_constant_bindings(arguments)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
-        calls = receipt["atlas"]["calls"]
+
+        # Sizing the full window requires the contraction images that publication will use.
+        if self.image_selection.onchip and self.image_selection.optional and not self.unproved_contraction:
+            from .authored_application import qualify_onchip
+
+            qualify_onchip(self)
+
+    def prepare_source(self, arguments):
+        block = self.block
+        producers = self.source_results
+        for op, results in [(block.parent_op(), block.args), *((op, op.results) for op in block.ops)]:
+            for binding in op.attributes.get("prov.source_results", ()):
+                fields = binding.data
+                key = (fields["site"].data, fields["index"].value.data)
+                position = fields["position"].value.data
+                if key in producers or not 0 <= position < len(results):
+                    raise ValueError("ambiguous or invalid imported source result")
+                producers[key] = results[position]
+        calls = self._calls
         typed = [op for op in self.block.ops if family(op.name) is not None]
         if len(calls) != len(typed):
             raise ValueError("typed Atlas operation count differs from authenticated source")
-        producers = self.source_results
         for op, call in zip(typed, calls, strict=True):
             if (f"{op.name}.default" != call["target"]
                     or op.attributes["m2m.schema"].data != call["schema"]
@@ -580,11 +606,11 @@ class AuthoredSource(TypedSource):
                         raise ValueError("Atlas operand differs from its authenticated producer result")
             producers.update({(call["node_id"], i): value for i, value in enumerate(op.results)})
 
-        # Sizing the full window requires the contraction images that publication will use.
-        if self.image_selection.onchip and self.image_selection.optional and not self.unproved_contraction:
-            from .authored_application import qualify_onchip
-
-            qualify_onchip(self)
+        eliminate_common(block.parent_op(), declared=_static_quantizer)
+        for op in block.ops:
+            if isinstance(op, QuantizeActOp):
+                for site in op.attributes["prov.original_sites"]:
+                    producers.update({(site.data, i): value for i, value in enumerate(op.results)})
 
     @cached_property
     def _live_results(self):
@@ -837,23 +863,9 @@ class AuthoredSource(TypedSource):
         self._fp32_cast_inputs.clear()
         self._fp32_cast_members.clear()
         self._fp32_literals.clear()
-        self.source_results.clear()
         self.dense_aliases.clear()
         self.vpu_matches.clear()
         self.image_selection.optional.clear()
-        producers = self.source_results
-        for op, results in [(block.parent_op(), block.args), *((op, op.results) for op in block.ops)]:
-            for binding in op.attributes.get("prov.source_results", ()):
-                fields = binding.data
-                key = (fields["site"].data, fields["index"].value.data)
-                position = fields["position"].value.data
-                if key in producers or not 0 <= position < len(results):
-                    raise ValueError("ambiguous or invalid imported source result")
-                producers[key] = results[position]
-            if family(op.name) is not None:
-                site, = op.attributes["prov.original_sites"]
-                for index, value in enumerate(results):
-                    producers[(site.data, index)] = value
         self._bind_fp32_opmath(block)
         self._bind_rotaries(block)
         self._bind_fp32_casts(block)

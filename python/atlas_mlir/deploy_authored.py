@@ -132,11 +132,12 @@ class AuthoredStages:
             if len(captured) != len(serialized) or set(captured.values()) != serialized:
                 raise Refusal('authenticated activation quantizers differ from the serialized export')
             for call in quantizers:
-                source_site, = call['source_sites']
-                reference_site = captured.get(source_site)
-                if reference_site is None or call['reference_sites'] != [reference_site] or reference_site in sites:
-                    raise Refusal('selected activation quantizer differs from its authenticated reference site')
-                sites[reference_site] = 'quantize_act'
+                if not call['source_sites'] or len(call['source_sites']) != len(call['reference_sites']):
+                    raise Refusal('selected activation quantizer has incomplete reference sites')
+                for site, reference in zip(call['source_sites'], call['reference_sites'], strict=True):
+                    if site not in captured or captured[site] != reference or reference in sites:
+                        raise Refusal('selected activation quantizer differs from its authenticated reference site')
+                    sites[reference] = 'quantize_act'
         folds = {site: call['repeated_permutation'] for call in deployment['calls']
                  if 'repeated_permutation' in call for site in call['source_sites']}
         repeated_permutations = {fold['site']: fold['axes'] for fold in folds.values()}

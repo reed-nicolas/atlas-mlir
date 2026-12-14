@@ -2109,12 +2109,11 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             sources.append(source)
             finite = sum(batch["load_bytes"] + batch["store_bytes"] for batch in quantizer_launches)
             extra = sum(batch["groups"] * batch["exceptional_group_load_bytes"] for batch in quantizer_launches)
-            source_site, = ops[0].attributes["prov.original_sites"]
-            reference_site = adapter.quantizer_reference_sites[source_site.data]
+            sites = [site.data for site in ops[0].attributes["prov.original_sites"]]
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 dma_bytes_per_invocation=finite, dma_max_bytes_per_invocation=finite + extra,
-                                quantizer_launches=quantizer_launches, source_sites=[source_site.data],
-                                reference_sites=[reference_site])
+                                quantizer_launches=quantizer_launches, source_sites=sites,
+                                reference_sites=[adapter.quantizer_reference_sites[site] for site in sites])
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.cast:
             op, = ops

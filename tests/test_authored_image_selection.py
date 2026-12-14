@@ -28,15 +28,14 @@ from atlas_mlir_native.prepare_native import ApplicationSource, storage
 from atlas_mlir_native.source_ops import QLinearOp, QuantizeActOp
 
 
-def append_quantizer(imported, receipt, *, input_index=0, dynamic=False):
+def append_quantizer(imported, receipt, *, input_index=0, dynamic=False, site="quantize_act", exponent=-8):
     fn, = list(imported.module.ops)
     block = fn.body.block
     arg = block.args[input_index]
-    literals = dict(mode="static", reduce="tensor", rule="ref", code_dtype="uint8", static_exp=-8)
+    literals = dict(mode="static", reduce="tensor", rule="ref", code_dtype="uint8", static_exp=exponent)
     if dynamic:
         literals.update(mode="dynamic", static_exp=None)
     attrs = {f"m2m.literal.{key}": StringAttr(json.dumps(value)) for key, value in literals.items()}
-    site = "quantize_act"
     attrs.update({"code_dtype": StringAttr("uint8"), "exponent_dtype": StringAttr("int32"),
                   "weight_format": StringAttr("atlas_e4m3"), "m2m.schema": StringAttr("test"),
                   "prov.original_sites": ArrayAttr([StringAttr(site)])})
@@ -47,11 +46,43 @@ def append_quantizer(imported, receipt, *, input_index=0, dynamic=False):
     block.insert_ops_before([op, ReturnOp(*ret.operands, *op.results)], ret)
     block.erase_op(ret)
     fn.update_function_type()
-    receipt["calls"] = [dict(target=op.name + ".default", schema="test", node_id=site, literals=literals,
-                             operands=[dict(input_index=input_index, node_id=imported.arguments[input_index].name,
-                                            buffer=None)])]
-    receipt["quantizer_reference_sites"] = {site: site}
+    operand = dict(input_index=input_index, node_id=imported.arguments[input_index].name, buffer=None)
+    receipt.setdefault("calls", []).append(dict(target=op.name + ".default", schema="test", node_id=site,
+                                                literals=literals, operands=[operand]))
+    receipt.setdefault("quantizer_reference_sites", {})[site] = site
     return op
+
+
+@pytest.mark.parametrize("dynamic, exponent, shared", [(False, -8, True), (False, -7, False), (True, None, False)])
+def test_authenticated_quantizer_sharing(tmp_path, dynamic, exponent, shared):
+    class Probe(torch.nn.Module):
+        def forward(self, x):
+            return x
+
+    args = (torch.ones((2, 32), dtype=torch.bfloat16),)
+    imported = convert(torch.export.export(Probe(), args), args)
+    receipt = {}
+    append_quantizer(imported, receipt, dynamic=dynamic)
+    append_quantizer(imported, receipt, dynamic=dynamic, site="other", exponent=exponent)
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(imported.module))
+    selection = ImageSelection(load_design(os.environ["MERLIN_OOT_DESIGN"]), bin_dir())
+
+    def bind():
+        return AuthoredSource(path, arguments=imported.arguments, values=args, receipt={"atlas": receipt},
+                              image_selection=selection)
+
+    source = bind()
+    packs = [op for op in source.block.ops if isinstance(op, QuantizeActOp)]
+    assert len(packs) == (1 if shared else 2)
+    for i in range(2):
+        assert source.source_results[("other", i)] is packs[-1].results[i]
+    if shared:
+        assert source.returns[1:3] == source.returns[3:5]
+        assert [s.data for s in packs[0].attributes["prov.original_sites"]] == ["quantize_act", "other"]
+        receipt["calls"][1]["literals"]["static_exp"] = -7
+        with pytest.raises(ValueError, match="authenticated source"):
+            bind()
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32-host-pack", "lowered-proof"])

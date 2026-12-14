@@ -133,3 +133,10 @@ One dispatch per layer is not reached. The distinct images of one layer total mo
 The optimized pipeline and its switches follow separately, once the board spill limit is fixed.
 
 The priority order and fusion list are replaced by declared families with Merlin selecting the cover, as stated above.
+
+### Shared static activation quantization
+
+After authenticating the original calls and before placement, the authored importer declares static tensor quantizers to Merlin's common subexpression pass.
+Merlin requires a pure operation with identical SSA operands, typed results, properties, and attributes except for source locations.
+Both codes and exponents remain live through their last readers.
+The deployment lists all original source sites with their corresponding reference sites in order, and the independent evaluator still evaluates the original calls.

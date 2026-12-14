@@ -154,7 +154,11 @@ class LinalgSource:
                     self.bindings[slot] = argument.name
                     self.constants[slot] = value
             self.inputs, self.fixture = inputs, tuple(fixture)
+        self.prepare_source(arguments)
         self._place()
+
+    def prepare_source(self, arguments):
+        """Authenticate and normalize once, before any placement attempts."""
 
     def _place(self):
         block = self.block
