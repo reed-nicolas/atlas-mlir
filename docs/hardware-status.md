@@ -12,9 +12,12 @@ Later revisions of either may behave differently.
 penguin-perfmodel, pinned by `PENGUIN_PIN` in `python/atlas_mlir/exactness/penguin_model.py`, is the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and are NOT RUN on penguin-perfmodel.
 
 "Tested on the RTL" means: the test builds a short Atlas program from the
-dialect, checks that its words match both the RTL repo's own assembler
-(`baremetal/assembler.py`) and the object file produced through LLVM, then
-runs those words on an ARC (arcilator) build of the standalone `AtlasCore`.
+dialect, checks that its words match the object file produced through LLVM,
+then runs those words on an ARC (arcilator) build of the standalone `AtlasCore`.
+The results on this page were recorded when those words also matched the RTL
+repo's own assembler (`baremetal/assembler.py`). The tests now take reference
+words from `test/atlas_assembler.py`, which encodes with penguin-perfmodel's
+ISA table.
 ModeLIR's TileLink driver preloads DRAM, starts the program at reset and runs
 it to `ECALL`. The test compares every output byte against an expected result
 computed in Python, either with exact rational arithmetic or with a port of
@@ -225,8 +228,8 @@ ATLAS_MXU0_HEAD_PAD_FIXTURE="$WORK/mxu0-head-pad" \
 `tools/check_variant_inventory.py --rtl-root ...` checks the inventory JSON
 against the pinned RTL (bit patterns, decoder controls, dialect op names, test
 names) and exits nonzero on drift. The CTest run does the same when
-`ATLAS_RTL_ROOT` is set. `tools/model_instructions.py` binds each row's
-`model_classes` to penguin-perfmodel's ISA table on every checked program.
+`ATLAS_RTL_ROOT` is set. `tools/model_instructions.py` parses
+penguin-perfmodel's ISA table for `test/atlas_assembler.py`.
 
 ## Limits
 
