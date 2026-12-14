@@ -1736,7 +1736,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             sources.append(source)
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
-                                fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
+                                unit=selection.unit, fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.fp32_binary:
             op = ops[0]

@@ -38,6 +38,19 @@ def tile_mapping(source):
     return MAPPINGS[arithmetic]
 
 
+def _check_contraction_units(calls, unit):
+    from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
+    from atlas_mlir_native.families import QK_SCALE
+
+    for call in calls:
+        family = call.get('family')
+        alias = 'source_buffer' in call and call.get('elided_sites') and call.get('launches_per_invocation') == 0
+        contraction = call['placement'] == 'accelerator' and (
+            (family is None and not alias) or family in _DEVICE_BUILDERS or family == QK_SCALE.name)
+        if (contraction or 'unit' in call) and call.get('unit') != unit:
+            raise Refusal('a published contraction lacks the MXU unit declared by its export')
+
+
 class AuthoredStages:
     bind = staticmethod(deployment_gate.bind)
     exact = staticmethod(deployment_gate.exact)
@@ -112,7 +125,6 @@ class AuthoredStages:
     def reference(self, context):
         from atlas_mlir_native.reference_eval.device import MODEL_REVISION
         from atlas_mlir_native.reference_eval.export_io import quantizer_sites
-        from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
         from atlas_mlir_native.tile_abi import UNITS
 
         out = context['out']
@@ -131,11 +143,7 @@ class AuthoredStages:
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
-        for call in deployment['calls']:
-            family = call.get('family')
-            contraction = call['placement'] == 'accelerator' and (family is None or family in _DEVICE_BUILDERS)
-            if (contraction or 'unit' in call) and call.get('unit') != unit:
-                raise Refusal('a published contraction lacks the MXU unit declared by its export')
+        _check_contraction_units(deployment['calls'], unit)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
