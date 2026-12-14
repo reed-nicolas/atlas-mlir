@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,7 +21,8 @@ def calculation(tmp_path):
         def forward(self, a, b):
             return (a @ b) + 2.
 
-    design = load_design(Path(__file__).resolve().parents[2] / "merlin/examples/designs/atlas/spec")
+    assert os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec"
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
     args = (torch.tensor([[0., 1.], [-1., 1.]]), torch.tensor([[2., 1.], [1., -1.]]))
     source = tmp_path / "unrelated_name.mlir"
     source.write_text(convert(Work(), args).mlir_text)
