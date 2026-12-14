@@ -44,7 +44,7 @@ def tile_mapping(source):
     return MAPPINGS[selected]
 
 
-def _check_contraction_units(calls, unit, mixed):
+def _check_contraction_units(calls, unit, mixed, qk_scales):
     from atlas_mlir_native import dense_alias
     from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
     from atlas_mlir_native.families import FAMILIES, QK_SCALE, family, vpu_family
@@ -70,8 +70,12 @@ def _check_contraction_units(calls, unit, mixed):
                     and call.get('launches_per_invocation') == 0 and name is None and 'unit' not in call):
                 raise Refusal('published view differs from its placed alias')
         elif row is QK_SCALE:
-            if name != row.name or not call.get('fused_producer_site') or call.get('unit') != unit:
-                raise Refusal('published contraction differs from its placed fused producer')
+            if name != row.name or call.get('unit') != unit or key not in qk_scales:
+                raise Refusal('published contraction differs from its placed fused operation')
+            site, producer = qk_scales[key]
+            if (not site or not producer or call.get('source_sites') != [site]
+                    or call.get('fused_producer_site') != producer):
+                raise Refusal('published contraction differs from its placed fused sites')
         elif row is not None and row.name in _DEVICE_BUILDERS:
             if name not in (None, row.name) or call.get('unit') != unit:
                 raise Refusal('published contraction differs from its placed MXU or family')
@@ -105,6 +109,7 @@ class AuthoredStages:
     def build(self, arguments):
         from atlas_mlir_native.authored_application import publish_application
         from atlas_mlir_native.mixed import compile_mixed
+        from atlas_mlir_native.mixed_authored import _site
         from .deploy import board_settings
         from .deployment_pmu import deploy_memory
 
@@ -113,6 +118,9 @@ class AuthoredStages:
         mixed = compile_mixed(bundle, out / 'compiled' / 'mixed', design=self.design, program='forward',
                               authored=True, policy_sha=source.metadata['policy_sha256'],
                               onchip=self.jtag, target_memory=memory, mapping=tile_mapping(source))
+        adapter = mixed.adapter
+        self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
+                          for key, op in adapter.nodes.items() if op in adapter.qk_scales}
         settings = board_settings('onchip' if self.jtag else 'ddr', f2_pmu=self.f2_pmu)
         publish_application(mixed, self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
@@ -174,7 +182,7 @@ class AuthoredStages:
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
-        _check_contraction_units(deployment['calls'], unit, mixed)
+        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
