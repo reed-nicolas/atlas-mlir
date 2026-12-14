@@ -5,6 +5,8 @@ import os
 import re
 import shutil
 import struct
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -163,9 +165,16 @@ def synthetic():
     """Lower the test implementations to the synthetic bodies and every other one as production does."""
     from atlas_mlir_native import region_image
 
-    production = region_image.stream_lowering
+    production = region_image._source
+
+    def source(program, claims, operands, results, geometry):
+        (_, name), = region_image._operations(program.manifest, claims['context_index'])
+        if name in LOWERINGS:
+            return LOWERINGS[name]([span for _, span in operands], [span for _, span in results], geometry)
+        return production(program, claims, operands, results, geometry)
+
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(region_image, 'stream_lowering', lambda name: LOWERINGS.get(name) or production(name))
+        patch.setattr(region_image, '_source', source)
         yield
 
 
@@ -173,11 +182,15 @@ PLAN = {'x': (X, X + SIZE), 'y': (Y, Y + SIZE), 'z': (Z, Z + SIZE), 'w': (W, W +
 PAIR = ('double x:y', 'double y:z')
 
 
-def merlin(*rows):
+def merlin(*rows, shape=(1024,), shapes=None):
     """deployment.json and linked program, one 'implementation reads:writes' row per call.
 
     An implementation named host runs on the host; every other row is a device call.
     """
+    from atlas_mlir_native.families import vpu_family
+    from xdsl.dialects import builtin
+    from xdsl.ir import Block
+
     names = [row.split()[0] for row in rows]
     slots = [row.split(None, 1)[1].split(':') if ' ' in row else ['', ''] for row in rows]
     targets = ['host' if name == 'host' else 'device' for name in names]
@@ -190,7 +203,25 @@ def merlin(*rows):
                    inputs=list(dict.fromkeys(s for r in regions for s in r['inputs'] if s not in written)))
     calls = [dict(placement='host' if kind == 'host' else 'accelerator', context_index=i)
              for i, kind in enumerate(targets)]
-    return dict(deployment=dict(calls=calls), program=program)
+    adapter = SimpleNamespace(nodes={}, slots={}, vpu_matches={}, vpu_literal=lambda op: None)
+
+    def value(slot, dtype):
+        element = getattr(builtin, {'u8': 'i8', 'bool': 'i1'}.get(dtype, dtype))
+        kind = builtin.TensorType(element, (shapes or {}).get(slot, shape))
+        return adapter.slots.setdefault(slot, Block(arg_types=[kind]).args[0])
+
+    for call, inst in zip(calls, instructions):
+        row = vpu_family(inst['op'])
+        if row is None:
+            continue
+        call.update(family=row.name, source_sites=[inst['key']])
+        src, dst = row.cast[:2] if row.cast else ('bf16', 'bf16')
+        op = Mock(attributes={'prov.original_sites': [SimpleNamespace(data=inst['key'])]},
+                  inputs=[value(slot, src) for slot in inst['reads']],
+                  results=[value(slot, dst) for slot in inst['writes']])
+        adapter.nodes[inst['key']] = op
+        adapter.vpu_matches[op] = row, [op]
+    return dict(deployment=dict(calls=calls), program=SimpleNamespace(manifest=program, adapter=adapter))
 
 
 @pytest.fixture(scope='module')
@@ -323,9 +354,10 @@ def test_a_chain_of_stream_images_at_planned_slots_matches_the_three_run_alone(t
 
     chain = tuple(f'{name} {slots}' for name, slots in zip(names, ('x w1:y', 'y w2:z', 'z:o')))
     plan = {name: (at, at + span) for name, at in (('x', x), ('w1', w1), ('w2', w2), ('y', y), ('z', z), ('o', o))}
-    pieces = [lower(**merlin(*chain), call=call, plan=plan, out=tmp_path / row.name, last=row is rows[-1], **target)
+    linked = merlin(*chain, shape=(span // 2,))
+    pieces = [lower(**linked, call=call, plan=plan, out=tmp_path / row.name, last=row is rows[-1], **target)
               for call, row in enumerate(rows)]
-    region = link(pieces, **gate(target, rows=chain))
+    region = link(pieces, **gate(target, **linked))
     memory = bytearray(6 * span)
     for at in (x, w1, w2):
         memory[at - DRAM_BASE:at - DRAM_BASE + span] = values[at]
@@ -368,8 +400,8 @@ def test_each_fragment_keeps_the_linked_operation_it_was_lowered_from(build, tar
     refused(good, target, r"fragment 1 was lowered from operations \[\['op1', 'double'\]\], not those of call 1",
             rows=('double x:y', 'twice y:z'))
     renamed = merlin(*PAIR)
-    renamed['program']['regions'][1]['operations'] = ['op7']
-    renamed['program']['instructions'][1]['key'] = 'op7'
+    renamed['program'].manifest['regions'][1]['operations'] = ['op7']
+    renamed['program'].manifest['instructions'][1]['key'] = 'op7'
     refused(good, target, 'fragment 1 was lowered from operations', **renamed)
     with pytest.raises(Refused, match=r"call 0 operations \[\['op0', 'unknown'\]\] have no lowering"):
         lower(**merlin('unknown x:y', 'double y:z'), call=0, plan=PLAN, out=tmp_path / 'none', last=False, **target)
@@ -540,8 +572,9 @@ def test_cast_stream_matches_independent_reference(implementation, target, tmp_p
     rows = (f'{implementation} x:y',)
     start = X + data.nbytes + SIZE
     plan = {'x': (X, X + data.nbytes), 'y': (start, start + len(expected))}
-    piece = lower(**merlin(*rows), call=0, plan=plan, out=tmp_path / 'piece', last=True, **target)
-    region = link([piece], **gate(target, rows=rows))
+    linked = merlin(*rows, shape=(count,))
+    piece = lower(**linked, call=0, plan=plan, out=tmp_path / 'piece', last=True, **target)
+    region = link([piece], **gate(target, **linked))
     memory = bytearray(data.tobytes() + bytes([0xa5]) * (SIZE + len(expected)))
     actual = launch(region.image, memory, X, tmp_path / 'exact')
     assert any(expected) and actual[start - X:] == expected
@@ -572,8 +605,8 @@ def test_scalar_stream_needs_typed_ports(implementation, target, tmp_path):
     ('aten.silu.default x w:y', '1 operand'),
     ('aten.silu.default x:y z', '1 result'),
     ('aten.silu.default x:', '1 result'),
-    ('aten.to.dtype x:y', 'element count'),
-    ('vpu.bf16_to_f32 x:y', 'element count'),
+    ('aten.to.dtype x:y', 'slot x needs 4096 logical bytes, got 2048'),
+    ('vpu.bf16_to_f32 x:y', 'slot y needs 4096 logical bytes, got 2048'),
     ('vpu.fp32_rotary x y z w:o', 'typed'),
     ('vpu.fp32_mul x:y', 'typed'),
 ])
@@ -590,6 +623,8 @@ def test_stream_refuses_unbound_ports_before_compiling(call, reason, target, tmp
     ('aten.mul.Tensor', (SIZE, 2 * SIZE, 2 * SIZE), 'broadcast'),
     ('aten.silu.default', (SIZE - 2, SIZE - 2), 'whole'),
     ('aten.to.dtype', (SIZE, SIZE // 2), 'whole'),
+    ('aten.to.dtype', (SIZE, SIZE), 'element count'),
+    ('vpu.bf16_to_f32', (SIZE, SIZE), 'element count'),
     ('aten.to.dtype', (1 << 29, 1 << 28), 'source limit'),
     ('vpu.bf16_to_f32', (1 << 25, 1 << 26), 'multiple slices'),
 ])
@@ -624,3 +659,59 @@ def test_checked_cast_cannot_drop_its_status_port():
     assert plan.requires_preflight
     with pytest.raises(ValueError, match='full-domain cast'):
         float_virtual.virtual_program(plan, cast_output=Z)
+
+
+@pytest.mark.parametrize('entry', ['lower', 'gate'])
+@pytest.mark.parametrize('case, reason', [
+    ('short_cast', 'slot x needs 49152 logical bytes, got 4096'),
+    ('masked_broadcast', 'identity'), ('missing_map', 'identity'), ('projected_map', 'identity'),
+    ('literal', 'literal'), ('missing_types', 'typed SSA'), ('swapped_slots', 'slot w differs'),
+    ('wrong_site', 'matching typed source'), ('view', 'forwarded view'),
+])
+def test_stream_checks_source_ports_before_compilation(case, reason, entry, target, tmp_path, monkeypatch):
+    from atlas_mlir_native import region_image as ri
+
+    if case == 'short_cast':
+        linked = merlin('aten.to.dtype x:y', shape=(1, 8, 24, 64))
+        sizes = (4096, 2048)
+    else:
+        shapes = {'w': (1, 1, 1024, 1024)} if case in ('masked_broadcast', 'missing_map') else {}
+        linked = merlin('aten.add.Tensor x w:y', shape=(1, 12, 1024, 1024), shapes=shapes)
+        sizes = (24 << 20,) * 3
+    call = linked['deployment']['calls'][0]
+    manifest = linked['program'].manifest
+    region = manifest['regions'][0]
+    if case in ('masked_broadcast', 'projected_map'):
+        call['source_operand_maps'] = [[0, 1, 2, 3], [0, None, 2, 3]]
+    elif case == 'literal':
+        call['source_literal'] = {'operand': 1, 'dtype': 'bf16', 'bits': 0x3f80}
+    elif case == 'missing_types':
+        linked['program'] = manifest
+    elif case == 'swapped_slots':
+        region['inputs'] = ['w', 'x']
+    elif case == 'wrong_site':
+        call['source_sites'] = ['other']
+    elif case == 'view':
+        manifest['affine_views'] = {'w': {}}
+
+    plan = {}
+    start = X
+    for slot, size in zip(region['inputs'] + region['outputs'], sizes, strict=True):
+        plan[slot] = (start, start + size)
+        start += size
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('unproved ports reached compilation')
+
+    monkeypatch.setattr(ri, 'fragment', unexpected)
+    with pytest.raises(ri.Refused, match=reason):
+        if entry == 'lower':
+            ri.lower(**linked, call=0, plan=plan, out=tmp_path / 'never', last=True, **target)
+        else:
+            operands, results = ([[slot, *plan[slot]] for slot in region[key]]
+                                 for key in ('inputs', 'outputs'))
+            member = json.dumps(dict(call=0, last=True, operations=ri._operations(manifest, 0),
+                                     operands=operands, results=results))
+            (tmp_path / 'member.json').write_text(member)
+            ri.link([ri.Fragment(tmp_path, b'', '', member)], **linked, **target,
+                    parameters=[], window=(X, start - X), cap=128_000_000)

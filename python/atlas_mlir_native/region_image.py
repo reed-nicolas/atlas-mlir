@@ -58,7 +58,9 @@ def _fallthrough(source):
 
 def _calls(deployment, program):
     """deployment.json calls, checked one to one against the linked program's regions."""
-    calls, regions = deployment.get('calls'), program['regions']
+    if not hasattr(program, 'manifest') or not hasattr(program, 'adapter'):
+        raise Refused('region streams need a linked MixedProgram with typed SSA ports')
+    calls, regions = deployment.get('calls'), program.manifest['regions']
     if not isinstance(calls, list) or len(calls) != len(regions) or any(
             not isinstance(call, dict) or type(call.get('context_index')) is not int
             or call['context_index'] != index
@@ -68,10 +70,10 @@ def _calls(deployment, program):
     return calls, regions
 
 
-def _operations(program, call):
+def _operations(manifest, call):
     """The linked operations of `call` as [key, implementation] pairs."""
-    implementations = {row['key']: row['op'] for row in program['instructions']}
-    return [[key, implementations.get(key)] for key in program['regions'][call]['operations']]
+    implementations = {row['key']: row['op'] for row in manifest['instructions']}
+    return [[key, implementations.get(key)] for key in manifest['regions'][call]['operations']]
 
 
 def _cast_source(row, operand, result):
@@ -95,6 +97,13 @@ def _cast_source(row, operand, result):
     raise Refused(f'{row.name} needs multiple slices for {count} elements')
 
 
+def _check_count(implementation, row, operands, results):
+    if len(operands) != len(row.inputs) or len(results) != 1:
+        expected = '1 operand' if len(row.inputs) == 1 else f'{len(row.inputs)} operands'
+        raise Refused(f'{implementation} needs {expected} and 1 result, '
+                      f'got {len(operands)} and {len(results)}')
+
+
 def stream_lowering(implementation):
     """The stream builder for a linked pointwise sequence or typed cast, or None."""
     from .families import vpu_family
@@ -106,10 +115,7 @@ def stream_lowering(implementation):
         return None
 
     def build(operands, results, geometry):
-        if len(operands) != len(row.inputs) or len(results) != 1:
-            expected = '1 operand' if len(row.inputs) == 1 else f'{len(row.inputs)} operands'
-            raise Refused(f'{implementation} needs {expected} and 1 result, '
-                          f'got {len(operands)} and {len(results)}')
+        _check_count(implementation, row, operands, results)
         if any(not 0 <= low < high <= 1 << 32 or low % TILE_BYTES or high % TILE_BYTES
                for low, high in (*operands, *results)):
             raise Refused(f'{implementation} needs aligned whole {TILE_BYTES}-byte slots')
@@ -125,14 +131,48 @@ def stream_lowering(implementation):
     return build
 
 
-def _source(program, call, operands, results, geometry):
+def _check_ports(program, key, implementation, claims, operands, results):
+    from merlin.runtime.abi import Param
+    from .families import vpu_family
+    from .mixed_authored import vpu_operand_maps
+
+    adapter = program.adapter
+    op = getattr(adapter, 'nodes', {}).get(key)
+    match = getattr(adapter, 'vpu_matches', {}).get(op)
+    if (not match or match[0] is not vpu_family(implementation) or claims.get('family') != match[0].name
+            or claims.get('source_sites') != [site.data for site in op.attributes['prov.original_sites']]):
+        raise Refused(f'{key} has no matching typed source for {implementation}')
+    row, chain = match
+    if 'source_literal' in claims or adapter.vpu_literal(op) is not None:
+        raise Refused(f'{key} cannot bind a source literal')
+    _check_count(implementation, row, operands, results)
+    shape = op.results[0].type.get_shape()
+    identity = (tuple(range(len(shape))),) * len(row.inputs)
+    if 'source_operand_maps' in claims or vpu_operand_maps(row, chain[0]) != identity:
+        raise Refused(f'{key} needs identity source operand maps without overrides')
+    for ports, values in ((operands, chain[0].inputs), (results, op.results)):
+        if len(ports) != len(values):
+            raise Refused(f'{key} port count differs from its typed source')
+        for (slot, (first, end)), value in zip(ports, values):
+            if adapter.slots.get(slot) is not value:
+                raise Refused(f'{key} slot {slot} differs from its typed source')
+            if any(slot in program.manifest.get(views, {}) for views in ('affine_views', 'dense_views')):
+                raise Refused(f'{key} cannot bind forwarded view {slot}')
+            size = Param(slot, str(value.type.element_type), value.type.get_shape()).nbytes
+            if end - first != size:
+                raise Refused(f'{key} slot {slot} needs {size} logical bytes, got {end - first}')
+
+
+def _source(program, claims, operands, results, geometry):
     """The virtual source of `call`'s only linked operation at these slot spans, from `stream_lowering`."""
-    operations = _operations(program, call)
+    call = claims['context_index']
+    operations = _operations(program.manifest, call)
     build = stream_lowering(operations[0][1]) if len(operations) == 1 else None
     if build is None:
         raise Refused(f'call {call} operations {operations} have no lowering. '
                       'Only BF16 pointwise sequences and full-domain casts have region streams. '
                       'FP32 scalar rows need typed operand maps and status binding')
+    _check_ports(program, *operations[0], claims, operands, results)
     return build([span for _, span in operands], [span for _, span in results], geometry)
 
 
@@ -144,7 +184,7 @@ def _span(slot, span):
 
 
 def lower(deployment, program, call, plan, out, *, last, design, geometry, binaries):
-    """Compile deployment call `call` of the linked program as a fragment at its planned slots.
+    """Compile deployment call `call` of the linked MixedProgram as a fragment at its planned slots.
 
     The source is `stream_lowering` of the call's one linked implementation, given
     the (first, end) span of each operand and result slot in the program's order.
@@ -156,9 +196,9 @@ def lower(deployment, program, call, plan, out, *, last, design, geometry, binar
         raise Refused(f'call {call!r} is not an accelerator call of the linked program')
     operands, results = ([(slot, _span(slot, plan.get(slot))) for slot in regions[call][key]]
                          for key in ('inputs', 'outputs'))
-    piece = fragment(_source(program, call, operands, results, geometry), out, last=last,
+    piece = fragment(_source(program, calls[call], operands, results, geometry), out, last=last,
                      design=design, geometry=geometry, binaries=binaries)
-    member = json.dumps(dict(call=call, last=last, operations=_operations(program, call),
+    member = json.dumps(dict(call=call, last=last, operations=_operations(program.manifest, call),
                              operands=[(slot, *span) for slot, span in operands],
                              results=[(slot, *span) for slot, span in results]), sort_keys=True)
     (piece.work / 'member.json').write_text(member)
@@ -217,7 +257,7 @@ def _members(fragments, deployment, program, geometry):
     carries the source that `stream_lowering` gives for its call at its spans.
     """
     calls, regions = _calls(deployment, program)
-    bound = {*program['inputs'], *program['bindings']}
+    bound = {*program.manifest['inputs'], *program.manifest['bindings']}
     records, positions = [], {}
     for index, piece in enumerate(fragments):
         path = Path(piece.work) / 'member.json'
@@ -232,7 +272,7 @@ def _members(fragments, deployment, program, geometry):
             raise Refused(f'fragment {index} was lowered with slots that differ from call {call}')
         if type(record.get('last')) is not bool:
             raise Refused(f'fragment {index} does not record whether it ends the region')
-        if record['operations'] != _operations(program, call):
+        if record['operations'] != _operations(program.manifest, call):
             raise Refused(f"fragment {index} was lowered from operations {record['operations']}, not those of "
                           f'call {call}')
         if positions and call <= max(positions):
@@ -240,7 +280,7 @@ def _members(fragments, deployment, program, geometry):
         positions[call] = index
         operands = [(slot, _span(slot, span)) for slot, *span in record['operands']]
         results = [(slot, _span(slot, span)) for slot, *span in record['results']]
-        source = _source(program, call, operands, results, geometry)
+        source = _source(program, calls[call], operands, results, geometry)
         records.append(dict(operands=operands, results=dict(results), call=call, last=record['last'], source=source))
     first, ports, inputs = min(positions), [], {}
     for index, record in enumerate(records):
