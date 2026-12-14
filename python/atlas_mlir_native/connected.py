@@ -264,7 +264,8 @@ def virtual_program(dispatch, base):
             raise ValueError("unsupported chain member")
     start = cursor
     outputs = []
-    for operand in end.operands:
+    pack_exit = members[-1].attributes["mapping"].data == PACK
+    for operand in (end.operands[:-2] if pack_exit else end.operands):
         result = values[operand]
         panels = result if isinstance(result, list) else [result]
         outputs.append(dict(address=cursor, bytes=2048 * len(panels)))
@@ -272,6 +273,18 @@ def virtual_program(dispatch, base):
             state = b.op("virtual_dma_store_bf16", [state, value, b.constant(cursor), b.constant(2048)],
                          [STATE, BF16, "i32", "i32"], [STATE])
             cursor += 2048
+    if pack_exit:
+        codes, exponent = (values[v] for v in end.operands[-2:])
+        outputs += [dict(address=cursor, bytes=1024), dict(address=cursor + 1024, bytes=32)]
+        state = b.op("virtual_dma_store_fp8", [state, codes, b.constant(cursor), b.constant(1024)],
+                     [STATE, FP8, "i32", "i32"], [STATE])
+        zero = b.constant(0)
+        for i in range(8):
+            state = _store(b, state, raw, zero, exponent if i == 0 else zero, i * 4)
+        state, page = b.op("virtual_restore", [state, raw], [STATE, SLOT], [STATE, FP8])
+        state = b.op("virtual_dma_store_fp8", [state, page, b.constant(cursor + 1024), b.constant(32)],
+                     [STATE, FP8, "i32", "i32"], [STATE])
+        cursor += 1056
     b.emit(f"return {state} : {STATE}")
     attrs = (f"atlas.input_dram_base = {base} : i64, atlas.output_dram_base = {start} : i64, "
              f"atlas.output_dram_bytes = {cursor - start} : i64")
@@ -325,7 +338,8 @@ def phase(tiles, adapter, dispatch, entry):
     writes = [f"  if (ctx->io.write(ctx->io.context, {p['address']}u, inputs[{i}], {p['bytes']}u)) return -2;"
               for i, p in enumerate(inputs)]
     reads = []
-    for i, result in enumerate(outputs):
+    packed = records[-1]["family"] == "quantize_act"
+    for i, result in enumerate(outputs[:-2] if packed else outputs):
         columns = result["bytes"] // 64
         reads.append(f"""  for (size_t c = 0; c < {columns}; c += 32) {{
     if (ctx->io.read(ctx->io.context, {result['address']}u + c * 64, (uint8_t *)ctx->result, 2048u)) return -2;
@@ -334,6 +348,10 @@ def phase(tiles, adapter, dispatch, entry):
       for (size_t j = 0; j < 32; ++j)
         out[i * {columns} + c + j] = ctx->result[j / 16 * 512 + i * 16 + j % 16];
   }}""")
+    if packed:
+        codes, exponent = outputs[-2:]
+        reads.append(f"""  if (ctx->io.read(ctx->io.context, {codes['address']}u, outputs[{len(outputs) - 2}], 1024u)) return -2;
+  if (ctx->io.read(ctx->io.context, {exponent['address']}u, outputs[{len(outputs) - 1}], 4u)) return -2;""")
     host = f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;

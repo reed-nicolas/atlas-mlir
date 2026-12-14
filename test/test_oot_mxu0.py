@@ -249,7 +249,7 @@ def test_raw_compiler_does_not_offer_the_authored_schedule():
 
 
 @pytest.fixture
-def authored_chain():
+def authored_chain(request):
     from types import SimpleNamespace
     from merlin.compiler.frontend.prepare import FrontendProgram
     from merlin.compiler.pipeline import lower_prepared
@@ -265,13 +265,18 @@ def authored_chain():
     linear = tile_op(design, connected.LINEAR, [*pack.results, *block.args[1:]], source=True)
     relu = tile_op(design, connected.RELU, linear.results, source=True)
     nodes = {"pack": pack, "linear": linear, "relu": relu}
+    if getattr(request, "param", None) == "pack_exit":
+        nodes["exit"] = tile_op(design, connected.PACK, relu.results, exponent=-3, source=True)
     for key, op in nodes.items():
         op.attributes["prov.region_id"] = builtin.StringAttr(key)
         op.attributes["prov.original_sites"] = builtin.ArrayAttr([builtin.StringAttr(key)])
-    block.add_ops([*nodes.values(), func.ReturnOp(relu.results[0])])
-    module = builtin.ModuleOp([func.FuncOp("forward", (types, [bf]), Region(block))])
+    outputs = nodes.get("exit", relu).results
+    block.add_ops([*nodes.values(), func.ReturnOp(*outputs)])
+    module = builtin.ModuleOp([func.FuncOp("forward", (types, [v.type for v in outputs]), Region(block))])
     contracts = {"pack": (connected.PACK, -1), "linear": (connected.LINEAR, None), "relu": (connected.RELU, None)}
     recipes = [reference_recipe(design, name) for name, _ in contracts.values()]
+    if "exit" in nodes:
+        contracts["exit"] = (connected.PACK, -3)
     policy = hooks.load(ROOT, manifest.load(ROOT))
     prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
     lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes,
@@ -313,3 +318,33 @@ def test_connected_refuses_failed_image_without_publishing(authored_chain, monke
     with pytest.raises(ValueError, match="requires 1 occurrences of VRELU, emitted 0"):
         connected.prove_dispatches(adapter, contracts, [dispatch])
     assert adapter.chains == {}
+
+
+@pytest.mark.parametrize("authored_chain", ["pack_exit"], indirect=True)
+def test_connected_pack_exit_returns_codes_and_exponent(authored_chain):
+    import numpy as np
+    from atlas_mlir.exactness.penguin_model import run_program
+    from atlas_mlir_native import connected
+    from atlas_mlir_native.authored_images import ImageSelection
+    from merlin.verification import reference
+    from merlin.verification.tile import evaluator
+
+    adapter, contracts, dispatch = authored_chain
+    spec = Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec"))
+    design = load_design(spec)
+    adapter.image_selection = ImageSelection(design, BIN)
+    adapter.quantizer_reference_sites = {"pack": "activation", "exit": "output"}
+    connected.prove_dispatches(adapter, contracts, [dispatch])
+    (_, image, (inputs, outputs), _, _), = adapter.image_selection.candidates.values()
+    bf = reference.storage_dtype("bf16")
+    args = [(np.arange(1024).reshape(32, 32) % 4).astype(bf), np.eye(32, dtype=np.int8) * 0x38,
+            np.zeros((32, 1), np.int32), np.arange(32).astype(bf)]
+    expected = evaluator([design])(dispatch, {id(v): a for v, a in zip(dispatch.operands, args, strict=True)})
+    dram = [(p["address"], x.tobytes()) for p, x in zip(inputs, args, strict=True)]
+    run = run_program(image, interlocked=True, dram=dram,
+                      dump_dram=[(p["address"], p["bytes"]) for p in outputs])
+    assert run.halted
+    codes, exponent = run.dram
+    assert codes == expected[0].tobytes()
+    assert exponent[:4] == expected[1].tobytes() == (-3).to_bytes(4, "little", signed=True)
+    assert exponent[4:] == bytes(28)
