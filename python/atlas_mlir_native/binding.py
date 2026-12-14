@@ -16,6 +16,10 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .limits import require_frozen_instruction_limit
+
+require_frozen_instruction_limit("legacy native provider")
+
 from merlin.compiler.frontend.inputs import StagedCompileInputs
 from merlin.compiler.semantic.search.allocation import (
     AllocationResult,
@@ -2755,6 +2759,7 @@ class AtlasNativeBinding:
 
     @staticmethod
     def _selected_adapter(policy, *, original_source_sha256):
+        require_frozen_instruction_limit("provider placement")
         from .application import AtlasApplicationAdapter
 
         base = AtlasApplicationAdapter(policy, original_source_sha256=original_source_sha256)

@@ -30,6 +30,8 @@ from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
+from .limits import (DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT,
+                     functional_instruction_limit, host_poll_budget)
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
 from .mixed_authored import _literals, vpu_match, vpu_operand_maps
@@ -398,10 +400,15 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     imem_policy = _imem_policy(selection.design, image_rows, images, sequences, imem.capacity_bytes // 4)
     if imem_policy:
         provider["imem_residency"] = imem_policy
+    bounds = [tiles.bounds.get(key) for key in tiles]
+    limit = min(DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit())
+    if any(type(bound) is not int or not 0 < bound <= limit for bound in bounds):
+        raise ValueError("placed image lacks a valid launch bound")
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
                       host_linker_abi="symbolic_reservations_v1", host_allocation=host, host_map=host_map,
                       inputs=inputs, outputs=outputs, hash_ranges=outputs, allocations=allocations,
-                      provider=provider, window=window, parameters=parameters, max_polls=10_000_000,
+                      provider=provider, window=window, parameters=parameters,
+                      max_polls=host_poll_budget(max(bounds)),
                       calls=calls,
                       window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
     if target_memory is not None:
@@ -932,8 +939,6 @@ def _layout_parts(segments):
     segment, = segments
     groups = segment["counts"][0]
     if segment["mode"] == "word_gather":
-        from .limits import functional_instruction_limit
-
         # Two scalar accesses per gathered halfword, two per copied 32-bit
         # word and 32 DMA operations make up the minimum work of each tile.
         minimum = prod(segment["counts"]) * (2 * 256 + 2 * 128 + 32)
@@ -1041,9 +1046,9 @@ def _fp32_phase(tiles, match, op, entry, *,
     if rotary and lanes % 64:
         raise ValueError("FP32 rotary tile must hold a whole number of full rows")
     needed = -(-count // lanes)
-    # Bounded scalar loops leave headroom under the instruction limit.
     # Each physical slice has two input spans, a result span and a status word.
-    max_tiles = min(1 if row.fp32_binary == "mul" else 4,
+    scale = max(1, functional_instruction_limit() // FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+    max_tiles = min((1 if row.fp32_binary == "mul" else 4) * scale,
                     geometry.input_slots // len(widths), geometry.output_slots - 1)
     if max_tiles <= 0:
         raise ValueError("FP32 row cannot fit the selected DMA windows")
@@ -1306,6 +1311,7 @@ def _driver(deployment, workspace, sources):
 #define MERLIN_DEPLOYMENT_CSR_BASE UINT64_C({host_map['csr_address']})
 #define MERLIN_DEPLOYMENT_IMEM_BYTES {host_map['imem_bytes']}u
 #define MERLIN_DEPLOYMENT_MAX_POLLS {deployment['max_polls']}u
+_Static_assert(MERLIN_DEPLOYMENT_MAX_POLLS <= SIZE_MAX, "host poll budget exceeds size_t");
 int merlin_deployment_bind(atlas_host *, atlas_tile_memory_io, size_t);
 int merlin_deployment_run(void);
 typedef struct {{ uintptr_t address; size_t bytes; const char *name; const char *role; }} atlas_authored_hash_range;
@@ -1327,7 +1333,7 @@ const atlas_authored_hash_range merlin_deployment_hash_ranges[] = {{
 }};
 const size_t merlin_deployment_hash_count = {len(outputs)}u;
 int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t polls) {{
-  if (!host || !io.write || !io.read || !polls) return -1;
+  if (!host || !io.write || !io.read || polls < MERLIN_DEPLOYMENT_MAX_POLLS) return -1;
   int status = atlas_host_keep_images(host, {keep});
   if (status) return status;
   driver.host = host;

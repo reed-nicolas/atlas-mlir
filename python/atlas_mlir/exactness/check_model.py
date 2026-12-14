@@ -252,7 +252,9 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     status = library.model_run() if bind_status == 0 else bind_status
     execution = runtime.finish()
     if status or not execution["launches"] or not runtime.dma["load"] or not runtime.dma["store"]:
-        raise AssertionError(f"{label}: generated application failed: bind={bind_status}, run={status}")
+        result = dict(enumerate(("OK", "INVALID", "BUSY", "NOT_READY", "TIMEOUT", "BAD_HALT", "CACHE_ERROR")))
+        raise AssertionError(f"{label}: generated application failed: bind={bind_status}, "
+                             f"run={status} {result.get(status, '')}".rstrip())
     counters = dict(zip(("image_loads", "image_reuses", "imem_words_written", "launches"),
                         (library.model_counter(i) for i in range(4)), strict=True))
     if residency:

@@ -9,6 +9,10 @@ import hashlib
 import os
 from pathlib import Path
 
+from .limits import require_frozen_instruction_limit
+
+require_frozen_instruction_limit("provider placement")
+
 from merlin.compiler.backend.protocol import LoopBodyBinding, PlatformDeployment, ResidentParameters
 from merlin.compiler.lower.c.layout import emit_layout_c
 from merlin.compiler.build.regions import CompiledCRegion

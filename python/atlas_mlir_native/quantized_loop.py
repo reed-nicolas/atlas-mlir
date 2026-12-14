@@ -9,6 +9,10 @@ import os
 from pathlib import Path
 
 from merlin.compiler.semantic.target_binding import NativeCompilationError
+from .limits import require_frozen_instruction_limit
+
+require_frozen_instruction_limit("counted row-block compilation")
+
 from .already_quantized import prepare_source
 from .binding import (DRAM_BASE, TILE_BYTES, MXU1_CAP448_POLICY, NATIVE_CHECKS,
                       RTL_REVISION, _native_pipeline, _tile_io_base, io_memory_base as selected_io_memory_base, validate_io_window, dram_slots, _run)
@@ -155,6 +159,7 @@ def virtual_source(plan, layout):
 def compile_source(snapshot, source, *, target_source, destination, limits, io_memory_base=None):
     """Compile with the selected frame at io_memory_base."""
 
+    require_frozen_instruction_limit("counted row-block compilation")
     io_memory_base = selected_io_memory_base() if io_memory_base is None else io_memory_base
     if type(io_memory_base) is not int or io_memory_base % TILE_BYTES:
         raise NativeCompilationError('compile_error', 'I/O base must be an aligned integer')
@@ -256,7 +261,7 @@ def _compile_source(snapshot, source, plan, *, target_source, destination, limit
     except (ValueError, KeyError, IndexError) as error:
         raise NativeCompilationError('resource_limit', 'quantized loop instruction bound is unproved: '+str(error)) from error
     if not bound['admitted']:
-        raise NativeCompilationError('resource_limit', 'quantized loop worst-case instruction bound exceeds 1000000: '+str(bound['instruction_bound']))
+        raise NativeCompilationError('resource_limit', 'quantized loop worst-case instruction bound exceeds '+str(bound['max_instructions'])+': '+str(bound['instruction_bound']))
     bound['scalar_fallback_tile_budget'] = fallback_tiles(plan)
     bound['restoration_admission'] = layout['restoration_admission']
     def encoded(value):
