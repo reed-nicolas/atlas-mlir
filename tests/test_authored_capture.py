@@ -460,3 +460,50 @@ def test_staged_reduction_boundaries(family, limit, extra, dtype):
     sites = _staged_source_sites(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     matches = [m[0].name for op in module.walk() if (m := staged_match(op, precision, literals, sites))]
     assert matches == ([family] if extra == 0 and dtype == torch.bfloat16 else [])
+
+
+@pytest.mark.parametrize("fill, admitted", [
+    (torch.finfo(torch.bfloat16).min, True), (-torch.inf, False), (torch.finfo(torch.float32).min, False),
+])
+def test_scaled_scores_require_finite_mask_sources(monkeypatch, fill, admitted):
+    from atlas_mlir_native import authored_capture
+
+    class Scores(torch.nn.Module):
+        def forward(self, scores, mask, keep):
+            selected = torch.ops.aten.where.ScalarOther(keep, torch.zeros((), dtype=torch.float32), fill)
+            return ((scores + selected).softmax(-1), (scores + mask[:, :4].unsqueeze(1)).softmax(-1),
+                    (scores.bfloat16() + selected).softmax(-1),
+                    (scores + torch.where(keep, scores, fill)).softmax(-1))
+
+    inputs = torch.randn(1, 2, 4), torch.full((1, 5), fill), torch.ones(1, 2, 4, dtype=torch.bool)
+    saved = torch.export.export(Scores(), inputs)
+    monkeypatch.setattr(authored_capture, "_fp32_literal_sites", lambda *a, **kw: {"scores": "qk"})
+    sites = _finite_softmax_sites(saved, inputs)
+    assert sites == ({"softmax", "softmax_1", "softmax_2"} if admitted else set())
+
+
+@pytest.mark.parametrize("fill", [-torch.inf, torch.finfo(torch.float32).min])
+@pytest.mark.parametrize("source", ["fixture", "zeros"])
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_scaled_scores_refuse_mask_writes_through_sibling_views(monkeypatch, source, fill, unsafe):
+    from atlas_mlir_native import authored_capture
+
+    class Scores(torch.nn.Module):
+        def forward(self, scores, mask, keep):
+            zeros = torch.zeros((), dtype=torch.float32)
+            view = mask[:, :4].unsqueeze(1)
+
+            def masked():
+                bias = view if source == "fixture" else torch.ops.aten.where.ScalarOther(keep, zeros, -1.0)
+                return scores + bias
+
+            before = masked()
+            target = mask if source == "fixture" else zeros
+            sibling = torch.ops.aten._unsafe_view.default(target, [-1]) if unsafe else target.view(-1)
+            sibling[:1].fill_(fill)
+            return before.softmax(-1), masked().softmax(-1)
+
+    inputs = torch.randn(1, 2, 4), torch.zeros(1, 5), torch.ones(1, 2, 4, dtype=torch.bool)
+    saved = torch.export.export(Scores(), inputs)
+    monkeypatch.setattr(authored_capture, "_fp32_literal_sites", lambda *a, **kw: {"scores": "qk"})
+    assert _finite_softmax_sites(saved, inputs) == {"softmax"}
