@@ -23,7 +23,7 @@ from merlin.compiler.semantic.target_binding import NativeCompilationError, veri
 from .binding import (AtlasNativeBinding, DRAM_BASE, TILE_BYTES, NATIVE_CHECKS,
                       NATIVE_PIPELINES, RTL_REVISION, _native_pipeline, _run, io_memory_base,
                       _with_program_size_limit, dram_slots)
-from .restoration_budget import instruction_bound, fallback_tiles
+from .restoration_budget import instruction_bound, fallback_tiles, tiled_refusal_limit
 from .work_budget import CountedWorkExhausted
 
 # Process-local decisions avoid repeating expensive planning for the same
@@ -592,20 +592,9 @@ def selected_route(plan, compiled, *, instruction_limit=None):
             raise ValueError('counted publication physical instruction proof differs')
         expected = [dict(path='.',binary_sha256=manifest['binary_sha256'])]
     else:
-        reason = route['reason']
-        if reason == 'selected_dram_window':
-            admitted = end > io_base+dram_slots()*TILE_BYTES
-        elif reason in {'untimed_instruction_bound','physical_instruction_bound'}:
-            key = 'untimed_instruction_bound' if reason.startswith('untimed') else 'physical_instruction_bound'
-            value = sizing.get(key)
-            admitted = type(value) is int and value > limit
-        elif reason == 'encoded_instruction_memory':
-            count,words = sizing.get('encoded_words',sizing.get('planned_words')),sizing.get('program_word_limit')
-            admitted = type(count) is int and type(words) is int and 0 < words <= 32768 and count > words
-        else:
-            admitted = False
-        if not admitted or getattr(plan,'epilogue_precision',None) is not None:
+        if getattr(plan, 'epilogue_precision', None) is not None:
             raise ValueError('tiled publication lacks a supported construction refusal')
+        evidence_limit = tiled_refusal_limit(sizing, frame_overflow=end > io_base + dram_slots() * TILE_BYTES)
         expected = []
         for index,(role,body) in enumerate(_native_bodies(plan)):
             path = compiled/role/'manifest.json'
@@ -617,7 +606,7 @@ def selected_route(plan, compiled, *, instruction_limit=None):
             verify_native_publication(compiled/role,manifest,engine='merlin_native',
                 request_digest=body.digest(),target_identity=plan.source.target_identity)
             if index == 0:
-                _check_construction_evidence(plan,compiled,sizing,route,role,manifest,limit)
+                _check_construction_evidence(plan, compiled, sizing, route, role, manifest, evidence_limit)
             expected.append(dict(path=role,manifest_sha256=_digest(path),
                                  binary_sha256=manifest['binary_sha256']))
     if route.get('programs') != expected:

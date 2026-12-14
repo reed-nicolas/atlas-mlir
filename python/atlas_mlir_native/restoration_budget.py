@@ -18,6 +18,28 @@ from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT as MAX_INSTRUCTIONS
 MAX_SCALAR_TILES = 2
 
 
+def tiled_refusal_limit(sizing, *, frame_overflow):
+    """Check the fallback reason and preserve the dynamic limit for evidence replay."""
+    limit = sizing.get('physical_instruction_limit')
+    if type(limit) is not int or limit <= 0:
+        raise ValueError('invalid counted instruction limit')
+    reason = sizing.get('reason')
+    if reason == 'selected_dram_window':
+        refused = frame_overflow
+    elif reason in {'untimed_instruction_bound', 'physical_instruction_bound'}:
+        bound = sizing.get(reason)
+        refused = type(bound) is int and bound > limit
+    elif reason == 'encoded_instruction_memory':
+        count = sizing.get('encoded_words', sizing.get('planned_words'))
+        words = sizing.get('program_word_limit')
+        refused = type(count) is int and type(words) is int and 0 < words <= 32768 and count > words
+    else:
+        refused = False
+    if not refused:
+        raise ValueError('tiled publication lacks a supported construction refusal')
+    return limit
+
+
 def fallback_tiles(plan):
     count = prod(plan.batch_shape) * ((plan.m + 31)//32) * ((plan.n + 31)//32)
     return count if count <= MAX_SCALAR_TILES else 0
