@@ -44,14 +44,15 @@ def _check_scale(value, limits):
 @torch.no_grad()
 def linear_config(design, mapping, model, samples):
     from atlas_mlir.torchao import activate
+    from merlin.contracts.dialects.virtual import virtual_tile_signatures
 
-    binding = design.software["mappings"][mapping]
+    signature = virtual_tile_signatures(design).get(mapping)
+    if mapping != MAPPING or signature is None or not signature.seeded:
+        raise ValueError("incompatible anchored Linear mapping")
+    _, rows, _ = signature.mnk
     policy = design.reduction_policy(mapping)
     scale, encoding = policy["scale"], policy["encoding"]
-    _, rows, depth = binding["tile"]
-    if (mapping != MAPPING or not binding["transpose_weights"] or rows != design.software["configuration"]["tile"]
-            or depth != policy["accumulation"]["instruction_k"] or policy["model"]["version"] != 47
-            or policy["operand_dtype"] != "fp8_e4m3" or policy["readout_dtype"] != "bf16"
+    if (rows != design.software["configuration"]["tile"]
             or encoding["finite_max"] != torch.finfo(torch.float8_e4m3fn).max or encoding["rounding"] != "rne"
             or encoding["underflow"] != "flush_after_rounding" or encoding["zero"] != "positive"
             or scale["kind"] != "power_of_two" or scale["constant_over"] != "reduction"

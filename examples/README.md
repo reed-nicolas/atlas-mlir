@@ -11,8 +11,9 @@ These steps go from empty clones to the three EXACT runs.
 3. Install the Python packages and atlascc, and fetch the pinned atlas-torchao exporter.
 
 ```sh
-pip install -e '.[oot]' transformers
-pip install --no-deps https://github.com/ucb-bar/atlascc/archive/ac46752d1b10ed661703810bd6ce308f2b48cef6.zip
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0+cpu
+python -m pip install -e '.[oot]' transformers
+python -m pip install --no-deps https://github.com/reed-nicolas/atlascc-fork/archive/52d05138377ca1daceb45c03407729c404a0ba1c.zip
 python -c 'import atlas_mlir.torchao as t; t.setup()'
 ```
 
@@ -38,7 +39,7 @@ python examples/export_llama_attention.py OUT3 && atlascc deploy OUT3 -o DEPLOY3
 
 `DEPLOY/compiled/mixed/program.json` lists every op with its target and the device and host regions in order. `DEPLOY/check.json` records the EXACT and MISMATCH runs, launches, and image loads.
 
-The numbers below were measured with atlas-mlir f747fbc plus these examples, Merlin 2ea71f47b, penguin-perfmodel 6184baa, and atlas-torchao eea3fae. EXACT compares the device run with the reference for the bundle the script exports. Both scripts draw their weights and inputs in float64 and cast them to BF16 once. On the host where these numbers were measured, exports under Torch 2.10.0 and 2.11.0, each with `ATEN_CPU_CAPABILITY` set to `default`, `avx2`, and `avx512`, gave byte-identical `export/model.safetensors`, `export/policy.json`, `fx/fixtures.safetensors`, `fx/graph.txt`, and `fx/parity.json`. Manifests, other metadata, and `fx/model.pt2` can differ between exports.
+The three original examples were checked with Merlin 32fa8001f and penguin-perfmodel 6184baa. EXACT compares the device run with the reference for the bundle the script exports. The two MLP scripts draw their weights and inputs in float64 and cast them to BF16 once. On the host where these numbers were measured, exports under Torch 2.10.0 and 2.11.0, each with `ATEN_CPU_CAPABILITY` set to `default`, `avx2`, and `avx512`, gave byte-identical `export/model.safetensors`, `export/policy.json`, `fx/fixtures.safetensors`, `fx/graph.txt`, and `fx/parity.json`. Manifests, other metadata, and `fx/model.pt2` can differ between exports.
 
 Merlin's tutorials `examples/tutorials/04-fusion-and-dispatches.ipynb`, `08-host-device-ensamble.ipynb`, and `10-runtime-and-execution.ipynb` cover fusion and dispatches, assembling host and device regions, and running a session.
 
@@ -54,7 +55,7 @@ This example still goes through atlas-mlir's authored region path, not `merlin_i
 
 `export_llama_attention.py` exports one `LlamaAttention` layer of TinyLlama's architecture at reduced width (hidden 128, 2 heads of 64, sequence 64, no grouped KV heads), with RoPE tables and a causal mask as inputs.
 
-Atlas runs 34 ops in 51 launches. They are 8 activation quantizers, the 4 projections, QK with its scale, the mask add, PV, 5 permutes, 12 RoPE ops (4 multiplies, 2 slices, 2 negations, 2 concatenations, and 2 adds), and 2 casts. The host runs 45 ops in 9 regions. Of these, 30 are reshapes and slices with no declared device view, and 15 are the FP32 softmax. The run is EXACT, and the mutation gives MISMATCH.
+Atlas runs 34 ops in 51 launches. They are 8 activation quantizers, the 4 projections, QK with its scale, the mask add, PV, 5 permutes, 12 RoPE ops (4 multiplies, 2 slices, 2 negations, 2 concatenations, and 2 adds), and 2 casts. The host runs the 15 FP32 softmax ops in one region. The run is EXACT, and the mutation gives MISMATCH.
 
 ## Frozen Linear through Merlin and TorchAO
 
