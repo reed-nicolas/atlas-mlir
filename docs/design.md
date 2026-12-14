@@ -8,8 +8,8 @@ This page explains how a model reaches Atlas, who decides what, and which option
 2. model2MLIR captures it, and Merlin's application compiler partitions the graph into host and device regions.
 3. The Atlas native provider (`python/atlas_mlir_native`) admits each device region under the [FP8 numerical contract](fp8-numerical-contract.md) and lowers it to Atlas virtual SSA.
 4. `atlas-opt` lowers virtual SSA to machine IR, and `atlas-emit` writes the instruction words ([compiler pipeline](compiler-pipeline.md)).
-5. Merlin emits the host C that launches each image; Baremetal-IDE links the host ELF ([C integration](baremetal-c-integration.md), [host launch](host-launch.md)).
-6. `atlascc deploy` runs these steps, checks the result against a reference evaluator, and writes a kit ([deployment](deployment.md)).
+5. Merlin's runtime links the host and device regions. The generated host C launches the Atlas images ([host launch](host-launch.md)).
+6. `atlascc deploy` drives compilation, links the host ELF, checks the outputs against the reference evaluator, and writes a kit ([deployment](deployment.md)). Exactness here covers the chip numerical profile in Penguin. Penguin at `6184baa` leaves RTL timing unverified for same-path vector loads or stores issued less than 34 cycles apart.
 
 Exports that are already quantized keep their codes and exponents unchanged ([already-quantized intake](already-quantized-intake.md)).
 

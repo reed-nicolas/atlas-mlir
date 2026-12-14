@@ -215,6 +215,45 @@ def test_one_tile_per_head_shares_a_launch(monkeypatch):
 
 
 @pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
+def test_adjacent_attention_tiles_keep_their_operands_and_scales(tmp_path, mapping):
+    from merlin.contracts import load_design
+
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _tile_image
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.reference_eval import device
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    tiles = ImageSelection(design, bin_dir(), mapping=mapping).candidates
+    _, image, (inputs, outputs), _, _ = tiles.image(*_tile_image(tiles, 1, False, "qk_scale", 1, 2))
+    base = inputs[0]["address"]
+    frame = bytearray(outputs[0]["address"] - base)
+    assert len(inputs) == 6
+    # E4M3 panels (1, 1) and (2, 4), scaled by 1 and 2 before the score divide.
+    for i, (lhs, rhs, scale) in enumerate(((0x38, 0x38, 0x3f80), (0x40, 0x48, 0x4000))):
+        payloads = bytes([lhs]) * 1024, bytes([rhs]) * 1024, scale.to_bytes(2, "little") * 32
+        for port, data in zip(inputs[3 * i:3 * i + 3], payloads, strict=True):
+            offset = port["address"] - base
+            assert port["bytes"] == len(data)
+            frame[offset:offset + len(data)] = data
+
+    model, _ = device.penguin()
+
+    def execute():
+        run = model.run_program(image, dram=[(base, frame)], interlocked=True, scratch=tmp_path,
+                                dump_dram=[(outputs[0]["address"], 4096)])
+        assert run.halted and run.halt in ("ecall", "ebreak"), (run.stop, run.error)
+        return np.frombuffer(run.dram[0], "<u2").reshape(2, 2, 32, 16)
+
+    expected = np.full((2, 2, 32, 16), 0x4080, dtype="<u2")  # 4
+    expected[1] = 0x4280  # 64
+    np.testing.assert_array_equal(execute(), expected)
+    frame[inputs[5]["address"] - base + 1] ^= 1  # 2 to 8 in channel zero of the second tile
+    expected[1, 0, :, 0] = 0x4380  # 256
+    np.testing.assert_array_equal(execute(), expected)
+
+
+@pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
 def test_streamed_score_scale_all_bf16_words(tmp_path, mapping):
     from merlin.contracts import load_design
 
@@ -231,7 +270,8 @@ def test_streamed_score_scale_all_bf16_words(tmp_path, mapping):
     frame = bytearray(outputs[0]["address"] - base)
     sides = [p["address"] - base for p in inputs if p["layout"] == "channels"]
     assert len(sides) == 64
-    # A dot product of one exposes each raw scale word to the score sequence.
+    # Multiplying by a dot product of one preserves finite words and signed zeros.
+    # NaN payloads may canonicalize before the nine score operations reject them.
     for port in inputs:
         if port["dtype"] == "fp8_e4m3fn":
             offset = port["address"] - base
