@@ -6,7 +6,8 @@ counted. A finite one must be within the row's (ulp, absolute) bound, and one th
 0 ulp) must be a word the row declares.
 
 Chip-exact digests come from atlas-torchao eea3fae with pi0-quant 8bc0f6a, smolVLA-quant 3373632, and torch 2.10.0+cpu.
-Run tools/vpu_chip_digests.py with that checkout to regenerate them.
+Run tools/vpu_chip_digests.py with that checkout to regenerate them. The chip profile runs the tanh form for GELU with
+approximate none or tanh, so gelu_none and gelu_tanh share one sequence and digest.
 """
 from dataclasses import replace
 from hashlib import sha256
@@ -132,3 +133,9 @@ def test_every_placed_row_has_a_host_bound_or_arithmetic_digest(rtl, penguin_rul
     literals = [value for _, value in row.literals]
     actual = placed.call(row.source, [Tensor(words, "bf16"), *literals], kwargs, rules)
     np.testing.assert_array_equal(actual.raw, result)
+
+
+def test_erf_and_tanh_gelu_share_the_chip_profile():
+    rows = {row.name: row for row in PLACED}
+    assert rows["gelu_none"].sequence == rows["gelu_tanh"].sequence
+    assert rows["gelu_none"].arithmetic_sha256 == rows["gelu_tanh"].arithmetic_sha256
