@@ -1694,8 +1694,10 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         writes = [adapter.slots[key] for key in step.outputs]
         implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
         row = family(implementation) or vpu_family(implementation)
-        if dispatch := getattr(adapter, "chains", {}).get(tuple(region["operations"])):
+        if step.target == "device" and len(ops) > 1:
             from .connected import phase
+
+            dispatch = adapter.chains[tuple(region["operations"])]
 
             def operands(op):
                 if op in adapter.reductions:
@@ -1710,7 +1712,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                 if [values[v] for v in tile.operands] != list(operands(op)):
                     raise ValueError("chain member operands differ from the source")
                 values.update(zip(tile.results, op.results, strict=True))
-            if (step.target != "device" or reads != expected_inputs or writes != [values[v] for v in end.operands]
+            if (reads != expected_inputs or writes != [values[v] for v in end.operands]
                     or [v.type for v in reads] != [v.type for v in dispatch.operands]):
                 raise ValueError("chain differs from its placed dispatch")
             source, launches, details = phase(tiles, adapter, dispatch, entry)

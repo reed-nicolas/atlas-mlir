@@ -9,13 +9,13 @@
       "5c97416d0374b8b608a268fd6f2313bf3107cbdd81f8e8c42235deba9943e420": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
       "6eff42388cfacc3483cf840fbf040caf74aff06e6b3757ec80a89008ce3d1bab": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32"
     },
-    "068171fdefe382563b6ea0661bd6ba6130b5a6f2632d49d39170f4509b1af15d": {
-      "6f03d4b83f07d50dc98d3527af7549b5ac8a82ade5cb85915775b8acc3022907": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
-      "68f32df557e4e328ed96f1a6639884d47b10a495e4ab1c75d7d3b24f479bc649": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
-      "f2785eb48de4324700c96a34882361a44d5498842b5ea25742ee95b73f4c71b5": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32",
-      "b6469df75d80e06c25d9a001b03af7c722ec452115196ca0f1a83cd8f7c3e4ca": "rms_norm / staged BF16 last-axis reduction",
-      "1806e7788d941fe674e7d9a0da28945dee7e9d9529314ea8de6cc3bd9871fb90": "softmax / staged BF16 last-axis reduction",
-      "7679915700df2cca05b7f7307f4da086f98164ad02b5917334d3d4d58e5fb479": "softmax_rne / staged BF16 last-axis reduction"
+    "cfd08576e30bfc67827d2e23e6fecae142de4f194e923b27094ac7665ef18821": {
+      "8fbb24e106602e9ad82baadbec69dbafcd87a37e1603b4c0cb38c140a5baf808": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
+      "59aadc4667b9ee64944264aaddc671c89ed6fdb0986aeed3f6eaa118bd87658d": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
+      "8736443b3ac4e67be37545770d9c356e6a094357ec07831f40bd94e902478912": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32",
+      "07db6b48120a29086294f38e88cb42690a5606adddf76cad45b4ad1ff0ee97b7": "rms_norm / staged BF16 last-axis reduction",
+      "f31a72baff9f86ec142cb0d896e4c4fd1becb30d4e7e36f60f0f027d00bcb53c": "softmax / staged BF16 last-axis reduction",
+      "fceb1ce34ca9f3911ce393f5e557ada56420a49fb02acef38c22430483f71ab8": "softmax_rne / staged BF16 last-axis reduction"
     }
   }
 }

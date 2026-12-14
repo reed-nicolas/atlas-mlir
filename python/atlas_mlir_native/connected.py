@@ -1,6 +1,5 @@
 """Bind authored tile contracts and compile the chain selected by Merlin."""
 
-from dataclasses import replace
 from functools import partial
 
 import numpy as np
@@ -9,8 +8,9 @@ from xdsl.rewriter import Rewriter
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.frontend.prepare import FrontendProgram
-from merlin.compiler.interface.tiles import reduction_op, reference_recipe, tile_op
+from merlin.compiler.interface.tiles import ROW, reduction_op, reference_recipe, tile_op
 from merlin.compiler.pipeline import lower_prepared
+from merlin.contracts.numerics.tile_functions import readout_domain
 from merlin.oot.repository.forms import supports_region
 
 from atlas_mlir.toolchain import data_root
@@ -22,8 +22,8 @@ from .tile_abi import MAPPING
 from .virtual_quantizer import BF16, FP8, SLOT, STATE, Builder
 
 PACK, LINEAR, RELU = "vpu_quantize_static", "mxu1_scaled_bias", "vpu_relu"
+PRODUCTS = {32: LINEAR, 64: "mxu1_scaled_bias_wide"}
 SHAPE = (32, 32)
-ROWS = ("rms_norm", "softmax", "softmax_rne")
 FEATURE = "feature_mul"
 
 
@@ -39,18 +39,21 @@ def _contract(adapter, op):
             return PACK, exponent
     elif isinstance(op, QLinearOp) and op.bias is not None:
         q = op.lhs_codes.owner
-        if (not isinstance(q, QuantizeActOp) or op.rhs_exp.type.get_shape() != (32, 1)
-                or op.result.type.get_shape() != SHAPE or op.lhs_codes.type.get_shape() != SHAPE
-                or _linear_contract(adapter, q, op) != (32, 32, 32, None)):
+        columns = op.rhs_codes.type.get_shape()[0]
+        if (columns not in PRODUCTS or not isinstance(q, QuantizeActOp) or op.rhs_exp.type.get_shape() != (columns, 1)
+                or op.result.type.get_shape() != (32, columns) or op.lhs_codes.type.get_shape() != SHAPE
+                or _linear_contract(adapter, q, op) != (32, columns, 32, None)):
             return None
         exponent, _ = _quantizer_contract(q)
         if exponent is None:
             return None
         constants = {adapter.slots[k]: v for k, v in adapter.constants.items()}
         sums = constants[op.rhs_exp].astype(np.int64) + exponent
-        if (np.all((-100 <= sums) & (sums <= 95))
-                and np.all((constants[op.bias].view(np.uint16) & 0x7fff) < 0x7b00)):
-            return LINEAR, None
+        mapping = PRODUCTS[columns]
+        minimum, maximum, limit = readout_domain(adapter.image_selection.design, mapping)
+        if (np.all((minimum <= sums) & (sums <= maximum))
+                and np.all((constants[op.bias].view(np.uint16) & 0x7fff) < limit)):
+            return mapping, None
     elif (match := vpu_match(op)) and match[0].name in ("relu", "mul"):
         result = op.results[0].type
         if match[0].name == "mul":
@@ -65,9 +68,10 @@ def _contract(adapter, op):
             return RELU, None
 
 
-def authored_support(manifest):
-    scoped = replace(manifest, chain_scope="region", chain_mappings=(PACK, LINEAR, RELU, FEATURE, *ROWS))
-    return partial(supports_region, scoped)
+def authored_support(manifest, design):
+    rows = {name for name in manifest.tile_mappings
+            if design.software["mappings"].get(name, {}).get("operation") == "row_reduction"}
+    return partial(supports_region, manifest, tile_operations=design.software["tile_operations"].keys() | rows)
 
 
 def schedule(adapter, commands, aliases):
@@ -84,7 +88,7 @@ def schedule(adapter, commands, aliases):
         if (cmd["target"] == "device" and not any(slot in aliases for slot in cmd["reads"])
                 and (binding := _contract(adapter, adapter.nodes[key]))):
             contracts[key] = binding
-    if not {LINEAR, FEATURE}.intersection(mapping for mapping, _ in contracts.values()):
+    if not any(mapping == FEATURE or mapping in PRODUCTS.values() for mapping, _ in contracts.values()):
         return commands, {}
     policy = load_policy(data_root())
     values = {}
@@ -95,7 +99,7 @@ def schedule(adapter, commands, aliases):
         original = adapter.nodes[key]
         op = ops[original]
         erase = []
-        if mapping in ROWS:
+        if original in adapter.reductions:
             _, members, (x,), _, _ = adapter.staged[original]
             bound = reduction_op(design, mapping, values[x])
             erase = [ops[m] for m in members[:-1]]
@@ -111,11 +115,11 @@ def schedule(adapter, commands, aliases):
         Rewriter.replace_op(op, bound)
         for dead in reversed(erase):
             Rewriter.erase_op(dead)
-    recipes = [reference_recipe(design, name) for name in sorted({m for m, _ in contracts.values()})]
+    recipes = [reference_recipe(design, name) for name in dict.fromkeys(m for m, _ in contracts.values())]
     prepared = FrontendProgram.from_prepared_ir(adapter.prepared.name, ir.print_generic(module),
                                                 captured=adapter.prepared)
     lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes,
-                             supports_region=authored_support(policy.manifest))
+                             supports_region=authored_support(policy.manifest, design))
     function = ir.entry_function(ir.parse(lowered.text, dialects=adapter.dialects))
     dispatches = [op for op in function.body.block.ops if ir.op_name(op) == "merlin_iface.dispatch"]
     if not dispatches:
@@ -230,30 +234,40 @@ def virtual_program(dispatch, base):
             scale = b.binary("add", exponent, b.constant(127))
             codes = b.op("virtual_raw_pack_fp8", [tile, scale], [BF16, "i32"], [FP8])
             values[op.results[0]], values[op.results[1]] = codes, exponent
-        elif mapping == LINEAR:
+        elif mapping in PRODUCTS.values():
             x, sx, weight, sw, bias = op.operands
             if tuple(op.operands[:2]) != tuple(members[k - 1].results):
                 raise ValueError("a scaled tile must consume both results of its quantizer")
-            state, w = b.op("virtual_dma_load_fp8", [state, addresses[weight], b.constant(1024)],
-                            [STATE, "i32", "i32"], [STATE, FP8])
-            wt, acc = "!atlas.virtual_mxu_weight<1>", "!atlas.virtual_mxu_acc<1>"
-            state, handle = b.op("virtual_mxu_load_weight", [state, w], [STATE, FP8], [STATE, wt], "unit = 1 : i32")
-            state, partial = b.op("virtual_mxu_reset", [state, values[x], handle], [STATE, FP8, wt], [STATE, acc])
-            state, result = b.op("virtual_mxu_readout_bf16", [state, partial], [STATE, acc], [STATE, BF16])
-            state, scale = _broadcast(b, state, f"scale{k}", (raw, scratch), addresses[sw], values[sx])
-            scaled = b.combine("mul", result, scale)
-            state, offset = _broadcast(b, state, f"bias{k}", (raw, scratch), addresses[bias])
-            values[op.results[0]] = b.combine("add", scaled, offset)
+            outputs = []
+            for panel in range(op.results[0].type.get_shape()[1] // 32):
+                def address(value, stride):
+                    return b.binary("add", addresses[value], b.constant(panel * stride)) if panel else addresses[value]
+
+                state, w = b.op("virtual_dma_load_fp8", [state, address(weight, 1024), b.constant(1024)],
+                                [STATE, "i32", "i32"], [STATE, FP8])
+                wt, acc = "!atlas.virtual_mxu_weight<1>", "!atlas.virtual_mxu_acc<1>"
+                state, handle = b.op("virtual_mxu_load_weight", [state, w], [STATE, FP8], [STATE, wt], "unit = 1 : i32")
+                state, partial = b.op("virtual_mxu_reset", [state, values[x], handle], [STATE, FP8, wt], [STATE, acc])
+                state, result = b.op("virtual_mxu_readout_bf16", [state, partial], [STATE, acc], [STATE, BF16])
+                state, scale = _broadcast(b, state, f"scale{k}_{panel}", (raw, scratch), address(sw, 128), values[sx])
+                scaled = b.combine("mul", result, scale)
+                state, offset = _broadcast(b, state, f"bias{k}_{panel}", (raw, scratch), address(bias, 64))
+                outputs.append(b.combine("add", scaled, offset))
+            values[op.results[0]] = outputs
         elif mapping == RELU:
-            values[op.results[0]] = b.op("virtual_vpu_unary", [values[op.operands[0]]], [BF16], [BF16], 'kind = "relu"')
+            value, = values[op.operands[0]]
+            values[op.results[0]] = b.op("virtual_vpu_unary", [value], [BF16], [BF16], 'kind = "relu"')
         else:
             raise ValueError("unsupported chain member")
-    output = dict(address=cursor, bytes=2048)
-    state = b.op("virtual_dma_store_bf16", [state, values[end.operands[0]], b.constant(cursor), b.constant(2048)],
-                 [STATE, BF16, "i32", "i32"], [STATE])
+    result = values[end.operands[0]]
+    panels = result if isinstance(result, list) else [result]
+    output = dict(address=cursor, bytes=2048 * len(panels))
+    for index, value in enumerate(panels):
+        state = b.op("virtual_dma_store_bf16", [state, value, b.constant(cursor + index * 2048), b.constant(2048)],
+                     [STATE, BF16, "i32", "i32"], [STATE])
     b.emit(f"return {state} : {STATE}")
     attrs = (f"atlas.input_dram_base = {base} : i64, atlas.output_dram_base = {cursor} : i64, "
-             "atlas.output_dram_bytes = 2048 : i64")
+             f"atlas.output_dram_bytes = {output['bytes']} : i64")
     source = f"module {{\n  func.func @forward() -> {STATE} attributes {{{attrs}}} {{\n" + "\n".join(b.lines) + "\n  }\n}\n"
     return source, (ports, [output])
 
@@ -267,14 +281,14 @@ def phase(tiles, adapter, dispatch, entry):
     for key, tile in zip(keys, list(dispatch.regions[0].block.ops)[:-1], strict=True):
         site = _site(adapter.nodes[key])
         mapping = tile.attributes["mapping"].data
-        if mapping in ROWS:
+        if ir.op_name(tile) == ROW:
             row = adapter.staged[adapter.nodes[key]][0]
             record = dict(family=row.name, source_sites=[site], reduction_interface=adapter.reductions[adapter.nodes[key]])
         elif mapping == FEATURE:
             row, _ = vpu_match(adapter.nodes[key])
             record = dict(family=row.name, source_sites=[site], source_operand_maps=vpu_operand_maps(row, adapter.nodes[key]))
         else:
-            name = {PACK: "quantize_act", RELU: "relu", LINEAR: "qlinear"}[mapping]
+            name = "qlinear" if mapping in PRODUCTS.values() else {PACK: "quantize_act", RELU: "relu"}[mapping]
             record = dict(family=name, source_sites=[site])
         if mapping == PACK:
             record["reference_sites"] = [adapter.quantizer_reference_sites[site]]
@@ -290,9 +304,12 @@ def phase(tiles, adapter, dispatch, entry):
     source, ports = virtual_program(dispatch, selection.geometry.input_base)
 
     def build(work):
-        count = sum(row["family"] == "qlinear" for row in records)
-        products = {op: count for op in ("VFP8PACK", "VMATPUSH_W_MXU1", "VMATMUL_MXU1", "VMATPOP_BF16_MXU1",
-                                         "VMUL_BF16", "VADD_BF16", "VRELU")}
+        count = sum(adapter.nodes[key].results[0].type.get_shape()[1] // 32 for key, row in zip(keys, records, strict=True)
+                    if row["family"] == "qlinear")
+        products = {op: count for op in ("VMATPUSH_W_MXU1", "VMATMUL_MXU1", "VMATPOP_BF16_MXU1",
+                                         "VMUL_BF16", "VADD_BF16")}
+        products["VFP8PACK"] = sum(row["family"] == "quantize_act" for row in records)
+        products["VRELU"] = sum(row["family"] == "relu" for row in records)
         image, _, _ = compile_virtual(source, selection.design, selection.geometry, selection.binaries, work,
                                       mapping=selection.mapping, products=products)
         return image, ports, True, None, work
@@ -301,6 +318,7 @@ def phase(tiles, adapter, dispatch, entry):
     writes = [f"  if (ctx->io.write(ctx->io.context, {p['address']}u, inputs[{i}], {p['bytes']}u)) return -2;"
               for i, p in enumerate(inputs)]
     result, = outputs
+    columns = result["bytes"] // 64
     host = f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
@@ -309,11 +327,13 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
-  if (ctx->io.read(ctx->io.context, {result['address']}u, (uint8_t *)ctx->result, {result['bytes']}u)) return -2;
   uint16_t *out = outputs[0];
-  for (size_t i = 0; i < 32; ++i)
-    for (size_t j = 0; j < 32; ++j)
-      out[i * 32 + j] = ctx->result[j / 16 * 512 + i * 16 + j % 16];
+  for (size_t c = 0; c < {columns}; c += 32) {{
+    if (ctx->io.read(ctx->io.context, {result['address']}u + c * 64, (uint8_t *)ctx->result, 2048u)) return -2;
+    for (size_t i = 0; i < 32; ++i)
+      for (size_t j = 0; j < 32; ++j)
+        out[i * {columns} + c + j] = ctx->result[j / 16 * 512 + i * 16 + j % 16];
+  }}
   return 0;
 }}
 """
