@@ -1001,7 +1001,8 @@ def test_ddr_publication_replans_column_streams(tmp_path, monkeypatch, columns, 
         adapter.constants["table"] = np.arange(128, dtype=np.int32).reshape(table_shape)
         adapter.returns += ("gathered",)
         adapter.nodes["gather"] = gather
-        adapter.gathers = {gather: ((table,), None, plan)}
+        adapter.intrinsics["gather"] = ("static_gather",)
+        adapter.gathers = {gather: ((table,), "static_gather", plan)}
         adapter.gather_sites = {"gather": {"mapping": mapping}}
         mixed.graph.steps.append(SimpleNamespace(target="device", inputs=("table",), outputs=("gathered",), release=()))
         mixed.manifest["regions"].append({"operations": ["gather"]})

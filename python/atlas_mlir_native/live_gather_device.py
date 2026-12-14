@@ -118,7 +118,7 @@ def live_gather_phase(tiles, plan, entry, *, parameter=None):
                 table = base
             elif table % 32 or table < status + 32:
                 raise ValueError("live gather parameter must be aligned and outside staging")
-            ports = ([dict(address=table, bytes=plan.table_bytes), dict(address=indices, bytes=count * 8)],
+            ports = ([dict(address=indices, bytes=count * 8), dict(address=table, bytes=plan.table_bytes)],
                      (dict(address=result, bytes=count * plan.row_bytes), dict(address=status, bytes=32)))
             virtual = virtual_gather(plan, table, indices, result, status, count)
             image, _, _ = compile_virtual(virtual, selection.design, selection.geometry, selection.binaries, work)
@@ -156,17 +156,17 @@ def live_gather_phase(tiles, plan, entry, *, parameter=None):
     preflight = f"""
   for (size_t i = 0; i < {plan.count}u; ++i) {{
     int64_t index;
-    memcpy(&index, (const uint8_t *)inputs[1] + i * sizeof index, sizeof index);
+    memcpy(&index, (const uint8_t *)inputs[0] + i * sizeof index, sizeof index);
     if (index < {lower} || index >= {plan.extent}) return -1;
   }}""" if parameter is None or len(launches) > 1 else ""
-    stage = (f"\n  if (ctx->io.write(ctx->io.context, {base}u, inputs[0], {plan.table_bytes}u)) return -2;"
+    stage = (f"\n  if (ctx->io.write(ctx->io.context, {base}u, inputs[1], {plan.table_bytes}u)) return -2;"
              if parameter is None else "")
     source = f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   uint32_t status_word;
   int status;{preflight}{stage}
-  if (ctx->io.write(ctx->io.context, {index_base}u, inputs[1], {plan.count * 8}u)) return -2;
+  if (ctx->io.write(ctx->io.context, {index_base}u, inputs[0], {plan.count * 8}u)) return -2;
   {''.join(commands)}
   return ctx->io.read(ctx->io.context, {result_base}u, outputs[0], {result_bytes}u) ? -2 : 0;
 }}

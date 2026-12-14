@@ -923,10 +923,19 @@ class AuthoredSource(TypedSource):
         fusion = plan["placement"]["automatic"].get("fusion", {})
         indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion)
         self.cover_search = placement.search
-        for _, region, _ in placement.regions:
+        selected = set(placement.search["selected"])
+        for unit, region, sites in placement.regions:
             op = ops[region["ops"][-1]]
             if region["mapping"] == "live_gather":
-                self.gathers[op] = gathers[op]
+                operands, _, plan = gathers[op]
+                rows = [row for row in placement.search["alternatives"]
+                        if row["id"] in selected and row["unit"] == unit and row["sites"] == sites
+                        and row["ops"] == region["ops"] and row["signature"]["mapping"] == region["mapping"]]
+                inputs = [f"arg:{v.index}" if isinstance(v, BlockArgument) else f"op:{positions[v.owner]}:{v.index}"
+                          for v in operands]
+                if len(rows) != 1 or rows[0]["inputs"] != inputs:
+                    raise ValueError(f"selected live gather inputs differ from the source at {_site(op)}")
+                self.gathers[op] = operands, region["mapping"], plan
                 continue
             params = region["parameters"]
             claim = params["window"]
@@ -1198,8 +1207,9 @@ class AuthoredSource(TypedSource):
         if (claim := self.gather_sites.get(_site(op))) is not None:
             match = match_gather(op, claim, self.source_results, self.constants)
             if match is not None and self.image_selection.allows(gather_phase, match[2], "proof", operation=op):
-                self.gathers[op] = match
-                return (match[1],)
+                operands, empty, plan = match
+                self.gathers[op] = operands, "static_gather", plan
+                return (empty,)
         site = _site(op)
         binding = self.dense_alias_sites.get(site)
         if (binding is not None and (_at(op, "prov.aten") == binding["target"]
@@ -1272,6 +1282,8 @@ class AuthoredSource(TypedSource):
                     inputs=self._fp32_cast_inputs.get(op), literal=self._fp32_literals.get(op))
 
     def implementation(self, op, decls):
+        if op in self.gathers:
+            return self.gathers[op][1]
         if op in self.dense_aliases:
             return dense_alias.IMPLEMENTATION
         if op in self.layouts:

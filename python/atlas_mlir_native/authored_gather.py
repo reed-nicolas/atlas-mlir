@@ -121,7 +121,7 @@ def match_gather(op, claim, source_results, constants, *, live=False):
     if (not op.outputs[0].has_one_use() or not isinstance(empty, EmptyOp)
             or not _matches_computation((empty, op), expected.ops, given, args)):
         return None
-    return (given if live else (source,)), empty, plan
+    return (*indices, source) if live else (source,), empty, plan
 
 
 def gather_phase(tiles, plan, entry, *, parameter=None):

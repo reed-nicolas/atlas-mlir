@@ -24,7 +24,7 @@ def test_live_gather_reads_i64_and_refuses_invalid_words(tmp_path, target, shape
     _, [image_id], traffic = live_gather_phase(tiles, plan, "gather", parameter="weights")
     address = selection.geometry.input_base + 2 * plan.table_bytes + 65536
     tiles.bind_parameters(address, {"weights": 0})
-    index, image, ([table, index_port], (output, status)), _, _ = next(iter(tiles.values()))
+    index, image, ([index_port, table], (output, status)), _, _ = next(iter(tiles.values()))
     assert index == image_id and table["address"] == address
     table_data = (np.random.default_rng(42).integers(0, 256, plan.table_bytes, dtype=np.uint8)
                   .view(storage).reshape(shape))
@@ -91,7 +91,7 @@ def test_unequal_slices_check_all_indices_before_staging(tmp_path, monkeypatch, 
     source, launches, _ = live_gather_phase(tiles, plan, "gather")
     assert len(launches) == len(expected) and max(tiles.bounds.values()) <= limit
     _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
-    assert [inputs[1]["bytes"] // 8 for inputs, _ in ports] == expected
+    assert [inputs[0]["bytes"] // 8 for inputs, _ in ports] == expected
     plans = {
         sha256(image).hexdigest(): dict(
             input_addresses=[port["address"] for port in inputs],
@@ -128,7 +128,7 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
                                        memory_base=base, memory_bytes=memory_bytes, image_plans=plans,
                                        dma_memory="dram", trace_payloads=False)
     run.argtypes = [*map(type, runtime.callbacks), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
-    inputs = (ct.c_void_p * 2)(table.ctypes.data, indices.ctypes.data)
+    inputs = (ct.c_void_p * 2)(indices.ctypes.data, table.ctypes.data)
     outputs = (ct.c_void_p * 1)(output.ctypes.data)
     assert run(*runtime.callbacks, inputs, outputs) == -1
     assert not runtime.transfers and runtime.starts == 0 and not runtime.errors
@@ -165,7 +165,7 @@ def test_late_proof_refusal_retries_without_publishing_partial_images(monkeypatc
         base = selection.geometry.input_base + 4096
         tiles.bind_parameters(base, {"weights": offset})
         for key, (_, _, (inputs, _), _, _) in tiles.items():
-            assert inputs[0] == {"address": base + offset, "bytes": plan.table_bytes}
+            assert inputs[1] == {"address": base + offset, "bytes": plan.table_bytes}
             assert tiles.bounds[key] == selection.bounds[(*key[:-1], base + offset)]
     for invalid in (base + 1, selection.geometry.input_base):
         with pytest.raises(ValueError, match="aligned and outside staging"):
@@ -186,6 +186,7 @@ def test_merlin_selects_only_authenticated_live_windows(tmp_path, monkeypatch):
     import torch
     from m2m.api import _convert_exported_program
     from m2m.ir.text import module_to_text
+    from merlin.compiler.placement import automatic
     from atlas_mlir_native.authored_gather import gather_sites
     from atlas_mlir_native.mixed_authored import AuthoredSource
 
@@ -216,11 +217,28 @@ def test_merlin_selects_only_authenticated_live_windows(tmp_path, monkeypatch):
 
     placed = place()
     command, = placed.commands
-    assert command["target"] == "device" and command["reads"] == ["arg0", "arg2"]
+    assert command["target"] == "device" and command["reads"] == ["arg2", "arg0"]
     search = placed.cover_search
     choice, = search["selected"]
     row, = (r for r in search["alternatives"] if r["id"] == choice)
-    assert set(row["inputs"]) == {"arg:0", "arg:2"} and len(row["ops"]) == 2
+    assert row["inputs"] == ["arg:2", "arg:0"] and len(row["ops"]) == 2
+    assert row["signature"]["mapping"] == command["op"] == "live_gather"
+    assert placed.intrinsics[command["key"]][0] == command["op"]
+
+    apply_patterns = automatic.apply_patterns
+
+    def swap_inputs(*args):
+        indexed, placement = apply_patterns(*args)
+        selected, = placement.search["selected"]
+        alternative, = (r for r in placement.search["alternatives"] if r["id"] == selected)
+        alternative["inputs"].reverse()
+        return indexed, placement
+
+    with monkeypatch.context() as patch:
+        patch.setattr(automatic, "apply_patterns", swap_inputs)
+        with pytest.raises(ValueError, match="selected.*gather.*inputs"):
+            place()
+
     assert not place(False).gathers
     claim["source"] = "b_other"
     assert not place().gathers
