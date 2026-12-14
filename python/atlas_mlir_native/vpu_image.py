@@ -122,7 +122,9 @@ class TileReduction:
 
 
 class _StagedProgram:
-    def __init__(self, row, tiles, width):
+    def __init__(self, row, tiles, width, *, stream=None, keep=None):
+        self.keep = keep
+        self.tiles = tiles
         self.lines = []
         self.serial = 0
         if type(width) is not int or width < 1:
@@ -134,14 +136,44 @@ class _StagedProgram:
         self.inputs = row.inputs
         self.masks = {}
         self.constants = {}
-        self.tensor_ports = len(self.inputs) * tiles
+        self.names = self.inputs * tiles
+        if stream is not None:
+            if self.inputs not in (("x",), ("x", "w")):
+                raise ValueError("a streamed row accepts one tensor and an optional feature vector")
+            self.names = ("x",) * tiles + self.inputs[1:] * self.parts
+        self.tensor_ports = len(self.names)
         self.state = self.value(f'"atlas.virtual_start"() : () -> {STATE}')
         if self.width > LANES:
             self.slot = self.value(f'"atlas.virtual_slot"() {{kind = "raw", words = {REG_WORDS} : i32, '
                                    f'slot_word = -1 : i32, purpose = "scratch"}} : () -> {SLOT}')
         params = reduction_params(row, width)
-        for start in range(0, tiles, self.parts):
-            self.group(row, start, params)
+        self.stream = stream
+        if stream is None:
+            for start in range(0, tiles, self.parts):
+                self.group(row, start, params)
+        else:
+            from .float_virtual import Builder
+
+            self.builder = b = Builder(self.lines)
+            b.state = self.state
+            masks = _StagedProgram(row, self.parts, width).masks
+            shared = self.tensor_ports + len(masks)
+            for index in range(tiles, shared):
+                slot = f"shared{index}"
+                b.slot(slot)
+                b.save(slot, b.dma_load(b.constant(stream.input_base + index * 2048), 2048))
+
+            def body(_, pointers):
+                self.input_pointer, self.output_pointer = pointers
+                self.state = b.state
+                self.group(row, 0, params)
+                b.state = self.state
+                return [b.binary("add", pointers[0], b.constant(self.parts * 2048)),
+                        b.binary("add", pointers[1], b.constant(self.parts * 2048))]
+            b.loop("groups", tiles // self.parts,
+                   [b.constant(stream.input_base),
+                    b.constant(stream.input_base + shared * 2048)], body)
+            self.state = b.state
         self.lines.append(f"return {self.state} : {STATE}")
 
     def value(self, expression):
@@ -151,6 +183,15 @@ class _StagedProgram:
         return name
 
     def read(self, index):
+        if self.stream is not None:
+            b = self.builder
+            b.state = self.state
+            if index >= self.tiles:
+                value = b.restore(f"shared{index}")
+            else:
+                value = b.dma_load(b.binary("add", self.input_pointer, b.constant(index * 2048)), 2048)
+            self.state = b.state
+            return value
         state, value = f"%s{self.serial}", f"%v{self.serial}"
         self.serial += 1
         self.lines.append(f'{state}, {value} = "atlas.virtual_input_bf16"({self.state}) '
@@ -221,7 +262,12 @@ class _StagedProgram:
         return partials[0]
 
     def group(self, row, base, params):
-        values = {name: [self.read(index * len(self.inputs) + operand) for index in range(base, base + self.parts)]
+        def port(index, operand):
+            if self.stream is not None:
+                return operand * self.tiles + index
+            return index * len(self.inputs) + operand
+
+        values = {name: [self.read(port(i, operand)) for i in range(base, base + self.parts)]
                   for operand, name in enumerate(self.inputs)}
         full_width = set(values)
         values.update({name: [self.constant(bits)] for name, bits in params.items()})
@@ -237,10 +283,21 @@ class _StagedProgram:
             size = max(map(len, args))
             values[result] = [self.value(_pointwise(kind, arguments))
                               for arguments in zip(*(arg * size if len(arg) == 1 else arg for arg in args), strict=True)]
-        result = values[row.sequence[-1][0]]
+        if self.keep is not None:
+            self.store(values[self.keep], 0)
+            base += self.tiles
+        self.store(values[row.sequence[-1][0]], base)
+
+    def store(self, result, base):
         if len(result) == 1:
             result = result * self.parts
         for index, value in enumerate(result, base):
+            if self.stream is not None:
+                b = self.builder
+                b.state = self.state
+                b.dma_store(b.binary("add", self.output_pointer, b.constant(index * 2048)), value, 2048)
+                self.state = b.state
+                continue
             nxt = f"%sout{index}"
             self.lines.append(f'{nxt} = "atlas.virtual_output_bf16"({self.state}, {value}) '
                               f'{{index = {index} : i32}} : ({STATE}, {BF16}) -> {STATE}')
@@ -335,29 +392,32 @@ def staged_tile_limit(row, width, geometry):
     return slots // parts * parts
 
 
-def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_width):
+def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_width, stream=False, keep=None):
     """Compile a staged reduction of pre-grouped BF16 inputs."""
     if row.plan != "staged_row":
         raise ValueError("staged compilation requires a staged_row sequence")
-    if not 1 <= tiles <= geometry.output_slots:
+    if tiles < 1 or (not stream and (tiles > geometry.output_slots or keep is not None)):
         raise ValueError(f"{tiles} tiles do not fit one VPU launch's TileABI windows")
-    staged = _StagedProgram(row, tiles, group_width)
+    staged = _StagedProgram(row, tiles, group_width, stream=geometry if stream else None, keep=keep)
     port = dict(dtype="bf16", layout="bf16_column_halves", bytes=geometry.result_bytes)
-    names = staged.inputs * tiles
     inputs = [dict(index=i, address=geometry.input_base + i * geometry.result_bytes, operand=name, **port)
-              for i, name in enumerate(names)]
+              for i, name in enumerate(staged.names)]
     for mask in staged.masks:
         index = len(inputs)
         inputs.append(dict(index=index, address=geometry.input_base + index * geometry.result_bytes,
                            bf16_row_major=mask.hex(), **port))
     base = geometry.input_base + len(inputs) * geometry.result_bytes
-    outputs = [dict(index=i, address=base + i * geometry.result_bytes, **port) for i in range(tiles)]
+    count = tiles * (2 if keep is not None else 1)
+    outputs = [dict(index=i, address=base + i * geometry.result_bytes, **port) for i in range(count)]
     source = _module(staged.lines, inputs[0]["address"], base)
-    return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out)
+    if stream:
+        size = count * geometry.result_bytes
+        source = source.replace("attributes {", f"attributes {{atlas.output_dram_bytes = {size} : i64, ", 1)
+    return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, stream=stream)
 
 
-def _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out):
-    if len(inputs) > geometry.input_slots:
+def _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, *, stream=False):
+    if not stream and len(inputs) > geometry.input_slots:
         raise ValueError(f"{len(inputs)} input tiles do not fit one VPU launch's TileABI windows")
     out = Path(out)
     image, words, counts = compile_virtual(source, design, geometry, binaries, out)

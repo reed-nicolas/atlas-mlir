@@ -117,7 +117,7 @@ class AuthoredStages:
     def build(self, arguments):
         from atlas_mlir_native.authored_application import publish_application
         from atlas_mlir_native.mixed import compile_mixed
-        from atlas_mlir_native.mixed_authored import _site
+        from atlas_mlir_native.mixed_authored import _site, vpu_match, vpu_operand_maps
         from .deploy import board_settings
         from .deployment_pmu import deploy_memory
 
@@ -135,9 +135,18 @@ class AuthoredStages:
             for key in keys:
                 op = adapter.nodes[key]
                 site = _site(op)
-                name = {'atlas.quantize_act': 'quantize_act', 'atlas.qlinear': 'qlinear', 'linalg.generic': 'relu'}[op.name]
-                record = dict(family=name, source_sites=[site])
-                if name == 'quantize_act':
+                if op in adapter.reductions:
+                    record = dict(family=adapter.staged[op][0].name, source_sites=[site],
+                                  reduction_interface=adapter.reductions[op])
+                elif op.name == 'linalg.generic':
+                    row, _ = vpu_match(op)
+                    record = dict(family=row.name, source_sites=[site])
+                    if row.name == 'mul':
+                        record['source_operand_maps'] = [list(m) for m in vpu_operand_maps(row, op)]
+                else:
+                    name = {'atlas.quantize_act': 'quantize_act', 'atlas.qlinear': 'qlinear'}[op.name]
+                    record = dict(family=name, source_sites=[site])
+                if record['family'] == 'quantize_act':
                     record['reference_sites'] = [adapter.quantizer_reference_sites[site]]
                 records.append(record)
             self.chains[keys] = records
@@ -232,7 +241,7 @@ class AuthoredStages:
             selected['device_repeat_reshape_permutations'] = {site: fold['site'] for site, fold in folds.items()}
         if sites or repeated_permutations:
             selected['device_source_sites'] = sites | dict.fromkeys(repeated_permutations, 'permute')
-        maps = {site: call['source_operand_maps'] for call in deployment['calls'] if 'source_operand_maps' in call
+        maps = {site: call['source_operand_maps'] for call in calls if 'source_operand_maps' in call
                 for site in call.get('source_sites', ())}
         if maps:
             selected['device_source_operand_maps'] = maps

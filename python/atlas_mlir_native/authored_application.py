@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import subprocess
+import textwrap
 from math import prod
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1109,15 +1110,15 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     return source, [index] * launches, launches * sum(port["bytes"] for port in (*inputs, *outputs))
 
 
-def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype, *, finite=False):
+def _staged_source(index, entry, ports, rows, width, stride, operands, output_dtype, *, finite=False, results=1, shared_weight=False):
     check = "if ((bits & 0x7f80u) == 0x7f80u) return -2;" if finite else ""
     inputs, outputs = ports
     parts = -(-width // vpu_image.TILE)
     tile_rows = vpu_image.LANES if width <= vpu_image.LANES else 1
     tile_width = vpu_image.TILE // tile_rows
-    count = len(outputs)
+    count = len(outputs) // results
     mask_writes = []
-    for mask in inputs[count * len(operands):]:
+    for mask in inputs[count + parts if shared_weight else count * len(operands):]:
         physical = np.frombuffer(bytes.fromhex(mask["bf16_row_major"]), "<u2").reshape(32, 2, 16)
         words = ", ".join(f"0x{word:04x}" for word in physical.transpose(1, 0, 2).flat)
         name = f"mask_{mask['index']}"
@@ -1135,7 +1136,8 @@ def _staged_source(index, entry, ports, rows, width, stride, operands, output_dt
           bits = (uint16_t)((raw + 0x7fffu + ((raw >> 16) & 1u)) >> 16);"""
         offset = (f"          size_t offset = ((r / {stride}u) * {width}u + c) * {stride}u + r % {stride}u;\n"
                   if name == "x" else "")
-        position_base = inputs[position]["address"]
+        position_base = inputs[position * count if shared_weight else position]["address"]
+        step = 1 if shared_weight else len(operands)
         row_coordinate = f"        size_t r = row_base + i / {tile_width}u;\n" if name == "x" else ""
         writes.append(f"""      for (size_t i = 0; i < 1024u; ++i) {{
         size_t c = col_base + i % {tile_width}u;
@@ -1146,8 +1148,10 @@ def _staged_source(index, entry, ports, rows, width, stride, operands, output_dt
         }}
         tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u] = bits;
       }}
-      if (ctx->io.write(ctx->io.context, {position_base}u + t * {len(operands)}u * sizeof tile,
+      if (ctx->io.write(ctx->io.context, {position_base}u + t * {step}u * sizeof tile,
                         (const uint8_t *)tile, sizeof tile)) return -2;""")
+        if shared_weight and position:
+            writes[-1] = f"      if (t < {parts}u) {{\n" + textwrap.indent(writes[-1], "  ") + "\n      }"
     store = "bits" if output_dtype == "bf16" else "(uint32_t)bits << 16"
     coordinates = f"""      size_t row_base = base + (t / {parts}u) * {tile_rows}u;
       size_t col_base = (t % {parts}u) * 1024u;"""
@@ -1155,7 +1159,6 @@ def _staged_source(index, entry, ports, rows, width, stride, operands, output_dt
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
 {chr(10).join(pointers)}
-  uint{16 if output_dtype == "bf16" else 32}_t *result = outputs[0];
   uint16_t tile[1024];
 {chr(10).join(mask_writes)}
   for (size_t base = 0; base < {rows}u; base += {count // parts * tile_rows}u) {{
@@ -1164,20 +1167,23 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 {chr(10).join(writes)}
     }}
     int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
-    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + count}u);
+    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
     if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
     if (status) return status;
-    for (size_t t = 0; t < {count}u; ++t) {{
-{coordinates}
-      if (ctx->io.read(ctx->io.context, {outputs[0]['address']}u + t * sizeof tile,
-                       (uint8_t *)tile, sizeof tile)) return -2;
-      for (size_t i = 0; i < 1024u; ++i) {{
-        size_t r = row_base + i / {tile_width}u, c = col_base + i % {tile_width}u;
-        if (r < {rows}u && c < {width}u) {{
-          size_t offset = ((r / {stride}u) * {width}u + c) * {stride}u + r % {stride}u;
-          uint16_t bits = tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u];
-          {check}
-          result[offset] = {store};
+    for (size_t slot = 0; slot < {results}u; ++slot) {{
+      uint{16 if output_dtype == "bf16" else 32}_t *result = outputs[slot];
+      for (size_t t = 0; t < {count}u; ++t) {{
+{textwrap.indent(coordinates, "  ")}
+        if (ctx->io.read(ctx->io.context, {outputs[0]['address']}u + (slot * {count}u + t) * sizeof tile,
+                         (uint8_t *)tile, sizeof tile)) return -2;
+        for (size_t i = 0; i < 1024u; ++i) {{
+          size_t r = row_base + i / {tile_width}u, c = col_base + i % {tile_width}u;
+          if (r < {rows}u && c < {width}u) {{
+            size_t offset = ((r / {stride}u) * {width}u + c) * {stride}u + r % {stride}u;
+            uint16_t bits = tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u];
+            {check}
+            result[offset] = {store};
+          }}
         }}
       }}
     }}
@@ -1203,11 +1209,26 @@ def _staged_phase(tiles, match, op, entry, *, image_dir=None):
     launches = -(-groups // limit)
     count = -(-groups // launches) * parts
     key = row, width, count
+
     def build(work):
         work = image_dir or work
         image, ports = vpu_image.compile_staged_image(
-            row, count, selection.design, geometry, selection.binaries, work, group_width=width)
+            row, count, selection.design, geometry, selection.binaries, work, group_width=width, stream=stream)
         return image, ports, True, None, work
+
+    stream = False
+    if image_dir is None and not selection.onchip and row.name in ("rms_norm", "softmax"):
+        splits = 1
+        while splits < launches:
+            count = -(-groups // splits) * parts
+            stream = True
+            candidate = row, width, count, "stream"
+            if tiles.admits(candidate, build):
+                key, launches = candidate, -(-groups // (count // parts))
+                break
+            splits *= 2
+        else:
+            count, stream = key[2], False
 
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
@@ -1676,11 +1697,20 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         if dispatch := getattr(adapter, "chains", {}).get(tuple(region["operations"])):
             from .connected import phase
 
-            expected_inputs = list(dict.fromkeys(
-                value for op in ops for value in (op.inputs if isinstance(op, GenericOp) else op.operands)
-                if value.owner not in ops
-            ))
-            if (step.target != "device" or reads != expected_inputs or writes != list(ops[-1].results)
+            def operands(op):
+                if op in adapter.reductions:
+                    return adapter.staged[op][2]
+                return op.inputs if isinstance(op, GenericOp) else op.operands
+
+            expected_inputs = list(dict.fromkeys(v for op in ops for v in operands(op) if v.owner not in ops))
+            block = dispatch.regions[0].block
+            *body, end = block.ops
+            values = dict(zip(block.args, expected_inputs, strict=True))
+            for op, tile in zip(ops, body, strict=True):
+                if [values[v] for v in tile.operands] != list(operands(op)):
+                    raise ValueError("chain member operands differ from the source")
+                values.update(zip(tile.results, op.results, strict=True))
+            if (step.target != "device" or reads != expected_inputs or writes != [values[v] for v in end.operands]
                     or [v.type for v in reads] != [v.type for v in dispatch.operands]):
                 raise ValueError("chain differs from its placed dispatch")
             source, launches, details = phase(tiles, adapter, dispatch, entry)

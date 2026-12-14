@@ -140,3 +140,113 @@ def test_independent_reference_requires_private_last_axis_and_policy():
     _bind_reductions(nodes, placements, "chip_bf16")
     assert [n["id"] for n in nodes] == ["x", "y"]
     assert nodes[1]["args"] == [x, -1] and nodes[1]["chip_score_entry"]
+
+
+def test_selected_row_stream_and_observed_intermediate(tmp_path):
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.reduction_mapping import row_chain
+    from merlin.compiler.interface.tiles import reduction_op, tile_op
+
+    design = deployment_design(None)
+    shape = (1, 50, 720)
+    x, w = Block(arg_types=[TensorType(bf16, shape), TensorType(bf16, shape[-1:])]).args
+    norm = reduction_op(design, "rms_norm", x, source=False)
+    mul = tile_op(design, "feature_mul", [w, norm.results[0]])
+    selection = ImageSelection(design, bin_dir())
+    for keep in (False, True):
+        _, launches, dma = row_chain(selection.candidates, norm, mul, keep, "phase")
+        index, = launches
+        _, _, (inputs, outputs), _, _ = list(selection.candidates.values())[index]
+        assert len(outputs) == 50 * (1 + keep)
+        assert sum(p.get("operand") == "w" for p in inputs) == 1
+        assert dma == 2048 * (len(inputs) + len(outputs))
+
+
+def test_captured_feature_chain(tmp_path):
+    import torch
+    from types import SimpleNamespace
+    from m2m import convert
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_capture import _reduction_candidates
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.connected import schedule
+    from atlas_mlir_native.mixed_authored import staged_match
+    from atlas_mlir_native.model_import import decompositions
+    from atlas_mlir_native.reduction_mapping import bind, select
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.frontend.prepare import FrontendProgram
+
+    class Model(torch.nn.Module):
+        def forward(self, x, weight):
+            wide = x.float()
+            norm = wide * torch.rsqrt(wide.pow(2).mean([-1], True) + 1e-5)
+            return weight * norm.bfloat16()
+
+    design = deployment_design(None)
+    inputs = (torch.ones(1, 5, 64).bfloat16(), torch.ones(64).bfloat16())
+    saved = torch.export.export(Model(), inputs)
+    literals = _reduction_candidates(saved)
+    sites = {name: "rms_norm" for name in literals}
+    module = convert(saved, inputs, decompositions=decompositions("chip_bf16")).module
+    block = ir.entry_function(module).body.block
+    ops = list(block.ops)
+    norm, = [op for op in ops if staged_match(op, "chip_bf16", literals, sites)]
+    mul = block.last_op.prev_op
+    match = staged_match(norm, "chip_bf16", literals, sites)
+    key, = sites
+    item = literals[key]
+    item["binding"] = bind(design, "rms_norm", match[2][0].type, item["cover"])
+    match, text = select(design, item["binding"], match, norm, item["cover"])
+    nodes = {"normalize": norm, "scale": mul}
+    adapter = SimpleNamespace(block=block, nodes=nodes, staged={norm: match}, reductions={norm: text},
+                              norm_literals=literals, dialects=(), image_selection=ImageSelection(design, bin_dir()),
+                              intrinsics={k: (None, ops.index(v), v) for k, v in nodes.items()},
+                              prepared=FrontendProgram.from_prepared_ir("forward", ir.print_generic(module)))
+    commands = [dict(key=k, target="device", reads=[]) for k in nodes]
+    result, info = schedule(adapter, commands, {})
+    assert [c.get("dispatch") for c in result] == ["normalize", "normalize"]
+    assert len(info["dispatch_search"]["selected"]) == 1
+    assert len(adapter.chains) == 1
+
+
+def test_standalone_row_shares_body_across_groups():
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _staged_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.reduction_mapping import implementation
+    from merlin.compiler.interface.tiles import reduction_op
+
+    design = deployment_design(None)
+    x, = Block(arg_types=[TensorType(f32, (1, 32, 64, 64))]).args
+    row = implementation(design, "softmax_rne", x)
+    op = reduction_op(design, "softmax_rne", x, source=False)
+    selection = ImageSelection(design, bin_dir())
+    match = row, [op], [x], 64, 1
+    _, launches, dma = _staged_phase(selection.candidates, match, op, "phase")
+    index, = launches
+    _, image, (inputs, outputs), _, _ = list(selection.candidates.values())[index]
+    assert len(outputs) == 2048 and len(image) < 32768 * 4
+    assert dma == 2048 * (len(inputs) + len(outputs))
+    placed = selection.publication(design, bin_dir(), onchip=False, target_memory=None)
+    assert _staged_phase(placed, match, op, "phase")[1:] == (launches, dma)
+
+
+def test_large_row_splits_only_after_failed_proof():
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _staged_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.reduction_mapping import implementation
+    from merlin.compiler.interface.tiles import reduction_op
+
+    design = deployment_design(None)
+    x, = Block(arg_types=[TensorType(bf16, (1, 12, 1024, 1024))]).args
+    row = implementation(design, "softmax", x)
+    op = reduction_op(design, "softmax", x, source=False)
+    selection = ImageSelection(design, bin_dir())
+    _, launches, dma = _staged_phase(selection.candidates, (row, [op], [x], 1024, 1), op, "phase")
+    assert "instruction budget" in selection._refusals[row, 1024, 12288, "stream"]
+    assert launches == [0, 0]
+    (_, _, (inputs, outputs), _, _), = selection.candidates.values()
+    assert len(outputs) == 6144
+    assert dma == 2 * 2048 * (len(inputs) + len(outputs))
