@@ -38,10 +38,9 @@ Atlas runs 34 ops in 51 launches. They are 8 activation quantizers, the 4 projec
 
 ## Frozen Linear through Merlin and TorchAO
 
-The optional Linear example starts with fresh BF16 weights. Install TorchAO in the capture environment and use the same Merlin spec for export and deployment.
+The optional Linear example starts with fresh BF16 weights. atlascc's setup installs TorchAO 0.17.0. Use the same Merlin spec for export and deployment.
 
 ```sh
-pip install torchao==0.17.0
 python examples/export_torchao_linear.py "$MERLIN_OOT_DESIGN" out/linear
 atlascc deploy out/linear -o out/linear-deploy
 ```
