@@ -629,6 +629,8 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
 
     resident_tiles = ImageTiles(selection, building=False)
     resident_by_use = {(5, 3): resident_tiles.resident(admitted[5][3][0])[0]}
+    assert resident_tiles.bounds == {key: selection.bounds[key] for key in resident_tiles}
+    assert resident_tiles.bounds[(*admitted[5][3][0], "resident")] > 2
     resident = library("resident", resident_tiles, _linear(geometry, shape, linear, None, True, "phase",
         batched=(count, resident_by_use), packed=True))
 

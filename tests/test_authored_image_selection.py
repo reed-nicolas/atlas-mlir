@@ -1,7 +1,9 @@
 """A refused lowered proof leaves the original authored graph runnable."""
 
+from hashlib import sha256
 import json
 import os
+import subprocess
 
 import pytest
 import torch
@@ -14,7 +16,7 @@ from xdsl.dialects.func import ReturnOp
 
 from atlas_mlir.deploy_session import SessionStages
 from atlas_mlir.toolchain import bin_dir, data_root
-from atlas_mlir_native import authored_application, device_image
+from atlas_mlir_native import authored_application, device_image, limits
 from atlas_mlir_native.authored_application import publish_application
 from atlas_mlir_native.authored_capture import (
     _finite_softmax_sites, _permutation_sites, _repeat_reshape_sites, _staged_source_sites, _vpu_literals,
@@ -239,6 +241,16 @@ def test_onchip_window_preserves_host_pack(tmp_path):
     published = json.loads((out / "deployment.json").read_text())
     assert len(published["provider"]["images"]) == 1
     assert published["window_required_bytes"] + published["window_image_reserve_bytes"] <= published["window"]["bytes"]
+    placed = {row["sha256"] for row in published["provider"]["images"]}
+    key, = (key for key, (image, *_) in selection._images.items() if sha256(image).hexdigest() in placed)
+    bound = selection.bounds[key]
+    assert bound < max(selection.bounds.values())
+    assert published["max_polls"] == limits.host_poll_budget(bound)
+    for invalid in (None, 0, True, limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT + 1):
+        selection.bounds[key] = invalid
+        with pytest.raises(ValueError, match="valid launch bound"):
+            publish_application(MixedProgram(adapter, _describe(adapter), "test"), design, out, clock=1,
+                                binaries=binaries, runtime=data_root() / "runtime", onchip=True)
 
 
 @pytest.mark.parametrize("limit, image_count", [(None, 2), (37, 1)])
@@ -276,6 +288,7 @@ def test_f2_refusal_precedes_placement(tmp_path, monkeypatch, limit, image_count
     assert len(published["provider"]["images"]) == image_count
 
 
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_refused_cast_tail_preserves_host_route(tmp_path, monkeypatch):
     class CastAndRelu(torch.nn.Module):
         def forward(self, x, y):
@@ -365,6 +378,7 @@ def test_standalone_repeat_charges_resident_dispatch(tmp_path, monkeypatch):
         assert bound["instruction_bound"] == 5978
         assert bound["launch_instruction_bound"] == 5980
         assert bound["admitted"] is admitted
+        assert (5980 in selection.bounds.values()) is admitted
 
 
 @pytest.mark.parametrize("family", ["repeat_reshape", "permutation"])
@@ -413,3 +427,139 @@ def test_onchip_layout_overflow_retries_on_host(tmp_path, monkeypatch, family):
     command, = (cmd for cmd in adapter.commands if adapter.nodes[cmd["key"]] is op)
     assert command["target"] == "host"
     assert tuple(adapter.slots[key] for key in command["reads"]) == tuple(op.operands)
+
+
+def test_estimated_host_poll_budget_and_rv64_size(tmp_path):
+    for bound in (1, 13, 14, 999_999, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT,
+                  limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT + 2):
+        polls = limits.host_poll_budget(bound)
+        cycles = limits.POLL_MARGIN * limits.CYCLES_PER_INSTRUCTION * bound
+        assert polls == max(10_000_000, -(-cycles // limits.CYCLES_PER_POLL))
+    assert limits.host_poll_budget(limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT) == 9_856_000_000
+    for bad in (0, -1, 1.0, None, True, limits.HOST_SIZE_MAX // 77 + 1):
+        with pytest.raises(ValueError):
+            limits.host_poll_budget(bad)
+    for polls, compiles in ((limits.host_poll_budget(80_361_999), True), (limits.HOST_SIZE_MAX, True),
+                            (limits.HOST_SIZE_MAX + 1, False)):
+        header, _ = authored_application._driver(dict(outputs=[], provider={}, max_polls=polls,
+            host_map=dict(imem_address=0, csr_address=0, imem_bytes=4)), dict(address=0, bytes=0), [])
+        (tmp_path / "capsule_combined.h").write_text('#include "atlas_host.h"\n')
+        source = tmp_path / "polls.c"
+        (tmp_path / "deployment_adapter.h").write_text(header)
+        source.write_text('#include "deployment_adapter.h"\nsize_t polls(void) { return MERLIN_DEPLOYMENT_MAX_POLLS; }\n')
+        built = subprocess.run(["riscv64-unknown-elf-gcc", "-march=rv64imafd", "-mabi=lp64d", "-std=c11",
+                                "-I", data_root() / "runtime", "-Werror", "-c", source, "-o", tmp_path / "polls.o"],
+                               capture_output=True)
+        assert (built.returncode == 0) is compiles and polls > 0xFFFFFFFF
+
+
+def test_provider_wait_covers_every_checked_placed_bound(tmp_path):
+    from merlin.compiler.semantic.target_binding import NativeCompilationError
+    from atlas_mlir_native.provider_deployment import _max_polls
+
+    def placed(relative, name, bound, cap, admitted=True):
+        (tmp_path / relative).mkdir(exist_ok=True)
+        (tmp_path / relative / name).write_text(json.dumps(dict(instruction_bound=bound, max_instructions=cap,
+                                                                admitted=admitted)))
+        return relative
+
+    cap = limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
+    small = placed("small", "pointwise-instruction-bound.json", 370_000, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+    placed("small", "restoration-instruction-bound.json", 410_000, limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+    resident = placed("resident", "layout-instruction-bound.json", cap, cap)
+    saved = placed("saved", "row-loop-instruction-bound.json", 2 * cap, 2 * cap)
+    assert _max_polls(tmp_path, [[small], []], 0) == limits.host_poll_budget(410_000)
+    assert _max_polls(tmp_path, [[resident], [small, resident]], 2) == limits.host_poll_budget(cap + 2)
+    assert _max_polls(tmp_path, [[small], [saved]], 0) == limits.host_poll_budget(2 * cap)
+    (tmp_path / "unproved").mkdir()
+    placed("above", "float-instruction-bound.json", cap + 1, cap)
+    placed("refused", "quantizer-instruction-bound.json", 5, 10, admitted=False)
+    placed("huge", "instruction-bound.json", limits.HOST_SIZE_MAX, limits.HOST_SIZE_MAX)
+    for bad in ("unproved", "above", "refused", "huge"):
+        with pytest.raises(NativeCompilationError):
+            _max_polls(tmp_path, [[small], [bad]], 0)
+
+
+def test_provider_and_counted_row_block_paths_refuse_above_the_frozen_cap(tmp_path, monkeypatch):
+    import importlib
+    import re
+    from merlin.compiler.semantic.target_binding import NativeCompilationError
+    from atlas_mlir_native import quantized_row_blocks_c
+    from atlas_mlir_native.provider_deployment import deployment_requirements
+
+    refused = re.escape(f"qualified only up to {limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT:,} instructions per launch, "
+                        f"and the effective limit is {limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT:,}")
+    for call in (lambda: deployment_requirements([], tmp_path),
+                 lambda: importlib.import_module("atlas_mlir_native.quantized_row_blocks"),
+                 lambda: importlib.import_module("atlas_mlir_native.quantized_loop_c"),
+                 lambda: importlib.import_module("atlas_mlir_native.quantized_loop_sizing"),
+                 lambda: quantized_row_blocks_c.prepare_c_package(None, tmp_path, "rows", target_source=tmp_path)):
+        with pytest.raises(NativeCompilationError, match=refused):
+            call()
+    monkeypatch.setattr(limits, "DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT", limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
+    limits.require_frozen_instruction_limit("provider placement")
+
+
+@pytest.mark.parametrize("limit", [None, 1_000_001])
+def test_legacy_dispatch_refuses_before_loading_unavailable_merlin(monkeypatch, limit):
+    from importlib.metadata import EntryPoint
+    import sys
+    from merlin.compiler.semantic.target_binding import NativeCompilationError
+
+    class Unavailable:
+        def find_spec(self, fullname, *args):
+            if fullname in ("merlin.compiler.backend", "merlin.compiler.frontend.inputs",
+                            "merlin.compiler.semantic.search.exploration"):
+                pytest.fail(f"dispatch loaded {fullname} before checking its limit")
+
+    monkeypatch.setattr(sys, "meta_path", [Unavailable(), *sys.meta_path])
+    native = EntryPoint(name="atlas", value="atlas_mlir_native.binding:AtlasNativeBinding",
+                        group="merlin.native_target_compilers")
+    with codegen_options(CodegenOptions(execution_instruction_limit=limit)):
+        message = f"effective limit is {limit or 128_000_000:,}.*1,000,000 or use an authored deployment"
+        with pytest.raises(NativeCompilationError, match=message):
+            native.load().application_adapter({}, original_source_sha256="", source=None, staged=None,
+                                              compile_inputs=None)
+        with pytest.raises(NativeCompilationError, match=message):
+            from atlas_mlir_native.application import AtlasApplicationAdapter
+            AtlasApplicationAdapter.deployment_requirements([], None)
+        with pytest.raises(NativeCompilationError, match=message):
+            from atlas_mlir_native.quantized_loop import compile_source
+            compile_source(None, None, target_source=None, destination=None, limits=None)
+
+
+def test_generated_binding_refuses_short_wait_and_reports_timeout(tmp_path):
+    polls = limits.host_poll_budget(200_000)
+    header, binding = authored_application._driver(dict(outputs=[], provider={}, max_polls=polls,
+        host_map=dict(imem_address=0, csr_address=0, imem_bytes=4)), dict(address=0, bytes=0), [])
+    (tmp_path / "capsule_combined.h").write_text('#include "atlas_host.h"\n')
+    (tmp_path / "deployment_adapter.h").write_text(header)
+    source = tmp_path / "wait.c"
+    source.write_text('''
+#include "deployment_adapter.h"
+#include <assert.h>
+typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
+static size_t remaining;
+static uint32_t read_status(void *ctx, uintptr_t addr) { return remaining-- ? 0 : 5; }
+static int merlin_forward(atlas_authored_context *ctx, const void **in, void **out, void *work, size_t n) {
+  ctx->host->active = 1;
+  return atlas_host_wait(ctx->host, ctx->polls);
+}
+''' + binding + '''
+int main(void) {
+  atlas_host host = {.mmio.read32 = read_status, .memory.coherent = 1};
+  atlas_tile_memory_io io = {atlas_host_direct_memory_write, atlas_host_direct_memory_read, NULL};
+  size_t polls = MERLIN_DEPLOYMENT_MAX_POLLS;
+  assert(merlin_deployment_bind(&host, io, polls - 1) != 0);
+  assert(merlin_deployment_bind(&host, io, polls) == 0);
+  remaining = polls - 1;
+  assert(merlin_deployment_run() == ATLAS_HOST_OK);
+  remaining = polls;
+  assert(merlin_deployment_run() == ATLAS_HOST_TIMEOUT);
+  assert(host.active && remaining == 0);
+}
+''')
+    runtime = data_root() / "runtime"
+    subprocess.run(["cc", "-O2", "-I", runtime, source, runtime / "atlas_host.c", "-o", tmp_path / "wait"],
+                   check=True)
+    subprocess.run([tmp_path / "wait"], check=True)
