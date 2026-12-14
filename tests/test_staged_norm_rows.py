@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pytest
 from atlas_mlir.deploy_authored import deployment_design
@@ -129,14 +131,20 @@ def test_layer_norm_restores_the_second_sum_tail(width, affine, penguin_rules, t
 
 @pytest.fixture(scope="module")
 def chip_router():
+    if os.environ.get("ATLAS_TEST_CHIP_PROFILE") != "1":
+        pytest.skip("set ATLAS_TEST_CHIP_PROFILE=1 with ATLAS_TORCHAO_ROOT at eea3fae and its reference submodules")
+
     from types import SimpleNamespace
 
-    from atlas_mlir.torchao import activate
+    from atlas_mlir.provenance import OOT_EXPORTER
+    from atlas_mlir.torchao import activate, source_root
 
-    activate()
+    exporter = activate()
+    assert exporter["revision"] == OOT_EXPORTER
     from chip import chip_coverage, chip_ops
     from reference import ref_loader
 
+    assert ref_loader.REPO_ROOT == source_root()
     assert not ref_loader.check_pins()
     return SimpleNamespace(vpu=chip_ops.ChipVPU(), dec=chip_coverage._decomp())
 
