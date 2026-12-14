@@ -88,7 +88,7 @@ def _source(source, output, *, build, manifest, design=None):
             selection = ImageSelection(design, bin_dir(), onchip=manifest.get("onchip", False),
                                        target_memory=manifest.get("target_memory"))
             return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
-                                  image_selection=selection)
+                                  image_selection=selection, cancel_inverses=build or "inverse_transposes" in manifest)
         return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)
@@ -197,7 +197,9 @@ def load_mixed(source, output, *, design=None):
     if digest(source_file) != manifest["source_sha256"]:
         raise ValueError("mixed program source digest changed")
     adapter = _source(source, output, build=False, manifest=manifest, design=design)
-    if adapter.mlir_sha256 != manifest["mlir_sha256"] or any(
-            manifest[key] != value for key, value in _describe(adapter).items()):
+    description = _describe(adapter)
+    if (adapter.mlir_sha256 != manifest["mlir_sha256"]
+            or ("inverse_transposes" in manifest) != ("inverse_transposes" in description)
+            or any(manifest[key] != value for key, value in description.items())):
         raise ValueError("mixed program differs from the linked source or SSA placement")
     return MixedProgram(adapter, manifest, digest(path))

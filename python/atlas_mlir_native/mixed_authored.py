@@ -521,7 +521,8 @@ class AuthoredSource(TypedSource):
 
     device_operations = (*TypedSource.device_operations, *LAYOUT_SOURCES, dense_alias.IMPLEMENTATION)
 
-    def __init__(self, path, *, arguments, values, receipt, image_selection):
+    def __init__(self, path, *, arguments, values, receipt, image_selection, cancel_inverses=True):
+        self.cancel_inverses = cancel_inverses
         self.reduction_precision = receipt["atlas"].get("reduction_precision")
         self.norm_literals = receipt["atlas"].get("norm_literals", {})
         self.staged_source_sites = receipt["atlas"].get("staged_source_sites", {})
@@ -614,8 +615,15 @@ class AuthoredSource(TypedSource):
                     producers.update({(site.data, i): value for i, value in enumerate(op.results)})
 
         self.inverse_transposes = {}
-        groups = cancel_inverse_transposes(block.parent_op(), declared=self._permutation_match,
-                                           dense=self._dense_source)
+        if not self.cancel_inverses:
+            return
+
+        def declared(op):
+            return (len(op.attributes.get("prov.source_results", ())) == 1
+                    and "prov.source_results" not in op.outputs[0].owner.attributes
+                    and self._permutation_match(op) is not None)
+
+        groups = cancel_inverse_transposes(block.parent_op(), declared=declared, dense=self._dense_source)
         for first, inverses in groups.items():
             first_site, = first.attributes["prov.original_sites"]
             source = producers[self.permutation_sites[first_site.data]["operand"], 0]

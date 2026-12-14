@@ -95,7 +95,48 @@ def test_authored_transpose_binds_imported_source_edges_and_axes(tmp_path, dtype
         assert placements(changed) == []
 
 
-@pytest.mark.parametrize("change", ["none", "noncontiguous", "axes", "stale"])
+def test_inverse_transpose_manifest_reloads(tmp_path, monkeypatch):
+    import tomllib
+    from m2m.capture import capture
+    from m2m.workload import Program
+    from atlas_mlir_native import mixed_authored
+    from atlas_mlir_native.authored_capture import _SavedWorkload
+
+    class Pair(torch.nn.Module):
+        def forward(self, x):
+            return x.transpose(0, 1).transpose(0, 1)
+
+    inputs = (torch.arange(64, dtype=torch.bfloat16).reshape(2, 2, 16),)
+    saved = torch.export.export(Pair(), inputs)
+    sites = _permutation_sites(_live_export_nodes(saved))
+    first, second = sites
+    sources = tuple((site, 0) for site in (sites[first]["operand"], first, second))
+    config = 'schema = "m2m.workload"\nname = "pair"\nentry = "saved:forward"\n'
+    (tmp_path / "workload.toml").write_text(config)
+    workload = _SavedWorkload("pair", tmp_path, "saved:forward", 0, {}, config=tomllib.loads(config),
+                              programs=(Program("forward", saved, inputs, source_results=sources),))
+    root = capture(workload, format="as_authored", out=tmp_path / "bundle", decompositions=decompositions())
+    binding = {"schema": "atlas.authored_capture.v1", "bundle_sha256": digest(root / "bundle.json"),
+               "adapter": {"policy_sha256": "test", "atlas": {"calls": [], "permutation_sites": sites}}}
+    (tmp_path / "source.json").write_text(json.dumps(binding))
+    options = dict(design=load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), program="forward",
+                   authored=True, policy_sha="test")
+    old, new = tmp_path / "old", tmp_path / "new"
+    with monkeypatch.context() as original:
+        original.setattr(mixed_authored, "cancel_inverse_transposes", lambda *args, **kwargs: {})
+        legacy = compile_mixed(root, old, **options)
+    assert "inverse_transposes" not in legacy.manifest
+    assert load_mixed(root, old).manifest == legacy.manifest
+    current = compile_mixed(root, new, **options)
+    assert current.manifest["inverse_transposes"] == {second: first}
+    assert load_mixed(root, new).manifest == current.manifest
+    current.manifest["inverse_transposes"] = {second: "wrong"}
+    (new / "program.json").write_text(json.dumps(current.manifest))
+    with pytest.raises(ValueError, match="mixed program differs"):
+        load_mixed(root, new)
+
+
+@pytest.mark.parametrize("change", ["none", "noncontiguous", "axes", "stale", "first_id", "inverse_id"])
 def test_inverse_transpose_rebinds_authenticated_readers(tmp_path, change):
     from m2m.api import _convert_exported_program
     from m2m.ir.text import module_to_text
@@ -116,6 +157,14 @@ def test_inverse_transpose_rebinds_authenticated_readers(tmp_path, change):
     sources = {(name, 0) for site, binding in sites.items() for name in (site, binding["operand"])}
     imported = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
                                          source_results=tuple(sorted(sources)))
+    if change in ("first_id", "inverse_id"):
+        from xdsl.dialects.builtin import ArrayAttr, DictionaryAttr
+
+        copies = [op for op in imported.module.walk() if op.name == "linalg.transpose"]
+        op = copies[0 if change == "first_id" else 1]
+        binding, = op.attributes["prov.source_results"]
+        extra = DictionaryAttr({**binding.data, "site": StringAttr("extra")})
+        op.attributes["prov.source_results"] = ArrayAttr([binding, extra])
     if change == "axes":
         sites[b]["axes"] = [0, 1, 2]
     if change == "stale":
@@ -127,6 +176,8 @@ def test_inverse_transpose_rebinds_authenticated_readers(tmp_path, change):
                              receipt={"atlas": {"calls": [], "permutation_sites": sites}},
                              image_selection=_layout_selection(lambda *_: True))
     desc = _describe(adapter)
+    if change in ("first_id", "inverse_id"):
+        assert adapter.source_results["extra", 0] is adapter.source_results[first if change == "first_id" else a, 0]
     if change != "none":
         assert "inverse_transposes" not in desc
         assert sum(op.name == "linalg.transpose" for op in adapter.block.ops) == 3

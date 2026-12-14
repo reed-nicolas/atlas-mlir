@@ -149,3 +149,5 @@ Merlin requires a block free of unknown effects and writes, private destinations
 It replaces all readers of the restored value, including ordered returns, before placement computes buffer lifetimes.
 The mixed program records the first site for each removed inverse in `inverse_transposes`.
 The captured program and independent evaluator retain the original operations.
+A transpose with additional imported result identities stays in place.
+Reloading a program without the map preserves its original copies. With a map, the importer repeats the proof and checks every recorded site.
