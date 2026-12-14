@@ -164,12 +164,19 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
 
     from atlas_mlir_native import authored_application
 
-    selection = SimpleNamespace(publication=lambda *args, **kwargs: SimpleNamespace(packed_weights=set()))
+    from atlas_mlir_native.authored_images import ImageTiles
+
+    selection = SimpleNamespace(publication=lambda *args, **kwargs: ImageTiles(None, building=False))
     mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
     attempts = []
 
     def publish(mixed, out, *, clock, runtime, tiles, host_root=None):
         attempts.append((tiles.packed_weights, host_root))
+        stream = ("cast", "bf16_to_f32", 51200)
+        if stream not in tiles.layout_refusals:
+            tiles[stream] = None
+            tiles.layout_streams.add(stream)
+            raise authored_application.DeviceWindowOverflow("cast exceeds the window")
         if tiles.packed_weights:
             raise authored_application.DeviceWindowOverflow("packed weights exceed the window")
 
@@ -178,7 +185,9 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
     authored_application.publish_application(mixed, None, tmp_path / "application", clock=1,
                                              binaries=None, runtime=None)
     assert attempts[0] == ({"weight"}, None)
-    assert attempts[1][0] == set() and attempts[1][1] is not None
+    assert attempts[1][0] == {"weight"} and attempts[1][1] is not None
+    assert attempts[2][0] == set() and attempts[2][1] is not None
+    assert len(attempts) == 3
 
 def test_emitted_readout_edges_and_seed(tmp_path):
     import ctypes

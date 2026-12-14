@@ -136,6 +136,8 @@ class ImageTiles(dict):
         self.building = building
         self.parameter_images = {}
         self.packed_weights = set()
+        self.layout_streams = set()
+        self.layout_refusals = set()
 
     def image(self, key, build, *, parameter=None):
         placed_key = (*key, parameter) if parameter is not None else key
@@ -157,12 +159,16 @@ class ImageTiles(dict):
             self[placed] = (len(self), *self.selection.resident_weights(key))
         return self[placed]
 
-    def admits(self, key, build):
+    def admits(self, key, build, *, layout_optional=False):
         """Prove an optional image whose caller keeps a smaller proved schedule."""
+        if layout_optional and key in self.layout_refusals:
+            return False
         try:
             self.selection._prove(key, build)
         except (ValueError, CalledProcessError):
             return False
+        if layout_optional:
+            self.layout_streams.add(key)
         self.selection.streams.add(key)
         return True
 
