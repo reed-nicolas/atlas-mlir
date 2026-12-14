@@ -253,10 +253,14 @@ LogicalResult compare(Operation *op, const Span &a, const Span &b,
 } // namespace
 
 LogicalResult mlir::atlas::verifyAtlasGeneratedDMAMemory(
-    const AtlasVerificationContext &ctx) {
+    const AtlasVerificationContext &ctx,
+    llvm::SmallVectorImpl<AtlasVmemWrite> *vmemWrites) {
   atlasProofInvocation(AtlasProofKind::DMA);
-  if (!ctx.hasDMA)
+  if (!ctx.hasDMA) {
+    if (vmemWrites)
+      vmemWrites->push_back({AtlasVmemWrite::kNoPC, 0, kAtlasVmemBytes, false});
     return success();
+  }
   assert(ctx.stream && "a DMA stream is decoded");
   const AtlasStream &s = *ctx.stream;
   const auto &bases = ctx.dmaUpperEntry;
@@ -279,9 +283,13 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedDMAMemory(
   busBase(module);
   module.walk([&](func::FuncOp function) { busBase(function); });
   Operation *highVmem = nullptr;
-  auto programVmem = [&](Operation *op, const Span &span) {
+  auto programVmem = [&](size_t pc, const Span &span, bool exact = true) {
     if (!highVmem && (!span.start || !span.bytes || *span.start + *span.bytes > kAtlasProgramVmemBytes))
-      highVmem = op;
+      highVmem = s.ops[pc];
+    if (vmemWrites && span.write)
+      vmemWrites->push_back(span.start && span.bytes
+                                ? AtlasVmemWrite{pc, *span.start, *span.start + *span.bytes, exact}
+                                : AtlasVmemWrite{pc, 0, kAtlasVmemBytes, false});
   };
   for (size_t block = 0; block < s.starts.size(); ++block) {
     RegValues regs = s.entry[block];
@@ -300,7 +308,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedDMAMemory(
             accesses.push_back({range.begin, uint32_t(range.end - range.begin), write});
       }
       for (const Span &access : accesses)
-        programVmem(s.ops[loop->begin], access);
+        programVmem(loop->begin, access, /*exact=*/false);
       for (const Span &access : accesses)
         for (Transfer &other : pending)
           if (failed(compare(s.ops[loop->begin], access, other.vmem, "VMEM", other.launch)))
@@ -337,7 +345,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedDMAMemory(
           return op->emitOpError("DMA memory transfer exceeds VMEM capacity");
         if (transfer.dram.start)
           vmemBusWindow |= atlasVmemBusSpan(*transfer.dram.start, 1);
-        programVmem(op, transfer.vmem);
+        programVmem(i, transfer.vmem);
         for (Transfer &other : pending)
           if (failed(compare(op, transfer.vmem, other.vmem, "VMEM", other.launch)) ||
               failed(compare(op, transfer.dram, other.dram, "DRAM", other.launch)))
@@ -365,7 +373,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedDMAMemory(
                   (*access.start + kAtlasRegisterBytes - 1) / kVmemBankBytes)
             return op->emitOpError("vector DMA memory access has invalid VMEM span");
         }
-        programVmem(op, access);
+        programVmem(i, access);
         for (Transfer &other : pending)
           if (failed(compare(op, access, other.vmem, "VMEM", other.launch)))
             return failure();
@@ -374,8 +382,13 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedDMAMemory(
       if (kind == OpClass::ScalarLoad || kind == OpClass::ScalarStore) {
         ScalarAccess touched = scalarAccess(s.instrs[i], regs);
         if (touched.first)
-          programVmem(op, {*touched.first >= 0 ? std::optional<uint64_t>(*touched.first) : std::nullopt,
-                           uint32_t(touched.bytes), touched.write});
+          programVmem(i, {*touched.first >= 0 ? std::optional<uint64_t>(*touched.first) : std::nullopt,
+                          uint32_t(touched.bytes), touched.write});
+        else if (vmemWrites && touched.write) {
+          const FixedResourcePlacement spill = VirtualAllocationPlan().fixed();
+          vmemWrites->push_back({i, uint64_t(spill.spillWord) * 4,
+                                 (uint64_t(spill.spillWord) + spill.spillWindowWords) * 4, false});
+        }
       }
       // Only scalar ALU operations yield constants. Loads, AUIPC and link
       // results conservatively become unknown; SELI leaves scalar regs alone.

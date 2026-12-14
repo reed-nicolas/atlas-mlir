@@ -186,9 +186,10 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
   for (size_t pc = 0; pc < n; ++pc)
     if (auto r = redirect(ops[pc])) {
       int64_t to = int64_t(pc) + r->first;
-      if (to < 0 || to >= int64_t(n))
+      if (to < 0 || to > int64_t(n) || (to == int64_t(n) && !ops[pc]->hasAttr(kAtlasFallthroughExit)))
         return ops[pc]->emitOpError("redirect leaves the generated stream");
-      target[to] = true;
+      if (to < int64_t(n))
+        target[to] = true;
     }
 
   // Transfers to complete immediately before each instruction, in order.
@@ -265,12 +266,13 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
 
   // Each original instruction's new index; a redirect still reaches its
   // original target, after the waits placed on the fall-through path.
-  std::vector<int64_t> moved(n);
+  std::vector<int64_t> moved(n + 1);
   int64_t inserted = 0;
   for (size_t pc = 0; pc < n; ++pc) {
     inserted += waitsBefore[pc].size();
     moved[pc] = int64_t(pc) + inserted;
   }
+  moved[n] = int64_t(n) + inserted;
   Builder builder(module.getContext());
   for (size_t pc = 0; pc < n; ++pc)
     if (auto r = redirect(ops[pc])) {
