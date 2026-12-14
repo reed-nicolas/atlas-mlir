@@ -198,7 +198,7 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 36))
 
 
-@pytest.mark.parametrize("available, expected", [(600_064, None), (343_920, [3, 3, 2]), (343_856, "overflow")])
+@pytest.mark.parametrize("available, expected", [(600_064, None), (345_408, [3, 3, 2]), (345_344, "overflow")])
 def test_ddr_layout_overflow_retries_smaller_attention_streams(monkeypatch, tmp_path, available, expected):
     """A longer DDR stream that passes the image gate but overflows the linked layout shrinks toward the window schedule."""
     from merlin.contracts import load_design

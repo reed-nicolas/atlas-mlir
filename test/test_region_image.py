@@ -519,17 +519,19 @@ def test_exits_arguments_bytes_and_bound_are_checked(build, target):
 def test_an_exit_that_neither_falls_through_nor_completes_is_refused(build, target, monkeypatch):
     from atlas_mlir_native import region_image
 
-    built = [*pair(build), build('once', one_branch(False), output=Y), build('spill', scatter(W), output=W),
-             build('side-both', side_on_branch(True), output=Y, side=True)]
+    built = [*pair(build), build(0, rows=('once x:y',)), build(0, rows=('spill x:w',)),
+             build(0, rows=('side-both x:y',))]
     assert all(json.loads(piece.receipt)['unmarked_exits'] == 0 for piece in built)
+    first, second = built[:2]
     proved = region_image._proved
 
     def past_the_end(work, binaries):
-        receipt = json.loads(proved(work, binaries))
-        return json.dumps(receipt | dict(unmarked_exits=int(work == built[0].work)), sort_keys=True)
+        receipt = proved(work, binaries)
+        if receipt == first.receipt:
+            return json.dumps(json.loads(receipt) | dict(unmarked_exits=1), sort_keys=True)
+        return receipt
 
     monkeypatch.setattr(region_image, '_proved', past_the_end)
-    first, second = built[:2]
     forged = dataclasses.replace(first, receipt=past_the_end(first.work, target['binaries']))
     refused([forged, second], target, 'fragment 0 has 1 exits that neither fall through nor complete')
 
@@ -575,15 +577,16 @@ def test_the_exit_stall_keeps_the_join_inside_every_issue_floor(build, target, t
 @pytest.mark.parametrize('implementation', [
     'aten.to.dtype', 'vpu.bf16_to_f32', 'vpu.u8_to_i64', 'vpu.i32_to_f32', 'vpu.i64_to_f32', 'vpu.f32_to_bool',
 ])
-def test_cast_stream_matches_independent_reference(implementation, target, tmp_path):
+def test_cast_stream_matches_independent_reference(implementation, target, tmp_path, select_codegen_options):
     import numpy as np
     from atlas_mlir_native.families import vpu_family
     from atlas_mlir_native.reference_eval.evaluator import Tensor, _convert
-    from atlas_mlir_native.region_image import link, lower
+    from atlas_mlir_native.region_image import Refused, link, lower
 
     src, dst, policy = vpu_family(implementation).cast
     types = dict(f32='<u4', bf16='<u2', u8='u1', i32='<i4', i64='<i8', bool='?')
-    count = SIZE // min(np.dtype(types[t]).itemsize for t in (src, dst))
+    width = min(np.dtype(types[t]).itemsize for t in (src, dst))
+    count = SIZE // width
     data = np.frombuffer(np.random.default_rng(9).bytes(count * np.dtype(types[src]).itemsize), types[src]).copy()
     data[0] = 0
     expected = _convert(Tensor(data, src), dst, cast_policy=policy).raw.tobytes()
@@ -591,8 +594,13 @@ def test_cast_stream_matches_independent_reference(implementation, target, tmp_p
     start = X + data.nbytes + SIZE
     plan = {'x': (X, X + data.nbytes), 'y': (start, start + len(expected))}
     linked = merlin(*rows, shape=(count,))
+    if width == 1:
+        select_codegen_options(execution_instruction_limit=1_000_000)
+        with pytest.raises(Refused, match='needs multiple slices'):
+            lower(**linked, call=0, plan=plan, out=tmp_path / 'small', last=True, **target)
+        select_codegen_options(execution_instruction_limit=2_000_000)
     piece = lower(**linked, call=0, plan=plan, out=tmp_path / 'piece', last=True, **target)
-    region = link([piece], **gate(target, **linked))
+    region = link([piece], **gate(target, cap=1_000_000, **linked))
     memory = bytearray(data.tobytes() + bytes([0xa5]) * (SIZE + len(expected)))
     actual = launch(region.image, memory, X, tmp_path / 'exact')
     assert any(expected) and actual[start - X:] == expected
