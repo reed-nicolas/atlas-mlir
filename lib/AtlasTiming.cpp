@@ -930,12 +930,11 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
     if (m == 0 && isCompute(A) && bWeight && slotOf(a) == slotOf(b))
       consider(mt.weightOverwriteAfterCompute, EdgeKind::Rule,
                mx + "weight slot still feeding the systolic array");
+    if (A.opClass == OpClass::WeightPush && (bWeight || isCompute(B)) &&
+        slotOf(a) == slotOf(b))
+      consider(kMxuWeightUseAfterPush, EdgeKind::Rule,
+               mx + "weight push still active on w" + std::to_string(slotOf(a)));
     if (m == 1) {
-      bool aWeight = A.opClass == OpClass::WeightPush;
-      if (aWeight && (bWeight || isCompute(B)) && slotOf(a) == slotOf(b))
-        consider(kMxu1WeightUseAfterPush, EdgeKind::Rule,
-                 mx + "weight push still active on w" +
-                     std::to_string(slotOf(a)));
       if (isCompute(A) && bWeight && slotOf(a) == slotOf(b))
         consider(mt.weightOverwriteAfterCompute, EdgeKind::Rule,
                  mx + "matmul still reading w" + std::to_string(slotOf(a)));

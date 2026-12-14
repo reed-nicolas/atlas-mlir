@@ -104,7 +104,8 @@ def derive(texts) -> dict:
         # from out, a second push takes AccLoadPath from a+s
         raw_acc.append(max(s + 1, a + s + R - out, R))
     t["kMxuSourceReadAge"], t["kMxuPushResultAge"], t["kMxuPopResultAge"] = a, a + s, a + s
-    t["kMxu1WeightUseAfterPush"], t["kMxu1AccumulatorUseAfterPush"] = raw_w[1], max(raw_acc[1], a + s + R)
+    expect(raw_w[0] == raw_w[1], "the MXUs order weight pushes differently")
+    t["kMxuWeightUseAfterPush"], t["kMxu1AccumulatorUseAfterPush"] = raw_w[1], max(raw_acc[1], a + s + R)
     # VPU (VpuConfig::default)
     V = {n: field(vpu, "pub fn default(rows: u32)", n, R)
          for n in ("sram_latency", "lane_latency", "row_sum_latency", "unpack_latency")}
@@ -206,9 +207,9 @@ def render(t, digest, revision):
         lines.append(f"    {c(t['kMxuTiming'][u])}, {' ' if u else ''}// MXU{u}")
     lines += ["};", "constexpr int " + ", ".join(f"{n} = {t[n]}" for n in
               ("kMxuSourceReadAge", "kMxuPushResultAge", "kMxuPopResultAge")) + ";",
-              "// Earliest matmul or push on an MXU1 weight slot or accumulator after a push into it (RAW and port holds).",
+              "// Earliest matmul or push on an MXU weight slot, or MXU1 accumulator, after a push into it (RAW and port holds).",
               "constexpr int " + ", ".join(f"{n} = {t[n]}" for n in
-              ("kMxu1WeightUseAfterPush", "kMxu1AccumulatorUseAfterPush")) + ";"]
+              ("kMxuWeightUseAfterPush", "kMxu1AccumulatorUseAfterPush")) + ";"]
     for cls in ("Elementwise", "Pack", "Unpack", "RowSum", "RowMinMax", "ColReduce", "LoadImmPair", "LoadImmSingle"):
         lines.append(f"constexpr VpuTiming kVpu{cls}Timing = {c(t[f'kVpu{cls}Timing'])};")
     lines += ["// the RTL reads a column reduction's source twice, the second pass this many cycles after the first.",

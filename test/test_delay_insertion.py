@@ -160,6 +160,22 @@ class DelayInsertionTest(unittest.TestCase):
                         elif target != 0:
                             self.assertIn(f"timing resource conflict: {resource} push stream {unit} busy", checked.stderr)
 
+    def test_matmul_waits_for_its_weight_push(self) -> None:
+        for unit in (0, 1):
+            with self.subTest(unit=unit):
+                matmul = ("mxu_matmul", f"unit = {unit} : i32, src = 2 : i32, weight_slot = 0 : i32, "
+                                        "acc_slot = 0 : i32, accumulate = false")
+                source = program([push(unit, "weight_fp8", 0, 0), matmul, ("trap", 'kind = "ecall"')])
+                result = run(OPT, source, "--insert-atlas-delays")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first, delay, second, *_ = stream(result.stdout)
+                self.assertEqual([first[0], delay[0], second[0]], ["mxu_push", "delay", "mxu_matmul"])
+                self.assertEqual(cycles(delay[1]) + 2, 32)
+                shortened = result.stdout.replace("cycles = 30 ", "cycles = 29 ", 1)
+                self.assertNotEqual(shortened, result.stdout)
+                checked = run(OPT, shortened, "--verify-atlas-timing")
+                self.assertIn("requires 32, got 31", checked.stderr)
+
     def test_mxu1_bf16_accumulator_push_pairs(self) -> None:
         for first, second, target, floor in (
             ("acc_bf16", "acc_fp8", 0, 33), ("acc_bf16", "acc_fp8", 1, 32),
