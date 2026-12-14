@@ -198,11 +198,6 @@ def vpu_match(op, literal=None):
     return None
 
 
-def vpu_row(op):
-    match = vpu_match(op)
-    return match and match[0]
-
-
 def _site(op):
     sites = op.attributes.get("prov.original_sites", ())
     return sites.data[0].data if len(sites) == 1 else None

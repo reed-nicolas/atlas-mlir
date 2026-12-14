@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -255,7 +256,7 @@ class ModelExecutor:
             raise ValueError("operand bytes are outside the selected FP8 contract")
         images = [str(self._image(count, seeded)) for count, seeded in self.geometry.segments(k)]
         if self._process is None:
-            python = os.environ["ATLAS_MODEL_CHECKER_PYTHON"]
+            python = os.environ.get("ATLAS_MODEL_CHECKER_PYTHON", sys.executable)
             self._process = subprocess.Popen(
                 [python, str(ROOT / "tools/run_model_images.py")],
                 stdin=subprocess.PIPE,
