@@ -18,8 +18,7 @@ from xdsl.ir import Block
 @pytest.mark.parametrize("shared", [(False, False), (True, False), (False, True), (True, True)])
 def test_two_head_tiled_attention_callback(tmp_path, shared):
     cc = shutil.which("cc")
-    if cc is None:
-        pytest.skip("host C compiler is unavailable")
+    assert cc, "a host C compiler is required"
     lhs_scale, rhs_scale = [TensorType(i32, () if whole else (2, 1, 1)) for whole in shared]
     operands = Block(arg_types=[TensorType(i8, (2, 3, 3)), lhs_scale,
                                 TensorType(i8, (2, 5, 3)), rhs_scale]).args
@@ -102,8 +101,7 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
 ])
 def test_streamed_attention_callback(tmp_path, shared, sizes, images):
     cc = shutil.which("cc")
-    if cc is None:
-        pytest.skip("host C compiler is unavailable")
+    assert cc, "a host C compiler is required"
     geometry = SimpleNamespace(tile_m=2, tile_n=4, tile_k=4, result_registers=2)
     shape = (2, 3, 5, 3, shared)
     c = [r"""
@@ -186,8 +184,7 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     from atlas_mlir_native.authored_images import ImageSelection
 
     design_path = os.environ.get("MERLIN_OOT_DESIGN")
-    if not design_path:
-        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    assert design_path, "set MERLIN_OOT_DESIGN to the selected Atlas spec"
     tiles = ImageSelection(load_design(design_path), bin_dir()).candidates
     geometry = tiles.selection.geometry
     key, build = _tile_image(tiles, 2, False, "qk_scale", 1, 3)

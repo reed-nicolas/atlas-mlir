@@ -56,8 +56,14 @@ def test_authored_cast_uses_the_shared_source_claim_check(name, target):
         _device_site_rules(node, forged, args, node["kwargs"], producers, {})
 
 
-@pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),
-                    reason="requires pinned Penguin and Atlas tools")
+
+@pytest.fixture
+def penguin_and_tools():
+    for name in ("ATLAS_PENGUIN_ROOT", "ATLAS_OOT_BIN_DIR"):
+        assert os.getenv(name), f"set {name} to the pinned Penguin checkout and the Atlas tools"
+
+
+@pytest.mark.usefixtures("penguin_and_tools")
 @pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 26_112), ("bf16_to_f32", 43_520)))
 def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     from atlas_mlir.deploy_authored import deployment_design
@@ -198,8 +204,7 @@ def test_fp32_cast_fold_requires_exact_edges_and_image_proof(tmp_path, refusal):
         assert not adapter.fp32_casts
 
 
-@pytest.mark.skipif(not os.getenv("ATLAS_PENGUIN_ROOT") or not os.getenv("ATLAS_OOT_BIN_DIR"),
-                    reason="requires pinned Penguin and Atlas tools")
+@pytest.mark.usefixtures("penguin_and_tools")
 def test_fp32_image_widens_load_and_narrows_store_with_rne(tmp_path):
     from pathlib import Path
 
