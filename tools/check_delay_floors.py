@@ -24,7 +24,9 @@ FLOORS = {
     "VLOAD": 33, "VSTORE": 33,
     "VTRPOSE_XLU": 64,
     **{f"{name}_MXU{unit}": 31 for unit in (0, 1)
-       for name in ("VMATPUSH_W", "VMATPUSH_AFP8", "VMATPUSH_ABF16", "VMATPOP_FP8", "VMATPOP_BF16")},
+       for name in ("VMATPUSH_AFP8", "VMATPUSH_ABF16", "VMATPOP_FP8", "VMATPOP_BF16")},
+    # Same-slot matmuls after a weight push: SA:393-398,435-459 and IPT:277-280,306-310,334-335,520-542.
+    "VMATPUSH_W_MXU0": 1, "VMATPUSH_W_MXU1": 32,
     "VFP8UNPACK": 65,
     "VREDSUM_ROW_BF16": 39,
     **{name: 37 for name in ("VREDMIN_ROW_BF16", "VREDMAX_ROW_BF16")},
@@ -111,6 +113,10 @@ _VPU_TWO_PORT = {"VADD_BF16", "VSUB_BF16", "VMUL_BF16", "VMAX_BF16", "VMIN_BF16"
                  "VREDMAX_ROW_BF16", "VREDMIN_ROW_BF16"}
 _PATH_FLOORS = {"VLOAD": 35, "VSTORE": 35, "VTRPOSE_XLU": 66, **{name: 129 for name in _COL_REDUCTIONS}}
 _PATH_USERS = {name: _VPU_TWO_PORT | {name} for name in _COL_REDUCTIONS}
+# SA:199-208,294-298 and mreg/MregFile.scala:200-216. An MXU0 weight push falls back to port 0 while port 1 is busy,
+# and reads its source MREG through +31; an earlier matmul needs port 1 free and another MREG bank.
+_MXU0_WEIGHT_PORT_FLOOR = 32
+_MREG_BANKS = 32
 _SCALAR_STORE_DMA_FLOOR = 2
 
 
@@ -248,6 +254,13 @@ def _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands):
     return floor
 
 
+def _mxu0_weight_floor(words, issues, start, reader_operands):
+    port_busy = any(words[at][0] in _MXU0_PUSHES and issues[start] - issues[at] < _MXU0_WEIGHT_PORT_FLOOR
+                    for at in range(start))
+    same_bank = words[start][1]["source"] % _MREG_BANKS == reader_operands["activation"] % _MREG_BANKS
+    return _MXU0_WEIGHT_PORT_FLOOR if port_busy or same_bank else FLOORS["VMATPUSH_W_MXU0"]
+
+
 def _check_block(design, rows, words, offset, require_drain, completion_edge, halt_fallthrough=False):
     issues = [0]
     violations = []
@@ -338,6 +351,8 @@ def _check_block(design, rows, words, offset, require_drain, completion_edge, ha
                     floor = _SCALAR_STORE_DMA_FLOOR
                 else:
                     floor = PAIR_FLOORS.get((name, reader)) if name in _PAIRED else FLOORS[name]
+                    if name == "VMATPUSH_W_MXU0" and reader in _MXU0_MATMULS:
+                        floor = _mxu0_weight_floor(words, issues, start, reader_operands)
                 if floor is None:
                     raise ValueError(f"word {offset + at}: no floor for {reader} after {name}")
                 if distance < floor:

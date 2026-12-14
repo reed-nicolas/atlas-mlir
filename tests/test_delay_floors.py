@@ -51,14 +51,14 @@ def push_then_pop(load_delay, push_delay, matmul_delay):
 
 
 def test_floors_met_pass(design):
-    # Each gap is the producer's word, the DELAY word, and the DELAY count: vload 33, push 31, matmul to pop 4.
-    assert check(design, push_then_pop(31, 29, 2)) == []
+    # Each gap is the producer's word, the DELAY word, and the DELAY count: vload 33, push 32, matmul to pop 4.
+    assert check(design, push_then_pop(31, 30, 2)) == []
 
 
 @pytest.mark.parametrize("delays, producer, floor", [
-    ((30, 29, 2), "VLOAD", 33),
-    ((31, 28, 2), "VMATPUSH_W_MXU1", 31),
-    ((31, 29, 1), "VMATMUL_MXU1", 4),
+    ((30, 30, 2), "VLOAD", 33),
+    ((31, 29, 2), "VMATPUSH_W_MXU1", 32),
+    ((31, 30, 1), "VMATMUL_MXU1", 4),
 ])
 def test_one_short_delay_fails(design, delays, producer, floor):
     violations = check(design, push_then_pop(*delays))
@@ -67,7 +67,7 @@ def test_one_short_delay_fails(design, delays, producer, floor):
 
 @pytest.mark.parametrize("delay, violations", [(30, []), (29, [("VMATMUL_ACC_MXU1", 31, 32)])])
 def test_pop_after_accumulating_matmul_needs_32(design, delay, violations):
-    program = push_then_pop(31, 29, delay)
+    program = push_then_pop(31, 30, delay)
     program[6] = ("VMATMUL_ACC_MXU1", dict(activation=0, accumulator=0, weight_slot=0))
     assert [(row["producer"], row["distance"], row["floor"]) for row in check(design, program)] == violations
 
@@ -145,6 +145,30 @@ def test_mxu0_pair_floors(design, producer, user, overrides, floor, short):
     program = [first, ("DELAY", dict(cycles=floor - short - 2)), second, _STREAM_DRAIN]
     assert check(design, program) == ([dict(word=0, producer=first[0], reader_word=2, reader=second[0],
                                             distance=floor - 1, floor=floor)] if short else [])
+
+
+@pytest.mark.parametrize("matmul", ["VMATMUL_MXU1", "VMATMUL_ACC_MXU1"])
+@pytest.mark.parametrize("gap", [31, 32])
+def test_mxu1_weight_use_waits_32(design, matmul, gap):
+    program = [("VMATPUSH_W_MXU1", dict(source=1, weight_slot=0)), ("DELAY", dict(cycles=gap - 2)),
+               (matmul, dict(activation=0, accumulator=0, weight_slot=0)), _STREAM_DRAIN]
+    assert [(row["producer"], row["reader"], row["distance"], row["floor"]) for row in check(design, program)] == (
+        [("VMATPUSH_W_MXU1", matmul, 31, 32)] if gap == 31 else [])
+
+
+@pytest.mark.parametrize("matmul", ["VMATMUL", "VMATMUL_ACC"])
+@pytest.mark.parametrize("before, source, gap, floor", [
+    ([], 1, 1, None),
+    ([], 32, 1, 32), ([], 32, 31, 32), ([], 32, 32, None),
+    ([mxu0_command("VMATPUSH_AFP8", accumulator=0), ("DELAY", dict(cycles=29))], 1, 1, 32),
+    ([mxu0_command("VMATPUSH_AFP8", accumulator=0), ("DELAY", dict(cycles=30))], 1, 1, None),
+])
+def test_mxu0_weight_use_at_1_needs_port_1_and_another_bank(design, matmul, before, source, gap, floor):
+    weights = mxu0_command("VMATPUSH_W", source=source)
+    wait = [("DELAY", dict(cycles=gap - 2))] if gap > 1 else []
+    program = [*before, weights, *wait, mxu0_command(matmul, accumulator=1), _STREAM_DRAIN]
+    found = [(row["producer"], row["distance"], row["floor"]) for row in check(design, program)]
+    assert found == ([] if floor is None else [("VMATPUSH_W_MXU0", gap, floor)])
 
 
 def push(unit, kind, source, target):
@@ -705,7 +729,7 @@ def test_virtual_to_image_refuses_a_late_reader(design, tmp_path, matmul_delay, 
 
     from atlas_mlir_native.device_image import virtual_to_image
 
-    words = image(design, push_then_pop(31, 29, matmul_delay))
+    words = image(design, push_then_pop(31, 30, matmul_delay))
     emit = tmp_path / "emit"
     emit.write_text("#!/bin/sh\nprintf '%s\\n' " + " ".join(f"{word:08x}" for (word,) in struct.iter_unpack("<I", words)))
     emit.chmod(0o755)
