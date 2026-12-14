@@ -719,8 +719,6 @@ def _step_worker(path):
     request_path = safe_path(path)
     request = json.loads(request_path.read_text())
     bind_sources(request)
-    import torch
-    torch.set_num_threads(1)
     base, size = request['window']['address'], request['window']['bytes']
     if base % PAGE or size % PAGE or size <= 0 or not inside(DATA_WINDOW, base, size):
         raise ValueError('step window must be page aligned inside the declared VMEM aperture')
