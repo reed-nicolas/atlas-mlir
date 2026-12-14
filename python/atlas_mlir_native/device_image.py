@@ -37,7 +37,7 @@ def checked_image(design, words, products, *, mapping=None, residency=()):
     disallowed = forbidden(design)
     counts = Counter()
     image = bytearray()
-    mxu0_weights, mxu0_resets = {}, []
+    mxu0_weights, mxu0_products = {}, []
     for pc, encoded in enumerate(words):
         word = int(encoded, 16)
         name, operands = isa.decode(modes, word)
@@ -48,11 +48,11 @@ def checked_image(design, words, products, *, mapping=None, residency=()):
         if mapping == "mxu0_matmul":
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
-            elif name == "VMATMUL_MXU0":
+            elif name in ("VMATMUL_MXU0", "VMATMUL_ACC_MXU0"):
                 slot = operands["weight_slot"]
                 if slot not in mxu0_weights:
                     raise ValueError(f"word {pc}: MXU0 product has no established physical weight slot")
-                mxu0_resets.append((pc, slot, mxu0_weights[slot]))
+                mxu0_products.append((pc, slot, mxu0_weights[slot]))
         counts[name] += 1
         image.extend(struct.pack("<I", word))
     for name, required in products.items():
@@ -62,13 +62,13 @@ def checked_image(design, words, products, *, mapping=None, residency=()):
     if mapping == "mxu0_matmul":
         selected = {row["consumer"]: row for row in residency}
         previous_pushes = set()
-        for index, (pc, slot, push) in enumerate(mxu0_resets):
+        for index, (pc, slot, push) in enumerate(mxu0_products):
             request = selected.get(index)
             if request is None:
                 if push in previous_pushes:
                     raise ValueError(f"word {pc}: physical image retains an unselected MXU0 weight")
             else:
-                producer_pc, producer_slot, producer_push = mxu0_resets[request["producer"]]
+                producer_pc, producer_slot, producer_push = mxu0_products[request["producer"]]
                 if (slot, push) != (producer_slot, producer_push):
                     raise ValueError(f"word {pc}: selected residency {request['id']} lost its original physical weight")
                 acknowledged.append({**request, "unit": 0, "weight_slot": slot, "push_word": push,

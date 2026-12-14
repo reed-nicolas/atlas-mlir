@@ -86,10 +86,12 @@ def test_only_bound_native_recipe_is_admitted():
 
 @pytest.mark.skipif(not (os.environ.get("ATLAS_TORCHAO_ROOT") and os.environ.get("MERLIN_OOT_DESIGN")),
                     reason="pinned Atlas exporter and selected design are required")
-def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path):
+@pytest.mark.parametrize("mapping", ["mxu0_matmul", "mxu1_matmul"])
+def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path, mapping):
     from pathlib import Path
 
-    from atlas_mlir_native.mxu1_capture import capture, instruction_inputs
+    from atlas_mlir_native.mxu1_capture import instruction_inputs
+    from merlin.oot.repository.quantization import QuantizationProvider
     from merlin.contracts import load_design
 
     design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
@@ -99,7 +101,8 @@ def test_complete_reduction_observes_parents_before_positive_zero_tail(tmp_path)
     a[-1, 0] = 8.
     w[0, -1] = 32.
     dest = tmp_path / "capture"
-    r = capture(oot, design, a, w, dest, full_reduction=True)
+    r = QuantizationProvider(oot, design).capture(mapping, a, w, dest, full_reduction=True)
+    assert r["mapping"] == mapping
     assert r["instruction_count"] == 2 and r["logical_k"] == 33
     assert r["scale_exponents"] == [-5, -3]
     assert [o["logical_shape"] for o in r["scale_observations"]] == [[33, 33], [33, 35]]
