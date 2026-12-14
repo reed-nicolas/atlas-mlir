@@ -130,9 +130,9 @@ def _execute(mapping, raw, abi, inputs, output_buffers, *, modelir, model, state
         for slot, data in zip(abi["inputs"], inputs, strict=True):
             if slot["dtype"] == "fp8_e4m3fn" and any(code & 0x7f == 0x7f for code in data):
                 raise ValueError("FP8 NaN is outside the pinned MXU0 operand domain")
-            if slot["dtype"] == "bf16" and any(word and not 0 < (word >> 7 & 255) < 255
+            if slot["dtype"] == "bf16" and any(word & 0x7fff and not 0 < (word >> 7 & 255) < 255
                                                for word, in struct.iter_unpack("<H", data)):
-                raise ValueError("MXU0 requires finite normal BF16 seeds or positive zero")
+                raise ValueError("MXU0 requires finite normal BF16 seeds or signed zero")
     init, outputs, guards = _frame(abi, inputs, output_buffers)
     words = struct.unpack(f"<{len(raw) // 4}I", raw)
     # The Arc harness temporarily changes the process working directory and CosimCore class.

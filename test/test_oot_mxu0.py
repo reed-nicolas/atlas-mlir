@@ -139,10 +139,38 @@ def test_seeded_abi_checks_fp8_and_bf16_separately(tmp_path, pair, monkeypatch):
     with pytest.raises(RuntimeError, match="passed ABI checks"):
         execute()
     if seeded:
-        operands[-1] = bytes.fromhex("807f") * 1024
-        with pytest.raises(ValueError, match="BF16"):
+        operands[-1] = bytes.fromhex("0080") * 1024
+        with pytest.raises(RuntimeError, match="passed ABI checks"):
             execute()
+        for word in (1, 0x8001, 0x7f80, 0xff80, 0x7fc0, 0xffc0):
+            operands[-1] = word.to_bytes(2, "little") * 1024
+            with pytest.raises(ValueError, match="BF16"):
+                execute()
     for nan in (0x7f, 0xff):
         operands[0] = bytes([nan]) * 1024
         with pytest.raises(ValueError, match="FP8 NaN"):
             execute()
+
+
+def test_image_checks_physical_unit_and_seed_accumulator(tmp_path, pair):
+    import struct
+    from atlas_mlir_native.device_image import checked_image
+    from merlin.contracts import isa
+
+    separate, _, context, _, seeded = pair
+    out = tmp_path / "native"
+    receipt = compile(ROOT, separate, out, context=context)
+    design = load_design(Path(json.loads(context.read_text())["designs"]["atlas"]))
+    modes = design.isa["instructions"]
+    words = [f"{word:08x}" for word, in struct.iter_unpack("<I", (out / "program.bin").read_bytes())]
+    counts = receipt["device_image"]["instruction_counts"]
+    checked_image(design, words, counts, mapping=MAPPING)
+    extra = isa.encode(modes, "VMATPUSH_W_MXU1", {"source": 0, "weight_slot": 0})
+    delay = isa.encode(modes, "DELAY", {"cycles": 64})
+    with pytest.raises(ValueError, match="outside the selected"):
+        checked_image(design, [f"{extra:08x}", f"{delay:08x}", *words], counts, mapping=MAPPING)
+    if seeded:
+        index = next(i for i, word in enumerate(words) if isa.decode(modes, int(word, 16))[0] == "VMATPUSH_ABF16_MXU0")
+        words[index] = f"{int(words[index], 16) ^ 0x80:08x}"
+        with pytest.raises(ValueError, match="accumulator"):
+            checked_image(design, words, counts, mapping=MAPPING)

@@ -30,25 +30,55 @@ def deployment_design(profile):
 def tile_mapping(source):
     from atlas_mlir_native.tile_abi import MAPPINGS
 
-    policy = source.metadata.get('policy')
-    accumulate = policy.get('accumulate') if isinstance(policy, dict) else None
-    arithmetic = accumulate.get('mxu') if isinstance(accumulate, dict) else None
-    if not isinstance(arithmetic, str) or arithmetic not in MAPPINGS:
-        raise Refusal(f'no Atlas MXU implements the exported accumulate.mxu {arithmetic!r}')
-    return MAPPINGS[arithmetic]
+    def arithmetic(key):
+        policy = source.metadata.get(key)
+        accumulate = policy.get('accumulate') if isinstance(policy, dict) else None
+        mxu = accumulate.get('mxu') if isinstance(accumulate, dict) else None
+        if not isinstance(mxu, str) or mxu not in MAPPINGS:
+            raise Refusal(f'no Atlas MXU implements {key} accumulate.mxu {mxu!r}')
+        return mxu
+
+    selected = arithmetic('policy')
+    if arithmetic('fx_policy') != selected:
+        raise Refusal('export and FX policies disagree on accumulate.mxu')
+    return MAPPINGS[selected]
 
 
-def _check_contraction_units(calls, unit):
+def _check_contraction_units(calls, unit, mixed):
+    from atlas_mlir_native import dense_alias
     from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
-    from atlas_mlir_native.families import QK_SCALE
+    from atlas_mlir_native.families import FAMILIES, QK_SCALE, family, vpu_family
 
-    for call in calls:
-        family = call.get('family')
-        alias = 'source_buffer' in call and call.get('elided_sites') and call.get('launches_per_invocation') == 0
-        contraction = call['placement'] == 'accelerator' and (
-            (family is None and not alias) or family in _DEVICE_BUILDERS or family == QK_SCALE.name)
-        if (contraction or 'unit' in call) and call.get('unit') != unit:
-            raise Refusal('a published contraction lacks the MXU unit declared by its export')
+    instructions = {row['key']: row['op'] for row in mixed['instructions']}
+    families = {row.name for row in FAMILIES if row.placement == 'device'}
+    if len(calls) != len(mixed['regions']):
+        raise Refusal('published call count differs from placed regions')
+    for index, (call, region) in enumerate(zip(calls, mixed['regions'], strict=True)):
+        device = region['target'] == 'device'
+        if call.get('context_index') != index or call.get('placement') != ('accelerator' if device else 'host'):
+            raise Refusal('published call differs from its placed region')
+        if not device:
+            continue
+        key, = region['operations']
+        op = instructions[key]
+        row = family(op) or vpu_family(op)
+        name = call.get('family')
+        if name is not None and name not in families:
+            raise Refusal(f'unknown published accelerator family {name!r}')
+        if op == dense_alias.IMPLEMENTATION:
+            if not (call.get('elided_sites') and call.get('source_buffer') in region['inputs']
+                    and call.get('launches_per_invocation') == 0 and name is None and 'unit' not in call):
+                raise Refusal('published view differs from its placed alias')
+        elif row is QK_SCALE:
+            if name != row.name or not call.get('fused_producer_site') or call.get('unit') != unit:
+                raise Refusal('published contraction differs from its placed fused producer')
+        elif row is not None and row.name in _DEVICE_BUILDERS:
+            if name not in (None, row.name) or call.get('unit') != unit:
+                raise Refusal('published contraction differs from its placed MXU or family')
+        elif name is None or name in _DEVICE_BUILDERS or name == QK_SCALE.name or 'unit' in call:
+            raise Refusal('published contraction has no matching placed operation')
+        if 'fused_producer_site' in call and row is not QK_SCALE:
+            raise Refusal('published contraction has an unexpected fused producer')
 
 
 class AuthoredStages:
@@ -143,7 +173,8 @@ class AuthoredStages:
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
-        _check_contraction_units(deployment['calls'], unit)
+        mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
+        _check_contraction_units(deployment['calls'], unit, mixed)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')

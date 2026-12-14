@@ -97,32 +97,12 @@ def abstract_tile(lhs, rhs, seed=None):
     return lhs.new_empty((lhs.shape[0], rhs.shape[0]), dtype=torch.bfloat16)
 
 
-_DESIGN_TILES = {}
-
-
-def design_tile(design, mapping):
-    """Raw output words from the design's own executable contract for the mapping, one function per design."""
-    from merlin.contracts.dialects.virtual import evaluate_virtual_tile
-
-    def evaluate(lhs, rhs, seed=None):
-        if any(x.dtype != torch.float8_e4m3fn or tuple(x.shape) != (32, 32) for x in (lhs, rhs)):
-            raise ValueError("MXU0 expects two physical 32x32 E4M3FN panels")
-        if seed is not None and (seed.dtype != torch.bfloat16 or tuple(seed.shape) != (32, 32)):
-            raise ValueError("MXU0 continuation expects a 32x32 BF16 seed")
-        tiles = (lhs, rhs) if seed is None else (lhs, rhs, seed)
-        raw = evaluate_virtual_tile(design, mapping, *(x.contiguous().view(torch.uint8).numpy().tobytes() for x in tiles))
-        return torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(lhs.shape[0], rhs.shape[0])
-    return _DESIGN_TILES.setdefault((design.sha256, mapping), evaluate)
-
-
 def register_tile(design, mapping=MAPPING):
-    """Register the checked recipe's eager and abstract semantics, including for PT2 replay."""
-    from m2m.contract_tile import register_implementation
+    """Use the same eager and abstract functions for capture and workload replay."""
+    from .tile_reference import register_tile as register_reference
 
-    identity = (design.name, mapping, design.sha256, recipe(design, mapping)["contract_sha256"])
-    register_implementation(*identity, reference_tile if mapping == MAPPING else design_tile(design, mapping),
-                            fake=abstract_tile)
-    return identity
+    kind = "atlas_anchored_fp8_bf16" if mapping == MAPPING else "ordered_fp8_bf16"
+    return register_reference(recipe(design, mapping), {"kind": kind, "unit": design.name})
 
 
 def _inputs(lhs, rhs):
