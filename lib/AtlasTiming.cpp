@@ -16,7 +16,7 @@ namespace {
 // Per-unit timing in cycles after issue. defUseLatency is the earliest issue gap for a consumer of the whole result;
 // a CycleWindow is an inclusive [from, to] reservation of a unit, port or bank.
 constexpr int kDefaultUnitCapacity = 1;
-// atlas-npu eee27e2 baremetal/agentic/resources/isa_docs.md:35.
+// atlas-npu eee27e2 baremetal/agentic/resources/isa_docs.md:35. Both are conservative bounds, not RTL minima.
 constexpr int kRowReductionIssueFloor = 37;
 constexpr int kVectorStoreReaderIssueFloor = 33;
 

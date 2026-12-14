@@ -21,14 +21,17 @@ _VPU_OTHER = ("VADD_BF16", "VSUB_BF16", "VMUL_BF16", "VMIN_BF16", "VMAX_BF16", "
               "VEXP2", "VSQUARE_BF16", "VCUBE_BF16", "VFP8PACK", "VRELU", "VSIN", "VCOS", "VTANH", "VLOG2", "VSQRT")
 FLOORS = {
     **{name: 2 for name in ("LB", "LH", "LW", "LBU", "LHU", "SELD")},
+    # A DMA of lines a VSTORE wrote waits 33 cycles; that is a conservative bound, not the RTL minimum.
     "VLOAD": 33, "VSTORE": 33,
     "VTRPOSE_XLU": 64,
+    # Native timing lets a pop follow an MXU0 BF16 accumulator push at +2; this checker keeps 31.
     **{f"{name}_MXU{unit}": 31 for unit in (0, 1)
        for name in ("VMATPUSH_AFP8", "VMATPUSH_ABF16", "VMATPOP_FP8", "VMATPOP_BF16")},
     # Same-slot matmuls after a weight push: SA:393-398,435-459 and IPT:277-280,306-310,334-335,520-542.
     "VMATPUSH_W_MXU0": 1, "VMATPUSH_W_MXU1": 32,
     "VFP8UNPACK": 65,
     "VREDSUM_ROW_BF16": 39,
+    # Row min and max results: 37, as native timing, over the table's 34. A conservative bound, not the RTL minimum.
     **{name: 37 for name in ("VREDMIN_ROW_BF16", "VREDMAX_ROW_BF16")},
     **{name: 128 for name in ("VREDSUM_BF16", "VREDMIN_BF16", "VREDMAX_BF16")},
     "VLI_ALL": 63, "VLI_ROW": 63, "VLI_COL": 31, "VLI_ONE": 31,
