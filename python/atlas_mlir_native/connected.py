@@ -236,17 +236,29 @@ def virtual_program(dispatch, base):
             values[op.results[0]] = b.op("virtual_vpu_unary", [value], [BF16], [BF16], 'kind = "relu"')
         else:
             raise ValueError("unsupported chain member")
-    result = values[end.operands[0]]
-    panels = result if isinstance(result, list) else [result]
-    output = dict(address=cursor, bytes=2048 * len(panels))
-    for index, value in enumerate(panels):
-        state = b.op("virtual_dma_store_bf16", [state, value, b.constant(cursor + index * 2048), b.constant(2048)],
-                     [STATE, BF16, "i32", "i32"], [STATE])
+    if members[-1].attributes["mapping"].data == PACK:
+        codes, exponent = (values[v] for v in end.operands)
+        outputs = [dict(address=cursor, bytes=1024), dict(address=cursor + 1024, bytes=32)]
+        state = b.op("virtual_dma_store_fp8", [state, codes, b.constant(cursor), b.constant(1024)],
+                     [STATE, FP8, "i32", "i32"], [STATE])
+        zero = b.constant(0)
+        for i in range(8):
+            state = _store(b, state, raw, zero, exponent if i == 0 else zero, i * 4)
+        state, page = b.op("virtual_restore", [state, raw], [STATE, SLOT], [STATE, FP8])
+        state = b.op("virtual_dma_store_fp8", [state, page, b.constant(cursor + 1024), b.constant(32)],
+                     [STATE, FP8, "i32", "i32"], [STATE])
+    else:
+        result, = (values[v] for v in end.operands)
+        panels = result if isinstance(result, list) else [result]
+        outputs = [dict(address=cursor, bytes=2048 * len(panels))]
+        for index, value in enumerate(panels):
+            state = b.op("virtual_dma_store_bf16", [state, value, b.constant(cursor + index * 2048), b.constant(2048)],
+                         [STATE, BF16, "i32", "i32"], [STATE])
     b.emit(f"return {state} : {STATE}")
     attrs = (f"atlas.input_dram_base = {base} : i64, atlas.output_dram_base = {cursor} : i64, "
-             f"atlas.output_dram_bytes = {output['bytes']} : i64")
+             f"atlas.output_dram_bytes = {sum(p['bytes'] for p in outputs)} : i64")
     source = f"module {{\n  func.func @forward() -> {STATE} attributes {{{attrs}}} {{\n" + "\n".join(b.lines) + "\n  }\n}\n"
-    return source, (ports, [output])
+    return source, (ports, outputs)
 
 
 def phase(tiles, adapter, dispatch, entry):
@@ -279,23 +291,31 @@ def phase(tiles, adapter, dispatch, entry):
     index, _, (inputs, outputs), _, _ = tiles.image(("chain", source), build)
     writes = [f"  if (ctx->io.write(ctx->io.context, {p['address']}u, inputs[{i}], {p['bytes']}u)) return -2;"
               for i, p in enumerate(inputs)]
-    result, = outputs
-    columns = result["bytes"] // 64
-    host = f"""
-int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
-  atlas_authored_context *ctx = context;
-{chr(10).join(writes)}
-  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
-  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
-  if (status) return status;
+    if len(outputs) == 2:
+        codes, exponent = outputs
+        readout = f"""
+  if (ctx->io.read(ctx->io.context, {codes['address']}u, outputs[0], {codes['bytes']}u)) return -2;
+  if (ctx->io.read(ctx->io.context, {exponent['address']}u, outputs[1], 4u)) return -2;"""
+    else:
+        result, = outputs
+        columns = result["bytes"] // 64
+        readout = f"""
   uint16_t *out = outputs[0];
   for (size_t c = 0; c < {columns}; c += 32) {{
     if (ctx->io.read(ctx->io.context, {result['address']}u + c * 64, (uint8_t *)ctx->result, 2048u)) return -2;
     for (size_t i = 0; i < 32; ++i)
       for (size_t j = 0; j < 32; ++j)
         out[i * {columns} + c + j] = ctx->result[j / 16 * 512 + i * 16 + j % 16];
-  }}
+  }}"""
+    host = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+{chr(10).join(writes)}
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+{readout}
   return 0;
 }}
 """
