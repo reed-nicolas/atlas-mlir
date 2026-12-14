@@ -174,3 +174,43 @@ def test_image_checks_physical_unit_and_seed_accumulator(tmp_path, pair):
         words[index] = f"{int(words[index], 16) ^ 0x80:08x}"
         with pytest.raises(ValueError, match="accumulator"):
             checked_image(design, words, counts, mapping=MAPPING)
+
+
+@pytest.mark.parametrize(("mapping", "kind", "ack"), [
+    ("mxu0_matmul", "retain_weight", "physical_weight_residency"),
+    ("mxu1_matmul", "retain_rounded_partial", "physical_partial_residency"),
+])
+def test_selected_chain_honors_residency(tmp_path, mapping, kind, ack):
+    from merlin.compiler.frontend.prepare import FrontendProgram
+    from merlin.compiler.interface.tiles import SOURCE, TILE
+    from merlin.compiler.pipeline import lower_prepared
+    from merlin.oot.repository.forms import supports_region
+
+    spec = Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec")).resolve()
+    design = load_design(spec)
+    policy = hooks.load(ROOT, manifest.load(ROOT))
+    module = ir.parse(tile_program(design, mapping))
+    block = ir.entry_function(module).body.block
+    first, ret = block.ops
+    second = tile_op(design, mapping, [*block.args, first.results[0]])
+    block.insert_op_before(second, ret)
+    block.erase_op(ret)
+    block.add_op(func.ReturnOp(second.results[0]))
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module).replace(TILE, SOURCE))
+    recipe = reference_recipe(design, mapping)
+
+    def lower():
+        return lower_prepared(prepared, [design], policy.plan, tile_recipe=recipe,
+                              supports_region=lambda r: supports_region(policy.manifest, r))
+
+    search = lower().dispatch_search
+    edge, = [r for r in search["tile_reuse_candidates"] if r["kind"] == kind]
+    policy.plan["placement"]["automatic"]["tile_reuse"] = {search["program_key"]: [edge["id"]]}
+    source = tmp_path / "chain.mlir"
+    source.write_text(lower().text)
+    assert source.read_text().count('"merlin_iface.dispatch"') == 1
+    context = tmp_path / "context.json"
+    context.write_text(json.dumps(hooks.context(policy, designs={design.name: str(spec)},
+                                                 recipe=recipe if mapping == MAPPING else None)))
+    receipt = compile(ROOT, source, tmp_path / "image", context=context)
+    assert [r["id"] for r in receipt[ack]] == [edge["id"]]
