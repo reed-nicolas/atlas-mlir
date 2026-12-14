@@ -116,7 +116,7 @@ The priority order and fusion list are replaced by declared families with Merlin
 
 ## Connected dispatch
 
-The authored DDR path binds supported source operations to numerical tile contracts before calling Merlin's prepared-program pipeline. The Atlas design lists legal transitions. The OOT manifest advertises the chain schedule and member mappings, and the plan prefers chains. Merlin chooses the cover and writes one `merlin_iface.dispatch` per selected chain. Inspect `compiled/mixed/interface.mlir` and the dispatch search in `compiled/mixed/program.json` for the member sites, SSA edges, and reuse requests.
+The authored DDR path binds supported source operations to numerical tile contracts before calling Merlin's prepared-program pipeline. The Atlas design lists legal transitions. The OOT manifest advertises whole-program raw chains, and the plan prefers chains. A partial raw cover keeps the existing tile route. Only the authenticated authored path enables quantizer, scaled product, and sign clamp chains within a larger program. Merlin chooses the cover and writes one `merlin_iface.dispatch` per selected chain. Inspect `compiled/mixed/interface.mlir` and the dispatch search in `compiled/mixed/program.json` for the member sites, SSA edges, and reuse requests.
 
 For a full 32 by 32 BF16 tile, the static reference quantizer returns E4M3 codes and an i32 exponent. MXU1 uses the codes and unmodified weight bytes. The scale computation consumes the same quantizer's exponent and the stored per-channel weight exponents. ReLU can feed another quantizer without a host round trip. Each selected chain produces one timed image. Any failed image proof stops compilation.
 

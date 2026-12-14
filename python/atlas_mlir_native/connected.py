@@ -1,5 +1,8 @@
 """Bind authored tile contracts and compile the chain selected by Merlin."""
 
+from dataclasses import replace
+from functools import partial
+
 import numpy as np
 from xdsl.dialects.builtin import StringAttr
 from xdsl.rewriter import Rewriter
@@ -51,6 +54,11 @@ def _contract(adapter, op):
             return RELU, None
 
 
+def authored_support(manifest):
+    scoped = replace(manifest, chain_scope="region", chain_mappings=(PACK, LINEAR, RELU))
+    return partial(supports_region, scoped)
+
+
 def schedule(adapter, commands, aliases):
     selection = adapter.image_selection
     adapter.chains = {}
@@ -85,12 +93,18 @@ def schedule(adapter, commands, aliases):
     prepared = FrontendProgram.from_prepared_ir(adapter.prepared.name, ir.print_generic(module),
                                                 captured=adapter.prepared)
     lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes,
-                             supports_region=lambda region: supports_region(policy.manifest, region))
+                             supports_region=authored_support(policy.manifest))
     function = ir.entry_function(ir.parse(lowered.text, dialects=adapter.dialects))
     dispatches = [op for op in function.body.block.ops if ir.op_name(op) == "merlin_iface.dispatch"]
     if not dispatches:
         return commands, {}
-    selected = {}
+    selected = prove_dispatches(adapter, contracts, dispatches)
+    commands = [dict(cmd, dispatch=selected[cmd["key"]]) if cmd["key"] in selected else cmd for cmd in commands]
+    return commands, {"dispatch_search": lowered.dispatch_search, "interface": lowered.text}
+
+
+def prove_dispatches(adapter, contracts, dispatches):
+    selected, chains = {}, {}
     for dispatch in dispatches:
         keys = tuple(s.data for s in dispatch.attributes["sites"])
         if (getattr(dispatch.attributes.get("schedule"), "data", None) != "chain"
@@ -102,11 +116,11 @@ def schedule(adapter, commands, aliases):
                     or member.attributes["prov.original_sites"] != adapter.nodes[key].attributes["prov.original_sites"]
                     or mapping == PACK and member.attributes["exponent"].value.data != exponent):
                 raise ValueError("selected tile differs from its authenticated binding")
-        adapter.chains[keys] = dispatch
+        chains[keys] = dispatch
         selected.update(dict.fromkeys(keys, keys[0]))
-        phase(selection.candidates, adapter, dispatch, "proof")
-    commands = [dict(cmd, dispatch=selected[cmd["key"]]) if cmd["key"] in selected else cmd for cmd in commands]
-    return commands, {"dispatch_search": lowered.dispatch_search, "interface": lowered.text}
+        phase(adapter.image_selection.candidates, adapter, dispatch, "proof")
+    adapter.chains = chains
+    return selected
 
 
 def _word(b, state, slot, index, offset=0):
