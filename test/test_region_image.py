@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os
 
 S, T, P = '!atlas.virtual_state', '!atlas.virtual_bf16', '!atlas.virtual_spill'
 SIZE = 2048
-X, Y, Z, W = (DRAM_BASE + n * 8192 for n in range(4))
+X, Y, Z, W = (DRAM_BASE + n * SIZE for n in range(4))
 CONTROL = DRAM_BASE + 65536
 SIDE = 195584
 NOP = 0x00000013
@@ -41,6 +41,15 @@ def double(source, destination):
             f'%loaded, %tile = "atlas.virtual_dma_load_bf16"(%start, %from, %size) : ({S}, i32, i32) -> ({S}, {T})',
             f'%twice = "atlas.virtual_vpu_binary"(%tile, %tile) {{kind = "add"}} : ({T}, {T}) -> {T}',
             f'%stored = "atlas.virtual_dma_store_bf16"(%loaded, %twice, %to, %size) : ({S}, {T}, i32, i32) -> {S}',
+            f'return %stored : {S}']
+
+
+def total(first, second, destination):
+    return [address('one', first), address('two', second), address('to', destination),
+            f'%a, %left = "atlas.virtual_dma_load_bf16"(%start, %one, %size) : ({S}, i32, i32) -> ({S}, {T})',
+            f'%b, %right = "atlas.virtual_dma_load_bf16"(%a, %two, %size) : ({S}, i32, i32) -> ({S}, {T})',
+            f'%sum = "atlas.virtual_vpu_binary"(%left, %right) {{kind = "add"}} : ({T}, {T}) -> {T}',
+            f'%stored = "atlas.virtual_dma_store_bf16"(%b, %sum, %to, %size) : ({S}, {T}, i32, i32) -> {S}',
             f'return %stored : {S}']
 
 
@@ -124,27 +133,89 @@ def target():
     return dict(design=design, geometry=TileABI.selected(design, bin_dir()), binaries=bin_dir())
 
 
+def body(make, **options):
+    """A test lowering that builds `make(operand firsts, result first)` at the given slot spans."""
+    return lambda operands, results, geometry: program(make([first for first, _ in operands], results[0][0]),
+                                                      output=results[0][0], **options)
+
+
+LOWERINGS = {
+    'double': body(lambda reads, at: double(reads[0], at)),
+    'total': body(lambda reads, at: total(reads[0], reads[1], at)),
+    'twice': body(lambda reads, at: total(reads[0], reads[0], at)),
+    'stray': body(lambda reads, at: double(W, at)),
+    'sum': body(lambda reads, at: total(Y, W, at)),
+    'direct': body(lambda reads, at: total(Y, X, at)),
+    'once': body(lambda reads, at: one_branch(False)),
+    'both': body(lambda reads, at: one_branch(True)),
+    'init': body(lambda reads, at: pinned('contraction_side_init', at), side=True),
+    'reader': body(lambda reads, at: pinned('contraction_side', at), side=True),
+    'spill': body(lambda reads, at: scatter(at)),
+    'late': body(lambda reads, at: scatter(at, resident=True), side=True),
+    'side-once': body(lambda reads, at: side_on_branch(False), side=True),
+    'side-both': body(lambda reads, at: side_on_branch(True), side=True),
+    'argument': body(lambda reads, at: double(reads[0], at), argument=True),
+    'one': body(lambda reads, at: double(reads[0], at), contract=1),
+    'two': body(lambda reads, at: double(reads[0], at), contract=2),
+}
+@pytest.fixture(scope='module', autouse=True)
+def synthetic():
+    """Lower the test implementations to the synthetic bodies and every other one as production does."""
+    from atlas_mlir_native import region_image
+
+    production = region_image.stream_lowering
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(region_image, 'stream_lowering', lambda name: LOWERINGS.get(name) or production(name))
+        yield
+
+
+PLAN = {'x': (X, X + SIZE), 'y': (Y, Y + SIZE), 'z': (Z, Z + SIZE), 'w': (W, W + SIZE)}
+PAIR = ('double x:y', 'double y:z')
+
+
+def merlin(*rows):
+    """deployment.json and linked program, one 'implementation reads:writes' row per call.
+
+    An implementation named host runs on the host; every other row is a device call.
+    """
+    names = [row.split()[0] for row in rows]
+    slots = [row.split(None, 1)[1].split(':') if ' ' in row else ['', ''] for row in rows]
+    targets = ['host' if name == 'host' else 'device' for name in names]
+    regions = [dict(target=kind, operations=[f'op{i}'], inputs=reads.split(), outputs=writes.split())
+               for i, (kind, (reads, writes)) in enumerate(zip(targets, slots))]
+    instructions = [dict(key=f'op{i}', target=kind, op=name, reads=region['inputs'], writes=region['outputs'])
+                    for i, (kind, name, region) in enumerate(zip(targets, names, regions))]
+    written = {slot for region in regions for slot in region['outputs']}
+    program = dict(regions=regions, instructions=instructions, bindings=[],
+                   inputs=list(dict.fromkeys(s for r in regions for s in r['inputs'] if s not in written)))
+    calls = [dict(placement='host' if kind == 'host' else 'accelerator', context_index=i)
+             for i, kind in enumerate(targets)]
+    return dict(deployment=dict(calls=calls), program=program)
+
+
 @pytest.fixture(scope='module')
 def build(target, tmp_path_factory):
-    from atlas_mlir_native.region_image import fragment
+    from atlas_mlir_native.region_image import lower
 
     built = {}
 
-    def make(name, body, *, output, last=False, **options):
-        key = (name, last)
+    def make(call, *, rows=PAIR, plan=PLAN, last=False):
+        slots = rows[call].split(None, 1)[1].replace(':', ' ').split()
+        key = (call, rows[call], last, tuple(plan.get(slot) for slot in slots))
         if key not in built:
-            built[key] = fragment(program(body, output=output, **options), tmp_path_factory.mktemp(name) / 'work',
-                                  last=last, **target)
+            built[key] = lower(**merlin(*rows), call=call, plan=plan,
+                               out=tmp_path_factory.mktemp(rows[call].split()[0]) / 'work', last=last, **target)
         return built[key]
     return make
 
 
-def gate(target, **overrides):
-    return dict(inputs=[(X, X + SIZE)], parameters=[], cap=128_000_000, **target) | overrides
+def gate(target, rows=PAIR, **overrides):
+    return dict(parameters=[], window=(DRAM_BASE, 1 << 20), cap=128_000_000,
+                **merlin(*rows), **target) | overrides
 
 
 def pair(build, *, last=True):
-    return [build('a', double(X, Y), output=Y), build('b', double(Y, Z), output=Z, last=last)]
+    return [build(0), build(1, last=last)]
 
 
 def refused(fragments, target, message, **overrides):
@@ -154,17 +225,21 @@ def refused(fragments, target, message, **overrides):
         link(fragments, **gate(target, **overrides))
 
 
-def exact_and_mutated(region, values, expected, tmp_path):
+def launch(image, memory, base, destination):
     from penguin_application import execute
 
-    rows = [dict(word_u32=word) for (word,) in struct.iter_unpack('<I', region.image)]
-    memory = bytearray(3 * 8192 + SIZE)
+    rows = [dict(word_u32=word) for (word,) in struct.iter_unpack('<I', image)]
+    return execute(dict(instructions=rows), bytes(memory), base, destination)[0]
+
+
+def exact_and_mutated(region, values, expected, tmp_path):
+    memory = bytearray(4 * SIZE)
     memory[:SIZE] = struct.pack(f'<{len(values)}H', *values)
     expected = struct.pack(f'<{len(values)}H', *expected)
-    actual, _ = execute(dict(instructions=rows), bytes(memory), DRAM_BASE, tmp_path / 'exact')
+    actual = launch(region.image, memory, DRAM_BASE, tmp_path / 'exact')
     assert actual[Z - DRAM_BASE:Z - DRAM_BASE + SIZE] == expected
     memory[5] ^= 0x01
-    mutated, _ = execute(dict(instructions=rows), bytes(memory), DRAM_BASE, tmp_path / 'mutated')
+    mutated = launch(region.image, memory, DRAM_BASE, tmp_path / 'mutated')
     assert mutated[Z - DRAM_BASE:Z - DRAM_BASE + SIZE] != expected
 
 
@@ -177,60 +252,229 @@ def test_two_fragments_run_exact_and_a_one_byte_mutation_mismatches(build, targe
     exact_and_mutated(link(pair(build), **gate(target)), VALUES, [value + 0x100 for value in VALUES], tmp_path)
 
 
-def test_a_read_of_an_unwritten_byte_is_refused(build, target):
+def test_a_read_outside_the_bound_ports_is_refused(build, target):
     from atlas_mlir_native.region_image import link
 
-    reader = build('w', double(W, Z), output=Z, last=True)
-    refused([build('a', double(X, Y), output=Y), reader], target, 'which no earlier fragment always writes')
+    rows = ('double x:y', 'stray y:z')
+    reader = build(1, rows=rows, last=True)
+    refused([build(0, rows=rows), reader], target, 'outside its bound ports', rows=rows)
     cleared = json.loads(reader.receipt) | dict(loads=[])
     forged = dataclasses.replace(reader, receipt=json.dumps(cleared, sort_keys=True))
-    refused([build('a', double(X, Y), output=Y), forged], target, 'receipt differs from its proofs')
+    refused([build(0, rows=rows), forged], target, 'receipt differs from its proofs', rows=rows)
     link(pair(build), **gate(target))
 
 
 def test_a_byte_written_on_one_branch_only_is_refused(build, target):
     from atlas_mlir_native.region_image import link
 
-    refused([build('once', one_branch(False), output=Y), pair(build)[1]], target, 'which no earlier fragment always writes')
-    link([build('both', one_branch(True), output=Y), pair(build)[1]], **gate(target))
+    once, both = ('once x:y', 'double y:z'), ('both x:y', 'double y:z')
+    refused([build(0, rows=once), build(1, rows=once, last=True)], target,
+            'fragment 0 does not always write byte .* of its result y', rows=once)
+    link([build(0, rows=both), build(1, rows=both, last=True)], **gate(target, rows=both))
 
 
 def test_a_pinned_slot_needs_an_initializer_and_no_write_between(build, target):
     from atlas_mlir_native.region_image import link
 
-    first = build('init', pinned('contraction_side_init', Y), output=Y, side=True)
-    keep = build('keep', double(X, W), output=W)
-    reader = build('reader', pinned('contraction_side', Z), output=Z, side=True, last=True)
-    refused([first, build('spill', scatter(W), output=W), reader], target, 'may write pinned VMEM')
-    refused([keep, reader], target, 'no earlier fragment initializes')
-    late = build('late', scatter(Z, resident=True), output=Z, side=True, last=True)
-    refused([first, late], target, 'may write pinned VMEM .* before reading it')
-    link([first, keep, reader], **gate(target))
+    rows, spill = ('init x:y', 'double x:w', 'reader :z'), ('init x:y', 'spill x:w', 'reader :z')
+    first, keep, reader = build(0, rows=rows), build(1, rows=rows), build(2, rows=rows, last=True)
+    refused([first, build(1, rows=spill), reader], target, 'may write pinned VMEM', rows=spill)
+    refused([keep, reader], target, 'no earlier fragment initializes', rows=rows)
+    late = ('init x:y', 'double x:w', 'late :z')
+    refused([first, build(2, rows=late, last=True)], target, 'may write pinned VMEM .* before reading it', rows=late)
+    link([first, keep, reader], **gate(target, rows=rows))
 
 
 def test_a_pinned_slot_saved_on_one_branch_only_is_refused(build, target, tmp_path):
     from atlas_mlir_native.region_image import link
 
-    reader = build('reader', pinned('contraction_side', Z), output=Z, side=True, last=True)
-    refused([build('side-once', side_on_branch(False), output=Y, side=True), reader], target,
-            'no earlier fragment initializes')
-    region = link([build('side-both', side_on_branch(True), output=Y, side=True), reader], **gate(target))
+    once, both = ('side-once x:y', 'reader :z'), ('side-both x:y', 'reader :z')
+    refused([build(0, rows=once), build(1, rows=once, last=True)], target, 'no earlier fragment initializes',
+            rows=once)
+    region = link([build(0, rows=both), build(1, rows=both, last=True)], **gate(target, rows=both))
     skipped = [0] + VALUES[1:]
     exact_and_mutated(region, skipped, skipped, tmp_path)
 
 
+def test_a_chain_of_stream_images_at_planned_slots_matches_the_three_run_alone(target, tmp_path):
+    from atlas_mlir_native.families import vpu_family
+    from atlas_mlir_native.region_image import link, lower
+    from atlas_mlir_native.vpu_image import compile_stream_image
+
+    tiles, span = 2, 2 * SIZE
+    names = ('aten.mul.Tensor', 'aten.add.Tensor', 'aten.silu.default')
+    rows = [vpu_family(name) for name in names]
+    x, w1, w2, y, z, o = (DRAM_BASE + n * span for n in range(6))
+    operands, results = [(x, w1), (y, w2), (z,)], [y, z, o]
+    values = {at: struct.pack(f'<{span // 2}H', *((0x3c00 + index * seed % 0x500) | (index * seed % 7 == 0) << 15
+                                                   for index in range(span // 2)))
+              for at, seed in ((x, 37), (w1, 101), (w2, 59))}
+    alone = dict(values)
+    for row, firsts, result in zip(rows, operands, results):
+        image, (inputs, outputs) = compile_stream_image(row, tiles, out=tmp_path / f'{row.name}-alone', **target)
+        base = inputs[0]['address']
+        memory = bytearray(outputs[-1]['address'] + SIZE - base)
+        for n, slot in enumerate(inputs):
+            tile = n // len(firsts) * SIZE
+            at = slot['address'] - base
+            memory[at:at + SIZE] = alone[firsts[n % len(firsts)]][tile:tile + SIZE]
+        after = launch(image, memory, base, tmp_path / f'{row.name}-run')
+        alone[result] = b''.join(after[slot['address'] - base:][:SIZE] for slot in outputs)
+
+    chain = tuple(f'{name} {slots}' for name, slots in zip(names, ('x w1:y', 'y w2:z', 'z:o')))
+    plan = {name: (at, at + span) for name, at in (('x', x), ('w1', w1), ('w2', w2), ('y', y), ('z', z), ('o', o))}
+    pieces = [lower(**merlin(*chain), call=call, plan=plan, out=tmp_path / row.name, last=row is rows[-1], **target)
+              for call, row in enumerate(rows)]
+    region = link(pieces, **gate(target, rows=chain))
+    memory = bytearray(6 * span)
+    for at in (x, w1, w2):
+        memory[at - DRAM_BASE:at - DRAM_BASE + span] = values[at]
+    actual = launch(region.image, memory, DRAM_BASE, tmp_path / 'region')
+    assert all(actual[at - DRAM_BASE:][:span] == alone[at] for at in results)
+    memory[5] ^= 0x01
+    mutated = launch(region.image, memory, DRAM_BASE, tmp_path / 'mutated')
+    assert mutated[o - DRAM_BASE:][:span] != alone[o]
+
+
+def test_overlapping_output_windows_are_refused(build, target):
+    from atlas_mlir_native.region_image import link
+
+    rows = ('double x:y', 'double x:u')
+    again = build(1, rows=rows, plan=PLAN | {'u': (Y, Y + SIZE)}, last=True)
+    refused([build(0), again], target, 'must not overlap', rows=rows)
+    link(pair(build), **gate(target))
+
+
+def test_each_fragment_keeps_the_call_and_slots_it_was_lowered_from(build, target):
+    from atlas_mlir_native.region_image import link
+
+    rows, other = ('double x:y', 'double x:w', 'double y:z'), ('double x:y', 'double x:w', 'double w:z')
+    a, c, d = build(0, rows=rows), build(1, rows=rows), build(2, rows=rows, last=True)
+    moved = build(2, rows=rows, plan=PLAN | {'y': (W, W + SIZE)}, last=True)
+    refused([c, a, moved], target, 'fragment 1 lowers call 0, out of the Merlin dispatch order', rows=rows)
+    refused([a, c, moved], target, 'fragment 2 reads y at .*, not where producer fragment 0 writes it', rows=rows)
+    refused([a, c, d], target, 'slots that differ from call 2', rows=other)
+    hosted = merlin(*rows)['deployment']
+    hosted['calls'][1]['placement'] = 'host'
+    refused([a, c, d], target, 'deployment calls differ from the linked program', rows=rows, deployment=hosted)
+    refused([a, build(2, rows=other, last=True)], target, 'which call 1 writes inside the region', rows=other)
+    link([a, c, d], **gate(target, rows=rows))
+
+
+def test_each_fragment_keeps_the_linked_operation_it_was_lowered_from(build, target, tmp_path):
+    from atlas_mlir_native.region_image import Refused, link, lower
+
+    good = pair(build)
+    refused(good, target, r"fragment 1 was lowered from operations \[\['op1', 'double'\]\], not those of call 1",
+            rows=('double x:y', 'twice y:z'))
+    renamed = merlin(*PAIR)
+    renamed['program']['regions'][1]['operations'] = ['op7']
+    renamed['program']['instructions'][1]['key'] = 'op7'
+    refused(good, target, 'fragment 1 was lowered from operations', **renamed)
+    with pytest.raises(Refused, match=r"call 0 operations \[\['op0', 'unknown'\]\] have no lowering"):
+        lower(**merlin('unknown x:y', 'double y:z'), call=0, plan=PLAN, out=tmp_path / 'none', last=False, **target)
+    link(good, **gate(target))
+
+
+def test_a_same_footprint_replacement_is_refused_whatever_the_compile_directory_holds(target, tmp_path):
+    from atlas_mlir_native.region_image import Fragment, link, lower
+
+    adds, muls = ((f'{name} x w:y', 'aten.silu.default y:z') for name in ('aten.add.Tensor', 'aten.mul.Tensor'))
+    add, silu = (lower(**merlin(*adds), call=call, plan=PLAN, out=tmp_path / f'add{call}', last=call == 1, **target)
+                 for call in (0, 1))
+    mul = lower(**merlin(*muls), call=0, plan=PLAN, out=tmp_path / 'mul', last=False, **target)
+    assert mul.image != add.image and json.loads(mul.member)['operands'] == json.loads(add.member)['operands']
+    replacement = lambda name: LOWERINGS.get('twice')
+    with pytest.raises(TypeError):
+        lower(**merlin(*adds), call=0, plan=PLAN, out=tmp_path / 'resolver', last=False, lowering=replacement,
+              **target)
+    with pytest.raises(TypeError):
+        link([add, silu], **gate(target, rows=adds), lowering=replacement)
+
+    def directory(name, machine, virtual):
+        work = tmp_path / name
+        shutil.copytree(machine.work, work)
+        shutil.copy(virtual.work / 'virtual.mlir', work / 'virtual.mlir')
+        (work / 'member.json').write_text(add.member)
+        return work
+    for name, virtual in (('mul-record', mul), ('mul-machine-add-source', add)):
+        forged = Fragment(directory(name, mul, virtual), mul.image, mul.receipt, add.member)
+        refused([forged, silu], target, 'fragment 0 is not the image of call 0 at its recorded slots', rows=adds)
+    stale = Fragment(directory('add-image-mul-machine', mul, mul), add.image, add.receipt, add.member)
+    assert link([stale, silu], **gate(target, rows=adds)) == link([add, silu], **gate(target, rows=adds))
+
+
+def test_deployment_context_and_placement_match_the_linked_regions_exactly(build, target, tmp_path):
+    from atlas_mlir_native.region_image import Refused, link, lower
+
+    rows = (*PAIR, 'host z:w')
+    for index, field, value in ((0, 'context_index', None), (2, 'placement', None), (0, 'context_index', False),
+                                (1, 'context_index', True), (1, 'context_index', 1.0), (1, 'context_index', '1'),
+                                (0, 'placement', 'Accelerator'), (0, 'placement', 'device'), (1, 'placement', ''),
+                                (2, 'placement', 'cpu'), (2, 'placement', 'Host'), (2, 'placement', 'accelerator')):
+        deployment = merlin(*rows)['deployment']
+        if value is None:
+            del deployment['calls'][index][field]
+        else:
+            deployment['calls'][index][field] = value
+        refused(pair(build), target, 'deployment calls differ from the linked program regions', rows=rows,
+                deployment=deployment)
+        with pytest.raises(Refused, match='deployment calls differ from the linked program regions'):
+            lower(deployment, merlin(*rows)['program'], call=0, plan=PLAN, out=tmp_path / 'never', last=False,
+                  **target)
+    link(pair(build), **gate(target, rows=rows))
+
+
+def test_an_unbound_load_of_another_members_bytes_is_refused(build, target):
+    from atlas_mlir_native.region_image import link
+
+    rows = ('double x:y', 'double x:w', 'sum y:z')
+    a, c = build(0, rows=rows), build(1, rows=rows)
+    refused([a, c, build(2, rows=rows, last=True)], target, f'fragment 2 reads byte {W:#x} outside its bound ports',
+            rows=rows)
+    rows = ('double x:y', 'double x:w', 'total y w:z')
+    link([a, c, build(2, rows=rows, last=True)], **gate(target, rows=rows))
+
+
+def test_a_member_may_load_a_declared_region_input_directly(build, target):
+    from atlas_mlir_native.region_image import link
+
+    rows = ('double x:y', 'direct y:z')
+    link([build(0, rows=rows), build(1, rows=rows, last=True)], **gate(target, rows=rows))
+
+
+def test_empty_reversed_and_non_integer_slot_spans_are_refused(build, target, tmp_path):
+    from atlas_mlir_native.region_image import Fragment, Refused, link, lower
+
+    rows = ('double x:y', 'total y x:z')
+    direct = build(1, rows=rows, last=True)
+    for index, span in enumerate(((Y + SIZE, Y), (Y, Y), (Y, float(Y + SIZE)), (True, Y))):
+        with pytest.raises(Refused, match='slot y needs a nonempty integer DRAM span'):
+            lower(**merlin(*rows), call=1, plan=PLAN | {'y': span},
+                  out=tmp_path / f'lower{index}', last=True, **target)
+        record = json.loads(direct.member)
+        record['operands'][0] = ['y', *span]
+        work = shutil.copytree(direct.work, tmp_path / f'forged{index}')
+        member = json.dumps(record, sort_keys=True)
+        (work / 'member.json').write_text(member)
+        refused([build(0), Fragment(work, direct.image, direct.receipt, member)], target,
+                'slot y needs a nonempty integer DRAM span', rows=rows)
+    link([build(0), direct], **gate(target, rows=rows))
+
+
 def test_timing_premises_from_outside_a_fragment_are_refused(build, target):
-    refused([build('one', double(X, Y), output=Y, contract=1), build('two', double(Y, Z), output=Z, last=True, contract=2)],
-            target, 'timing proof assumes input-dram-contract')
+    rows = ('one x:y', 'two y:z')
+    refused([build(0, rows=rows), build(1, rows=rows, last=True)], target, 'timing proof assumes input-dram-contract',
+            rows=rows)
 
 
 def test_exits_arguments_bytes_and_bound_are_checked(build, target):
     from atlas_mlir_native.region_image import Refused, admit, link
 
-    good = pair(build)
-    refused([build('a', double(X, Y), output=Y, last=True), good[1]], target, 'does not fall through')
+    good, entry = pair(build), ('argument x:y', 'double y:z')
+    refused([build(0, last=True), good[1]], target, 'does not fall through')
     refused(pair(build, last=False), target, 'does not complete the region')
-    refused([build('argument', double(X, Y), output=Y, argument=True), good[1]], target, 'entry arguments')
+    refused([build(0, rows=entry), good[1]], target, 'entry arguments', rows=entry)
     image = bytearray(b''.join(piece.image for piece in good))
     image[4] ^= 0x01
     with pytest.raises(Refused, match='joined bytes differ'):
@@ -241,11 +485,12 @@ def test_exits_arguments_bytes_and_bound_are_checked(build, target):
 
 
 def test_the_exit_stall_keeps_the_join_inside_every_issue_floor(build, target, tmp_path):
-    from atlas_mlir_native.region_image import Fragment
+    from atlas_mlir_native.region_image import Fragment, Refused, _proved
     from atlas_mlir_native.vpu_image import _tool_module
 
     floors = _tool_module('check_delay_floors')
-    first, second = build('init', pinned('contraction_side_init', Y), output=Y, side=True), pair(build)[1]
+    rows = ('init x:y', 'double y:z')
+    first, second = build(0, rows=rows), build(1, rows=rows, last=True)
     words = list(struct.unpack(f'<{len(first.image) // 4}I', first.image))
     names = [name for name, _ in floors._decode(target['design'], first.image)]
     exit_ = next(at for at, name in enumerate(names) if name == 'JAL' and floors.redirect_target(
@@ -271,5 +516,7 @@ def test_the_exit_stall_keeps_the_join_inside_every_issue_floor(build, target, t
                              machine)
     assert count == 2
     (drained / 'machine.mlir').write_text(machine)
-    refused([Fragment(drained, struct.pack(f'<{len(words)}I', *words), first.receipt), second], target,
-            'fails its proofs: .*atlas.complete waits')
+    with pytest.raises(Refused, match='fails its proofs: .*atlas.complete waits'):
+        _proved(drained, target['binaries'])
+    refused([Fragment(drained, struct.pack(f'<{len(words)}I', *words), first.receipt, first.member), second], target,
+            'fragment 0 is not the image of call 0 at its recorded slots', rows=rows)

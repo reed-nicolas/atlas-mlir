@@ -60,7 +60,7 @@ class RegionCompositionContractTest(unittest.TestCase):
 
 
     def test_dependency_and_incomplete_stage_contracts_are_rejected(self):
-        from atlas_mlir_native.binding import DRAM_BASE
+        from atlas_mlir_native.native_support import DRAM_BASE
         from atlas_mlir_native.region_composition import DeviceBuffer, VirtualStage, _contract
 
         buffers = tuple(DeviceBuffer(name, DRAM_BASE + index * 2048, 2048, "bf16_tiles")

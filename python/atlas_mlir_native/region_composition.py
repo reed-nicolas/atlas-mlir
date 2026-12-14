@@ -6,7 +6,7 @@ host conversions, rewrite addresses, change arithmetic, or join program sets.
 
 from __future__ import annotations
 
-from .binding import io_memory_base as selected_io_base
+from .native_support import io_memory_base as selected_io_base
 from atlas_mlir_native.options import current_codegen_options
 
 import hashlib
@@ -34,7 +34,7 @@ class VirtualStage:
 
 
 def _contract(stages, buffers, initialized, outputs, io_memory_bytes, io_memory_base=None):
-    from .binding import TILE_BYTES
+    from .native_support import TILE_BYTES, validate_io_window
 
     if io_memory_base is None:
         io_memory_base = selected_io_base()
@@ -45,7 +45,6 @@ def _contract(stages, buffers, initialized, outputs, io_memory_bytes, io_memory_
         raise ValueError("composition I/O window must contain whole positive slots")
     if type(io_memory_base) is not int or io_memory_base % TILE_BYTES or io_memory_base + io_memory_bytes > 1 << 32:
         raise ValueError("composition I/O window exceeds the 32-bit buffer ABI")
-    from .binding import validate_io_window
     validate_io_window(io_memory_base, io_memory_bytes)
     by_name = {buffer.name: buffer for buffer in buffers}
     if len(by_name) != len(buffers) or any(not key for key in by_name):

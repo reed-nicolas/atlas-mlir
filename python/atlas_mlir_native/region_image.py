@@ -1,10 +1,10 @@
 """One image per region: fragments proved alone, joined by concatenation behind one gate.
 
 Every fragment but the last compiles with `atlas.fallthrough_exit`, so its exit
-jumps to the word after its image. The gate proves every fragment again from its
-compile directory, so the receipt and bound it uses belong to the exact bytes it
-joins. It admits the joined bytes only when every join condition holds and
-refuses the region otherwise.
+jumps to the word after its image. The gate compiles and proves every fragment
+again from the source its linked call lowers to, so the receipt and bound it uses
+belong to the exact bytes it joins. It admits the joined bytes only when every
+join condition holds and refuses the region otherwise.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import tempfile
 
 ECALL = 0x00000073
 
@@ -28,6 +29,7 @@ class Fragment:
     work: Path
     image: bytes
     receipt: str
+    member: str = ''
 
 
 @dataclass(frozen=True)
@@ -41,14 +43,93 @@ def fragment(source, out, *, last, design, geometry, binaries):
     """Compile and prove one fragment, in fallthrough form unless it ends the region."""
     from . import vpu_image
 
-    if not last:
-        source, count = re.subn(r'(func\.func @[\w.$]+\([^)]*\)[^{]*?attributes \{)',
-                                r'\1atlas.fallthrough_exit, ', source, count=1)
-        if count != 1:
-            raise Refused('fragment source has no function attributes')
     out = Path(out)
-    image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
+    image, _, _ = vpu_image.compile_virtual(source if last else _fallthrough(source), design, geometry, binaries, out)
     return Fragment(out, bytes(image), _proved(out, binaries))
+
+
+def _fallthrough(source):
+    source, count = re.subn(r'(func\.func @[\w.$]+\([^)]*\)[^{]*?attributes \{)',
+                            r'\1atlas.fallthrough_exit, ', source, count=1)
+    if count != 1:
+        raise Refused('fragment source has no function attributes')
+    return source
+
+
+def _calls(deployment, program):
+    """deployment.json calls, checked one to one against the linked program's regions."""
+    calls, regions = deployment.get('calls'), program['regions']
+    if not isinstance(calls, list) or len(calls) != len(regions) or any(
+            not isinstance(call, dict) or type(call.get('context_index')) is not int
+            or call['context_index'] != index
+            or call.get('placement') != {'device': 'accelerator', 'host': 'host'}.get(region['target'])
+            for index, (call, region) in enumerate(zip(calls, regions))):
+        raise Refused('deployment calls differ from the linked program regions')
+    return calls, regions
+
+
+def _operations(program, call):
+    """The linked operations of `call` as [key, implementation] pairs."""
+    implementations = {row['key']: row['op'] for row in program['instructions']}
+    return [[key, implementations.get(key)] for key in program['regions'][call]['operations']]
+
+
+def stream_lowering(implementation):
+    """The VPU stream image builder for a linked pointwise implementation, or None."""
+    from .families import vpu_family
+    from .vpu_image import stream_source
+
+    row = vpu_family(implementation)
+    if row is None or row.plan or not row.inputs:
+        return None
+
+    def build(operands, results, geometry):
+        (first, end), = results
+        tiles = (end - first) // 2048
+        if (end - first) % 2048 or any(high - low != end - first for low, high in operands):
+            raise Refused(f'{implementation} needs whole tiles of equal size at every slot')
+        slots = ([dict(address=low + t * 2048) for t in range(tiles) for low, _ in operands],
+                 [dict(address=first + t * 2048) for t in range(tiles)])
+        return stream_source(row, tiles, geometry, slots)[0]
+    return build
+
+
+def _source(program, call, operands, results, geometry):
+    """The virtual source of `call`'s only linked operation at these slot spans, from `stream_lowering`."""
+    operations = _operations(program, call)
+    build = stream_lowering(operations[0][1]) if len(operations) == 1 else None
+    if build is None:
+        raise Refused(f'call {call} operations {operations} have no lowering')
+    return build([span for _, span in operands], [span for _, span in results], geometry)
+
+
+def _span(slot, span):
+    if (not isinstance(span, (tuple, list)) or len(span) != 2 or any(type(value) is not int for value in span)
+            or span[0] >= span[1]):
+        raise Refused(f'slot {slot} needs a nonempty integer DRAM span, not {span!r}')
+    return tuple(span)
+
+
+def lower(deployment, program, call, plan, out, *, last, design, geometry, binaries):
+    """Compile deployment call `call` of the linked program as a fragment at its planned slots.
+
+    The source is `stream_lowering` of the call's one linked implementation, given
+    the (first, end) span of each operand and result slot in the program's order.
+    The fragment records the call, its operations, these spans, and whether it ends
+    the region in its compile directory, where the gate reads them.
+    """
+    calls, regions = _calls(deployment, program)
+    if type(call) is not int or not 0 <= call < len(calls) or calls[call]['placement'] != 'accelerator':
+        raise Refused(f'call {call!r} is not an accelerator call of the linked program')
+    operands, results = ([(slot, _span(slot, plan.get(slot))) for slot in regions[call][key]]
+                         for key in ('inputs', 'outputs'))
+    piece = fragment(_source(program, call, operands, results, geometry), out, last=last,
+                     design=design, geometry=geometry, binaries=binaries)
+    member = json.dumps(dict(call=call, last=last, operations=_operations(program, call),
+                             operands=[(slot, *span) for slot, span in operands],
+                             results=[(slot, *span) for slot, span in results]), sort_keys=True)
+    (piece.work / 'member.json').write_text(member)
+    return Fragment(piece.work, piece.image, piece.receipt, member)
 
 
 def _proved(work, binaries):
@@ -95,20 +176,111 @@ def _overlap(spans, others):
     return None
 
 
-def admit(image, fragments, *, inputs, parameters, cap, design, geometry, binaries):
-    """The region when `image` joins `fragments` under every join condition."""
+def _members(fragments, deployment, program, geometry):
+    """Each fragment's call and slots from its compile directory, with the fragment producing each operand.
+
+    The producer of an operand is the latest earlier call of the linked program that
+    writes it. An operand no fragment produces is a region input. Each record also
+    carries the source that `stream_lowering` gives for its call at its spans.
+    """
+    calls, regions = _calls(deployment, program)
+    bound = {*program['inputs'], *program['bindings']}
+    records, positions = [], {}
+    for index, piece in enumerate(fragments):
+        path = Path(piece.work) / 'member.json'
+        if not piece.member or not path.is_file() or path.read_text() != piece.member:
+            raise Refused(f'fragment {index} has no record of the call it was lowered from')
+        record = json.loads(piece.member)
+        call = record['call']
+        if type(call) is not int or not 0 <= call < len(calls) or calls[call]['placement'] != 'accelerator':
+            raise Refused(f'fragment {index} was lowered from {call!r}, which is not an accelerator call')
+        if ([row[0] for row in record['operands']] != regions[call]['inputs']
+                or [row[0] for row in record['results']] != regions[call]['outputs']):
+            raise Refused(f'fragment {index} was lowered with slots that differ from call {call}')
+        if type(record.get('last')) is not bool:
+            raise Refused(f'fragment {index} does not record whether it ends the region')
+        if record['operations'] != _operations(program, call):
+            raise Refused(f"fragment {index} was lowered from operations {record['operations']}, not those of "
+                          f'call {call}')
+        if positions and call <= max(positions):
+            raise Refused(f'fragment {index} lowers call {call}, out of the Merlin dispatch order')
+        positions[call] = index
+        operands = [(slot, _span(slot, span)) for slot, *span in record['operands']]
+        results = [(slot, _span(slot, span)) for slot, *span in record['results']]
+        source = _source(program, call, operands, results, geometry)
+        records.append(dict(operands=operands, results=dict(results), call=call, last=record['last'], source=source))
+    first, ports, inputs = min(positions), [], {}
+    for index, record in enumerate(records):
+        reads = []
+        for slot, span in record['operands']:
+            writer = max((j for j in range(record['call']) if slot in regions[j]['outputs']), default=None)
+            if writer in positions:
+                producer = positions[writer]
+                if span != records[producer]['results'][slot]:
+                    raise Refused(f'fragment {index} reads {slot} at {span}, not where producer fragment '
+                                  f'{producer} writes it')
+            elif writer is not None and writer > first:
+                raise Refused(f'call {record["call"]} reads {slot}, which call {writer} writes inside the region')
+            elif writer is None and slot not in bound:
+                raise Refused(f'call {record["call"]} reads {slot}, which no call writes and the program does not bind')
+            else:
+                producer = None
+                if inputs.setdefault(slot, span) != span:
+                    raise Refused(f'fragment {index} reads region input {slot} at {span}, not {inputs[slot]}')
+            reads.append((slot, span, producer))
+        ports.append(reads)
+    return records, ports, inputs
+
+
+def _plan(receipts, inputs, ports, window):
+    """Region inputs and output windows as one buffer contract, read in the program's order."""
+    from .region_composition import DeviceBuffer, VirtualStage, _contract
+
+    buffers = [DeviceBuffer(f'input {slot}', first, end - first, 'region input') for slot, (first, end) in inputs.items()]
+    stages = []
+    for index, receipt in enumerate(receipts):
+        if len(receipt['output']) != 1:
+            raise Refused(f'fragment {index} declares no output window')
+        (start, stop), = receipt['output']
+        buffers.append(DeviceBuffer(f'fragment {index}', start, stop - start, 'fragment output'))
+        reads = tuple(f'input {slot}' if producer is None else f'fragment {producer}'
+                      for slot, _, producer in ports[index])
+        stages.append(VirtualStage(f'fragment {index}', '', reads, (f'fragment {index}',)))
+    try:
+        _contract(stages, buffers, [f'input {slot}' for slot in inputs], [stage.name for stage in stages],
+                  window[1], window[0])
+    except ValueError as error:
+        raise Refused(f'region plan refused: {error}') from error
+
+
+def admit(image, fragments, *, deployment, program, parameters, window, cap, design, geometry, binaries):
+    """The region when `image` joins `fragments` under every join condition.
+
+    Each fragment carries the call of the linked program it was lowered from, its
+    operations, and the DRAM spans of its slots (`lower`). The gate compiles and
+    proves `stream_lowering` of that call at those spans in its own directory and
+    requires the fragment's image and receipt to equal what that gives, so nothing
+    else in the fragment's compile directory is trusted. Operands no fragment
+    produces are immutable region inputs. Region inputs and fragment outputs lie in
+    the DRAM `window` (base, bytes).
+    """
     from .vpu_image import _tool_module
 
     if not fragments:
         raise Refused('a region needs a fragment')
+    records, ports, inputs = _members(fragments, deployment, program, geometry)
     receipts = []
-    for index, piece in enumerate(fragments):
-        proved = _proved(Path(piece.work), binaries)
-        if piece.receipt != proved:
+    with tempfile.TemporaryDirectory(prefix='region-gate-') as scratch:
+        compiled = [fragment(record['source'], Path(scratch) / str(index), last=record['last'], design=design,
+                             geometry=geometry, binaries=binaries) for index, record in enumerate(records)]
+    for index, (piece, own) in enumerate(zip(fragments, compiled)):
+        if piece.image != own.image:
+            raise Refused(f"fragment {index} is not the image of call {records[index]['call']} at its recorded slots")
+        if piece.receipt != own.receipt:
             raise Refused(f'fragment {index} receipt differs from its proofs')
-        receipt, last = json.loads(proved), index == len(fragments) - 1
+        receipt, last = json.loads(own.receipt), index == len(fragments) - 1
         receipts.append(receipt)
-        if sha256(piece.image).hexdigest() != receipt['image_sha256'] or len(piece.image) != 4 * receipt['word_count']:
+        if sha256(own.image).hexdigest() != receipt['image_sha256'] or len(own.image) != 4 * receipt['word_count']:
             raise Refused(f'fragment {index} differs from its proved image')
         if receipt['premises']:
             raise Refused(f"fragment {index} timing proof assumes {', '.join(receipt['premises'])}, "
@@ -132,13 +304,17 @@ def admit(image, fragments, *, inputs, parameters, cap, design, geometry, binari
     bound = sum(receipt['instruction_bound'] for receipt in receipts)
     if bound + 2 > cap:
         raise Refused(f'region bound {bound + 2} exceeds {cap}')
-    protected, written = _merge([*inputs, *parameters]), []
+    _plan(receipts, inputs, ports, window)
+    protected = _merge([*inputs.values(), *parameters])
     for index, receipt in enumerate(receipts):
         if (at := _overlap(receipt['stores'], protected)) is not None:
             raise Refused(f'fragment {index} may store to region input or parameter byte {at:#x}')
-        if (at := _uncovered(receipt['loads'], [*protected, *written, *receipt['output']])) is not None:
-            raise Refused(f'fragment {index} reads byte {at:#x}, which no earlier fragment always writes')
-        written += receipt['written']
+        for slot, span in records[index]['results'].items():
+            if (at := _uncovered([span], receipt['written'])) is not None:
+                raise Refused(f'fragment {index} does not always write byte {at:#x} of its result {slot}')
+        spans = [span for _, span, _ in ports[index]]
+        if (at := _uncovered(receipt['loads'], [*spans, *protected, *receipt['output']])) is not None:
+            raise Refused(f'fragment {index} reads byte {at:#x} outside its bound ports and region inputs')
     for index, receipt in enumerate(receipts):
         for span in receipt['resident_vmem']:
             source = next((j for j in range(index - 1, -1, -1)
