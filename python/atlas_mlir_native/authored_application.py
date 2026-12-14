@@ -1,6 +1,7 @@
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from dataclasses import asdict
 from hashlib import sha256
+from itertools import count
 from struct import iter_unpack
 import json
 import os
@@ -132,15 +133,20 @@ def _linear_contract(adapter, quantizer, linear):
     return prod(shape[:-1]), n, k, spatial
 
 
-def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, rows=1):
+def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, rows=1, stream_sides=False):
     inputs, outputs = abi["inputs"], abi["outputs"]
     fp8 = ("fp8_e4m3fn", "row_major", geometry.register_bytes)
     bf16 = ("bf16", "bf16_column_halves", geometry.result_bytes)
     sides = {"partial": 0, "scale": 1, "bias": 2, QK_SCALE.name: 1}[readout]
     operands = (rows + 1) * panels
-    expected_inputs = ([fp8] * operands + [bf16] * int(seeded)) * count
     slots = [slot for slot in range(2) if load_sides & (1 << slot)]
-    expected_inputs += [("bf16", "channels", geometry.tile_n * 2)] * len(slots)
+    sides_ports = [("bf16", "channels", geometry.tile_n * 2)] * len(slots)
+    if stream_sides:
+        # The shared activation panels come first; each streamed tile's frame
+        # carries its own weight panels and then its side vectors.
+        expected_inputs = [fp8] * rows * panels + ([fp8] * panels + sides_ports) * count
+    else:
+        expected_inputs = ([fp8] * operands + [bf16] * int(seeded)) * count + sides_ports
     base = geometry.input_base
     input_rows = []
     for i, port in enumerate(expected_inputs):
@@ -155,19 +161,24 @@ def _tile_ports(abi, geometry, panels, seeded, readout, load_sides=0, count=1, r
         raise ValueError("Atlas tile image lacks its ordered operand or continuation ABI")
     residency = abi.get("resident_vmem")
     frame = 2 * geometry.result_bytes
+    # A streamed image that loads per-tile sides leaves the last tile's resident.
+    first_side = (len(expected_inputs) - len(slots) if stream_sides
+                  else count * (operands + int(seeded)))
     loads = [dict(slot=slot, address=port[1]) for slot, port in zip(
-        slots, input_rows[count * (operands + int(seeded)):], strict=True)]
+        slots, input_rows[first_side:first_side + len(slots)], strict=True)]
     if residency != dict(address=SOC.memory_region("atlas_data").base - frame,
                          bytes=frame, reads=sides, loads=loads):
         raise ValueError("Atlas tile image lacks its resident side ABI")
-    if rows > 1:
+    if rows > 1 or stream_sides:
         return (inputs, tuple(outputs)), residency
     return (inputs, outputs[0] if count == 1 else outputs), residency
 
 
-def _row_tiles(tiles, panels, readout, masks, count):
+def _row_tiles(tiles, panels, readout, masks, count, *, layout_optional=False):
     """Prove one image per side mask computing `count` consecutive independent
-    output tiles of one column slice, or return None if the gate refuses one."""
+    output tiles of one column slice, or return None if the gate refuses one.
+    A layout-optional batch exceeds the boundary window, so a linked DDR layout
+    overflow may refuse it in favor of a smaller one."""
     from .model_executor import _compile
 
     selection = tiles.selection
@@ -191,12 +202,31 @@ def _row_tiles(tiles, panels, readout, masks, count):
         return run
 
     keys = {mask: ((panels, False, readout, mask, 1, count), build(mask)) for mask in masks}
+    if any(key in tiles.layout_refusals for key, _ in keys.values()):
+        return None
     try:
         for key, run in keys.values():
             selection._prove(key, run)
     except (ValueError, subprocess.CalledProcessError):
         return None
+    if layout_optional:
+        tiles.layout_streams.update(key for key, _ in keys.values())
     return keys
+
+
+def _search_counts(low, high, limit, admit):
+    """Bisect an inclusive interval, then extend it only when its upper bound passes."""
+    top = high
+    while True:
+        while low <= high:
+            count = (low + high) // 2
+            if admit(count):
+                low = count + 1
+            else:
+                high = count - 1
+        if low <= top or top >= limit:
+            return low - 1
+        top = high = min(max(2 * top, low), limit)
 
 
 def _row_batches(tiles, k, *, bias, masks, row_tiles):
@@ -223,30 +253,107 @@ def _row_batches(tiles, k, *, bias, masks, row_tiles):
     window = geometry.input_slots * geometry.result_bytes - side
     high = max(1, min(row_tiles, geometry.output_slots, window // (panels * geometry.register_bytes) - 1))
     limit = high if tiles.selection.onchip else row_tiles
-    admitted, low, top = {}, 1, high
+    admitted = {}
     if whole:
-        if (keys := _row_tiles(tiles, panels, readout, masks, 1)) is None:
+        if (keys := _row_tiles(tiles, panels, readout, masks, 1, layout_optional=True)) is None:
             return None
         admitted[1] = keys
-    while True:
-        while low < high:
-            count = (low + high + 1) // 2
-            if (keys := _row_tiles(tiles, panels, readout, masks, count)) is None:
-                high = count - 1
-            else:
-                admitted[count], low = keys, count
-        if low < top or top >= limit:
-            break
-        # Every count through the window bound was admitted: double past it.
-        top = high = min(2 * low, limit)
+
+    def admit(count):
+        if (keys := _row_tiles(tiles, panels, readout, masks, count, layout_optional=whole or count > high)) is None:
+            return False
+        admitted[count] = keys
+        return True
+
+    low = _search_counts(2, high, limit, admit)
     if low < 2 and not whole:
         return None
     tail = row_tiles % low
     if tail > 1 and tail not in admitted:
-        if (keys := _row_tiles(tiles, panels, readout, masks, tail)) is None:
+        if (keys := _row_tiles(tiles, panels, readout, masks, tail, layout_optional=whole or tail > high)) is None:
             return None
         admitted[tail] = keys
     return low, admitted
+
+
+# Layout refusals from every planner share one set; each planner reads only its own key type.
+_ColumnKey = namedtuple("_ColumnKey", "panels seeded readout sides count rows")
+
+
+def _column_image(tiles, panels, readout, mask, count, rows):
+    """One image streaming `count` consecutive column slices, each a batch of
+    `rows` independent output tiles that loads its own scale and bias."""
+    from .model_executor import _compile
+
+    selection = tiles.selection
+    geometry = selection.geometry
+
+    def build(job):
+        try:
+            _compile(selection.design, geometry, panels, False, job, root=data_root(), onchip=selection.onchip,
+                     readout=readout, load_sides=mask, tile_count=count, rows=rows, stream_sides=True,
+                     mapping=selection.mapping)
+        except RuntimeError as error:
+            raise ValueError(f"Atlas cannot lower {count} column slices of {rows} tiles: {error}") from error
+        root = job / "compiled"
+        abi = json.loads((root / "abi.json").read_text())
+        raw = (root / "program.bin").read_bytes()
+        ports, residency = _tile_ports(abi, geometry, panels, False, readout, mask, count, rows, stream_sides=True)
+        return raw, ports, False, residency, root
+
+    return _ColumnKey(panels, False, readout, mask, count, rows), build
+
+
+def _column_streams(tiles, k, *, bias, col_tiles, row_sizes):
+    """Stream consecutive column slices of a row batch through one counted image.
+
+    Each slice transfers its own weight panels and side vectors and repeats
+    the row batch's unseeded reduction and terminal readout, so every output
+    word is computed by the same products and rounding as one row batch. The
+    shared image gate checks every row batch size and the column tail at each
+    candidate width. A tail of one slice is a row batch that loads
+    both sides. Only DDR deployments qualify: on chip the boundary window is
+    the device memory. A refusal keeps today's schedule.
+    """
+    selection = tiles.selection
+    if selection.onchip or col_tiles < 2:
+        return None
+    panels = -(-k // selection.geometry.tile_k)
+    readout = "bias" if bias else "scale"
+    mask = 1 + 2 * bias
+    limit = col_tiles
+    for key in tiles.layout_refusals:
+        if isinstance(key, _ColumnKey) and key[:4] == (panels, False, readout, mask) and key.rows in row_sizes:
+            # Halve a refused group so repeated layout retries shrink geometrically.
+            limit = min(limit, key.count // 2)
+
+    def plan(count):
+        admitted = {}
+        for size in sorted({count, col_tiles % count} - {0}):
+            for rows in row_sizes:
+                if size == 1:
+                    if (keys := _row_tiles(tiles, panels, readout, (mask,), rows)) is None:
+                        return None
+                    admitted[size, rows] = keys[mask]
+                    continue
+                key, build = _column_image(tiles, panels, readout, mask, size, rows)
+                if not tiles.admits(key, build, layout_optional=True):
+                    return None
+                admitted[size, rows] = key, build
+        return admitted
+
+    if limit < 2:
+        return None
+    if (admitted := plan(limit)) is not None:
+        return limit, admitted
+    best, low, high = None, 2, limit - 1
+    while low <= high:
+        middle = (low + high) // 2
+        if (admitted := plan(middle)) is not None:
+            best, low = (middle, admitted), middle + 1
+        else:
+            high = middle - 1
+    return best
 
 
 def _tile_image(tiles, panels, seeded, readout, mask, count=1):
@@ -364,6 +471,9 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
                       sha256=sha256(params).hexdigest())
     if packed:
         parameters["packed_weights"] = packed
+    target = "device scratchpad" if onchip else "DDR window"
+    if cursor > window["bytes"]:
+        raise DeviceWindowOverflow(f"OOT application exceeds the {target}")
     # Gather table ports use the same read-only parameter bytes as the host bindings.
     tiles.bind_parameters(parameters["address"], offsets)
     _, images, ports, _, residency = zip(*tiles.values(), strict=True)
@@ -388,7 +498,6 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
                 plans[-1]["weight_descriptor"] = dict(address=port["address"], **port["weight_descriptor"])
     image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
     if cursor + image_bytes > window["bytes"]:
-        target = "device scratchpad" if onchip else "DDR window"
         raise DeviceWindowOverflow(f"OOT application and instruction images exceed the {target}")
     provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
                     window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
@@ -473,6 +582,10 @@ static inline int atlas_readout_admitted(uint16_t result, uint16_t bias) {{
                 parts.append(_cast_launch(index, inputs[0], *outputs))
             continue
         panels, seeded, _, _, count = key[:5]
+        if len(key) > 5 and count > 1:
+            parts.append(_column_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count,
+                                               key[5], len(access)))
+            continue
         if len(key) > 5:
             parts.append(_row_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, key[5],
                                             len(access)))
@@ -589,6 +702,119 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
   return ctx->io.read(ctx->io.context, {first['address']}u, (uint8_t *)ctx->result, {total}u) ? -2 : 0;
+}}
+"""
+
+
+def _column_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, count, row_count, buffers):
+    rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
+    shared = row_count * panels
+    frame = inputs[shared + panels + len(resident["loads"])]["address"] - inputs[shared]["address"]
+    writes = [f"  if (activation_rows <= {(row_count - 1) * rows}u || weight_rows <= {(count - 1) * cols}u) return -2;"]
+    for position, port in enumerate(inputs[:shared]):
+        panel, tile = divmod(position, row_count)
+        active = f"activation_rows - {tile * rows}u < {rows}u ? activation_rows - {tile * rows}u : {rows}u"
+        writes.append(f"  atlas_panel(ctx->operand, activation + {tile * rows}u * stride, stride, "
+                      f"{panel * width}u, {active}, {rows}u);")
+        writes.append(f"  if (ctx->io.write(ctx->io.context, {port['address']}u, ctx->operand, {port['bytes']}u)) return -2;")
+    writes.extend([f"  for (size_t slice = 0; slice < {count}u; ++slice) {{",
+                   f"    const uint8_t *slice_weight = weight + slice * {cols}u * stride;",
+                   f"    const size_t slice_rows = weight_rows - slice * {cols}u < {cols}u ? "
+                   f"weight_rows - slice * {cols}u : {cols}u;"])
+    for panel, port in enumerate(inputs[shared:shared + panels]):
+        writes.append(f"    atlas_panel(ctx->operand, slice_weight, stride, {panel * width}u, slice_rows, {cols}u);")
+        writes.append(f"    if (ctx->io.write(ctx->io.context, {port['address']}u + slice * {frame}u, ctx->operand, "
+                      f"{port['bytes']}u)) return -2;")
+    side_args = ""
+    for load, port in zip(resident["loads"], inputs[shared + panels:], strict=False):
+        # The resident ABI names the last slice's sides; each slice writes its own.
+        name = _SIDE_NAMES[load["slot"]]
+        side_args += f", const uint16_t *{name}"
+        writes.append(f"    if (ctx->io.write(ctx->io.context, {port['address']}u + slice * {frame}u, "
+                      f"(const uint8_t *)({name} + slice * {cols}u), {cols * 2}u)) return -2;")
+    writes.append("  }")
+    first, last = outputs[0], outputs[-1]
+    total = last["address"] + last["bytes"] - first["address"]
+    if total != count * row_count * geometry.result_bytes:
+        raise ValueError("streamed column slices must occupy consecutive result frames")
+    return f"""
+static int atlas_cols_{index}(atlas_authored_context *ctx, const uint8_t *activation, const uint8_t *weight,
+                             size_t stride, size_t activation_rows, size_t weight_rows{side_args}) {{
+{chr(10).join(writes)}
+  int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {buffers}u);
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+  return ctx->io.read(ctx->io.context, {first['address']}u, (uint8_t *)ctx->result, {total}u) ? -2 : 0;
+}}
+"""
+
+
+def _column_linear(geometry, shape, linear, per_channel, entry, *, widen, width, row_count, images):
+    """Dispatch each row batch over `width` column slices per launch."""
+    m, n, k, spatial = shape
+    rows, cols = geometry.tile_m, geometry.tile_n
+    group = cols // geometry.result_registers
+    bias = linear.bias is not None
+    span, step = width * cols, row_count * rows
+    result_word = "uint32_t" if widen else "uint16_t"
+    result_value = "(uint32_t)word << 16" if widen else "word"
+    sides = ", tile_scale, tile_bias" if bias else ", tile_scale"
+    calls = []
+    for (count, tiles), index in sorted(images.items()):
+        prefix = "if" if not calls else "else if"
+        call = (f"atlas_cols_{index}(ctx, activation + row * {k}u, weight + col * {k}u, {k}u, mr, nr{sides})"
+                if count > 1 else
+                f"atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {k}u, {k}u, 0u, mr, nr{sides})")
+        calls.append(f"      {prefix} (slices == {count}u && tiles == {tiles}u) status = {call};")
+    calls.append("      else return -2;\n      if (status) return status;")
+    # Side vectors for a whole run of slices exceed the host stack budget.
+    bias_input = f"const uint16_t *bias = inputs[4];\n  static uint16_t tile_bias[{span}];" if bias else ""
+    bias_copy = "tile_bias[j] = j < nr ? bias[col + j] : 0;" if bias else ""
+    bias_guard = "if ((tile_bias[j] & 0x7fffu) >= 0x7f80u) return -3;" if bias else ""
+    bias_word = f"tile_bias[slice * {cols}u + j]" if bias else "0"
+    scale_index = "col + j" if per_channel else "0"
+    slot = (f"((pixel / {spatial}u) * {n}u + channel) * {spatial}u + pixel % {spatial}u"
+            if spatial is not None else f"pixel * {n}u + channel")
+    return f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  const uint8_t *activation = inputs[0], *weight = inputs[2];
+  int32_t sx = *(const int32_t *)inputs[1];
+  const int32_t *sw = inputs[3];
+  {bias_input}
+  {result_word} *result = outputs[0];
+  static uint16_t tile_scale[{span}];
+  int status;
+  for (size_t col = 0; col < {n}u; col += {span}u) {{
+    const size_t nr = {n}u - col < {span}u ? {n}u - col : {span}u;
+    const size_t slices = (nr + {cols - 1}u) / {cols}u;
+    for (size_t j = 0; j < slices * {cols}u; ++j) {{
+      const int64_t exponent = j < nr ? (int64_t)sx + sw[{scale_index}] : 0;
+      if (!atlas_scale_admitted(exponent)) return -3;
+      tile_scale[j] = atlas_scale_word(exponent);
+      {bias_copy}
+      {bias_guard}
+    }}
+    for (size_t row = 0; row < {m}u; row += {step}u) {{
+      const size_t mr = {m}u - row < {step}u ? {m}u - row : {step}u;
+      const size_t tiles = (mr + {rows - 1}u) / {rows}u;
+{chr(10).join(calls)}
+      for (size_t slice = 0; slice < slices; ++slice) {{
+        for (size_t j = 0; j < {cols}u && slice * {cols}u + j < nr; ++j) {{
+          const size_t channel = col + slice * {cols}u + j;
+          for (size_t i = 0; i < mr; ++i) {{
+            const size_t pixel = row + i;
+            const size_t physical = (slice * tiles + i / {rows}u) * {rows * cols}u + (j / {group}u) * {rows * group}u + (i % {rows}u) * {group}u + j % {group}u;
+            const uint16_t word = ctx->result[physical];
+            if (!atlas_readout_admitted(word, {bias_word})) return -3;
+            result[{slot}] = {result_value};
+          }}
+        }}
+      }}
+    }}
+  }}
+  return 0;
 }}
 """
 
@@ -757,6 +983,42 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
+_VpuStreamKey = namedtuple("_VpuStreamKey", "family count")
+
+
+def _ddr_vpu_count(tiles, needed, today, family, candidate):
+    """Grow a DDR stream of `family` from today's proved count, or return None.
+
+    Every candidate is a layout-optional image of the shared gate, so a linked
+    DDR layout overflow may refuse it. A refused count halves the next bound,
+    as for a column stream. On chip, or when no larger count is admitted, the
+    indexed schedule stays.
+    """
+    if tiles.selection.onchip:
+        return None
+    limit = min([needed, *(key.count // 2 for key in tiles.layout_refusals
+                           if isinstance(key, _VpuStreamKey) and key.family == family)])
+    if limit <= today:
+        return None
+    best, low, high = None, today, min(2 * today, limit)
+
+    def admit(count):
+        nonlocal best
+        key, build = candidate(count)
+        if not tiles.admits(key, build, layout_optional=True):
+            return False
+        best = count, key, build
+        return True
+
+    while admit(high):
+        if high == limit:
+            break
+        low, high = high, min(2 * high, limit)
+    else:
+        _search_counts(low + 1, high - 1, high - 1, admit)
+    return best if best and -(-needed // best[0]) < -(-needed // today) else None
+
+
 def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None, input_views=()):
     selection = tiles.selection
     geometry = selection.geometry
@@ -779,6 +1041,20 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None, input_views
         frame = (inputs, dict(outputs[0], bytes=width * geometry.result_bytes))
         return image, frame, True, None, work
 
+    # Prove the existing indexed schedule before considering an optional stream.
+    selection._prove(key, build)
+    family = ("vpu-stream", row.name, row.sequence)
+
+    def candidate(size):
+        def stream(work):
+            image, (inputs, outputs) = vpu_image.compile_stream_image(
+                row, size, selection.design, geometry, selection.binaries, work)
+            return image, (inputs, dict(outputs[0], bytes=size * geometry.result_bytes)), True, None, work
+        return _VpuStreamKey(family, size), stream
+    plan = _ddr_vpu_count(tiles, needed, width, family, candidate)
+    if plan is not None:
+        width, key, build = plan
+        launches = -(-needed // width)
     index, _, ports, _, _ = tiles.image(key, build)
     operands = len(row.inputs)
     dma_bytes = launches * (operands + 1) * width * geometry.result_bytes
@@ -1204,11 +1480,34 @@ def _staged_phase(tiles, match, op, entry):
             row, count, selection.design, geometry, selection.binaries, work, group_width=width)
         return image, ports, True, None, work
 
+    selection._prove(key, build)
+    family = ("staged-stream", row, width)
+
+    def candidate(size):
+        def stream(work):
+            image, ports = vpu_image.compile_stream_image(
+                row, size * parts, selection.design, geometry, selection.binaries, work, group_width=width)
+            return image, ports, True, None, work
+        return _VpuStreamKey(family, size), stream
+    plan = _ddr_vpu_count(tiles, groups, count // parts, family, candidate)
+    group_count = None
+    if plan is not None:
+        group_count, key, build = plan
+        launches = -(-groups // group_count)
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype)
-    dma_bytes = launches * sum(port["bytes"] for port in (*ports[0], *ports[1]))
+    dma_bytes = launches * _staged_dma_bytes(ports, group_count)
     return source, [index] * launches, dma_bytes
+
+
+def _staged_dma_bytes(ports, groups=None):
+    """Bytes one staged launch moves. A stream reloads its masks in each of its `groups` iterations."""
+    inputs, outputs = ports
+    total = sum(port["bytes"] for port in (*inputs, *outputs))
+    if groups is None:
+        return total
+    return total + (groups - 1) * sum(port["bytes"] for port in inputs if "bf16_row_major" in port)
 
 
 def _attention_contract(op):
@@ -1390,24 +1689,28 @@ def _device_quantize_phase(tiles, op, entry, writes, *, view=None):
 
 def _attention_groups(tiles, panels, tiles_per_scale, score_scale):
     readout = QK_SCALE.name if score_scale else "scale"
+    geometry = tiles.selection.geometry
+    window = min(geometry.output_slots, (geometry.input_slots * geometry.result_bytes - geometry.tile_n * 2)
+                 // (2 * panels * geometry.register_bytes))
+    best, high = None, min(tiles_per_scale, window)
+    limit = high if tiles.selection.onchip else tiles_per_scale
 
     def plan(count):
         sizes = [count] * (tiles_per_scale // count) + [tiles_per_scale % count] * bool(tiles_per_scale % count)
         images = {(size, int(not position)): _tile_image(tiles, panels, False, readout, int(not position), size)
                   for position, size in enumerate(sizes)}
-        admitted = all(tiles.admits(*image) for (size, _), image in images.items() if size > 1)
+        admitted = all(tiles.admits(*image, layout_optional=size > high)
+                       for (size, _), image in images.items() if size > 1)
         return (sizes, images) if admitted else None
 
-    geometry = tiles.selection.geometry
-    window = min(geometry.output_slots, (geometry.input_slots * geometry.result_bytes - geometry.tile_n * 2)
-                 // (2 * panels * geometry.register_bytes))
-    best, low, high = None, 2, min(tiles_per_scale, window)
-    while low <= high:
-        middle = (low + high) // 2
-        if candidate := plan(middle):
-            best, low = candidate, middle + 1
-        else:
-            high = middle - 1
+    def admit(count):
+        nonlocal best
+        if candidate := plan(count):
+            best = candidate
+            return True
+        return False
+
+    _search_counts(2, high, limit, admit)
     if best is None:
         return None
     sizes, images = best
@@ -1518,6 +1821,19 @@ def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
     widen = _dtype(operation.result)[0] == "f32"
     row_tiles = -(-m // geometry.tile_m)
     plan = _row_batches(tiles, k, bias=bias, masks=masks, row_tiles=row_tiles)
+    single = len(list(geometry.segments(k))) == 1
+    row_count = plan[0] if plan is not None else 1 if single else None
+    col_tiles = -(-n // geometry.tile_n)
+    # Resident packed weights keep one column tile per image.
+    columns = None if row_count is None or packed else _column_streams(
+        tiles, k, bias=bias, col_tiles=col_tiles, row_sizes=sorted({row_count, row_tiles % row_count} - {0}))
+    if columns is not None:
+        width, admitted = columns
+        used = [(min(width, col_tiles - first), min(row_count, row_tiles - row))
+                for first in range(0, col_tiles, width) for row in range(0, row_tiles, row_count)]
+        images = {use: tiles.image(*admitted[use])[0] for use in dict.fromkeys(used)}
+        return _column_linear(geometry, shape, operation, per_channel, entry, widen=widen, width=width,
+                              row_count=row_count, images=images), [images[use] for use in used]
     if plan is not None:
         count, admitted = plan
         used = [(min(count, row_tiles - first), 0 if first else int(per_channel or col == 0) + bias_mask)
@@ -1602,49 +1918,79 @@ def _host_phase(directory, entry, reads, writes, ops, profile, members):
     return phase, params, temporary_bytes
 
 
+def _retry_layout(make_tiles, publish, *, replan=None):
+    """Refuse layout-optional images until the layout fits, or raise the first overflow with the last as context."""
+    refusals, first = set(), None
+    for attempt in count():
+        tiles = make_tiles()
+        tiles.layout_refusals = refusals
+        try:
+            return publish(tiles, attempt)
+        except DeviceWindowOverflow as error:
+            first = first or error
+            if not tiles.selection.exclude_largest(tiles):
+                raise first
+            if replan is not None:
+                replan()
+
+
 def qualify_onchip(adapter):
     """Size the full linked layout while optional device sites can still fall back."""
     selection = adapter.image_selection
+
+    def replan():
+        adapter.staged.clear()
+        if hasattr(adapter, "layouts"):
+            adapter.layouts.clear()
+            adapter.layout_inputs.clear()
+        adapter._place()
+
     with TemporaryDirectory(prefix="atlas-onchip-layout-") as directory:
-        attempt = 0
-        while True:
-            tiles = selection.publication(selection.design, selection.binaries, onchip=True, target_memory=None)
+        def publish(tiles, attempt):
             mixed = MixedProgram(adapter, _describe(adapter, views=adapter.views), "")
-            try:
-                _publish_application(mixed, Path(directory) / str(attempt) / "application", clock=1,
-                                     runtime=data_root() / "runtime", tiles=tiles, window_only=True)
-            except DeviceWindowOverflow:
-                if not selection.exclude_largest(tiles):
-                    raise
-                adapter.staged.clear()
-                if hasattr(adapter, "layouts"):
-                    adapter.layouts.clear()
-                    adapter.layout_inputs.clear()
-                adapter._place()
-                attempt += 1
-            else:
-                return
+            _publish_application(mixed, Path(directory) / str(attempt) / "application", clock=1,
+                                 runtime=data_root() / "runtime", tiles=tiles, window_only=True)
+
+        _retry_layout(lambda: selection.publication(selection.design, selection.binaries,
+                                                    onchip=True, target_memory=None), publish, replan=replan)
 
 
 def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
     selection = mixed.adapter.image_selection
     if selection is None:
         raise ValueError("application placement requires an image selection target")
-    tiles = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
-    if not onchip:
-        tiles.packed_weights = _packed_parameters(mixed, selection)
+    def make_tiles():
+        return selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
+
+    if onchip:
+        _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=make_tiles())
+        return
+
+    def publish(packed, host_root=None):
+        def packed_tiles():
+            tiles = make_tiles()
+            tiles.packed_weights = packed
+            return tiles
+
+        host_phases = {}
+        _retry_layout(packed_tiles, lambda tiles, _: _publish_application(
+            mixed, out, clock=clock, runtime=runtime, tiles=tiles, host_phases=host_phases, host_root=host_root))
+
+    packed = _packed_parameters(mixed, selection)
     try:
-        _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
-    except DeviceWindowOverflow:
-        if not tiles.packed_weights:
+        publish(packed)
+    except DeviceWindowOverflow as error:
+        if not packed:
             raise
         # Panel padding and resident image variants must fit the existing window.
-        dense = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
         with TemporaryDirectory(prefix="atlas-dense-parameters-") as directory:
-            _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=dense, host_root=Path(directory))
+            try:
+                publish(set(), Path(directory))
+            except DeviceWindowOverflow:
+                raise error
 
 
-def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False, host_root=None):
+def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False, host_root=None, host_phases=None):
     adapter, manifest = mixed.adapter, mixed.manifest
     layouts = getattr(adapter, "layouts", {})
     affine_views = manifest.get("affine_views", {})
@@ -1655,6 +2001,8 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, sequences = [], [], [], {}, []
+    if host_phases is None:
+        host_phases = {}
     aliases = {}
     host_temporaries = {}
     calls = [dict(placement="accelerator" if step.target == "device" else "host",
@@ -1825,8 +2173,13 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             calls[index].update(launches_per_invocation=len(launches), unit=selection.unit)
             entries.append((entry, None))
         else:
-            phase, params, temporary_bytes = _host_phase(host_root / f"host-{index}", entry, reads, writes,
-                                                          ops, HostProfile.load(runtime.parent), members)
+            if index not in host_phases:
+                objects = {}
+                phase, params, temporary_bytes = _host_phase(host_root / f"host-{index}", entry, reads, writes,
+                                                          ops, HostProfile.load(runtime.parent), objects)
+                host_phases[index] = phase, params, temporary_bytes, objects
+            phase, params, temporary_bytes, objects = host_phases[index]
+            members.update(objects)
             phases.append(phase)
             entries.append((entry, params))
             if temporary_bytes:
