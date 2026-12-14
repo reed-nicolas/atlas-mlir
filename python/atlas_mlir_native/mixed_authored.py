@@ -333,12 +333,13 @@ def _staged_bounds(row, members, root, literal):
     if not shape or any(size <= 0 for size in shape):
         return None
     args = Block(arg_types=[value.type for value in root]).args
+    bound = literal and "binding" in literal
     if row.name == "softmax":
         marked = [member for member in members if _at(member, "prov.atlas_precision") == "chip_bf16"]
         if len(marked) != 1 or len(args) != 1:
             return None
         axis = int(_at(marked[0], "prov.atlas_axis") or "-1")
-        if not 0 <= axis < len(shape) or shape[axis] > 1024:
+        if not 0 <= axis < len(shape) or (not bound and shape[axis] > 1024):
             return None
         if literal and len(literal.get("cover", ())) > 1:
             from m2m.ir.decompositions import _cast_tensor
@@ -357,7 +358,7 @@ def _staged_bounds(row, members, root, literal):
         return None
     suffix = tuple(literal["shape"])
     limit = 2048 if row.name == "rms_norm" else 1024
-    if not suffix or shape[-len(suffix):] != suffix or prod(suffix) > limit:
+    if not suffix or shape[-len(suffix):] != suffix or (not bound and prod(suffix) > limit):
         return None
     names = ("x", *({"weight": "w", "bias": "b"}[name] for name in literal["affine"]))
     if len(args) != len(names) or any(value.type.get_shape() != suffix for value in root[1:]):

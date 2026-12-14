@@ -14,18 +14,27 @@ from merlin.compiler.pipeline import lower_prepared
 from merlin.oot.repository import hooks
 
 from .device_image import load_policy
-from .families import bind_norm, source_family
+from .families import RMS_EPSILON, source_family
 from .vpu_image import LANES
 
 
-def check_recipe(design, mapping, row, operand):
+def _matches(design, mapping, row, dtype, width):
+    spec = design.software["mappings"][mapping]
+    if spec.get("operation") != "row_reduction" or not 0 < width <= spec["max_width"]:
+        return False
     policy = design.reduction_policy(mapping)
-    entry = "f32_rne" if operand.type.element_type == builtin.f32 else "bf16"
+    entry = {builtin.f32: "f32_rne", builtin.bf16: "bf16"}.get(dtype)
     sequence = [[name, kind, list(args)] for name, kind, args in row.sequence]
-    if (operand.type.element_type not in (builtin.bf16, builtin.f32)
-            or policy["entry"] != entry or policy["sequence"] != sequence or policy["lanes"] != LANES
-            or row.inputs != ("x",) or row.plan != "staged_row"):
-        raise ValueError("staged image differs from the selected reduction recipe")
+    return (policy["entry"] == entry and policy["sequence"] == sequence and policy["lanes"] == LANES
+            and row.inputs == ("x",) and row.plan == "staged_row")
+
+
+def mapping_for(design, target, dtype, width, epsilon=None):
+    row = source_family(target)
+    if row.name == "rms_norm" and epsilon != RMS_EPSILON:
+        return None
+    matches = [name for name in design.software["mappings"] if _matches(design, name, row, dtype, width)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def bind(design, mapping, typ, sites):
@@ -44,14 +53,11 @@ def bind(design, mapping, typ, sites):
 
 
 def implementation(design, mapping, x):
-    if mapping == "rms_norm":
-        selected = bind_norm(source_family("aten.rms_norm.default"), 1e-5, ())
-    elif mapping in ("softmax", "softmax_rne"):
-        selected = source_family("aten._softmax.default")
-    else:
-        raise ValueError("unknown staged row mapping")
-    check_recipe(design, mapping, selected, x)
-    return selected
+    for target in ("aten.rms_norm.default", "aten._softmax.default"):
+        row = source_family(target)
+        if _matches(design, mapping, row, x.type.element_type, x.type.get_shape()[-1]):
+            return row
+    raise ValueError("staged image differs from the selected reduction recipe")
 
 
 def select(design, binding, match, terminal, sites):

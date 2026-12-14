@@ -20,7 +20,14 @@ The other entry form is one `merlin_iface.reduction` with a typed operand and a 
 | `softmax` | BF16 | 1 to 1024 | Maximum, subtract, floor at -128, exp, sum, reciprocal and multiply |
 | `softmax_rne` | FP32 | 1 to 1024 | Round scores once to BF16, then use the same softmax |
 
-Authored capture requires the authenticated chip BF16 policy. It binds a last-axis source call or a closed group ending in a BF16 cast before lowering mean or RMSNorm. A feature weight multiply stays separate. Real FP32 scores follow the chip profile's nearest-even conversion at both the maximum and subtraction. Raw and rounded inputs and outputs must be finite. The minimum finite BF16 score is allowed. The host packer rejects infinities and NaNs.
+Authored capture requires the authenticated chip BF16 policy. It binds a last-axis source call or a closed group ending in a BF16 cast before lowering mean or RMSNorm. A feature weight multiply stays separate. Real FP32 scores follow the chip profile's nearest-even conversion at both the maximum and subtraction. Raw and rounded inputs and outputs must be finite. The minimum finite BF16 score is allowed. The host packer rejects infinities and NaNs. A finite additive mask stays in the score producer. The reduction treats every finite score as a value and has no separate fully masked row rule.
+
+After changing an Atlas mapping, regenerate the native contract table from the selected Merlin design and rebuild the tools. The capture and compiler compare each implemented staged sequence with the same design. Keep earlier supported matrix recipes in `schemes.json` when adding the new design's recipes.
+
+```sh
+python global-opt/quantization/capture.py "$MERLIN_OOT_DESIGN" --row-contracts > dialect/tile/RowContracts.inc
+python global-opt/quantization/capture.py "$MERLIN_OOT_DESIGN"
+```
 
 ## Python environments
 

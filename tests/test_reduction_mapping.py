@@ -3,7 +3,7 @@ from xdsl.ir import Block
 
 from atlas_mlir.deploy_authored import deployment_design
 from atlas_mlir_native.families import bind_norm, source_family
-from atlas_mlir_native.reduction_mapping import check_recipe
+from atlas_mlir_native.reduction_mapping import implementation
 
 
 def test_staged_recipe_matches_public_design():
@@ -13,7 +13,7 @@ def test_staged_recipe_matches_public_design():
         row = source_family("aten._softmax.default") if family == "softmax" else bind_norm(
             source_family("aten.rms_norm.default"), 1e-5, ())
         x, = Block(arg_types=[TensorType(dtype, (1, 32))]).args
-        check_recipe(design, mapping, row, x)
+        assert implementation(design, mapping, x) == row
 
 
 def test_closed_rows_match_saved_and_lowered_edges():
@@ -77,6 +77,17 @@ def test_manifest_compiles_one_bound_row(tmp_path):
     capture = bind(design, "softmax_rne", x.type, sites)
     match = source_family("aten.softmax.int"), [], [x], 24, 1
     _, text = select(design, capture, match, SimpleNamespace(results=[y]), sites)
+    from merlin.compiler.interface.tiles import contract_digest
+    from atlas_mlir.toolchain import bin_dir
+
+    stale = text.replace(contract_digest(design, "softmax_rne"), "0" * 64)
+    limit = design.software["mappings"]["softmax_rne"]["max_width"]
+    for bad, reason in ((stale, "contract"), (text.replace("xf32>", "xbf16>"), "precision"),
+                        (text.replace("2x24x", f"2x{limit + 1}x"), "width")):
+        rejected = subprocess.run([bin_dir() / "atlas-opt", "--allow-unregistered-dialect",
+                                   "--convert-merlin-input-to-atlas-tile", "-"],
+                                  input=bad, text=True, capture_output=True)
+        assert rejected.returncode and reason in rejected.stderr
     source = tmp_path / "input.mlir"
     source.write_text(text)
     context = hooks.context(hooks.load(root, manifest.load(root)))
@@ -140,3 +151,57 @@ def test_independent_reference_requires_private_last_axis_and_policy():
     _bind_reductions(nodes, placements, "chip_bf16")
     assert [n["id"] for n in nodes] == ["x", "y"]
     assert nodes[1]["args"] == [x, -1] and nodes[1]["chip_score_entry"]
+
+
+def test_mapping_bounds_and_arithmetic_gate_capture():
+    from copy import deepcopy
+    import torch
+    from atlas_mlir_native.authored_capture import _reduction_candidates
+
+    class Masked(torch.nn.Module):
+        def forward(self, x, scores, mask):
+            return ((scores + mask).softmax(-1).bfloat16(),
+                    torch.nn.functional.rms_norm(x, (64,), eps=1e-5))
+
+    design = deepcopy(deployment_design(None))
+    scores = torch.randn(3, 64)
+    mask = torch.full_like(scores, torch.finfo(torch.bfloat16).min).triu(1)
+    saved = torch.export.export(Masked(), (scores.bfloat16(), scores, mask))
+    assert len(_reduction_candidates(saved, design)) == 2
+    design.software["mappings"]["softmax_rne"]["max_width"] = 63
+    row, = _reduction_candidates(saved, design).values()
+    assert row["target"] == "aten.rms_norm.default"
+    design.reduction_policy("rms_norm")["sequence"][3][2][1] += 1
+    assert not _reduction_candidates(saved, design)
+
+
+def test_native_rows_follow_the_public_design():
+    import os
+    import subprocess
+    import sys
+    from atlas_mlir.toolchain import data_root
+
+    root = data_root()
+    generated = subprocess.check_output([sys.executable, root / "global-opt/quantization/capture.py",
+                                         os.environ["MERLIN_OOT_DESIGN"], "--row-contracts"], text=True)
+    assert generated == (root / "dialect/tile/RowContracts.inc").read_text()
+
+
+def test_matrix_replay_without_row_mappings():
+    from copy import deepcopy
+    from atlas_mlir.toolchain import data_root
+    from atlas_mlir_native.device_image import load_policy
+    from atlas_mlir_native.mxu1_capture import recipe
+    from merlin.compiler.interface.tiles import reference_recipe
+    from merlin.oot.repository.hooks import admit_recipe
+
+    design = deepcopy(deployment_design(None))
+    for name in ("rms_norm", "softmax", "softmax_rne"):
+        del design.software["mappings"][name]
+        del design.numerics["reductions"][name]
+    del design.numerics["formats"]["scores"]
+    assert design.sha256 == "85056702a753abab3b360570c88f0bd49f737d19e7a41292fee6ab3d0772199d"
+    policy = load_policy(data_root())
+    for item in (recipe(design, "mxu0_matmul"), recipe(design, "mxu1_matmul"),
+                 reference_recipe(design, "mxu0_matmul")):
+        assert not admit_recipe(policy.schemes, item)

@@ -4,6 +4,7 @@
 #include "AtlasTile/AtlasTile.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
@@ -22,6 +23,9 @@ constexpr llvm::StringLiteral mxu1PreviousContract =
 struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MerlinInputToTile)
   StringRef getArgument() const final { return "convert-merlin-input-to-atlas-tile"; }
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<AtlasTileDialect>();
+  }
   void runOnOperation() override {
     auto module = getOperation();
     if (!llvm::hasSingleElement(module.getBody()->getOperations()) ||
@@ -58,7 +62,10 @@ struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp
         state.addTypes(op.getResultTypes());
         state.addAttribute("mapping", mapping);
         state.addAttribute("contract", contract);
-        op.replaceAllUsesWith(builder.create(state));
+        auto *tile = builder.create(state);
+        if (failed(mlir::verify(tile)))
+          return signalPassFailure();
+        op.replaceAllUsesWith(tile);
         op.erase();
         return;
       }
