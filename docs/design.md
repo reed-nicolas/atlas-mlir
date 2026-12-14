@@ -140,3 +140,12 @@ After authenticating the original calls and before placement, the authored impor
 Merlin requires a pure operation with identical SSA operands, typed results, properties, and attributes except for source locations.
 Both codes and exponents remain live through their last readers.
 The deployment lists all original source sites with their corresponding reference sites in order, and the independent evaluator still evaluates the original calls.
+
+### Inverse BF16 transposes
+
+After quantizer sharing, the importer offers authenticated BF16 permutations to Merlin's layout library.
+The source must be a contiguous input, a checked cast result, or an ordered reshape of a linear result.
+Merlin requires a block free of unknown effects and writes, private destinations, and an exact inverse at every use of the first transpose.
+It replaces all readers of the restored value, including ordered returns, before placement computes buffer lifetimes.
+The mixed program records the first site for each removed inverse in `inverse_transposes`.
+The captured program and independent evaluator retain the original operations.

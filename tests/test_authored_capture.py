@@ -95,6 +95,50 @@ def test_authored_transpose_binds_imported_source_edges_and_axes(tmp_path, dtype
         assert placements(changed) == []
 
 
+@pytest.mark.parametrize("change", ["none", "noncontiguous", "axes", "stale"])
+def test_inverse_transpose_rebinds_authenticated_readers(tmp_path, change):
+    from m2m.api import _convert_exported_program
+    from m2m.ir.text import module_to_text
+    from atlas_mlir_native.mixed import _describe
+
+    class RoundTrip(torch.nn.Module):
+        def forward(self, x, other):
+            first = x.transpose(0, 1)
+            a = first.transpose(0, 1)
+            b = first.transpose(0, 1)
+            return b, other, a.relu(), a
+
+    x = torch.arange(64, dtype=torch.bfloat16).reshape(2, 2, 16)
+    inputs = (x.transpose(0, 1) if change == "noncontiguous" else x, -x)
+    saved = torch.export.export(RoundTrip(), inputs)
+    sites = _permutation_sites(_live_export_nodes(saved))
+    first, a, b = sites
+    sources = {(name, 0) for site, binding in sites.items() for name in (site, binding["operand"])}
+    imported = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions(),
+                                         source_results=tuple(sorted(sources)))
+    if change == "axes":
+        sites[b]["axes"] = [0, 1, 2]
+    if change == "stale":
+        op = next(op for op in imported.module.walk() if op.name == "linalg.transpose")
+        op.operands[0] = op.parent.args[1]
+    path = tmp_path / "program.mlir"
+    path.write_text(module_to_text(imported.module))
+    adapter = AuthoredSource(path, arguments=imported.arguments, values=inputs,
+                             receipt={"atlas": {"calls": [], "permutation_sites": sites}},
+                             image_selection=_layout_selection(lambda *_: True))
+    desc = _describe(adapter)
+    if change != "none":
+        assert "inverse_transposes" not in desc
+        assert sum(op.name == "linalg.transpose" for op in adapter.block.ops) == 3
+        return
+    assert desc["inverse_transposes"] == {a: first, b: first}
+    assert (first, 0) not in adapter.source_results
+    assert adapter.source_results[a, 0] is adapter.source_results[b, 0] is adapter.block.args[0]
+    relu, = desc["instructions"]
+    assert relu["reads"] == ["arg0"]
+    assert desc["returns"] == ["arg0", "arg1", *relu["writes"], "arg0"]
+
+
 def test_authored_dead_transpose_chain_stays_out_of_placement(tmp_path):
     class DeadSwaps(torch.nn.Module):
         def forward(self, x, y):

@@ -97,8 +97,11 @@ def _source(source, output, *, build, manifest, design=None):
 def _describe(adapter):
     commands = adapter.commands
     regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings))
-    return {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
-            "regions": regions, "returns": adapter.returns}
+    result = {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
+              "regions": regions, "returns": adapter.returns}
+    if getattr(adapter, "inverse_transposes", None):
+        result["inverse_transposes"] = adapter.inverse_transposes
+    return result
 
 
 def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, policy_sha=None, program=None,

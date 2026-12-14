@@ -7,6 +7,7 @@ from math import prod
 import struct
 
 import numpy as np
+from merlin.compiler.global_opt.layout.propagation import cancel_inverse_transposes
 from merlin.compiler.normalize.cse import eliminate_common
 from xdsl.dialects.arith import ConstantOp, FastMathFlagsAttr
 from xdsl.dialects.builtin import FloatAttr, NoneAttr, TensorType, bf16, f32, i64
@@ -26,7 +27,7 @@ from .families import (
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
-from .source_ops import Atlas, QKMatmulOp, QuantizeActOp
+from .source_ops import Atlas, QKMatmulOp, QLinearOp, QuantizeActOp
 
 
 def _literals(op):
@@ -611,6 +612,33 @@ class AuthoredSource(TypedSource):
             if isinstance(op, QuantizeActOp):
                 for site in op.attributes["prov.original_sites"]:
                     producers.update({(site.data, i): value for i, value in enumerate(op.results)})
+
+        self.inverse_transposes = {}
+        groups = cancel_inverse_transposes(block.parent_op(), declared=self._permutation_match,
+                                           dense=self._dense_source)
+        for first, inverses in groups.items():
+            first_site, = first.attributes["prov.original_sites"]
+            source = producers[self.permutation_sites[first_site.data]["operand"], 0]
+            del producers[first_site.data, 0]
+            for inverse in inverses:
+                site, = inverse.attributes["prov.original_sites"]
+                producers[site.data, 0] = source
+                self.inverse_transposes[site.data] = first_site.data
+        if groups:
+            del self._live_results
+
+    def _dense_source(self, value):
+        if value.type.element_type != bf16:
+            return False
+        if isinstance(value, BlockArgument):
+            slot = f"arg{value.index}"
+            if not self.fixture or slot not in self.inputs:
+                return False
+            data = self.fixture[self.inputs.index(slot)]
+            return data.is_contiguous() if hasattr(data, "is_contiguous") else data.flags.c_contiguous
+        if (view := _flat_reshape(value.owner)) is not None:
+            return isinstance(view[0].owner, QLinearOp)
+        return self._checked_cast(value.owner, "f32_to_bf16") is not None
 
     @cached_property
     def _live_results(self):
