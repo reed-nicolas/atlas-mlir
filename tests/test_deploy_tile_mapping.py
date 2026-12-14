@@ -55,7 +55,7 @@ def test_deploy_refuses_missing_or_mismatched_contraction_unit(tmp_path, mxu, wr
     call = {"placement": "accelerator", "context_index": 0}
     mixed = tmp_path / "compiled/mixed/program.json"
     mixed.parent.mkdir()
-    stages = SimpleNamespace(qk_scales={})
+    stages = SimpleNamespace(qk_scales={}, chains={})
     if family == "qk_scale":
         call.update(fused_producer_site="qk_matmul", source_sites=["mul_6"])
         stages.qk_scales[0] = ("mul_6", "qk_matmul")
