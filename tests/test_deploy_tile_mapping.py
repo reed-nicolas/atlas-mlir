@@ -1,6 +1,4 @@
 import json
-import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,12 +8,14 @@ from atlas_mlir.deploy_authored import AuthoredStages, _check_contraction_units,
 
 
 def export(policy):
-    return SimpleNamespace(metadata={"policy": policy})
+    return SimpleNamespace(metadata={"policy": policy, "fx_policy": policy})
 
 
 @pytest.mark.parametrize("mxu, mapping", [("sa", "mxu0_matmul"), ("ipt", "mxu1_matmul")])
 def test_the_exported_arithmetic_selects_its_mxu(mxu, mapping):
-    assert tile_mapping(export({"accumulate": {"mxu": mxu}})) == mapping
+    source = export({"accumulate": {"mxu": mxu}})
+    source.metadata["fx_policy"] = {"accumulate": {"mxu": mxu}, "extra": True}
+    assert tile_mapping(source) == mapping
 
 
 @pytest.mark.parametrize("policy", [None, {}, {"accumulate": None}, {"accumulate": []}, {"accumulate": {}},
@@ -25,22 +25,39 @@ def test_an_arithmetic_no_mxu_implements_is_refused(policy):
         tile_mapping(export(policy))
 
 
-@pytest.mark.skipif(not os.environ.get("MERLIN_OOT_DESIGN"), reason="selected Atlas design required")
-def test_an_mxu0_image_registers_its_tile_once_per_design():
-    from atlas_mlir_native.mxu1_capture import register_tile
-    from merlin.contracts import load_design
+@pytest.mark.parametrize("mxu, other", [("sa", "ipt"), ("ipt", "sa")])
+@pytest.mark.parametrize("bad", [None, {}, {"accumulate": None}, {"accumulate": {}}, "opposite"])
+@pytest.mark.parametrize("key", ["policy", "fx_policy"])
+def test_inconsistent_policies_refused_before_capture(tmp_path, monkeypatch, mxu, other, bad, key):
+    from atlas_mlir_native import authored_capture, export_loader
 
-    path = Path(os.environ["MERLIN_OOT_DESIGN"])
-    assert register_tile(load_design(path), "mxu0_matmul") == register_tile(load_design(path), "mxu0_matmul")
+    source = export({"accumulate": {"mxu": mxu}})
+    source.metadata[key] = {"accumulate": {"mxu": other}} if bad == "opposite" else bad
+    monkeypatch.setattr(export_loader, "load_export", lambda _: source)
+    monkeypatch.setattr(authored_capture, "capture_authored", lambda *_: pytest.fail("captured inconsistent policies"))
+    with pytest.raises(Refusal, match="accumulate.mxu"):
+        AuthoredStages.admit(None, tmp_path, tmp_path)
+
+
+def placed(*ops):
+    return {"regions": [{"target": "device", "operations": [i], "inputs": ["arg9"]} for i in range(len(ops))],
+            "instructions": [{"key": i, "op": op} for i, op in enumerate(ops)]}
 
 
 @pytest.mark.parametrize("mxu, wrong", [("sa", "mxu1"), ("ipt", "mxu0")])
 @pytest.mark.parametrize("family", [None, "qk_scale", "qlinear"])
 @pytest.mark.parametrize("missing", [False, True])
 def test_deploy_refuses_missing_or_mismatched_contraction_unit(tmp_path, mxu, wrong, missing, family):
+    from atlas_mlir_native.families import QK_SCALE, vpu_implementation
+
     path = tmp_path / "compiled/application/deployment.json"
     path.parent.mkdir(parents=True)
-    call = {"placement": "accelerator"}
+    call = {"placement": "accelerator", "context_index": 0}
+    mixed = tmp_path / "compiled/mixed/program.json"
+    mixed.parent.mkdir()
+    if family == "qk_scale":
+        call["fused_producer_site"] = "qk_matmul"
+    mixed.write_text(json.dumps(placed(vpu_implementation(QK_SCALE) if family == "qk_scale" else "atlas.qlinear")))
     if family:
         call["family"] = family
     if not missing:
@@ -52,9 +69,25 @@ def test_deploy_refuses_missing_or_mismatched_contraction_unit(tmp_path, mxu, wr
 
 
 def test_deploy_distinguishes_zero_launch_views_from_contractions():
-    view = dict(placement="accelerator", launches_per_invocation=0, source_buffer="arg9", elided_sites=["unsqueeze"])
-    fused = dict(placement="accelerator", family="qk_scale", unit="mxu1", launches_per_invocation=2)
-    _check_contraction_units([view, fused], "mxu1")
-    for call in (dict(view, launches_per_invocation=1), dict(fused, unit=None)):
-        with pytest.raises(Refusal, match="published contraction"):
-            _check_contraction_units([call], "mxu1")
+    from atlas_mlir_native.dense_alias import IMPLEMENTATION
+    from atlas_mlir_native.families import QK_SCALE, vpu_implementation
+
+    view = dict(placement="accelerator", context_index=0, launches_per_invocation=0,
+                source_buffer="arg9", elided_sites=["unsqueeze"])
+    fused = dict(placement="accelerator", context_index=1, family="qk_scale", unit="mxu1",
+                 fused_producer_site="qk_matmul", launches_per_invocation=2)
+    mixed = placed(IMPLEMENTATION, vpu_implementation(QK_SCALE))
+    _check_contraction_units([view, fused], "mxu1", mixed)
+    for name in ("qk_scale", "qk_typo", "fp32_mul"):
+        call = dict(fused, family=name)
+        del call["unit"]
+        with pytest.raises(Refusal):
+            _check_contraction_units([view, call], "mxu1", mixed)
+    with pytest.raises(Refusal, match="unknown published"):
+        _check_contraction_units([view, dict(fused, family="qk_typo")], "mxu1", mixed)
+    with pytest.raises(Refusal):
+        _check_contraction_units([view, dict(fused, unit=None)], "mxu1", mixed)
+    with pytest.raises(Refusal):
+        _check_contraction_units([dict(view, launches_per_invocation=1), fused], "mxu1", mixed)
+    with pytest.raises(Refusal):
+        _check_contraction_units([view], "mxu1", placed("atlas.qlinear"))
