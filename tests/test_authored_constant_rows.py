@@ -207,3 +207,29 @@ def test_prepared_static_gathers_claim_only_proved_images(tmp_path):
                                  image_selection=selection)
         assert len(adapter.gathers) == (2 if allowed else 0)
         assert sum(command["target"] == "device" for command in adapter.commands) == (2 if allowed else 0)
+
+
+def test_live_gather_authenticates_both_exported_edges(tmp_path):
+    from atlas_mlir_native.reference_eval.gather_rows import authenticate_live_gathers
+
+    data = torch.arange(8 * 32, dtype=torch.int32).reshape(8, 32)
+    indices = torch.arange(8)
+    saved = torch.export.export(Indexed(), (data, indices))
+    claims = gather_sites(saved.graph, prove_constants(saved.graph), live=True)
+    claim, = claims.values()
+    archive = tmp_path / "model.pt2"
+    torch.export.save(saved, archive)
+    nodes = _serialized_nodes(archive, ("data", data, "I32"), ("indices", indices, "I64"))
+    authenticate_live_gathers(nodes, claims)
+    for key, changed in (("source", "other_table"), ("indices", ["other_indices"])):
+        original = claim[key]
+        claim[key] = changed
+        with pytest.raises(ValueError, match="authenticated source operands"):
+            authenticate_live_gathers(nodes, claims)
+        claim[key] = original
+    alias = dict(op="call_function", target="aten.view.default", args=[{"value_id": "value:indices"}, [8]],
+                 kwargs={}, results=[{"id": "value:alias"}])
+    write = dict(op="call_function", target="aten.copy_.default", args=[{"value_id": "value:alias"},
+                 {"value_id": "value:indices"}], kwargs={}, results=[])
+    with pytest.raises(ValueError, match="authenticated source operands"):
+        authenticate_live_gathers([*nodes, alias, write], claims)

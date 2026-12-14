@@ -990,11 +990,12 @@ def capture_authored(source, output):
         receipt["atlas"]["fp32_mul_one_sites"] = products
         source_results = sorted(set(source_results) | {(name, 0) for name in products.values()})
     proved = prove_constants(saved.graph, source_results)
-    if gathers := gather_sites(saved.graph, proved):
-        receipt["atlas"]["static_gathers"] = gathers
-        source_results = sorted(set(source_results) | {
-            (name, 0) for site, claim in gathers.items()
-            for name in (site, claim["source"], *claim["indices"]) if name not in native_sites})
+    for kind in ("static_gather", "live_gather"):
+        if gathers := gather_sites(saved.graph, proved, live=kind == "live_gather"):
+            receipt["atlas"][kind + "s"] = gathers
+            source_results = sorted(set(source_results) | {
+                (name, 0) for site, claim in gathers.items()
+                for name in (site, claim["source"], *claim["indices"]) if name not in native_sites})
     if constants := fold_constants(saved, source_results, proved):
         receipt["atlas"]["folded_constants"] = constants
     unused_meta = [name for name, value in saved.state_dict.items() if value.is_meta]

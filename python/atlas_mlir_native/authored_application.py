@@ -2117,12 +2117,17 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             if tuple(reads) != operands or writes != list(op.results):
                 raise ValueError("gather differs from its authenticated dense boundary")
             site, = op.attributes["prov.original_sites"]
-            claim = adapter.gather_sites[site.data]
             table_slot = step.inputs[0]
             parameter = table_slot if not selection.onchip and table_slot in adapter.constants else None
-            source, launches, dma_bytes = gather_phase(tiles, plan, entry, parameter=parameter)
-            details = dict(family="static_gather", source_gather_map=claim["mapping"],
-                           dma_bytes_per_invocation=2 * dma_bytes)
+            if site.data in adapter.gather_sites:
+                source, launches, dma_bytes = gather_phase(tiles, plan, entry, parameter=parameter)
+                details = dict(family="static_gather", source_gather_map=adapter.gather_sites[site.data]["mapping"],
+                               dma_bytes_per_invocation=2 * dma_bytes)
+            else:
+                from .live_gather_device import live_gather_phase
+
+                source, launches, dma_bytes = live_gather_phase(tiles, plan, entry, parameter=parameter)
+                details = dict(family="live_gather", dma_bytes_per_invocation=dma_bytes)
             if parameter is not None:
                 details["table_parameter"] = parameter
             sources.append(source)

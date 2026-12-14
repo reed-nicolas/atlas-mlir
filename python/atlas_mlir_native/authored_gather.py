@@ -5,18 +5,21 @@ from types import SimpleNamespace
 
 from merlin.compiler.semantic.model import IndexMap
 from xdsl.dialects.builtin import TensorType
+from xdsl.dialects.tensor import EmptyOp
 from xdsl.ir import Block, BlockArgument
 
-from .reference_eval.gather_rows import ELEMENT_BYTES, TARGETS, gather_map
+from .reference_eval.gather_rows import ELEMENT_BYTES, TARGETS, gather_map, live_gather
 
 
-def gather_sites(graph, proved):
+def gather_sites(graph, proved, *, live=False):
     """Find dense source gathers. Fixture values never qualify."""
     from torch import Tensor
     from torch.fx import Node
 
+    from .authored_constants import _possibly_written
     from .reference_eval.evaluator import _dtype
 
+    mutable = _possibly_written(graph) if live else set()
     sites = {}
     for node in graph.nodes:
         target = str(node.target)
@@ -35,12 +38,21 @@ def gather_sites(graph, proved):
         try:
             dtype = _dtype(data.dtype)
             record = dict(target=target, source=source.name, indices=[item.name for item in indices], dtype=dtype)
-            if any(item not in proved for item in indices):
-                continue
-            mapping = gather_map(target, tuple(data.shape), dtype, [proved[item].raw for item in indices],
-                                 tuple(result.shape))
-            _plan(tuple(data.shape), tuple(result.shape), IndexMap.from_record(mapping), dtype)
-            record["mapping"] = mapping
+            if live:
+                if len(indices) != 1 or indices[0] in proved or source in mutable or indices[0] in mutable:
+                    continue
+                index_value = indices[0].meta.get("val")
+                if (not isinstance(index_value, Tensor) or _dtype(index_value.dtype) != "i64"
+                        or index_value.device.type != "cpu" or not index_value.is_contiguous()):
+                    continue
+                live_gather(target, tuple(data.shape), dtype, tuple(index_value.shape), tuple(result.shape))
+            else:
+                if any(item not in proved for item in indices):
+                    continue
+                mapping = gather_map(target, tuple(data.shape), dtype, [proved[item].raw for item in indices],
+                                     tuple(result.shape))
+                _plan(tuple(data.shape), tuple(result.shape), IndexMap.from_record(mapping), dtype)
+                record["mapping"] = mapping
         except ValueError:
             continue
         sites[node.name] = record
@@ -61,16 +73,20 @@ def _plan(source_shape, shape, mapping, dtype):
 _STORAGE = {"bool": "i1", "u8": "i8", "i32": "i32", "i64": "i64", "f32": "f32"}
 
 
-def match_gather(op, claim, source_results, constants):
+def match_gather(op, claim, source_results, constants, *, live=False):
     from m2m.ir.decompositions import DECOMPOSITION_TABLE
     from .authored_capture import _matches_computation
 
     target = claim["target"]
     dtype = claim["dtype"]
-    if (op.name != "linalg.generic" or len(op.results) != 1 or len(op.outputs) != 1 or target not in TARGETS
+    if (dtype not in _STORAGE or ("mapping" in claim) != (not live)
+            or op.name != "linalg.generic" or len(op.results) != 1 or len(op.outputs) != 1 or target not in TARGETS
             or getattr(op.attributes.get("prov.aten"), "data", None) != target):
         return None
-    site, = op.attributes["prov.original_sites"]
+    sites = op.attributes.get("prov.original_sites", ())
+    if len(sites) != 1:
+        return None
+    site, = sites
     source = source_results.get((claim["source"], 0))
     indices = [source_results.get((name, 0)) for name in claim["indices"]]
     output = op.results[0]
@@ -81,13 +97,18 @@ def match_gather(op, claim, source_results, constants):
                        for value in indices)):
         return None
     source_shape, shape = source.type.get_shape(), output.type.get_shape()
-    if any(not isinstance(value, BlockArgument) or f"arg{value.index}" not in constants for value in indices):
-        return None
     try:
-        mapping = gather_map(target, source_shape, dtype, [constants[f"arg{i.index}"] for i in indices], shape)
-        if mapping != claim["mapping"]:
-            return None
-        plan = _plan(source_shape, shape, IndexMap.from_record(mapping), dtype)
+        if live:
+            index, = indices
+            plan = live_gather(target, source_shape, dtype, index.type.get_shape(), shape)
+        else:
+            if any(not isinstance(value, BlockArgument) or f"arg{value.index}" not in constants
+                   for value in indices):
+                return None
+            mapping = gather_map(target, source_shape, dtype, [constants[f"arg{i.index}"] for i in indices], shape)
+            if mapping != claim["mapping"]:
+                return None
+            plan = _plan(source_shape, shape, IndexMap.from_record(mapping), dtype)
     except ValueError:
         return None
     # Match the pinned importer's full body, including the captured source
@@ -97,10 +118,10 @@ def match_gather(op, claim, source_results, constants):
     expected = DECOMPOSITION_TABLE[target](args, {"val": SimpleNamespace(shape=shape),
                                           "_fx_args": (None, list(args[1:]))}, site.data)
     empty = op.outputs[0].owner
-    if (not op.outputs[0].has_one_use()
+    if (not op.outputs[0].has_one_use() or not isinstance(empty, EmptyOp)
             or not _matches_computation((empty, op), expected.ops, given, args)):
         return None
-    return (source,), empty, plan
+    return (given if live else (source,)), empty, plan
 
 
 def gather_phase(tiles, plan, entry, *, parameter=None):
