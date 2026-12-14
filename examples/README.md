@@ -35,3 +35,18 @@ This example still goes through atlas-mlir's authored region path, not `merlin_i
 `export_llama_attention.py` exports one `LlamaAttention` layer of TinyLlama's architecture at reduced width (hidden 128, 2 heads of 64, sequence 64, no grouped KV heads), with RoPE tables and a causal mask as inputs.
 
 Atlas runs 34 ops in 51 launches. They are 8 activation quantizers, the 4 projections, QK with its scale, the mask add, PV, 5 permutes, 12 RoPE ops (4 multiplies, 2 slices, 2 negations, 2 concatenations, and 2 adds), and 2 casts. The host runs 45 ops in 9 regions. Of these, 30 are reshapes and slices with no declared device view, and 15 are the FP32 softmax. The run is EXACT, and the mutation gives MISMATCH.
+
+## Frozen Linear through Merlin and TorchAO
+
+The optional Linear example starts with fresh BF16 weights. atlascc's setup installs TorchAO 0.17.0. Use the same Merlin spec for export and deployment.
+
+```sh
+python examples/export_torchao_linear.py "$MERLIN_OOT_DESIGN" out/linear
+atlascc deploy out/linear -o out/linear-deploy
+```
+
+Merlin's `build_quantizer` takes an evaluation model with named CPU BF16 Linear layers and calibration samples. For the anchored mapping it returns a TorchAO module configuration. With a logical operand pair and no model, the existing matmul rule still applies.
+
+The frontend uses the mapping's output tile width for weight panels and the numerical policy's finite E4M3 range and exponent limits. The frontend chooses the reference absolute-maximum rule, one exponent per panel over all K, repeated for each output row, and one static activation exponent per layer. It checks the TorchAO encoding against the exporter before capture. The graph carries weight codes and exponents as buffers and keeps both outputs of the live activation quantizer.
+
+The original export examples keep their calibrated recipes. This example uses their native FP8 intake, Merlin preparation and tile lowering, and Atlas images. Exactness is measured against MXU1 model 47 and the truncating BF16 bias add. The framework FX output can differ.
