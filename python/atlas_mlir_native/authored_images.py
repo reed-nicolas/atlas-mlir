@@ -78,6 +78,8 @@ class ImageSelection:
                 with TemporaryDirectory(prefix="atlas-authored-image-") as directory:
                     image, ports, standalone, resident, lowered = build(Path(directory) / "image")
                     self._check_frame(image, ports)
+                    if (ring := _tool_module("check_dma_ring").check_binary(image))["status"] != "PASS":
+                        raise ValueError(f"DMA ring order check failed at word {ring['word']}: {ring['reason']}")
                     if late := _tool_module("check_delay_floors").check_image(self.design, image):
                         raise ValueError(f"delay floor check failed: {late[0]}")
                     device_image.prove_instruction_budget(lowered, self.binaries)
