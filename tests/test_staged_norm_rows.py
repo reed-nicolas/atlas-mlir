@@ -1,3 +1,5 @@
+import os
+
 import numpy as np
 import pytest
 from atlas_mlir.deploy_authored import deployment_design
@@ -18,6 +20,12 @@ def independent(row, x, operands, rules, design, geometry, directory):
     rtl = placed_device._rtl(rules, placed_device._row_tables(row.sequence))
     expected = placed_device.evaluate_sequence(rtl, row, operands, guarded=False)
     expected = np.broadcast_to(expected, x.shape)
+    actual = replay(row, operands, design, geometry, directory)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def replay(row, operands, design, geometry, directory):
+    x = operands[0]
     rows, width = x.shape
     parts = -(-width // 1024)
     per_tile = 32 if width <= 32 else 1
@@ -55,8 +63,7 @@ def independent(row, x, operands, rules, design, geometry, directory):
     tiles = np.frombuffer(run.dram[0], "<u2").reshape(-1, 2, 32, 16).transpose(0, 2, 1, 3)
     tiles = tiles.reshape(-1, per_tile, capacity)
     actual = tiles.reshape(-1, parts, per_tile, capacity).transpose(0, 2, 1, 3)
-    actual = actual.reshape(-1, parts * capacity)[:rows, :width]
-    np.testing.assert_array_equal(actual, expected)
+    return actual.reshape(-1, parts * capacity)[:rows, :width]
 
 
 @pytest.fixture(scope="module")
@@ -120,3 +127,77 @@ def test_layer_norm_restores_the_second_sum_tail(width, affine, penguin_rules, t
     x = device.bf16_bits(np.linspace(1, 2, width, dtype=np.float32)[None, :])
     inputs = (x, device.bf16_bits(np.ones(width, np.float32))) if affine else (x,)
     independent(row, x, inputs, penguin_rules, *target, tmp_path / "image")
+
+
+@pytest.fixture(scope="module")
+def chip_router():
+    if os.environ.get("ATLAS_TEST_CHIP_PROFILE") != "1":
+        pytest.skip("set ATLAS_TEST_CHIP_PROFILE=1 with ATLAS_TORCHAO_ROOT at eea3fae and its reference submodules")
+
+    from types import SimpleNamespace
+
+    from atlas_mlir.provenance import OOT_EXPORTER
+    from atlas_mlir.torchao import activate, source_root
+
+    exporter = activate()
+    assert exporter["revision"] == OOT_EXPORTER
+    from chip import chip_coverage, chip_ops
+    from reference import ref_loader
+
+    assert ref_loader.REPO_ROOT == source_root()
+    assert not ref_loader.check_pins()
+    return SimpleNamespace(vpu=chip_ops.ChipVPU(), dec=chip_coverage._decomp())
+
+
+def chip_reference(router, family, x, epsilon=None, *, axis=-1):
+    import torch
+    from chip import chip_coverage
+
+    if axis not in (-1, x.ndim - 1):
+        raise ValueError("contiguous row reference requires the last axis")
+    if family == "softmax":
+        y = chip_coverage._softmax(router, None, "_softmax", (x, -1, False), {})
+    else:
+        assert family == "rms_norm" and epsilon is not None
+        args = (x, [x.shape[-1]], None, epsilon)
+        y, _ = chip_coverage._rms_norm(router, None, "_fused_rms_norm", args, {})
+    return y.to(torch.bfloat16).contiguous().view(torch.int16).numpy().view(np.uint16)
+
+
+@pytest.mark.parametrize("source,width", [
+    *(("aten.softmax.int", w) for w in (24, 64, 177, 227, 1024)),
+    *(("aten.rms_norm.default", w) for w in (720, 960, 2048)),
+])
+def test_staged_row_matches_chip_profile(source, width, chip_router, target, tmp_path):
+    import torch
+
+    row = source_family(source)
+    x = torch.randn((3, width), generator=torch.Generator().manual_seed(width)).bfloat16()
+    x[0, 0] = 2
+    if row.name == "softmax":
+        x[1, 1:] = -1000
+        x[2] = -4
+    else:
+        row = bind_norm(row, 1e-5, ())
+        x[1] = 0
+        x[2, -1] = 64
+    expected = chip_reference(chip_router, row.name, x, 1e-5)
+    words = x.view(torch.int16).numpy().view(np.uint16)
+    actual = replay(row, (words,), *target, tmp_path / "positive")
+    assert actual.any()
+    np.testing.assert_array_equal(actual, expected)
+    changed = words.copy()
+    changed[0, 0] ^= 0x8000
+    negative = replay(row, (changed,), *target, tmp_path / "negative")
+    assert not np.array_equal(negative, expected)
+    mutated = torch.from_numpy(changed.view(np.int16)).view(torch.bfloat16)
+    np.testing.assert_array_equal(negative, chip_reference(chip_router, row.name, mutated, 1e-5))
+
+
+@pytest.mark.parametrize("family", ["rms_norm", "softmax"])
+def test_contiguous_reference_refuses_non_last_axis(chip_router, family):
+    import torch
+
+    x = torch.ones(2, 8, 16, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="last axis"):
+        chip_reference(chip_router, family, x, 1e-5, axis=-2)

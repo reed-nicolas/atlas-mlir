@@ -9,10 +9,13 @@
       "5c97416d0374b8b608a268fd6f2313bf3107cbdd81f8e8c42235deba9943e420": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
       "6eff42388cfacc3483cf840fbf040caf74aff06e6b3757ec80a89008ce3d1bab": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32"
     },
-    "a8eb2d77ba4140f61bc44afd2799a2283967044ed8b9fa35ec55b19c07c10c11": {
-      "e55052931faee0e64a5c997b275c533f31428bd2145d92424ecd7e4cf7cae6ae": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
-      "d3413090a3a6e70c8a89491fa2e75504ca5be23aef78d1b1f682ec9547649d36": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
-      "bfcab82f7beacef092362ad725e609115a1cdf1df6702a06c1858366414aae8e": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32"
+    "b45a48b52e52dc878a661f7c104e4164c768de47c89029f71b1ff2102c811a5f": {
+      "118a18fbe2cd6bc002e6c9125ef01ebc172ffc3255a4dd2bc70203f013fc3cbd": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
+      "308ce5d618c556a22224b88013232afa7bec5bba72ba7ddfa286a89d7f9ac383": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
+      "60153f0372889f84ea12a95acc0f54085d98a5bcbaf22436371ed36a5e097a3f": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32",
+      "cc8f0a6b1bc53cc79459b474cc3f523a3f4a3b993d882c27f100a8c979a84a76": "rms_norm / staged BF16 last-axis reduction",
+      "01eedb8c462ea855a23f17123d9bdf8be26e7b1eb3d9abb9afd9c7ff14f5bb93": "softmax / staged BF16 last-axis reduction",
+      "a41e1e5cea96eb2f3056e58d2c62e3f5f452aa170f351eb783828b03eab3558a": "softmax_rne / staged BF16 last-axis reduction"
     }
   }
 }
