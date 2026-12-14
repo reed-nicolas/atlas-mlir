@@ -34,15 +34,20 @@ for flag in ("--dump-dram", "--dump-vmem"):
         if arg == flag:
             path, rest = args[i + 1].split("@")
             open(path, "wb").write(bytes(int(rest.split(":")[1])))
+code = int(open(sys.argv[0] + ".exit").read())
+if code:
+    sys.stderr.write("schedule error: injected")
+raise SystemExit(code)
 """
 
 
-def fake_binary(directory, report):
+def fake_binary(directory, report, exit=0):
     binary = directory / "npu-model-rs"
     binary.write_text(f"#!{sys.executable}\n{FAKE}")
     binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
     Path(f"{binary}.json").write_text(json.dumps(report))
     Path(f"{binary}.out").write_text(SUMMARY)
+    Path(f"{binary}.exit").write_text(str(exit))
     return binary
 
 
@@ -112,6 +117,12 @@ def test_a_reported_store_past_the_window_fails(tmp_path):
     run = penguin_model.run_program(b"\0" * 8, binary=fake_binary(tmp_path, report), scratch=tmp_path)
     with pytest.raises(AssertionError, match=r"DMA store leaves published window: 0x80018000\+64 .*cycle 40"):
         runtime().check_dma(run.dma, active=WINDOW)
+
+
+def test_a_nonzero_exit_is_refused_before_its_report_is_read(tmp_path):
+    with pytest.raises(RuntimeError, match="exited 1: schedule error: injected"):
+        penguin_model.run_program(b"\0" * 8, binary=fake_binary(tmp_path, REPORT, exit=1), scratch=tmp_path,
+                                  dump_dram=[(BASE, 64)])
 
 
 def test_a_requested_trace_must_be_written(tmp_path):

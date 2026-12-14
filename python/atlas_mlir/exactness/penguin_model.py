@@ -174,6 +174,8 @@ def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(),
                 dumps.append((kind, path))
                 command += [f"--dump-{kind}", f"{path}@{at:#x}:{length}"]
         process = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        if process.returncode:
+            raise RuntimeError(f"penguin-perfmodel exited {process.returncode}: {process.stderr.strip()}")
         report = work / "run.json"
         if not report.exists():
             raise RuntimeError(process.stderr.strip() or f"penguin-perfmodel wrote no JSON (exit {process.returncode})")

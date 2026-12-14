@@ -6,6 +6,7 @@ them back with --dump-vmem. Branch and jump immediates are in half-instruction u
 reported PC are instruction indices.
 """
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -94,7 +95,5 @@ def test_halt_in_delay_slot_stops_before_the_target(name, halt):
 @pytest.mark.parametrize("name,slot", [("bne x0, x0, 4", bne(0, 0, 4)), ("jal x0, 4", jal(0, 4)),
                                        ("jalr x0, x0, 3", jalr(0, 0, 3))])
 def test_control_flow_in_delay_slot_is_illegal(name, slot):
-    result, _ = run(jal(0, 4), slot, ECALL, ECALL)
-    assert result.stop == "error" and result.halt is None
-    assert result.error == f"#1 {name}: control flow in a delay slot"
-    assert result.instructions == 1
+    with pytest.raises(RuntimeError, match=re.escape(f"exited 1: schedule error: #1 {name}: control flow in a delay slot")):
+        run(jal(0, 4), slot, ECALL, ECALL)
