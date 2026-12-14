@@ -542,11 +542,17 @@ def _norm_literals(saved):
     return result
 
 
-def _reduction_candidates(saved):
+def _reduction_candidates(saved, design=None):
     """Closed chip-policy rows keyed by their observable BF16 terminal."""
     from torch import Tensor, bfloat16, float32, strided
     from torch.fx import Node
 
+    from xdsl.dialects import builtin
+    from atlas_mlir.deploy_authored import deployment_design
+    from .reduction_mapping import mapping_for
+
+    if design is None:
+        design = deployment_design(None)
     casts = _cast_sites(saved)
 
     def dense(node):
@@ -575,8 +581,8 @@ def _reduction_candidates(saved):
     for node in saved.graph.nodes:
         literal = norms.get(node.name)
         if (literal and literal["target"] == "aten.rms_norm.default" and not literal["affine"]
-                and literal["epsilon"] == 1e-5 and len(literal["shape"]) == 1
-                and 1 <= literal["shape"][0] <= 2048 and node.args and dense(node.args[0]) and dense(node)
+                and len(literal["shape"]) == 1
+                and node.args and dense(node.args[0]) and dense(node)
                 and node.args[0].meta["val"].dtype == node.meta["val"].dtype == bfloat16):
             candidates[node.name] = dict(literal, operand=node.args[0].name, cover=[node.name])
     for soft in saved.graph.nodes:
@@ -589,8 +595,7 @@ def _reduction_candidates(saved):
         if not dense(x) or not dense(soft) or x.meta["val"].dtype != soft.meta["val"].dtype:
             continue
         shape = tuple(x.meta["val"].shape)
-        if (not shape or shape[-1] > 1024
-                or type(axis) is not int or axis not in (-1, len(shape) - 1)):
+        if not shape or type(axis) is not int or axis not in (-1, len(shape) - 1):
             continue
         if x.meta["val"].dtype == bfloat16:
             candidates[soft.name] = dict(target=target, operand=x.name, cover=[soft.name])
@@ -628,7 +633,6 @@ def _reduction_candidates(saved):
                     and mean.args[2] is True and isinstance(axes, (list, tuple)) and len(axes) == 1
                     and type(axes[0]) is int and axes[0] in (-1, len(shape) - 1)
                     and len(shifted.args) == 2 and type(shifted.args[1]) in (int, float)
-                    and shifted.args[1] == 1e-5 and shape[-1] <= 2048
                     and inverse.args == (shifted,) and normalized.args == (wide, inverse)
                     and casts.get(terminal.name, {}).get("family") == "f32_to_bf16"
                     and casts[terminal.name]["operand"] == normalized.name and dense(terminal)):
@@ -636,7 +640,17 @@ def _reduction_candidates(saved):
                     target="aten.rms_norm.default", shape=[shape[-1]], operand=wide.args[0].name,
                     epsilon=float(shifted.args[1]), affine=[], primary_only=True,
                     cover=[node.name for node in chain])
-    return candidates
+    nodes = {node.name: node for node in saved.graph.nodes}
+    supported = {}
+    for name, item in candidates.items():
+        x = nodes[item["operand"]].meta["val"]
+        if not x.ndim or item.get("shape", [x.shape[-1]]) != [x.shape[-1]]:
+            continue
+        dtype = builtin.f32 if x.dtype == float32 else builtin.bf16
+        mapping = mapping_for(design, item["target"], dtype, x.shape[-1], item.get("epsilon"))
+        if mapping is not None:
+            supported[name] = dict(item, mapping=mapping)
+    return supported
 
 
 def _live_export_nodes(saved):
@@ -832,16 +846,15 @@ def capture_authored(source, output):
         from xdsl.dialects import builtin
 
         live = {node.name: node for node in live_nodes}
-        candidates = {name: item for name, item in _reduction_candidates(saved).items() if name in live}
+        design = deployment_design(None)
+        candidates = {name: item for name, item in _reduction_candidates(saved, design).items() if name in live}
         sites = _staged_source_sites(saved)
-        if candidates:
-            design = deployment_design(None)
-            for name, item in candidates.items():
-                sites[name] = source_family(item["target"]).name
-                x = live[item["operand"]].meta["val"]
-                score = str(x.dtype) == "torch.float32"
-                typ = builtin.TensorType(builtin.f32 if score else builtin.bf16, tuple(x.shape))
-                item["binding"] = bind(design, "softmax_rne" if score else sites[name], typ, item["cover"])
+        for name, item in candidates.items():
+            sites[name] = source_family(item["target"]).name
+            x = live[item["operand"]].meta["val"]
+            score = str(x.dtype) == "torch.float32"
+            typ = builtin.TensorType(builtin.f32 if score else builtin.bf16, tuple(x.shape))
+            item["binding"] = bind(design, item.pop("mapping"), typ, item["cover"])
         receipt["atlas"]["staged_source_sites"] = sites
     receipt["atlas"]["vpu_literals"] = _vpu_literals(saved)
     if scales := _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True):
