@@ -211,7 +211,7 @@ class AuthoredStages:
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
-        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, getattr(self, 'chains', None))
+        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         calls = [member for call in deployment['calls'] for member in call.get('members', [call])]

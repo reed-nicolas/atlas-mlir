@@ -244,8 +244,7 @@ def test_partial_chain_keeps_the_raw_route():
 def test_raw_compiler_does_not_offer_the_authored_schedule():
     from merlin.oot.repository.forms import supports_region
 
-    region = {"parameters": {"chain": ["vpu_quantize_static", "mxu1_scaled_bias", "vpu_relu"]},
-              "whole_program": True}
+    region = {"parameters": {"chain": ["vpu_quantize_static", "mxu1_scaled_bias", "vpu_relu"]}}
     assert not supports_region(manifest.load(ROOT), region)
 
 
@@ -276,7 +275,7 @@ def authored_chain():
     policy = hooks.load(ROOT, manifest.load(ROOT))
     prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
     lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes,
-                             supports_region=connected.authored_support(policy.manifest))
+                             supports_region=connected.authored_support(policy.manifest, design))
     dispatch, _ = ir.entry_function(ir.parse(lowered.text)).body.block.ops
     adapter = SimpleNamespace(nodes=nodes, chains={}, image_selection=SimpleNamespace(candidates=None))
     return adapter, contracts, dispatch
@@ -299,10 +298,18 @@ def test_connected_refuses_failed_image_without_publishing(authored_chain, monke
 
     adapter, contracts, dispatch = authored_chain
 
-    def fail(*args):
-        raise ValueError("image proof failed")
+    from atlas_mlir_native.authored_images import ImageSelection
 
-    monkeypatch.setattr(connected, "phase", fail)
-    with pytest.raises(ValueError, match="image proof failed"):
+    spec = Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec"))
+    adapter.image_selection = ImageSelection(load_design(spec), BIN)
+    adapter.quantizer_reference_sites = {"pack": "activation"}
+    original = connected.virtual_program
+
+    def wrong_unary(op, base):
+        text, ports = original(op, base)
+        return text.replace('kind = "relu"', 'kind = "exp2"'), ports
+
+    monkeypatch.setattr(connected, "virtual_program", wrong_unary)
+    with pytest.raises(ValueError, match="requires 1 occurrences of VRELU, emitted 0"):
         connected.prove_dispatches(adapter, contracts, [dispatch])
     assert adapter.chains == {}

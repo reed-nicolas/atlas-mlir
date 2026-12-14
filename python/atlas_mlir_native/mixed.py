@@ -90,19 +90,17 @@ def _source(source, output, *, build, manifest, design=None, views=False):
                 raise ValueError("selected design differs from linked authored placement")
             selection = ImageSelection(design, bin_dir(), onchip=manifest.get("onchip", False),
                                        target_memory=manifest.get("target_memory"), mapping=manifest["recipe"]["mapping"])
-            adapter = AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
-                                     image_selection=selection, views=build or views)
-            adapter.prepared = prepared
-            return adapter
+            return AuthoredSource(path, arguments=arguments, values=values, receipt=binding["adapter"],
+                                  image_selection=selection, views=build or views, prepared=prepared)
         return LinalgSource(path, arguments=arguments, values=values)
     from .mixed_torch import TorchSource
     return TorchSource(source, manifest)
 
 
-def _describe(adapter, *, views=False):
+def _describe(adapter, *, views=False, authored=False):
     commands, aliases = adapter.forward_affine_views() if views else (adapter.commands, {})
     schedule = {}
-    if getattr(adapter, "prepared", None) is not None:
+    if authored:
         from .connected import schedule as select_schedule
 
         commands, schedule = select_schedule(adapter, commands, aliases)
@@ -162,7 +160,7 @@ def compile_mixed(source, output, *, design, recipe=None, bundle_sha=None, polic
         source_file = source if linalg else bundle_path if bundle else source / "model.pt2"
         manifest["source_sha256"] = digest(source_file)
         manifest["mlir_sha256"] = adapter.mlir_sha256
-        manifest.update(_describe(adapter, views=getattr(adapter, "views", False)))
+        manifest.update(_describe(adapter, views=getattr(adapter, "views", False), authored=authored))
         if "interface" in manifest:
             (stage / "interface.mlir").write_text(manifest["interface"])
         path = stage / "program.json"
@@ -216,7 +214,7 @@ def load_mixed(source, output, *, design=None):
         raise ValueError("mixed program source digest changed")
     views = "affine_views" in manifest
     adapter = _source(source, output, build=False, manifest=manifest, design=design, views=views)
-    description = _describe(adapter, views=views)
+    description = _describe(adapter, views=views, authored=manifest["format"] == "authored_bundle")
     interface = output / "interface.mlir"
     if (manifest.get("dispatch_search") != description.get("dispatch_search")
             or manifest.get("interface") != description.get("interface")
