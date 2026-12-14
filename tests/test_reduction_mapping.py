@@ -105,6 +105,8 @@ def test_manifest_compiles_one_bound_row(tmp_path):
     abi = json.loads((out / "abi.json").read_text())
     assert abi["shape"] == [2, 24] and abi["launches"] == 1 and abi["entry"] == "f32"
     assert (out / abi["host_phase"]).is_file()
+    assert abi["inputs"][0]["dtype"] == "f32"
+    assert "0x7fffu" not in (out / abi["host_phase"]).read_text()
 
 
 def test_single_site_rows_and_policy_limits():
@@ -256,7 +258,7 @@ def test_large_row_splits_only_after_failed_proof():
     op = reduction_op(design, "softmax", x, source=False)
     selection = ImageSelection(design, bin_dir())
     _, launches, dma = _staged_phase(selection.candidates, (row, [op], [x], 1024, 1), op, "phase")
-    assert "instruction budget" in selection._refusals[row, 1024, 12288, "stream"]
+    assert "instruction budget" in selection._refusals[row, 1024, 12288, False, "stream"]
     assert launches == [0, 0]
     (_, _, (inputs, outputs), _, _), = selection.candidates.values()
     assert len(outputs) == 6144
@@ -343,3 +345,20 @@ def test_unsafe_softmax_inputs_stay_on_host():
 
     inputs = torch.ones(2, 16), torch.zeros(2, 16, dtype=torch.bool)
     assert not _finite_softmax_sites(torch.export.export(UnknownMask(), inputs), inputs)
+
+
+def test_score_entry_has_its_own_proved_image():
+    from types import SimpleNamespace
+
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _staged_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    row = source_family("aten.softmax.int")
+    shape = (2, 64)
+    x, y = Block(arg_types=[TensorType(element, shape) for element in (f32, bf16)]).args
+    op = SimpleNamespace(results=[y])
+    for operand, mapping in ((x, "softmax_rne"), (y, "softmax")):
+        _staged_phase(selection.candidates, (row, [], [operand], 64, 1), op, "entry", mapping=mapping)
+    assert [ports[0][0]["dtype"] for _, _, ports, _, _ in selection.candidates.values()] == ["f32", "bf16"]
