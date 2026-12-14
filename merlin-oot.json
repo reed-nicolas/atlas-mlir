@@ -5,6 +5,8 @@
   "flavor": "cpp",
   "input": "merlin_iface",
   "accepts": ["dispatch_tile"],
+  "dispatch_schedules": ["chain"],
+  "chain_mappings": ["mxu0_matmul", "mxu1_matmul", "vpu_quantize_static", "mxu1_scaled_bias", "vpu_relu"],
   "tile_mappings": ["mxu0_matmul", "mxu1_matmul"],
   "dialects": [
     {"level": "tile", "name": "atlas_tile", "path": "dialect/tile", "summary": "Functional MXU0 and MXU1 FP8 contractions with BF16 results and optional BF16 partials."},
