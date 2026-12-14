@@ -1,3 +1,4 @@
+import pytest
 from xdsl.dialects.builtin import TensorType, bf16, f32
 from xdsl.ir import Block
 
@@ -129,7 +130,6 @@ def test_single_site_rows_and_policy_limits():
 
 
 def test_independent_reference_requires_private_last_axis_and_policy():
-    import pytest
     from copy import deepcopy
     from atlas_mlir_native.reference_eval.source_io import _bind_reductions
 
@@ -223,7 +223,11 @@ def test_captured_feature_chain(tmp_path):
     assert len(adapter.chains) == 1
 
 
-def test_standalone_row_shares_body_across_groups():
+@pytest.mark.parametrize("dtype, mapping, count, groups, size", [
+    (bf16, "softmax", 1, 2048, 2048),
+    (f32, "softmax_rne", 18, 114, 256),
+])
+def test_standalone_row_shares_body_across_groups(dtype, mapping, count, groups, size):
     from atlas_mlir.toolchain import bin_dir
     from atlas_mlir_native.authored_application import _staged_phase
     from atlas_mlir_native.authored_images import ImageSelection
@@ -231,21 +235,22 @@ def test_standalone_row_shares_body_across_groups():
     from merlin.compiler.interface.tiles import reduction_op
 
     design = deployment_design(None)
-    x, = Block(arg_types=[TensorType(f32, (1, 32, 64, 64))]).args
-    row = implementation(design, "softmax_rne", x)
-    op = reduction_op(design, "softmax_rne", x, source=False)
+    x, = Block(arg_types=[TensorType(dtype, (1, 32, 64, 64))]).args
+    row = implementation(design, mapping, x)
+    op = reduction_op(design, mapping, x, source=False)
     selection = ImageSelection(design, bin_dir())
     match = row, [op], [x], 64, 1
-    _, launches, dma = _staged_phase(selection.candidates, match, op, "phase")
-    index, = launches
-    _, image, (inputs, outputs), _, _ = list(selection.candidates.values())[index]
-    assert len(outputs) == 2048 and len(image) < 32768 * 4
-    assert dma == 2048 * (len(inputs) + len(outputs))
+    _, launches, dma = _staged_phase(selection.candidates, match, op, "phase", mapping=mapping)
+    (index, image, (inputs, outputs), _, _), = selection.candidates.values()
+    assert launches == [index] * count
+    assert inputs[0]["bytes"] == size
+    assert len(outputs) == groups and len(image) < 32768 * 4
+    assert dma == count * sum(port["bytes"] for port in inputs + outputs)
     placed = selection.publication(design, bin_dir(), onchip=False, target_memory=None)
-    assert _staged_phase(placed, match, op, "phase")[1:] == (launches, dma)
+    assert _staged_phase(placed, match, op, "phase", mapping=mapping)[1:] == (launches, dma)
 
 
-def test_large_row_splits_only_after_failed_proof():
+def test_large_row_splits_only_after_failed_proof(instruction_cap):
     from atlas_mlir.toolchain import bin_dir
     from atlas_mlir_native.authored_application import _staged_phase
     from atlas_mlir_native.authored_images import ImageSelection
@@ -258,11 +263,14 @@ def test_large_row_splits_only_after_failed_proof():
     op = reduction_op(design, "softmax", x, source=False)
     selection = ImageSelection(design, bin_dir())
     _, launches, dma = _staged_phase(selection.candidates, (row, [op], [x], 1024, 1), op, "phase")
-    assert "instruction budget" in selection._refusals[row, 1024, 12288, False, "stream"]
-    assert launches == [0, 0]
+    if instruction_cap == "frozen":
+        assert "instruction budget" in selection._refusals[row, 1024, 12288, False, "stream"]
+        assert launches == [0, 0]
+    else:
+        assert launches == [0]
     (_, _, (inputs, outputs), _, _), = selection.candidates.values()
-    assert len(outputs) == 6144
-    assert dma == 2 * 2048 * (len(inputs) + len(outputs))
+    assert len(outputs) * len(launches) == 12288
+    assert dma == len(launches) * 2048 * (len(inputs) + len(outputs))
 
 
 def test_mapping_bounds_and_arithmetic_gate_capture():
@@ -361,4 +369,5 @@ def test_score_entry_has_its_own_proved_image():
     op = SimpleNamespace(results=[y])
     for operand, mapping in ((x, "softmax_rne"), (y, "softmax")):
         _staged_phase(selection.candidates, (row, [], [operand], 64, 1), op, "entry", mapping=mapping)
-    assert [ports[0][0]["dtype"] for _, _, ports, _, _ in selection.candidates.values()] == ["f32", "bf16"]
+    sources = [ports[0][0] for _, _, ports, _, _ in selection.candidates.values()]
+    assert [(p["dtype"], p["bytes"]) for p in sources] == [("f32", 256), ("bf16", 2048)]
