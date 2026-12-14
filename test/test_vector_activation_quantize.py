@@ -15,10 +15,13 @@ CASES = json.loads((EXAMPLES / "vector_quantize_oracle.json").read_text())
 
 @pytest.mark.parametrize("name", CASES)
 def test_directed_vectors_exponents_padding_and_guards(name):
+    check(name, (EXAMPLES / f"vector_quantize_{name}.mlir").read_text())
+
+
+def check(name, program):
     case = CASES[name]
-    source = EXAMPLES / f"vector_quantize_{name}.mlir"
     machine = subprocess.check_output([BIN / "atlas-opt", "--atlas-compile-schedule",
-                                       "--atlas-compile-unscheduled", source], text=True)
+                                       "--atlas-compile-unscheduled", "-"], input=program, text=True)
     subprocess.run([BIN / "atlas-opt", "--verify-atlas-generated-schedule",
                     "--verify-atlas-machine-stream", "--verify-atlas-timing"],
                    input=machine, text=True, check=True, stdout=subprocess.DEVNULL)

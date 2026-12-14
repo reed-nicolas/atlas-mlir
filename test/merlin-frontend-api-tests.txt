@@ -68,3 +68,4 @@ test_sigmoid
 test_slot_scheduling
 test_softmax_c_package
 test_static_quantizer_dispatch
+test_vector_quantize_live
