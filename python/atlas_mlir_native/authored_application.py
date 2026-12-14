@@ -281,6 +281,7 @@ _ColumnKey = namedtuple("_ColumnKey", "panels seeded readout sides count rows")
 def _column_image(tiles, panels, readout, mask, count, rows):
     """One image streaming `count` consecutive column slices, each a batch of
     `rows` independent output tiles that loads its own scale and bias."""
+    from .column_loop import column_program
     from .model_executor import _compile
 
     selection = tiles.selection
@@ -295,9 +296,9 @@ def _column_image(tiles, panels, readout, mask, count, rows):
             raise ValueError(f"Atlas cannot lower {count} column slices of {rows} tiles: {error}") from error
         root = job / "compiled"
         abi = json.loads((root / "abi.json").read_text())
-        raw = (root / "program.bin").read_bytes()
         ports, residency = _tile_ports(abi, geometry, panels, False, readout, mask, count, rows, stream_sides=True,
                                        shared=True)
+        raw, root = column_program(selection, root, panels, rows, readout == "bias")
         return raw, ports, False, residency, root
 
     return _ColumnKey(panels, False, readout, mask, count, rows), build
