@@ -31,7 +31,7 @@ def _contract(adapter, op):
     from .authored_application import _linear_contract, _quantizer_contract
 
     if op in adapter.reductions:
-        return adapter.norm_literals[_site(op)]["binding"]["recipe"]["mapping"], None
+        return adapter.reductions[op][0], None
     if isinstance(op, QuantizeActOp):
         exponent, _ = _quantizer_contract(op)
         if (op.input.type.get_shape() == SHAPE and str(op.input.type.element_type) == "bf16"
@@ -290,7 +290,7 @@ def phase(tiles, adapter, dispatch, entry):
         mapping = tile.attributes["mapping"].data
         if ir.op_name(tile) == ROW:
             row = adapter.staged[adapter.nodes[key]][0]
-            record = dict(family=row.name, source_sites=[site], reduction_interface=adapter.reductions[adapter.nodes[key]])
+            record = dict(family=row.name, source_sites=[site], reduction_interface=adapter.reductions[adapter.nodes[key]][1])
         elif mapping == FEATURE:
             row, _ = vpu_match(adapter.nodes[key])
             record = dict(family=row.name, source_sites=[site], source_operand_maps=vpu_operand_maps(row, adapter.nodes[key]))

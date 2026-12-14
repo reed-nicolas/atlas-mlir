@@ -4,6 +4,7 @@ from xdsl.ir import Block
 from atlas_mlir.deploy_authored import deployment_design
 from atlas_mlir_native.families import bind_norm, source_family
 from atlas_mlir_native.reduction_mapping import implementation
+from atlas_mlir_native.authored_capture import _finite_softmax_sites, _reduction_candidates, _staged_source_sites
 
 
 def test_staged_recipe_matches_public_design():
@@ -19,7 +20,6 @@ def test_staged_recipe_matches_public_design():
 def test_closed_rows_match_saved_and_lowered_edges():
     import torch
     from m2m import convert
-    from atlas_mlir_native.authored_capture import _reduction_candidates
     from atlas_mlir_native.mixed_authored import staged_match
     from atlas_mlir_native.model_import import decompositions
 
@@ -32,7 +32,7 @@ def test_closed_rows_match_saved_and_lowered_edges():
 
     inputs = (torch.randn(1, 2, 64).bfloat16(), torch.ones(64).bfloat16(), torch.randn(1, 2, 64))
     saved = torch.export.export(Rows(), inputs)
-    literals = _reduction_candidates(saved)
+    literals = _reduction_candidates(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     sites = {name: source_family(item["target"]).name for name, item in literals.items()}
     assert sorted(sites.values()) == ["rms_norm", "softmax", "softmax"]
     module = convert(saved, inputs, decompositions=decompositions("chip_bf16")).module
@@ -44,7 +44,6 @@ def test_closed_rows_match_saved_and_lowered_edges():
 
 def test_reduction_refuses_changed_equations_and_shared_readers():
     import torch
-    from atlas_mlir_native.authored_capture import _reduction_candidates
 
     class Rows(torch.nn.Module):
         def forward(self, x):
@@ -53,7 +52,9 @@ def test_reduction_refuses_changed_equations_and_shared_readers():
             normalized = wide * torch.rsqrt(wide.pow(2).mean([-1], True) + 1e-6)
             return s, s.bfloat16(), x.float().softmax(0).bfloat16(), normalized.bfloat16()
 
-    assert not _reduction_candidates(torch.export.export(Rows(), (torch.ones(3, 8).bfloat16(),)))
+    inputs = (torch.ones(3, 8).bfloat16(),)
+    saved = torch.export.export(Rows(), inputs)
+    assert not _reduction_candidates(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
 
 
 def test_manifest_compiles_one_bound_row(tmp_path):
@@ -109,7 +110,6 @@ def test_manifest_compiles_one_bound_row(tmp_path):
 def test_single_site_rows_and_policy_limits():
     import torch
     from m2m import convert
-    from atlas_mlir_native.authored_capture import _reduction_candidates
     from atlas_mlir_native.mixed_authored import staged_match
     from atlas_mlir_native.model_import import decompositions
 
@@ -119,7 +119,7 @@ def test_single_site_rows_and_policy_limits():
 
     inputs = (torch.randn(3, 33).bfloat16(),)
     saved = torch.export.export(Rows(), inputs)
-    literals = _reduction_candidates(saved)
+    literals = _reduction_candidates(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     sites = {name: source_family(item["target"]).name for name, item in literals.items()}
     module = convert(saved, inputs, decompositions=decompositions("chip_bf16")).module
     matches = [m[0].name for op in module.walk() if (m := staged_match(op, "chip_bf16", literals, sites))]
@@ -197,7 +197,7 @@ def test_captured_feature_chain(tmp_path):
     design = deployment_design(None)
     inputs = (torch.ones(1, 5, 64).bfloat16(), torch.ones(64).bfloat16())
     saved = torch.export.export(Model(), inputs)
-    literals = _reduction_candidates(saved)
+    literals = _reduction_candidates(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     sites = {name: "rms_norm" for name in literals}
     module = convert(saved, inputs, decompositions=decompositions("chip_bf16")).module
     block = ir.entry_function(module).body.block
@@ -210,7 +210,7 @@ def test_captured_feature_chain(tmp_path):
     item["binding"] = bind(design, "rms_norm", match[2][0].type, item["cover"])
     match, text = select(design, item["binding"], match, norm, item["cover"])
     nodes = {"normalize": norm, "scale": mul}
-    adapter = SimpleNamespace(block=block, nodes=nodes, staged={norm: match}, reductions={norm: text},
+    adapter = SimpleNamespace(block=block, nodes=nodes, staged={norm: match}, reductions={norm: ("rms_norm", text)},
                               norm_literals=literals, dialects=(), image_selection=ImageSelection(design, bin_dir()),
                               intrinsics={k: (None, ops.index(v), v) for k, v in nodes.items()},
                               prepared=FrontendProgram.from_prepared_ir("forward", ir.print_generic(module)))
@@ -266,7 +266,6 @@ def test_large_row_splits_only_after_failed_proof():
 def test_mapping_bounds_and_arithmetic_gate_capture():
     from copy import deepcopy
     import torch
-    from atlas_mlir_native.authored_capture import _reduction_candidates
 
     class Masked(torch.nn.Module):
         def forward(self, x, scores, mask):
@@ -276,13 +275,15 @@ def test_mapping_bounds_and_arithmetic_gate_capture():
     design = deepcopy(deployment_design(None))
     scores = torch.randn(3, 64)
     mask = torch.full_like(scores, torch.finfo(torch.bfloat16).min).triu(1)
-    saved = torch.export.export(Masked(), (scores.bfloat16(), scores, mask))
-    assert len(_reduction_candidates(saved, design)) == 2
+    inputs = (scores.bfloat16(), scores, mask)
+    saved = torch.export.export(Masked(), inputs)
+    finite = _finite_softmax_sites(saved, inputs)
+    assert len(_reduction_candidates(saved, design, finite_softmax=finite)) == 2
     design.software["mappings"]["softmax_rne"]["max_width"] = 63
-    row, = _reduction_candidates(saved, design).values()
+    row, = _reduction_candidates(saved, design, finite_softmax=finite).values()
     assert row["target"] == "aten.rms_norm.default"
     design.reduction_policy("rms_norm")["sequence"][3][2][1] += 1
-    assert not _reduction_candidates(saved, design)
+    assert not _reduction_candidates(saved, design, finite_softmax=finite)
 
 
 def test_native_rows_follow_the_public_design():
@@ -316,3 +317,29 @@ def test_matrix_replay_without_row_mappings():
     for item in (recipe(design, "mxu0_matmul"), recipe(design, "mxu1_matmul"),
                  reference_recipe(design, "mxu0_matmul")):
         assert not admit_recipe(policy.schemes, item)
+
+
+def test_unsafe_softmax_inputs_stay_on_host():
+    import torch
+
+    class Scores(torch.nn.Module):
+        def forward(self, x, mask):
+            return x.softmax(-1).bfloat16(), (x + mask).softmax(-1).bfloat16(), mask.softmax(-1).bfloat16()
+
+    for dtype, value in ((torch.float32, -torch.inf), (torch.float32, torch.finfo(torch.float32).min),
+                         (torch.bfloat16, -torch.inf)):
+        x = torch.zeros(2, 16, dtype=dtype)
+        mask = torch.zeros_like(x)
+        mask[0, -1] = value
+        saved = torch.export.export(Scores(), (x, mask))
+        finite = _finite_softmax_sites(saved, (x, mask))
+        rows = _reduction_candidates(saved, finite_softmax=finite)
+        assert [item["operand"] for item in rows.values()] == ["x"]
+        assert len(_staged_source_sites(saved, finite_softmax=finite)) == (1 if dtype == torch.bfloat16 else 0)
+
+    class UnknownMask(torch.nn.Module):
+        def forward(self, x, blocked):
+            return x.masked_fill(blocked, -torch.inf).softmax(-1).bfloat16()
+
+    inputs = torch.ones(2, 16), torch.zeros(2, 16, dtype=torch.bool)
+    assert not _finite_softmax_sites(torch.export.export(UnknownMask(), inputs), inputs)

@@ -90,7 +90,7 @@ def compile_tile(tile, design, binaries, out, *, onchip):
     row = implementation(design, mapping, x)
     match = row, [op], [x], x.type.get_shape()[-1], 1
     tiles = ImageSelection(design, binaries, onchip=onchip).candidates
-    source, launches, dma = _staged_phase(tiles, match, op, "atlas_row", image_dir=out)
+    source, launches, dma = _staged_phase(tiles, match, op, "atlas_row", mapping=mapping, image_dir=out)
     (out / "phase.c").write_text(source)
     report = json.loads((out / "compile.json").read_text())
     abi = {"inputs": report["inputs"], "outputs": report["outputs"], "launches": len(launches),
@@ -113,7 +113,8 @@ def row_chain(tiles, reduction, product, keep, entry):
         raise ValueError("feature product must consume the selected reduction")
     first = product.operands[1] is y
     weight = product.operands[0 if first else 1]
-    row = implementation(design, reduction.attributes["mapping"].data, x)
+    mapping = reduction.attributes["mapping"].data
+    row = implementation(design, mapping, x)
     shape = x.type.get_shape()
     width, rows = shape[-1], prod(shape[:-1])
     result = row.sequence[-1][0]
@@ -131,6 +132,7 @@ def row_chain(tiles, reduction, product, keep, entry):
 
     index, _, ports, _, _ = tiles.image(("row_chain", row, width, count, side), build)
     source = _staged_source(index, entry, ports, rows, width, 1, (("x", x), ("w", weight)),
-                            "bf16", finite=True, results=1 + keep, shared_weight=True)
+                            "bf16", finite=design.reduction_policy(mapping)["nonfinite"] == "forbid",
+                            results=1 + keep, shared_weight=True)
     dma = sum(p["bytes"] for ps in ports for p in ps)
     return source, [index], dma

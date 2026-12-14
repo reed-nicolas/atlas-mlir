@@ -302,7 +302,43 @@ def _matches_default_layer_norm(ops, literals):
     return True
 
 
-def _staged_source_sites(saved):
+def _finite_softmax_sites(saved, inputs):
+    """Admit known finite score inputs and the checked QK scale with a finite additive mask."""
+    import torch
+    from torch.fx import Node
+
+    values = dict(zip(saved.graph_signature.user_inputs, inputs, strict=True))
+    scales = _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True)
+    casts = _cast_sites(saved)
+
+    def finite(value):
+        return (isinstance(value, torch.Tensor) and value.dtype in (torch.float32, torch.bfloat16)
+                and not value.is_meta and bool(torch.isfinite(value.bfloat16()).all()))
+
+    def allowed(node):
+        if not isinstance(node, Node):
+            return False
+        if casts.get(node.name, {}).get("family") == "bf16_to_f32":
+            node = node.args[0]
+        if node.name in scales or finite(values.get(node.name)):
+            return True
+        if (str(node.target) != "aten.add.Tensor" or node.kwargs or len(node.args) != 2
+                or not all(isinstance(arg, Node) for arg in node.args)):
+            return False
+        scores, mask = node.args
+        bias = values.get(mask.name)
+        if not finite(bias):
+            return False
+        if scores.name in scales:
+            return True
+        value = values.get(scores.name)
+        return finite(value) and finite(value + bias)
+
+    return {node.name for node in saved.graph.nodes if node.op == "call_function"
+            and str(node.target) in SOFTMAX_TARGETS and node.args and allowed(node.args[0])}
+
+
+def _staged_source_sites(saved, *, finite_softmax):
     """Qualify saved FX boundaries before model2MLIR can introduce casts."""
     from torch import Tensor
     from torch.fx import Node
@@ -314,6 +350,8 @@ def _staged_source_sites(saved):
         target = str(node.target)
         row = source_family(target) if node.op == "call_function" else None
         if row is None or row.plan != "staged_row":
+            continue
+        if row.name == "softmax" and node.name not in finite_softmax:
             continue
         output = node.meta.get("val")
         results = output if isinstance(output, (tuple, list)) else (output,)
@@ -542,7 +580,7 @@ def _norm_literals(saved):
     return result
 
 
-def _reduction_candidates(saved, design=None):
+def _reduction_candidates(saved, design=None, *, finite_softmax):
     """Closed chip-policy rows keyed by their observable BF16 terminal."""
     from torch import Tensor, bfloat16, float32, strided
     from torch.fx import Node
@@ -587,7 +625,7 @@ def _reduction_candidates(saved, design=None):
             candidates[node.name] = dict(literal, operand=node.args[0].name, cover=[node.name])
     for soft in saved.graph.nodes:
         target = str(soft.target)
-        if (soft.op != "call_function" or target not in SOFTMAX_TARGETS or soft.kwargs
+        if (soft.name not in finite_softmax or soft.kwargs
                 or len(soft.args) not in (2, 3) or not isinstance(soft.args[0], Node)
                 or len(soft.args) == 3 and soft.args[2] is not (None if target == "aten.softmax.int" else False)):
             continue
@@ -847,8 +885,10 @@ def capture_authored(source, output):
 
         live = {node.name: node for node in live_nodes}
         design = deployment_design(None)
-        candidates = {name: item for name, item in _reduction_candidates(saved, design).items() if name in live}
-        sites = _staged_source_sites(saved)
+        finite_softmax = _finite_softmax_sites(saved, inputs)
+        rows = _reduction_candidates(saved, design, finite_softmax=finite_softmax)
+        candidates = {name: item for name, item in rows.items() if name in live}
+        sites = _staged_source_sites(saved, finite_softmax=finite_softmax)
         for name, item in candidates.items():
             sites[name] = source_family(item["target"]).name
             x = live[item["operand"]].meta["val"]
