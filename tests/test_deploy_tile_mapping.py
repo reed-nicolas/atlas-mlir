@@ -133,3 +133,35 @@ def test_deploy_checks_every_member_of_a_selected_dispatch():
             check(call | change)
     with pytest.raises(Refusal, match="unexpected chain"):
         _check_contraction_units([call], "mxu1", placed("atlas.qlinear"), {})
+
+
+def test_projection_branches_use_separate_output_slots():
+    from xdsl.dialects import builtin
+    from xdsl.ir import Block, Region
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir_native.connected import virtual_program
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.tiles import tile_op
+
+    design = deployment_design(None)
+    bf = builtin.TensorType(builtin.bf16, (32, 32))
+    types = [bf]
+    for n in (32, 64):
+        types.extend([builtin.TensorType(builtin.i8, (n, 32)), builtin.TensorType(builtin.i32, (n, 1)),
+                      builtin.TensorType(builtin.bf16, (n,))])
+    block = Block(arg_types=types)
+    results = []
+    for start, mapping in ((1, "mxu1_scaled_bias"), (4, "mxu1_scaled_bias_wide")):
+        pack = tile_op(design, "vpu_quantize_static", block.args[:1], exponent=-1)
+        product = tile_op(design, mapping, [*pack.results, *block.args[start:start + 3]])
+        block.add_ops([pack, product])
+        results.extend(product.results)
+    block.add_op(ir.context().get_op("merlin_iface.yield").create(operands=results))
+    dispatch = ir.context().get_op("merlin_iface.dispatch").create(regions=[Region(block)])
+    text, (inputs, outputs) = virtual_program(dispatch, 0)
+    assert len(inputs) == 7
+    base = sum(port["bytes"] for port in inputs)
+    assert outputs == [{"address": base, "bytes": 2048}, {"address": base + 2048, "bytes": 4096}]
+    assert text.count("virtual_dma_load_bf16") == 1
+    assert text.count("virtual_dma_store_bf16") == 3
+    assert "atlas.output_dram_bytes = 6144" in text

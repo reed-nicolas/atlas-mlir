@@ -226,10 +226,13 @@ def virtual_program(dispatch, base):
     for k, op in enumerate(members):
         mapping = op.attributes["mapping"].data
         if mapping == PACK:
-            if k == 0:
-                state, tile = b.load_bf16(state, addresses[op.operands[0]], 1024)
+            operand, = op.operands
+            if operand in addresses:
+                if operand not in values:
+                    state, values[operand] = b.load_bf16(state, addresses[operand], 1024)
+                tile = values[operand]
             else:
-                state, tile = _rows(b, state, f"rows{k}", (scratch, rows), values[op.operands[0]])
+                state, tile = _rows(b, state, f"rows{k}", (scratch, rows), values[operand])
             exponent = b.constant(op.attributes["exponent"].value.data)
             scale = b.binary("add", exponent, b.constant(127))
             codes = b.op("virtual_raw_pack_fp8", [tile, scale], [BF16, "i32"], [FP8])
@@ -259,17 +262,21 @@ def virtual_program(dispatch, base):
             values[op.results[0]] = b.op("virtual_vpu_unary", [value], [BF16], [BF16], 'kind = "relu"')
         else:
             raise ValueError("unsupported chain member")
-    result = values[end.operands[0]]
-    panels = result if isinstance(result, list) else [result]
-    output = dict(address=cursor, bytes=2048 * len(panels))
-    for index, value in enumerate(panels):
-        state = b.op("virtual_dma_store_bf16", [state, value, b.constant(cursor + index * 2048), b.constant(2048)],
-                     [STATE, BF16, "i32", "i32"], [STATE])
+    start = cursor
+    outputs = []
+    for operand in end.operands:
+        result = values[operand]
+        panels = result if isinstance(result, list) else [result]
+        outputs.append(dict(address=cursor, bytes=2048 * len(panels)))
+        for value in panels:
+            state = b.op("virtual_dma_store_bf16", [state, value, b.constant(cursor), b.constant(2048)],
+                         [STATE, BF16, "i32", "i32"], [STATE])
+            cursor += 2048
     b.emit(f"return {state} : {STATE}")
-    attrs = (f"atlas.input_dram_base = {base} : i64, atlas.output_dram_base = {cursor} : i64, "
-             f"atlas.output_dram_bytes = {output['bytes']} : i64")
+    attrs = (f"atlas.input_dram_base = {base} : i64, atlas.output_dram_base = {start} : i64, "
+             f"atlas.output_dram_bytes = {cursor - start} : i64")
     source = f"module {{\n  func.func @forward() -> {STATE} attributes {{{attrs}}} {{\n" + "\n".join(b.lines) + "\n  }\n}\n"
-    return source, (ports, [output])
+    return source, (ports, outputs)
 
 
 def phase(tiles, adapter, dispatch, entry):
@@ -317,23 +324,25 @@ def phase(tiles, adapter, dispatch, entry):
     index, _, (inputs, outputs), _, _ = tiles.image(("chain", source), build)
     writes = [f"  if (ctx->io.write(ctx->io.context, {p['address']}u, inputs[{i}], {p['bytes']}u)) return -2;"
               for i, p in enumerate(inputs)]
-    result, = outputs
-    columns = result["bytes"] // 64
+    reads = []
+    for i, result in enumerate(outputs):
+        columns = result["bytes"] // 64
+        reads.append(f"""  for (size_t c = 0; c < {columns}; c += 32) {{
+    if (ctx->io.read(ctx->io.context, {result['address']}u + c * 64, (uint8_t *)ctx->result, 2048u)) return -2;
+    uint16_t *out = outputs[{i}];
+    for (size_t i = 0; i < 32; ++i)
+      for (size_t j = 0; j < 32; ++j)
+        out[i * {columns} + c + j] = ctx->result[j / 16 * 512 + i * 16 + j % 16];
+  }}""")
     host = f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
 {chr(10).join(writes)}
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
-  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
-  uint16_t *out = outputs[0];
-  for (size_t c = 0; c < {columns}; c += 32) {{
-    if (ctx->io.read(ctx->io.context, {result['address']}u + c * 64, (uint8_t *)ctx->result, 2048u)) return -2;
-    for (size_t i = 0; i < 32; ++i)
-      for (size_t j = 0; j < 32; ++j)
-        out[i * {columns} + c + j] = ctx->result[j / 16 * 512 + i * 16 + j % 16];
-  }}
+{chr(10).join(reads)}
   return 0;
 }}
 """
