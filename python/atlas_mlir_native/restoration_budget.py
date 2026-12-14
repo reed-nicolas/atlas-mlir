@@ -283,7 +283,7 @@ def instruction_bound(source, machine, program, *, max_instructions=None,
     block_text, remaining = re.split(r'\], (?:contraction_side_frame, )?edges = \[',
                                      contract.split('blocks = [', 1)[1], maxsplit=1)
     edge_text, remaining = remaining.split('], operations = [', 1)
-    operation_text, value_text = re.split(r'\], (?:output_buffer = \{[^{}]*\}, )?values = \[',
+    operation_text, value_text = re.split(r'\], (?:output_buffer = (?:\{[^{}]*\}|[^,{}\[\]]*), )?values = \[',
                                           remaining, maxsplit=1)
     value_text = value_text.split(']}', 1)[0]
     def records(text):
