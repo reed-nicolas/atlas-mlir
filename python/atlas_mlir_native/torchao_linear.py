@@ -44,18 +44,20 @@ def _check_scale(value, limits):
 @torch.no_grad()
 def linear_config(design, mapping, model, samples):
     from atlas_mlir.torchao import activate
+    from merlin.contracts.dialects.virtual import virtual_tile_signatures
 
-    binding = design.software["mappings"][mapping]
+    signature = virtual_tile_signatures(design).get(mapping)
+    if mapping != MAPPING or signature is None or not signature.seeded:
+        raise ValueError("incompatible anchored Linear mapping")
+    _, rows, _ = signature.mnk
     policy = design.reduction_policy(mapping)
     scale, encoding = policy["scale"], policy["encoding"]
-    _, rows, depth = binding["tile"]
-    if (mapping != MAPPING or not binding["transpose_weights"] or rows != design.software["configuration"]["tile"]
-            or depth != policy["accumulation"]["instruction_k"] or policy["model"]["version"] != 47
-            or policy["operand_dtype"] != "fp8_e4m3" or policy["readout_dtype"] != "bf16"
+    if (rows != design.software["configuration"]["tile"]
             or encoding["finite_max"] != torch.finfo(torch.float8_e4m3fn).max or encoding["rounding"] != "rne"
             or encoding["underflow"] != "flush_after_rounding" or encoding["zero"] != "positive"
             or scale["kind"] != "power_of_two" or scale["constant_over"] != "reduction"
-            or scale["restore"] != "after_last_readout" or scale["bias"] != "after_output_cast"):
+            or scale["restore"] != "after_last_readout" or scale["bias"] != "after_output_cast"
+            or scale.get("restored_domain") != "finite_normal_or_zero"):
         raise ValueError("incompatible anchored Linear mapping or encoding")
 
     layers = {name: layer for name, layer in model.named_modules() if type(layer) is torch.nn.Linear}
@@ -85,7 +87,11 @@ def linear_config(design, mapping, model, samples):
         xs = torch.tensor(static.exps[name], dtype=torch.int32)
         _check_scale(xs, scale["exponent"])
         _check_scale(ws, scale["exponent"])
-        _check_scale(xs + ws, scale["sum"])
+        paired = xs + ws
+        _check_scale(paired, scale["sum"])
+        # Model 47 bounds nonzero K32 readout magnitudes by [2^-26, 2^32].
+        if paired.min() < -100 or paired.max() > 95:
+            raise ValueError(f"{name}: exponent sum outside [-100, 95] for normal or zero BF16 restoration")
         configs[name] = LinearConfig(name, algorithm, ws)
     return FqnToConfig(configs)
 
