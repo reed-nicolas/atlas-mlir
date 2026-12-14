@@ -90,7 +90,7 @@ def compile_tile(tile, design, binaries, out, *, onchip):
     row = implementation(design, mapping, x)
     match = row, [op], [x], x.type.get_shape()[-1], 1
     tiles = ImageSelection(design, binaries, onchip=onchip).candidates
-    source, launches, dma = _staged_phase(tiles, match, op, "atlas_row", image_dir=out)
+    source, launches, dma = _staged_phase(tiles, match, op, "atlas_row", mapping=mapping, image_dir=out)
     (out / "phase.c").write_text(source)
     report = json.loads((out / "compile.json").read_text())
     abi = {"inputs": report["inputs"], "outputs": report["outputs"], "launches": len(launches),

@@ -164,6 +164,27 @@ def chip_reference(router, family, x, epsilon=None, *, axis=-1):
     return y.to(torch.bfloat16).contiguous().view(torch.int16).numpy().view(np.uint16)
 
 
+def merlin_reference(design, mapping, x):
+    import torch
+    from pathlib import Path
+    from xdsl.dialects.builtin import TensorType, bf16, f32
+    from xdsl.ir import Block
+    from merlin.compiler.interface.tiles import reduction_op
+    from merlin.verification.reference import storage_dtype
+    from merlin.verification.tile import evaluator
+
+    root = Path(os.environ["ATLAS_PENGUIN_ROOT"]) / "rtl-math/src/tables"
+    tables = {name: (root / ("rcp.bin" if name == "recip" else name + ".bin")).read_bytes()
+              for name in design.reduction_policy(mapping)["tables"]}
+    raw = x.dtype == torch.float32
+    typ = TensorType(f32 if raw else bf16, tuple(x.shape))
+    operand, = Block(arg_types=[typ]).args
+    op = reduction_op(design, mapping, operand, source=False)
+    data = x.numpy() if raw else x.view(torch.int16).numpy().view(storage_dtype("bf16"))
+    result, = evaluator([design], tables=tables)(op, {id(operand): data})
+    return result.view(np.uint16)
+
+
 @pytest.mark.parametrize("source,width", [
     *(("aten.softmax.int", w) for w in (24, 64, 177, 227, 1024)),
     *(("aten.rms_norm.default", w) for w in (720, 960, 2048)),
@@ -184,6 +205,7 @@ def test_staged_row_matches_chip_profile(source, width, chip_router, target, tmp
     expected = chip_reference(chip_router, row.name, x, 1e-5)
     words = x.view(torch.int16).numpy().view(np.uint16)
     actual = replay(row, (words,), *target, tmp_path / "positive")
+    np.testing.assert_array_equal(actual, merlin_reference(target[0], row.name, x))
     assert actual.any()
     np.testing.assert_array_equal(actual, expected)
     changed = words.copy()
@@ -214,5 +236,52 @@ def test_finite_additive_mask(chip_router, target, tmp_path):
     expected = chip_reference(chip_router, "softmax", x)
     words = x.bfloat16().view(torch.int16).numpy().view(np.uint16)
     actual = replay(source_family("aten.softmax.int"), (words,), *target, tmp_path / "masked")
+    np.testing.assert_array_equal(actual, merlin_reference(target[0], "softmax_rne", x))
     assert actual.any()
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_bound_packer_checks_the_selected_domain(target, tmp_path):
+    import subprocess
+    from types import SimpleNamespace
+    from xdsl.dialects.builtin import TensorType, bf16, f32
+    from xdsl.ir import Block
+    from atlas_mlir_native.authored_application import _staged_phase
+
+    design, geometry = target
+    ports = ([{"address": 0, "bytes": 2048}], [{"address": 2048, "bytes": 2048}])
+    tiles = SimpleNamespace(selection=SimpleNamespace(design=design, geometry=geometry),
+                            image=lambda *_: (0, None, ports, None, None))
+    x, y = Block(arg_types=[TensorType(t, (1, 16)) for t in (f32, bf16)]).args
+    op = SimpleNamespace(results=[y])
+    row = source_family("aten.softmax.int")
+    match = row, [], [x], 16, 1
+    phase, _, _ = _staged_phase(tiles, match, op, "run", mapping="softmax_rne")
+    unbound, _, _ = _staged_phase(tiles, (row, [], [y], 16, 1), op, "run")
+    assert "0x7f80u" not in unbound
+    source = tmp_path / "check.c"
+    source.write_text("""
+#include <stdint.h>
+#include <stddef.h>
+typedef struct { struct { void *context; int (*read)(); int (*write)(); } io; } atlas_authored_context;
+#define atlas_host_ensure_loaded(...) 1
+#define atlas_host_start(...) 1
+#define atlas_host_wait(...) 1
+""" + phase + """
+int main(void) {
+    uint32_t words[16] = {0};
+    uint16_t result[16];
+    const void *x[] = {words};
+    void *y[] = {result};
+    atlas_authored_context ctx = {0};
+    uint32_t refused[] = {0xff800000u, 0xff7fffffu, 0x7f800000u, 0x7fc00000u};
+    for (int i = 0; i < 4; i++) {
+        words[0] = refused[i];
+        if (run(&ctx, x, y) != -2) return 1;
+    }
+    return 0;
+}
+""")
+    executable = tmp_path / "check"
+    subprocess.run(["cc", source, "-o", executable], check=True)
+    subprocess.run([executable], check=True)
