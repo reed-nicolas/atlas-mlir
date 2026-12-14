@@ -1,7 +1,8 @@
 {
   "schema": "merlin.oot.derived_quantization.v1",
-  "design_sha256": "9fdd1188c14661126ec163449f41ffb8f63583f05fb3d616dfb672fb160d6340",
+  "design_sha256": "85056702a753abab3b360570c88f0bd49f737d19e7a41292fee6ab3d0772199d",
   "contracts": {
-    "99c96324bb6275dfd566982c25f544d05a2f2c1323a27ea741cd2e4a2dacb3fd": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
+    "95f3b4c9144a6300f7de01bf012537ebd8b0383d27d627cdb833fba3de082690": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
+    "5c97416d0374b8b608a268fd6f2313bf3107cbdd81f8e8c42235deba9943e420": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
   }
 }

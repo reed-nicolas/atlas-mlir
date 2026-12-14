@@ -85,59 +85,61 @@ class AtlasTileTests(unittest.TestCase):
 
         design_path = Path(os.environ["MERLIN_OOT_DESIGN"]).resolve()
         design = load_design(design_path)
-        text = tile_program(design, "mxu1_matmul", seeded=True)
-        with tempfile.TemporaryDirectory() as scratch:
-            temporary = Path(scratch)
-            source = temporary / "input.mlir"
-            source.write_text(text)
-            cfg = hooks.context(hooks.load(ROOT, manifest.load(ROOT)))
-            cfg["designs"] = {design.name: str(design_path)}
-            context = temporary / "context.json"
-            context.write_text(json.dumps(cfg))
-            out = temporary / "build"
-            command = [sys.executable, ROOT / "tools/compile.py", source, "--context", context, "--out"]
-            subprocess.run([*command, out], check=True)
-            self.assertFalse(_check_record(resolve(ROOT), out))
-            abi = json.loads((out / "abi.json").read_text())
-            self.assertEqual([r["bytes"] for r in abi["inputs"]], [1024, 1024, 2048])
-            self.assertEqual(abi["outputs"][0]["address"], 0x90001800)
-            record = json.loads((out / "compile.json").read_text())
-            self.assertEqual(record["device_image"]["instruction_counts"]["VMATMUL_ACC_MXU1"], 1)
-            self.assertEqual(sum(record["device_image"]["instruction_counts"].values()),
-                             record["device_image"]["word_count"])
-            self.assertEqual(record["input_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
-            self.assertEqual(record["device_image"]["sha256"], hashlib.sha256((out / "program.bin").read_bytes()).hexdigest())
+        for mapping, unit in (("mxu0_matmul", "MXU0"), ("mxu1_matmul", "MXU1")):
+            with self.subTest(mapping=mapping):
+                text = tile_program(design, mapping, seeded=True)
+                with tempfile.TemporaryDirectory() as scratch:
+                    temporary = Path(scratch)
+                    source = temporary / "input.mlir"
+                    source.write_text(text)
+                    cfg = hooks.context(hooks.load(ROOT, manifest.load(ROOT)))
+                    cfg["designs"] = {design.name: str(design_path)}
+                    context = temporary / "context.json"
+                    context.write_text(json.dumps(cfg))
+                    out = temporary / "build"
+                    command = [sys.executable, ROOT / "tools/compile.py", source, "--context", context, "--out"]
+                    subprocess.run([*command, out], check=True)
+                    self.assertFalse(_check_record(resolve(ROOT), out))
+                    abi = json.loads((out / "abi.json").read_text())
+                    self.assertEqual([r["bytes"] for r in abi["inputs"]], [1024, 1024, 2048])
+                    self.assertEqual(abi["outputs"][0]["address"], 0x90001800)
+                    record = json.loads((out / "compile.json").read_text())
+                    self.assertEqual(record["device_image"]["instruction_counts"][f"VMATMUL_ACC_{unit}"], 1)
+                    self.assertEqual(sum(record["device_image"]["instruction_counts"].values()),
+                                     record["device_image"]["word_count"])
+                    self.assertEqual(record["input_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
+                    self.assertEqual(record["device_image"]["sha256"], hashlib.sha256((out / "program.bin").read_bytes()).hexdigest())
 
-            fake_bin = temporary / "bin"
-            fake_bin.mkdir()
-            (fake_bin / "atlas-opt").symlink_to(BIN / "atlas-opt")
-            fake_emit = fake_bin / "atlas-emit"
-            fake_emit.write_text(
-                f"#!{sys.executable}\n"
-                "import subprocess, sys\n"
-                "if sys.argv[1] != '--tile-abi':\n"
-                "    for channel in range(8):\n"
-                "        print(f'{0x0093827b | (channel << 12):08x}', flush=True)\n"
-                f"sys.exit(subprocess.call([{str(BIN / 'atlas-emit')!r}, *sys.argv[1:]]))\n"
-            )
-            fake_emit.chmod(0o755)
-            unsafe = temporary / "unsafe"
-            result = subprocess.run([*command, unsafe, "--native-bin", fake_bin], capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("DMA ring order check failed at word 7", result.stderr)
-            self.assertFalse(unsafe.exists())
+                    fake_bin = temporary / "bin"
+                    fake_bin.mkdir()
+                    (fake_bin / "atlas-opt").symlink_to(BIN / "atlas-opt")
+                    fake_emit = fake_bin / "atlas-emit"
+                    fake_emit.write_text(
+                        f"#!{sys.executable}\n"
+                        "import subprocess, sys\n"
+                        "if sys.argv[1] != '--tile-abi':\n"
+                        "    for channel in range(8):\n"
+                        "        print(f'{0x0093827b | (channel << 12):08x}', flush=True)\n"
+                        f"sys.exit(subprocess.call([{str(BIN / 'atlas-emit')!r}, *sys.argv[1:]]))\n"
+                    )
+                    fake_emit.chmod(0o755)
+                    unsafe = temporary / "unsafe"
+                    result = subprocess.run([*command, unsafe, "--native-bin", fake_bin], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("DMA ring order check failed at word 7", result.stderr)
+                    self.assertFalse(unsafe.exists())
 
-            wrong = text.replace(contract_digest(design, "mxu1_matmul"), "0" * 64)
-            source.write_text(wrong)
-            rejected = temporary / "rejected"
-            result = subprocess.run([*command, rejected], capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("contract", result.stderr)
-            self.assertFalse(rejected.exists())
-            native = self.opt(wrong, "--allow-unregistered-dialect",
-                              "--convert-merlin-input-to-atlas-tile", check=False)
-            self.assertNotEqual(native.returncode, 0)
-            self.assertIn("unimplemented Atlas", native.stderr)
+                    wrong = text.replace(contract_digest(design, mapping), "0" * 64)
+                    source.write_text(wrong)
+                    rejected = temporary / "rejected"
+                    result = subprocess.run([*command, rejected], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("contract", result.stderr)
+                    self.assertFalse(rejected.exists())
+                    native = self.opt(wrong, "--allow-unregistered-dialect",
+                                      "--convert-merlin-input-to-atlas-tile", check=False)
+                    self.assertNotEqual(native.returncode, 0)
+                    self.assertIn("unimplemented Atlas", native.stderr)
 
 
 if __name__ == "__main__":

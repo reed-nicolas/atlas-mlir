@@ -1,13 +1,17 @@
 """Capture and inspect the numerical contract consumed by the Atlas OOT compiler."""
 
 from atlas_mlir_native import mxu1_capture
+from atlas_mlir_native.tile_abi import MAPPINGS
+
+DESCRIPTIONS = {"mxu0_matmul": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
+                "mxu1_matmul": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"}
 
 
 def recipe_for(design, mapping):
     """Return the native compiler's numerical policy for a design mapping."""
-    if mapping != mxu1_capture.MAPPING:
+    if mapping not in MAPPINGS.values():
         raise ValueError(f"the native Atlas OOT compiler does not implement {mapping}")
-    return mxu1_capture.recipe(design)
+    return mxu1_capture.recipe(design, mapping)
 
 
 def capture_section(oot, design, mapping, lhs, rhs, directory):
@@ -36,7 +40,5 @@ if __name__ == "__main__":
     parser.add_argument("design", type=Path)
     args = parser.parse_args()
     design = load_design(args.design)
-    digest = contract_digest(mxu1_capture.recipe(design))
-    print(json.dumps({"schema": SCHEMA, "design_sha256": design.sha256,
-                      "contracts": {digest: "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"}},
-                     indent=2))
+    contracts = {contract_digest(recipe_for(design, mapping)): DESCRIPTIONS[mapping] for mapping in sorted(DESCRIPTIONS)}
+    print(json.dumps({"schema": SCHEMA, "design_sha256": design.sha256, "contracts": contracts}, indent=2))

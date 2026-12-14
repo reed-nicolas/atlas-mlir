@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import subprocess
 
-MAPPING = "mxu1_matmul"
+MAPPINGS = {"sa": "mxu0_matmul", "ipt": "mxu1_matmul"}
+MAPPING = MAPPINGS["ipt"]
+UNITS = {"mxu0_matmul": "mxu0", "mxu1_matmul": "mxu1"}
 
 
 @dataclass(frozen=True)
@@ -39,17 +41,17 @@ class TileABI:
             seeded = True
 
     @classmethod
-    def selected(cls, design, binaries):
+    def selected(cls, design, binaries, name=MAPPING):
         emitter = Path(binaries) / "atlas-emit"
         if not emitter.is_file():
             raise ValueError(f"build the Atlas native compiler to query its selected boundary ABI: {emitter}")
         native = json.loads(subprocess.check_output([emitter, "--tile-abi"], text=True))
-        return cls.derive(design, native)
+        return cls.derive(design, native, name)
 
     @classmethod
-    def derive(cls, design, native):
-        mapping = design.software["mappings"][MAPPING]
-        policy = design.reduction_policy(MAPPING)
+    def derive(cls, design, native, name=MAPPING):
+        mapping = design.software["mappings"][name]
+        policy = design.reduction_policy(name)
         m, n, k = mapping["tile"]
         cfg = design.software["configuration"]
         mem = design.memory(mapping["operand_storage"])
@@ -59,13 +61,14 @@ class TileABI:
         if (
             (m, n, k) != (native["tile_side"],) * 3
             or cfg["tile"] != k
-            or policy["accumulation"]["instruction_k"] != k
+            or policy["reduction_cadence"] not in ("per_step", "per_instruction")
+            or policy["reduction_cadence"] == "per_instruction" and policy["accumulation"]["instruction_k"] != k
             or not mapping["transpose_weights"]
             or operand["name"] != "fp8.e4m3.raw"
             or acc["name"] != "bf16.raw"
         ):
             raise ValueError(
-                "selected tile geometry or numerical format differs from the native MXU1 encoding"
+                f"selected tile geometry or numerical format differs from the native {name} encoding"
             )
 
         stages = {item["role"]: item["instruction"] for item in mapping["stages"]}
@@ -74,7 +77,7 @@ class TileABI:
         def register(role, file):
             fields = [x for x in catalog[stages[role]]["register_operands"] if x["register_file"] == file]
             if len(fields) != 1:
-                raise ValueError(f"MXU1 {role} needs one {file} binding")
+                raise ValueError(f"{name} {role} needs one {file} binding")
             return fields[0]
 
         reg_bytes = m * k * operand["bits"] // 8
@@ -87,7 +90,7 @@ class TileABI:
                 or field["span"] * reg_bytes != needed
                 or field["access"] != ("write" if role == "readout" else "read")
             ):
-                raise ValueError(f"MXU1 {role} register encoding or span disagrees with its physical tile")
+                raise ValueError(f"{name} {role} register encoding or span disagrees with its physical tile")
         if not 1 <= mapping["weight_slots"] <= 1 << register("load_weights", "mxu_weight_slot")["width"]:
             raise ValueError("weight-slot count exceeds its ISA register encoding")
         if (

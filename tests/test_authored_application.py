@@ -687,7 +687,7 @@ def test_row_batch_compiler_exhaustion_is_a_recorded_refusal(monkeypatch):
     monkeypatch.setattr(model_executor, "_compile", exhausted)
     selection = ImageSelection.__new__(ImageSelection)
     selection.__dict__.update(design=SimpleNamespace(), binaries=Path("."), onchip=False, geometry=geometry,
-                              memory=None, _images={}, _refusals={})
+                              memory=None, _images={}, _refusals={}, mapping="mxu1_matmul", unit="mxu1")
     assert _row_batches(ImageTiles(selection, building=True), 64, bias=False, masks=(1, 0), row_tiles=8) is None
     # Binary search from the window bound: each refused size is tried once.
     assert attempts == [5, 3, 2]
@@ -1014,12 +1014,12 @@ def test_ddr_publication_replans_column_streams(tmp_path, monkeypatch, columns, 
     deployment = json.loads((out / "deployment.json").read_text())
     assert deployment["window_required_bytes"] + deployment["window_image_reserve_bytes"] <= window_bytes
     assert len(deployment["provider"]["images"]) == 1 + with_gather
-    assert deployment["calls"][0] == dict(placement="accelerator", context_index=0, launches_per_invocation=2)
+    assert deployment["calls"][0] == dict(placement="accelerator", context_index=0, launches_per_invocation=2, unit="mxu1")
     if packed:
         # Packed weights refuse every column width before the dense pass replans with its own host phases.
         assert [(weights, root is None) for weights, root, _ in passes] == [({"narrow"}, True)] * 2 + [(set(), False)] * 2
         assert passes[0][2] is passes[1][2] and passes[2][2] is passes[3][2] and passes[1][2] is not passes[2][2]
-        assert deployment["calls"][1] == dict(placement="accelerator", context_index=1, launches_per_invocation=1)
+        assert deployment["calls"][1] == dict(placement="accelerator", context_index=1, launches_per_invocation=1, unit="mxu1")
     if with_gather:
         call = deployment["calls"][1]
         assert call["table_parameter"] == "table" and call["launches_per_invocation"] == 1

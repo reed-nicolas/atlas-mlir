@@ -16,6 +16,7 @@ from .pack_lane import pack_bf16_lane
 from .tile_abi import MAPPING
 
 POLICY = "mxu1-model47-e4m3-cap448-anchor-bf16-seeded-ordered-v1"
+POLICIES = {MAPPING: POLICY, "mxu0_matmul": "mxu0-systolic-e4m3-cap448-step-rne-bf16-seeded-ordered-v1"}
 EXPORTER_REVISION = "6400f1258dadc7c14ce623320062adda42cd826f"
 EXPORTER_FILE = "src/reference/ref_numerics.py"
 EXPORTER_SHA256 = "3d9c8c4284121c6f8b71b75643619b61669796597112cd1969173223eedea470"
@@ -37,12 +38,12 @@ def _exporter_module(filename, digest):
     return module
 
 
-def recipe(design):
+def recipe(design, mapping=MAPPING):
     from merlin.compiler.interface.tiles import contract_digest
 
-    return {"schema": "merlin.oot.tile_recipe.v1", "mapping": MAPPING,
-            "design_sha256": design.sha256, "contract_sha256": contract_digest(design, MAPPING),
-            "precision_authorization": POLICY, "quantizer": "atlas-torchao.ref_numerics.quantize",
+    return {"schema": "merlin.oot.tile_recipe.v1", "mapping": mapping,
+            "design_sha256": design.sha256, "contract_sha256": contract_digest(design, mapping),
+            "precision_authorization": POLICIES[mapping], "quantizer": "atlas-torchao.ref_numerics.quantize",
             "granularity": "tensor", "scale_rule": "ref"}
 
 
@@ -96,12 +97,27 @@ def abstract_tile(lhs, rhs, seed=None):
     return lhs.new_empty((lhs.shape[0], rhs.shape[0]), dtype=torch.bfloat16)
 
 
-def register_tile(design):
+_DESIGN_TILES = {}
+
+
+def design_tile(design, mapping):
+    """Raw output words from the design's own executable contract for the mapping, one function per design."""
+    from merlin.contracts.dialects.virtual import evaluate_virtual_tile
+
+    def evaluate(lhs, rhs, seed=None):
+        tiles = (lhs, rhs) if seed is None else (lhs, rhs, seed)
+        raw = evaluate_virtual_tile(design, mapping, *(x.contiguous().view(torch.uint8).numpy().tobytes() for x in tiles))
+        return torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(lhs.shape[0], rhs.shape[0])
+    return _DESIGN_TILES.setdefault((design.sha256, mapping), evaluate)
+
+
+def register_tile(design, mapping=MAPPING):
     """Register the checked recipe's eager and abstract semantics, including for PT2 replay."""
     from m2m.contract_tile import register_implementation
 
-    identity = (design.name, MAPPING, design.sha256, recipe(design)["contract_sha256"])
-    register_implementation(*identity, reference_tile, fake=abstract_tile)
+    identity = (design.name, mapping, design.sha256, recipe(design, mapping)["contract_sha256"])
+    register_implementation(*identity, reference_tile if mapping == MAPPING else design_tile(design, mapping),
+                            fake=abstract_tile)
     return identity
 
 

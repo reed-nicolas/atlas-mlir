@@ -189,7 +189,8 @@ def _row_tiles(tiles, panels, readout, masks, count, *, layout_optional=False):
         def run(job):
             try:
                 _compile(selection.design, geometry, panels, False, job, root=data_root(),
-                         onchip=selection.onchip, readout=readout, load_sides=mask, rows=count)
+                         onchip=selection.onchip, readout=readout, load_sides=mask, rows=count,
+                         mapping=selection.mapping)
             except RuntimeError as error:
                 # The OOT compiler reports register and VMEM exhaustion this way.
                 # It refuses only this batch size; smaller batches remain eligible.
@@ -293,7 +294,7 @@ def _column_image(tiles, panels, readout, mask, count, rows, groups=1):
         try:
             _compile(selection.design, geometry, panels, False, job, root=data_root(), onchip=selection.onchip,
                      readout=readout, load_sides=mask, tile_count=count, rows=rows, stream_sides=True,
-                     shared_activations=True, row_groups=groups)
+                     shared_activations=True, row_groups=groups, mapping=selection.mapping)
         except RuntimeError as error:
             raise ValueError(f"Atlas cannot lower {count} column slices of {groups} x {rows} tiles: {error}") from error
         root = job / "compiled"
@@ -369,7 +370,8 @@ def _tile_image(tiles, panels, seeded, readout, mask, count=1):
 
     def build(job):
         _compile(selection.design, geometry, panels, seeded, job, root=data_root(), onchip=selection.onchip,
-                 readout=readout, load_sides=mask, tile_count=count, stream_sides=count > 1)
+                 readout=readout, load_sides=mask, tile_count=count, stream_sides=count > 1,
+                 mapping=selection.mapping)
         root = job / "compiled"
         abi = json.loads((root / "abi.json").read_text())
         raw = (root / "program.bin").read_bytes()
@@ -2223,7 +2225,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             else:
                 source, launches = _DEVICE_BUILDERS[row.name](tiles, adapter, ops[0], entry)
             sources.append(source)
-            calls[index]["launches_per_invocation"] = len(launches)
+            calls[index].update(launches_per_invocation=len(launches), unit=selection.unit)
             entries.append((entry, None))
         else:
             if index not in host_phases:

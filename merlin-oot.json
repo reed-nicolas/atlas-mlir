@@ -5,9 +5,9 @@
   "flavor": "cpp",
   "input": "merlin_iface",
   "accepts": ["dispatch_tile"],
-  "tile_mappings": ["mxu1_matmul"],
+  "tile_mappings": ["mxu0_matmul", "mxu1_matmul"],
   "dialects": [
-    {"level": "tile", "name": "atlas_tile", "path": "dialect/tile", "summary": "Functional MXU1 FP8 contractions with explicit BF16 partials."},
+    {"level": "tile", "name": "atlas_tile", "path": "dialect/tile", "summary": "Functional MXU0 and MXU1 FP8 contractions with explicit BF16 partials."},
     {"level": "isa", "name": "atlas", "path": "dialect/isa", "summary": "Atlas virtual resources and timed machine instructions."}
   ],
   "conversions": [

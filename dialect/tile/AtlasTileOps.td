@@ -16,8 +16,8 @@ class AtlasTileTensor<Type element> : RankedTensorOf<[element], [
             ::llvm::ArrayRef<int64_t>({::mlir::atlas::kAtlasTileSide, ::mlir::atlas::kAtlasTileSide}) &&
             !::llvm::cast<::mlir::RankedTensorType>($_self).getEncoding()}]>]>;
 
-def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
-  let summary = "One model47 MXU1 K32 contraction of A[M,K] with W[N,K]";
+class AtlasTile_MatmulOp<string name, string arithmetic> : AtlasTile_Op<name, [Pure]> {
+  let summary = "One " # arithmetic # " K32 contraction of A[M,K] with W[N,K]";
   let description = [{
     The optional BF16 partial seeds the accumulator for a continuation tile.
     FP8/E8M0 quantization and result rescaling belong to the surrounding
@@ -28,4 +28,7 @@ def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
                        Optional<AtlasTileTensor<BF16>>:$partial);
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
+
+def AtlasTile_MXU0MatmulOp : AtlasTile_MatmulOp<"mxu0_matmul", "systolic MXU0">;
+def AtlasTile_MXU1MatmulOp : AtlasTile_MatmulOp<"mxu1_matmul", "model47 MXU1">;
 #endif

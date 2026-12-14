@@ -8,7 +8,7 @@ For mxu1_matmul the pinned exporter's default reference rule rounds each panel t
 
 The saved quantizer takes the original float panels. The signed exponents selected by atlas-torchao are fixed in this capture and recorded in tensors.npz. For independent program.pt2 replay in a fresh Python process, call atlas_mlir_native.mxu1_capture.register_tile(design) before loading the export. The next saved program takes the FP8 bytes and calls the numerical tile contract bound to the current design and mapping. Raw BF16 readouts and final host exponent restoration are stored separately. The independent model47 oracle supplies expected words and the pinned exporter’s IPT integer implementation must agree. Its default numba variant normalizes short sums, as required by npu-model b97b2f5. Execution of emitted machine instructions is reported by the experiment runner.
 
-This native compiler accepts the model47 recipe. Merlin separately provides merlin.testgen.float_quant.capture for the legacy MXU0 raw cap240, unit-scale profile with a BF16 rounding step for every product. The two paths have different byte domains and accumulation rules.
+This native compiler accepts the model47 MXU1 recipe and the systolic MXU0 recipe, which rounds to BF16 after every product. An export selects one with `accumulate.mxu` (`ipt` or `sa`). Section capture checks the MXU1 recipe against the pinned exporter's IPT oracle.
 
 To inspect proposed admission after a specification change, run python global-opt/quantization/capture.py PATH_TO_SPEC with this repository's python directory and Merlin on PYTHONPATH. Compare the resulting scheme to schemes.json. Device admission depends on the committed digest.
 

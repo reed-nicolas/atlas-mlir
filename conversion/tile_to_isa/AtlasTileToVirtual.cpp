@@ -16,7 +16,18 @@ using namespace mlir::atlas;
 using namespace mlir::atlas_tile;
 
 namespace {
-constexpr unsigned unit = 1;
+struct Matmul {
+  Value activation, weight, partial, result;
+  unsigned unit;
+};
+
+std::optional<Matmul> asMatmul(Operation *op) {
+  if (auto tile = dyn_cast_or_null<MXU0MatmulOp>(op))
+    return Matmul{tile.getActivation(), tile.getWeight(), tile.getPartial(), tile.getResult(), 0};
+  if (auto tile = dyn_cast_or_null<MXU1MatmulOp>(op))
+    return Matmul{tile.getActivation(), tile.getWeight(), tile.getPartial(), tile.getResult(), 1};
+  return std::nullopt;
+}
 
 bool isTile(Type type, bool bf16) {
   auto t = dyn_cast<RankedTensorType>(type);
@@ -77,7 +88,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         (streamSides && (!loadSides || readout == "partial")) || (sharedActivations && !streamSides) ||
         (packed &&
         ((scoreScale && source.getNumResults() != 1) ||
-         !llvm::all_of(ret.getOperands(), [](Value v) { return v.getDefiningOp<MXU1MatmulOp>(); }) ||
+         !llvm::all_of(ret.getOperands(), [](Value v) { return asMatmul(v.getDefiningOp()).has_value(); }) ||
          (readout != "partial" && readout != "scale" && readout != "bias" && !scoreScale)))) {
       source.emitError("invalid authored contraction readout");
       return signalPassFailure();
@@ -97,9 +108,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // the ABI lists the last slice's as resident.
     llvm::SmallDenseSet<unsigned> shared;
     if (sharedActivations)
-      for (auto tile : source.front().getOps<MXU1MatmulOp>())
-        if (auto arg = dyn_cast<BlockArgument>(tile.getActivation()))
-          shared.insert(arg.getArgNumber());
+      for (auto &op : source.front().without_terminator())
+        if (auto tile = asMatmul(&op))
+          if (auto arg = dyn_cast<BlockArgument>(tile->activation))
+            shared.insert(arg.getArgNumber());
     auto layoutSides = [&](bool first, bool last) {
       for (unsigned index = 0; index < kAtlasContractionSideSlots; ++index) {
         if (!(loadSides & (1u << index)))
@@ -163,8 +175,6 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto token = VirtualStateType::get(b.getContext());
     auto fp8 = VirtualFP8Type::get(b.getContext());
     auto bf16 = VirtualBF16Type::get(b.getContext());
-    auto wType = VirtualMXUWeightType::get(b.getContext(), unit);
-    auto aType = VirtualMXUAccType::get(b.getContext(), unit);
     auto lowered = func::FuncOp::create(b, loc, name, b.getFunctionType({}, {token}));
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(abi.inputBase));
     lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(abi.outputBase));
@@ -345,18 +355,21 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       return results.lookup(v);
     };
     for (auto &operation : source.front().without_terminator()) {
-      auto tile = dyn_cast<MXU1MatmulOp>(operation);
+      auto tile = asMatmul(&operation);
       if (!tile) {
         operation.emitError("unexpected operation in physical tile graph");
         return signalPassFailure();
       }
-      loc = tile.getLoc();
-      Value activation = valueOf(tile.getActivation());
-      Value weight = valueOf(tile.getWeight());
+      loc = operation.getLoc();
+      const unsigned unit = tile->unit;
+      auto wType = VirtualMXUWeightType::get(b.getContext(), unit);
+      auto aType = VirtualMXUAccType::get(b.getContext(), unit);
+      Value activation = valueOf(tile->activation);
+      Value weight = valueOf(tile->weight);
       auto load = VirtualMXULoadWeightOp::create(b, loc, token, wType, state, weight, unit);
       state = load.getNext();
       Value acc;
-      if (auto partial = tile.getPartial()) {
+      if (auto partial = tile->partial) {
         auto previous = valueOf(partial);
         auto seed = VirtualMXULoadAccBF16Op::create(b, loc, token, aType, state, previous, unit);
         auto step = VirtualMXUAccumulateOp::create(b, loc, token, aType, seed.getNext(),
@@ -371,7 +384,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       auto read = VirtualMXUReadoutBF16Op::create(b, loc, token, bf16, state, acc);
       state = read.getNext();
-      results[tile.getResult()] = read.getValue();
+      results[tile->result] = read.getValue();
     }
     auto side = [&](unsigned index) -> Value {
       auto load = VirtualRestoreOp::create(b, loc, token, bf16, state, sideSlots[index]);
