@@ -4,33 +4,13 @@ Each `export_*.py` script writes an atlas-torchao bundle for one small model. `a
 
 ## Setup
 
-These steps go from empty clones to the three EXACT runs.
+These steps go from an empty folder to the three EXACT runs.
 
-1. Clone this repository, Merlin at the commit that the `[oot]` extra in `pyproject.toml` pins, and penguin-perfmodel at `PENGUIN_PIN` (6184baa). Build penguin-perfmodel with `cargo build --release --features rtl-numerics`.
-2. Build Merlin's pinned LLVM with its `tools/build-llvm.sh`, as Merlin's README describes. Then build `atlas-opt` and `atlas-emit` with the CMake commands in the [Build section](../README.md#build), skipping its pip line, which would replace the `[oot]` xDSL.
-3. Install the Python packages and atlascc, and fetch the pinned atlas-torchao exporter.
-
-```sh
-pip install -e '.[oot]' transformers
-pip install --no-deps https://github.com/ucb-bar/atlascc/archive/ac46752d1b10ed661703810bd6ce308f2b48cef6.zip
-python -c 'import atlas_mlir.torchao as t; t.setup()'
-```
-
-4. Deploy also needs riscv64-unknown-elf-gcc, Spike, dtc, and a Baremetal-IDE checkout. atlascc pins all four in `locks/conda-riscv.txt`, `locks/conda-build.txt`, and its `sources/riscv-isa-sim` and `sources/Baremetal-IDE` submodules, and its `setup.sh` builds them. The shell that runs the examples sets these.
+1. Clone atlascc at the revision that pins this atlas-mlir and follow its README Setup. `./setup.sh` installs this atlas-mlir, Merlin, and model2MLIR at atlascc's pins, builds `atlas-opt`, Spike, and penguin-perfmodel with its RTL numerics, and fetches the RISC-V tools. `source ./activate` puts atlascc on the PATH.
+2. From atlascc's `sources/atlas-mlir`, export and deploy each example.
 
 ```sh
-export MERLIN_MLIR_INSTALL=/path/to/llvm-install
-export PATH="$MERLIN_MLIR_INSTALL/bin:/path/to/riscv-tools/bin:/path/to/spike/bin:/path/to/dtc/bin:$HOME/.cargo/bin:$PATH"
-export MERLIN_OOT_DESIGN=/path/to/merlin/examples/designs/atlas/spec
-export ATLAS_OOT_BIN_DIR=/path/to/atlas-mlir/build/bin
-export ATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel
-export ATLAS_BAREMETAL_IDE=/path/to/Baremetal-IDE
 export ATEN_CPU_CAPABILITY=default
-```
-
-5. Export and deploy each example.
-
-```sh
 python examples/export_two_mlp.py OUT1 && atlascc deploy OUT1 -o DEPLOY1
 python examples/export_mlp_cumsum_mlp.py OUT2 && atlascc deploy OUT2 -o DEPLOY2
 python examples/export_llama_attention.py OUT3 && atlascc deploy OUT3 -o DEPLOY3
@@ -38,7 +18,7 @@ python examples/export_llama_attention.py OUT3 && atlascc deploy OUT3 -o DEPLOY3
 
 `DEPLOY/compiled/mixed/program.json` lists every op with its target and the device and host regions in order. `DEPLOY/check.json` records the EXACT and MISMATCH runs, launches, and image loads.
 
-The numbers below were measured with atlas-mlir f747fbc plus these examples, Merlin 2ea71f47b, penguin-perfmodel 6184baa, and atlas-torchao eea3fae. EXACT compares the device run with the reference for the bundle the script exports. Both scripts draw their weights and inputs in float64 and cast them to BF16 once. On the host where these numbers were measured, exports under Torch 2.10.0 and 2.11.0, each with `ATEN_CPU_CAPABILITY` set to `default`, `avx2`, and `avx512`, gave byte-identical `export/model.safetensors`, `export/policy.json`, `fx/fixtures.safetensors`, `fx/graph.txt`, and `fx/parity.json`. Manifests, other metadata, and `fx/model.pt2` can differ between exports.
+The numbers below were measured with this atlas-mlir, Merlin a2c4a4bcb, model2MLIR 3707392, penguin-perfmodel 6184baa, and atlas-torchao eea3fae. EXACT compares the device run with the reference for the bundle the script exports. Both scripts draw their weights and inputs in float64 and cast them to BF16 once. On the host where these numbers were measured, exports under Torch 2.10.0 and 2.11.0, each with `ATEN_CPU_CAPABILITY` set to `default`, `avx2`, and `avx512`, gave byte-identical `export/model.safetensors`, `export/policy.json`, `fx/fixtures.safetensors`, `fx/graph.txt`, and `fx/parity.json`. Manifests, other metadata, and `fx/model.pt2` can differ between exports.
 
 Merlin's tutorials `examples/tutorials/04-fusion-and-dispatches.ipynb`, `08-host-device-ensamble.ipynb`, and `10-runtime-and-execution.ipynb` cover fusion and dispatches, assembling host and device regions, and running a session.
 
