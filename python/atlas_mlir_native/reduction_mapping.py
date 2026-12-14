@@ -86,7 +86,7 @@ def compile_tile(tile, design, binaries, out, *, onchip):
     module = ir.parse(tile.read_text())
     op, = (op for op in module.walk() if ir.op_name(op) == "atlas_tile.reduction")
     x, = op.operands
-    mapping = op.attributes["mapping"].data
+    mapping = op.properties["mapping"].data
     row = implementation(design, mapping, x)
     match = row, [op], [x], x.type.get_shape()[-1], 1
     tiles = ImageSelection(design, binaries, onchip=onchip).candidates
