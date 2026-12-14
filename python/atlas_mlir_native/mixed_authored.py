@@ -452,8 +452,7 @@ class TypedSource(LinalgSource):
                     return "host"
         target = super().target(op, implementation)
         if self.image_selection is not None and target == "device" and row is not None and row.name in _DEVICE_BUILDERS:
-            # Typed contractions already use MXU1. A refusal leaves the mixed route
-            # intact, and application publication still requires proved image bytes.
+            # Application publication still requires proved image bytes.
             if not self.image_selection.allows(_DEVICE_BUILDERS[row.name], self, op, "proof"):
                 self.unproved_contraction = True
         return target
