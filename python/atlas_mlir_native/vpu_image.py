@@ -51,7 +51,7 @@ def virtual_program(row, tiles, input_base, output_base):
     """Virtual Atlas MLIR for a pointwise row."""
     if tiles < 1:
         raise ValueError("a VPU launch processes at least one tile")
-    if row.plan or not row.inputs:
+    if row.plan or not row.sequence:
         raise ValueError("pointwise launch requires a pointwise sequence")
     sequence = row.sequence
     count = len(row.inputs)
@@ -122,7 +122,8 @@ class TileReduction:
 
 
 class _StagedProgram:
-    def __init__(self, row, tiles, width, *, stream=None, keep=None):
+    def __init__(self, row, tiles, width, *, stream=None, keep=None, shared=False):
+        self.shared = shared
         self.keep = keep
         self.tiles = tiles
         self.lines = []
@@ -137,7 +138,7 @@ class _StagedProgram:
         self.masks = {}
         self.constants = {}
         self.names = self.inputs * tiles
-        if stream is not None:
+        if shared:
             if self.inputs not in (("x",), ("x", "w")):
                 raise ValueError("a streamed row accepts one tensor and an optional feature vector")
             self.names = ("x",) * tiles + self.inputs[1:] * self.parts
@@ -156,25 +157,31 @@ class _StagedProgram:
 
             self.builder = b = Builder(self.lines)
             b.state = self.state
-            masks = _StagedProgram(row, self.parts, width).masks
-            shared = self.tensor_ports + len(masks)
-            for index in range(tiles, shared):
-                slot = f"shared{index}"
-                b.slot(slot)
-                b.save(slot, b.dma_load(b.constant(stream.input_base + index * 2048), 2048))
+            masks = self.masks_for(row, width)
+            input_count = self.tensor_ports + len(masks)
+            if self.shared:
+                for index in range(tiles, input_count):
+                    slot = f"shared{index}"
+                    b.slot(slot)
+                    b.save(slot, b.dma_load(b.constant(stream.input_base + index * 2048), 2048))
 
             def body(_, pointers):
                 self.input_pointer, self.output_pointer = pointers
                 self.state = b.state
                 self.group(row, 0, params)
                 b.state = self.state
-                return [b.binary("add", pointers[0], b.constant(self.parts * 2048)),
+                stride = self.parts if self.shared else self.parts * len(self.inputs)
+                return [b.binary("add", pointers[0], b.constant(stride * 2048)),
                         b.binary("add", pointers[1], b.constant(self.parts * 2048))]
             b.loop("groups", tiles // self.parts,
                    [b.constant(stream.input_base),
-                    b.constant(stream.input_base + shared * 2048)], body)
+                    b.constant(stream.input_base + input_count * 2048)], body)
             self.state = b.state
         self.lines.append(f"return {self.state} : {STATE}")
+
+    @staticmethod
+    def masks_for(row, width):
+        return _StagedProgram(row, (width + TILE - 1) // TILE, width).masks
 
     def value(self, expression):
         name = f"%v{self.serial}"
@@ -186,8 +193,10 @@ class _StagedProgram:
         if self.stream is not None:
             b = self.builder
             b.state = self.state
-            if index >= self.tiles:
+            if self.shared and index >= self.tiles:
                 value = b.restore(f"shared{index}")
+            elif index >= self.tensor_ports:
+                value = b.dma_load(b.constant(self.stream.input_base + index * 2048), 2048)
             else:
                 value = b.dma_load(b.binary("add", self.input_pointer, b.constant(index * 2048)), 2048)
             self.state = b.state
@@ -263,7 +272,7 @@ class _StagedProgram:
 
     def group(self, row, base, params):
         def port(index, operand):
-            if self.stream is not None:
+            if self.shared:
                 return operand * self.tiles + index
             return index * len(self.inputs) + operand
 
@@ -317,7 +326,7 @@ def ports(row, tiles, geometry):
 
 def max_tiles(row, geometry):
     """The most pointwise tiles one launch holds in the TileABI windows."""
-    if row.plan or not row.inputs:
+    if row.plan or not row.sequence:
         raise ValueError("pointwise launch requires a pointwise sequence")
     return max(0, min(geometry.input_slots // len(row.inputs), geometry.output_slots))
 
@@ -398,7 +407,7 @@ def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_w
         raise ValueError("staged compilation requires a staged_row sequence")
     if tiles < 1 or (not stream and (tiles > geometry.output_slots or keep is not None)):
         raise ValueError(f"{tiles} tiles do not fit one VPU launch's TileABI windows")
-    staged = _StagedProgram(row, tiles, group_width, stream=geometry if stream else None, keep=keep)
+    staged = _StagedProgram(row, tiles, group_width, stream=geometry if stream else None, keep=keep, shared=stream)
     port = dict(dtype="bf16", layout="bf16_column_halves", bytes=geometry.result_bytes)
     inputs = [dict(index=i, address=geometry.input_base + i * geometry.result_bytes, operand=name, **port)
               for i, name in enumerate(staged.names)]
@@ -411,13 +420,12 @@ def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_w
     outputs = [dict(index=i, address=base + i * geometry.result_bytes, **port) for i in range(count)]
     source = _module(staged.lines, inputs[0]["address"], base)
     if stream:
-        size = count * geometry.result_bytes
-        source = source.replace("attributes {", f"attributes {{atlas.output_dram_bytes = {size} : i64, ", 1)
-    return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, stream=stream)
+        source = _output_bytes(source, count)
+    return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, windowed=not stream)
 
 
-def _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, *, stream=False):
-    if not stream and len(inputs) > geometry.input_slots:
+def _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, *, windowed=True):
+    if windowed and len(inputs) > geometry.input_slots:
         raise ValueError(f"{len(inputs)} input tiles do not fit one VPU launch's TileABI windows")
     out = Path(out)
     image, words, counts = compile_virtual(source, design, geometry, binaries, out)
@@ -455,3 +463,65 @@ def compile_virtual(source, design, geometry, binaries, out, *, mapping=None, pr
                                                _tool_module("check_dma_ring").check_binary,
                                                _tool_module("check_delay_floors").check_image, mapping=mapping)
     return bytes(image), words, counts
+
+
+def compile_stream_image(row, tiles, design, geometry, binaries, out, *, group_width=None):
+    """DMA through private staging, with the unchanged body in a counted loop.
+
+    The DDR planner alone selects this image, after proving the windowed image.
+    The shared gate still proves IMEM, dynamic instructions and every DMA port.
+    """
+    if group_width is not None:
+        staged = _StagedProgram(row, tiles, group_width, stream=geometry)
+        port = dict(dtype="bf16", layout="bf16_column_halves", bytes=geometry.result_bytes)
+        inputs = [dict(index=i, address=geometry.input_base + i * 2048, operand=name, **port)
+                  for i, name in enumerate(row.inputs * tiles)]
+        for mask in staged.masks:
+            i = len(inputs)
+            inputs.append(dict(index=i, address=geometry.input_base + i * 2048,
+                               bf16_row_major=mask.hex(), **port))
+        base = geometry.input_base + len(inputs) * 2048
+        outputs = [dict(index=i, address=base + i * 2048, **port) for i in range(tiles)]
+        source = _output_bytes(_module(staged.lines, geometry.input_base, base), tiles)
+    else:
+        source, (inputs, outputs) = stream_source(row, tiles, geometry)
+    return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, windowed=False)
+
+
+def stream_source(row, tiles, geometry, slots=None):
+    """The streamed program at `slots` (inputs, outputs), by default `ports`.
+
+    Each operand advances by one common tile stride and outputs are dense tiles.
+    """
+    from .float_virtual import Builder
+
+    if row.plan or not row.sequence:
+        raise ValueError("VPU stream requires a BF16 pointwise sequence")
+    if tiles < 1:
+        raise ValueError("a VPU stream needs at least one tile")
+    inputs, outputs = slots or ports(row, tiles, geometry)
+    count = len(row.inputs)
+    firsts = [slot["address"] for slot in inputs[:count]]
+    stride = count * 2048 if tiles == 1 or len(inputs) <= count else inputs[count]["address"] - firsts[0]
+    if (len(inputs) != count * tiles or len(outputs) != tiles
+            or any(slot["address"] != firsts[n % count] + n // count * stride for n, slot in enumerate(inputs))
+            or any(slot["address"] != outputs[0]["address"] + j * 2048 for j, slot in enumerate(outputs))):
+        raise ValueError("VPU stream slots need one operand stride and dense output tiles")
+    base = min(firsts)
+    lines = ['%start = "atlas.virtual_start"() : () -> ' + STATE]
+    b = Builder(lines)
+    def body(_, pointers):
+        env = {name: b.dma_load(b.binary("add", pointers[0], b.constant(first - base)), 2048)
+               for first, name in zip(firsts, row.inputs)}
+        for result, kind, operands in row.sequence:
+            names = [b.splat(op) if isinstance(op, int) else env[op] for op in operands]
+            env[result] = b.value(_pointwise(kind, names))
+        b.dma_store(pointers[1], env[row.sequence[-1][0]], 2048)
+        return [b.binary("add", pointers[0], b.constant(stride)), b.binary("add", pointers[1], b.constant(2048))]
+    b.loop("tiles", tiles, [b.constant(base), b.constant(outputs[0]["address"])], body)
+    lines.append(f"return {b.state} : {STATE}")
+    return _output_bytes(_module(lines, base, outputs[0]["address"]), tiles), (inputs, outputs)
+
+
+def _output_bytes(source, tiles):
+    return source.replace("attributes {", f"attributes {{atlas.output_dram_bytes = {tiles * 2048} : i64, ", 1)

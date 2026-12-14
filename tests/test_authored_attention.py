@@ -196,3 +196,105 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     assert sides["loads"] == [dict(slot=0, address=base + 12 * 1024)]
     assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 35))
     assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 36))
+
+
+@pytest.mark.parametrize("available, expected", [(600_064, None), (343_920, [3, 3, 2]), (343_856, "overflow")])
+def test_ddr_layout_overflow_retries_smaller_attention_streams(monkeypatch, tmp_path, available, expected):
+    """A longer DDR stream that passes the image gate but overflows the linked layout shrinks toward the window schedule."""
+    from merlin.contracts import load_design
+
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.soc import SOC
+
+    design_path = os.environ.get("MERLIN_OOT_DESIGN")
+    if not design_path:
+        pytest.skip("set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    design = load_design(design_path)
+    base = ImageSelection(design, bin_dir()).geometry.input_base
+    ddr = SOC.memory_region("ddr").base
+    profile = dict(profile="review", agfi="review", profile_sha256="0" * 64, base=ddr,
+                   capacity_bytes=base - ddr + available, evidence="synthetic capacity regression")
+    selection = ImageSelection(design, bin_dir(), target_memory=profile)
+    first, _ = app._attention_groups(selection.candidates, 32, 8, False)
+    assert max(first) > 3  # The gate admits a stream longer than the window schedule [3, 3, 2].
+    attempts = []
+
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
+        sizes, images = app._attention_groups(tiles, 32, 8, False)
+        attempts.append(sizes)
+        app._layout(SimpleNamespace(inputs=[], returns=[], constants={}), {}, tiles,
+                    sequences=[list(images.values())], clock=100_000_000, workspace_bytes=131_072, calls=[])
+
+    monkeypatch.setattr(app, "_packed_parameters", lambda *args: set())
+    monkeypatch.setattr(app, "_publish_application", publish)
+    mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
+
+    def run():
+        app.publish_application(mixed, design, tmp_path / "application", clock=1, binaries=bin_dir(),
+                                runtime=None, target_memory=profile)
+
+    if expected == "overflow":
+        with pytest.raises(app.DeviceWindowOverflow):
+            run()
+        assert attempts[-1] == [3, 3, 2]
+        return
+    run()
+    assert attempts[0] == first and 3 <= max(attempts[-1]) < max(first)
+    if expected is not None:
+        assert attempts[-1] == expected
+
+
+@pytest.mark.parametrize("onchip, capacity, expected", [(True, 64, 3), (False, 64, 64),
+                                                       (False, 5, 5), (False, 2, 2)])
+def test_stream_search_proves_window_first(monkeypatch, onchip, capacity, expected):
+    from atlas_mlir_native import authored_application as app
+
+    probes = []
+    geometry = SimpleNamespace(output_slots=128, input_slots=128, result_bytes=2048,
+                               tile_n=32, register_bytes=1024)
+    selection = SimpleNamespace(geometry=geometry, onchip=onchip)
+
+    def admits(count, _, *, layout_optional=False):
+        probes.append(count)
+        return count <= capacity
+
+    tiles = SimpleNamespace(selection=selection, admits=admits, image=lambda count, _: (count,))
+    monkeypatch.setattr(app, "_tile_image", lambda tiles, panels, seeded, readout, mask, count: (count, None))
+    sizes, _ = app._attention_groups(tiles, 32, 64, False)
+    assert max(sizes) == expected
+    assert probes[:3] == [2, 2, 3]  # First and resident-side variants, then the window maximum.
+    if onchip or capacity < 3:
+        assert max(probes) <= 3
+
+
+def test_stream_search_keeps_refused_window_schedule(monkeypatch):
+    from atlas_mlir_native import authored_application as app
+
+    geometry = SimpleNamespace(output_slots=128, input_slots=128, result_bytes=2048,
+                               tile_n=32, register_bytes=1024)
+    tiles = SimpleNamespace(selection=SimpleNamespace(geometry=geometry, onchip=False),
+                            admits=lambda *args, **kwargs: False)
+    monkeypatch.setattr(app, "_tile_image", lambda *args: (None, None))
+    assert app._attention_groups(tiles, 32, 64, False) is None
+
+
+@pytest.mark.parametrize("high, limit, capacity, expected, probes", [
+    (3, 3, 64, 3, [2, 3]),
+    (3, 64, 5, 5, [2, 3, 5, 6]),
+    (3, 64, 2, 2, [2, 3]),
+    (1, 8, 1, 1, [2]),
+    (1, 1, 1, 1, []),
+])
+def test_count_search_preserves_initial_interval(high, limit, capacity, expected, probes):
+    from atlas_mlir_native.authored_application import _search_counts
+
+    observed = []
+
+    def admit(count):
+        observed.append(count)
+        return count <= capacity
+
+    assert _search_counts(2, high, limit, admit) == expected
+    assert observed == probes

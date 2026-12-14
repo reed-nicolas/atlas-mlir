@@ -126,10 +126,15 @@ bytes and places each 16-column half in its own 1,024-byte register image.
 When a scale or bias slice first becomes live, the generated callback writes
 its 64-byte channel vector to a DMA input port in the declared device window.
 The first image DMA-loads the vector and copies its raw words across the rows
-of a private VMEM tile. Terminal images read the resident tile. Linear and
-convolution reuse a channel slice across M32 tiles and a scalar scale across
-the invocation. Attention reuses one scale tile across the output tiles of
-each matrix, or across the invocation when both exponents are scalar.
+of a private VMEM tile. Terminal images read the resident tile. A batch of
+tiles shares one side-vector frame after all of its tiles, loaded once. A DDR
+column stream instead places the row batch's activation panels once, ahead of
+the slice frames, and every slice reads them; each slice's frame holds that
+slice's weight panels and then its vectors, reloaded for every slice, so the
+resident tile keeps the last slice's vectors. Linear and convolution reuse a channel slice across M32 tiles and a
+scalar scale across the invocation. Attention reuses one scale tile across the
+output tiles of each matrix, or across the invocation when both exponents are
+scalar.
 [AtlasTarget.h](../include/Atlas/AtlasTarget.h) places the side slots at the
 end of program VMEM. Authored images pin both slots against spill allocation,
 including across intermediate K images. `compile.json` records the pass order,

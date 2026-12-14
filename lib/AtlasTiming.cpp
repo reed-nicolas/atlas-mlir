@@ -1,4 +1,5 @@
 #include "Atlas/AtlasTiming.h"
+#include "Atlas/AtlasGeneratedArtifact.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -845,6 +846,9 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
   if (b.release)
     consider(fa.doneAge + 1, EdgeKind::Order,
              "atlas.complete waits for prior fixed-latency work to complete");
+  if (a.release && b.fallthroughExit)
+    consider(kAtlasFallthroughExitPad, EdgeKind::Order,
+             "a fallthrough exit stalls its post-release pad");
 
   if (A.engine == Engine::Dma && B.engine == Engine::Dma) {
     bool aWait = A.opClass == OpClass::DmaWait,
