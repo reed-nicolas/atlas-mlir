@@ -82,6 +82,7 @@ def test_only_bound_native_recipe_is_admitted():
     assert not admit_recipe(schemes, body)
     for field, changed in (("mapping", "mxu0_matmul"), ("scale_rule", "nc"), ("contract_sha256", "0" * 64)):
         assert admit_recipe(schemes, {**body, field: changed})
+    assert not admit_recipe(schemes, recipe(design, "mxu0_matmul"))
 
 
 @pytest.mark.skipif(not (os.environ.get("ATLAS_TORCHAO_ROOT") and os.environ.get("MERLIN_OOT_DESIGN")),

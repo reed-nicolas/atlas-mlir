@@ -1,0 +1,32 @@
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from atlas_mlir.deploy import Refusal
+from atlas_mlir.deploy_authored import tile_mapping
+
+
+def export(policy):
+    return SimpleNamespace(metadata={"policy": policy})
+
+
+@pytest.mark.parametrize("mxu, mapping", [("sa", "mxu0_matmul"), ("ipt", "mxu1_matmul")])
+def test_the_exported_arithmetic_selects_its_mxu(mxu, mapping):
+    assert tile_mapping(export({"accumulate": {"mxu": mxu}})) == mapping
+
+
+@pytest.mark.parametrize("policy", [{}, {"accumulate": {}}, {"accumulate": {"mxu": "fp32"}}])
+def test_an_arithmetic_no_mxu_implements_is_refused(policy):
+    with pytest.raises(Refusal, match="accumulate.mxu"):
+        tile_mapping(export(policy))
+
+
+@pytest.mark.skipif(not os.environ.get("MERLIN_OOT_DESIGN"), reason="selected Atlas design required")
+def test_an_mxu0_image_registers_its_tile_once_per_design():
+    from atlas_mlir_native.mxu1_capture import register_tile
+    from merlin.contracts import load_design
+
+    path = Path(os.environ["MERLIN_OOT_DESIGN"])
+    assert register_tile(load_design(path), "mxu0_matmul") == register_tile(load_design(path), "mxu0_matmul")

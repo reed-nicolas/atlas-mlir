@@ -27,6 +27,15 @@ def deployment_design(profile):
     return design
 
 
+def tile_mapping(source):
+    from atlas_mlir_native.tile_abi import MAPPINGS
+
+    arithmetic = source.metadata['policy'].get('accumulate', {}).get('mxu')
+    if arithmetic not in MAPPINGS:
+        raise Refusal(f'no Atlas MXU implements the exported accumulate.mxu {arithmetic!r}')
+    return MAPPINGS[arithmetic]
+
+
 class AuthoredStages:
     bind = staticmethod(deployment_gate.bind)
     exact = staticmethod(deployment_gate.exact)
@@ -43,6 +52,7 @@ class AuthoredStages:
         from atlas_mlir_native.export_loader import load_export
 
         source = load_export(export)
+        tile_mapping(source)
         from atlas_mlir_native.authored_capture import capture_authored
         bundle = capture_authored(source, out / 'capture')
         return source, bundle, out
@@ -57,7 +67,7 @@ class AuthoredStages:
         memory = deploy_memory(self.profile) if self.f2_pmu else None
         mixed = compile_mixed(bundle, out / 'compiled' / 'mixed', design=self.design, program='forward',
                               authored=True, policy_sha=source.metadata['policy_sha256'],
-                              onchip=self.jtag, target_memory=memory)
+                              onchip=self.jtag, target_memory=memory, mapping=tile_mapping(source))
         settings = board_settings('onchip' if self.jtag else 'ddr', f2_pmu=self.f2_pmu)
         publish_application(mixed, self.design, out / 'compiled' / 'application',
                             clock=settings['clock_hz'], binaries=bin_dir(),
@@ -100,13 +110,15 @@ class AuthoredStages:
     def reference(self, context):
         from atlas_mlir_native.reference_eval.device import MODEL_REVISION
         from atlas_mlir_native.reference_eval.export_io import quantizer_sites
+        from atlas_mlir_native.tile_abi import UNITS
 
         out = context['out']
         root = out / 'reference'
         rules = out / 'target-rules.json'
+        unit = UNITS[tile_mapping(context['authored_export'])]
         selected = dict(reference_model='penguin-perfmodel', reference_model_revision=MODEL_REVISION, numerics='rtl',
                         k_order='ascending-k32',
-                        selected_unit='mxu1', execution='host', silu='merlin-host-math-v1',
+                        selected_unit=unit, execution='host', silu='merlin-host-math-v1',
                         contraction_readout='pow2-rne-bias-trunc',
                         host_order={
                             'default': 'lexicographic-f32',
@@ -116,6 +128,8 @@ class AuthoredStages:
                             'aten.native_layer_norm.default': 'lexicographic-f32',
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
+        if any(call.get('unit', unit) != unit for call in deployment['calls']):
+            raise Refusal('a published contraction runs on an MXU its export does not declare')
         source = context['authored_export']
         binding = context['authored_capture_binding']
         sites = {site: call['family'] for call in deployment['calls'] if call.get('family') not in (None, 'quantize_act')
