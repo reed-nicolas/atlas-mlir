@@ -49,4 +49,8 @@ Merlin's `build_quantizer` takes an evaluation model with named CPU BF16 Linear 
 
 The frontend uses the mapping's output tile width for weight panels and the numerical policy's finite E4M3 range and exponent limits. The frontend chooses the reference absolute-maximum rule, one exponent per panel over all K, repeated for each output row, and one static activation exponent per layer. It checks the TorchAO encoding against the exporter before capture. The graph carries weight codes and exponents as buffers and keeps both outputs of the live activation quantizer.
 
+This frontend limits each activation and weight exponent sum to `[-100, 95]` so that [MXU1 readouts](../docs/already-quantized-k32-domain.md) stay finite and normal or zero after scaling.
+
+If a bundle contains any multi-panel layers, the pinned atlas-torchao verifier requires at least one of them to use distinct exponents across its panels. It rejects a bundle where every such layer has a uniform exponent, even when calibration gives that result. The example multiplies the second panel's weights by four to exercise two distinct exponents.
+
 The original export examples keep their calibrated recipes. This example uses their native FP8 intake, Merlin preparation and tile lowering, and Atlas images. Exactness is measured against MXU1 model 47 and the truncating BF16 bias add. The framework FX output can differ.

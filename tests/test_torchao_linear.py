@@ -42,6 +42,25 @@ def test_policy_and_scale_guards():
         linear_config(design, MAPPING, model, samples)
 
 
+def test_subnormal_restoration_refused():
+    model = torch.nn.Sequential(torch.nn.Linear(32, 32, bias=False)).bfloat16().eval()
+    x = torch.zeros(32, 32, dtype=torch.bfloat16)
+    x[:, :3] = torch.tensor([2. ** -66, 2. ** -58, 0])
+    with torch.no_grad():
+        model[0].weight.zero_()
+        model[0].weight[:, :3] = torch.tensor([2. ** -67, 0, 2. ** -59])
+    with pytest.raises(ValueError, match="restoration"):
+        linear_config(load_design(SPEC), MAPPING, model, [(x,)])
+
+
+def test_changed_restored_domain_refused_before_calibration():
+    model, samples = inputs()
+    design = load_design(SPEC)
+    design.reduction_policy(MAPPING)["scale"]["restored_domain"] = "finite"
+    with pytest.raises(ValueError, match="incompatible anchored Linear mapping"):
+        linear_config(design, MAPPING, model, samples)
+
+
 def test_changed_code_domain_refused_before_calibration():
     model, samples = inputs()
     design = load_design(SPEC)
