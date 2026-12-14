@@ -524,12 +524,31 @@ def test_legacy_dispatch_refuses_before_loading_unavailable_merlin(monkeypatch, 
             from atlas_mlir_native.application import AtlasApplicationAdapter
             AtlasApplicationAdapter.deployment_requirements([], None)
         with pytest.raises(NativeCompilationError, match=message):
+            from atlas_mlir_native.quantized_loop_sizing import selected_route
+            selected_route(None, None)
+        with pytest.raises(NativeCompilationError, match=message):
             from atlas_mlir_native.quantized_loop import compile_source
             compile_source(None, None, target_source=None, destination=None, limits=None)
 
 
-def test_generated_binding_refuses_short_wait_and_reports_timeout(tmp_path):
-    polls = limits.host_poll_budget(200_000)
+@pytest.mark.parametrize("field", ["planned_words", "encoded_words"])
+def test_encoded_imem_refusal_preserves_the_recorded_instruction_limit(field):
+    from atlas_mlir_native.restoration_budget import tiled_refusal_limit
+
+    recorded = limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT
+    sizing = dict(reason="encoded_instruction_memory", physical_instruction_limit=recorded,
+                  program_word_limit=32768, planned_words=32769)
+    sizing[field] = 32769
+    assert tiled_refusal_limit(sizing, frame_overflow=False) == recorded
+    for count, words in ((32768, 32768), (32770, 32769), (1, 0), (32769.0, 32768)):
+        sizing[field], sizing["program_word_limit"] = count, words
+        with pytest.raises(ValueError, match="construction refusal"):
+            tiled_refusal_limit(sizing, frame_overflow=False)
+
+
+def test_generated_binding_waits_while_running_and_times_out_only_when_idle(tmp_path):
+    polls = limits.host_poll_budget(1_000_001)
+    launch = authored_application._cast_launch(0, dict(address=4, bytes=2), dict(address=8), dict(address=12))
     header, binding = authored_application._driver(dict(outputs=[], provider={}, max_polls=polls,
         host_map=dict(imem_address=0, csr_address=0, imem_bytes=4)), dict(address=0, bytes=0), [])
     (tmp_path / "capsule_combined.h").write_text('#include "atlas_host.h"\n')
@@ -538,28 +557,61 @@ def test_generated_binding_refuses_short_wait_and_reports_timeout(tmp_path):
     source.write_text('''
 #include "deployment_adapter.h"
 #include <assert.h>
+#include <string.h>
+#include <stdio.h>
 typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
-static size_t remaining;
-static uint32_t read_status(void *ctx, uintptr_t addr) { return remaining-- ? 0 : 5; }
+static const uint32_t tile_image_0[] = {0x73};
+static const atlas_host_buffer tile_buffers_0[] = {
+  {4, 2, ATLAS_HOST_DEVICE_READ}, {8, 4, ATLAS_HOST_DEVICE_WRITE}, {12, 4, ATLAS_HOST_DEVICE_WRITE}
+};
+static size_t busy, samples, reads;
+static uint32_t halt = 5;
+static uint32_t read_status(void *ctx, uintptr_t addr) {
+  atlas_host *host = ctx;
+  if (addr == ATLAS_CSR_RETIRED) return 0;
+  assert(addr == ATLAS_CSR_STATUS);
+  if (!host->active) return 1;
+  return ++samples <= busy ? 0 : halt;
+}
+static void write_word(void *ctx, uintptr_t addr, uint32_t word) {}
+static int stage(void *ctx, uintptr_t addr, const uint8_t *src, size_t n) { return 0; }
+static int fetch(void *ctx, uintptr_t addr, uint8_t *dst, size_t n) {
+  assert(!((atlas_host *)ctx)->active);
+  ++reads;
+  memset(dst, 0, n);
+  return 0;
+}
+''' + launch + '''
 static int merlin_forward(atlas_authored_context *ctx, const void **in, void **out, void *work, size_t n) {
-  ctx->host->active = 1;
-  return atlas_host_wait(ctx->host, ctx->polls);
+  uint8_t input[2] = {0}, output[4];
+  return atlas_cast_0(ctx, input, output, sizeof input, sizeof output);
 }
 ''' + binding + '''
 int main(void) {
-  atlas_host host = {.mmio.read32 = read_status, .memory.coherent = 1};
-  atlas_tile_memory_io io = {atlas_host_direct_memory_write, atlas_host_direct_memory_read, NULL};
+  atlas_host host = {.map.imem_capacity_bytes = 4, .mmio = {read_status, write_word, &host}, .memory.coherent = 1};
+  atlas_tile_memory_io io = {stage, fetch, &host};
   size_t polls = MERLIN_DEPLOYMENT_MAX_POLLS;
   assert(merlin_deployment_bind(&host, io, polls - 1) != 0);
   assert(merlin_deployment_bind(&host, io, polls) == 0);
-  remaining = polls - 1;
-  assert(merlin_deployment_run() == ATLAS_HOST_OK);
-  remaining = polls;
+  for (busy = polls - 1; busy <= polls + 1; ++busy) {
+    samples = reads = 0;
+    fprintf(stderr, "busy=%zu budget=%zu\\n", busy, polls);
+    assert(merlin_deployment_run() == ATLAS_HOST_OK);
+    assert(samples == busy + 1 && reads == 2 && !host.active);
+  }
+  samples = reads = 0;
+  halt = 3;
+  assert(merlin_deployment_run() == ATLAS_HOST_BAD_HALT);
+  assert(samples == busy + 1 && !reads && !host.active);
+  samples = 0;
+  busy = 1;
+  halt = 1;
   assert(merlin_deployment_run() == ATLAS_HOST_TIMEOUT);
-  assert(host.active && remaining == 0);
+  assert(samples == busy + polls && !reads && host.active);
+  assert(merlin_deployment_run() != 0);
 }
 ''')
     runtime = data_root() / "runtime"
     subprocess.run(["cc", "-O2", "-I", runtime, source, runtime / "atlas_host.c", "-o", tmp_path / "wait"],
                    check=True)
-    subprocess.run([tmp_path / "wait"], check=True)
+    subprocess.run([tmp_path / "wait"], check=True, timeout=30)

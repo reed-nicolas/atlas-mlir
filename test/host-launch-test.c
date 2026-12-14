@@ -182,6 +182,10 @@ int main(void) {
   assert(!host.active && !host.program_loaded && !host.resident_words);
   assert(atlas_host_ensure_loaded(&host, a, 2) == ATLAS_HOST_OK);
   assert(reused.imem_writes == 10);
+  reused.finish_before_poll = 1;
+  assert(atlas_host_start(&host, buffers, 2) == ATLAS_HOST_OK);
+  assert(atlas_host_wait_for_completion(&host, 1) == ATLAS_HOST_OK);
+  assert(reused.cache_after == 1 && host.timings.wait_ticks == 2);
   assert(atlas_host_invalidate_program(&host) == ATLAS_HOST_OK);
   assert(atlas_host_start(&host, buffers, 2) == ATLAS_HOST_NOT_READY);
   puts("atlas-host-launch: PASS");

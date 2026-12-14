@@ -353,7 +353,7 @@ static int atlas_host_start(void *host, const uint32_t *buffers, size_t count) {
   (void)host, (void)buffers, (void)count;
   return fwrite(staged, 1, sizeof staged, stdout) == sizeof staged ? 7 : 1;
 }}
-static int atlas_host_wait(void *host, size_t polls) {{
+static int atlas_host_wait_for_completion(void *host, size_t polls) {{
   (void)host, (void)polls;
   return 0;
 }}
