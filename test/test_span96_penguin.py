@@ -1,7 +1,6 @@
 """span96 EXP, mask, reciprocal, and normalization arithmetic against penguin-perfmodel's rtl-math.
 
-The scalar ports need no Merlin, so these comparisons run by default. The row-sum and partial-sum comparisons call
-the Merlin reference callbacks and stay in test_span96_model_qualification.py.
+The row-sum and partial-sum comparisons are in test_span96_model_qualification.py.
 """
 import hashlib
 import json

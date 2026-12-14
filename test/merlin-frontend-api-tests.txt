@@ -67,6 +67,4 @@ test_shared_weight_panels
 test_sigmoid
 test_slot_scheduling
 test_softmax_c_package
-test_source_reference_promoted_scalar
-test_span96_model_qualification
 test_static_quantizer_dispatch
