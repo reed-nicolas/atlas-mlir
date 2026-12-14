@@ -391,8 +391,7 @@ def test_identity_operand_keeps_tuple_producer_and_result():
 def _authored_fixture(name):
     fixtures = os.environ.get("ATLAS_AUTHORED_EXPORTS")
     path = Path(fixtures) / name if fixtures else None
-    if path is None or not path.is_dir():
-        pytest.skip(f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS")
+    assert path is not None and path.is_dir(), f"authenticated {name} fixture is required in ATLAS_AUTHORED_EXPORTS"
     return path
 
 
