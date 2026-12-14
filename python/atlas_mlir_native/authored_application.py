@@ -1664,8 +1664,8 @@ int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t pol
 }}
 int merlin_deployment_run(void) {{
   if (!driver.host || driver.host->active) return -1;
-  const void *inputs[] = {{{', '.join(_address(addr) for addr in sources)}}};
-  void *outputs[] = {{{', '.join(_address(row['address']) for row in outputs)}}};
+  static const void *const inputs[] = {{{', '.join(_address(addr) for addr in sources)}}};
+  static void *const outputs[] = {{{', '.join(_address(row['address']) for row in outputs)}}};
   return merlin_forward(&driver, inputs, outputs, {_address(workspace['address'])}, {workspace['bytes']}u);
 }}
 """
@@ -1774,9 +1774,10 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   const uint8_t *lhs = inputs[0], *rhs = inputs[2];
   const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
   float *result = outputs[0];
-  const uint8_t *activation[{count}], *weight[{count}];
-  size_t activation_rows[{count}], weight_rows[{count}], origin[{count}], queued = 0;
+  static const uint8_t *activation[{count}], *weight[{count}];
+  static size_t activation_rows[{count}], weight_rows[{count}], origin[{count}];
   static uint16_t tile_scale[{count * cols}];
+  size_t queued = 0;
   for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
     const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}];
     if (!atlas_scale_admitted(exponent)) return -3;
