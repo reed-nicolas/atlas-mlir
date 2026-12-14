@@ -32,6 +32,7 @@ FailureOr<Instr> toInstr(Operation *op) {
       return op->emitOpError("atlas.complete requires a boolean completion annotation");
     in.release = complete.getValue();
   }
+  in.fallthroughExit = isa<JumpOp>(op) && op->hasAttr(kAtlasFallthroughExit);
   std::string name;
   auto mxu = [](uint32_t unit) { return ".mxu" + std::to_string(unit); };
   auto ch = [](uint32_t channel) { return ".ch" + std::to_string(channel); };

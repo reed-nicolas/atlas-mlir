@@ -9,7 +9,8 @@ constexpr llvm::StringRef kTags[] = {
     kAtlasTagDMATransfer, kAtlasTagMXUCommand, kAtlasTagTileCommand,
     kAtlasTagCFGBlock, kAtlasTagCFGEdge, kAtlasTagCFGBranch,
     kAtlasTagCFGSource, kAtlasTagCFGOperation, kAtlasTagCFGHelper,
-    kAtlasTagScalarResult, kAtlasTagTensorResult, kAtlasTagScalarArgument};
+    kAtlasTagScalarResult, kAtlasTagTensorResult, kAtlasTagScalarArgument,
+    kAtlasFallthroughExit};
 constexpr llvm::StringRef kContracts[] = {kAtlasDMAContract, kAtlasMXUContract,
                                           kAtlasTileContract, kAtlasCFGContract,
                                           kAtlasSourceMemoryContract, kAtlasBufferContract};

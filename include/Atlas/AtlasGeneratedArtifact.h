@@ -46,6 +46,12 @@ constexpr llvm::StringLiteral kAtlasTagCFGHelper = "atlas.virtual_cfg_helper";
 constexpr llvm::StringLiteral kAtlasTagScalarResult = "atlas.virtual_scalar_result";
 constexpr llvm::StringLiteral kAtlasTagTensorResult = "atlas.virtual_tensor_result";
 constexpr llvm::StringLiteral kAtlasTagScalarArgument = "atlas.virtual_scalar_argument";
+// A virtual function with this unit attribute ends by jumping to the word after
+// its image instead of halting; lowering tags that jump with it.
+constexpr llvm::StringLiteral kAtlasFallthroughExit = "atlas.fallthrough_exit";
+// The post-release pad: cycles a fallthrough exit stalls after its release
+// point, before its jump. The joined image's floor check proves each seam.
+constexpr int kAtlasFallthroughExitPad = 37;
 
 // Whether each branch and jump in `module` is followed by its delay slot.
 inline bool atlasHasDelaySlots(ModuleOp module) {

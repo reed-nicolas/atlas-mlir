@@ -35,7 +35,7 @@ def source_graph(m=2, k=65, widths=(3, 5)):
 class RegionCompositionContractTest(unittest.TestCase):
     def test_rematerialization_retains_typed_values_at_each_consumer(self):
         from atlas_mlir_native.region_composition import rematerialize_scalar_constants
-        from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+        from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
 
         source = """module {
           func.func @controls() -> i32 {
@@ -60,7 +60,7 @@ class RegionCompositionContractTest(unittest.TestCase):
 
 
     def test_dependency_and_incomplete_stage_contracts_are_rejected(self):
-        from atlas_mlir_native.binding import DRAM_BASE
+        from atlas_mlir_native.native_support import DRAM_BASE
         from atlas_mlir_native.region_composition import DeviceBuffer, VirtualStage, _contract
 
         buffers = tuple(DeviceBuffer(name, DRAM_BASE + index * 2048, 2048, "bf16_tiles")
