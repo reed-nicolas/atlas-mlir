@@ -91,3 +91,40 @@ def compile_tile(tile, design, binaries, out, *, onchip):
            "mapping": mapping, "shape": list(x.type.get_shape()), "entry": str(x.type.element_type),
            "dma_bytes": dma, "host_phase": "row/phase.c"}
     return report, abi
+
+
+def row_chain(tiles, reduction, product, keep, entry):
+    from dataclasses import replace
+    from math import prod
+    from . import vpu_image
+    from .authored_application import _staged_source
+
+    selection = tiles.selection
+    design = selection.design
+    x, = reduction.operands
+    y, = reduction.results
+    if product.attributes["mapping"].data != "feature_mul" or y not in product.operands:
+        raise ValueError("feature product must consume the selected reduction")
+    first = product.operands[1] is y
+    weight = product.operands[0 if first else 1]
+    row = implementation(design, reduction.attributes["mapping"].data, x)
+    shape = x.type.get_shape()
+    width, rows = shape[-1], prod(shape[:-1])
+    result = row.sequence[-1][0]
+    args = ("w", result) if first else (result, "w")
+    row = replace(row, sequence=(*row.sequence, ("scaled", "mul", args)))
+    groups = -(-rows // vpu_image.LANES) if width <= vpu_image.LANES else rows
+    count = groups * -(-width // vpu_image.TILE)
+    side = result if keep else None
+
+    def build(work):
+        image, ports = vpu_image.compile_staged_image(
+            row, count, design, selection.geometry, selection.binaries, work,
+            group_width=width, stream=True, keep=side)
+        return image, ports, True, None, work
+
+    index, _, ports, _, _ = tiles.image(("row_chain", row, width, count, side), build)
+    source = _staged_source(index, entry, ports, rows, width, 1, (("x", x), ("w", weight)),
+                            "bf16", finite=True, results=1 + keep, shared_weight=True)
+    dma = sum(p["bytes"] for ps in ports for p in ps)
+    return source, [index], dma

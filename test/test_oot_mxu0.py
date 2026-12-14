@@ -214,3 +214,95 @@ def test_selected_chain_honors_residency(tmp_path, mapping, kind, ack):
                                                  recipe=recipe if mapping == MAPPING else None)))
     receipt = compile(ROOT, source, tmp_path / "image", context=context)
     assert [r["id"] for r in receipt[ack]] == [edge["id"]]
+
+
+def test_partial_chain_keeps_the_raw_route():
+    from merlin.compiler.frontend.prepare import FrontendProgram
+    from merlin.compiler.interface.tiles import SOURCE, TILE
+    from merlin.compiler.pipeline import lower_prepared
+    from merlin.oot.repository.forms import supports_region
+
+    spec = Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec"))
+    design = load_design(spec)
+    policy = hooks.load(ROOT, manifest.load(ROOT))
+    module = ir.parse(tile_program(design, MAPPING))
+    fn = ir.entry_function(module)
+    block = fn.body.block
+    first, ret = block.ops
+    second = tile_op(design, MAPPING, [*block.args, first.results[0]])
+    separate = tile_op(design, MAPPING, list(reversed(block.args)))
+    block.erase_op(ret)
+    block.add_ops([second, separate, func.ReturnOp(second.results[0], separate.results[0])])
+    fn.update_function_type()
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module).replace(TILE, SOURCE))
+    lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=reference_recipe(design, MAPPING),
+                             supports_region=lambda r: supports_region(policy.manifest, r))
+    assert '"merlin_iface.dispatch"' not in lowered.text
+    assert lowered.text.count('"merlin_iface.tile"') == 3
+
+
+def test_raw_compiler_does_not_offer_the_authored_schedule():
+    from merlin.oot.repository.forms import supports_region
+
+    region = {"parameters": {"chain": ["vpu_quantize_static", "mxu1_scaled_bias", "vpu_relu"]},
+              "whole_program": True}
+    assert not supports_region(manifest.load(ROOT), region)
+
+
+@pytest.fixture
+def authored_chain():
+    from types import SimpleNamespace
+    from merlin.compiler.frontend.prepare import FrontendProgram
+    from merlin.compiler.pipeline import lower_prepared
+    from atlas_mlir_native import connected
+
+    spec = Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec"))
+    design = load_design(spec)
+    bf = builtin.TensorType(builtin.bf16, (32, 32))
+    types = [bf, builtin.TensorType(builtin.i8, (32, 32)), builtin.TensorType(builtin.i32, (32, 1)),
+             builtin.TensorType(builtin.bf16, (32,))]
+    block = Block(arg_types=types)
+    pack = tile_op(design, connected.PACK, block.args[:1], exponent=-1, source=True)
+    linear = tile_op(design, connected.LINEAR, [*pack.results, *block.args[1:]], source=True)
+    relu = tile_op(design, connected.RELU, linear.results, source=True)
+    nodes = {"pack": pack, "linear": linear, "relu": relu}
+    for key, op in nodes.items():
+        op.attributes["prov.region_id"] = builtin.StringAttr(key)
+        op.attributes["prov.original_sites"] = builtin.ArrayAttr([builtin.StringAttr(key)])
+    block.add_ops([*nodes.values(), func.ReturnOp(relu.results[0])])
+    module = builtin.ModuleOp([func.FuncOp("forward", (types, [bf]), Region(block))])
+    contracts = {"pack": (connected.PACK, -1), "linear": (connected.LINEAR, None), "relu": (connected.RELU, None)}
+    recipes = [reference_recipe(design, name) for name, _ in contracts.values()]
+    policy = hooks.load(ROOT, manifest.load(ROOT))
+    prepared = FrontendProgram.from_prepared_ir("forward", ir.print_generic(module))
+    lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes,
+                             supports_region=connected.authored_support(policy.manifest))
+    dispatch, _ = ir.entry_function(ir.parse(lowered.text)).body.block.ops
+    adapter = SimpleNamespace(nodes=nodes, chains={}, image_selection=SimpleNamespace(candidates=None))
+    return adapter, contracts, dispatch
+
+
+def test_connected_rejects_codes_in_the_weight_port(authored_chain):
+    from atlas_mlir_native import connected
+
+    _, _, dispatch = authored_chain
+    pack, product, _, _ = dispatch.regions[0].block.ops
+    x, exponent, weight, sw, bias = product.operands
+    product.operands = [weight, exponent, x, sw, bias]
+    assert product.operands[2] is pack.results[0]
+    with pytest.raises(ValueError, match="both results"):
+        connected.virtual_program(dispatch, 0)
+
+
+def test_connected_refuses_failed_image_without_publishing(authored_chain, monkeypatch):
+    from atlas_mlir_native import connected
+
+    adapter, contracts, dispatch = authored_chain
+
+    def fail(*args):
+        raise ValueError("image proof failed")
+
+    monkeypatch.setattr(connected, "phase", fail)
+    with pytest.raises(ValueError, match="image proof failed"):
+        connected.prove_dispatches(adapter, contracts, [dispatch])
+    assert adapter.chains == {}

@@ -1,30 +1,37 @@
 """Bind authored tile contracts and compile the chain selected by Merlin."""
 
+from dataclasses import replace
+from functools import partial
+
 import numpy as np
 from xdsl.dialects.builtin import StringAttr
 from xdsl.rewriter import Rewriter
 
 from merlin.compiler.frontend import ir
 from merlin.compiler.frontend.prepare import FrontendProgram
-from merlin.compiler.interface.tiles import reference_recipe, tile_op
+from merlin.compiler.interface.tiles import reduction_op, reference_recipe, tile_op
 from merlin.compiler.pipeline import lower_prepared
 from merlin.oot.repository.forms import supports_region
 
 from atlas_mlir.toolchain import data_root
 
 from .device_image import load_policy
-from .mixed_authored import _site, vpu_match
+from .mixed_authored import _site, vpu_match, vpu_operand_maps
 from .source_ops import QLinearOp, QuantizeActOp
 from .tile_abi import MAPPING
 from .virtual_quantizer import BF16, FP8, SLOT, STATE, Builder
 
 PACK, LINEAR, RELU = "vpu_quantize_static", "mxu1_scaled_bias", "vpu_relu"
 SHAPE = (32, 32)
+ROWS = ("rms_norm", "softmax", "softmax_rne")
+FEATURE = "feature_mul"
 
 
 def _contract(adapter, op):
     from .authored_application import _linear_contract, _quantizer_contract
 
+    if op in adapter.reductions:
+        return adapter.norm_literals[_site(op)]["binding"]["recipe"]["mapping"], None
     if isinstance(op, QuantizeActOp):
         exponent, _ = _quantizer_contract(op)
         if (op.input.type.get_shape() == SHAPE and str(op.input.type.element_type) == "bf16"
@@ -44,17 +51,29 @@ def _contract(adapter, op):
         if (np.all((-100 <= sums) & (sums <= 95))
                 and np.all((constants[op.bias].view(np.uint16) & 0x7fff) < 0x7b00)):
             return LINEAR, None
-    elif (match := vpu_match(op)) and match[0].name == "relu":
+    elif (match := vpu_match(op)) and match[0].name in ("relu", "mul"):
         result = op.results[0].type
+        if match[0].name == "mul":
+            shape = result.get_shape()
+            if (len(shape) >= 2 and any(v.owner in adapter.reductions and v.type == result for v in op.inputs)
+                    and any(v.type.get_shape() == shape[-1:] for v in op.inputs)
+                    and op.outputs[0].has_one_use() and op.outputs[0].owner.name == "tensor.empty"):
+                return FEATURE, None
+            return None
         if (result.get_shape() == SHAPE and str(result.element_type) == "bf16"
                 and op.outputs[0].has_one_use() and op.outputs[0].owner.name == "tensor.empty"):
             return RELU, None
 
 
+def authored_support(manifest):
+    scoped = replace(manifest, chain_scope="region", chain_mappings=(PACK, LINEAR, RELU, FEATURE, *ROWS))
+    return partial(supports_region, scoped)
+
+
 def schedule(adapter, commands, aliases):
     selection = adapter.image_selection
     adapter.chains = {}
-    if selection.mapping != MAPPING or aliases or selection.onchip:
+    if selection.mapping != MAPPING or selection.onchip:
         return commands, {}
     design = selection.design
     if not design.software.get("tile_chains"):
@@ -62,35 +81,52 @@ def schedule(adapter, commands, aliases):
     contracts = {}
     for cmd in commands:
         key = cmd["key"]
-        if cmd["target"] == "device" and (binding := _contract(adapter, adapter.nodes[key])):
+        if (cmd["target"] == "device" and not any(slot in aliases for slot in cmd["reads"])
+                and (binding := _contract(adapter, adapter.nodes[key]))):
             contracts[key] = binding
-    if LINEAR not in {mapping for mapping, _ in contracts.values()}:
+    if not {LINEAR, FEATURE}.intersection(mapping for mapping, _ in contracts.values()):
         return commands, {}
     policy = load_policy(data_root())
-    module = adapter.block.parent_op().parent_op().clone()
+    values = {}
+    module = adapter.block.parent_op().parent_op().clone(values)
     function = ir.entry_function(module)
-    ops = list(function.body.block.ops)
+    ops = dict(zip(adapter.block.ops, function.body.block.ops, strict=True))
     for key, (mapping, exponent) in contracts.items():
-        op = ops[adapter.intrinsics[key][1]]
-        operands = op.inputs if mapping == RELU else op.operands
-        bound = tile_op(design, mapping, operands, exponent=exponent, source=True)
+        original = adapter.nodes[key]
+        op = ops[original]
+        erase = []
+        if mapping in ROWS:
+            _, members, (x,), _, _ = adapter.staged[original]
+            bound = reduction_op(design, mapping, values[x])
+            erase = [ops[m] for m in members[:-1]]
+        else:
+            operands = op.operands
+            if mapping in (RELU, FEATURE):
+                operands = op.inputs
+                erase = [op.outputs[0].owner]
+            bound = tile_op(design, mapping, operands, exponent=exponent, source=True)
         bound.attributes["prov.region_id"] = StringAttr(key)
         bound.attributes["prov.original_sites"] = op.attributes["prov.original_sites"]
-        if mapping == RELU:
-            empty = op.outputs[0].owner
+        values.update(zip(original.results, bound.results, strict=True))
         Rewriter.replace_op(op, bound)
-        if mapping == RELU:
-            Rewriter.erase_op(empty)
-    recipes = [reference_recipe(design, name) for name in (PACK, LINEAR, RELU)]
+        for dead in reversed(erase):
+            Rewriter.erase_op(dead)
+    recipes = [reference_recipe(design, name) for name in sorted({m for m, _ in contracts.values()})]
     prepared = FrontendProgram.from_prepared_ir(adapter.prepared.name, ir.print_generic(module),
                                                 captured=adapter.prepared)
     lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes,
-                             supports_region=lambda region: supports_region(policy.manifest, region))
+                             supports_region=authored_support(policy.manifest))
     function = ir.entry_function(ir.parse(lowered.text, dialects=adapter.dialects))
     dispatches = [op for op in function.body.block.ops if ir.op_name(op) == "merlin_iface.dispatch"]
     if not dispatches:
         return commands, {}
-    selected = {}
+    selected = prove_dispatches(adapter, contracts, dispatches)
+    commands = [dict(cmd, dispatch=selected[cmd["key"]]) if cmd["key"] in selected else cmd for cmd in commands]
+    return commands, {"dispatch_search": lowered.dispatch_search, "interface": lowered.text}
+
+
+def prove_dispatches(adapter, contracts, dispatches):
+    selected, chains = {}, {}
     for dispatch in dispatches:
         keys = tuple(s.data for s in dispatch.attributes["sites"])
         if (getattr(dispatch.attributes.get("schedule"), "data", None) != "chain"
@@ -102,11 +138,11 @@ def schedule(adapter, commands, aliases):
                     or member.attributes["prov.original_sites"] != adapter.nodes[key].attributes["prov.original_sites"]
                     or mapping == PACK and member.attributes["exponent"].value.data != exponent):
                 raise ValueError("selected tile differs from its authenticated binding")
-        adapter.chains[keys] = dispatch
+        chains[keys] = dispatch
         selected.update(dict.fromkeys(keys, keys[0]))
-        phase(selection.candidates, adapter, dispatch, "proof")
-    commands = [dict(cmd, dispatch=selected[cmd["key"]]) if cmd["key"] in selected else cmd for cmd in commands]
-    return commands, {"dispatch_search": lowered.dispatch_search, "interface": lowered.text}
+        phase(adapter.image_selection.candidates, adapter, dispatch, "proof")
+    adapter.chains = chains
+    return selected
 
 
 def _word(b, state, slot, index, offset=0):
@@ -226,17 +262,32 @@ def phase(tiles, adapter, dispatch, entry):
     from .vpu_image import compile_virtual
 
     selection = tiles.selection
-    source, ports = virtual_program(dispatch, selection.geometry.input_base)
     keys = [s.data for s in dispatch.attributes["sites"]]
     records = []
     for key, tile in zip(keys, list(dispatch.regions[0].block.ops)[:-1], strict=True):
         site = _site(adapter.nodes[key])
         mapping = tile.attributes["mapping"].data
-        name = {PACK: "quantize_act", RELU: "relu", LINEAR: "qlinear"}[mapping]
-        record = dict(family=name, source_sites=[site])
+        if mapping in ROWS:
+            row = adapter.staged[adapter.nodes[key]][0]
+            record = dict(family=row.name, source_sites=[site], reduction_interface=adapter.reductions[adapter.nodes[key]])
+        elif mapping == FEATURE:
+            row, _ = vpu_match(adapter.nodes[key])
+            record = dict(family=row.name, source_sites=[site], source_operand_maps=vpu_operand_maps(row, adapter.nodes[key]))
+        else:
+            name = {PACK: "quantize_act", RELU: "relu", LINEAR: "qlinear"}[mapping]
+            record = dict(family=name, source_sites=[site])
         if mapping == PACK:
             record["reference_sites"] = [adapter.quantizer_reference_sites[site]]
         records.append(record)
+
+    if records[0]["family"] in ("rms_norm", "softmax"):
+        from .reduction_mapping import row_chain
+
+        reduction, product, end = dispatch.regions[0].block.ops
+        source, launches, dma = row_chain(tiles, reduction, product, len(end.operands) == 2, entry)
+        return source, launches, dict(members=records, unit=selection.unit, dma_bytes_per_invocation=dma)
+
+    source, ports = virtual_program(dispatch, selection.geometry.input_base)
 
     def build(work):
         count = sum(row["family"] == "qlinear" for row in records)
