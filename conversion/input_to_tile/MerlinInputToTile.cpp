@@ -4,6 +4,7 @@
 #include "AtlasTile/AtlasTile.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 
 using namespace mlir;
@@ -18,6 +19,10 @@ constexpr llvm::StringLiteral mxu1Contract =
     "410585c4ace4b8b7c457d7e03355a46a38d9a2b69390e4c7932a318c79fe6cd2";
 constexpr llvm::StringLiteral mxu1PreviousContract =
     "66ff436c64dfdf7f218ecee308a595c3c6ef2c62c3a82ed1202dc0e00b93f155";
+constexpr llvm::StringLiteral mxu1OperandScaleContract =
+    "e572d908b17cc860f05a59a2605b65026ef017baac6ec88d13bb86d3bba5b051";
+constexpr llvm::StringLiteral quantizeContract =
+    "faa46051b36bce51ccb94e5625779fde4fb22eae6031e5660965b76b890eba26";
 
 struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MerlinInputToTile)
@@ -42,35 +47,77 @@ struct MerlinInputToTile : PassWrapper<MerlinInputToTile, OperationPass<ModuleOp
       auto contract = op.getAttrOfType<StringAttr>("contract_sha256");
       bool mxu0 = mapping && mapping.getValue() == "mxu0_matmul";
       bool mxu1 = mapping && mapping.getValue() == "mxu1_matmul";
+      bool current = contract && (contract.getValue() == mxu1Contract ||
+                                  contract.getValue() == mxu1OperandScaleContract);
       bool admitted = contract &&
                       (mxu0 ? contract.getValue() == mxu0Contract
-                            : mxu1 && (contract.getValue() == mxu1Contract ||
-                                       contract.getValue() == mxu1PreviousContract));
+                            : mxu1 ? current || contract.getValue() == mxu1PreviousContract
+                                   : contract.getValue() == quantizeContract);
       if (!admitted) {
         op.emitError("unimplemented Atlas arithmetic or hardware binding contract");
         return signalPassFailure();
       }
-      if (mxu1 && contract.getValue() == mxu1Contract)
+      if (mxu1 && current)
         module->setAttr("atlas.explicit_partial_residency", UnitAttr::get(module.getContext()));
-      if (op.getName().getStringRef() != "merlin_iface.tile" || !unit ||
-          unit.getValue() != "atlas" || (op.getNumOperands() != 2 && (!mxu1 || op.getNumOperands() != 3)) ||
-          op.getNumResults() != 1 || op.getNumRegions() || op.getNumSuccessors()) {
-        op.emitError("expected two FP8 operands and a BF16 result (MXU1 also accepts a BF16 partial)");
+      auto name = op.getName().getStringRef();
+      auto configuration = op.getAttrOfType<DictionaryAttr>("configuration");
+      auto code = configuration ? configuration.getAs<IntegerAttr>("scale_code") : IntegerAttr();
+      StringRef target;
+      if (name == "merlin_iface.tile" && mxu0 && op.getNumOperands() == 2 && op.getNumResults() == 1)
+        target = MXU0MatmulOp::getOperationName();
+      else if (name == "merlin_iface.tile" && mxu1 &&
+               (op.getNumOperands() == 2 || op.getNumOperands() == 3) && op.getNumResults() == 1)
+        target = MXU1MatmulOp::getOperationName();
+      else if (name == "merlin_iface.tile" && mapping && mapping.getValue() == "vpu_quantize_static" &&
+               code && code.getInt() >= 0 && code.getInt() < 255 &&
+               op.getNumOperands() == 1 && op.getNumResults() == 2)
+        target = VPUQuantizeStaticOp::getOperationName();
+      else if (name == "merlin_iface.scaled_tile" && mxu1 && contract.getValue() == mxu1OperandScaleContract &&
+               (op.getNumOperands() == 4 || op.getNumOperands() == 5) && op.getNumResults() == 1)
+        target = MXU1ScaledMatmulOp::getOperationName();
+      if (target.empty() || !unit || unit.getValue() != "atlas" || op.getNumRegions() || op.getNumSuccessors()) {
+        op.emitError("expected a placed Atlas dispatch of an implemented mapping and contract");
         return signalPassFailure();
       }
+      if (target != MXU0MatmulOp::getOperationName() && target != MXU1MatmulOp::getOperationName()) {
+        auto program = module->getAttrOfType<StringAttr>("merlin_iface.program");
+        if (!program || program.getValue() != func.getSymName() ||
+            !llvm::equal(op.getOperands(), func.getArguments()) ||
+            !llvm::equal(func.front().getTerminator()->getOperands(), op.getResults())) {
+          op.emitError("a bound Atlas contract requires its canonical entry: the stamped symbol and its arguments "
+                       "and results in declared order");
+          return signalPassFailure();
+        }
+      }
       OpBuilder builder(&op);
-      OperationState state(op.getLoc(), mxu0 ? MXU0MatmulOp::getOperationName() : MXU1MatmulOp::getOperationName());
+      OperationState state(op.getLoc(), target);
       state.addOperands(op.getOperands());
       state.addTypes(op.getResultTypes());
+      if (target == VPUQuantizeStaticOp::getOperationName())
+        state.addAttribute("scale_code", builder.getI64IntegerAttr(code.getInt()));
       auto *tile = builder.create(state);
+      if (failed(mlir::verify(tile))) {
+        op.emitError("Atlas tile operands do not match the declared mapping");
+        return signalPassFailure();
+      }
+      for (auto result : op.getResults())
+        if (result.use_empty()) {
+          op.emitError("every tile result must be returned or consumed");
+          return signalPassFailure();
+        }
       op.replaceAllUsesWith(tile);
       op.erase();
       foundTile = true;
     }
     if (!foundTile || func.getNumResults() == 0) {
       func.emitError("expected at least one tile contraction and a device result");
-      signalPassFailure();
+      return signalPassFailure();
     }
+    for (auto value : func.front().getTerminator()->getOperands())
+      if (!value.getDefiningOp()) {
+        func.emitError("every device result must be a tile result");
+        return signalPassFailure();
+      }
   }
 };
 }
