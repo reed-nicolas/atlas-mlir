@@ -201,3 +201,18 @@ def test_contiguous_reference_refuses_non_last_axis(chip_router, family):
     x = torch.ones(2, 8, 16, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="last axis"):
         chip_reference(chip_router, family, x, 1e-5, axis=-2)
+
+
+def test_finite_additive_mask(chip_router, target, tmp_path):
+    import torch
+
+    scores = torch.randn((3, 64), generator=torch.Generator().manual_seed(32))
+    mask = torch.full_like(scores, -10000).triu(1)
+    mask[1, 2:] = torch.finfo(torch.bfloat16).min
+    assert (mask == 0).any(dim=-1).all()
+    x = scores + mask
+    expected = chip_reference(chip_router, "softmax", x)
+    words = x.bfloat16().view(torch.int16).numpy().view(np.uint16)
+    actual = replay(source_family("aten.softmax.int"), (words,), *target, tmp_path / "masked")
+    assert actual.any()
+    np.testing.assert_array_equal(actual, expected)
