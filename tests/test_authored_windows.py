@@ -29,7 +29,7 @@ def test_no_narrowing(dtype):
     assert not window_sites(graph.nodes)
 
 
-def test_prepared_window_requires_original_indices_and_image(tmp_path):
+def test_prepared_window_requires_original_indices_and_image(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from m2m.api import _convert_exported_program
     from m2m.ir.text import module_to_text
@@ -45,12 +45,27 @@ def test_prepared_window_requires_original_indices_and_image(tmp_path):
     text = module_to_text(imported.module)
     path.write_text(text)
 
+    design = SimpleNamespace(name="unit", sha256="a" * 64)
+
     def place(allowed):
-        selection = SimpleNamespace(allows=lambda *args, **kw: allowed, onchip=False, optional={}, excluded=set())
+        selection = SimpleNamespace(design=design, allows=lambda *args, **kw: allowed, onchip=False, optional={}, excluded=set())
         return AuthoredSource(path, arguments=imported.arguments, values=args,
                               receipt={"atlas": {"calls": [], "windows": windows}}, image_selection=selection)
 
-    command, = place(True).commands
+    placed = place(True)
+    command, = placed.commands
+    search = placed.cover_search
+    selected, = search["selected"]
+    row, = (r for r in search["alternatives"] if r["id"] == selected)
+    assert row["inputs"] == ["arg:0"] and len(row["ops"]) == len(search["baseline"]) > 1
+    assert row["outputs"] == [f"op:{row['ops'][-1]}:0"]
+    with monkeypatch.context() as m:
+        (tmp_path / "global-opt").mkdir()
+        (tmp_path / "global-opt/plan.json").write_text('{"placement":{"automatic":{}}}')
+        m.setattr("atlas_mlir.toolchain.data_root", lambda: tmp_path)
+        baseline = place(True)
+        assert baseline.cover_search["selected"] == search["baseline"]
+        assert all(item["target"] == "host" for item in baseline.commands)
     assert command["target"] == "device" and command["reads"] == ["arg0"]
     assert all(item["target"] == "host" for item in place(False).commands)
     changed = text.replace("value = 2 : i64", "value = 1 : i64", 1)
@@ -71,8 +86,11 @@ def test_window_words_and_mutation(pool):
     x = torch.arange(126).reshape(1, 3, 6, 7).to(torch.bfloat16)
     if pool:
         x = x[:, :1].contiguous()
+        x[:, :, 3:, :] *= -1
         x[:, :, :3, :3] = -0.
         x[:, :, 1:3, 1:3] = 0.
+        x.view(torch.int16)[0, 0, 0, 4:6] = torch.tensor([0x7f81, -47])
+        x.view(torch.int16)[0, 0, 2, 6] = 0x7fc3
     else:
         x.view(torch.int16).flatten()[1:4] = torch.tensor([-32768, 0x7fc3, 1])
     claim, = window_sites(torch.export.export(model, (x,)).graph.nodes).values()
@@ -89,6 +107,13 @@ def test_window_words_and_mutation(pool):
         run = run_program(image, binary=binary, dram=[(src["address"], raw.ljust(src["bytes"], b"\0"))],
                           dump_dram=[(dst["address"], dst["bytes"])], interlocked=True)
         assert run.halted and run.dram[0][:len(expected)] == expected
+        if pool:
+            from atlas_mlir_native.reference_eval.evaluator import Tensor, _call
+
+            source = Tensor(x.view(torch.uint16).numpy(), "bf16")
+            ref = _call("aten.max_pool2d.default", [source, [3, 3], [2, 2]], {}, {"source_family": "max_pool2d"})
+            assert ref.raw.tobytes() == expected
+            assert ref.raw[0, 0, 0, 2] == 0x7fc0
         assert sum(event["bytes"] for event in run.dma) == traffic
         if mutation:
             assert sum(a != b for a, b in zip(original, raw, strict=True)) == 1 and expected != positive

@@ -146,4 +146,27 @@ def match_window(op, claim, results):
         return None
     arg, = Block(arg_types=[source.type]).args
     if _matches_computation(members, _expected(arg, claim), [source], [arg]):
-        return source, tuple(members[:-1])
+        return members
+
+
+def window_regions(ops, sites, results, selection):
+    from .authored_application import _layout_phase
+    from .families import source_family
+    from .window_image import band_sizes
+
+    indices = {op: i for i, op in enumerate(ops)}
+    for site, claim in sites.items():
+        result = results.get((site, 0))
+        if result is None or result.owner not in indices:
+            continue
+        op = result.owner
+        members = match_window(op, claim, results)
+        if members is None:
+            continue
+        row = source_family("aten.max_pool2d.default" if claim["pool"] else "aten.im2col.default")
+        layout = (row, {"window": claim}, ())
+        for band in band_sizes(claim):
+            if selection.allows(_layout_phase, layout, op, "proof", parts=band, operation=op):
+                yield dict(ops=[indices[m] for m in members], mapping=row.source,
+                           parameters={row.transport: claim, "band": band})
+                break
