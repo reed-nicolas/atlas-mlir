@@ -1186,6 +1186,67 @@ def test_ddr_publication_refuses_a_vpu_stream_with_column_streams(tmp_path, monk
     # The packed pass runs out of refusals; the dense pass then refuses the same stream again.
     assert passes == ([{"narrow"}] * 3 + [set()] * 3 if packed else [set()] * 2)
 
+
+@pytest.mark.parametrize("field", ["physical_weight_residency", "physical_partial_residency"])
+def test_column_reduction_preserves_explicit_residency(tmp_path, field):
+    import json
+
+    from atlas_mlir_native.column_loop import column_program
+
+    record = dict(physical_weight_residency=[], physical_partial_residency=[])
+    record[field].append(dict(producer=0, consumer=1))
+    (tmp_path / "compile.json").write_text(json.dumps(record))
+    (tmp_path / "program.bin").write_bytes(b"original")
+    assert column_program(None, tmp_path, 8, 2, False) == (b"original", tmp_path)
+
+
+@pytest.mark.parametrize("rows, panels", [(1, 7), (3, 8)])
+@pytest.mark.parametrize("unit", ["mxu0", "mxu1"])
+def test_column_reduction_reuses_one_continuation_panel(tmp_path, rows, panels, unit):
+    import struct
+    from collections import Counter
+
+    import numpy as np
+    from merlin.contracts import isa
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.exactness.penguin_model import run_program
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _column_image
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.column_loop import compact_columns
+    from atlas_mlir_native.device_image import prove_instruction_budget
+    from tools.check_delay_floors import check_image
+    from tools.check_dma_ring import check_binary
+
+    design = deployment_design(None)
+    selection = ImageSelection(design, bin_dir(), mapping=f"{unit}_matmul")
+    _, build = _column_image(selection.candidates, panels, "scale", 1, 3, rows)
+    image, (inputs, outputs), _, _, lowered = build(tmp_path)
+    original = (tmp_path / "compiled/program.bin").read_bytes()
+    assert len(image) < len(original)
+    source = (tmp_path / "compiled/virtual.mlir").read_text()
+    irregular = source.replace("arith.constant 2048 : i32", "arith.constant 2080 : i32", 1)
+    assert irregular != source and compact_columns(irregular, panels, rows) is None
+    counts = Counter(isa.decode(design.isa["instructions"], word)[0] for word, in struct.iter_unpack("<I", image))
+    assert counts[f"VMATMUL_{unit.upper()}"] == counts[f"VMATMUL_ACC_{unit.upper()}"] == rows
+    assert check_binary(image)["status"] == "PASS"
+    assert not check_image(design, image)
+    prove_instruction_budget(lowered, bin_dir())
+
+    rng = np.random.default_rng(17)
+    data = b"".join(b"\x80\x3f" * 32 if p["layout"] == "channels" else
+                    rng.integers(0x30, 0x42, p["bytes"], dtype=np.uint8).tobytes() for p in inputs)
+
+    def execute(raw):
+        run = run_program(raw, dram=[(inputs[0]["address"], data)], interlocked=True,
+                          dump_dram=[(outputs[0]["address"], sum(p["bytes"] for p in outputs))])
+        assert run.halted and run.halt in ("ecall", "ebreak") and any(run.dram[0])
+        return run.dram, [(e["op"], e["mem"], e["addr"], e["vmem"], e["bytes"]) for e in run.dma]
+
+    assert execute(image) == execute(original)
+
+
 def test_column_streams_load_their_own_sides_and_match_single_tiles(tmp_path):
     import ctypes as ct
     from hashlib import sha256
