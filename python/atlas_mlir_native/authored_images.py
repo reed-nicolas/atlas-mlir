@@ -72,10 +72,14 @@ class ImageSelection:
         if key in self._refusals:
             raise ValueError(self._refusals[key])
         if key not in self._images:
+            from .vpu_image import _tool_module
+
             try:
                 with TemporaryDirectory(prefix="atlas-authored-image-") as directory:
                     image, ports, standalone, resident, lowered = build(Path(directory) / "image")
                     self._check_frame(image, ports)
+                    if late := _tool_module("check_delay_floors").check_image(self.design, image):
+                        raise ValueError(f"delay floor check failed: {late[0]}")
                     device_image.prove_instruction_budget(lowered, self.binaries)
                     if not standalone and isinstance(key[0], int) and key[-1] != "resident":
                         self._contractions[key] = (lowered / "virtual.mlir").read_text()
