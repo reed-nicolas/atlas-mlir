@@ -4,7 +4,7 @@ Merlin passes a single straight-line entry function containing
 `merlin_iface.tile` operations. The Atlas compiler consumes its input, output
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles and rounds the partial to BF16 after each
-reduction step. The model47 MXU1 contract accepts an optional BF16 partial
+reduction step. Both MXU0 and model47 MXU1 accept an optional BF16 partial
 for an ordered K32 continuation. The host owns input encoding and surrounding
 work. On authored deployment, the terminal image applies BF16 scale with VMUL
 and optional intrinsic bias with VADD. The raw tile interface supplies the

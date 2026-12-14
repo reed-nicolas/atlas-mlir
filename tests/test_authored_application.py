@@ -657,7 +657,7 @@ def test_row_batch_compiler_exhaustion_is_a_recorded_refusal(monkeypatch):
     monkeypatch.setattr(model_executor, "_compile", exhausted)
     selection = ImageSelection.__new__(ImageSelection)
     selection.__dict__.update(design=SimpleNamespace(), binaries=Path("."), onchip=False, geometry=geometry,
-                              memory=None, _images={}, _refusals={})
+                              memory=None, _images={}, _refusals={}, mapping="mxu1_matmul")
     assert _row_batches(ImageTiles(selection, building=True), 64, bias=False, masks=(1, 0), row_tiles=8) is None
     # Binary search from the window bound: each refused size is tried once.
     assert attempts == [5, 3, 2]
