@@ -10,7 +10,7 @@ def band_sizes(claim):
     height, width = claim["output"]
     # Initial estimate only. Every band must pass the lowered image proof.
     taps = prod(claim["kernel"])
-    cost = 64 if claim["pool"] else 16 * claim["image"][1]
+    cost = 44 if claim["pool"] else 16 * claim["image"][1]
     band = min(height, max(1, functional_instruction_limit() // (cost * taps * width)))
     while band:
         yield band
@@ -19,18 +19,12 @@ def band_sizes(claim):
 
 def _maximum(b, old, pixel):
     op, c = b.binary, b.constant
-
-    def key(word):
-        magnitude = op("and", word, c(0x7fff))
-        sign = op("shr", word, c(15))
-        return b.select(op("sub", c(0x8000), magnitude), op("add", c(0x8000), magnitude), sign)
-
-    def nan(word):
-        return b.compare("ult", c(0x7f80), op("and", word, c(0x7fff)))
-
-    greater = b.compare("ult", key(old), key(pixel))
-    take = op("or", nan(pixel), op("and", greater, op("xor", nan(old), c(1))))
-    return b.select(pixel, old, take)
+    nan = b.compare("ult", c(0x7f80), op("and", pixel, c(0x7fff)))
+    pixel = b.select(c(0x7fc0), pixel, nan)
+    # Reverse unsigned order if either word is negative, preserving the first signed zero.
+    both = op("or", old, pixel)
+    greater = op("xor", b.compare("ult", old, pixel), op("shr", both, c(15)))
+    return b.select(pixel, old, op("and", greater, b.compare("ne", both, c(0x8000))))
 
 
 def _range(size, pitch, start, extent):

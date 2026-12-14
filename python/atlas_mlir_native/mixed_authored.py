@@ -855,6 +855,27 @@ class AuthoredSource(TypedSource):
         self._bind_rotaries(block)
         self._bind_fp32_casts(block)
         self._bind_integral_exp2(block)
+        self.cover_search = None
+        if not self.window_sites:
+            return super().bind_source(block)
+
+        from merlin.compiler.placement.automatic import apply_patterns
+        from .authored_windows import window_regions
+        from atlas_mlir.toolchain import data_root
+
+        ops = list(block.ops)
+        regions = window_regions(ops, self.window_sites, producers, self.image_selection)
+        plan = json.loads((data_root() / "global-opt/plan.json").read_text())
+        fusion = plan["placement"]["automatic"].get("fusion", {})
+        indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion)
+        self.cover_search = placement.search
+        for _, region, _ in placement.regions:
+            op = ops[region["ops"][-1]]
+            params = region["parameters"]
+            claim = params["window"]
+            self.layouts[op] = ((source_family(region["mapping"]), {"window": claim}, ()), params["band"])
+            self.layout_inputs[op] = (producers[claim["source"], 0],)
+        return indexed
 
     def _bind_integral_exp2(self, block):
         if not self.integral_exp2_sites:
@@ -1060,20 +1081,8 @@ class AuthoredSource(TypedSource):
     def covers(self, op):
         from .authored_application import _layout_parts, _layout_phase
 
-        if (claim := self.window_sites.get(_site(op))) is not None and self.image_selection is not None:
-            from .authored_windows import match_window
-            from .window_image import band_sizes
-
-            if (match := match_window(op, claim, self.source_results)) is not None:
-                source, members = match
-                pool = claim["pool"]
-                row = source_family("aten.max_pool2d.default" if pool else "aten.im2col.default")
-                layout = (row, {"window": claim}, ())
-                for band in band_sizes(claim):
-                    if self.image_selection.allows(_layout_phase, layout, op, "proof", parts=band, operation=op):
-                        self.layouts[op] = (layout, band)
-                        self.layout_inputs[op] = (source,)
-                        return members
+        if op in self.layouts:
+            return ()
 
         if (repeat := self._repeat_reshape_match(op)) is not None:
             for candidate in (self._fold_repeat_permutation(op, repeat), repeat):
