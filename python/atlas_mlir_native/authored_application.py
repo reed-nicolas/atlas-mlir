@@ -1088,19 +1088,18 @@ def _cast_phase(tiles, row, shape, entry, *, discard=False):
     selection = tiles.selection
     geometry = selection.geometry
     request = exact_float_device.cast_request(row, prod(shape))
-    schedule = exact_float_application.prepare_plan(request, io_memory_base=geometry.input_base)
-    indices, dma = [], []
-    for body in schedule.bodies:
-        plan = exact_float_device.prepare_plan(body, io_memory_base=geometry.input_base)
-        key = "cast", row.name, plan.count
+    base = geometry.input_base
+
+    def leaf(body, window):
+        plan = exact_float_device.prepare_plan(body, io_memory_base=base, io_memory_bytes=window)
 
         def build(folder):
             from merlin.compiler.semantic.target_binding import NativeCompilationError
 
             try:
                 exact_float_device.compile_source(None, body, target_source=data_root(), destination=folder,
-                                                  limits=None, io_memory_base=geometry.input_base,
-                                                  binaries=selection.binaries)
+                                                  limits=None, io_memory_base=base, binaries=selection.binaries,
+                                                  io_memory_bytes=window)
             except NativeCompilationError as error:
                 raise ValueError(str(error)) from error
             ports = ([dict(address=plan.input_addresses[0], bytes=plan.input_bytes)],
@@ -1110,6 +1109,24 @@ def _cast_phase(tiles, row, shape, entry, *, discard=False):
                 (folder / f"{stage}.mlir").write_bytes((folder / f"atlas-{stage}.mlir").read_bytes())
             return (folder / "program.bin").read_bytes(), ports, True, None, folder
 
+        return plan, ("cast", row.name, plan.count), build
+
+    schedule = exact_float_application.prepare_plan(request, io_memory_base=base)
+    window = None
+    if not selection.onchip and len(schedule.launches) > 1:
+        frame = selection.memory.end - base
+        floor = schedule.plan.descriptor()["io_memory_bytes"]
+        while frame > floor:
+            stream = exact_float_application.prepare_plan(request, io_memory_base=base, io_memory_bytes=frame)
+            if len(stream.launches) >= len(schedule.launches):
+                break
+            if all(tiles.admits(*leaf(body, frame)[1:], layout_optional=True) for body in stream.bodies):
+                schedule, window = stream, frame
+                break
+            frame //= 2
+    indices, dma = [], []
+    for body in schedule.bodies:
+        plan, key, build = leaf(body, window)
         index, _, _, _, _ = tiles.image(key, build)
         indices.append(index)
         dma.append((plan.input_bytes * (1 + plan.requires_preflight), plan.output_bytes + 32))
