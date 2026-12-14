@@ -45,4 +45,6 @@ if __name__ == "__main__":
     contracts = {contract_digest(recipe_for(design, mapping)): DESCRIPTIONS[mapping] for mapping in sorted(DESCRIPTIONS)}
     contracts[contract_digest(reference_recipe(design, "mxu0_matmul"))] = (
         "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32")
+    for mapping in ("rms_norm", "softmax", "softmax_rne"):
+        contracts[contract_digest(reference_recipe(design, mapping))] = f"{mapping} / staged BF16 last-axis reduction"
     print(json.dumps({"schema": SCHEMA, "design_sha256": design.sha256, "contracts": contracts}, indent=2))
