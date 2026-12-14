@@ -518,6 +518,7 @@ class AuthoredSource(TypedSource):
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
         self.affine_view_sites = receipt["atlas"].get("affine_view_sites", {})
         self.repeat_reshape_sites = receipt["atlas"].get("repeat_reshape_sites", {})
+        self.window_sites = receipt["atlas"].get("windows", {})
         self.layouts = {}
         self.layout_inputs = {}
         self.dense_alias_sites = receipt["atlas"].get("dense_alias_sites", {})
@@ -817,6 +818,8 @@ class AuthoredSource(TypedSource):
                 raise ValueError(f"imported constant differs from the authenticated source at {site}")
 
     def bind_source(self, block):
+        self.layouts.clear()
+        self.layout_inputs.clear()
         self.gathers.clear()
         self.qk_scales.clear()
         self.fp32_binaries.clear()
@@ -1056,6 +1059,21 @@ class AuthoredSource(TypedSource):
 
     def covers(self, op):
         from .authored_application import _layout_parts, _layout_phase
+
+        if (claim := self.window_sites.get(_site(op))) is not None and self.image_selection is not None:
+            from .authored_windows import match_window
+            from .window_image import band_sizes
+
+            if (match := match_window(op, claim, self.source_results)) is not None:
+                source, members = match
+                pool = claim["pool"]
+                row = source_family("aten.max_pool2d.default" if pool else "aten.im2col.default")
+                layout = (row, {"window": claim}, ())
+                for band in band_sizes(claim):
+                    if self.image_selection.allows(_layout_phase, layout, op, "proof", parts=band, operation=op):
+                        self.layouts[op] = (layout, band)
+                        self.layout_inputs[op] = (source,)
+                        return members
 
         if (repeat := self._repeat_reshape_match(op)) is not None:
             for candidate in (self._fold_repeat_permutation(op, repeat), repeat):
