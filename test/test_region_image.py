@@ -520,3 +520,107 @@ def test_the_exit_stall_keeps_the_join_inside_every_issue_floor(build, target, t
         _proved(drained, target['binaries'])
     refused([Fragment(drained, struct.pack(f'<{len(words)}I', *words), first.receipt, first.member), second], target,
             'fragment 0 is not the image of call 0 at its recorded slots', rows=rows)
+
+
+@pytest.mark.parametrize('implementation', [
+    'aten.to.dtype', 'vpu.bf16_to_f32', 'vpu.u8_to_i64', 'vpu.i32_to_f32', 'vpu.i64_to_f32', 'vpu.f32_to_bool',
+])
+def test_cast_stream_matches_independent_reference(implementation, target, tmp_path):
+    import numpy as np
+    from atlas_mlir_native.families import vpu_family
+    from atlas_mlir_native.reference_eval.evaluator import Tensor, _convert
+    from atlas_mlir_native.region_image import link, lower
+
+    src, dst, policy = vpu_family(implementation).cast
+    types = dict(f32='<u4', bf16='<u2', u8='u1', i32='<i4', i64='<i8', bool='?')
+    count = SIZE // min(np.dtype(types[t]).itemsize for t in (src, dst))
+    data = np.frombuffer(np.random.default_rng(9).bytes(count * np.dtype(types[src]).itemsize), types[src]).copy()
+    data[0] = 0
+    expected = _convert(Tensor(data, src), dst, cast_policy=policy).raw.tobytes()
+    rows = (f'{implementation} x:y',)
+    start = X + data.nbytes + SIZE
+    plan = {'x': (X, X + data.nbytes), 'y': (start, start + len(expected))}
+    piece = lower(**merlin(*rows), call=0, plan=plan, out=tmp_path / 'piece', last=True, **target)
+    region = link([piece], **gate(target, rows=rows))
+    memory = bytearray(data.tobytes() + bytes([0xa5]) * (SIZE + len(expected)))
+    actual = launch(region.image, memory, X, tmp_path / 'exact')
+    assert any(expected) and actual[start - X:] == expected
+    memory[data.itemsize - 1] ^= 1
+    mutated = launch(region.image, memory, X, tmp_path / 'mutated')
+    assert mutated[start - X:] != expected
+
+
+@pytest.mark.parametrize('implementation', [
+    'vpu.fp32_add', 'vpu.fp32_sub', 'vpu.fp32_mul', 'vpu.fp32_mul_one',
+    'vpu.fp32_rotary', 'vpu.fp32_integral_exp2',
+])
+def test_scalar_stream_needs_typed_ports(implementation, target, tmp_path):
+    from atlas_mlir_native.families import vpu_family
+    from atlas_mlir_native.region_image import Refused, lower
+    from atlas_mlir_native.vpu_image import stream_source
+
+    row = vpu_family(implementation)
+    with pytest.raises(Refused, match='typed'):
+        lower(**merlin(f'{implementation} {" ".join(row.inputs)}:y'), call=0, plan=PLAN,
+              out=tmp_path / 'piece', last=True, **target)
+    with pytest.raises(ValueError, match='pointwise sequence'):
+        stream_source(row, 1, target['geometry'])
+
+
+@pytest.mark.parametrize('call, reason', [
+    ('aten.add.Tensor x:y', '2 operands'),
+    ('aten.silu.default x w:y', '1 operand'),
+    ('aten.silu.default x:y z', '1 result'),
+    ('aten.silu.default x:', '1 result'),
+    ('aten.to.dtype x:y', 'element count'),
+    ('vpu.bf16_to_f32 x:y', 'element count'),
+    ('vpu.fp32_rotary x y z w:o', 'typed'),
+    ('vpu.fp32_mul x:y', 'typed'),
+])
+def test_stream_refuses_unbound_ports_before_compiling(call, reason, target, tmp_path):
+    from atlas_mlir_native.region_image import Refused, lower
+
+    with pytest.raises(Refused, match=reason):
+        lower(**merlin(call), call=0, plan=PLAN | {'o': (W + SIZE, W + 2 * SIZE)},
+              out=tmp_path / 'piece', last=True, **target)
+    assert not (tmp_path / 'piece').exists()
+
+
+@pytest.mark.parametrize('implementation, spans, reason', [
+    ('aten.mul.Tensor', (SIZE, 2 * SIZE, 2 * SIZE), 'broadcast'),
+    ('aten.silu.default', (SIZE - 2, SIZE - 2), 'whole'),
+    ('aten.to.dtype', (SIZE, SIZE // 2), 'whole'),
+    ('aten.to.dtype', (1 << 29, 1 << 28), 'source limit'),
+    ('vpu.bf16_to_f32', (1 << 25, 1 << 26), 'multiple slices'),
+])
+def test_stream_refuses_incompatible_extents(implementation, spans, reason):
+    from atlas_mlir_native.region_image import Refused, stream_lowering
+
+    with pytest.raises(Refused, match=reason):
+        stream_lowering(implementation)([(0, size) for size in spans[:-1]], [(X, X + spans[-1])], None)
+
+
+def test_cast_result_feeds_a_second_cast_at_its_planned_address(target, tmp_path):
+    from atlas_mlir_native.region_image import link, lower
+
+    rows = ('vpu.bf16_to_f32 x:y', 'aten.to.dtype y:z')
+    plan = {'x': (X, Y), 'y': (Y, W), 'z': (W, W + SIZE)}
+    pieces = [lower(**merlin(*rows), call=i, plan=plan, out=tmp_path / str(i), last=i == 1, **target)
+              for i in range(2)]
+    region = link(pieces, **gate(target, rows=rows))
+    source = struct.pack(f'<{len(VALUES)}H', *VALUES)
+    actual = launch(region.image, source + bytes(3 * SIZE), X, tmp_path / 'pair')
+    assert actual[SIZE:3 * SIZE] == struct.pack(f'<{len(VALUES)}I', *(x << 16 for x in VALUES))
+    assert actual[3 * SIZE:] == source
+
+
+def test_checked_cast_cannot_drop_its_status_port():
+    from atlas_mlir_native import exact_float_device as exact, float_virtual
+    from atlas_mlir_native.families import vpu_family
+
+    row = vpu_family('aten.to.dtype')
+    checked = dataclasses.replace(row, cast=(*row.cast[:2], exact.OPS[row.name][2]))
+    plan = exact.prepare_source_plan(exact.cast_request(checked, 1024), io_memory_base=X)
+    assert plan.requires_preflight
+    with pytest.raises(ValueError, match='full-domain cast'):
+        float_virtual.virtual_program(plan, cast_output=Z)

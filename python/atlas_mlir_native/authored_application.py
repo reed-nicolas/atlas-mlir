@@ -14,7 +14,6 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from merlin.contracts import isa
-from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 from merlin.runtime.abi import Param
 from merlin.runtime.artifact import llvm_tool, link_input
@@ -27,7 +26,6 @@ from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
-from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
@@ -1102,15 +1100,7 @@ def _cast_phase(tiles, row, shape, entry, *, discard=False):
     """Publish through the same bounded exact-float schedule and leaf proofs."""
     selection = tiles.selection
     geometry = selection.geometry
-    input_dtype, output_dtype, policy = row.cast
-    # The matcher has already proved identical dense logical maps. Flattening
-    # permits one image per slice length, independent of the original rank.
-    shape = (prod(shape),)
-    arg = SemanticNode("x", "input", (), TensorType(shape, input_dtype, "raw-bit-pattern"), effect="input")
-    cast = SemanticNode("y", row.name, ("x",), TensorType(shape, output_dtype, "raw-bit-pattern"),
-                        (("numeric_semantics", policy),), index_maps=pointwise_identity_maps(1, 1))
-    request = KernelRequest((arg, cast), ("y",), ("external",), (("x", "external"),), TARGET_IDENTITY,
-                            lowering_policy="diagnostic")
+    request = exact_float_device.cast_request(row, prod(shape))
     base = geometry.input_base
 
     def leaf(body, window):

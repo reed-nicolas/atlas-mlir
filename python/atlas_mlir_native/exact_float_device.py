@@ -200,6 +200,21 @@ class FloatPlan:
                     vector_admission={"qualified":"signed-zero or abs-code2f80..4f80",
                                       "pair":"normal-or-signed-zero inputs except both-negative-zero; private result must be normal or provably exact zero"} if self.op in ("bf16_add","bf16_sub") else None)
 
+
+def cast_request(row, count):
+    """One dense identity-mapped cast, flattened for the exact-float emitter."""
+    from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
+    from .native_support import TARGET_IDENTITY
+
+    input_dtype, output_dtype, policy = row.cast
+    shape = (count,)
+    arg = SemanticNode("x", "input", (), TensorType(shape, input_dtype, "raw-bit-pattern"), effect="input")
+    cast = SemanticNode("y", row.name, ("x",), TensorType(shape, output_dtype, "raw-bit-pattern"),
+                        (("numeric_semantics", policy),), index_maps=pointwise_identity_maps(1, 1))
+    return KernelRequest((arg, cast), ("y",), ("external",), (("x", "external"),), TARGET_IDENTITY,
+                         lowering_policy="diagnostic")
+
+
 def prepare_source_plan(source, *, io_memory_base=None, io_memory_bytes=None):
     """Validate logical source semantics before bounded physical slicing."""
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base

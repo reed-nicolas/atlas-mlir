@@ -339,15 +339,27 @@ def narrow_bf16(builder, word, *, canonical_nan):
     return rounded
 
 
-def virtual_program(p):
-    from .exact_float_device import _valid,_compute
+def virtual_program(p, *, cast_output=None):
     from atlas_mlir_native.options import current_codegen_options
+    from .exact_float_device import FULL_DOMAIN_CASTS, _valid, _compute
+
+    if cast_output is not None and FULL_DOMAIN_CASTS.get(p.op) != p.numeric_semantics:
+        raise ValueError("only a full-domain cast can stream without a status port")
+    output = p.output_address if cast_output is None else cast_output
+    output_bytes = p.output_bytes + (32 if cast_output is None else 0)
+
     # Preserve qualified compact images unless expansion is explicitly selected.
     expand_unary=current_codegen_options().exact_float_unroll
     group_binary=binary_lane_groups()
     vector_preflight=binary_vector_preflight()
     vector_cast=cast_vector_preflight() and p.op == 'bf16_to_f32'
-    lines=['module {',f'  func.func @exact_float() -> {S} attributes {{atlas.input_dram_base = {p.io_memory_base} : i64, atlas.input_dram_bytes = {p.output_address-p.io_memory_base} : i64, atlas.output_dram_base = {p.output_address} : i64, atlas.output_dram_bytes = {p.output_bytes+32} : i64}} {{',f'    %start = "atlas.virtual_start"() : () -> {S}']
+    lines = [
+        'module {',
+        f'  func.func @exact_float() -> {S} attributes {{atlas.input_dram_base = {p.io_memory_base} : i64, '
+        f'atlas.input_dram_bytes = {sum(p.input_payload_bytes)} : i64, atlas.output_dram_base = {output} : i64, '
+        f'atlas.output_dram_bytes = {output_bytes} : i64}} {{',
+        f'    %start = "atlas.virtual_start"() : () -> {S}',
+    ]
     b=Builder(lines);c=b.constant;op=b.binary;cmp=b.compare
     lanes=p.tile_lanes;tiles=p.input_bytes//(lanes*p.width)
     binary=p.op in ('bf16_add','bf16_sub')
@@ -370,7 +382,7 @@ def virtual_program(p):
     phases = ('private',) if private else ('check','compute') if p.requires_preflight else ('compute',)
     for phase in phases:
         right_index=[n.id for n in p.operands].index(p.node.inputs[-1])
-        pointers=[c(p.input_addresses[0]),c(p.input_addresses[right_index]),c(p.output_address)]
+        pointers=[c(p.input_addresses[0]),c(p.input_addresses[right_index]),c(output)]
         def tile_body(tile,values):
             bad,ap,bp,out=values[:4]
             # A one-tile binary preflight leaves both immutable inputs in VMEM.
@@ -513,6 +525,8 @@ def virtual_program(p):
             lines.append(f'  ^accepted(%accepted_state: {S}):');b.state='%accepted_state'
     lines.append(f'    cf.br ^done({b.state},{flag} : {S},i32)')
     lines.append(f'  ^done(%done_state: {S},%status_code: i32):');b.state='%done_state'
-    b.store('status',c(0),'%status_code',4);b.dma_store(c(p.status_address),b.restore('status'),32)
+    if cast_output is None:
+        b.store('status', c(0), '%status_code', 4)
+        b.dma_store(c(p.status_address), b.restore('status'), 32)
     lines.extend((f'    return {b.state} : {S}','  }','}'))
     return '\n'.join(lines)+'\n'

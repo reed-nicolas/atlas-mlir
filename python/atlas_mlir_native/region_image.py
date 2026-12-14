@@ -74,22 +74,53 @@ def _operations(program, call):
     return [[key, implementations.get(key)] for key in program['regions'][call]['operations']]
 
 
+def _cast_source(row, operand, result):
+    from merlin.compiler.semantic.target_binding import NativeCompilationError
+    from . import exact_float_device as exact, float_virtual
+
+    src, dst, _ = row.cast
+    start, end = operand
+    first, stop = result
+    count = (end - start) // exact.DTYPE_WIDTHS[src]
+    if stop - first != count * exact.DTYPE_WIDTHS[dst]:
+        raise Refused(f'{row.name} needs the same element count in {src} and {dst} slots')
+    if count >= exact.MAX_SOURCE_ELEMENTS:
+        raise Refused(f'{row.name} exceeds the exact-float source limit with {count} elements')
+    try:
+        plan = exact.prepare_source_plan(exact.cast_request(row, count), io_memory_base=start)
+        if count <= exact.max_leaf_elements(plan):
+            return float_virtual.virtual_program(plan, cast_output=first)
+    except (ValueError, NativeCompilationError) as error:
+        raise Refused(f'{row.name} stream refused: {error}') from error
+    raise Refused(f'{row.name} needs multiple slices for {count} elements')
+
+
 def stream_lowering(implementation):
-    """The VPU stream image builder for a linked pointwise implementation, or None."""
+    """The stream builder for a linked pointwise sequence or typed cast, or None."""
     from .families import vpu_family
+    from .native_support import TILE_BYTES
     from .vpu_image import stream_source
 
-    row = vpu_family(implementation)
-    if row is None or row.plan or not row.inputs:
+    row = vpu_family(implementation) if isinstance(implementation, str) else None
+    if row is None or row.plan or not (row.sequence or row.cast):
         return None
 
     def build(operands, results, geometry):
-        (first, end), = results
-        tiles = (end - first) // 2048
-        if (end - first) % 2048 or any(high - low != end - first for low, high in operands):
-            raise Refused(f'{implementation} needs whole tiles of equal size at every slot')
-        slots = ([dict(address=low + t * 2048) for t in range(tiles) for low, _ in operands],
-                 [dict(address=first + t * 2048) for t in range(tiles)])
+        if len(operands) != len(row.inputs) or len(results) != 1:
+            expected = '1 operand' if len(row.inputs) == 1 else f'{len(row.inputs)} operands'
+            raise Refused(f'{implementation} needs {expected} and 1 result, '
+                          f'got {len(operands)} and {len(results)}')
+        if any(not 0 <= low < high <= 1 << 32 or low % TILE_BYTES or high % TILE_BYTES
+               for low, high in (*operands, *results)):
+            raise Refused(f'{implementation} needs aligned whole {TILE_BYTES}-byte slots')
+        if row.cast:
+            return _cast_source(row, operands[0], results[0])
+        first, end = results[0]
+        tiles = (end - first) // TILE_BYTES
+        if any(high - low != end - first for low, high in operands):
+            raise Refused(f'{implementation} needs equal BF16 spans without broadcasting')
+        slots = ([dict(address=low + t * TILE_BYTES) for t in range(tiles) for low, _ in operands],
+                 [dict(address=first + t * TILE_BYTES) for t in range(tiles)])
         return stream_source(row, tiles, geometry, slots)[0]
     return build
 
@@ -99,7 +130,9 @@ def _source(program, call, operands, results, geometry):
     operations = _operations(program, call)
     build = stream_lowering(operations[0][1]) if len(operations) == 1 else None
     if build is None:
-        raise Refused(f'call {call} operations {operations} have no lowering')
+        raise Refused(f'call {call} operations {operations} have no lowering. '
+                      'Only BF16 pointwise sequences and full-domain casts have region streams. '
+                      'FP32 scalar rows need typed operand maps and status binding')
     return build([span for _, span in operands], [span for _, span in results], geometry)
 
 

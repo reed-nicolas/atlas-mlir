@@ -51,7 +51,7 @@ def virtual_program(row, tiles, input_base, output_base):
     """Virtual Atlas MLIR for a pointwise row."""
     if tiles < 1:
         raise ValueError("a VPU launch processes at least one tile")
-    if row.plan or not row.inputs:
+    if row.plan or not row.sequence:
         raise ValueError("pointwise launch requires a pointwise sequence")
     sequence = row.sequence
     count = len(row.inputs)
@@ -296,7 +296,7 @@ def ports(row, tiles, geometry):
 
 def max_tiles(row, geometry):
     """The most pointwise tiles one launch holds in the TileABI windows."""
-    if row.plan or not row.inputs:
+    if row.plan or not row.sequence:
         raise ValueError("pointwise launch requires a pointwise sequence")
     return max(0, min(geometry.input_slots // len(row.inputs), geometry.output_slots))
 
@@ -461,6 +461,10 @@ def stream_source(row, tiles, geometry, slots=None):
     """
     from .float_virtual import Builder
 
+    if row.plan or not row.sequence:
+        raise ValueError("VPU stream requires a BF16 pointwise sequence")
+    if tiles < 1:
+        raise ValueError("a VPU stream needs at least one tile")
     inputs, outputs = slots or ports(row, tiles, geometry)
     count = len(row.inputs)
     firsts = [slot["address"] for slot in inputs[:count]]
