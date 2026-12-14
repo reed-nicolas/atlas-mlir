@@ -1460,7 +1460,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _staged_phase(tiles, match, op, entry, *, image_dir=None):
+def _staged_phase(tiles, match, op, entry, *, mapping=None, image_dir=None):
     selection = tiles.selection
     geometry = selection.geometry
     row, _, operands, width, stride = match
@@ -1515,7 +1515,7 @@ def _staged_phase(tiles, match, op, entry, *, image_dir=None):
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype,
-                            finite=row.name in ("rms_norm", "softmax"))
+                            finite=mapping is not None and selection.design.reduction_policy(mapping)["nonfinite"] == "forbid")
     dma_bytes = launches * _staged_dma_bytes(ports, group_count)
     return source, [index] * launches, dma_bytes
 
@@ -2166,11 +2166,12 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         elif step.target == "device" and row is not None and row.sequence:
             if row.plan == "staged_row":
                 match = adapter.staged[ops[0]]
+                mapping = None
                 if ops[0] in adapter.reductions:
-                    calls[index]["reduction_interface"] = adapter.reductions[ops[0]]
+                    mapping, calls[index]["reduction_interface"] = adapter.reductions[ops[0]]
                 if reads != match[2]:
                     raise ValueError("a VPU phase differs from its source operand order")
-                source, launches, dma_bytes = _staged_phase(tiles, match, ops[0], entry)
+                source, launches, dma_bytes = _staged_phase(tiles, match, ops[0], entry, mapping=mapping)
             else:
                 literal = adapter.vpu_literal(ops[0])
                 _, chain = vpu_match(ops[0], literal)

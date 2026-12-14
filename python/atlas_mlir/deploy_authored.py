@@ -137,7 +137,7 @@ class AuthoredStages:
                 site = _site(op)
                 if op in adapter.reductions:
                     record = dict(family=adapter.staged[op][0].name, source_sites=[site],
-                                  reduction_interface=adapter.reductions[op])
+                                  reduction_interface=adapter.reductions[op][1])
                 elif op.name == 'linalg.generic':
                     row, _ = vpu_match(op)
                     record = dict(family=row.name, source_sites=[site])

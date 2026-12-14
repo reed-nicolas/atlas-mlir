@@ -894,9 +894,10 @@ class AuthoredSource(TypedSource):
                     or any(m in group for m in match[1] for group in claimed)):
                 raise ValueError(f"captured reduction differs from its source at {name}")
             match, interface = select(self.image_selection.design, item["binding"], match, op, item["cover"])
-            if not self.image_selection.allows(_staged_phase, match, op, "proof"):
+            mapping = item["binding"]["recipe"]["mapping"]
+            if not self.image_selection.allows(_staged_phase, match, op, "proof", mapping=mapping):
                 raise ValueError(f"selected reduction has no proved image at {name}")
-            self.reductions[op] = interface
+            self.reductions[op] = mapping, interface
             self.staged[op] = match
             self.reduction_members.update(match[1])
 
