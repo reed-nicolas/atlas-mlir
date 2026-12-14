@@ -283,7 +283,7 @@ def _capture(design, body, lhs, rhs, directory, full_reduction):
     if converted.opaque_calls:
         raise ValueError("unlowered operation in the contracted product")
     raw = program.module()(*args)
-    # The current b97b2f5 RTL normalizes short sums. The exporter's default
+    # The RTL normalizes short sums. The exporter's default
     # "numba" IPT semantics include that correction; the historical "model47"
     # variant of accum_torch predates it and omits short-sum normalization.
     arithmetic = _exporter_module(IPT_FILE, IPT_SHA256)
