@@ -2087,7 +2087,10 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             def operands(op):
                 if op in adapter.reductions:
                     return adapter.staged[op][2]
-                return op.inputs if isinstance(op, GenericOp) else op.operands
+                if isinstance(op, GenericOp):
+                    _, chain = vpu_match(op)
+                    return chain[0].inputs
+                return op.operands
 
             expected_inputs = list(dict.fromkeys(v for op in ops for v in operands(op) if v.owner not in ops))
             block = dispatch.regions[0].block

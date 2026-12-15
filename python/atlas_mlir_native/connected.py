@@ -16,12 +16,14 @@ from merlin.oot.repository.forms import supports_region
 from atlas_mlir.toolchain import data_root
 
 from .device_image import load_policy
+from .families import source_family
 from .mixed_authored import _site, vpu_match, vpu_operand_maps
 from .source_ops import QLinearOp, QuantizeActOp
 from .tile_abi import MAPPING
 from .virtual_quantizer import BF16, FP8, SLOT, STATE, Builder
 
 PACK, LINEAR, RELU = "vpu_quantize_static", "mxu1_scaled_bias", "vpu_relu"
+GELU = "vpu_gelu_tanh"
 PRODUCTS = {32: LINEAR, 64: "mxu1_scaled_bias_wide"}
 SHAPE = (32, 32)
 FEATURE = "feature_mul"
@@ -54,7 +56,7 @@ def _contract(adapter, op):
         if (np.all((minimum <= sums) & (sums <= maximum))
                 and np.all((constants[op.bias].view(np.uint16) & 0x7fff) < limit)):
             return mapping, None
-    elif (match := vpu_match(op)) and match[0].name in ("relu", "mul"):
+    elif (match := vpu_match(op)) and match[0].name in ("relu", "mul", "gelu_tanh"):
         result = op.results[0].type
         if match[0].name == "mul":
             shape = result.get_shape()
@@ -65,6 +67,17 @@ def _contract(adapter, op):
             return None
         if (result.get_shape() == SHAPE and str(result.element_type) == "bf16"
                 and op.outputs[0].has_one_use() and op.outputs[0].owner.name == "tensor.empty"):
+            if match[0].name == "gelu_tanh":
+                design = adapter.image_selection.design
+                binding = design.software["tile_operations"].get(GELU)
+                if binding is None:
+                    return None
+                engine = design.numerics["tile_functions"][binding["function"]]
+                if (engine != {"algorithm": "bf16_lookup", "sha256": match[0].arithmetic_sha256}
+                        or binding["tile"] != list(SHAPE)
+                        or binding["instructions"] != ["VMUL_BF16", "VADD_BF16", "VTANH"]):
+                    return None
+                return GELU, None
             return RELU, None
 
 
@@ -105,9 +118,10 @@ def schedule(adapter, commands, aliases):
             erase = [ops[m] for m in members[:-1]]
         else:
             operands = op.operands
-            if mapping in (RELU, FEATURE):
-                operands = op.inputs
-                erase = [op.outputs[0].owner]
+            if mapping in (RELU, GELU, FEATURE):
+                _, chain = vpu_match(original)
+                operands = ops[chain[0]].inputs
+                erase = [ops[m.outputs[0].owner] for m in chain] + [ops[m] for m in chain[:-1]]
             bound = tile_op(design, mapping, operands, exponent=exponent, source=True)
         bound.attributes["prov.region_id"] = StringAttr(key)
         bound.attributes["prov.original_sites"] = op.attributes["prov.original_sites"]
@@ -257,6 +271,16 @@ def virtual_program(dispatch, base):
                 state, offset = _broadcast(b, state, f"bias{k}_{panel}", (raw, scratch), address(bias, 64))
                 outputs.append(b.combine("add", scaled, offset))
             values[op.results[0]] = outputs
+        elif mapping == GELU:
+            from .vpu_image import _pointwise
+
+            value, = values[op.operands[0]]
+            row = source_family("aten.gelu.default", "gelu_tanh")
+            env = {"x": value}
+            for result, kind, operands in row.sequence:
+                args = [b.splat(v) if isinstance(v, int) else env[v] for v in operands]
+                env[result] = b.value(_pointwise(kind, args), BF16)
+            values[op.results[0]] = env[row.sequence[-1][0]]
         elif mapping == RELU:
             value, = values[op.operands[0]]
             values[op.results[0]] = b.op("virtual_vpu_unary", [value], [BF16], [BF16], 'kind = "relu"')
@@ -295,7 +319,7 @@ def phase(tiles, adapter, dispatch, entry):
             row, _ = vpu_match(adapter.nodes[key])
             record = dict(family=row.name, source_sites=[site], source_operand_maps=vpu_operand_maps(row, adapter.nodes[key]))
         else:
-            name = "qlinear" if mapping in PRODUCTS.values() else {PACK: "quantize_act", RELU: "relu"}[mapping]
+            name = "qlinear" if mapping in PRODUCTS.values() else {PACK: "quantize_act", RELU: "relu", GELU: "gelu_tanh"}[mapping]
             record = dict(family=name, source_sites=[site])
         if mapping == PACK:
             record["reference_sites"] = [adapter.quantizer_reference_sites[site]]
@@ -317,6 +341,11 @@ def phase(tiles, adapter, dispatch, entry):
                                          "VMUL_BF16", "VADD_BF16")}
         products["VFP8PACK"] = sum(row["family"] == "quantize_act" for row in records)
         products["VRELU"] = sum(row["family"] == "relu" for row in records)
+        activations = sum(row["family"] == "gelu_tanh" for row in records)
+        if activations:
+            products["VTANH"] = activations
+            products["VMUL_BF16"] += 6 * activations
+            products["VADD_BF16"] += 2 * activations
         image, _, _ = compile_virtual(source, selection.design, selection.geometry, selection.binaries, work,
                                       mapping=selection.mapping, products=products)
         return image, ports, True, None, work

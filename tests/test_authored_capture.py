@@ -460,3 +460,34 @@ def test_staged_reduction_boundaries(family, limit, extra, dtype):
     sites = _staged_source_sites(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     matches = [m[0].name for op in module.walk() if (m := staged_match(op, precision, literals, sites))]
     assert matches == ([family] if extra == 0 and dtype == torch.bfloat16 else [])
+
+
+def test_gelu_tile_requires_the_exact_standalone_arithmetic(rtl):
+    import numpy as np
+    from hashlib import sha256
+    from atlas_mlir_native.connected import GELU, _contract
+    from atlas_mlir_native.mixed_authored import vpu_match
+    from atlas_mlir_native.reference_eval.placed_device import evaluate_sequence
+
+    inputs = (torch.ones((32, 32), dtype=torch.bfloat16),)
+    result = convert(torch.nn.GELU(approximate="tanh"), inputs, decompositions=decompositions("chip_bf16"))
+    result.module.verify()
+    op, = (op for op in result.module.walk() if vpu_match(op))
+    row, chain = vpu_match(op)
+    assert row.name == "gelu_tanh" and len(chain) == 3
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    adapter = SimpleNamespace(reductions={}, image_selection=SimpleNamespace(design=design))
+    design.software["tile_operations"].pop(GELU, None)
+    assert _contract(adapter, op) is None
+    words = evaluate_sequence(rtl, row, [np.arange(65536, dtype=np.uint16)], guarded=False)
+    digest = sha256(words.astype("<u2").tobytes()).hexdigest()
+    engine = {"algorithm": "bf16_lookup", "sha256": digest}
+    design.numerics["tile_functions"][row.name] = engine
+    binding = {"function": row.name, "tile": [32, 32], "instructions": ["VMUL_BF16", "VADD_BF16", "VTANH"]}
+    design.software["tile_operations"][GELU] = binding
+    assert _contract(adapter, op) == (GELU, None)
+    engine["sha256"] = "0" * 64
+    assert _contract(adapter, op) is None
+    engine["sha256"] = digest
+    binding["instructions"].remove("VTANH")
+    assert _contract(adapter, op) is None

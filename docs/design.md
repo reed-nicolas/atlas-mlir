@@ -143,3 +143,7 @@ The authored DDR path also accepts an authorized last-axis RMSNorm or softmax fo
 A standalone row that exceeds the tile windows can use the same counted loop. It tries one image first, then smaller groups if the image fails admission. It keeps the existing window schedule available. A selected chain always requires one admitted launch.
 
 Other linear shapes, dynamic quantizers, on-chip placement, and forwarded views keep their existing routes. An intervening host scan separates two dispatches. A raw reduction chain uses the existing native tile compiler and carries the unchanged weight or rounded partial retention requests. The standalone raw compiler rejects mixed mappings, which require the authenticated authored parameter binding.
+
+## Packed projections with GELU
+
+The Merlin example `examples/designs/atlas/experiments/gelu_chain.py` exports a separate design with a BF16 GELU between a scaled, biased MXU1 tile and a static quantizer. The ordinary design keeps its existing replay identity. On the example design, the authored binding requires the standalone tanh approximation, its full BF16 table digest, and a 32 by 32 tile. Merlin selects the adjacent chain and retains the code and exponent edges of each quantizer. Atlas runs the same VPU steps as the standalone operation and restores the row layout before the second pack. Wider intermediate tensors and other activation contracts retain the existing routes.
