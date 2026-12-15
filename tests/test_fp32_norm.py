@@ -115,7 +115,7 @@ def _open_import(tmp_path):
     assert set(rows) == {"mean", "rsqrt"}
     assert not _fp32_norm_sites(saved, covered=set(rows))
     names = set(rows) | {v["operand"] for v in rows.values()} | {x for v in binaries.values() for x in v["operands"]}
-    imported = _convert_exported_program(saved, args, conv_lowering=None, decompositions=decompositions(),
+    imported = _convert_exported_program(saved, args, conv_lowering=None, decompositions=decompositions(norm_sites=rows),
                                          source_results=tuple((name, 0) for name in sorted(names)))
     path = tmp_path / "source.mlir"
     path.write_text(imported.mlir_text)
@@ -137,24 +137,30 @@ def _open_import(tmp_path):
 
 
 def test_fp32_norm_capture_and_placement(tmp_path):
+    from xdsl.utils.exceptions import VerifyException
+
     sites, path, text, adapter = _open_import(tmp_path)
 
     def placed():
         return {match[0].name for match in adapter().fp32_binaries.values() if match[0].fp32_row}
 
     assert placed() == {"fp32_mean", "fp32_rsqrt"}
-    for before, after in (("prov.mean_axes = array<i64: 2>", "prov.mean_axes = array<i64: 1>"),
-                          ("pytorch_2_10_default_x86_fp32", "other_order")):
+    for before, after in (("axis = 2 : i64", "axis = 1 : i64"),
+                          ("torch-default-x86-f32-inner-mean-v1", "other_order")):
         assert before in text
         path.write_text(text.replace(before, after))
-        assert placed() == {"fp32_rsqrt"}
+        with pytest.raises(VerifyException, match="invalid bound FP32 mean contract"):
+            placed()
     path.write_text(text)
+    order = sites["mean"].pop("order")
+    assert placed() == {"fp32_rsqrt"}
+    sites["mean"]["order"] = order
     sites["mean"]["operand"] = "add"
     assert placed() == {"fp32_rsqrt"}
     sites["mean"]["operand"] = "pow_1"
     sites["rsqrt"]["operand"] = "mean"
     assert placed() == {"fp32_mean"}
-    path.write_text(text.replace("arith.divf", "arith.mulf"))
+    sites["mean"]["operand"] = "add"
     assert not placed()
 
 
@@ -222,8 +228,8 @@ def test_open_chain_and_extra_readers(tmp_path, monkeypatch):
     assert placed.returns == ["arg0", *(c["writes"][0] for c in calls)]
     assert calls[-1]["reads"] == ["arg0", calls[-2]["writes"][0]]
     mean = placed.nodes[calls[1]["key"]]
-    partial = next(m for m in placed._fp32_cast_cover[mean] if m.name == "linalg.generic")
-    extra = ReturnOp(partial.results[0])
+    destination, = placed._fp32_cast_cover[mean]
+    extra = ReturnOp(destination.results[0])
     placed._place()
     assert {m[0].name for m in placed.fp32_binaries.values()} == {
         "fp32_square", "fp32_add", "fp32_rsqrt", "fp32_mul"}
@@ -232,3 +238,67 @@ def test_open_chain_and_extra_readers(tmp_path, monkeypatch):
     monkeypatch.setattr(automatic, "apply_patterns",
                         lambda block, design, regions, fusion, **kw: select(block, design, regions, {}, **kw))
     assert not adapter().fp32_binaries
+
+
+def test_mean_at_selection(tmp_path, monkeypatch):
+    from merlin.compiler.frontend.ir import print_generic
+    from merlin.compiler.placement import automatic
+    from atlas_mlir_native.authored_capture import _host_orders
+    from atlas_mlir_native.reference_eval.source_io import DEFAULT_X86_F32_MEAN
+
+    select = automatic.apply_patterns
+    seen = []
+
+    def inspect(block, design, regions, fusion, **kwargs):
+        region, = (r for r in regions if r["mapping"] == "fp32_mean")
+        members = [list(block.ops)[i] for i in region["ops"]]
+        assert [op.name for op in members] == ["tensor.empty", "atlas.mean"]
+        empty, mean = members
+        assert mean.operands[1].owner is empty
+        assert str(mean.operands[0].type) == "tensor<1x50x720xf32>"
+        assert str(mean.results[0].type) == "tensor<1x50x1xf32>"
+        assert mean.attributes["order"].data == DEFAULT_X86_F32_MEAN
+        assert mean.attributes["axis"].value.data == 2
+        assert _host_orders(block.parent_op()) == {"mean": DEFAULT_X86_F32_MEAN}
+        text = print_generic(block.parent_op())
+        assert all(op not in text for op in ("scf.for", "arith.divf", "tensor.expand_shape"))
+        (tmp_path / "selection.mlir").write_text(text)
+        seen.append(mean)
+        return select(block, design, regions, fusion, **kwargs)
+
+    monkeypatch.setattr(automatic, "apply_patterns", inspect)
+    sites, _, _, adapter = _open_import(tmp_path)
+    placed = adapter()
+    mean, = seen
+    assert sites["mean"]["order"] == DEFAULT_X86_F32_MEAN
+    assert placed.fp32_binaries[mean][0].name == "fp32_mean"
+
+
+def test_host_mean_after_decline(tmp_path, monkeypatch):
+    from merlin.compiler.placement import automatic
+    from m2m.ir.text import parse_module
+    from atlas_mlir_native.authored_capture import _host_orders
+    from atlas_mlir_native.authored_host import _outline_host
+    from atlas_mlir_native.reference_eval.source_io import DEFAULT_X86_F32_MEAN
+
+    _, _, _, adapter = _open_import(tmp_path)
+    select = automatic.apply_patterns
+    monkeypatch.setattr(automatic, "apply_patterns",
+                        lambda block, design, regions, fusion, **kw: select(block, design, regions, {}, **kw))
+    host = adapter()
+    mean, = (op for op in host.block.ops if op.name == "atlas.mean")
+    text = _outline_host([mean.input], [mean.result], [mean.dest.owner, mean])
+    assert "atlas.mean" not in text and "scf.for" in text and "arith.divf" in text
+    assert _host_orders(parse_module(text)) == {"mean": DEFAULT_X86_F32_MEAN}
+    (tmp_path / "host.mlir").write_text(text)
+    with pytest.raises(ValueError, match="unrecognized captured order"):
+        _host_orders(parse_module(text.replace("arith.divf", "arith.mulf")))
+
+
+def test_mean_requires_qualified_profile(monkeypatch):
+    from m2m.ir import cpu_reduction
+    from atlas_mlir_native.authored_capture import _fp32_norm_sites
+
+    saved = torch.export.export(Open(), (torch.ones(1, 50, 720),))
+    monkeypatch.setattr(cpu_reduction, "has_default_x86_sum_profile", lambda _: False)
+    assert set(_fp32_norm_sites(saved)) == {"rsqrt"}

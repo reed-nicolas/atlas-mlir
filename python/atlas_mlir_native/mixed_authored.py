@@ -24,7 +24,7 @@ from .families import (
     source_family, standalone_operand_maps, vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
-from .source_ops import Atlas, QKMatmulOp
+from .source_ops import Atlas, MeanOp, QKMatmulOp
 
 
 def _literals(op):
@@ -215,40 +215,26 @@ def _static_slice(op, operand, axis, start, size, step):
 
 
 def _fp32_norm_match(members, binding, producers):
-    from .authored_capture import DEFAULT_X86_F32_MEAN, _external_tensors, _matches_mean, _qualified_body
-
-    root = members[-1]
+    if len(members) != 2 or not isinstance(members[0], EmptyOp):
+        return None
+    empty, root = members
     row = source_family(_at(root, "prov.aten"), binding["family"])
     source = producers.get((binding["operand"], 0))
     if (row is None or not row.fp32_row or source is None or not isinstance(source.type, TensorType)
             or source.type.element_type != f32 or list(source.type.get_shape()) != binding["shape"]
             or len(root.results) != 1 or root.results[0] is not producers.get((_site(root), 0))
-            or _external_tensors(members) != (source,)
-            or any(_at(m, "prov.aten") != row.source for m in members)):
+            or tuple(root.operands) != (source, empty.results[0]) or _at(empty, "prov.aten") != row.source):
         return None
     shape = source.type.get_shape()
-    args = ()
     if row.fp32_row == "inner_mean":
-        axes = root.attributes.get("prov.mean_axes")
-        if (not hasattr(axes, "get_values") or _at(root, "prov.mean_order") != "pytorch_2_10_default_x86_fp32"):
+        if not isinstance(root, MeanOp) or binding.get("order") != root.order.data:
             return None
-        args = (axes.get_values(), True)
-    result = fp32_row_shape(row, shape, args)
-    if result is None or root.results[0].type != TensorType(f32, result):
+    elif (not isinstance(root, GenericOp) or root.library_call is not None
+          or fp32_row_shape(row, shape, ()) != shape or root.results[0].type != source.type
+          or not _stage(root, ("math.rsqrt", "linalg.yield"), root.attributes["prov.original_sites"],
+                        shape, (tuple(range(len(shape))),))
+          or not _unary_body(root) or root.body.block.first_op.fastmath != FastMathFlagsAttr("none")):
         return None
-    if row.fp32_row == "inner_mean":
-        sums = [m for m in members if isinstance(m, GenericOp) and not m.inputs]
-        if (len(sums) != 1 or len(sums[0].results) != 1
-                or _qualified_body(sums[0], sums[0].results[0].type, True) != DEFAULT_X86_F32_MEAN
-                or not _matches_mean(members, sums[0], DEFAULT_X86_F32_MEAN, root.results[0].type)):
-            return None
-    else:
-        if (len(members) != 2 or not isinstance(root, GenericOp) or root.library_call is not None
-                or not _stage(root, ("math.rsqrt", "linalg.yield"), root.attributes["prov.original_sites"],
-                              shape, (tuple(range(len(shape))),))
-                or root.outputs[0].owner is not members[0] or not _unary_body(root)
-                or root.body.block.first_op.fastmath != FastMathFlagsAttr("none")):
-            return None
     return (row, ()), (source,)
 
 
@@ -995,7 +981,7 @@ class AuthoredSource(TypedSource):
 
         ops = list(block.ops)
         indices = {op: i for i, op in enumerate(ops)}
-        regions, proved = [], {}
+        regions, candidates = [], {}
         self._fp32_forms = set()
         windows = {}
         for op in ops:
@@ -1008,10 +994,9 @@ class AuthoredSource(TypedSource):
                 continue
             match, inputs = candidate
             root = members[-1]
-            if self._allows_fp32(match, root, inputs=inputs):
-                proved[root] = root, match, inputs, None
-                regions.append(dict(ops=[indices[m] for m in members], mapping=match[0].name,
-                                    parameters={"window": match[0].fp32_row}))
+            candidates[root] = root, match, inputs, None
+            regions.append(dict(ops=[indices[m] for m in members], mapping=match[0].name,
+                                parameters={"window": match[0].fp32_row}))
         for op in ops:
             match = _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)
             if match is None:
@@ -1035,17 +1020,19 @@ class AuthoredSource(TypedSource):
                 root = op
             else:
                 continue
-            proved[root] = op, match, inputs, literal
+            candidates[root] = op, match, inputs, literal
             regions.append(dict(ops=sorted(indices[m] for m in (*members, root)),
                                 mapping=row.name, parameters={"window": form}))
-        if not regions:
+        if not regions or self.image_selection is None:
             return
         plan = json.loads((data_root() / "global-opt/plan.json").read_text())
         fusion = plan["placement"]["automatic"].get("fusion", {})
         _, placement = apply_patterns(block, self.image_selection.design, regions, fusion, skip_shared=True)
         for _, region, _ in placement.regions:
             *members, root = (ops[i] for i in region["ops"])
-            op, match, inputs, literal = proved[root]
+            op, match, inputs, literal = candidates[root]
+            if match[0].fp32_row and not self._allows_fp32(match, root, inputs=inputs):
+                continue
             self.fp32_binaries[root] = match
             self._fp32_cast_cover[root] = tuple(members)
             self._fp32_cast_inputs[root] = inputs
@@ -1343,6 +1330,8 @@ class AuthoredSource(TypedSource):
             return vpu_implementation(QK_SCALE)
         if op in self.fp32_binaries:
             return vpu_implementation(self.fp32_binaries[op][0])
+        if isinstance(op, MeanOp):
+            return None
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def target(self, op, implementation):

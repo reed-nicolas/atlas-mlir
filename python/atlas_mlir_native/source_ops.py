@@ -4,9 +4,9 @@ Codes use signless i8 MLIR storage with code_dtype=uint8. Exponents use i32
 storage with exponent_dtype=int32; they are data, not integer scale attributes.
 """
 from xdsl.dialects.builtin import (BFloat16Type, Float16Type, Float32Type, Float64Type,
-                                   IntegerType, StringAttr, TensorType)
+                                   IntegerAttr, IntegerType, StringAttr, TensorType, f32, i64)
 from xdsl.ir import Dialect
-from xdsl.irdl import (IRDLOperation, irdl_op_definition, operand_def,
+from xdsl.irdl import (IRDLOperation, attr_def, irdl_op_definition, operand_def,
                        opt_operand_def, result_def, traits_def)
 from xdsl.traits import Pure
 from xdsl.utils.exceptions import VerifyException
@@ -118,4 +118,27 @@ class PVMatmulOp(IRDLOperation):
     verify_ = _verify_contraction
 
 
-Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp], [])
+@irdl_op_definition
+class MeanOp(IRDLOperation):
+    name = "atlas.mean"
+    input = operand_def(TensorType)
+    dest = operand_def(TensorType)
+    result = result_def(TensorType)
+    axis = attr_def(IntegerAttr)
+    order = attr_def(StringAttr)
+    traits = traits_def(Pure())
+
+    def verify_(self):
+        from .families import FP32_MEAN, fp32_row_shape
+        from .reference_eval.source_io import DEFAULT_X86_F32_MEAN
+
+        shape = self.input.type.get_shape()
+        axis = len(shape) - 1
+        output = fp32_row_shape(FP32_MEAN, shape, ([axis], True))
+        if (self.order.data != DEFAULT_X86_F32_MEAN or self.axis != IntegerAttr(axis, i64)
+                or output is None or self.input.type != TensorType(f32, shape)
+                or self.result.type != TensorType(f32, output) or self.dest.type != self.result.type):
+            raise VerifyException("invalid bound FP32 mean contract")
+
+
+Atlas = Dialect("atlas", [MeanOp, QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp], [])

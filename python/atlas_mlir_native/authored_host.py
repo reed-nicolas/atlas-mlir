@@ -14,7 +14,10 @@ from xdsl.dialects.builtin import FloatAttr, f32
 from xdsl.dialects.math import Exp2Op, PowFOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp
 from xdsl.dialects.memref import CopyOp, MemRef
+from xdsl.dialects.tensor import EmptyOp
 from xdsl.rewriter import Rewriter
+
+from .source_ops import Atlas, MeanOp
 
 
 def static_host_ir(ir):
@@ -44,11 +47,33 @@ def static_host_ir(ir):
     return path, temporary_bytes
 
 
+def _outline_host(reads, writes, operations):
+    text = outline_host(reads, writes, operations)
+    if not any(isinstance(op, MeanOp) for op in operations):
+        return text
+    from .authored_capture import _mean_body
+
+    module = parse_module(text, dialects=(Atlas,))
+    for mean in [op for op in module.walk() if isinstance(op, MeanOp)]:
+        mean.verify()
+        dest = mean.dest.owner
+        width = mean.input.type.get_shape()[-1]
+        body, result = _mean_body(mean.input, (mean.axis.value.data,), width, mean.result.type, mean.order.data)
+        for op in body:
+            for key in ("prov.aten", "prov.original_sites"):
+                op.attributes[key] = mean.attributes[key]
+        Rewriter.replace_op(mean, body, [result])
+        if isinstance(dest, EmptyOp) and not dest.results[0].uses:
+            Rewriter.erase_op(dest)
+    module.verify()
+    return module_to_text(module)
+
+
 def compile_region(directory, entry, reads, writes, operations, profile):
     """Use Merlin to outline, lower, and assemble one Atlas host region."""
     directory.mkdir(parents=True)
     source = directory / "source.mlir"
-    text = outline_host(reads, writes, operations)
+    text = _outline_host(reads, writes, operations)
     params = signature(text)
     source.write_text(text)
     profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))

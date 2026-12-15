@@ -43,7 +43,7 @@ from .reference_eval.source_io import (
     AVX512_BF16_MATVEC, CAPTURED_BF16_LAYER_NORM, CAPTURED_F32_MATMUL, CAPTURED_F32_MEAN,
     DEFAULT_X86_F32_MEAN, DEFAULT_X86_F32_SOFTMAX, LAYER_NORM_TARGETS, MEAN_TARGETS, SOFTMAX_TARGETS,
 )
-from .source_ops import Atlas
+from .source_ops import Atlas, MeanOp
 
 
 _CPU_REDUCTION_SHA256 = frozenset({
@@ -101,11 +101,18 @@ def _matches_mean(ops, reduction, order, result_type):
     if count == 0:
         return False
     args = Block(arg_types=[source.type]).args
+    expected, result = _mean_body(args[0], dims, count, result_type, order)
+    return (result is not None and result.type == result_type
+            and _matches_computation(ops, expected, (source,), args))
+
+
+def _mean_body(source, dims, count, result_type, order):
+    shape = source.type.get_shape()
     if order:
         reduced_shape = shape[:-1]
-        prefix, total = _elementwise([], TensorType(f32, reduced_shape), default_x86_inner_sum(args[0], shape))
+        prefix, total = _elementwise([], TensorType(f32, reduced_shape), default_x86_inner_sum(source, shape))
     else:
-        prefix, total, reduced_shape = _reduce(args[0], shape, dims, 0.0, AddfOp, f32)
+        prefix, total, reduced_shape = _reduce(source, shape, dims, 0.0, AddfOp, f32)
     reduced_type = TensorType(f32, reduced_shape)
     divisor_ops, divisor = _splat_scalar(float(count), reduced_type)
     divide_ops, result = _elementwise([total, divisor], reduced_type, _bin_build(DivfOp))
@@ -114,8 +121,7 @@ def _matches_mean(ops, reduction, order, result_type):
     kept_shape = tuple(1 if i in dims else dim for i, dim in enumerate(shape))
     if out_shape == kept_shape:
         result = _keepdim_reshape(expected, result, tuple(reduced_shape), out_shape, f32)
-    return (result is not None and result.type == result_type
-            and _matches_computation(ops, expected, (source,), args))
+    return expected, result
 
 
 def _matches_matmul(ops, result_type):
@@ -210,6 +216,14 @@ def _host_orders(module, norms=None):
 
     orders = {}
     for (target, site), ops in by_site.items():
+        if isinstance(ops[-1], MeanOp):
+            mean = ops[-1]
+            mean.verify()
+            if (len(ops) != 2 or mean.dest.owner is not ops[0] or ops[0].name != "tensor.empty"
+                    or target != "aten.mean.dim" or digest(Path(cpu_reduction.__file__)) not in _CPU_REDUCTION_SHA256):
+                raise ValueError("unrecognized bound mean")
+            orders[site] = mean.order.data
+            continue
         if target in SOFTMAX_TARGETS:
             if _matches_default_softmax(ops):
                 orders[site] = DEFAULT_X86_F32_SOFTMAX
@@ -485,7 +499,11 @@ def _fp32_norm_sites(saved, *, covered=()):
         if (all(isinstance(t, Tensor) and t.dtype == float32 and t.device.type == "cpu"
                 and t.layout == strided and t.is_contiguous() for t in (x, y))
                 and fp32_row_shape(row, tuple(x.shape), node.args[1:]) == tuple(y.shape)):
+            if row.fp32_row == "inner_mean" and not cpu_reduction.has_default_x86_sum_profile(x):
+                continue
             sites[node.name] = dict(family=row.name, operand=node.args[0].name, shape=list(x.shape))
+            if row.fp32_row == "inner_mean":
+                sites[node.name]["order"] = DEFAULT_X86_F32_MEAN
     return sites
 
 
@@ -1000,10 +1018,10 @@ def capture_authored(source, output):
         source_results = sorted(set(source_results) | {
             (name, 0) for site, entry in scales.items() for name in (site, entry["table"])})
     covered = {site for item in candidates.values() for site in item["cover"]}
-    if rows := _fp32_norm_sites(saved, covered=covered):
-        receipt["atlas"]["fp32_norm_sites"] = rows
+    if norm_sites := _fp32_norm_sites(saved, covered=covered):
+        receipt["atlas"]["fp32_norm_sites"] = norm_sites
         source_results = sorted(set(source_results) | {
-            (name, 0) for site, entry in rows.items() for name in (site, entry["operand"]) if name not in native_sites})
+            (name, 0) for site, entry in norm_sites.items() for name in (site, entry["operand"]) if name not in native_sites})
     if binaries := _fp32_binary_sites(saved, covered=covered):
         receipt["atlas"]["fp32_binary_sites"] = binaries
         source_results = sorted(set(source_results) | {
@@ -1038,7 +1056,7 @@ def capture_authored(source, output):
         stage = work / "published"
         stage.mkdir()
         bundle = capture(workload, format="as_authored", out=stage / "bundle",
-                         decompositions=decompositions(receipt["atlas"].get("reduction_precision")),
+                         decompositions=decompositions(receipt["atlas"].get("reduction_precision"), norm_sites=norm_sites),
                          dialects=(Atlas,))
         model = bundle / "programs" / "forward" / "model.mlir"
         norms = _norm_literals(saved) | candidates

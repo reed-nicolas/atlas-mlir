@@ -3,9 +3,10 @@ import json
 from functools import partial
 
 from m2m.ir.decompositions import DecompResult, decompose_softmax, decompose_pow_tensor_scalar
-from xdsl.dialects.builtin import StringAttr, TensorType, bf16
+from xdsl.dialects.builtin import IntegerAttr, StringAttr, TensorType, bf16, i64
+from xdsl.dialects.tensor import EmptyOp
 
-from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
+from .source_ops import MeanOp, PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeActOp
 from .reference_eval.source_io import SOFTMAX_TARGETS
 
 
@@ -56,10 +57,35 @@ def _softmax(precision, operands, meta, name):
     return built
 
 
-def decompositions(precision=None):
+def _mean(sites, operands, meta, name):
+    from m2m.ir.cpu_reduction import has_default_x86_sum_profile
+    from m2m.ir.decompositions import decompose_mean_dim
+    from .families import FP32_MEAN, fp32_row_shape
+
+    original = meta.get("_original_sites", ())
+    if len(original) != 1 or original[0] not in sites:
+        return decompose_mean_dim(operands, meta, name)
+    binding = sites[original[0]]
+    source, = operands
+    result, = meta["_fx_result_types"]
+    shape = source.type.get_shape()
+    args = meta["_fx_args"]
+    if (list(shape) != binding["shape"] or meta["_fx_kwargs"]
+            or fp32_row_shape(FP32_MEAN, shape, args[1:]) != result.get_shape()
+            or not has_default_x86_sum_profile(args[0].meta["val"])):
+        raise ValueError("imported mean differs from its bound source")
+    empty = EmptyOp([], result)
+    mean = MeanOp.create(operands=[source, empty.results[0]], result_types=[result],
+                         attributes={"axis": IntegerAttr(len(shape) - 1, i64), "order": StringAttr(binding["order"])})
+    return DecompResult(ops=[empty, mean], result=mean.result, region_ids=[], pattern_hint="reduce_mean")
+
+
+def decompositions(precision=None, *, norm_sites=None):
     native_ops = (QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp)
     rows = {cls.name + ".default": partial(_lower, cls) for cls in native_ops}
     rows["aten.pow.Tensor_Scalar"] = _lower_pow
+    if means := {k: v for k, v in (norm_sites or {}).items() if v["family"] == "fp32_mean"}:
+        rows["aten.mean.dim"] = partial(_mean, means)
     if precision == "chip_bf16":
         rows.update({source: partial(_softmax, precision)
                      for source in SOFTMAX_TARGETS})

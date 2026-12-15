@@ -75,9 +75,12 @@ NaNs to BF16 `0x7fc0`. A counted launch handles three tiles for the square or si
 product and five for the feature product. A normalized BF16 significand times an
 FP32 significand fits in 32 bits before alignment to the common rounding step.
 
-An open FP32 mean binds before decomposition. The complete captured x86 inner sum,
-division by the width, and keepdim reshape must match before Merlin can place
-that site. Existing closed BF16 reductions have priority. The FP32 image takes
+Closed BF16 reductions have priority. For an open FP32 mean, capture binds
+the qualified CPU order and last axis on a typed `atlas.mean` whose result
+keeps that axis at size one. Merlin selects this operation with its private
+output tensor before loop lowering. Atlas proves the selected image before
+committing placement. If placement or proof fails, host outlining expands the
+mean into the ordered sum, division by width, and reshape. The FP32 image takes
 contiguous final axes of 520 through 1,016 words in multiples of eight. It
 accumulates the suffix and the first sixteen 32-word blocks independently,
 combines suffix first, adds remaining eight-word vectors to the first chain,
