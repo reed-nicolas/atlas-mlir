@@ -535,6 +535,9 @@ class AuthoredSource(TypedSource):
         self.qk_scale_sites = receipt["atlas"].get("qk_scale_sites", {})
         self.gathers = {}
         self.gather_sites = receipt["atlas"].get("static_gathers", {})
+        self.live_gather_sites = receipt["atlas"].get("live_gathers", {})
+        if self.gather_sites.keys() & self.live_gather_sites.keys():
+            raise ValueError("a gather cannot have both static and live indices")
         self.staged = {}
         self.reductions = {}
         self.reduction_members = set()
@@ -567,6 +570,16 @@ class AuthoredSource(TypedSource):
         self.source_results = {}
         self.views = views
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
+        for site, claim in self.live_gather_sites.items():
+            for name in (claim["source"], *claim["indices"]):
+                value = self.source_results.get((name, 0))
+                if isinstance(value, BlockArgument):
+                    arg = arguments[value.index]
+                    attrs = self.block.parent_op().arg_attrs.data[value.index].data
+                    if (arg.name != name or attrs["prov.arg_name"].data != name
+                            or attrs["prov.arg_kind"].data != arg.kind
+                            or getattr(attrs.get("prov.arg_target"), "data", None) != arg.target):
+                        raise ValueError(f"live gather operand binding changed at {site}")
         self.folded_constants = receipt["atlas"].get("folded_constants", {})
         if self.folded_constants:
             self._check_constant_bindings(arguments)
@@ -879,11 +892,12 @@ class AuthoredSource(TypedSource):
         self._bind_fp32_casts(block)
         self._bind_integral_exp2(block)
         self._bind_reductions()
-        return self._bind_half_rotations(block)
+        return self._bind_windows(block)
 
-    def _bind_half_rotations(self, block):
+    def _bind_windows(self, block):
         from merlin.compiler.placement.automatic import apply_patterns
         from merlin.compiler.placement.pattern import match_pattern
+        from .live_gather_device import live_gather_phase
 
         from atlas_mlir.toolchain import data_root
 
@@ -898,13 +912,42 @@ class AuthoredSource(TypedSource):
             proved[op] = layout, inputs
             regions.append(dict(ops=sorted(indices[item] for item in group.values()),
                                 mapping=layout[0].source, parameters={"window": layout[1]}))
+        gathers = {}
+        for site, claim in self.live_gather_sites.items():
+            result = self.source_results.get((site, 0))
+            if result is None or result.owner not in indices:
+                continue
+            op = result.owner
+            if _site(op) != site:
+                continue
+            match = match_gather(op, claim, self.source_results, self.constants, live=True)
+            if match is None or not self.image_selection.allows(live_gather_phase, match[2], "proof", operation=op):
+                continue
+            row = source_family(claim["target"], "live_gather")
+            regions.append(dict(ops=[indices[match[1]], indices[op]], mapping=row.name,
+                                parameters={row.transport: claim}))
+            gathers[op] = match
+        self.cover_search = None
         if not regions:
             return super().bind_source(block)
         plan = json.loads((data_root() / "global-opt/plan.json").read_text())
         fusion = plan["placement"]["automatic"].get("fusion", {})
         indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion, skip_shared=True)
-        for _, region, _ in placement.regions:
+        self.cover_search = placement.search
+        selected = set(placement.search["selected"])
+        for unit, region, sites in placement.regions:
             op = ops[region["ops"][-1]]
+            if region["mapping"] == "live_gather":
+                operands, _, plan = gathers[op]
+                rows = [row for row in placement.search["alternatives"]
+                        if row["id"] in selected and row["unit"] == unit and row["sites"] == sites
+                        and row["ops"] == region["ops"] and row["signature"]["mapping"] == region["mapping"]]
+                inputs = [f"arg:{v.index}" if isinstance(v, BlockArgument) else f"op:{indices[v.owner]}:{v.index}"
+                          for v in operands]
+                if len(rows) != 1 or rows[0]["inputs"] != inputs:
+                    raise ValueError(f"selected live gather inputs differ from the source at {_site(op)}")
+                self.gathers[op] = operands, region["mapping"], plan
+                continue
             layout, inputs = proved[op]
             self.layouts[op] = (layout, 1)
             self.layout_inputs[op] = inputs
@@ -1171,7 +1214,7 @@ class AuthoredSource(TypedSource):
         return selection is not None and selection.allows(_fp32_phase, match, op, "proof", operation=op, **layout)
 
     def covers(self, op):
-        if op in self.layouts:
+        if op in self.layouts or op in self.gathers:
             return ()
         if op in self.reductions:
             return self.staged[op][1][:-1]
@@ -1208,8 +1251,9 @@ class AuthoredSource(TypedSource):
         if (claim := self.gather_sites.get(_site(op))) is not None:
             match = match_gather(op, claim, self.source_results, self.constants)
             if match is not None and self.image_selection.allows(gather_phase, match[2], "proof", operation=op):
-                self.gathers[op] = match
-                return (match[1],)
+                operands, empty, plan = match
+                self.gathers[op] = operands, "static_gather", plan
+                return (empty,)
         site = _site(op)
         binding = self.dense_alias_sites.get(site)
         if (binding is not None and (_at(op, "prov.aten") == binding["target"]
@@ -1282,6 +1326,8 @@ class AuthoredSource(TypedSource):
                     inputs=self._fp32_cast_inputs.get(op), literal=self._fp32_literals.get(op))
 
     def implementation(self, op, decls):
+        if op in self.gathers:
+            return self.gathers[op][1]
         if op in self.dense_aliases:
             return dense_alias.IMPLEMENTATION
         if op in self.layouts:
