@@ -31,7 +31,7 @@ from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_expo
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
-from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit, host_poll_budget
+from .limits import functional_instruction_limit, host_poll_budget
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
 from .mixed_authored import _literals, vpu_match, vpu_operand_maps
@@ -508,7 +508,7 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     if imem_policy:
         provider["imem_residency"] = imem_policy
     bounds = [tiles.bounds.get(key) for key in tiles]
-    limit = min(DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit())
+    limit = functional_instruction_limit()
     if any(type(bound) is not int or not 0 < bound <= limit for bound in bounds):
         raise ValueError("placed image lacks a valid launch bound")
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",

@@ -617,3 +617,24 @@ int main(void) {
     subprocess.run(["cc", "-O2", "-I", runtime, source, runtime / "atlas_host.c", "-o", tmp_path / "wait"],
                    check=True)
     subprocess.run([tmp_path / "wait"], check=True, timeout=30)
+
+
+@pytest.mark.parametrize(("requested", "effective"), [(256_000_000, 128_000_000), (510_000, 510_000)])
+def test_authored_budget_is_capped_before_image_proof(monkeypatch, tmp_path, requested, effective):
+    from types import SimpleNamespace
+    from atlas_mlir_native import restoration_budget
+
+    def bound(*args, max_instructions):
+        assert max_instructions == effective
+        return dict(admitted=True, instruction_bound=effective - 1)
+
+    monkeypatch.setattr(restoration_budget, "instruction_bound", bound)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "{}")
+    for name in ("virtual.mlir", "machine.mlir"):
+        (tmp_path / name).touch()
+    with codegen_options(CodegenOptions(execution_instruction_limit=requested)):
+        assert limits.functional_instruction_limit() == effective
+        assert limits.functional_instruction_limit(SimpleNamespace(functional_instruction_limit=100)) == 100
+        with pytest.raises(ValueError, match="functional instruction budget"):
+            device_image.prove_instruction_budget(tmp_path, tmp_path)

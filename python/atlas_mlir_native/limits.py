@@ -13,7 +13,7 @@ def functional_instruction_limit(limits=None):
     """Resolve a software execution budget, independently of physical IMEM.
 
     Merlin owns the optional invocation setting; the target supplies the
-    default. A target API caller can further constrain an invocation. Every
+    default and ceiling. A target API caller can further constrain an invocation. Every
     accepted image still requires an independently proved finite dynamic bound
     and the unchanged RTL instruction-memory capacity check.
     """
@@ -24,7 +24,7 @@ def functional_instruction_limit(limits=None):
     value = getattr(limits, "functional_instruction_limit", selected)
     if type(value) is not int or value <= 0:
         raise ValueError("functional instruction limit must be a positive integer")
-    return min(value, selected)
+    return min(value, selected, DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT)
 
 
 def require_frozen_instruction_limit(path):
