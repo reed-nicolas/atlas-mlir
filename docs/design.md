@@ -85,6 +85,8 @@ Pointwise VPU images and staged row reductions also stream beyond the indexed ti
 
 On a launch tie, the DDR planner also proves a counted loop at the indexed count of at least two tiles or groups. It keeps a strictly smaller image only if the stream adds no DMA traffic, including repeated mask loads. The indexed plan determines linked window refusals and the packed or dense weight layout before publication substitutes smaller images. Chain qualification uses that same indexed layout.
 
+A linked BF16 pointwise fragment can reuse a half-tile feature vector on its last axis. The typed broadcast map must match the deployment. The fragment reads only the live half of an aligned input slot and duplicates it in private storage before the loop. Dense inputs and outputs still occupy whole tiles. Merlin can select consecutive last-axis multiply and add tiles in a single dispatch with an optional live product. The dense operand occupies whole tiles and the other operand has only singleton leading axes. Atlas assigns a disjoint DDR frame for every input and both writes, proves the generated fragments together, and copies back only the selected yields. A refused image or linked layout returns the choice to Merlin. Every join must satisfy both the selected launch budget and physical IMEM capacity.
+
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 
 ## Pipelines
@@ -144,7 +146,9 @@ The authored DDR path also accepts an authorized last-axis RMSNorm or softmax fo
 
 A standalone row that exceeds the tile windows can use the same counted loop. It tries one image first, then smaller groups if the image fails admission. It keeps the existing window schedule available. A selected chain always requires one admitted launch.
 
-Other linear shapes, dynamic quantizers, on-chip placement, and forwarded views keep their existing routes. An intervening host scan separates two dispatches. A raw reduction chain uses the existing native tile compiler and carries the unchanged weight or rounded partial retention requests. The standalone raw compiler rejects mixed mappings, which require the authenticated authored parameter binding.
+Only the BF16 broadcast multiply and add chain accepts forwarded views. Each view must be dense in its operand shape. Merlin checks the backing span and passes a pointer to the first element of the slice. Strided operands keep the standalone staging path.
+
+Other linear shapes, dynamic quantizers, and on-chip placement keep their existing routes. An intervening host scan separates two dispatches. A raw reduction chain uses the existing native tile compiler and carries the unchanged weight or rounded partial retention requests. The standalone raw compiler rejects mixed mappings, which require the authenticated authored parameter binding.
 
 ## Packed projections with GELU
 

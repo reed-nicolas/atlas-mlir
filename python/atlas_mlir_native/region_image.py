@@ -135,6 +135,7 @@ def _check_ports(program, key, implementation, claims, operands, results):
     from merlin.runtime.abi import Param
     from .families import vpu_family
     from .mixed_authored import vpu_operand_maps
+    from .vpu_image import TILE
 
     adapter = program.adapter
     op = getattr(adapter, 'nodes', {}).get(key)
@@ -148,8 +149,14 @@ def _check_ports(program, key, implementation, claims, operands, results):
     _check_count(implementation, row, operands, results)
     shape = op.results[0].type.get_shape()
     identity = (tuple(range(len(shape))),) * len(row.inputs)
-    if 'source_operand_maps' in claims or vpu_operand_maps(row, chain[0]) != identity:
-        raise Refused(f'{key} needs identity source operand maps without overrides')
+    maps = vpu_operand_maps(row, chain[0])
+    feature = None
+    if maps != identity or 'source_operand_maps' in claims:
+        if (not maps or maps == identity or row.cast or len(maps) != 2 or len(shape) < 2
+                or shape[-1] != TILE // 2 or any(axes[-1] != len(shape) - 1 for axes in maps)
+                or json.dumps(claims.get('source_operand_maps')) != json.dumps(maps)):
+            raise Refused(f'{key} needs identity or authenticated feature operand maps')
+        feature, = (i for i, axes in enumerate(maps) if axes != identity[i])
     for ports, values in ((operands, chain[0].inputs), (results, op.results)):
         if len(ports) != len(values):
             raise Refused(f'{key} port count differs from its typed source')
@@ -158,9 +165,12 @@ def _check_ports(program, key, implementation, claims, operands, results):
                 raise Refused(f'{key} slot {slot} differs from its typed source')
             if any(slot in program.manifest.get(views, {}) for views in ('affine_views', 'dense_views')):
                 raise Refused(f'{key} cannot bind forwarded view {slot}')
+            if not row.cast and str(value.type.element_type) != 'bf16':
+                raise Refused(f'{key} slot {slot} needs BF16 elements')
             size = Param(slot, str(value.type.element_type), value.type.get_shape()).nbytes
             if end - first != size:
                 raise Refused(f'{key} slot {slot} needs {size} logical bytes, got {end - first}')
+    return feature
 
 
 def _source(program, claims, operands, results, geometry):
@@ -172,7 +182,18 @@ def _source(program, claims, operands, results, geometry):
         raise Refused(f'call {call} operations {operations} have no lowering. '
                       'Only BF16 pointwise sequences and full-domain casts have region streams. '
                       'FP32 scalar rows need typed operand maps and status binding')
-    _check_ports(program, *operations[0], claims, operands, results)
+    feature = _check_ports(program, *operations[0], claims, operands, results)
+    if feature is not None:
+        from .families import vpu_family
+        from .native_support import TILE_BYTES
+        from .vpu_image import stream_program
+
+        first, end = results[0][1]
+        if (any(not 0 <= low < high <= 1 << 32 or low % TILE_BYTES for _, (low, high) in (*operands, *results))
+                or end % TILE_BYTES or operands[feature][1][1] - operands[feature][1][0] != TILE_BYTES // 2):
+            raise Refused('feature stream needs aligned whole output tiles and a half-tile feature')
+        return stream_program(vpu_family(operations[0][1]), (end - first) // TILE_BYTES,
+                              [low for _, (low, _) in operands], TILE_BYTES, first, feature=feature)
     return build([span for _, span in operands], [span for _, span in results], geometry)
 
 
@@ -277,12 +298,16 @@ def _members(fragments, deployment, program, geometry):
                           f'call {call}')
         if positions and call <= max(positions):
             raise Refused(f'fragment {index} lowers call {call}, out of the Merlin dispatch order')
+        if positions and any(r['target'] == 'host' for r in regions[max(positions) + 1:call]):
+            raise Refused(f'fragment {index} crosses a host call')
+        if positions and call != max(positions) + 1:
+            raise Refused(f'fragment {index} skips a device call')
         positions[call] = index
         operands = [(slot, _span(slot, span)) for slot, *span in record['operands']]
         results = [(slot, _span(slot, span)) for slot, *span in record['results']]
         source = _source(program, calls[call], operands, results, geometry)
         records.append(dict(operands=operands, results=dict(results), call=call, last=record['last'], source=source))
-    first, ports, inputs = min(positions), [], {}
+    ports, inputs = [], {}
     for index, record in enumerate(records):
         reads = []
         for slot, span in record['operands']:
@@ -292,8 +317,6 @@ def _members(fragments, deployment, program, geometry):
                 if span != records[producer]['results'][slot]:
                     raise Refused(f'fragment {index} reads {slot} at {span}, not where producer fragment '
                                   f'{producer} writes it')
-            elif writer is not None and writer > first:
-                raise Refused(f'call {record["call"]} reads {slot}, which call {writer} writes inside the region')
             elif writer is None and slot not in bound:
                 raise Refused(f'call {record["call"]} reads {slot}, which no call writes and the program does not bind')
             else:
@@ -307,9 +330,11 @@ def _members(fragments, deployment, program, geometry):
 
 def _plan(receipts, inputs, ports, window):
     """Region inputs and output windows as one buffer contract, read in the program's order."""
+    from .native_support import TILE_BYTES
     from .region_composition import DeviceBuffer, VirtualStage, _contract
 
-    buffers = [DeviceBuffer(f'input {slot}', first, end - first, 'region input') for slot, (first, end) in inputs.items()]
+    buffers = [DeviceBuffer(f'input {slot}', first, max(TILE_BYTES, end - first), 'region input')
+               for slot, (first, end) in inputs.items()]
     stages = []
     for index, receipt in enumerate(receipts):
         if len(receipt['output']) != 1:
@@ -337,16 +362,26 @@ def admit(image, fragments, *, deployment, program, parameters, window, cap, des
     produces are immutable region inputs. Region inputs and fragment outputs lie in
     the DRAM `window` (base, bytes).
     """
-    from .vpu_image import _tool_module
-
     if not fragments:
         raise Refused('a region needs a fragment')
     records, ports, inputs = _members(fragments, deployment, program, geometry)
+    return _admit(records, ports, inputs, parameters, window, cap, design, geometry, binaries,
+                  image=image, fragments=fragments)
+
+
+def _admit(records, ports, inputs, parameters, window, cap, design, geometry, binaries, *, image=None, fragments=None):
+    from .limits import functional_instruction_limit
+    from .soc import SOC
+    from .vpu_image import _tool_module
+
     receipts = []
     with tempfile.TemporaryDirectory(prefix='region-gate-') as scratch:
         compiled = [fragment(record['source'], Path(scratch) / str(index), last=record['last'], design=design,
                              geometry=geometry, binaries=binaries) for index, record in enumerate(records)]
-    for index, (piece, own) in enumerate(zip(fragments, compiled)):
+    if fragments is None:
+        fragments = compiled
+        image = b''.join(piece.image for piece in fragments)
+    for index, (piece, own) in enumerate(zip(fragments, compiled, strict=True)):
         if piece.image != own.image:
             raise Refused(f"fragment {index} is not the image of call {records[index]['call']} at its recorded slots")
         if piece.receipt != own.receipt:
@@ -374,9 +409,12 @@ def admit(image, fragments, *, deployment, program, parameters, window, cap, des
             raise Refused(f'fragment {index} does not complete the region')
     if image != b''.join(piece.image for piece in fragments):
         raise Refused('joined bytes differ from the proved fragments')
-    if len(image) > geometry.imem_bytes:
+    if len(image) > min(geometry.imem_bytes, SOC.memory_region("atlas_imem").capacity_bytes):
         raise Refused(f'region has {len(image) // 4} words, over instruction memory')
     bound = sum(receipt['instruction_bound'] for receipt in receipts)
+    if type(cap) is not int or cap <= 0:
+        raise Refused('region requires a positive instruction cap')
+    cap = min(cap, functional_instruction_limit())
     if bound + 2 > cap:
         raise Refused(f'region bound {bound + 2} exceeds {cap}')
     _plan(receipts, inputs, ports, window)
@@ -384,6 +422,8 @@ def admit(image, fragments, *, deployment, program, parameters, window, cap, des
     for index, receipt in enumerate(receipts):
         if (at := _overlap(receipt['stores'], protected)) is not None:
             raise Refused(f'fragment {index} may store to region input or parameter byte {at:#x}')
+        if (at := _uncovered(receipt['stores'], receipt['output'])) is not None:
+            raise Refused(f'fragment {index} may store outside its output at byte {at:#x}')
         for slot, span in records[index]['results'].items():
             if (at := _uncovered([span], receipt['written'])) is not None:
                 raise Refused(f'fragment {index} does not always write byte {at:#x} of its result {slot}')

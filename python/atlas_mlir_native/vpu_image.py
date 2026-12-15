@@ -493,8 +493,6 @@ def stream_source(row, tiles, geometry, slots=None):
 
     Each operand advances by one common tile stride and outputs are dense tiles.
     """
-    from .float_virtual import Builder
-
     if row.plan or not row.sequence:
         raise ValueError("VPU stream requires a BF16 pointwise sequence")
     if tiles < 1:
@@ -507,20 +505,39 @@ def stream_source(row, tiles, geometry, slots=None):
             or any(slot["address"] != firsts[n % count] + n // count * stride for n, slot in enumerate(inputs))
             or any(slot["address"] != outputs[0]["address"] + j * 2048 for j, slot in enumerate(outputs))):
         raise ValueError("VPU stream slots need one operand stride and dense output tiles")
+    return stream_program(row, tiles, firsts, stride, outputs[0]["address"]), (inputs, outputs)
+
+
+def stream_program(row, tiles, firsts, stride, output, *, feature=None):
+    """Stream dense tiles, optionally repeating one half-tile feature across every pair of rows."""
+    from .float_virtual import Builder
+
     base = min(firsts)
     lines = ['%start = "atlas.virtual_start"() : () -> ' + STATE]
     b = Builder(lines)
+    if feature is not None:
+        b.slot("feature")
+        b.save("feature", b.dma_load(b.constant(firsts[feature]), 1024))
+
+        def duplicate(index, _):
+            word = b.load("feature", index, 4)
+            b.store("feature", (index, 256), word, 4)
+            return []
+
+        b.loop("duplicate", 256, [], duplicate)
+
     def body(_, pointers):
-        env = {name: b.dma_load(b.binary("add", pointers[0], b.constant(first - base)), 2048)
-               for first, name in zip(firsts, row.inputs)}
+        env = {name: (b.restore("feature") if i == feature else
+                      b.dma_load(b.binary("add", pointers[0], b.constant(first - base)), 2048))
+               for i, (first, name) in enumerate(zip(firsts, row.inputs, strict=True))}
         for result, kind, operands in row.sequence:
             names = [b.splat(op) if isinstance(op, int) else env[op] for op in operands]
             env[result] = b.value(_pointwise(kind, names))
         b.dma_store(pointers[1], env[row.sequence[-1][0]], 2048)
         return [b.binary("add", pointers[0], b.constant(stride)), b.binary("add", pointers[1], b.constant(2048))]
-    b.loop("tiles", tiles, [b.constant(base), b.constant(outputs[0]["address"])], body)
+    b.loop("tiles", tiles, [b.constant(base), b.constant(output)], body)
     lines.append(f"return {b.state} : {STATE}")
-    return _output_bytes(_module(lines, base, outputs[0]["address"]), tiles), (inputs, outputs)
+    return _output_bytes(_module(lines, base, output), tiles)
 
 
 def _output_bytes(source, tiles):

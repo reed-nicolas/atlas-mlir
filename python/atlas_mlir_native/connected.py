@@ -1,6 +1,7 @@
 """Bind authored tile contracts and compile the chain selected by Merlin."""
 
 from functools import partial
+from math import prod
 
 import numpy as np
 from xdsl.dialects.builtin import StringAttr
@@ -12,6 +13,7 @@ from merlin.compiler.interface.tiles import ROW, reduction_op, reference_recipe,
 from merlin.compiler.pipeline import lower_prepared
 from merlin.contracts.numerics.tile_functions import readout_domain
 from merlin.oot.repository.forms import supports_region
+from merlin.runtime.view_map import dense_strides
 
 from atlas_mlir.toolchain import data_root
 
@@ -28,6 +30,9 @@ PRODUCTS = {32: LINEAR, 64: "mxu1_scaled_bias_wide"}
 SHAPE = (32, 32)
 FEATURE = "feature_mul"
 MUL = "vpu_mul"
+BROADCAST = {"mul": ("broadcast_mul", "VMUL_BF16", "bf16_broadcast_last_mul_rne"),
+             "add": ("broadcast_add", "VADD_BF16", "bf16_broadcast_last_add_truncate")}
+BROADCAST_OPS = tuple(item[0] for item in BROADCAST.values())
 
 
 def _contract(adapter, op):
@@ -57,8 +62,23 @@ def _contract(adapter, op):
         if (np.all((minimum <= sums) & (sums <= maximum))
                 and np.all((constants[op.bias].view(np.uint16) & 0x7fff) < limit)):
             return mapping, None
-    elif (match := vpu_match(op)) and match[0].name in ("relu", "mul", "gelu_tanh"):
+    elif (match := vpu_match(op)) and match[0].name in ("relu", "mul", "add", "gelu_tanh"):
         result = op.results[0].type
+        if match[0].name in BROADCAST:
+            from .vpu_image import TILE
+
+            mapping, instruction, engine = BROADCAST[match[0].name]
+            design = adapter.image_selection.design
+            shape = result.get_shape()
+            if (len(shape) >= 2 and shape[-1] == TILE // 2 and prod(shape) % TILE == 0
+                    and any(v.type.get_shape() == (1,) * (len(shape) - 1) + shape[-1:] for v in op.inputs)
+                    and op.outputs[0].has_one_use() and op.outputs[0].owner.name == "tensor.empty"
+                    and design.software["tile_operations"].get(mapping) == {
+                        "function": mapping, "instructions": [instruction]}
+                    and design.numerics["tile_functions"].get(mapping) == engine):
+                return mapping, None
+            if match[0].name == "add":
+                return None
         if match[0].name == "mul":
             shape = result.get_shape()
             if (len(shape) >= 2 and any(v.owner in adapter.reductions and v.type == result for v in op.inputs)
@@ -114,10 +134,21 @@ def schedule(adapter, commands, aliases, *, refused=None):
     contracts = {}
     for cmd in commands:
         key = cmd["key"]
-        if (cmd["target"] == "device" and not any(slot in aliases for slot in cmd["reads"])
-                and (binding := _contract(adapter, adapter.nodes[key]))):
+        if cmd["target"] != "device":
+            continue
+        views = aliases.keys() & cmd["reads"]
+        op = adapter.nodes[key]
+        if views and op.name != "linalg.generic":
+            continue
+        if any("shape" in aliases[slot] or
+               tuple(aliases[slot]["strides"]) != dense_strides(adapter.slots[slot].type.get_shape())
+               for slot in views):
+            continue
+        binding = _contract(adapter, op)
+        if binding and (not views or binding[0] in BROADCAST_OPS):
             contracts[key] = binding
-    if not any(mapping == FEATURE or mapping in PRODUCTS.values() for mapping, _ in contracts.values()):
+    if not any(mapping in (FEATURE, BROADCAST_OPS[0]) or mapping in PRODUCTS.values()
+               for mapping, _ in contracts.values()):
         return commands, {}
     policy = load_policy(data_root())
     values = {}
@@ -134,7 +165,7 @@ def schedule(adapter, commands, aliases, *, refused=None):
             erase = [ops[m] for m in members[:-1]]
         else:
             operands = op.operands
-            if mapping in (RELU, GELU, FEATURE, MUL):
+            if mapping in (RELU, GELU, FEATURE, MUL, *BROADCAST_OPS):
                 _, chain = vpu_match(original)
                 operands = ops[chain[0]].inputs
                 erase = [ops[m.outputs[0].owner] for m in chain] + [ops[m] for m in chain[:-1]]
@@ -162,8 +193,11 @@ def schedule(adapter, commands, aliases, *, refused=None):
         if not dispatches:
             return commands, {}
         selected, chains = prove_dispatches(adapter, contracts, dispatches)
+        order = [cmd["key"] for cmd in commands]
         for keys, dispatch in chains.items():
-            if phase(selection.candidates, adapter, dispatch, "proof", optional=True) is None:
+            start = order.index(keys[0])
+            if (tuple(order[start:start + len(keys)]) != keys
+                    or phase(selection.candidates, adapter, dispatch, "proof", optional=True) is None):
                 withdraw(lowered.dispatch_search, keys, refused)
                 break
         else:
@@ -349,7 +383,7 @@ def phase(tiles, adapter, dispatch, entry, *, optional=False):
         if ir.op_name(tile) == ROW:
             row = adapter.staged[adapter.nodes[key]][0]
             record = dict(family=row.name, source_sites=[site], reduction_interface=adapter.reductions[adapter.nodes[key]][1])
-        elif mapping in (FEATURE, MUL):
+        elif mapping in (FEATURE, MUL, *BROADCAST_OPS):
             row, _ = vpu_match(adapter.nodes[key])
             record = dict(family=row.name, source_sites=[site], source_operand_maps=vpu_operand_maps(row, adapter.nodes[key]))
         else:
@@ -358,6 +392,13 @@ def phase(tiles, adapter, dispatch, entry, *, optional=False):
         if mapping == PACK:
             record["reference_sites"] = [adapter.quantizer_reference_sites[site]]
         records.append(record)
+
+    if dispatch.attributes["mapping"].data in BROADCAST_OPS:
+        result = _broadcast_phase(tiles, adapter, dispatch, entry, optional)
+        if result is None:
+            return None
+        source, launches, dma = result
+        return source, launches, dict(members=records, unit=selection.unit, dma_bytes_per_invocation=dma)
 
     if records[0]["family"] in ("rms_norm", "softmax"):
         from .reduction_mapping import row_chain
@@ -392,8 +433,6 @@ def phase(tiles, adapter, dispatch, entry, *, optional=False):
     if optional and not tiles.admits(key, build):
         return None
     index, _, (inputs, outputs), _, _ = tiles.image(key, build)
-    writes = [f"  if (ctx->io.write(ctx->io.context, {p['address']}u, inputs[{i}], {p['bytes']}u)) return -2;"
-              for i, p in enumerate(inputs)]
     reads = []
     for i, result in enumerate(outputs):
         columns = result["bytes"] // 64
@@ -404,7 +443,15 @@ def phase(tiles, adapter, dispatch, entry, *, optional=False):
       for (size_t j = 0; j < 32; ++j)
         out[i * {columns} + c + j] = ctx->result[j / 16 * 512 + i * 16 + j % 16];
   }}""")
-    host = f"""
+    host = _chain_host(entry, index, inputs, outputs, reads)
+    return host, [index], dict(members=records, unit=selection.unit,
+                               dma_bytes_per_invocation=sum(p["bytes"] for p in inputs + outputs))
+
+
+def _chain_host(entry, index, inputs, outputs, reads):
+    writes = [f"  if (ctx->io.write(ctx->io.context, {p['address']}u, inputs[{i}], {p['bytes']}u)) return -2;"
+              for i, p in enumerate(inputs)]
+    return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
 {chr(10).join(writes)}
@@ -416,5 +463,48 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   return 0;
 }}
 """
-    return host, [index], dict(members=records, unit=selection.unit,
-                               dma_bytes_per_invocation=sum(p["bytes"] for p in inputs + outputs))
+
+
+def _broadcast_phase(tiles, adapter, dispatch, entry, optional):
+    from .native_support import TILE_BYTES
+    from .vpu_image import stream_program
+
+    selection = tiles.selection
+    block = dispatch.regions[0].block
+    *body, end = block.ops
+    if tuple(op.attributes["mapping"].data for op in body) != BROADCAST_OPS:
+        return None
+    base = cursor = selection.geometry.input_base
+    results = [op.results[0] for op in body]
+    spans = {}
+    for value in (*block.args, *results):
+        size = 2 * prod(value.type.get_shape())
+        spans[value] = (cursor, cursor + size)
+        cursor += max(TILE_BYTES, size)
+    inputs = {v: spans[v] for v in block.args}
+    records, ports = [], []
+    for i, (op, site) in enumerate(zip(body, dispatch.attributes["sites"], strict=True)):
+        original = adapter.nodes[site.data]
+        if _contract(adapter, original) != (op.attributes["mapping"].data, None):
+            raise ValueError("broadcast dispatch differs from its source contract")
+        row, _ = vpu_match(original)
+        feature, = (j for j, v in enumerate(op.operands) if v.type != results[i].type)
+        first, stop = spans[results[i]]
+        source = stream_program(row, (stop - first) // TILE_BYTES, [spans[v][0] for v in op.operands],
+                                TILE_BYTES, first, feature=feature)
+        ports.append([(v, spans[v], None if v in inputs else results.index(v)) for v in op.operands])
+        records.append(dict(source=source, results={results[i]: spans[results[i]]}, last=i == len(body) - 1))
+
+    def port(value):
+        first, stop = spans[value]
+        return dict(address=first, bytes=stop - first)
+
+    frame = list(map(port, block.args)), list(map(port, results))
+    key = ("broadcast", *(r["source"] for r in records))
+    if optional and not selection.admit_region(key, frame, records, ports, inputs, cursor - base):
+        return None
+    index, _, (args, buffers), _, _ = tiles.image(key, None)
+    reads = [f"  if (ctx->io.read(ctx->io.context, {p['address']}u, outputs[{i}], {p['bytes']}u)) return -2;"
+             for i, p in enumerate(map(port, end.operands))]
+    dma = sum(port(v)["bytes"] for op in body for v in (*op.operands, *op.results))
+    return _chain_host(entry, index, args, buffers, reads), [index], dma

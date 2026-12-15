@@ -101,6 +101,27 @@ class ImageSelection:
             self._images[key] = image, ports, standalone, resident
         return self._images[key]
 
+    def admit_region(self, key, frame, records, ports, inputs, size):
+        from merlin.compiler.semantic.target_binding import NativeCompilationError
+        from .limits import functional_instruction_limit
+        from .region_image import _admit
+
+        cap = functional_instruction_limit()
+        if key in self._images:
+            return self.bounds[key] <= cap and self._images[key][1] == frame
+        if key in self._refusals:
+            return False
+        try:
+            joined = _admit(records, ports, inputs, (), (self.geometry.input_base, size), cap,
+                            self.design, self.geometry, self.binaries)
+            self._check_frame(joined.image, frame)
+        except (ValueError, CalledProcessError, NativeCompilationError) as error:
+            self._refusals[key] = str(error)
+            return False
+        self._images[key] = joined.image, frame, True, None
+        self.bounds[key] = joined.launch_instruction_bound
+        return True
+
     def resident_weights(self, key):
         from .authored_weights import resident_image
 

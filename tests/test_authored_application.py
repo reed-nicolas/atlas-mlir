@@ -1621,6 +1621,29 @@ def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap
     assert tried[:1] == ([] if onchip or refused == (7,) else [4] if refused == (9,) else [8])
 
 
+def test_fp32_phase_grows_only_when_ddr_vpu_count_saves_a_launch():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.families import FP32_ADD
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    selection.geometry = replace(selection.geometry, input_slots=4)
+    tiles = selection.candidates
+    for index, count in enumerate((2, 3)):
+        value = SimpleNamespace(type=builtin.TensorType(builtin.f32, (count, 512)))
+        op = SimpleNamespace(inputs=[value, value], results=[value])
+        _, launches, dma = app._fp32_phase(tiles, (FP32_ADD, ((0, 1), (0, 1))), op, "phase")
+        assert launches == [index] and dma == count * 3 * 2048 + 32
+    stream = app._VpuStreamKey(("fp32-stream", FP32_ADD.name, (4, 4), 4), 3)
+    assert list(tiles) == [(FP32_ADD.name, 2, (4, 4), 4), stream]
+    assert tiles.layout_streams == {stream} and not tiles.same_count_streams
+
+
 def test_smaller_staged_tie_loses_on_repeated_mask_dma():
     from types import SimpleNamespace
 

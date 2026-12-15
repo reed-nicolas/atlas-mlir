@@ -141,7 +141,7 @@ class AuthoredStages:
                 elif op.name == 'linalg.generic':
                     row, _ = vpu_match(op)
                     record = dict(family=row.name, source_sites=[site])
-                    if row.name == 'mul':
+                    if row.name in ('mul', 'add'):
                         record['source_operand_maps'] = [list(m) for m in vpu_operand_maps(row, op)]
                 else:
                     name = {'atlas.quantize_act': 'quantize_act', 'atlas.qlinear': 'qlinear'}[op.name]

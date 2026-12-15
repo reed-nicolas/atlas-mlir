@@ -1,7 +1,6 @@
 """A region image joins fallthrough fragments behind one gate that fails closed."""
 import dataclasses
 import json
-import os
 import re
 import shutil
 import struct
@@ -11,9 +10,6 @@ from unittest.mock import Mock
 import pytest
 
 DRAM_BASE = 0x9000_0000
-
-pytestmark = pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                                reason='select penguin-perfmodel and Atlas tools')
 
 S, T, P = '!atlas.virtual_state', '!atlas.virtual_bf16', '!atlas.virtual_spill'
 SIZE = 2048
@@ -312,7 +308,7 @@ def test_a_pinned_slot_needs_an_initializer_and_no_write_between(build, target):
     refused([first, build(1, rows=spill), reader], target, 'may write pinned VMEM', rows=spill)
     refused([keep, reader], target, 'no earlier fragment initializes', rows=rows)
     late = ('init x:y', 'double x:w', 'late :z')
-    refused([first, build(2, rows=late, last=True)], target, 'may write pinned VMEM .* before reading it', rows=late)
+    refused([first, keep, build(2, rows=late, last=True)], target, 'may write pinned VMEM .* before reading it', rows=late)
     link([first, keep, reader], **gate(target, rows=rows))
 
 
@@ -389,7 +385,8 @@ def test_each_fragment_keeps_the_call_and_slots_it_was_lowered_from(build, targe
     hosted = merlin(*rows)['deployment']
     hosted['calls'][1]['placement'] = 'host'
     refused([a, c, d], target, 'deployment calls differ from the linked program', rows=rows, deployment=hosted)
-    refused([a, build(2, rows=other, last=True)], target, 'which call 1 writes inside the region', rows=other)
+    refused([a, build(2, rows=other, last=True)], target, 'skips a device call', rows=other)
+    refused([a, d], target, 'skips a device call', rows=rows)
     link([a, c, d], **gate(target, rows=rows))
 
 
@@ -439,6 +436,8 @@ def test_a_same_footprint_replacement_is_refused_whatever_the_compile_directory_
 def test_deployment_context_and_placement_match_the_linked_regions_exactly(build, target, tmp_path):
     from atlas_mlir_native.region_image import Refused, link, lower
 
+    crossed = (PAIR[0], 'host w:u', PAIR[1])
+    refused([build(0), build(2, rows=crossed, last=True)], target, 'crosses a host call', rows=crossed)
     rows = (*PAIR, 'host z:w')
     for index, field, value in ((0, 'context_index', None), (2, 'placement', None), (0, 'context_index', False),
                                 (1, 'context_index', True), (1, 'context_index', 1.0), (1, 'context_index', '1'),
@@ -514,19 +513,23 @@ def test_exits_arguments_bytes_and_bound_are_checked(build, target):
     region = link(good, **gate(target))
     refused(good, target, 'exceeds', cap=region.launch_instruction_bound - 1)
     assert link(good, **gate(target, cap=region.launch_instruction_bound)) == region
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+
+    with codegen_options(CodegenOptions(execution_instruction_limit=region.launch_instruction_bound - 1)):
+        refused(good, target, 'exceeds', cap=128_000_000)
 
 
 def test_an_exit_that_neither_falls_through_nor_completes_is_refused(build, target, monkeypatch):
     from atlas_mlir_native import region_image
 
-    built = [*pair(build), build('once', one_branch(False), output=Y), build('spill', scatter(W), output=W),
-             build('side-both', side_on_branch(True), output=Y, side=True)]
+    built = [*pair(build), *(build(0, rows=(row,)) for row in ('once x:y', 'spill x:w', 'side-both x:y'))]
     assert all(json.loads(piece.receipt)['unmarked_exits'] == 0 for piece in built)
     proved = region_image._proved
+    digest = json.loads(built[0].receipt)['image_sha256']
 
     def past_the_end(work, binaries):
         receipt = json.loads(proved(work, binaries))
-        return json.dumps(receipt | dict(unmarked_exits=int(work == built[0].work)), sort_keys=True)
+        return json.dumps(receipt | dict(unmarked_exits=int(receipt['image_sha256'] == digest)), sort_keys=True)
 
     monkeypatch.setattr(region_image, '_proved', past_the_end)
     first, second = built[:2]
@@ -649,7 +652,9 @@ def test_stream_refuses_unbound_ports_before_compiling(call, reason, target, tmp
 def test_stream_refuses_incompatible_extents(implementation, spans, reason):
     from atlas_mlir_native.region_image import Refused, stream_lowering
 
-    with pytest.raises(Refused, match=reason):
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+
+    with codegen_options(CodegenOptions(execution_instruction_limit=1_000_000)), pytest.raises(Refused, match=reason):
         stream_lowering(implementation)([(0, size) for size in spans[:-1]], [(X, X + spans[-1])], None)
 
 
@@ -683,6 +688,7 @@ def test_checked_cast_cannot_drop_its_status_port():
 @pytest.mark.parametrize('case, reason', [
     ('short_cast', 'slot x needs 49152 logical bytes, got 4096'),
     ('masked_broadcast', 'identity'), ('missing_map', 'identity'), ('projected_map', 'identity'),
+    ('channel_broadcast', 'operand maps'),
     ('literal', 'literal'), ('missing_types', 'typed SSA'), ('swapped_slots', 'slot w differs'),
     ('wrong_site', 'matching typed source'), ('view', 'forwarded view'),
 ])
@@ -692,6 +698,10 @@ def test_stream_checks_source_ports_before_compilation(case, reason, entry, targ
     if case == 'short_cast':
         linked = merlin('aten.to.dtype x:y', shape=(1, 8, 24, 64))
         sizes = (4096, 2048)
+    elif case == 'channel_broadcast':
+        linked = merlin('aten.add.Tensor x w:y', shape=(1, 512, 1, 512), shapes={'w': (1, 512, 1, 1)})
+        linked['deployment']['calls'][0]['source_operand_maps'] = [[0, 1, 2, 3], [0, 1, 2, None]]
+        sizes = (512 * 1024, 1024, 512 * 1024)
     else:
         shapes = {'w': (1, 1, 1024, 1024)} if case in ('masked_broadcast', 'missing_map') else {}
         linked = merlin('aten.add.Tensor x w:y', shape=(1, 12, 1024, 1024), shapes=shapes)
@@ -733,3 +743,163 @@ def test_stream_checks_source_ports_before_compilation(case, reason, entry, targ
             (tmp_path / 'member.json').write_text(member)
             ri.link([ri.Fragment(tmp_path, b'', '', member)], **linked, **target,
                     parameters=[], window=(X, start - X), cap=128_000_000)
+
+
+def test_feature_streams_fall_through_at_their_typed_ports(target, tmp_path):
+    from atlas_mlir_native.region_image import Refused, admit, link, lower
+
+    shape = (1, 24, 512)
+    span = 24 * 512 * 2
+    linked = merlin('aten.mul.Tensor x scale:y', 'aten.add.Tensor y bias:z',
+                    shape=shape, shapes={'scale': (1, 1, 512), 'bias': (1, 1, 512)})
+    for call in linked['deployment']['calls']:
+        call['source_operand_maps'] = [[0, 1, 2], [0, None, 2]]
+    start = X + 2 * SIZE
+    plan = {'scale': (X, X + 1024), 'bias': (Y, Y + 1024),
+            **{name: (start + i * span, start + (i + 1) * span) for i, name in enumerate('xyz')}}
+    pieces = [lower(**linked, call=i, plan=plan, out=tmp_path / str(i), last=i == 1, **target)
+              for i in range(2)]
+    options = gate(target, **linked)
+    region = link(pieces, **options)
+    assert region.launch_instruction_bound == 2 + sum(json.loads(p.receipt)['instruction_bound'] for p in pieces)
+    with pytest.raises(Refused, match='exceeds'):
+        link(pieces, **(options | dict(cap=region.launch_instruction_bound - 1)))
+    with pytest.raises(Refused, match='joined bytes'):
+        admit(bytes([region.image[0] ^ 1]) + region.image[1:], pieces, **options)
+    linked['deployment']['calls'][1]['source_operand_maps'][1][1] = 1
+    with pytest.raises(Refused, match='operand maps'):
+        link(pieces, **options)
+
+    def encode(values):
+        return b''.join(struct.pack('<f', v)[2:] for v in values)
+
+    scale = [1 + j % 3 for j in range(512)]
+    bias = [2 + j % 5 for j in range(512)]
+    x = [1 + i % 17 for i in range(24 * 512)]
+    y = [v * scale[i % 512] for i, v in enumerate(x)]
+    z = [v + bias[i % 512] for i, v in enumerate(y)]
+    memory = bytearray(2 * SIZE + 3 * span)
+    for name, values in zip(('scale', 'bias', 'x'), (scale, bias, x)):
+        first, end = plan[name]
+        memory[first - X:end - X] = encode(values)
+    actual = launch(region.image, memory, X, tmp_path / 'joined')
+    assert actual[-2 * span:] == encode(y + z)
+    stats = json.loads((tmp_path / 'joined' / 'stats.json').read_text())
+    assert stats['total_instructions'] <= region.instruction_bound
+    assert stats['dram_read_bytes'] == 2 * (span + 1024)
+    assert stats['dram_write_bytes'] == 2 * span
+    memory[start - X + 1] ^= 1
+    mutated = launch(region.image, memory, X, tmp_path / 'mutated')
+    assert mutated[-span:] != encode(z)
+
+
+@pytest.mark.parametrize("keep, limit, stride", [
+    (True, None, None), (False, None, None), (True, 1000, None),
+    (False, None, 1), (False, None, 2),
+])
+def test_published_broadcast_chain(target, tmp_path, keep, limit, stride):
+    import ctypes
+    from pathlib import Path
+
+    import torch
+    from m2m import convert
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.frontend.prepare import FrontendProgram
+
+    from atlas_mlir.exactness import check_model
+    from atlas_mlir.toolchain import data_root
+    from atlas_mlir_native.authored_application import publish_application
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.mixed import MixedProgram, _describe
+    from atlas_mlir_native.mixed_authored import AuthoredSource
+    from atlas_mlir_native.model_import import decompositions
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+    from atlas_mlir_native.soc import SOC
+
+    class ScaleShift(torch.nn.Module):
+        def forward(self, x, scale, bias):
+            if stride:
+                bias = bias[:, 1536:1536 + 512 * stride:stride].unsqueeze(1)
+            y = x * scale
+            z = y + bias
+            return (y, z) if keep else (z,)
+
+    x = (torch.arange(24 * 512).reshape(1, 24, 512) % 17 + 1).bfloat16()
+    side = torch.arange(512).reshape(1, 1, 512)
+    bias = torch.arange(6 * 512).reshape(1, -1) if stride else side
+    inputs = x, (side % 3 + 1).bfloat16(), (bias % 5 + 2).bfloat16()
+    joined = limit is None and stride != 2
+    model = ScaleShift()
+    saved = torch.export.export(model, inputs)
+    text = ir.print_generic(convert(saved, inputs, decompositions=decompositions("chip_bf16")).module)
+    path = tmp_path / "program.mlir"
+    path.write_text(text)
+    base = SOC.memory_region("ddr").base
+    start = target["geometry"].input_base
+    memory = dict(profile="test", agfi="test", profile_sha256="0" * 64, base=base,
+                  capacity_bytes=start - base + 2**21, evidence="small application window")
+    design, binaries = target["design"], target["binaries"]
+    app = tmp_path / "application"
+    with codegen_options(CodegenOptions(execution_instruction_limit=limit)):
+        selection = ImageSelection(design, binaries, target_memory=memory)
+        prepared = FrontendProgram.from_prepared_ir("forward", text)
+        adapter = AuthoredSource(path, arguments=(), values=(), receipt={"atlas": {"calls": []}},
+                                 image_selection=selection, prepared=prepared, views=True)
+        info = _describe(adapter, authored=True, views=True)
+        assert [cmd["target"] for cmd in info["instructions"]] == ["device", "device"]
+        if stride:
+            slot = info["instructions"][1]["reads"][1]
+            assert info["affine_views"][slot] == dict(base=adapter.inputs[2], offset=1536, strides=[0, 0, stride])
+        if joined:
+            region, = info["regions"]
+            assert region["operations"] == [cmd["key"] for cmd in info["instructions"]]
+            assert region["outputs"] == adapter.returns
+            edge, = info["dispatch_search"]["selected_edges"]
+            assert edge["operand"] == 0 and edge["value"] == ("op:3:0" if stride else "op:0:0")
+            assert tuple(region["operations"]) in adapter.chains
+        else:
+            assert not adapter.chains and len(info["regions"]) == 2
+        if limit:
+            assert any("instruction budget" in why or "exceeds 1000" in why
+                       for key, why in selection._refusals.items() if key[0] == "broadcast")
+        publish_application(MixedProgram(adapter, info, "test"), design, app, clock=1, binaries=binaries,
+                            target_memory=memory, runtime=data_root() / "runtime")
+    deployment = json.loads((app / "deployment.json").read_text())
+    if joined:
+        call, = deployment["calls"]
+        assert [m["family"] for m in call["members"]] == ["mul", "add"]
+        assert call["dma_bytes_per_invocation"] == 100352
+    images, plans = [], {}
+    for image in deployment["provider"]["images"]:
+        raw = (app / image["path"]).read_bytes()
+        assert image["sha256"] == check_model.digest(raw) and len(raw) == image["bytes"] <= 32768 * 4
+        images.append(raw)
+        plans[image["sha256"]] = json.loads((app / Path(image["path"]).parent / "execution_plan.json").read_text())
+    library = ctypes.CDLL(str(check_model.build_library(tmp_path, tmp_path)[0]))
+
+    def encode(tensor):
+        return tensor.view(torch.int16).numpy().tobytes()
+
+    payload = bytearray(deployment["window_required_bytes"])
+    for row, tensor in zip(deployment["inputs"], inputs, strict=True):
+        offset = row["address"] - start
+        payload[offset:offset + row["bytes"]] = encode(tensor)
+    expected = [encode(v) for v in model(*inputs)]
+    window = check_model.FixedWindow(start, memory["capacity_bytes"] - (start - base))
+    try:
+        for label, verdict in (("positive", "EXACT"), ("negative", "MISMATCH")):
+            if label == "negative":
+                payload[deployment["inputs"][0]["address"] - start + 1] ^= 128
+            result = check_model.run_case(label, bytes(payload), library, deployment, images, plans, expected,
+                                          tmp_path / label, atlas_root=data_root())
+            assert result["result"] == verdict and result["launch_count"] == (1 if joined else 2)
+            assert sum(count for _, count in result["launch_trace"]) == result["total_instructions"]
+            for index, retired in result["launch_trace"]:
+                bound = deployment["provider"]["images"][index]["launch_instruction_bound"]
+                assert 0 < retired <= bound <= (limit or 128_000_000)
+            assert len(result["outputs"]) == len(expected)
+            assert all(o["role"] == "public_output" and o["exact"] == (label == "positive")
+                       for o in result["outputs"])
+            assert result["dma"]["bytes"] == dict(load=51200 if joined else 98304, store=49152)
+    finally:
+        window.close()

@@ -1009,7 +1009,7 @@ def _ddr_vpu_count(tiles, needed, today, family, candidate, prefer):
                            if isinstance(key, _VpuStreamKey) and key.family == family)])
 
     def tie():
-        if today > 1 and today <= limit:
+        if prefer is not None and 1 < today <= limit:
             key, build = candidate(today)
             if tiles.admits(key, build, layout_optional=True) and prefer(key, build):
                 tiles.same_count_streams.add(key)
@@ -1357,7 +1357,7 @@ def _fp32_phase(tiles, match, op, entry, *,
         width = even
     family = ("fp32-stream", row.name, widths, output_width)
     plan = _ddr_vpu_count(tiles, needed, width, family,
-                          lambda size: (_VpuStreamKey(family, size), candidate(size)[1]))
+                          lambda size: (_VpuStreamKey(family, size), candidate(size)[1]), prefer=None)
     key, build = candidate(width)
     if plan is not None:
         width, key, build = plan
