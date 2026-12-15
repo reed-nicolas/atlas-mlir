@@ -94,7 +94,7 @@ def test_emitter_failures_do_not_select_host(emitted, status):
     from atlas_mlir_native.application import AtlasApplicationAdapter
 
     source = dynamic_source(shape=(2, 1, 32), reduce='head')
-    with patch('atlas_mlir_native.binding._run', side_effect=['machine', '', emitted]):
+    with patch('atlas_mlir_native.native_support._run', side_effect=['machine', '', emitted]):
         with pytest.raises(NativeCompilationError) as caught:
             AtlasApplicationAdapter._is_vector_quantizer(source, source.outputs)
     assert caught.value.status == status
@@ -103,10 +103,10 @@ def test_emitter_failures_do_not_select_host(emitted, status):
 @pytest.mark.parametrize('error', [ValueError('invalid bound'), KeyError('missing'), IndexError('missing')])
 def test_bound_analyzer_failures_do_not_select_host(error):
     from atlas_mlir_native.application import AtlasApplicationAdapter
-    from atlas_mlir_native.binding import RTL_REVISION
+    from atlas_mlir_native.native_support import RTL_REVISION
 
     source = dynamic_source(shape=(2, 1, 32), reduce='head')
-    with patch('atlas_mlir_native.binding._run', side_effect=['machine', '', json.dumps({'selected_rtl_revision': RTL_REVISION})]), \
+    with patch('atlas_mlir_native.native_support._run', side_effect=['machine', '', json.dumps({'selected_rtl_revision': RTL_REVISION})]), \
          patch('atlas_mlir_native.restoration_budget.instruction_bound', side_effect=error):
         with pytest.raises(NativeCompilationError) as caught:
             AtlasApplicationAdapter._is_vector_quantizer(source, source.outputs)

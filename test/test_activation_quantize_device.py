@@ -1,7 +1,6 @@
 """Ordinary virtual activation quantizer source and compilation checks."""
 from dataclasses import replace
 import ctypes
-import json
 import os
 from pathlib import Path
 import re
@@ -13,7 +12,7 @@ import unittest
 import numpy as np
 
 from atlas_mlir_native.activation_quantize_device import prepare_plan, virtual_program
-from test_already_quantized import quantizer_source
+from atlas_test_fixtures.quantizer import quantizer_source
 
 
 ROOT = Path(__file__).resolve().parents[1]

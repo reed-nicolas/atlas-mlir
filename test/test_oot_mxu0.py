@@ -27,7 +27,7 @@ MAPPING = "mxu0_matmul"
 def pair(tmp_path, monkeypatch, request):
     spec = Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec")).resolve()
     if not spec.is_dir() or not (BIN / "atlas-opt").is_file() or not (BIN / "atlas-emit").is_file():
-        pytest.skip("set ATLAS_MERLIN_SPEC and ATLAS_OOT_BIN_DIR to the Merlin spec and built native tools")
+        pytest.fail("set ATLAS_MERLIN_SPEC and ATLAS_OOT_BIN_DIR to the Merlin spec and built native tools")
     monkeypatch.setenv("ATLAS_OOT_BIN_DIR", str(BIN))
     design = load_design(spec)
     sample = ir.parse(tile_program(design, MAPPING))

@@ -1,22 +1,18 @@
 """Device readout against the retained independent host-domain reference."""
 import json
-import os
 import re
-from pathlib import Path
-import subprocess
 import unittest
 
 import numpy as np
 
 from atlas_mlir_native.already_quantized import prepare_source
-from atlas_mlir_native.binding import DRAM_BASE, NATIVE_PIPELINES, NATIVE_CHECKS
+from atlas_mlir_native.native_support import DRAM_BASE
 from atlas_mlir_native.exponent_restoration import Restoration
 from atlas_mlir_native.quantized_loop import execution_layout
 from atlas_mlir_native.region_composition import rematerialize_scalar_constants
+from atlas_test_fixtures.native import BIN, ROOT, compile_fixture
 from test_already_quantized import source_request
 
-ROOT = Path(__file__).resolve().parents[1]
-BIN = Path(os.environ.get('ATLAS_OOT_BIN_DIR', ROOT/'build/bin'))
 S = '!atlas.virtual_state'
 T = '!atlas.virtual_bf16'
 
@@ -56,22 +52,6 @@ def raw_fixture(plan, layout):
     lines += [f'cf.br ^batch_header(%stored, %batch_next, %raw_next, %out_next{next_pages} : {S}, i32, i32, i32{types})',
              f'^all_done(%final: {S}):',*restoration.finish('final'),'}}']
     return rematerialize_scalar_constants('\n'.join(lines)+'\n')
-
-
-def compile_fixture(source, *, pipeline='mandatory'):
-    result = subprocess.run([str(BIN/'atlas-opt'),*NATIVE_PIPELINES[pipeline],'-'],input=source,
-                            capture_output=True,text=True,timeout=30)
-    if result.returncode:
-        raise AssertionError(result.stderr)
-    checked = subprocess.run([str(BIN/'atlas-opt'),*NATIVE_CHECKS,'--verify-atlas-timing','-'],input=result.stdout,
-                             capture_output=True,text=True,timeout=30)
-    if checked.returncode:
-        raise AssertionError(checked.stderr)
-    emitted = subprocess.run([str(BIN/'atlas-emit'),'--program-json','-'],input=result.stdout,
-                             capture_output=True,text=True,timeout=30)
-    if emitted.returncode:
-        raise AssertionError(emitted.stderr)
-    return result.stdout,json.loads(emitted.stdout)
 
 
 @unittest.skipUnless((BIN/'atlas-opt').is_file(), 'Atlas compiler binaries unavailable')

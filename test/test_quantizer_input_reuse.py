@@ -5,11 +5,11 @@ import os
 import pytest
 
 from atlas_mlir_native.activation_quantize_device import prepare_plan, virtual_program
-from atlas_mlir_native.binding import DRAM_BASE
+from atlas_mlir_native.native_support import DRAM_BASE
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 from atlas_mlir_native.restoration_budget import instruction_bound
+from atlas_test_fixtures.native import compile_fixture
 from test_activation_quantize_device import dynamic_source, host_reference
-from test_exponent_restoration import compile_fixture
 
 
 @pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),

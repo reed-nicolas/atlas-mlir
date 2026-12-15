@@ -69,11 +69,13 @@ def seeded_chain(unit: int = 0, fmt: str = "fp8", code: int = 129) -> str:
     )
 
 
-class VirtualMXUExtendedTest(unittest.TestCase):
+class VirtualMXUTools:
     def setUp(self) -> None:
         self.assertTrue((BIN / "atlas-opt").is_file(), "build atlas-opt first")
         self.assertTrue((BIN / "atlas-emit").is_file(), "build atlas-emit first")
 
+
+class VirtualMXUExtendedTest(VirtualMXUTools, unittest.TestCase):
     def checked(self, virtual: str) -> tuple[str, list[dict]]:
         verified = run("atlas-opt", virtual, "--verify-atlas-virtual-stream")
         self.assertEqual(verified.returncode, 0, verified.stderr)
@@ -238,34 +240,6 @@ class VirtualMXUExtendedTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(sum(row["operation"] == "atlas.mxu_pop"
                                      for row in instructions(machine)), 4)
-
-    def test_unrolled_prefetch_keeps_ordered_cfg_boundaries_and_verified_machine(self) -> None:
-        from atlas_mlir_native.looped_tiling import _virtual, prepare_plan
-        from test_looped_mnk import source_request
-
-        # Eighteen K tiles exercise the unrolled body and its one-tile tail.
-        plan = prepare_plan(source_request(33, 65, 545))
-        for factor in (4, 8):
-            virtual = _virtual(plan, (0x90000000, 0x90010000), 0x90020000,
-                               k_unroll=factor)
-            body = virtual.split("  ^ku_body(", 1)[1].split("  ^ku_tail(", 1)[0]
-            first_compute = body.index('"atlas.virtual_mxu_load_weight"')
-            self.assertEqual(body[:first_compute].count('"atlas.virtual_dma_load_fp8"'), 8)
-            pipelines = ("--atlas-compile-unscheduled", "--atlas-compile") if factor == 4 else ("--atlas-compile-unscheduled",)
-            for pipeline in pipelines:
-                with self.subTest(factor=factor, pipeline=pipeline):
-                    lowered = run("atlas-opt", virtual, pipeline)
-                    self.assertEqual(lowered.returncode, 0, lowered.stderr)
-                    for option in ("--verify-atlas-machine-stream", "--verify-atlas-generated-schedule",
-                                   "--verify-atlas-timing"):
-                        checked = run("atlas-opt", lowered.stdout, option)
-                        self.assertEqual(checked.returncode, 0, checked.stderr)
-                    entries = instructions(lowered.stdout)
-                    # A final readout for the first step, repeated body, and
-                    # tail remains. Only intra-block raw copies disappear.
-                    self.assertEqual(sum(row["operation"] == "atlas.mxu_pop" for row in entries), 3)
-                    self.assertEqual(sum(row["operation"] == "atlas.mxu_push" and
-                                         row["fields"]["kind"] == "acc_bf16" for row in entries), 2)
 
     def test_example_and_fp8_readout_to_legacy_matmul(self) -> None:
         self.checked(EXAMPLE.read_text())

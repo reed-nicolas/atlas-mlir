@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 from hashlib import sha256
 from atlas_mlir_native.exact_float_device import prepare_plan,prepare_source_plan,chunk_elements,machine_program,OPS,MAX_LEAF_ELEMENTS,compile_source,prepare_c_package
-from atlas_mlir_native.binding import TARGET_IDENTITY
+from atlas_mlir_native.native_support import TARGET_IDENTITY
 from atlas_mlir_native.limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
 from merlin.compiler.semantic.model import TensorType,pointwise_identity_maps
 from atlas_test_fixtures.bf16_arithmetic_c import request as binary_request

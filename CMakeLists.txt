@@ -156,17 +156,13 @@ if(NOT "${atlas_model_identity_result}" STREQUAL "0")
     "with an rtl-numerics release build.\n"
     "${atlas_model_identity_output}${atlas_model_identity_error}")
 endif()
-# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel or need no model, but they import the Merlin
-# frontend API that Merlin removed before every pinned revision. They are
-# registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that
-# still has that API.
 set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
   "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
 file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
 if("${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
   list(LENGTH atlas_merlin_api_tests atlas_merlin_api_count)
-  message(STATUS "Skipping ${atlas_merlin_api_count} test modules that need the removed Merlin frontend API "
-                 "(set ATLAS_MERLIN_FRONTEND_SRC to run them)")
+  message(STATUS "Omitting ${atlas_merlin_api_count} legacy Merlin test modules "
+                 "(set ATLAS_MERLIN_FRONTEND_SRC to register them)")
 elseif(NOT EXISTS "${ATLAS_MERLIN_FRONTEND_SRC}/merlin/compiler/frontend/inputs.py")
   message(FATAL_ERROR "ATLAS_MERLIN_FRONTEND_SRC=${ATLAS_MERLIN_FRONTEND_SRC} has no merlin/compiler/frontend/inputs.py.")
 endif()

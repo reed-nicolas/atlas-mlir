@@ -201,7 +201,7 @@ def bind_layout(original, canonical, materialized, destination):
 
 def _publish_quantizer_leaf(original, canonical, materialized, destination):
     from . import activation_quantize_device as quantizer
-    from .binding import _native_pipeline
+    from .native_support import _native_pipeline
 
     plan, checked = quantizer.prepare_plan(original), quantizer.prepare_plan(canonical)
     previous, files = _checked_machine_files(

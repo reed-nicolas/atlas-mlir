@@ -17,7 +17,7 @@ from merlin.compiler.semantic.model import KernelRequest
 from merlin.compiler.semantic.target_binding import verify_native_publication
 
 from . import vector_quantize as device
-from .binding import TARGET_IDENTITY, TILE_BYTES, dram_slots, _native_pipeline
+from .native_support import TARGET_IDENTITY, TILE_BYTES, dram_slots, _native_pipeline
 from .limits import functional_instruction_limit
 from .work_budget import CountedWorkExhausted
 

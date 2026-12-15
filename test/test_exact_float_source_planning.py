@@ -3,7 +3,7 @@
 import pytest
 
 from atlas_mlir_native import exact_float_device
-from atlas_mlir_native.binding import DRAM_BASE
+from atlas_mlir_native.native_support import DRAM_BASE
 from atlas_mlir_native.options import CodegenOptions, codegen_options
 from test_exact_float_device import request as float_source
 
@@ -49,7 +49,7 @@ def test_largest_f32_neg_leaf_refuses_default_window_before_tools():
     assert logical.count == 43008
     assert logical.workspace_bytes == 344096
     assert logical.descriptor()["io_memory_bytes"] == 262144
-    with patch("atlas_mlir_native.binding._run", side_effect=AssertionError("tool invoked")):
+    with patch("atlas_mlir_native.native_support._run", side_effect=AssertionError("tool invoked")):
         with pytest.raises(ValueError, match="^exact float buffers leave selected DMA memory windows$"):
             exact_float_device.prepare_plan(source)
     bounded_source = float_source("f32_neg", exact_float_device.chunk_elements(logical))

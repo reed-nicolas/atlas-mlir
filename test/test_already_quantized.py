@@ -13,6 +13,7 @@ from atlas_mlir_native.binding import TARGET_IDENTITY
 from atlas_mlir_native.static_quantize import pack_bf16, emit_c
 from atlas_mlir_native.source_translation import contraction_numerics_attribute
 from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType
+from atlas_test_fixtures.quantizer import quantizer_source
 
 
 def source_request(m=3,n=35,k=65,batch=(2,)):
@@ -25,16 +26,6 @@ def source_request(m=3,n=35,k=65,batch=(2,)):
         **{'numerical.contraction': contraction_numerics_attribute('atlas.qlinear', 'bfloat16')}).items()))
     y=SemanticNode('y','atlas.qlinear',tuple(node.id for node in nodes),TensorType((*batch,m,n),'bf16','raw-bit-pattern'),attrs)
     return KernelRequest((*nodes,y),('y',),('external',),tuple((node.id,'external') for node in nodes),TARGET_IDENTITY,'diagnostic')
-
-
-def quantizer_source(dtype='bf16',fixed=-7,count=65536):
-    x=SemanticNode('x','input',(),TensorType((count,),dtype,'raw-bit-pattern'),effect='input')
-    attrs=tuple(sorted(dict(semantic_kind='static_activation_quantizer',mode='static',code_dtype='uint8',
-        weight_format='atlas_e4m3',exponent_dtype='int32',dequantization='e4m3(code)*2^exponent',
-        reduce='tensor',rule='ref',static_exp=fixed,tag='',rows=32).items()))
-    codes=SemanticNode('codes','atlas.quantize_act.codes',('x',),TensorType((count,),'i8','raw-bit-pattern'),attrs)
-    exponent=SemanticNode('exponent','atlas.quantize_act.exponent',('x',),TensorType((),'i32','raw-bit-pattern'),attrs)
-    return KernelRequest((x,codes,exponent),('codes','exponent'),('external','external'),(('x','external'),),TARGET_IDENTITY,'diagnostic')
 
 
 def _policy():
