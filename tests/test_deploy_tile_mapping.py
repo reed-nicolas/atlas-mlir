@@ -58,7 +58,7 @@ def test_deploy_refuses_missing_or_mismatched_contraction_unit(tmp_path, mxu, wr
     stages = SimpleNamespace(qk_scales={}, chains={})
     if family == "qk_scale":
         call.update(fused_producer_site="qk_matmul", source_sites=["mul_6"])
-        stages.qk_scales[0] = ("mul_6", "qk_matmul")
+        stages.qk_scales[0] = ("mul_6", "qk_matmul", None)
     mixed.write_text(json.dumps(placed(vpu_implementation(QK_SCALE) if family == "qk_scale" else "atlas.qlinear")))
     if family:
         call["family"] = family
@@ -80,7 +80,7 @@ def test_deploy_refuses_substituted_fused_sites(change):
     from atlas_mlir_native.families import QK_SCALE, vpu_implementation
 
     mixed = placed(vpu_implementation(QK_SCALE), vpu_implementation(QK_SCALE))
-    scales = {0: ("mul_6", "qk_matmul"), 1: ("mul_7", "qk_matmul_1")}
+    scales = {0: ("mul_6", "qk_matmul", None), 1: ("mul_7", "qk_matmul_1", None)}
     fused = dict(placement="accelerator", context_index=0, family="qk_scale", unit="mxu1",
                  fused_producer_site="qk_matmul", source_sites=["mul_6"])
     other = dict(fused, context_index=1, source_sites=["mul_7"], fused_producer_site="qk_matmul_1")
@@ -98,7 +98,7 @@ def test_deploy_distinguishes_zero_launch_views_from_contractions():
     fused = dict(placement="accelerator", context_index=1, family="qk_scale", unit="mxu1",
                  fused_producer_site="qk_matmul", source_sites=["mul_6"], launches_per_invocation=2)
     mixed = placed(IMPLEMENTATION, vpu_implementation(QK_SCALE))
-    scales = {1: ("mul_6", "qk_matmul")}
+    scales = {1: ("mul_6", "qk_matmul", None)}
     _check_contraction_units([view, fused], "mxu1", mixed, scales)
     for name in ("qk_scale", "qk_typo", "fp32_mul"):
         call = dict(fused, family=name)
@@ -165,3 +165,20 @@ def test_projection_branches_use_separate_output_slots():
     assert text.count("virtual_dma_load_bf16") == 1
     assert text.count("virtual_dma_store_bf16") == 3
     assert "atlas.output_dram_bytes = 6144" in text
+
+
+def test_deploy_checks_zero_mask_readout():
+    from atlas_mlir_native.families import QK_SCALE, vpu_implementation
+
+    mixed = placed(vpu_implementation(QK_SCALE))
+    mask = dict(add="add", cast="to", scale="mul", mask="where", sha256="0" * 64, maps=[[0, 1], [1]])
+    placed_sites = {0: ("add", "qk", mask)}
+    call = dict(placement="accelerator", context_index=0, family="qk_scale", unit="mxu1",
+                fused_producer_site="qk", source_sites=["mul"], zero_mask=mask,
+                source_families={"to": "f32_to_bf16", "add": "add"})
+    _check_contraction_units([call], "mxu1", mixed, placed_sites)
+    for change in (dict(sha256="1" * 64), dict(maps=[[0, 1], [0]]), dict(mask="live"), dict(cast="other")):
+        with pytest.raises(Refusal, match="zero mask"):
+            _check_contraction_units([dict(call, zero_mask=mask | change)], "mxu1", mixed, placed_sites)
+    with pytest.raises(Refusal, match="unexpected fused QK mask"):
+        _check_contraction_units([call], "mxu1", placed("atlas.qlinear"), {})

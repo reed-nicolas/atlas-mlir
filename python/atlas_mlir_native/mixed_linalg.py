@@ -161,7 +161,7 @@ class LinalgSource:
         names = {value: key for key, value in self.slots.items()}
         self.commands, self.nodes, self.intrinsics = [], {}, {}
         self.bind_source(block)
-        covering = {op: tuple(self.covers(op)) for op in block.ops}
+        covering = self._covering(block)
         covered = {inner for inners in covering.values() for inner in inners}
         for index, op in enumerate(block.ops):
             key = f"op{index}"
@@ -191,6 +191,9 @@ class LinalgSource:
 
     def bind_source(self, block):
         """Authenticate imported values before selecting placement."""
+
+    def _covering(self, block):
+        return {op: tuple(self.covers(op)) for op in block.ops}
 
     def covers(self, op):
         """Earlier ops whose only use is inside this op's own command, which get no command of their own."""

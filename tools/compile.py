@@ -95,7 +95,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     load_sides = context.get("atlas_load_sides", 0)
     tile_count = context.get("atlas_tile_count", 1)
     stream_sides = context.get("atlas_stream_sides", False)
-    if readout not in (None, "partial", "scale", "bias", "qk_scale"):
+    if readout not in (None, "partial", "scale", "bias", "qk_scale", "qk_scale_zero"):
         raise ValueError("unsupported authored contraction readout")
     if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
         raise ValueError("unsupported authored side load mask")
@@ -171,12 +171,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             if windowed and (input_bytes > geometry.input_slots * geometry.result_bytes
                              or len(abi["outputs"]) > geometry.output_slots):
                 raise ValueError("tile boundary exceeds the selected design and native allocator window")
-            if readout in ("scale", "bias", "qk_scale"):
+            if readout in ("scale", "bias", "qk_scale", "qk_scale_zero"):
                 # Each independent output tile applies its own terminal readout; a
                 # streamed image emits its per-tile body once inside the counted loop.
                 results = len(abi["outputs"]) // tile_count
                 products["VMUL_BF16"] = results
-                products["VADD_BF16"] = results * int(readout == "bias")
+                products["VADD_BF16"] = results * int(readout in ("bias", "qk_scale_zero"))
             abi["geometry"] = asdict(geometry)
             abi_path.write_text(json.dumps(abi, indent=2) + "\n")
             image, words, counts, acknowledged = virtual_to_image(work, lower, emit, design, policy, products, geometry,

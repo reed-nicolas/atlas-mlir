@@ -547,6 +547,9 @@ class AuthoredSource(TypedSource):
         self.dense_aliases = {}
         self.vpu_matches = {}
         self.qk_scales = {}
+        self.zero_masks = {}
+        self.folded_constants = receipt["atlas"].get("folded_constants", {})
+        self._arguments = arguments if self.folded_constants else ()
         self.fp32_binaries = {}
         self.fp32_rotaries = {}
         self.fp32_split_offsets = {}
@@ -566,9 +569,6 @@ class AuthoredSource(TypedSource):
         self.source_results = {}
         self.views = views
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
-        self.folded_constants = receipt["atlas"].get("folded_constants", {})
-        if self.folded_constants:
-            self._check_constant_bindings(arguments)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})
         calls = receipt["atlas"]["calls"]
         typed = [op for op in self.block.ops if family(op.name) is not None]
@@ -827,19 +827,25 @@ class AuthoredSource(TypedSource):
         return fused, (original,), (*covered, singleton, flatten, permutation, permutation.outputs[0].owner)
 
     def _check_constant_bindings(self, arguments):
-        by_target = {argument.target: (self.slots[key].type, self.constants[key])
+        self.zero_bindings = {}
+        by_target = {argument.target: (self.slots[key], self.constants[key])
                      for i, argument in enumerate(arguments) if (key := f"arg{i}") in self.constants}
         storage_types = {"bool": "i1", "i64": "i64", "f32": "f32", "bf16": "bf16"}
         for site, claim in self.folded_constants.items():
             if "binding" not in claim:
                 continue
-            typ, value = by_target.get(claim["binding"], (None, None))
+            slot, value = by_target.get(claim["binding"], (None, None))
+            typ = slot.type if slot is not None else None
             if (not isinstance(typ, TensorType) or str(typ.element_type) != storage_types.get(claim["dtype"])
                     or list(value.shape) != claim["shape"]
                     or sha256(value.tobytes(order="C")).hexdigest() != claim["sha256"]):
                 raise ValueError(f"imported constant differs from the authenticated source at {site}")
+            if typ.element_type == bf16 and not value.view(np.uint16).any():
+                self.zero_bindings[slot] = (site, claim["sha256"])
 
     def bind_source(self, block):
+        self._check_constant_bindings(self._arguments)
+        self.zero_masks.clear()
         self.gathers.clear()
         self.qk_scales.clear()
         self.fp32_binaries.clear()
@@ -1090,11 +1096,78 @@ class AuthoredSource(TypedSource):
             self._fp32_cast_inputs[root] = tuple(inputs)
             self._fp32_cast_members.update(covered)
 
-    def _allows_qk_scale(self, op, producer):
+    def _zero_mask_readout(self, add):
+        if (not self.zero_bindings or not isinstance(add, GenericOp) or len(add.inputs) != 2
+                or add.inputs[1] not in self.zero_bindings or add.library_call is not None):
+            return None
+        scores, mask = add.inputs
+        cast = scores.owner
+        binding = self._checked_cast(cast, "f32_to_bf16")
+        if (not binding or not binding["operand_single_use"] or not _site(add)
+                or binding["sole_reader"] != _site(add)
+                or not scores.has_one_use() or not cast.inputs[0].has_one_use()
+                or cast.inputs[0] is not self.source_results.get((binding["operand"], 0))
+                or len(add.results) != 1 or not add.results[0].has_one_use() or add.results[0].type != scores.type
+                or not any(self.staged[end][0].name == "softmax" and self.staged[end][2] == [add.results[0]]
+                           for end in self.reductions)):
+            return None
+        scale = cast.inputs[0].owner
+        if not isinstance(scale, GenericOp) or _site(scale) != binding["operand"]:
+            return None
+        match = _qk_scale_match(scale, self.qk_scale_sites)
+        vpu = vpu_match(add)
+        if not match or not vpu or vpu[0].name != "add" or add.body.block.first_op.fastmath != FastMathFlagsAttr("none"):
+            return None
+        site, digest = self.zero_bindings[mask]
+        return scale, cast, dict(scale=_site(scale), cast=_site(cast), add=_site(add), mask=site,
+                                 sha256=digest, maps=[list(m) for m in vpu_operand_maps(vpu[0], add)])
+
+    def _covering(self, block):
+        from merlin.compiler.placement.policy import choose
+        from atlas_mlir.toolchain import data_root
+        from .device_image import load_policy
+
+        covering = super()._covering(block)
+        self.readout_choices = []
+        if not self.zero_bindings:
+            return covering
+        fusion = load_policy(data_root()).plan["placement"].get("automatic", {}).get("fusion", {})
+        indices = {op: i for i, op in enumerate(block.ops)}
+        for add in block.ops:
+            candidate = self._zero_mask_readout(add)
+            if candidate is None:
+                continue
+            scale, cast, mask = candidate
+            chain = scale, cast, add
+            if scale not in self.qk_scales or not all(covering[op] for op in chain):
+                continue
+            previous = self.image_selection.optional.get(add)
+            if not self._allows_qk_scale(add, self.qk_scales[scale], zero_mask=True):
+                continue
+            baseline = [dict(id=_site(op), sites=[_site(op)], unit="device", signature={},
+                             ops=sorted(indices[m] for m in (*covering[op], op))) for op in chain]
+            sites = [row["id"] for row in baseline]
+            fused = dict(id=f"readout:{sites[-1]}", sites=sites, unit="device",
+                         ops=sorted(i for row in baseline for i in row["ops"]),
+                         signature=dict(parameters=dict(chain="qk_scale_zero")))
+            alternatives = [*baseline, fused]
+            selected = choose(alternatives, sites, fusion)
+            self.readout_choices.append(dict(alternatives=alternatives, baseline=sites, selected=selected))
+            if selected == [fused["id"]]:
+                self.qk_scales[add] = self.qk_scales.pop(scale)
+                self.zero_masks[add] = mask
+                covering[add] = (*covering[scale], scale, *covering[cast], cast, *covering[add])
+                covering[scale] = covering[cast] = ()
+            elif previous is not None:
+                self.image_selection.optional[add] = previous
+        return covering
+
+    def _allows_qk_scale(self, op, producer, *, zero_mask=False):
         from .authored_application import _attention_phase
 
         selection = self.image_selection
-        return selection is not None and selection.allows(_attention_phase, self, producer, "proof", operation=op, score_scale=True)
+        return selection is not None and selection.allows(
+            _attention_phase, self, producer, "proof", operation=op, score_scale=True, zero_mask=zero_mask)
 
     def _allows_fp32(self, match, op, **layout):
         from .authored_application import _fp32_phase

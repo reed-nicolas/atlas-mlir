@@ -123,7 +123,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       retainedPartials.insert(entry.second);
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     const bool packed = !readout.empty();
-    const bool scoreScale = readout == "qk_scale";
+    const bool zeroMask = readout == "qk_scale_zero";
+    const bool scoreScale = readout == "qk_scale" || zeroMask;
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
         (!packed && tileCount != 1) ||
         (streamSides && (!loadSides || (readout != "scale" && readout != "bias"))) ||
@@ -480,6 +481,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         auto restored = VirtualRestoreOp::create(b, loc, token, bf16, exit->getArgument(0), scoreScratch);
         state = restored.getNext();
         value = restored.getValue();
+        if (zeroMask) {
+          auto positiveZero = VirtualVPUSplatOp::create(b, loc, bf16, 0).getDst();
+          value = VirtualVPUBinaryOp::create(b, loc, bf16, value, positiveZero, b.getStringAttr("add")).getDst();
+        }
       }
       if (packed)
         state = VirtualDMAStoreBF16Op::create(b, loc, token, state, value,

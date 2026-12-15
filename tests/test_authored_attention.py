@@ -16,7 +16,8 @@ from xdsl.ir import Block
 
 
 @pytest.mark.parametrize("shared", [(False, False), (True, False), (False, True), (True, True)])
-def test_two_head_tiled_attention_callback(tmp_path, shared):
+@pytest.mark.parametrize("narrow", [False, True])
+def test_two_head_tiled_attention_callback(tmp_path, narrow, shared):
     cc = shutil.which("cc")
     assert cc, "a host C compiler is required"
     lhs_scale, rhs_scale = [TensorType(i32, () if whole else (2, 1, 1)) for whole in shared]
@@ -70,7 +71,7 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
 }
 """
     source, library = tmp_path / "attention.c", tmp_path / "attention.so"
-    source.write_text(c + _attention(geometry, shape, [(1, {1: 1, 0: 0}), (1, {0: 0})], "attention"))
+    source.write_text(c + _attention(geometry, shape, [(1, {1: 1, 0: 0}), (1, {0: 0})], "attention", narrow=narrow))
     subprocess.run([cc, "-O2", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).attention
     ptr = ctypes.c_void_p
@@ -81,7 +82,7 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
     rhs = rng.integers(0, 5, (2, 5, 3), dtype=np.uint8)
     lhs_exp = np.array(-4 if shared[0] else [-4, 2], np.int32)
     rhs_exp = np.array(2 if shared[1] else [2, 1], np.int32)
-    result = np.empty((2, 3, 5), np.float32)
+    result = np.empty((2, 3, 5), np.uint16 if narrow else np.float32)
     class State(ctypes.Structure):
         _fields_ = [("result", ctypes.c_uint16 * 8), ("scale", ctypes.c_uint16 * 4), ("stages", ctypes.c_size_t)]
 
@@ -91,6 +92,8 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
     assert state.stages == (1 if all(shared) else 2)
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
     expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
+    if narrow:
+        expected = expected.view(np.uint32) >> 16
     np.testing.assert_array_equal(result, expected)
 
 
@@ -99,7 +102,8 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
     ((True, True), [3, 3, 2], {(3, 1): 1, (3, 0): 2, (2, 0): 3}),
     ((True, True), [8], {(8, 1): 1}),
 ])
-def test_streamed_attention_callback(tmp_path, shared, sizes, images):
+@pytest.mark.parametrize("narrow", [False, True])
+def test_streamed_attention_callback(tmp_path, narrow, shared, sizes, images):
     cc = shutil.which("cc")
     assert cc, "a host C compiler is required"
     geometry = SimpleNamespace(tile_m=2, tile_n=4, tile_k=4, result_registers=2)
@@ -150,7 +154,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
 }}
 """)
     source, library = tmp_path / "attention.c", tmp_path / "attention.so"
-    source.write_text("".join(c) + _streamed_attention(geometry, shape, sizes, images, "attention"))
+    source.write_text("".join(c) + _streamed_attention(geometry, shape, sizes, images, "attention", narrow=narrow))
     subprocess.run([cc, "-O2", "-Wall", "-Werror", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).attention
     ptr = ctypes.c_void_p
@@ -161,7 +165,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     rhs = rng.integers(0, 5, (2, 5, 3), dtype=np.uint8)
     lhs_exp = np.array(-4 if shared[0] else [-4, 2], np.int32)
     rhs_exp = np.array(2 if shared[1] else [2, 1], np.int32)
-    result = np.empty((2, 3, 5), np.float32)
+    result = np.empty((2, 3, 5), np.uint16 if narrow else np.float32)
 
     class State(ctypes.Structure):
         _fields_ = [("result", ctypes.c_uint16 * 64), ("scale", ctypes.c_uint16 * 4),
@@ -173,6 +177,8 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     assert (state.stages, state.launches) == (1 if all(shared) else 2, len(sizes) * (1 if all(shared) else 2))
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
     expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
+    if narrow:
+        expected = expected.view(np.uint32) >> 16
     np.testing.assert_array_equal(result, expected)
 
 
@@ -199,6 +205,75 @@ def test_streamed_score_images_stay_within_the_proved_bounds(instruction_cap, ad
     assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, admitted + 1))
 
 
+def test_zero_mask_readout_image(tmp_path):
+    from merlin.contracts import isa
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.exactness.penguin_model import run_program
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _cast_phase, _tile_image
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.families import source_family
+    from atlas_mlir_native.vpu_image import compile_image
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    tiles = selection.candidates
+
+    def run(image, ports, payload):
+        inputs, outputs = ports
+        assert [p["bytes"] for p in inputs] == list(map(len, payload))
+        loads = [(p["address"], data) for p, data in zip(inputs, payload, strict=True)]
+        dumps = [(p["address"], p["bytes"]) for p in outputs]
+        result = run_program(image, dram=loads, dump_dram=dumps, interlocked=True, scratch=tmp_path)
+        assert result.halt in {"ecall", "ebreak"} and not result.error
+        return result.dram
+
+    lhs = np.zeros((32, 32), np.uint8)
+    lhs[:, 0] = [0x38, 0xb8, 0, 0x88] * 8
+    rhs = np.zeros_like(lhs)
+    rhs[:, 0] = [0x40, 0xc0, 0x38, 0x08] * 8
+    scales = np.full(32, 0x3f80, "<u2")
+    scales[3::4] = 0x0002
+    frame = [lhs.tobytes(), rhs.tobytes(), scales.tobytes()]
+
+    def scores(mode):
+        _, image, (inputs, output), _, _ = tiles.image(*_tile_image(tiles, 1, False, mode, 1))
+        data, = run(image, (inputs, [output]), frame)
+        return np.frombuffer(data, "<u2")
+
+    scaled = scores("qk_scale")
+    assert {0, 0x8000, 0x3e80, 0xbe80} <= set(scaled)
+    cast = source_family("aten.to.dtype", "f32_to_bf16")
+    _cast_phase(tiles, cast, (32, 32), "cast")
+    _, image, ports, _, _ = tiles["cast", cast.name, 1024]
+    narrowed, status = run(image, ports, [(scaled.astype("<u4") << 16).tobytes()])
+    assert status[:4] == bytes(4)
+    assert narrowed == scaled.tobytes()
+    add = source_family("aten.add.Tensor", "add")
+    image, ports = compile_image(add, 1, selection.design, selection.geometry, bin_dir(), tmp_path / "add")
+    expected, = run(image, ports, [narrowed, bytes(len(narrowed))])
+    words = np.frombuffer(expected, "<u2")
+    np.testing.assert_array_equal(words, np.where(scaled == 0x8000, 0, scaled))
+    assert expected != narrowed
+
+    key, build = _tile_image(tiles, 1, False, "qk_scale_zero", 1)
+    _, image, (inputs, output), _, _ = tiles.image(key, build)
+    actual, = run(image, (inputs, [output]), frame)
+    assert actual == expected
+    modes = selection.design.isa["instructions"]
+    corrupt = np.frombuffer(image, "<u4").copy()
+    for index in reversed(range(len(corrupt))):
+        name, operands = isa.decode(modes, int(corrupt[index]))
+        if name == "VLI_ALL":
+            assert operands["immediate"] == 0
+            corrupt[index] = isa.encode(modes, name, dict(operands, immediate=0x3f80))
+            break
+    else:
+        pytest.fail("missing positive zero splat")
+    wrong, = run(corrupt.tobytes(), (inputs, [output]), frame)
+    assert wrong != expected
+    assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale_zero", 1, 3))
+
 
 @pytest.mark.parametrize("available, expected", [(600_064, None), (343_920, [3, 3, 2]), (343_856, "overflow")])
 def test_ddr_layout_overflow_retries_smaller_attention_streams(monkeypatch, tmp_path, available, expected):
@@ -219,12 +294,12 @@ def test_ddr_layout_overflow_retries_smaller_attention_streams(monkeypatch, tmp_
     profile = dict(profile="review", agfi="review", profile_sha256="0" * 64, base=ddr,
                    capacity_bytes=base - ddr + available, evidence="synthetic capacity regression")
     selection = ImageSelection(design, bin_dir(), target_memory=profile)
-    first, _ = app._attention_groups(selection.candidates, 32, 8, False)
+    first, _ = app._attention_groups(selection.candidates, 32, 8, "scale")
     assert max(first) > 3  # The gate admits a stream longer than the window schedule [3, 3, 2].
     attempts = []
 
     def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
-        sizes, images = app._attention_groups(tiles, 32, 8, False)
+        sizes, images = app._attention_groups(tiles, 32, 8, "scale")
         attempts.append(sizes)
         app._layout(SimpleNamespace(inputs=[], returns=[], constants={}), {}, tiles,
                     sequences=[list(images.values())], clock=100_000_000, workspace_bytes=131_072, calls=[])
@@ -264,7 +339,7 @@ def test_stream_search_proves_window_first(monkeypatch, onchip, capacity, expect
 
     tiles = SimpleNamespace(selection=selection, admits=admits, image=lambda count, _: (count,))
     monkeypatch.setattr(app, "_tile_image", lambda tiles, panels, seeded, readout, mask, count: (count, None))
-    sizes, _ = app._attention_groups(tiles, 32, 64, False)
+    sizes, _ = app._attention_groups(tiles, 32, 64, "scale")
     assert max(sizes) == expected
     assert probes[:3] == [2, 2, 3]  # First and resident-side variants, then the window maximum.
     if onchip or capacity < 3:
@@ -279,7 +354,7 @@ def test_stream_search_keeps_refused_window_schedule(monkeypatch):
     tiles = SimpleNamespace(selection=SimpleNamespace(geometry=geometry, onchip=False),
                             admits=lambda *args, **kwargs: False)
     monkeypatch.setattr(app, "_tile_image", lambda *args: (None, None))
-    assert app._attention_groups(tiles, 32, 64, False) is None
+    assert app._attention_groups(tiles, 32, 64, "scale") is None
 
 
 @pytest.mark.parametrize("high, limit, capacity, expected, probes", [

@@ -326,3 +326,13 @@ def test_fp32_softmax_entry(width, target, tmp_path, chip_router):
     negative = replay(row, (changed,), *target, tmp_path / "negative")
     assert not np.array_equal(negative, expected)
     np.testing.assert_array_equal(negative, chip_reference(chip_router, row.name, torch.from_numpy(changed.view(np.float32))))
+
+
+def test_positive_zero_mask_words():
+    _, rtl = device.penguin()
+    words = np.arange(65536, dtype=np.uint16)
+    finite = words[(words & 0x7f80) != 0x7f80]
+    actual = rtl.binary("add", finite, np.zeros_like(finite))
+    np.testing.assert_array_equal(actual, np.where(finite == 0x8000, 0, finite))
+    refused = np.array([0x7fc0, 0xffc0], dtype=np.uint16)
+    np.testing.assert_array_equal(rtl.binary("add", refused, np.zeros_like(refused)), [0x7fc0, 0x7fc0])

@@ -59,6 +59,9 @@ def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
             raise Refusal('published call differs from its placed region')
         if 'members' in call and (not device or len(region['operations']) < 2):
             raise Refusal('unexpected chain members on a single call')
+        if 'zero_mask' in call and (not device or len(region['operations']) != 1
+                                    or region['operations'][0] not in qk_scales):
+            raise Refusal('unexpected fused QK mask')
         if not device:
             continue
         if len(region['operations']) > 1:
@@ -80,7 +83,14 @@ def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
         elif row is QK_SCALE:
             if name != row.name or call.get('unit') != unit or key not in qk_scales:
                 raise Refusal('published contraction differs from its placed fused operation')
-            site, producer = qk_scales[key]
+            site, producer, mask = qk_scales[key]
+            if mask is not None:
+                if (call.get('zero_mask') != mask or site != mask['add']
+                        or call.get('source_families') != {mask['cast']: 'f32_to_bf16', site: 'add'}):
+                    raise Refusal('published zero mask differs from its placed QK readout')
+                site = mask['scale']
+            elif 'zero_mask' in call or 'source_families' in call:
+                raise Refusal('unexpected fused QK mask')
             if (not site or not producer or call.get('source_sites') != [site]
                     or call.get('fused_producer_site') != producer):
                 raise Refusal('published contraction differs from its placed fused sites')
@@ -127,7 +137,7 @@ class AuthoredStages:
                               authored=True, policy_sha=source.metadata['policy_sha256'],
                               onchip=self.jtag, target_memory=memory, mapping=tile_mapping(source))
         adapter = mixed.adapter
-        self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
+        self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]), adapter.zero_masks.get(op))
                           for key, op in adapter.nodes.items() if op in adapter.qk_scales}
         self.chains = {}
         for keys in adapter.chains:
@@ -243,6 +253,7 @@ class AuthoredStages:
             selected['device_source_sites'] = sites | dict.fromkeys(repeated_permutations, 'permute')
         maps = {site: call['source_operand_maps'] for call in calls if 'source_operand_maps' in call
                 for site in call.get('source_sites', ())}
+        maps.update({call['zero_mask']['add']: call['zero_mask']['maps'] for call in calls if 'zero_mask' in call})
         if maps:
             selected['device_source_operand_maps'] = maps
         literals = {site: call['source_literal'] for call in deployment['calls'] if 'source_literal' in call

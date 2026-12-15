@@ -618,3 +618,94 @@ def test_unmasked_scaled_scores(case, qk_matmul):
         assert row["cover"] == [wide.name, terminal.args[0].name, terminal.name]
     else:
         assert not rows
+
+
+def test_private_zero_mask_readout(qk_matmul, monkeypatch):
+    from hashlib import sha256
+    import numpy as np
+    from atlas_mlir_native.authored_capture import _cast_sites, _fp32_literal_sites, check_qk_scale_source
+    from atlas_mlir_native.families import QK_SCALE, source_family
+    from atlas_mlir_native.mixed_authored import _site
+    from m2m.api import _convert_exported_program
+
+    class Scores(torch.nn.Module):
+        def forward(self, q, k, exponent, mask):
+            x = qk_matmul(q, exponent, k, exponent) * 0.125
+            scores = x.bfloat16() + mask
+            return scores.float().softmax(-1).bfloat16()
+
+    inputs = (torch.zeros((1, 2, 3, 64), dtype=torch.uint8), torch.zeros((1, 2, 4, 64), dtype=torch.uint8),
+              torch.zeros((), dtype=torch.int32), torch.zeros((1, 1, 3, 4), dtype=torch.bfloat16))
+    saved = torch.export.export(Scores(), inputs)
+    adapter = object.__new__(AuthoredSource)
+    adapter.fp32_cast_sites = _cast_sites(saved)
+    adapter.qk_scale_sites = _fp32_literal_sites(saved, QK_SCALE, check_qk_scale_source, single_use=True)
+    module = _convert_exported_program(saved, inputs, conv_lowering=None, decompositions=decompositions("chip_bf16"),
+                                       source_results=()).module
+    module.verify()
+    add, = (op for op in module.walk() if op.name == "linalg.generic" and _site(op) == "add")
+    scores, mask = add.inputs
+    cast = scores.owner
+    scale = cast.inputs[0].owner
+    adapter.source_results = {(_site(op), 0): op.results[0] for op in (cast, scale)}
+    adapter.staged = {0: (source_family("aten.softmax.int"), [], [add.results[0]])}
+    adapter.reductions = {0: None}
+    adapter.qk_scales, adapter.zero_masks = {}, {}
+    adapter.slots = {"arg0": mask}
+    raw = np.zeros((1, 1, 3, 4), np.uint16)
+    adapter.constants = {"arg0": raw}
+    arguments = [SimpleNamespace(target="constant")]
+    adapter.folded_constants = {}
+    adapter._check_constant_bindings(arguments)
+    assert not adapter._zero_mask_readout(add)
+    digest = sha256(raw.tobytes()).hexdigest()
+    claim = dict(binding="constant", dtype="bf16", shape=list(raw.shape), sha256=digest)
+    adapter.folded_constants = {"where": claim}
+    adapter._check_constant_bindings(arguments)
+    matched_scale, matched_cast, proof = adapter._zero_mask_readout(add)
+    assert (matched_scale, matched_cast) == (scale, cast)
+    assert not adapter.zero_masks
+    assert proof == dict(scale="mul", cast=_site(cast), add="add", mask="where", sha256=digest,
+                         maps=[[0, 1, 2, 3], [0, None, 2, 3]])
+    for bits in (1, 0x8000, 0xff7f, 0x7f80):
+        raw.flat[-1] = bits
+        with pytest.raises(ValueError, match="imported constant"):
+            adapter._check_constant_bindings(arguments)
+        claim["sha256"] = sha256(raw.tobytes()).hexdigest()
+        adapter._check_constant_bindings(arguments)
+        assert not adapter._zero_mask_readout(add)
+    raw.flat[-1] = 0
+    claim["sha256"] = digest
+    adapter._check_constant_bindings(arguments)
+    from xdsl.dialects.func import ReturnOp
+    for value in (scores, add.results[0], cast.inputs[0]):
+        escape = ReturnOp(value)
+        assert not adapter._zero_mask_readout(add)
+        escape.drop_all_references()
+
+    from atlas_mlir_native import device_image
+    from atlas_mlir_native.mixed_authored import _qk_scale_match
+
+    match = _qk_scale_match(scale, adapter.qk_scale_sites)
+    baseline = {scale: match, cast: (cast.outputs[0].owner,), add: (add.outputs[0].owner,)}
+    monkeypatch.setattr(adapter, "covers", lambda op: baseline.get(op, ()))
+    adapter.image_selection = SimpleNamespace(optional={}, allows=lambda *a, **kw: False)
+    adapter.qk_scales[scale] = match[0]
+    block = add.parent_block()
+    refused = adapter._covering(block)
+    assert not adapter.readout_choices and not adapter.zero_masks
+    assert [refused[op] for op in baseline] == list(baseline.values())
+    adapter.image_selection.allows = lambda *a, **kw: kw["zero_mask"]
+    with monkeypatch.context() as patch:
+        patch.setattr(device_image, "load_policy", lambda root: SimpleNamespace(plan={"placement": {}}))
+        separate = adapter._covering(block)
+        search, = adapter.readout_choices
+        assert search["selected"] == search["baseline"] == ["mul", _site(cast), "add"]
+        assert [separate[op] for op in baseline] == list(baseline.values())
+        assert not adapter.zero_masks and adapter.qk_scales == {scale: match[0]}
+    fused = adapter._covering(block)
+    search, = adapter.readout_choices
+    assert search["selected"] == [search["alternatives"][-1]["id"]]
+    assert not fused[scale] and not fused[cast] and set(fused[add]) == {
+        *match, scale, cast, cast.outputs[0].owner, add.outputs[0].owner}
+    assert adapter.zero_masks == {add: proof} and adapter.qk_scales == {add: match[0]}

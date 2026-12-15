@@ -115,6 +115,8 @@ def _describe(adapter, *, views=False, authored=False):
             except DeviceWindowOverflow:
                 withdraw(metadata["dispatch_search"], max(adapter.chains, key=len), refused)
                 continue
+        if getattr(adapter, "readout_choices", None):
+            metadata["readout_choices"] = adapter.readout_choices
         return description | metadata
 
 
@@ -231,7 +233,8 @@ def load_mixed(source, output, *, design=None):
     adapter = _source(source, output, build=False, manifest=manifest, design=design, views=views)
     description = _describe(adapter, views=views, authored=manifest["format"] == "authored_bundle")
     interface = output / "interface.mlir"
-    if (manifest.get("dispatch_search") != description.get("dispatch_search")
+    if (manifest.get("readout_choices") != description.get("readout_choices")
+            or manifest.get("dispatch_search") != description.get("dispatch_search")
             or manifest.get("interface") != description.get("interface")
             or (interface.read_text() if interface.exists() else None) != description.get("interface")):
         raise ValueError("mixed program differs from its selected dispatches")
