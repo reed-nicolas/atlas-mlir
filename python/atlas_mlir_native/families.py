@@ -49,6 +49,7 @@ class Family:
     transport: str = ""
     params: tuple = ()
     fp32_binary: str = ""
+    fp32_forms: tuple = ()
     inputs: tuple = field(init=False, default=())
 
     @property
@@ -63,7 +64,8 @@ class Family:
         elif self.sequence or self.plan or self.params or self.axes or self.layout:
             object.__setattr__(self, "inputs", check_sequence(self))
         if self.fp32_binary:
-            object.__setattr__(self, "inputs", ("x",) if self.fp32_binary in ("mul_one", "integral_exp2") else ("x", "w"))
+            unary = self.fp32_binary in ("mul_one", "integral_exp2", "square")
+            object.__setattr__(self, "inputs", ("x",) if unary else ("x", "w"))
         if self.lowered and not self.cast and bool(self.bound) == bool(self.arithmetic_sha256):
             raise ValueError(f"{self.name}: expected either a host bound or a full-word digest")
         if self.arithmetic_sha256 and (self.inputs != ("x",) or self.plan):
@@ -115,6 +117,39 @@ def standalone_operand_maps(row, shape, operands):
     else:
         return None
     return tuple(identity if operand == shape else projected for operand in operands)
+
+
+def fp32_product_rhs_mask(width, feature):
+    """Torch 2.10 x86 DEFAULT. Bit i selects the right payload for two NaNs."""
+    if width % 16 == 0:
+        return 0x3070 if feature else 0x0007
+    if width < 16 and (not feature or width % 2 == 0):
+        return 0xffff
+    return None
+
+
+def fp32_form(row, types, shape, maps, literal):
+    """Match declared FP32 inputs in source order against their logical affine maps."""
+    rank = len(shape)
+    if not rank or not maps:
+        return None
+    identity = tuple(range(rank))
+    axes = {"dense": identity, "last_singleton": (*identity[:-1], None), "literal": ()}
+    if rank > 1:
+        axes["feature"] = identity[-1:]
+    for dtypes, roles in row.fp32_forms:
+        if (types == dtypes and ("literal" in roles) == (literal is not None)
+                and maps == tuple(axes.get(role) for role in roles)):
+            if row.fp32_binary == "mul" and fp32_product_rhs_mask(shape[-1], "feature" in roles) is None:
+                return None
+            return roles
+    return None
+
+
+def fp32_literal_word(value):
+    if type(value) is float and isfinite(value) and abs(value) <= float.fromhex("0x1.fffffep127"):
+        return struct.unpack("<I", struct.pack("<f", value))[0]
+    return None
 
 
 def bf16_literal_word(value):
@@ -288,13 +323,18 @@ QUANTIZE_REDUCTIONS = (
 
 QUANTIZE_ROW = Family("quantize_act", sequence=QUANTIZE_REDUCTIONS, plan="tile", axes="last2", layout="flat")
 FP32_ADD = Family("fp32_add", source="aten.add.Tensor", fp32_binary="add",
+                  fp32_forms=((("f32", "f32"), ("dense", "literal")),),
                   kwargs=(("alpha", 1, 1),))
 FP32_SUB = Family("fp32_sub", source="aten.sub.Tensor", fp32_binary="sub",
                   kwargs=(("alpha", 1, 1),))
-FP32_MUL = Family("fp32_mul", source="aten.mul.Tensor", fp32_binary="mul")
+FP32_MUL = Family("fp32_mul", source="aten.mul.Tensor", fp32_binary="mul",
+                  fp32_forms=((("f32", "f32"), ("dense", "last_singleton")),
+                              (("bf16", "f32"), ("feature", "dense"))))
 FP32_MUL_ONE = Family("fp32_mul_one", source="aten.mul.Tensor", fp32_binary="mul_one",
                       literals=(("other", 1.0),))
 FP32_INTEGRAL_EXP2 = Family("fp32_integral_exp2", source="aten.exp2.default", fp32_binary="integral_exp2")
+FP32_SQUARE = Family("fp32_square", source="aten.pow.Tensor_Scalar", fp32_binary="square",
+                     fp32_forms=((("f32",), ("dense",)),), literals=(("exponent", 2),))
 FP32_ROTARY = Family("fp32_rotary", fp32_binary="rotary")
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
@@ -424,6 +464,7 @@ FAMILIES = (
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
     Family("permute", source="aten.permute.default", transport="aligned_dma"),
     FP32_INTEGRAL_EXP2,
+    FP32_SQUARE,
     Family("concat", source="aten.cat.default", transport="aligned_dma"),
     Family("repeat_reshape", source="aten.reshape.default", transport="aligned_dma"),
     Family("materialize_slice", source="aten.slice.Tensor", transport="affine_view"),

@@ -3,10 +3,9 @@
 from copy import deepcopy
 from dataclasses import dataclass
 import json
-from math import copysign, isfinite, prod
+from math import copysign, prod
 import operator
 from pathlib import Path
-import struct
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -30,7 +29,9 @@ from .authored_constants import fold_constants, prove_constants
 from .authored_gather import gather_sites
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
-from .families import FP32_MUL_ONE, QK_SCALE, bf16_literal_word, source_families, source_family
+from .families import (
+    FP32_MUL_ONE, QK_SCALE, bf16_literal_word, fp32_form, fp32_literal_word, source_families, source_family,
+)
 from .mixed import digest
 from .model_import import decompositions
 from .reference_eval.evaluator import (
@@ -469,13 +470,14 @@ def _cast_sites(saved):
     return sites
 
 
-def _fp32_binary_sites(saved):
-    from torch import Tensor, float32
+def _fp32_binary_sites(saved, *, covered=()):
+    from torch import Tensor, float32, strided
     from torch.fx import Node
 
     sites = {}
     for node in saved.graph.nodes:
-        if node.op != "call_function" or len(node.args) != 2 or not isinstance(node.args[0], Node):
+        if (node.name in covered or node.op != "call_function"
+                or len(node.args) != 2 or not isinstance(node.args[0], Node)):
             continue
         target = str(node.target)
         inplace = target == "aten.add_.Tensor"
@@ -488,9 +490,8 @@ def _fp32_binary_sites(saved):
             continue
         result = node.meta.get("val")
         literal = None
-        if not isinstance(right, Node):
-            if (row.fp32_binary != "mul" or type(right) is not float or not isfinite(right)
-                    or abs(right) > float.fromhex("0x1.fffffep127")):
+        if row.fp32_binary != "square" and not isinstance(right, Node):
+            if row.fp32_binary not in ("mul", "add") or fp32_literal_word(right) is None:
                 continue
             literal = right
         inputs = [arg.meta.get("val") for arg in node.args if isinstance(arg, Node)]
@@ -507,9 +508,9 @@ def _fp32_binary_sites(saved):
                          and tuple(inputs[0].shape) == (left.args[0],)
                          and left.kwargs.keys() <= {"dtype", "device", "pin_memory"}
                          and left.kwargs.get("pin_memory") in (None, False))
-        if literal is not None and types[0] not in ("bf16", "i64"):
+        if literal is not None and row.fp32_binary == "mul" and types[0] not in ("bf16", "i64"):
             continue
-        source = dict(target=target, kwargs=dict(node.kwargs), results=[
+        source = dict(target=target, args=node.args, kwargs=dict(node.kwargs), results=[
             dict(dtype=str(result.dtype), shape=tuple(result.shape), device=str(result.device))])
         try:
             operands = [(kind, tuple(value.shape)) for kind, value in zip(types, inputs, strict=True)]
@@ -521,12 +522,17 @@ def _fp32_binary_sites(saved):
                 producer_targets=tuple(str(arg.target) if isinstance(arg, Node) else None for arg in node.args))
         except ValueError:
             continue
-        sites[node.name] = dict(family=row.name, maps=maps, operands=[arg.name for arg in node.args if isinstance(arg, Node)],
-                                types=types)
+        binding = dict(family=row.name, maps=maps, operands=[arg.name for arg in node.args if isinstance(arg, Node)],
+                       types=types)
+        if row.fp32_binary == "mul" and fp32_form(row, tuple(types), result.shape, maps, literal):
+            if not all(t.layout is strided and t.is_contiguous() for t in (*inputs, result)):
+                continue
+            binding["contiguous"] = True
         if result.dtype != float32:
-            sites[node.name]["narrow"] = True
+            binding["narrow"] = True
         if literal is not None:
-            sites[node.name]["literal"] = struct.unpack("<I", struct.pack("<f", literal))[0]
+            binding["literal"] = fp32_literal_word(literal)
+        sites[node.name] = binding
     return sites
 
 
@@ -974,7 +980,8 @@ def capture_authored(source, output):
         receipt["atlas"]["integral_exp2_sites"] = scales
         source_results = sorted(set(source_results) | {
             (name, 0) for site, entry in scales.items() for name in (site, entry["table"])})
-    if binaries := _fp32_binary_sites(saved):
+    covered = {site for item in candidates.values() for site in item["cover"]}
+    if binaries := _fp32_binary_sites(saved, covered=covered):
         receipt["atlas"]["fp32_binary_sites"] = binaries
         source_results = sorted(set(source_results) | {
             (name, 0) for entry in binaries.values() for name in entry["operands"] if name not in native_sites}

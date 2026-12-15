@@ -28,7 +28,7 @@ from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
+from .families import QK_SCALE, bind_vpu_literal, family, fp32_form, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
@@ -1010,9 +1010,10 @@ def _fp32_phase(tiles, match, op, entry, *,
     row, maps = match
     shape = op.results[0].type.get_shape()
     values = inputs if inputs is not None else rotary[0].inputs if rotary else op.inputs
-    widths = tuple(exact_float_device.DTYPE_WIDTHS[_dtype(value)[0]] for value in values[:len(maps)])
+    types = tuple(_dtype(value)[0] for value in values[:len(maps)])
     if literal is not None:
-        widths += (4,)
+        types += ("f32",)
+    widths = tuple(exact_float_device.DTYPE_WIDTHS[kind] for kind in types)
     narrow = _dtype(op.results[0])[0] == "bf16"
     output_width = 2 if narrow else 4
     count = prod(shape)
@@ -1020,19 +1021,22 @@ def _fp32_phase(tiles, match, op, entry, *,
     if rotary and lanes % 64:
         raise ValueError("FP32 rotary tile must hold a whole number of full rows")
     needed = -(-count // lanes)
-    # Bounded scalar loops leave headroom under the instruction limit.
-    # Each physical slice has two input spans, a result span and a status word.
-    max_tiles = min(1 if row.fp32_binary == "mul" else 4,
-                    geometry.input_slots // len(widths), geometry.output_slots - 1)
+    form = fp32_form(row, types, shape, maps, literal)
+    limit = 1 if row.fp32_binary == "mul" else 4
+    if form:
+        limit = 5 if "feature" in form else 3
+    max_tiles = min(limit, geometry.input_slots // len(widths), geometry.output_slots - 1)
     if max_tiles <= 0:
         raise ValueError("FP32 row cannot fit the selected DMA windows")
     launches = -(-needed // max_tiles)
     width = -(-needed // launches)
-    key = row.name, width, widths, output_width
+    short_row = bool(form and row.fp32_binary == "mul" and shape[-1] < 16)
+    key = row.name, width, widths, output_width, form, short_row
 
     def build(work):
         image, ports = fp32_image.lower_image(row, geometry, width, widths, selection.design,
-                                             selection.binaries, work, narrow=narrow)
+                                             selection.binaries, work, narrow=narrow, full_domain=bool(form),
+                                             row_width=shape[-1])
         return image, ports, True, None, work
 
     index, _, (inputs, outputs), _, _ = tiles.image(key, build)
@@ -1774,6 +1778,8 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                 calls[index]["source_sites"] = [site.data for site in producer.attributes["prov.original_sites"]]
                 if len(row.inputs) > 1:
                     calls[index]["source_operand_maps"] = match[1]
+                if row.fp32_binary == "add" and layout["literal"] is not None:
+                    calls[index]["source_literal"] = dict(operand=1, dtype="f32", bits=layout["literal"])
                 if producer in adapter.fp32_split_sites:
                     calls[index]["elided_sites"] = sorted({
                         site.data for view in adapter.fp32_split_sites[producer]

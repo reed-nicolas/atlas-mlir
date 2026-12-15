@@ -2,6 +2,7 @@
 
 from . import vpu_image
 from .device_image import prove_instruction_budget
+from .families import fp32_product_rhs_mask
 from .float_virtual import Builder, S, narrow_bf16, signed_integer_to_f32, widen_bf16
 
 SIGN = 0x80000000
@@ -65,7 +66,7 @@ def add(builder, left, right):
     return op("or", choose(inf, result, large_inf), sign), bad
 
 
-def multiply(builder, left, right):
+def multiply(builder, left, right, *, unroll=False, feature=False):
     """Multiply full significands into two words before one FP32 rounding."""
     op, cmp, choose, c = builder.binary, builder.compare, builder.select, builder.constant
 
@@ -103,7 +104,22 @@ def multiply(builder, left, right):
         total = op("add", low, op("and", a, selected))
         return [op("add", high, cmp("ult", total, low)), total, imm("shl", multiplier, 1)]
 
-    high, low, _ = builder.loop("significand_product", 24, [c(0), c(0), imm("shl", b, 8)], step)
+    if feature:
+        # Widened BF16 has sixteen trailing zero bits even after normalization.
+        # Its eight significant bits times 24 fit in one unsigned word.
+        product = c(0)
+        for bit in reversed(range(16, 24)):
+            selected = op("sub", c(0), imm("and", imm("shr", a, bit), 1))
+            product = op("add", imm("shl", product, 1), op("and", b, selected))
+        high, low = imm("shr", product, 16), imm("shl", product, 16)
+    else:
+        product = [c(0), c(0), imm("shl", b, 8)]
+        if unroll:
+            for bit in range(24):
+                product = step(bit, product)
+        else:
+            product = builder.loop("significand_product", 24, product, step)
+        high, low, _ = product
     carry = imm("and", imm("shr", high, 15), 1)
     shift = op("or", c(20), carry)
     shifted_low = op("shr", low, shift)
@@ -153,7 +169,7 @@ def ports(geometry, tiles, widths, *, narrow=False):
     return inputs, outputs
 
 
-def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=False):
+def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=False, full_domain=False, row_width=16):
     lanes = tile_lanes(geometry, widths)
     output_width = 2 if narrow else 4
     lines = [
@@ -201,6 +217,9 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=Fal
                 nan = builder.compare("ult", c(INFINITY), op("and", word, c(MAGNITUDE)))
                 result = op("or", word, op("shl", nan, c(22)))
                 invalid = c(0)
+            elif row.fp32_binary == "square":
+                word, = words
+                result, invalid = multiply(builder, word, word, unroll=True)
             elif row.fp32_binary == "integral_exp2":
                 # The significand of 2**exponent is exactly one. Biased
                 # exponents 1..254 give normal FP32 words with zero fraction.
@@ -208,9 +227,24 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=Fal
                 biased = op("add", exponent, c(127))
                 result = op("shl", biased, c(23))
                 invalid = builder.compare("ule", c(254), op("sub", biased, c(1)))
+            elif row.fp32_binary == "mul":
+                result, invalid = multiply(builder, *words, unroll=full_domain,
+                                           feature=full_domain and widths[0] == 2)
             else:
-                arithmetic = multiply if row.fp32_binary == "mul" else add
-                result, invalid = arithmetic(builder, *words)
+                result, invalid = add(builder, *words)
+            if full_domain:
+                nan = c(0xffc00000)
+                is_nan = [builder.compare("ult", c(INFINITY), op("and", word, c(MAGNITUDE))) for word in words]
+                if row.fp32_binary == "mul":
+                    mask = fp32_product_rhs_mask(row_width, widths[0] == 2)
+                    if mask is None or lanes % 16:
+                        raise ValueError("unproved FP32 product NaN order")
+                    right = op("and", op("shr", c(mask), op("and", lane, c(15))), c(1))
+                    is_nan[1] = op("and", is_nan[1], op("or", right, op("xor", is_nan[0], c(1))))
+                for word, take in zip(words, is_nan, strict=True):
+                    nan = builder.select(op("or", word, c(0x00400000)), nan, take)
+                result = builder.select(nan, result, invalid)
+                invalid = c(0)
             if narrow:
                 result = narrow_bf16(builder, result, canonical_nan=True)
             builder.store("result", lane, result, output_width)
@@ -229,14 +263,16 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=Fal
     return "\n".join(lines) + "\n"
 
 
-def lower_image(row, geometry, tiles, widths, design, binaries, out, *, narrow=False):
+def lower_image(row, geometry, tiles, widths, design, binaries, out, *, narrow=False, full_domain=False, row_width=16):
     inputs, outputs = ports(geometry, tiles, widths, narrow=narrow)
-    source = virtual_program(row, geometry, tiles, widths, inputs, outputs, narrow=narrow)
+    source = virtual_program(row, geometry, tiles, widths, inputs, outputs, narrow=narrow, full_domain=full_domain,
+                             row_width=row_width)
     image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
     return image, (inputs, outputs)
 
 
-def compile_image(row, geometry, tiles, widths, design, binaries, out, *, narrow=False):
-    image = lower_image(row, geometry, tiles, widths, design, binaries, out, narrow=narrow)
+def compile_image(row, geometry, tiles, widths, design, binaries, out, *, narrow=False, full_domain=False, row_width=16):
+    image = lower_image(row, geometry, tiles, widths, design, binaries, out, narrow=narrow, full_domain=full_domain,
+                             row_width=row_width)
     prove_instruction_budget(out, binaries)
     return image

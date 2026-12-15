@@ -4,7 +4,6 @@ from hashlib import sha256
 import json
 from functools import cached_property
 from math import prod
-import struct
 
 import numpy as np
 from xdsl.dialects.arith import ConstantOp, FastMathFlagsAttr
@@ -20,8 +19,9 @@ from .authored_rotary import match_rotary, match_split
 from . import dense_alias
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
-    vpu_implementation,
+    DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE,
+    VPU_SOURCES, bf16_literal_word, bind_norm, family, fp32_form, fp32_literal_word, source_families,
+    source_family, standalone_operand_maps, vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
 from .source_ops import Atlas, QKMatmulOp
@@ -216,7 +216,7 @@ def _static_slice(op, operand, axis, start, size, step):
 
 def _fp32_binary_match(op, sites, producers, *, narrow=False):
     if (op.name != "linalg.generic" or op.library_call is not None
-            or len(op.inputs) != 2 or len(set(op.inputs)) != 2 or len(op.results) != 1):
+            or len(set(op.inputs)) != len(op.inputs) or len(op.results) != 1):
         return None
     site = op.attributes.get("prov.original_sites", ())
     if len(site) != 1 or (binding := sites.get(site.data[0].data)) is None:
@@ -225,7 +225,7 @@ def _fp32_binary_match(op, sites, producers, *, narrow=False):
         return None
     result = op.results[0].type
     operands = binding["operands"]
-    if len(operands) != (1 if "literal" in binding else 2):
+    if len(operands) + int("literal" in binding) != len(op.inputs):
         return None
     if (not isinstance(result, TensorType) or result.element_type not in ((f32, bf16) if narrow else (f32,))
             or any(not isinstance(value.type, TensorType) or value.type.element_type not in (f32, bf16, i64)
@@ -238,13 +238,21 @@ def _fp32_binary_match(op, sites, producers, *, narrow=False):
         return None
     row = next((row for row in source_families(_at(op, "prov.aten"))
                 if row.fp32_binary and row.name == binding["family"]), None)
-    if row is None:
+    if row is None or len(op.inputs) != len(row.inputs):
         return None
     shape = result.get_shape()
     maps = vpu_operand_maps(row, op)
     logical = tuple(tuple(axes) for axes in binding["maps"])
     literal = binding.get("literal")
-    if literal is not None:
+    if (row.fp32_binary == "mul" and fp32_form(row, tuple(binding["types"]), shape, logical, literal)
+            and binding.get("contiguous") is not True):
+        return None
+    square = row.fp32_binary == "square"
+    if square and ("literal" in binding or narrow or types != (f32,)):
+        return None
+    if "literal" in binding:
+        if type(literal) is not int or len(op.inputs) != 2 or logical != (tuple(range(len(shape))), ()):
+            return None
         splat = op.inputs[1].owner
         if not isinstance(splat, SplatOp) or splat.dynamicSizes or not op.inputs[1].has_one_use():
             return None
@@ -252,7 +260,7 @@ def _fp32_binary_match(op, sites, producers, *, narrow=False):
         constant = scalar.owner
         if (not isinstance(constant, ConstantOp) or not scalar.has_one_use() or scalar.type != f32
                 or not isinstance(constant.value, FloatAttr)
-                or struct.unpack("<I", struct.pack("<f", constant.value.value.data))[0] != literal
+                or constant.value.type != f32 or fp32_literal_word(constant.value.value.data) != literal
                 or any(member.attributes.get("prov.original_sites") != site for member in (constant, splat))):
             return None
     actual_maps = (logical[0], tuple(range(len(shape)))) if literal is not None else logical
@@ -261,12 +269,13 @@ def _fp32_binary_match(op, sites, producers, *, narrow=False):
     indices = [index for index, dtype in enumerate(types) if dtype != arithmetic_type]
     if any(types[index] not in promote for index in indices):
         return None
-    body = tuple(promote[types[index]] for index in indices) + (f"arith.{row.fp32_binary}f", "linalg.yield")
+    arithmetic = "mul" if square else row.fp32_binary
+    body = tuple(promote[types[index]] for index in indices) + (f"arith.{arithmetic}f", "linalg.yield")
     if (maps != actual_maps
             or not _stage(op, body, site, shape, maps, direct_binary=False)):
         return None
     block = op.body.block
-    operands = list(block.args[:2])
+    operands = [block.args[0]] * 2 if square else list(block.args[:2])
     *promotions, compute, terminator = block.ops
     for cast, index in zip(promotions, indices, strict=True):
         if tuple(cast.operands) != (operands[index],) or cast.results[0].type != arithmetic_type:
@@ -869,6 +878,7 @@ class AuthoredSource(TypedSource):
                 site, = op.attributes["prov.original_sites"]
                 for index, value in enumerate(results):
                     producers[(site.data, index)] = value
+        self._bind_fp32_forms(block)
         self._bind_fp32_opmath(block)
         self._bind_rotaries(block)
         self._bind_fp32_casts(block)
@@ -939,8 +949,62 @@ class AuthoredSource(TypedSource):
             self._fp32_cast_inputs[op] = inputs
             self._fp32_cast_members.update(covered)
 
+    def _bind_fp32_forms(self, block):
+        from merlin.compiler.placement.automatic import apply_patterns
+
+        from atlas_mlir.toolchain import data_root
+
+        ops = list(block.ops)
+        indices = {op: i for i, op in enumerate(ops)}
+        regions, proved = [], {}
+        self._fp32_forms = set()
+        for op in ops:
+            match = _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)
+            if match is None:
+                continue
+            row, maps = match
+            binding = self.fp32_binary_sites[_site(op)]
+            literal = binding.get("literal")
+            form = fp32_form(row, tuple(binding["types"]), op.results[0].type.get_shape(), maps, literal)
+            if not form:
+                continue
+            self._fp32_forms.add(op)
+            members = [op.outputs[0].owner]
+            inputs = tuple(op.inputs[:len(binding["operands"])])
+            if literal is not None:
+                splat = op.inputs[1].owner
+                members.extend((splat, splat.input.owner))
+            root = self._terminal_cast(op)
+            if root is not None and self._allows_fp32(match, root, inputs=inputs, literal=literal):
+                members.extend((op, root.outputs[0].owner))
+            elif self._allows_fp32(match, op, inputs=inputs, literal=literal):
+                root = op
+            else:
+                continue
+            proved[root] = op, match, inputs, literal
+            regions.append(dict(ops=sorted(indices[m] for m in (*members, root)),
+                                mapping=row.name, parameters={"window": form}))
+        if not regions:
+            return
+        plan = json.loads((data_root() / "global-opt/plan.json").read_text())
+        fusion = plan["placement"]["automatic"].get("fusion", {})
+        _, placement = apply_patterns(block, self.image_selection.design, regions, fusion, skip_shared=True)
+        for _, region, _ in placement.regions:
+            *members, root = (ops[i] for i in region["ops"])
+            op, match, inputs, literal = proved[root]
+            self.fp32_binaries[root] = match
+            self._fp32_cast_cover[root] = tuple(members)
+            self._fp32_cast_inputs[root] = inputs
+            self._fp32_cast_members.update(members)
+            self._fp32_literals[root] = literal
+            if root is not op:
+                self.fp32_casts[root] = (root,)
+                self.fp32_cast_producers[root] = op
+
     def _bind_fp32_opmath(self, block):
         for op in block.ops:
+            if op in self._fp32_forms:
+                continue
             site = _site(op)
             binding = self.fp32_binary_sites.get(site, {})
             literal = binding.get("literal")
@@ -1011,7 +1075,7 @@ class AuthoredSource(TypedSource):
             self._rotary_members.update(views)
 
     def _fp32_candidate(self, op):
-        if op in self._fp32_cast_members or op in self._fp32_cast_cover:
+        if op in self._fp32_forms or op in self._fp32_cast_members or op in self._fp32_cast_cover:
             return None
         if op in self.fp32_rotaries:
             return self.fp32_binaries[op], self._rotary_cover[op]
@@ -1042,6 +1106,16 @@ class AuthoredSource(TypedSource):
         binding = self._checked_cast(op, row.name)
         return binding is not None and op.inputs[0] is self.source_results.get((binding["operand"], 0))
 
+    def _terminal_cast(self, op, rotary=None):
+        uses = tuple(op.results[0].uses)
+        consumer = uses[0].operation if len(uses) == 1 else None
+        binding = self._checked_cast(consumer, "f32_to_bf16")
+        if binding is not None and consumer.inputs[0] is op.results[0] and (
+                (rotary is not None and binding["operand"] == _site(rotary))
+                or (binding["operand_single_use"] and self.source_results.get((binding["operand"], 0)) is op.results[0])):
+            return consumer
+        return None
+
     def _bind_fp32_casts(self, block):
         if not self.fp32_cast_sites:
             return
@@ -1067,12 +1141,8 @@ class AuthoredSource(TypedSource):
             # The paired rotary packer alternates between identically typed halves.
             if rotary and any(left.type != right.type for left, right in zip(inputs[:2], inputs[2:], strict=True)):
                 inputs, widened = list(values), []
-            uses = tuple(op.results[0].uses)
-            consumer = uses[0].operation if len(uses) == 1 else None
-            binding = self._checked_cast(consumer, "f32_to_bf16")
-            narrowed = binding is not None and consumer.inputs[0] is op.results[0] and (
-                (rotary and binding["operand"] == _site(members[0]))
-                or (binding["operand_single_use"] and self.source_results.get((binding["operand"], 0)) is op.results[0]))
+            consumer = self._terminal_cast(op, members[0] if rotary else None)
+            narrowed = consumer is not None
             if not widened and not narrowed:
                 continue
             root = consumer if narrowed else op

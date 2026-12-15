@@ -647,15 +647,24 @@ def _check_repeat_reshape_source(node, args, kwargs, producers, values, target_r
 
 def check_fp32_binary_source(row, node, operands, *, literal=None, exact_integer=False, producer_targets=()):
     """Validate the saved, static FP32 boundary for a scalar-lowered binary row."""
-    from ..families import standalone_operand_maps
+    from ..families import fp32_form, fp32_literal_word, standalone_operand_maps
 
     result_dtype = _dtype(node["results"][0]["dtype"])
     shape = _vpu_result_shape(node, dtype=result_dtype)
     kwargs = node.get("kwargs", {})
-    if not shape or len(operands) != 2 or not all(operands):
-        raise ValueError("FP32 row requires two operands and a non-scalar result")
+    if not shape or len(operands) != len(row.inputs) or not all(operands):
+        raise ValueError("FP32 row requires its declared operands and a non-scalar result")
     types = tuple(_dtype(dtype) for dtype, _ in operands)
     dims = tuple(tuple(dims) for _, dims in operands)
+    maps = standalone_operand_maps(row, shape, dims)
+    form = result_dtype == "f32" and fp32_form(row, types, shape, maps, literal)
+    if row.fp32_binary == "square":
+        args = node["args"]
+        if (node["target"] != row.source or kwargs or len(args) != 2
+                or type(args[1]) is not int or args[1] != row.literals[0][1]
+                or not form):
+            raise ValueError("FP32 square requires one FP32 tensor and integer exponent two")
+        return maps
     inplace_add = (node["target"] == "aten.add_.Tensor" and row.fp32_binary == "add"
                    and result_dtype == "bf16" and types == ("bf16", "f32") and dims == (shape, shape))
     if ((node["target"] != row.source and not inplace_add)
@@ -663,7 +672,12 @@ def check_fp32_binary_source(row, node, operands, *, literal=None, exact_integer
             or any(type(kwargs.get(name, default)) not in (int, float) or kwargs.get(name, default) != required
                    for name, required, default in row.kwargs)):
         raise ValueError("FP32 binary row requires its declared source operation and modifiers")
-    maps = standalone_operand_maps(row, shape, dims)
+    if form:
+        if literal is not None and fp32_literal_word(literal) is None:
+            raise ValueError("FP32 add requires a finite FP32 literal")
+        return maps
+    if literal is not None and row.fp32_binary != "mul":
+        raise ValueError("FP32 row has no matching literal form")
     identity = tuple(range(len(shape)))
     head_projection = len(shape) == 4 and maps in (
         (identity, (0, 1, None, 3)), ((0, 1, None, 3), identity))
@@ -815,6 +829,13 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.fp32_binary == "square":
+        _arity(args, kwargs, 2)
+        source = _tensor(args[0])
+        if claimed_sites or type(args[1]) is not int or args[1] != node["args"][1]:
+            raise ValueError("FP32 square requires a fixed exponent and identity map")
+        check_fp32_binary_source(row, node, ((source.dtype, source.raw.shape),))
+        rules["fp32_full_domain"] = True
     elif row.fp32_binary == "mul_one":
         _arity(args, kwargs, 2)
         source = args[0]
@@ -843,8 +864,20 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
                                    for arg in node["args"]))
         declared = operand_maps.get(claimed_sites[0]) if claimed_sites else None
         identity = tuple(range(len(node["results"][0]["shape"])))
-        if (any(site in literals for site in claimed_sites)
-                or (declared is None and maps != (identity, identity))
+        from ..families import fp32_form, fp32_literal_word
+
+        types = tuple(arg.dtype if isinstance(arg, Tensor) else "f32" for arg in args)
+        rules["fp32_full_domain"] = bool(fp32_form(row, types, node["results"][0]["shape"], maps, literal))
+        if row.fp32_binary == "add" and literal is not None:
+            claim = literals.get(claimed_sites[0]) if claimed_sites else None
+            bits = fp32_literal_word(node["args"][1])
+            if (bits is None or bits != fp32_literal_word(literal)
+                    or claim != {"operand": 1, "dtype": "f32", "bits": bits}
+                    or type(claim["bits"]) is not int or type(claim["operand"]) is not int):
+                raise ValueError("FP32 add literal differs from the saved source")
+        elif any(site in literals for site in claimed_sites):
+            raise ValueError("unexpected FP32 literal claim")
+        if ((declared is None and maps != (identity, identity))
                 or (declared is not None and (declared != [list(axes) for axes in maps]
                                               or any(type(axis) is not int for axes in declared
                                                      for axis in axes if axis is not None)))):

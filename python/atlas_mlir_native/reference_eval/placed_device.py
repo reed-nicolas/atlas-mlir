@@ -588,6 +588,10 @@ def call(target, args, kwargs, rules):
         return Tensor(result.view(np.uint32), "f32")
     if row is not None and row.fp32_binary:
         _rtl(rules)
+        if (row.fp32_binary == "mul" and rules.get("fp32_full_domain")
+                and not all(isinstance(x, Tensor) and x.raw.flags.c_contiguous for x in args)):
+            raise ValueError("FP32 broadcast multiplication requires contiguous source tensors")
+
         def fp32(value):
             if not isinstance(value, Tensor):
                 return np.float32(value)
@@ -597,9 +601,16 @@ def call(target, args, kwargs, rules):
             return bits.view(np.float32)
 
         with np.errstate(invalid="ignore", over="ignore", under="ignore"):
-            operation = {"add": np.add, "sub": np.subtract, "mul": np.multiply}[row.fp32_binary]
-            result = operation(*(fp32(value) for value in args), dtype=np.float32)
-        if np.any(np.isnan(result)):
+            if row.fp32_binary == "square":
+                result = np.square(fp32(args[0]), dtype=np.float32)
+            else:
+                operation = {"add": np.add, "sub": np.subtract, "mul": np.multiply}[row.fp32_binary]
+                left, right = map(fp32, args)
+                result = operation(left, right, dtype=np.float32)
+                if row.fp32_binary == "mul" and rules.get("fp32_full_domain") and np.isnan(result).any():
+                    from .host import _product_nan_words
+                    _product_nan_words(args, left, right, result)
+        if not rules.get("fp32_full_domain") and np.any(np.isnan(result)):
             raise ValueError("FP32 binary row refuses NaNs and undefined arithmetic")
         value = Tensor(result.view(np.uint32), "f32")
         if rules.get("fp32_result_dtype") == "bf16":

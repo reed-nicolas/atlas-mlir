@@ -349,6 +349,23 @@ def _constructor(target, args, kwargs):
     return _pack(np.full(shape, fill), dtype)
 
 
+def _product_nan_words(args, left, right, result):
+    from ..families import FP32_MUL, fp32_form, fp32_product_rhs_mask, standalone_operand_maps
+
+    if not all(x.raw.flags.c_contiguous for x in args):
+        return
+    maps = standalone_operand_maps(FP32_MUL, result.shape, (left.shape, right.shape))
+    form = fp32_form(FP32_MUL, tuple(x.dtype for x in args), result.shape, maps, None)
+    if not form:
+        return
+    width = result.shape[-1]
+    mask = fp32_product_rhs_mask(width, "feature" in form)
+    both = np.isnan(left) & np.isnan(right)
+    prefer_right = (mask >> (np.arange(width) % 16)) & 1
+    words = np.where(prefer_right, right.view(np.uint32), left.view(np.uint32))
+    np.copyto(result.view(np.uint32), words | 0x00400000, where=both)
+
+
 def _binary(target, args, kwargs, rules):
     op = _BINARY[target]
     _signature(args, kwargs, 2, allowed=("alpha",) if op in {"add", "sub"} else ())
@@ -381,6 +398,8 @@ def _binary(target, args, kwargs, rules):
         raise ValueError("integer true-division promotion is not qualified")
     with np.errstate(all="ignore"):
         result = operations[op](a, b)
+    if op == "mul" and dtype == "f32" and all(isinstance(x, Tensor) for x in args) and np.isnan(result).any():
+        _product_nan_words(args, a, b, result)
     if op in {"eq", "ne", "lt", "le", "gt", "ge"}:
         return _pack(result, "bool")
     if dtype == "bf16" and "source_family" in rules:

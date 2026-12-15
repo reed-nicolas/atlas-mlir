@@ -41,17 +41,39 @@ the folded image passes the DMA, timing, memory and instruction-count checks.
 
 ## Numerics
 
-Authored FP32 addition lowers to scalar integer instructions. Capture binds both saved tensor operands
+Authored FP32 addition lowers to scalar integer instructions. Capture binds the saved operands
 and the static broadcast maps. Placement requires the same operands and an ordinary parallel add, with
 only the importer's exact BF16 promotion allowed when one operand is BF16. The image widens such a
 word by shifting it left 16 bits, aligns the operands with guard, round and sticky bits, and rounds once
-to nearest, ties to even. Signed zero, subnormals and finite overflow follow FP32 arithmetic. NaN
-operands and opposite infinities set the device status and the caller refuses the result. The terminal
+to nearest, ties to even. Signed zero, subnormals and finite overflow follow FP32 arithmetic. For the original tensor
+add, NaN operands and opposite infinities set the device status and the caller refuses the result. The terminal
 QK image retains its BF16 transport, while the separate add handles general FP32 results and projected
 mask loads. Subtraction uses the same image arithmetic with the right operand sign bit inverted.
 Projected FP32 multiplication retains the complete 48-bit significand product in two scalar words. It then rounds
-once after normalization and, for a subnormal result, exponent adjustment. It refuses NaN operands
+once after normalization and, for a subnormal result, exponent adjustment. The original projections refuse NaN operands
 and zero times infinity. Binary rows preserve the source's individual rounding points.
+
+A final singleton can scale an FP32 tensor. A trailing BF16 feature vector widens exactly
+before multiplying an FP32 tensor. A square requires integer exponent 2
+and must lower to one input multiplied by itself. An FP32 add with
+unit alpha can take a private constant splat when its bits match the source literal
+rounded to FP32. A bound reduction keeps its full source chain.
+
+These four forms declare their ordered operand types and axes in the FP32 family rows.
+Merlin selects proved windows and checks that only their exits have external readers.
+The images quiet a NaN operand, retaining its sign and payload. For two NaNs
+the Torch 2.10 x86 DEFAULT product order repeats every 16 columns for contiguous
+rows. Both broadcast products require contiguous strided FX inputs and result.
+Placement checks the captured layout claim and the references check the original
+operand strides before applying the payload rule. The right
+operand wins at offsets 0 through 2 for singleton scaling and 4 through 6,
+12, and 13 for the feature product. Short rows use the right operand throughout.
+Mixed vector and tail rows and odd short feature rows stay on the host.
+Invalid products such as zero times infinity produce `0xffc00000`.
+The FP32 exit preserves these words. Only a private explicit narrowing cast converts
+NaNs to BF16 `0x7fc0`. A counted launch handles three tiles for the square or singleton
+product and five for the feature product. A normalized BF16 significand times an
+FP32 significand fits in 32 bits before alignment to the common rounding step.
 
 Authored activation quantize places fixed tensor scales and BF16 dynamic head scales with `ref` arithmetic and `uint8` codes on Atlas. For a static FP32 source, each tile rounds the original FP32 words to BF16 with ties to even and canonicalizes NaNs before PACK. The chunks all use the declared tensor exponent and stitch the codes in source order.
 
