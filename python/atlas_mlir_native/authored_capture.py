@@ -766,6 +766,29 @@ def _permutation_sites(nodes):
     return sites
 
 
+def _negated_slice(neg):
+    from torch import Tensor, bfloat16
+    from torch.fx import Node
+
+    from .affine_layout import view_geometry
+
+    if neg.op != "call_function" or str(neg.target) != "aten.neg.default" or len(neg.args) != 1 or neg.kwargs:
+        return None
+    high = neg.args[0]
+    if (not isinstance(high, Node) or high.op != "call_function" or str(high.target) != "aten.slice.Tensor"
+            or not high.args or not isinstance(high.args[0], Node)):
+        return None
+    base, *args = high.args
+    values = [node.meta.get("val") for node in (base, high)]
+    if any(not isinstance(t, Tensor) or t.dtype != bfloat16 or t.device.type != "cpu" for t in values):
+        return None
+    try:
+        geometry = view_geometry(str(high.target), *(tuple(t.shape) for t in values), args, high.kwargs)
+    except ValueError:
+        return None
+    return dict(site=high.name, operand=base.name, geometry=list(geometry))
+
+
 def _concat_sites(nodes):
     from torch import Tensor, bfloat16, float32
     from torch.fx import Node
@@ -796,6 +819,8 @@ def _concat_sites(nodes):
             continue
         sites[node.name] = dict(operands=[value.name for value in operands], axis=axis, width=width,
                                 input_shapes=[list(shape) for shape in shapes], output_shape=list(output_shape))
+        if len(operands) == 2 and (edge := _negated_slice(operands[0])):
+            sites[node.name]["negated_slice"] = edge
     return sites
 
 
@@ -957,6 +982,8 @@ def capture_authored(source, output):
         for name, binding in concats.items():
             source_results.add((name, 0))
             source_results.update((operand, 0) for operand in binding["operands"])
+            if edge := binding.get("negated_slice"):
+                source_results.update(((edge["site"], 0), (edge["operand"], 0)))
     if affine_views := _affine_view_sites(live_nodes, concats):
         receipt["atlas"]["affine_view_sites"] = affine_views
         for name, binding in affine_views.items():

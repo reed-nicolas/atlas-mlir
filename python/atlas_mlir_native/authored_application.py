@@ -28,7 +28,7 @@ from .authored_host import compile_region
 from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_exponents
 from .native_support import TARGET_IDENTITY
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
+from .families import QK_SCALE, bind_vpu_literal, family, source_family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
@@ -900,6 +900,9 @@ def _layout_image(selection, segments, out):
     inputs = [dict(address=address, bytes=count)
               for address, count in zip(addresses, input_sizes, strict=True)]
     output = dict(address=dst, bytes=physical_size)
+    if segments[0]["mode"] == "neg":
+        digest = source_family("aten.neg.default").arithmetic_sha256
+        vpu_image._check_arithmetic(image, inputs, [output], digest, out, half_bytes=segments[0]["block_bytes"])
     if size != physical_size:
         output["logical_bytes"] = size
     return image, (inputs, output), True, None, out
