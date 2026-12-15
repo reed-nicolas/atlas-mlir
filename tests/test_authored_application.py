@@ -171,7 +171,7 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
     mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
     attempts = []
 
-    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None, window_only=False):
         attempts.append((tiles.packed_weights, host_root))
         stream = ("cast", "bf16_to_f32", 51200)
         if stream not in tiles.layout_refusals:
@@ -192,7 +192,7 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
     assert len(attempts) == 4
 
 
-@pytest.mark.parametrize("available, expected", [(482_896, 4), (339_264, 2), (339_200, "overflow")])
+@pytest.mark.parametrize("available, expected", [(482_896, 4), (341_568, 2), (341_504, "overflow")])
 def test_ddr_layout_overflow_retries_smaller_row_batches(monkeypatch, tmp_path, available, expected):
     """A DDR row batch beyond the window that overflows the linked layout shrinks toward the window schedule."""
     import os
@@ -219,7 +219,7 @@ def test_ddr_layout_overflow_retries_smaller_row_batches(monkeypatch, tmp_path, 
     assert first > 2
     attempts = []
 
-    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None, window_only=False):
         count, admitted = app._row_batches(tiles, k, bias=False, masks=[1], row_tiles=rows)
         attempts.append(count)
         for size in {min(count, rows - row) for row in range(0, rows, count)}:
@@ -904,7 +904,7 @@ def test_ddr_layout_retry_shares_refusals_between_attention_and_columns(monkeypa
     assert selection.allows(app._linear_phase, adapter, linear, "proof")
     attempts = []
 
-    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None, window_only=False):
         refused = set(tiles.layout_refusals)
         _, attention = app._attention_phase(tiles, adapter, pv, "atlas_phase_0")
         _, columns = app._linear_phase(tiles, adapter, linear, "atlas_phase_1")
@@ -984,8 +984,8 @@ def test_ddr_publication_replans_column_streams(tmp_path, monkeypatch, columns, 
                               constants=dict(w=np.zeros((columns, 1), np.uint8), we=np.zeros((columns, 1), np.int32)),
                               nodes={"linear": linear}, intrinsics={"linear": ("atlas.qlinear",)})
     step = SimpleNamespace(target="device", inputs=reads, outputs=adapter.returns, release=())
-    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=[step], storage=lambda slot: slot), program_sha256="test",
-                            manifest={"regions": [{"operations": ["linear"]}]})
+    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=[step], aliases={}, storage=lambda slot: slot),
+                            program_sha256="test", manifest={"regions": [{"operations": ["linear"]}]})
     if with_gather:
         table_shape, result_shape = (8, 16), (1, 16)
         table, = Block(arg_types=[TensorType(i32, table_shape)]).args
@@ -1069,7 +1069,7 @@ def test_ddr_publication_raises_its_first_overflow(tmp_path, monkeypatch):
 
     errors, refusals = [], iter([True, False, True, False])
 
-    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None, window_only=False):
         errors.append(app.DeviceWindowOverflow(f"{'dense' if host_root else 'packed'} attempt {len(errors)}"))
         raise errors[-1]
 
@@ -1156,8 +1156,8 @@ def test_ddr_publication_refuses_a_vpu_stream_with_column_streams(tmp_path, monk
         intrinsics={"linear": ("atlas.qlinear",), "add": (vpu_implementation(row),)})
     steps = [SimpleNamespace(target="device", inputs=reads, outputs=("out",), release=()),
              SimpleNamespace(target="device", inputs=("lhs", "rhs"), outputs=("sum",), release=())]
-    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=steps, storage=lambda slot: slot), program_sha256="test",
-                            manifest={"regions": [{"operations": ["linear"]}, {"operations": ["add"]}]})
+    mixed = SimpleNamespace(adapter=adapter, graph=SimpleNamespace(steps=steps, aliases={}, storage=lambda slot: slot),
+                            program_sha256="test", manifest={"regions": [{"operations": ["linear"]}, {"operations": ["add"]}]})
     if packed:
         narrow, narrow_exp = Block(arg_types=[TensorType(i8, (16, 1)), TensorType(i32, (16, 1))]).args
         resident = QLinearOp.build(operands=[*pack.results, narrow, narrow_exp, None],
@@ -1460,7 +1460,7 @@ def test_ddr_publication_downshifts_column_pv_and_vpu_streams_largest_first(tmp_
     assert selection.allows(app._linear_phase, adapter, linear, "proof")
     attempts, errors = [], []
 
-    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None, window_only=False):
         _, columns = app._linear_phase(tiles, adapter, linear, "atlas_phase_0")
         _, adds, _ = app._vpu_phase(tiles, row, add, "atlas_phase_1", operand_maps=((0, 1), (0, 1)))
         _, attention = app._attention_phase(tiles, adapter, pv, "atlas_phase_2")
@@ -1512,9 +1512,94 @@ def test_ddr_publication_downshifts_column_pv_and_vpu_streams_largest_first(tmp_
         assert raised.value is errors[0] and chain[-1] is errors[-1]
 
 
-@pytest.mark.parametrize("onchip, cap, refused, expected", [
-    (True, 20, (), None), (False, 20, (), 20), (False, 4, (), None), (False, 40, (32,), 14), (False, 40, (9,), None)])
-def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap, refused, expected):
+def test_same_count_streams_keep_the_indexed_layout_refusals(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from m2m.ir.decompositions import _elementwise
+    from merlin.contracts import load_design
+    from xdsl.dialects.builtin import BFloat16Type, TensorType
+    from xdsl.ir import Block
+
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.families import FAMILIES
+    from atlas_mlir_native.soc import SOC
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    base = ImageSelection(design, bin_dir()).geometry.input_base
+    ddr = SOC.memory_region("ddr").base
+    bf16 = BFloat16Type()
+    norm_row, add_row = (next(row for row in FAMILIES if row.name == name) for name in ("layer_norm", "add"))
+    x = SimpleNamespace(type=TensorType(bf16, (130, 720)))
+    norm = SimpleNamespace(results=[x])
+    kind = TensorType(bf16, (40, 1024))
+
+    def compute(values, _):
+        instruction = arith.AddfOp(*values)
+        return [instruction], instruction.result
+
+    (_, add), _ = _elementwise(list(Block(arg_types=[kind, kind]).args), kind, compute)
+
+    def plan(tiles):
+        _, norms, norm_dma = app._staged_phase(tiles, (norm_row, None, (x,), 720, 1), norm, "atlas_phase_0")
+        _, adds, add_dma = app._vpu_phase(tiles, add_row, add, "atlas_phase_1", operand_maps=((0, 1), (0, 1)))
+        deployment = app._layout(SimpleNamespace(inputs=[], returns=[], constants={}), {}, tiles,
+                                 sequences=[norms, adds], clock=100_000_000, workspace_bytes=4096, calls=[])[0]
+        need = deployment["window_required_bytes"] + deployment["window_image_reserve_bytes"]
+        assert tiles.bounds == {key: tiles.selection.bounds[key] for key in tiles}
+        return (len(norms), len(adds), norm_dma, add_dma), need, set(tiles.same_count_streams)
+
+    def selection_for(available):
+        profile = dict(profile="review", agfi="review", profile_sha256="0" * 64, base=ddr,
+                       capacity_bytes=base - ddr + available, evidence="synthetic capacity regression")
+        return ImageSelection(design, bin_dir(), target_memory=profile), profile
+
+    wide, profile = selection_for(1 << 24)
+    measured = {}
+    for same_count in (False, True):
+        tiles = wide.publication(design, bin_dir(), onchip=False, target_memory=profile)
+        tiles.same_count = same_count
+        measured[same_count] = plan(tiles)
+    (launches, indexed_need, _), (tied_launches, tied_need, streams) = measured[False], measured[True]
+    # The saved image words alone would let the one-launch LayerNorm stream fit.
+    assert launches == tied_launches == (1, 1, 130 * 8 * 2048, 40 * 3 * 2048)
+    assert streams == {app._VpuStreamKey(("vpu-stream", add_row.name, add_row.sequence), 40)}
+    assert tied_need < indexed_need
+    near, profile = selection_for(tied_need)
+    final = []
+
+    def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None, window_only=False):
+        result, _, _ = plan(tiles)
+        stream, = streams
+        indexed = (add_row.name, 40, add_row.sequence)
+        chosen, other = (stream, indexed) if tiles.same_count else (indexed, stream)
+        assert chosen in tiles and other not in tiles
+        assert tiles[chosen][1] == near._images[chosen][0]
+        assert len(near._images[stream][0]) < len(near._images[indexed][0])
+        assert tiles.bounds[chosen] == near.bounds[chosen] > 0
+        assert near.bounds[stream] != near.bounds[indexed]
+        final.append((result, window_only, tiles.same_count, set(tiles.layout_refusals)))
+
+    monkeypatch.setattr(app, "_packed_parameters", lambda *args: set())
+    monkeypatch.setattr(app, "_publish_application", publish)
+    mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=near))
+    expected = (2, 1, 2 * (65 * 2 + 6) * 2048, 40 * 3 * 2048)
+    refused = {app._VpuStreamKey(("staged-stream", norm_row, 720), 130)}
+    for only in (True, False):
+        final.clear()
+        app.publish_application(mixed, design, tmp_path / "application", clock=1, binaries=bin_dir(),
+                                runtime=None, target_memory=profile, window_only=only)
+        assert final == [(expected, only, compact, refused) for compact in ([False] if only else [False, True])]
+
+
+
+@pytest.mark.parametrize("onchip, cap, refused, prefer, expected", [
+    (True, 20, (), True, None), (False, 20, (), False, 20), (False, 4, (), False, None), (False, 4, (), True, 4),
+    (False, 40, (32,), False, 14), (False, 40, (9,), False, None), (False, 40, (9,), True, 4),
+    (False, 40, (7,), True, None)])
+def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap, refused, prefer, expected):
     from types import SimpleNamespace
     from atlas_mlir_native.authored_application import _ColumnKey, _VpuStreamKey, _ddr_vpu_count
 
@@ -1528,7 +1613,33 @@ def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap
     # A linked-layout refusal halves the bound of its own family only.
     refusals = {_VpuStreamKey(("stream",), size) for size in refused} | {
         _VpuStreamKey(("other",), 4), _ColumnKey(2, False, "scale", 1, 2, 1), ("stream", 4)}
-    tiles = SimpleNamespace(selection=SimpleNamespace(onchip=onchip), admits=admits, layout_refusals=refusals)
-    plan = _ddr_vpu_count(tiles, 40, 4, ("stream",), lambda size: (_VpuStreamKey(("stream",), size), None))
+    tiles = SimpleNamespace(selection=SimpleNamespace(onchip=onchip), admits=admits, layout_refusals=refusals,
+                            same_count=True, same_count_streams=set())
+    plan = _ddr_vpu_count(tiles, 40, 4, ("stream",), lambda size: (_VpuStreamKey(("stream",), size), None),
+                          lambda key, build: prefer)
     assert (None if plan is None else plan[0]) == expected
-    assert tried[:1] == ([] if onchip or refused == (9,) else [8])
+    assert tried[:1] == ([] if onchip or refused == (7,) else [4] if refused == (9,) else [8])
+
+
+def test_smaller_staged_tie_loses_on_repeated_mask_dma():
+    from types import SimpleNamespace
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.families import FAMILIES
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    tiles = selection.candidates
+    row = next(r for r in FAMILIES if r.name == "layer_norm")
+    value = SimpleNamespace(type=builtin.TensorType(builtin.bf16, (8, 720)))
+    _, launches, dma = app._staged_phase(tiles, (row, None, (value,), 720, 1),
+                                        SimpleNamespace(results=[value]), "phase")
+    key = app._VpuStreamKey(("staged-stream", row, 720), 8)
+    stream, ports, *_ = selection._images[key]
+    (chosen, (_, indexed, indexed_ports, _, _)), = tiles.items()
+    assert chosen == (row, 720, 8) and launches == [0]
+    assert len(stream) < len(indexed)
+    assert app._staged_dma_bytes(ports, 8) > dma == app._staged_dma_bytes(indexed_ports)
+    assert not tiles.same_count_streams

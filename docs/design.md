@@ -83,6 +83,8 @@ These DDR images may exceed what the boundary window admits: row batches and QK 
 
 Pointwise VPU images and staged row reductions also stream beyond the indexed tile windows in DDR. The planner first proves the existing indexed schedule, then grows a counted DMA loop through private staging until the shared image gate refuses it or the whole call fits. Each iteration runs the same pointwise sequence or complete staged row reduction, including its masks and rounding boundaries. On chip the indexed schedule stays; a refused stream keeps the last proved schedule. Each stream is layout optional in the same linked-DDR retry: a refused stream halves its bound like a column stream, down to the indexed schedule. A streamed staged reduction reloads its masks in every group, and its published DMA bytes count them that way.
 
+On a launch tie, the DDR planner also proves a counted loop at the indexed count of at least two tiles or groups. It keeps a strictly smaller image only if the stream adds no DMA traffic, including repeated mask loads. The indexed plan determines linked window refusals and the packed or dense weight layout before publication substitutes smaller images. Chain qualification uses that same indexed layout.
+
 No schedule on this page changes arithmetic. Each one changes only where operands live or how often they are loaded, and each candidate still passes the instruction-memory, allocation, DMA, timing, and publication checks that the default schedule passes. A candidate that fails a check is refused, not relaxed.
 
 ## Pipelines

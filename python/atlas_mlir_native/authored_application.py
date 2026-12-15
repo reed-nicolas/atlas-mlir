@@ -995,20 +995,30 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 _VpuStreamKey = namedtuple("_VpuStreamKey", "family count")
 
 
-def _ddr_vpu_count(tiles, needed, today, family, candidate):
+def _ddr_vpu_count(tiles, needed, today, family, candidate, prefer):
     """Grow a DDR stream of `family` from today's proved count, or return None.
 
     Every candidate is a layout-optional image of the shared gate, so a linked
     DDR layout overflow may refuse it. A refused count halves the next bound,
-    as for a column stream. On chip, or when no larger count is admitted, the
-    indexed schedule stays.
+    as for a column stream. On a launch tie only the indexed count can win,
+    after the indexed layout has determined the refusals.
     """
     if tiles.selection.onchip:
         return None
     limit = min([needed, *(key.count // 2 for key in tiles.layout_refusals
                            if isinstance(key, _VpuStreamKey) and key.family == family)])
-    if limit <= today:
+
+    def tie():
+        if today > 1 and today <= limit:
+            key, build = candidate(today)
+            if tiles.admits(key, build, layout_optional=True) and prefer(key, build):
+                tiles.same_count_streams.add(key)
+                if tiles.same_count:
+                    return today, key, build
         return None
+
+    if limit <= today:
+        return tie()
     best, low, high = None, today, min(2 * today, limit)
 
     def admit(count):
@@ -1030,7 +1040,7 @@ def _ddr_vpu_count(tiles, needed, today, family, candidate):
         even = -(-needed // launches)
         if even < best[0]:
             admit(even)
-    return best if best and -(-needed // best[0]) < -(-needed // today) else None
+    return best if best and -(-needed // best[0]) < -(-needed // today) else tie()
 
 
 def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None, input_views=()):
@@ -1056,7 +1066,7 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None, input_views
         return image, frame, True, None, work
 
     # Prove the existing indexed schedule before considering an optional stream.
-    selection._prove(key, build)
+    indexed = selection._prove(key, build)[0]
     family = ("vpu-stream", row.name, row.sequence)
 
     def candidate(size):
@@ -1065,7 +1075,9 @@ def _vpu_phase(tiles, row, op, entry, *, operand_maps, literal=None, input_views
                 row, size, selection.design, geometry, selection.binaries, work)
             return image, (inputs, dict(outputs[0], bytes=size * geometry.result_bytes)), True, None, work
         return _VpuStreamKey(family, size), stream
-    plan = _ddr_vpu_count(tiles, needed, width, family, candidate)
+
+    plan = _ddr_vpu_count(tiles, needed, width, family, candidate,
+                          lambda k, b: len(selection._prove(k, b)[0]) < len(indexed))
     if plan is not None:
         width, key, build = plan
         launches = -(-needed // width)
@@ -1544,7 +1556,7 @@ def _staged_phase(tiles, match, op, entry, *, mapping=None, image_dir=None):
         else:
             count, stream = key[2], False
     elif image_dir is None and not selection.onchip:
-        selection._prove(key, build)
+        indexed, indexed_ports, *_ = selection._prove(key, build)
         family = ("staged-stream", row, width)
 
         def candidate(size):
@@ -1553,7 +1565,13 @@ def _staged_phase(tiles, match, op, entry, *, mapping=None, image_dir=None):
                     row, size * parts, selection.design, geometry, selection.binaries, work, group_width=width)
                 return image, ports, True, None, work
             return _VpuStreamKey(family, size), stream
-        plan = _ddr_vpu_count(tiles, groups, count // parts, family, candidate)
+
+        def prefer(k, b):
+            image, ports, *_ = selection._prove(k, b)
+            return (len(image) < len(indexed)
+                    and _staged_dma_bytes(ports, count // parts) <= _staged_dma_bytes(indexed_ports))
+
+        plan = _ddr_vpu_count(tiles, groups, count // parts, family, candidate, prefer)
         if plan is not None:
             group_count, key, build = plan
             launches = -(-groups // group_count)
@@ -2043,15 +2061,22 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         return
 
     def publish(packed, host_root=None):
-        def packed_tiles():
-            tiles = make_tiles()
+        host_phases = {}
+
+        def attempt(tiles, _):
             tiles.packed_weights = packed
+            tiles.same_count = False
+            _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles, host_phases=host_phases,
+                                 host_root=host_root, window_only=window_only)
             return tiles
 
-        host_phases = {}
-        _retry_layout(packed_tiles, lambda tiles, _: _publish_application(
-            mixed, out, clock=clock, runtime=runtime, tiles=tiles, host_phases=host_phases, host_root=host_root,
-            window_only=window_only))
+        indexed = _retry_layout(make_tiles, attempt)
+        if not window_only and indexed.same_count_streams:
+            compact = make_tiles()
+            compact.packed_weights = packed
+            compact.layout_refusals = indexed.layout_refusals
+            _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=compact, host_phases=host_phases,
+                                 host_root=host_root)
 
     packed = _packed_parameters(mixed, selection)
     try:
@@ -2300,7 +2325,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                            host_temporaries=host_temporaries)
     placement, plans, workspace, params, offsets = _layout(
         adapter, types, tiles, sequences=sequences, clock=clock, workspace_bytes=driver.workspace_bytes, calls=calls)
-    if window_only:
+    if window_only or (not tiles.same_count and tiles.same_count_streams):
         return
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})

@@ -149,6 +149,8 @@ class ImageTiles(dict):
         self.packed_weights = set()
         self.layout_streams = set()
         self.layout_refusals = set()
+        self.same_count = True
+        self.same_count_streams = set()
 
     def image(self, key, build, *, parameter=None):
         placed_key = (*key, parameter) if parameter is not None else key
