@@ -20,6 +20,7 @@ from .authored_rotary import match_rotary, match_split
 from . import dense_alias
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
+    HALF_ROTATION,
     DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
@@ -840,6 +841,8 @@ class AuthoredSource(TypedSource):
                 raise ValueError(f"imported constant differs from the authenticated source at {site}")
 
     def bind_source(self, block):
+        self.layouts.clear()
+        self.layout_inputs.clear()
         self.gathers.clear()
         self.qk_scales.clear()
         self.fp32_binaries.clear()
@@ -876,6 +879,71 @@ class AuthoredSource(TypedSource):
         self._bind_fp32_casts(block)
         self._bind_integral_exp2(block)
         self._bind_reductions()
+        return self._bind_half_rotations(block)
+
+    def _bind_half_rotations(self, block):
+        from merlin.compiler.placement.automatic import apply_patterns
+        from merlin.compiler.placement.pattern import match_pattern
+
+        from atlas_mlir.toolchain import data_root
+
+        ops = list(block.ops)
+        indices = {op: i for i, op in enumerate(ops)}
+        regions, proved = [], {}
+        for op in ops:
+            group = match_pattern(op, HALF_ROTATION)
+            if group is None or (candidate := self._admit_rotation(group)) is None:
+                continue
+            layout, inputs = candidate
+            proved[op] = layout, inputs
+            regions.append(dict(ops=sorted(indices[item] for item in group.values()),
+                                mapping=layout[0].source, parameters={"window": layout[1]}))
+        if not regions:
+            return super().bind_source(block)
+        plan = json.loads((data_root() / "global-opt/plan.json").read_text())
+        fusion = plan["placement"]["automatic"].get("fusion", {})
+        indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion, skip_shared=True)
+        for _, region, _ in placement.regions:
+            op = ops[region["ops"][-1]]
+            layout, inputs = proved[op]
+            self.layouts[op] = (layout, 1)
+            self.layout_inputs[op] = inputs
+        return indexed
+
+    def _admit_rotation(self, ops):
+        from .authored_application import _layout_phase
+        from .layout_transport import rotation_segments
+
+        low, high, neg, concat = (ops[k] for k in ("low", "high", "neg", "concat"))
+        joined = self._concat_match(concat)
+        view = self._affine_view_match(low)
+        match = vpu_match(neg)
+        if (joined is None or view is None or match is None or match[0].name != "neg"
+                or neg.library_call is not None or neg.body.block.first_op.fastmath != FastMathFlagsAttr("none")
+                or self.source_results.get((_site(neg), 0)) is not neg.results[0]
+                or _at(high, "prov.aten") != "aten.slice.Tensor"):
+            return None
+        (row, claim, _), inputs, _ = view
+        base, = inputs
+        shape = base.type.get_shape()
+        axis = len(shape) - 1
+        if (not shape or shape[-1] % 32 or concat.results[0].type != base.type
+                or joined[1]["concat_axis"] != axis):
+            return None
+        half = shape[-1] // 2
+        edge = self.concat_sites[_site(concat)].get("negated_slice")
+        if (edge is None or edge["site"] != _site(high)
+                or self.source_results.get((edge["site"], 0)) is not neg.inputs[0]
+                or self.source_results.get((edge["operand"], 0)) is not base
+                or edge["geometry"] != [axis, half, half, 1]
+                or not _static_slice(low, base, axis, 0, half, 1)
+                or not _static_slice(high, base, *edge["geometry"])):
+            return None
+        claim.update(joined[1], source_families={_site(low): row.name, _site(neg): match[0].name})
+        layout = joined[0], claim, rotation_segments(shape)
+        if not self.image_selection.allows(_layout_phase, layout, concat, "proof", operation=concat):
+            return None
+        return layout, inputs
 
     def _bind_reductions(self):
         from .authored_application import _staged_phase
@@ -1103,6 +1171,8 @@ class AuthoredSource(TypedSource):
         return selection is not None and selection.allows(_fp32_phase, match, op, "proof", operation=op, **layout)
 
     def covers(self, op):
+        if op in self.layouts:
+            return ()
         if op in self.reductions:
             return self.staged[op][1][:-1]
         if op in self.reduction_members:
