@@ -104,6 +104,8 @@ def _describe(adapter, *, views=False, authored=False):
         from .connected import schedule as select_schedule
 
         commands, schedule = select_schedule(adapter, commands, aliases)
+        if adapter.bias_epilogues:
+            schedule["pattern_search"] = adapter.cover_search
     edges = {"aliases": aliases} if aliases else {}
     regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings), **edges)
     description = {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
@@ -217,6 +219,7 @@ def load_mixed(source, output, *, design=None):
     description = _describe(adapter, views=views, authored=manifest["format"] == "authored_bundle")
     interface = output / "interface.mlir"
     if (manifest.get("dispatch_search") != description.get("dispatch_search")
+            or manifest.get("pattern_search") != description.get("pattern_search")
             or manifest.get("interface") != description.get("interface")
             or (interface.read_text() if interface.exists() else None) != description.get("interface")):
         raise ValueError("mixed program differs from its selected dispatches")

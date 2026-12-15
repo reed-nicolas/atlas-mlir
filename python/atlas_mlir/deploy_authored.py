@@ -44,7 +44,7 @@ def tile_mapping(source):
     return MAPPINGS[selected]
 
 
-def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
+def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None, bias_epilogues=None):
     from atlas_mlir_native import dense_alias
     from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
     from atlas_mlir_native.families import FAMILIES, QK_SCALE, family, vpu_family
@@ -77,6 +77,13 @@ def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
             if not (call.get('elided_sites') and call.get('source_buffer') in region['inputs']
                     and call.get('launches_per_invocation') == 0 and name is None and 'unit' not in call):
                 raise Refusal('published view differs from its placed alias')
+        elif bias_epilogues and key in bias_epilogues:
+            site, producer, maps = bias_epilogues[key]
+            if (not row or not row.epilogue or name != row.name or call.get('unit') != unit
+                    or call.get('source_sites') != [site] or call.get('fused_producer_site') != producer
+                    or call.get('source_operand_maps') != maps):
+                raise Refusal('published bias epilogue differs from its placed sites or maps')
+            continue
         elif row is QK_SCALE:
             if name != row.name or call.get('unit') != unit or key not in qk_scales:
                 raise Refusal('published contraction differs from its placed fused operation')
@@ -117,7 +124,7 @@ class AuthoredStages:
     def build(self, arguments):
         from atlas_mlir_native.authored_application import publish_application
         from atlas_mlir_native.mixed import compile_mixed
-        from atlas_mlir_native.mixed_authored import _site
+        from atlas_mlir_native.mixed_authored import _site, vpu_match, vpu_operand_maps
         from .deploy import board_settings
         from .deployment_pmu import deploy_memory
 
@@ -129,6 +136,10 @@ class AuthoredStages:
         adapter = mixed.adapter
         self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
                           for key, op in adapter.nodes.items() if op in adapter.qk_scales}
+        self.bias_epilogues = {
+            key: (_site(op), _site(adapter.bias_epilogues[op]), [list(m) for m in vpu_operand_maps(vpu_match(op)[0], op)])
+            for key, op in adapter.nodes.items() if op in adapter.bias_epilogues
+        }
         self.chains = {}
         for keys in adapter.chains:
             records = []
@@ -202,7 +213,8 @@ class AuthoredStages:
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
-        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains)
+        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains,
+                                 getattr(self, 'bias_epilogues', None))
         source = context['authored_export']
         binding = context['authored_capture_binding']
         calls = [member for call in deployment['calls'] for member in call.get('members', [call])]

@@ -24,7 +24,7 @@ from .families import (
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
-from .source_ops import Atlas, QKMatmulOp
+from .source_ops import Atlas, QKMatmulOp, QLinearOp
 
 
 def _literals(op):
@@ -880,15 +880,17 @@ class AuthoredSource(TypedSource):
         self._bind_integral_exp2(block)
         self._bind_reductions()
         self.cover_search = None
-        if not self.window_sites:
+        self.bias_epilogues = {}
+        ops = list(block.ops)
+        regions = list(self._bias_regions(ops))
+        if not regions and not self.window_sites:
             return super().bind_source(block)
 
         from merlin.compiler.placement.automatic import apply_patterns
         from .authored_windows import window_regions
         from atlas_mlir.toolchain import data_root
 
-        ops = list(block.ops)
-        regions = window_regions(ops, self.window_sites, producers, self.image_selection)
+        regions.extend(window_regions(ops, self.window_sites, producers, self.image_selection))
         plan = json.loads((data_root() / "global-opt/plan.json").read_text())
         fusion = plan["placement"]["automatic"].get("fusion", {})
         indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion)
@@ -896,10 +898,42 @@ class AuthoredSource(TypedSource):
         for _, region, _ in placement.regions:
             op = ops[region["ops"][-1]]
             params = region["parameters"]
+            if "epilogue" in params:
+                self.bias_epilogues[op] = ops[region["ops"][0]]
+                continue
             claim = params["window"]
             self.layouts[op] = ((source_family(region["mapping"]), {"window": claim}, ()), params["band"])
             self.layout_inputs[op] = (producers[claim["source"], 0],)
         return indexed
+
+    def _bias_regions(self, ops):
+        from .authored_application import _prove_bias
+        from .tile_abi import MAPPING
+
+        selection = self.image_selection
+        if selection.onchip:
+            return
+        for i, linear in enumerate(ops[:-2]):
+            if (not isinstance(linear, QLinearOp) or linear.bias is not None
+                    or not linear.result.has_one_use() or selection.mapping != MAPPING):
+                continue
+            empty, add = ops[i + 1:i + 3]
+            if (not isinstance(empty, EmptyOp) or not isinstance(add, GenericOp)
+                    or len(add.inputs) != 2 or add.inputs[0] is not linear.result
+                    or len(add.results) != 1 or not add.results[0].uses or self.vpu_literal(add) is not None):
+                continue
+            match = vpu_match(add)
+            if not match or not (mapping := match[0].epilogue) or add.outputs[0].owner is not empty:
+                continue
+            bias = add.inputs[1]
+            shape = linear.result.type.get_shape()
+            if (len(shape) < 2 or bias.type.get_shape() != shape[-1:] or linear.result.type != add.results[0].type
+                    or not isinstance(bias, BlockArgument) or f"arg{bias.index}" not in self.constants
+                    or add.library_call is not None or add.body.block.first_op.fastmath != FastMathFlagsAttr("none")
+                    or not _site(linear) or not _site(add)):
+                continue
+            if selection.allows(_prove_bias, self, linear, add, mapping):
+                yield dict(ops=[i, i + 1, i + 2], mapping=mapping, parameters={"epilogue": match[0].name})
 
     def _bind_reductions(self):
         from .authored_application import _staged_phase
@@ -1133,7 +1167,7 @@ class AuthoredSource(TypedSource):
             return ()
         from .authored_application import _layout_parts, _layout_phase
 
-        if op in self.layouts:
+        if op in self.layouts or op in self.bias_epilogues:
             return ()
 
         if (repeat := self._repeat_reshape_match(op)) is not None:
@@ -1219,6 +1253,8 @@ class AuthoredSource(TypedSource):
             return (self.dense_aliases[op],)
         if op in self._fp32_cast_inputs:
             return self._fp32_cast_inputs[op]
+        if op in self.bias_epilogues:
+            return (*self.bias_epilogues[op].operands, op.inputs[1])
         if op in self.qk_scales:
             return self.qk_scales[op].operands
         if op in self.layout_inputs:
@@ -1244,6 +1280,8 @@ class AuthoredSource(TypedSource):
         if op in self.layouts:
             match, _ = self.layouts[op]
             return match[0].source
+        if op in self.bias_epilogues:
+            return vpu_implementation(vpu_match(op)[0])
         if op in self.qk_scales:
             return vpu_implementation(QK_SCALE)
         if op in self.fp32_binaries:

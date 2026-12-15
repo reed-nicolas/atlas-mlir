@@ -12,8 +12,10 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 from xdsl.dialects.linalg.ops import GenericOp
+from xdsl.ir import BlockArgument
 
 from merlin.contracts import isa
+from merlin.contracts.numerics.tile_functions import readout_domain
 from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 from merlin.runtime.abi import Param
@@ -33,7 +35,7 @@ from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
-from .mixed_authored import _literals, vpu_match, vpu_operand_maps
+from .mixed_authored import _literals, _site, vpu_match, vpu_operand_maps
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
 from .source_ops import QConv2DOp, QuantizeActOp
 from .static_quantize import emit_pack
@@ -627,11 +629,11 @@ def _batched_calls(geometry, k, batched, weight_stride):
     return "\n".join(calls)
 
 
-def _linear(geometry, shape, linear, selected, per_channel, entry, *, widen=False, batched=None, packed=False):
+def _linear(geometry, shape, linear, selected, per_channel, entry, *, widen=False, batched=None, packed=False, domain=None):
     m, n, k, spatial = shape
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
-    bias = linear.bias is not None
+    bias = linear.bias is not None or domain is not None
     result_word = "uint32_t" if widen else "uint16_t"
     result_value = "(uint32_t)word << 16" if widen else "word"
     scale_mask = "1u" if per_channel else "(col == 0)"
@@ -651,6 +653,10 @@ def _linear(geometry, shape, linear, selected, per_channel, entry, *, widen=Fals
                   if bias else "")
     bias_copy = "tile_bias[j] = j < nr ? bias[col + j] : 0;" if bias else ""
     bias_guard = "if ((tile_bias[j] & 0x7fffu) >= 0x7f80u) return -3;" if bias else ""
+    if domain is not None:
+        low, high, limit = domain
+        bias_guard = (f"if (exponent < {low} || exponent > {high} || "
+                      f"(tile_bias[j] & 0x7fffu) >= {limit}u) return -3;")
     bias_word = "tile_bias[j]" if bias else "0"
     scale_index = "col + j" if per_channel else "0"
     slot = (f"((pixel / {spatial}u) * {n}u + channel) * {spatial}u + pixel % {spatial}u"
@@ -1510,15 +1516,45 @@ def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False):
     return _attention(geometry, shape, selected, entry), launches
 
 
+def _prove_bias(tiles, adapter, linear, add, mapping):
+    from .authored_images import ImageTiles
+
+    quantizer = linear.lhs_codes.owner
+    if not isinstance(quantizer, QuantizeActOp) or not isinstance(linear.rhs_exp, BlockArgument):
+        raise ValueError("bias epilogue requires bound exponents")
+    fixed, _ = _quantizer_contract(quantizer)
+    low, high, limit = readout_domain(tiles.selection.design, mapping)
+    weights = adapter.constants.get(f"arg{linear.rhs_exp.index}")
+    bias = adapter.constants[f"arg{add.inputs[1].index}"].view(np.uint16)
+    if fixed is None or weights is None or np.any((bias & 0x7fff) >= limit):
+        raise ValueError("bias epilogue requires static scales and bounded bias")
+    sums = fixed + weights.astype(np.int64)
+    if np.any((sums < low) | (sums > high)):
+        raise ValueError("bias epilogue cannot prove finite scaled products")
+
+    def partition(op):
+        trial = ImageTiles(tiles.selection, building=True)
+        _, launches = _linear_phase(trial, adapter, op, "proof")
+        keys = list(trial)
+        return [(panels, seeded, *counts) for panels, seeded, _, _, *counts in (keys[i] for i in launches)]
+
+    if partition(linear) != partition(add):
+        raise ValueError("bias epilogue changes the contraction windows")
+
+
 def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
     geometry = tiles.selection.geometry
+    domain = None
+    if isinstance(operation, GenericOp):
+        domain = readout_domain(tiles.selection.design, vpu_match(operation)[0].epilogue)
+        operation = operation.inputs[0].owner
     quantizer = operation.lhs_codes.owner
     if not isinstance(quantizer, QuantizeActOp):
         raise ValueError("authored linear requires a typed activation quantizer")
     shape = _linear_contract(adapter, quantizer, operation)
     m, n, k, _ = shape
     per_channel = _dtype(operation.rhs_exp)[1] == [n, 1]
-    bias = operation.bias is not None
+    bias = operation.bias is not None or domain is not None
     bias_mask = 2 if bias else 0
     masks = [1 + bias_mask]
     if not per_channel and n > geometry.tile_n:
@@ -1543,13 +1579,13 @@ def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
                 images[size, mask] = (tiles.resident(key) if packed else tiles.image(key, build))[0]
         launches = [images[use] for use in used]
         return _linear(geometry, shape, operation, selected, per_channel, entry, widen=widen,
-                       batched=(count, images), packed=packed), launches
+                       batched=(count, images), packed=packed, domain=domain), launches
     selected = _tiles(tiles, k, bias=bias, first_masks=masks, resident=packed)
     launches = [images[0 if row else int(per_channel or col == 0) + bias_mask] if len(images) > 1
                 else next(iter(images.values()))
                 for col in range(0, n, geometry.tile_n) for row in range(0, m, geometry.tile_m)
                 for _, images in selected]
-    return _linear(geometry, shape, operation, selected, per_channel, entry, widen=widen, packed=packed), launches
+    return _linear(geometry, shape, operation, selected, per_channel, entry, widen=widen, packed=packed, domain=domain), launches
 
 
 _HOST_BUILDERS = {"quantize_act": _quantize_phase}
@@ -1572,9 +1608,15 @@ def _packed_parameters(mixed, selection):
         row = family(adapter.intrinsics.get(keys[0], ("",))[0]) if len(keys) == 1 else None
         operation = adapter.nodes[keys[0]] if (step.target == "device" and row is not None
                                                 and row.name in ("qlinear", "qconv2d")) else None
+        weight = operation.rhs_codes if operation is not None else None
+        if step.target == "device" and len(keys) == 1 and row is None:
+            add = adapter.nodes[keys[0]]
+            if add in adapter.bias_epilogues:
+                operation = add
+                weight = adapter.bias_epilogues[add].rhs_codes
         for slot in slots:
             eligible = (operation is not None and storage.count(slot) == 1 and slot in step.inputs
-                        and adapter.slots[slot] is operation.rhs_codes)
+                        and adapter.slots[slot] is weight)
             consumers[slot].append(operation if eligible else None)
     packed = set()
     for slot, uses in consumers.items():
@@ -1752,6 +1794,21 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                                 dma_bytes_per_invocation=load_bytes + store_bytes,
                                 dma_load_bytes_per_invocation=load_bytes, dma_store_bytes_per_invocation=store_bytes,
                                 source_sites=[site.data for site in op.attributes["prov.original_sites"]])
+            entries.append((entry, None))
+        elif step.target == "device" and ops[0] in adapter.bias_epilogues:
+            add, = ops
+            linear = adapter.bias_epilogues[add]
+            if reads != [*linear.operands, add.inputs[1]] or writes != list(add.results):
+                raise ValueError("bias epilogue differs from its placed operands")
+            parameter = step.inputs[2]
+            packed = parameter in tiles.packed_weights
+            source, launches = _linear_phase(tiles, adapter, add, entry, packed=packed)
+            if packed:
+                calls[index]["weight_parameter"] = parameter
+            calls[index].update(family=row.name, unit=selection.unit, launches_per_invocation=len(launches),
+                                source_sites=[_site(add)], fused_producer_site=_site(linear),
+                                source_operand_maps=vpu_operand_maps(row, add))
+            sources.append(source)
             entries.append((entry, None))
         elif step.target == "device" and row is QK_SCALE:
             producer = adapter.qk_scales[ops[0]]
