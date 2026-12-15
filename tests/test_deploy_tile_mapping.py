@@ -55,7 +55,7 @@ def test_deploy_refuses_missing_or_mismatched_contraction_unit(tmp_path, mxu, wr
     call = {"placement": "accelerator", "context_index": 0}
     mixed = tmp_path / "compiled/mixed/program.json"
     mixed.parent.mkdir()
-    stages = SimpleNamespace(qk_scales={}, chains={})
+    stages = SimpleNamespace(qk_scales={}, chains={}, readouts={})
     if family == "qk_scale":
         call.update(fused_producer_site="qk_matmul", source_sites=["mul_6"])
         stages.qk_scales[0] = ("mul_6", "qk_matmul")
@@ -133,3 +133,17 @@ def test_deploy_checks_every_member_of_a_selected_dispatch():
             check(call | change)
     with pytest.raises(Refusal, match="unexpected chain"):
         _check_contraction_units([call], "mxu1", placed("atlas.qlinear"), {})
+
+
+def test_deploy_binds_both_readout_sites():
+    mixed = placed("atlas.pv_matmul")
+    call = dict(placement="accelerator", context_index=0, unit="mxu1", readout_site="pv",
+                source_families={"cast": "f32_to_bf16"})
+    readouts = {0: ("pv", "cast")}
+    _check_contraction_units([call], "mxu1", mixed, {}, readouts=readouts)
+    for change in ({"readout_site": "other"}, {"source_families": {"wrong": "f32_to_bf16"}},
+                   {"source_families": {"cast": "bf16_to_f32"}}):
+        with pytest.raises(Refusal, match="BF16 readout"):
+            _check_contraction_units([call | change], "mxu1", mixed, {}, readouts=readouts)
+    with pytest.raises(Refusal, match="unexpected BF16 readout"):
+        _check_contraction_units([call], "mxu1", mixed, {})

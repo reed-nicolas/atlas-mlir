@@ -44,7 +44,7 @@ def tile_mapping(source):
     return MAPPINGS[selected]
 
 
-def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
+def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None, readouts=None):
     from atlas_mlir_native import dense_alias
     from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
     from atlas_mlir_native.families import FAMILIES, QK_SCALE, family, vpu_family
@@ -73,6 +73,13 @@ def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
         name = call.get('family')
         if name is not None and name not in families:
             raise Refusal(f'unknown published accelerator family {name!r}')
+        if readouts and key in readouts:
+            source, cast = readouts[key]
+            if (not row or not row.finite_bf16_readout or call.get('readout_site') != source
+                    or call.get('source_families') != {cast: 'f32_to_bf16'}):
+                raise Refusal('published contraction differs from its placed BF16 readout')
+        elif 'readout_site' in call or (row and row.finite_bf16_readout and 'source_families' in call):
+            raise Refusal('unexpected BF16 readout on a separate operation')
         if op == dense_alias.IMPLEMENTATION:
             if not (call.get('elided_sites') and call.get('source_buffer') in region['inputs']
                     and call.get('launches_per_invocation') == 0 and name is None and 'unit' not in call):
@@ -127,8 +134,11 @@ class AuthoredStages:
                               authored=True, policy_sha=source.metadata['policy_sha256'],
                               onchip=self.jtag, target_memory=memory, mapping=tile_mapping(source))
         adapter = mixed.adapter
-        self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
-                          for key, op in adapter.nodes.items() if op in adapter.qk_scales}
+        self.qk_scales = {key: (_site(exit_op), _site(adapter.qk_scales[exit_op]))
+                          for key, op in adapter.nodes.items()
+                          if (exit_op := adapter.readouts.get(op, op)) in adapter.qk_scales}
+        self.readouts = {key: (_site(adapter.readouts[op]), _site(op))
+                         for key, op in adapter.nodes.items() if op in adapter.readouts}
         self.chains = {}
         for keys in adapter.chains:
             records = []
@@ -202,7 +212,7 @@ class AuthoredStages:
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
-        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains)
+        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains, self.readouts)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         calls = [member for call in deployment['calls'] for member in call.get('members', [call])]

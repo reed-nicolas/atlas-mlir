@@ -548,6 +548,7 @@ class AuthoredSource(TypedSource):
         self.dense_aliases = {}
         self.vpu_matches = {}
         self.qk_scales = {}
+        self.readouts = {}
         self.fp32_binaries = {}
         self.fp32_rotaries = {}
         self.fp32_split_offsets = {}
@@ -845,6 +846,7 @@ class AuthoredSource(TypedSource):
         self.layout_inputs.clear()
         self.gathers.clear()
         self.qk_scales.clear()
+        self.readouts.clear()
         self.fp32_binaries.clear()
         self.fp32_rotaries.clear()
         self.fp32_split_offsets.clear()
@@ -880,15 +882,16 @@ class AuthoredSource(TypedSource):
         self._bind_integral_exp2(block)
         self._bind_reductions()
         self.cover_search = None
-        if not self.window_sites:
+        ops = list(block.ops)
+        regions = list(self._readout_regions(ops))
+        if not regions and not self.window_sites:
             return super().bind_source(block)
 
         from merlin.compiler.placement.automatic import apply_patterns
         from .authored_windows import window_regions
         from atlas_mlir.toolchain import data_root
 
-        ops = list(block.ops)
-        regions = window_regions(ops, self.window_sites, producers, self.image_selection)
+        regions.extend(window_regions(ops, self.window_sites, producers, self.image_selection))
         plan = json.loads((data_root() / "global-opt/plan.json").read_text())
         fusion = plan["placement"]["automatic"].get("fusion", {})
         indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion)
@@ -896,10 +899,51 @@ class AuthoredSource(TypedSource):
         for _, region, _ in placement.regions:
             op = ops[region["ops"][-1]]
             params = region["parameters"]
+            if params.get("readout") == "finite_bf16":
+                exit_op = op.inputs[0].owner
+                self.readouts[op] = exit_op
+                if isinstance(exit_op, GenericOp):
+                    self.qk_scales[exit_op] = exit_op.inputs[0].owner
+                continue
             claim = params["window"]
             self.layouts[op] = ((source_family(region["mapping"]), {"window": claim}, ()), params["band"])
             self.layout_inputs[op] = (producers[claim["source"], 0],)
         return indexed
+
+    def _readout_regions(self, ops):
+        from merlin.compiler.discovery import finite_bf16_readouts
+        from .authored_application import _attention_phase
+
+        producers, casts = {}, {}
+        for site, claim in self.fp32_cast_sites.items():
+            if claim["family"] != "f32_to_bf16" or claim.get("operand_single_use") is not True:
+                continue
+            value = self.source_results.get((claim["operand"], 0))
+            result = self.source_results.get((site, 0))
+            if value is None or result is None or result not in self._live_results:
+                continue
+            op, cast = value.owner, result.owner
+            if (not isinstance(cast, GenericOp) or _site(cast) != site or cast in self._fp32_cast_cover
+                    or self._checked_cast(cast, claim["family"]) is None):
+                continue
+            scale = _qk_scale_match(op, self.qk_scale_sites) if isinstance(op, GenericOp) else None
+            row = QK_SCALE if scale else family(getattr(op, "name", None))
+            if (row is None or not row.finite_bf16_readout or _site(op) != claim["operand"]
+                    or op in self.image_selection.excluded or cast in self.image_selection.excluded):
+                continue
+            producers[op] = (scale or (), row.finite_bf16_readout)
+            casts[cast] = value
+        if not producers:
+            return
+        selection = self.image_selection
+        for region in finite_bf16_readouts(selection.design, selection.mapping, ops, producers, casts):
+            cast = ops[region["ops"][-1]]
+            exit_op = cast.inputs[0].owner
+            scale, _ = producers[exit_op]
+            producer = scale[0] if scale else exit_op
+            if selection.allows(_attention_phase, self, producer, "proof", operation=exit_op if scale else None,
+                                score_scale=bool(scale), narrow=True):
+                yield region
 
     def _bind_reductions(self):
         from .authored_application import _staged_phase
@@ -1133,7 +1177,7 @@ class AuthoredSource(TypedSource):
             return ()
         from .authored_application import _layout_parts, _layout_phase
 
-        if op in self.layouts:
+        if op in self.layouts or op in self.readouts:
             return ()
 
         if (repeat := self._repeat_reshape_match(op)) is not None:
@@ -1213,6 +1257,9 @@ class AuthoredSource(TypedSource):
             and self.implementation(producer, self._decls) not in self.device_operations)
 
     def covered_inputs(self, op):
+        if op in self.readouts:
+            exit_op = self.readouts[op]
+            return self.qk_scales.get(exit_op, exit_op).operands
         if op in self.gathers:
             return self.gathers[op][0]
         if op in self.dense_aliases:
@@ -1239,6 +1286,7 @@ class AuthoredSource(TypedSource):
                     inputs=self._fp32_cast_inputs.get(op), literal=self._fp32_literals.get(op))
 
     def implementation(self, op, decls):
+        op = self.readouts.get(op, op)
         if op in self.dense_aliases:
             return dense_alias.IMPLEMENTATION
         if op in self.layouts:
@@ -1251,7 +1299,7 @@ class AuthoredSource(TypedSource):
         return self.staged[op][0].source if op in self.staged else super().implementation(op, decls)
 
     def target(self, op, implementation):
-        if op in self.gathers:
+        if op in self.gathers or op in self.readouts:
             return "device"
         from .authored_application import _device_quantize_phase
 

@@ -1239,7 +1239,7 @@ def _attention_contract(op):
     return prod(batch), m, n, k, tuple(not shape for _, shape in exponents)
 
 
-def _attention(geometry, shape, selected, entry):
+def _attention(geometry, shape, selected, entry, *, narrow=False):
     batch, m, n, k, shared = shape
     lhs_index, rhs_index = ("0" if whole else "matrix" for whole in shared)
     rows, cols = geometry.tile_m, geometry.tile_n
@@ -1251,7 +1251,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   const uint8_t *lhs = inputs[0], *rhs = inputs[2];
   const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
-  float *result = outputs[0];
+  {"uint16_t" if narrow else "float"} *result = outputs[0];
   for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
     const uint8_t *activation = lhs + matrix * {m * k}u;
     const uint8_t *weight = rhs + matrix * {n * k}u;
@@ -1271,7 +1271,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
             const size_t physical = (j / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
             const uint16_t word = ctx->result[physical];
             if (!atlas_readout_admitted(word, 0)) return -3;
-            result[(matrix * {m}u + row + i) * {n}u + col + j] = atlas_float((uint32_t)word << 16);
+            result[(matrix * {m}u + row + i) * {n}u + col + j] = {"word" if narrow else "atlas_float((uint32_t)word << 16)"};
           }}
         }}
       }}
@@ -1424,7 +1424,7 @@ def _attention_groups(tiles, panels, tiles_per_scale, score_scale):
     return sizes, {variant: tiles.image(*image)[0] for variant, image in images.items()}
 
 
-def _streamed_attention(geometry, shape, sizes, images, entry):
+def _streamed_attention(geometry, shape, sizes, images, entry, *, narrow=False):
     batch, m, n, k, shared = shape
     lhs_index, rhs_index = ("0" if whole else "matrix" for whole in shared)
     rows, cols = geometry.tile_m, geometry.tile_n
@@ -1446,7 +1446,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
   const uint8_t *lhs = inputs[0], *rhs = inputs[2];
   const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
-  float *result = outputs[0];
+  {"uint16_t" if narrow else "float"} *result = outputs[0];
   const uint8_t *activation[{count}], *weight[{count}];
   size_t activation_rows[{count}], weight_rows[{count}], origin[{count}], queued = 0{", launched = 0" * tracked};
   uint16_t tile_scale[{cols}];
@@ -1472,7 +1472,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
               const size_t physical = tile * {rows * cols}u + (j / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
               const uint16_t word = ctx->result[physical];
               if (!atlas_readout_admitted(word, 0)) return -3;
-              result[origin[tile] + i * {n}u + j] = atlas_float((uint32_t)word << 16);
+              result[origin[tile] + i * {n}u + j] = {"word" if narrow else "atlas_float((uint32_t)word << 16)"};
             }}
           }}
         }}
@@ -1487,7 +1487,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False):
+def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False, narrow=False):
     geometry = tiles.selection.geometry
     shape = _attention_contract(operation)
     batch, m, n, k = shape[:4]
@@ -1500,14 +1500,14 @@ def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False):
         sizes, images = groups
         launches = [images[size, int(not position)] for _ in range(batch * per_matrix // tiles_per_scale)
                     for position, size in enumerate(sizes)]
-        return _streamed_attention(geometry, shape, sizes, images, entry), launches
+        return _streamed_attention(geometry, shape, sizes, images, entry, narrow=narrow), launches
     reuse = m > geometry.tile_m or n > geometry.tile_n or (batch > 1 and all(shape[4]))
     selected = _tiles(tiles, k, bias=False, first_masks=(1, 0) if reuse else (1,), score_scale=score_scale)
     launches = [images[int(row == col == 0 and (matrix == 0 or not all(shape[4])))] if len(images) > 1
                 else next(iter(images.values()))
                 for matrix in range(batch) for row in range(0, m, geometry.tile_m)
                 for col in range(0, n, geometry.tile_n) for _, images in selected]
-    return _attention(geometry, shape, selected, entry), launches
+    return _attention(geometry, shape, selected, entry, narrow=narrow), launches
 
 
 def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
@@ -1677,6 +1677,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         writes = [adapter.slots[key] for key in step.outputs]
         implementation = adapter.intrinsics.get(region["operations"][0], ("",))[0] if len(ops) == 1 else ""
         row = family(implementation) or vpu_family(implementation)
+        readout = getattr(adapter, "readouts", {}).get(ops[0])
         if step.target == "device" and len(ops) > 1:
             from .connected import phase
 
@@ -1753,15 +1754,23 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                                 dma_load_bytes_per_invocation=load_bytes, dma_store_bytes_per_invocation=store_bytes,
                                 source_sites=[site.data for site in op.attributes["prov.original_sites"]])
             entries.append((entry, None))
-        elif step.target == "device" and row is QK_SCALE:
-            producer = adapter.qk_scales[ops[0]]
-            if reads != list(producer.operands):
-                raise ValueError("QK score scale differs from its contraction's operand order")
-            source, launches = _attention_phase(tiles, adapter, producer, entry, score_scale=True)
+        elif step.target == "device" and (row is QK_SCALE or readout is not None):
+            op, = ops
+            exit_op = readout or op
+            producer = adapter.qk_scales[exit_op] if row is QK_SCALE else exit_op
+            if reads != list(producer.operands) or writes != list(op.results):
+                raise ValueError("attention readout differs from its placed operands or result")
+            source, launches = _attention_phase(tiles, adapter, producer, entry,
+                                                score_scale=row is QK_SCALE, narrow=op is not exit_op)
             sources.append(source)
-            calls[index].update(family=row.name, launches_per_invocation=len(launches),
-                                source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
-                                unit=selection.unit, fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
+            calls[index].update(launches_per_invocation=len(launches), unit=selection.unit)
+            if row is QK_SCALE:
+                calls[index].update(family=row.name, source_sites=[exit_op.attributes["prov.original_sites"].data[0].data],
+                                    fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
+            if op is not exit_op:
+                site, = op.attributes["prov.original_sites"]
+                calls[index]["source_families"] = {site.data: "f32_to_bf16"}
+                calls[index]["readout_site"] = exit_op.attributes["prov.original_sites"].data[0].data
             entries.append((entry, None))
         elif step.target == "device" and row is not None and row.fp32_binary:
             op = ops[0]

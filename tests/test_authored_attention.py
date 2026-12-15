@@ -15,8 +15,9 @@ from xdsl.dialects.builtin import StringAttr, TensorType, f32, i8, i32
 from xdsl.ir import Block
 
 
+@pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize("shared", [(False, False), (True, False), (False, True), (True, True)])
-def test_two_head_tiled_attention_callback(tmp_path, shared):
+def test_two_head_tiled_attention_callback(tmp_path, shared, narrow):
     cc = shutil.which("cc")
     assert cc, "a host C compiler is required"
     lhs_scale, rhs_scale = [TensorType(i32, () if whole else (2, 1, 1)) for whole in shared]
@@ -34,7 +35,7 @@ def test_two_head_tiled_attention_callback(tmp_path, shared):
 #include <stdint.h>
 #include <string.h>
 typedef struct { uint16_t result[8], scale[4]; size_t stages; } atlas_authored_context;
-static float atlas_float(uint32_t bits) {
+static inline float atlas_float(uint32_t bits) {
   float value;
   memcpy(&value, &bits, sizeof(value));
   return value;
@@ -70,7 +71,7 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
 }
 """
     source, library = tmp_path / "attention.c", tmp_path / "attention.so"
-    source.write_text(c + _attention(geometry, shape, [(1, {1: 1, 0: 0}), (1, {0: 0})], "attention"))
+    source.write_text(c + _attention(geometry, shape, [(1, {1: 1, 0: 0}), (1, {0: 0})], "attention", narrow=narrow))
     subprocess.run([cc, "-O2", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).attention
     ptr = ctypes.c_void_p
@@ -81,7 +82,7 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
     rhs = rng.integers(0, 5, (2, 5, 3), dtype=np.uint8)
     lhs_exp = np.array(-4 if shared[0] else [-4, 2], np.int32)
     rhs_exp = np.array(2 if shared[1] else [2, 1], np.int32)
-    result = np.empty((2, 3, 5), np.float32)
+    result = np.empty((2, 3, 5), np.uint16 if narrow else np.float32)
     class State(ctypes.Structure):
         _fields_ = [("result", ctypes.c_uint16 * 8), ("scale", ctypes.c_uint16 * 4), ("stages", ctypes.c_size_t)]
 
@@ -91,15 +92,16 @@ static int atlas_tile_1(atlas_authored_context *ctx, const uint8_t *a, const uin
     assert state.stages == (1 if all(shared) else 2)
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
     expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
-    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(result, expected.view(np.uint32) >> 16 if narrow else expected)
 
 
+@pytest.mark.parametrize("narrow", [False, True])
 @pytest.mark.parametrize("shared, sizes, images", [
     ((False, False), [3, 1], {(3, 1): 1, (1, 0): 0}),
     ((True, True), [3, 3, 2], {(3, 1): 1, (3, 0): 2, (2, 0): 3}),
     ((True, True), [8], {(8, 1): 1}),
 ])
-def test_streamed_attention_callback(tmp_path, shared, sizes, images):
+def test_streamed_attention_callback(tmp_path, shared, sizes, images, narrow):
     cc = shutil.which("cc")
     assert cc, "a host C compiler is required"
     geometry = SimpleNamespace(tile_m=2, tile_n=4, tile_k=4, result_registers=2)
@@ -109,7 +111,7 @@ def test_streamed_attention_callback(tmp_path, shared, sizes, images):
 #include <stdint.h>
 #include <string.h>
 typedef struct { uint16_t result[64], scale[4]; size_t stages, launches; } atlas_authored_context;
-static float atlas_float(uint32_t bits) {
+static inline float atlas_float(uint32_t bits) {
   float value;
   memcpy(&value, &bits, sizeof(value));
   return value;
@@ -150,7 +152,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
 }}
 """)
     source, library = tmp_path / "attention.c", tmp_path / "attention.so"
-    source.write_text("".join(c) + _streamed_attention(geometry, shape, sizes, images, "attention"))
+    source.write_text("".join(c) + _streamed_attention(geometry, shape, sizes, images, "attention", narrow=narrow))
     subprocess.run([cc, "-O2", "-Wall", "-Werror", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
     callback = ctypes.CDLL(str(library)).attention
     ptr = ctypes.c_void_p
@@ -161,7 +163,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     rhs = rng.integers(0, 5, (2, 5, 3), dtype=np.uint8)
     lhs_exp = np.array(-4 if shared[0] else [-4, 2], np.int32)
     rhs_exp = np.array(2 if shared[1] else [2, 1], np.int32)
-    result = np.empty((2, 3, 5), np.float32)
+    result = np.empty((2, 3, 5), np.uint16 if narrow else np.float32)
 
     class State(ctypes.Structure):
         _fields_ = [("result", ctypes.c_uint16 * 64), ("scale", ctypes.c_uint16 * 4),
@@ -173,7 +175,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
     assert (state.stages, state.launches) == (1 if all(shared) else 2, len(sizes) * (1 if all(shared) else 2))
     expected = (lhs.astype(np.float32) @ rhs.astype(np.float32).transpose(0, 2, 1))
     expected *= np.exp2(lhs_exp + rhs_exp)[..., None, None]
-    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(result, expected.view(np.uint32) >> 16 if narrow else expected)
 
 
 def test_streamed_score_images_stay_within_the_proved_bounds():
@@ -196,3 +198,49 @@ def test_streamed_score_images_stay_within_the_proved_bounds():
     assert sides["loads"] == [dict(slot=0, address=base + 12 * 1024)]
     assert tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 35))
     assert not tiles.admits(*_tile_image(tiles, 2, False, "qk_scale", 1, 36))
+
+
+def test_attention_status_and_words_before_store(tmp_path):
+    from atlas_mlir.toolchain import data_root
+    from atlas_mlir_native.authored_application import _tile_source
+
+    geometry = SimpleNamespace(tile_m=1, tile_n=1, tile_k=1, result_registers=1, register_bytes=1)
+    shape = (1, 1, 1, 1, (True, True))
+    source = tmp_path / "words.c"
+    library = source.with_suffix(".so")
+    source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
+                      + _tile_source(geometry, [], [], [], [], [])
+                      + """
+static int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, const uint8_t *b,
+                        size_t k, size_t start, size_t rows, size_t cols, const uint16_t *scale) {
+  return *a;
+}
+""" + _attention(geometry, shape, [(1, {1: 0})], "tiled", narrow=True)
+        + _streamed_attention(geometry, shape, [1], {(1, 1): 0}, "streamed", narrow=True)
+        + """
+int check(void) {
+  atlas_authored_context ctx = {0};
+  int32_t exponent = 0;
+  uint8_t status = 1;
+  uint16_t out[2] = {0x5555, 0x5555};
+  const void *inputs[] = {&status, &exponent, &status, &exponent};
+  void *outputs[] = {out};
+  for (int i = 0; i < 2; i++) {
+    int (*run)(void *, const void *const *, void *const *) = i ? streamed : tiled;
+    status = 1;
+    out[0] = 0x5555;
+    if (run(&ctx, inputs, outputs) != 1 || out[0] != 0x5555) return 1;
+    status = 0;
+    for (unsigned word = 0; word < 65536; ++word) {
+      ctx.result[0] = word;
+      out[0] = 0x5555;
+      int finite = (word & 0x7f80) != 0x7f80;
+      if (run(&ctx, inputs, outputs) != (finite ? 0 : -3)) return 2;
+      if (out[0] != (finite ? word : 0x5555) || out[1] != 0x5555) return 3;
+    }
+  }
+  return 0;
+}
+""")
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-I", data_root() / "runtime", source, "-o", library], check=True)
+    assert ctypes.CDLL(str(library)).check() == 0

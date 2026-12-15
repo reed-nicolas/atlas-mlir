@@ -138,7 +138,9 @@ Authored QLinear and QConv2D apply BF16 VMUL once after the final ascending
 K32 readout. They apply VADD only when an intrinsic bias is present. VMUL
 rounds to nearest even at BF16 precision. VADD adds in FP32 and truncates to
 BF16, following atlas-torchao `contraction_nt`. Authored QK and PV widen the
-scaled BF16 words to F32. PV requires zero `pop_shift`.
+scaled BF16 words to F32 unless Merlin selects the [private BF16 readout](design.md#numerics)
+for an immediate narrowing. That exit keeps the same finite guard and stores the checked word directly.
+PV requires zero `pop_shift`.
 
 The signed exponent sum must be in `[-133, 127]`, including for a zero
 accumulator. The compiler checks known sums, and generated host C checks

@@ -238,3 +238,142 @@ def test_fp32_image_widens_load_and_narrows_store_with_rne(tmp_path):
                           dump_dram=[(port["address"], port["bytes"]) for port in (result, status)])
         assert run.halted and run.dram == [expected.tobytes(), bytes(32)]
         assert sum(event["bytes"] for event in run.dma if event["op"] == "store") == result["bytes"] + 32
+
+
+def test_narrowing_is_the_identity_on_admitted_readout_words():
+    row = source_family("aten.to.dtype", "f32_to_bf16")
+    words = np.arange(1 << 16, dtype=np.uint32)
+    admitted = (words & 0x7fff) < 0x7f80
+    narrowed = _convert(Tensor(words << 16, "f32"), "bf16", cast_policy=row.cast[2]).raw
+    assert admitted.sum() == 65_280
+    np.testing.assert_array_equal(narrowed[admitted], words[admitted])
+    assert (narrowed[~admitted] != words[~admitted]).sum() == 253
+
+
+@pytest.mark.parametrize("producer", ["pv", "qk", "scaled"])
+@pytest.mark.parametrize("refusal", [None, "policy", "image", "capture", "ssa", "operand", "mask"])
+def test_attention_readout(tmp_path, monkeypatch, producer, refusal):
+    from types import SimpleNamespace
+    from m2m.ir.decompositions import _elementwise
+    from xdsl.dialects import arith, builtin, func, tensor
+    from xdsl.ir import Block, Region
+    from xdsl.printer import Printer
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir_native.families import QK_SCALE, vpu_implementation
+    from atlas_mlir_native.mixed_authored import AuthoredSource
+    from atlas_mlir_native.source_ops import PVMatmulOp, QKMatmulOp
+
+    shape = (2, 3, 5)
+    string, array = builtin.StringAttr, builtin.ArrayAttr
+    exponent = builtin.TensorType(builtin.i32, ())
+    wide, narrow = builtin.TensorType(builtin.f32, shape), builtin.TensorType(builtin.bf16, shape)
+    block = Block(arg_types=(builtin.TensorType(builtin.i8, (2, 3, 4)), exponent,
+                             builtin.TensorType(builtin.i8, (2, 5, 4)), exponent, wide))
+    names = ("a", "ae", "b", "be", "bias")
+
+    def binding(name, position=0):
+        return builtin.DictionaryAttr({"site": string(name), "index": builtin.IntegerAttr(0, 64),
+                                       "position": builtin.IntegerAttr(position, 64)})
+
+    def generic(name, target, inputs, kind, compute):
+        def body(values, _):
+            insn = compute(*values)
+            return [insn], insn.results[0]
+        ops, value = _elementwise(inputs, kind, body)
+        ops[-1].attributes.update({"prov.aten": string(target), "prov.original_sites": array([string(name)]),
+                                   "prov.source_results": array([binding(name)])})
+        block.add_ops(ops)
+        return value
+
+    product = PVMatmulOp if producer == "pv" else QKMatmulOp
+    target = product.name + ".default"
+    op = product.build(operands=block.args[:4], result_types=[wide], attributes={
+        "m2m.schema": string(target), "code_dtype": string("uint8"), "exponent_dtype": string("int32"),
+        "weight_format": string("atlas_e4m3"), "prov.original_sites": array([string("product")]),
+        "prov.aten": string(target)})
+    block.add_op(op)
+    claim = dict(target=target, schema=target, node_id="product", literals={},
+                 operands=[dict(input_index=None, node_id=name, result_index=0) for name in names[:4]])
+    receipt = {"calls": [claim]}
+    result, site = op.result, "product"
+    if producer == "scaled":
+        factor = arith.ConstantOp(builtin.FloatAttr(0.125, builtin.f32))
+        splat = tensor.SplatOp(factor.result, [], wide)
+        for member in (factor, splat):
+            member.attributes["prov.original_sites"] = array([string("scale")])
+            block.add_op(member)
+        result = generic("scale", "aten.mul.Tensor", [result, splat.result], wide, arith.MulfOp)
+        site = "scale"
+        receipt["qk_scale_sites"] = {site: "product"}
+    if refusal == "mask":
+        result = generic("mask", "aten.add.Tensor", [result, block.args[-1]], wide, arith.AddfOp)
+        site = "mask"
+    cast = generic("cast", "aten.to.dtype", [result], narrow, lambda x: arith.TruncFOp(x, builtin.bf16))
+    receipt["fp32_cast_sites"] = {"cast": dict(family="f32_to_bf16", shape=shape,
+        operand="bias" if refusal == "operand" else site, operand_single_use=refusal != "capture")}
+    outputs = [cast, result] if refusal == "ssa" else [cast]
+    block.add_op(func.ReturnOp(*outputs))
+    source = func.FuncOp("forward", ([arg.type for arg in block.args], [v.type for v in outputs]), Region(block))
+    source.attributes["prov.source_results"] = array([binding(name, i) for i, name in enumerate(names)])
+    path = tmp_path / "source.mlir"
+    with path.open("w") as stream:
+        Printer(stream=stream, print_generic_format=True).print_op(builtin.ModuleOp([source]))
+
+    admit_readout = refusal != "image"
+
+    def allow(*args, **kwargs):
+        if kwargs.get("narrow"):
+            assert kwargs["score_scale"] == (producer == "scaled")
+            return admit_readout
+        return True
+
+    design = deployment_design(None)
+
+    def compile_source():
+        selection = SimpleNamespace(design=design, mapping="mxu1_matmul", allows=allow,
+                                    onchip=False, optional={}, excluded=set())
+        return AuthoredSource(path, arguments=(), values=(), receipt={"atlas": receipt}, image_selection=selection)
+
+    if refusal == "policy":
+        (tmp_path / "global-opt").mkdir()
+        (tmp_path / "global-opt/plan.json").write_text('{"placement":{"automatic":{}}}')
+        monkeypatch.setattr("atlas_mlir.toolchain.data_root", lambda: tmp_path)
+    adapter = compile_source()
+    implementation = vpu_implementation(QK_SCALE) if producer == "scaled" else product.name
+    if refusal is None:
+        command, = adapter.commands
+        assert command["target"] == "device" and command["op"] == implementation
+        assert command["reads"] == ["arg0", "arg1", "arg2", "arg3"]
+        assert command["writes"] == adapter.returns and adapter.slots[adapter.returns[0]].type == narrow
+        assert adapter.cover_search["selected"] != adapter.cover_search["baseline"]
+        admit_readout = False
+        adapter._place()
+    elif refusal == "policy":
+        assert adapter.cover_search["selected"] == adapter.cover_search["baseline"]
+
+    with monkeypatch.context() as baseline:
+        baseline.setattr(AuthoredSource, "_readout_regions", lambda self, ops: ())
+        incumbent = compile_source()
+    devices = [cmd["op"] for cmd in incumbent.commands if cmd["target"] == "device"]
+    assert devices == [implementation, "aten.to.dtype"]
+
+    def check_incumbent():
+        assert not adapter.readouts
+        assert adapter.commands == incumbent.commands
+        assert adapter.returns == incumbent.returns
+        assert {k: v.type for k, v in adapter.slots.items()} == {k: v.type for k, v in incumbent.slots.items()}
+        for current in (adapter, incumbent):
+            assert [current.slots[key] for key in current.returns] == list(current.block.last_op.operands)
+
+    check_incumbent()
+    if refusal is None:
+        admit_readout = True
+        adapter._place()
+        assert adapter.readouts
+        with monkeypatch.context() as baseline:
+            baseline.setattr(incumbent, "_readout_regions", lambda ops: ())
+            for current in (adapter, incumbent):
+                current.image_selection.excluded.add(current.nodes[command["key"]])
+                current._place()
+        check_incumbent()

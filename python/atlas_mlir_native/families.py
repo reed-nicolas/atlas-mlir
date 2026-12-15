@@ -41,6 +41,7 @@ class Family:
     arithmetic_sha256: str = ""
     literals: tuple = ()
     standalone_device_producers: tuple = ()
+    finite_bf16_readout: str = ""
     standalone_broadcast: bool = False
     cast: tuple = ()  # input dtype, output dtype, exact float policy
     plan: str = ""
@@ -296,13 +297,13 @@ FP32_MUL_ONE = Family("fp32_mul_one", source="aten.mul.Tensor", fp32_binary="mul
                       literals=(("other", 1.0),))
 FP32_INTEGRAL_EXP2 = Family("fp32_integral_exp2", source="aten.exp2.default", fp32_binary="integral_exp2")
 FP32_ROTARY = Family("fp32_rotary", fp32_binary="rotary")
-QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
+QK_SCALE = Family("qk_scale", finite_bf16_readout=RAW_BF16_WIDEN, source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
 FAMILIES = (
     Family("qlinear", "atlas.qlinear"),
     Family("qconv2d", "atlas.qconv2d"),
-    Family("qk_matmul", "atlas.qk_matmul"),
-    Family("pv_matmul", "atlas.pv_matmul"),
+    Family("qk_matmul", "atlas.qk_matmul", finite_bf16_readout=RAW_BF16_WIDEN),
+    Family("pv_matmul", "atlas.pv_matmul", finite_bf16_readout=RAW_BF16_WIDEN),
     Family("f32_to_bf16", source="aten.to.dtype", lowered=(("arith.truncf", "linalg.yield"),),
            cast=("f32", "bf16", PYTORCH_RNE),
            standalone_device_producers=("qk_matmul", "pv_matmul")),
