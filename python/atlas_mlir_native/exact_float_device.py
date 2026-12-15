@@ -39,7 +39,7 @@ MAX_LEAF_ELEMENTS = {"bf16_to_f32": 20480, "f32_to_bf16": 18432,
 # lane loop, DMA waits and branch delays). Reserve 128 words for entry, the
 # final loop exit and status publication to allow for address materialization.
 # These charges select a candidate; compilation proves each emitted leaf.
-CAST_TILE_INSTRUCTIONS = {PYTORCH_RNE: 19_525, RAW_BF16_WIDEN: 9_810}
+CAST_TILE_INSTRUCTIONS = {PYTORCH_RNE: 9_800, RAW_BF16_WIDEN: 2_350}
 CAST_FIXED_INSTRUCTIONS = 128
 
 # Conservative scheduling envelope for private binary tiles, including the

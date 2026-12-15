@@ -3,6 +3,7 @@ class ScalarBuilder:
     def __init__(self, lines):
         self.lines = lines
         self.serial = 0
+        self.literals = {}
 
     def value(self, expression, type_='i32'):
         name = f'%scalar{self.serial}'
@@ -12,7 +13,9 @@ class ScalarBuilder:
 
     def constant(self, number):
         number &= 0xffffffff
-        return self.value(f'arith.constant {number if number < 2**31 else number - 2**32} : i32')
+        name = self.value(f'arith.constant {number if number < 2**31 else number - 2**32} : i32')
+        self.literals[name] = number
+        return name
 
     def binary(self, kind, left, right):
         operation = {'add':'addi', 'sub':'subi', 'and':'andi', 'or':'ori',
@@ -20,6 +23,8 @@ class ScalarBuilder:
         return self.value(f'arith.{operation} {left}, {right} : i32')
 
     def compare(self, predicate, left, right):
+        if predicate == 'eq' and self.literals.get(right) == 0:
+            predicate = 'ule'
         test = self.value(f'arith.cmpi {predicate}, {left}, {right} : i32')
         return self.value(f'arith.extui {test} : i1 to i32')
 

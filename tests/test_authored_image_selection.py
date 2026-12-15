@@ -288,8 +288,10 @@ def test_f2_refusal_precedes_placement(tmp_path, monkeypatch, limit, image_count
     assert len(published["provider"]["images"]) == image_count
 
 
-@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_refused_cast_tail_preserves_host_route(tmp_path, monkeypatch):
+    from atlas_mlir_native import limits
+    monkeypatch.setattr(limits, "DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT", 500_000)
+
     class CastAndRelu(torch.nn.Module):
         def forward(self, x, y):
             return x.to(torch.bfloat16), y.relu()

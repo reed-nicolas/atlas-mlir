@@ -873,8 +873,12 @@ private:
       unsigned index = load ? 0 : 1;
       uint32_t address = uint32_t(slot.getSlotWord()) * 4;
       if (Value runtimeIndex = atlasSlotIndex(&op)) {
+        auto shiftOf = [](Operation *access) {
+          StringRef kind = access->getAttrOfType<StringAttr>("kind").getValue();
+          return kind == "lw" || kind == "sw" ? 2u : kind == "lhu" || kind == "sh" ? 1u : 0u;
+        };
         StringRef kind = op.getAttrOfType<StringAttr>("kind").getValue();
-        unsigned shift = kind == "lw" || kind == "sw" ? 2 : kind == "lhu" || kind == "sh" ? 1 : 0;
+        unsigned shift = shiftOf(&op);
         // The runtime index is in access-width elements. The verifier proves
         // this scaled index cannot wrap or escape the allocated slot.
         if (scalarSlotBases[index] != address) {
@@ -882,11 +886,11 @@ private:
           scalarSlotBases[index] = address;
         }
         unsigned temporary = fixed().scalarTemporary;
-        auto previous = dyn_cast_or_null<VirtualSlotStoreOp>(op.getPrevNode());
-        bool sameStoreAddress = !load && previous &&
+        Operation *previous = op.getPrevNode();
+        bool sameAddress = isa_and_nonnull<VirtualSlotLoadOp, VirtualSlotStoreOp>(previous) &&
             atlasAccessedSlot(previous) == slot.getSlot() &&
-            atlasSlotIndex(previous) == runtimeIndex && previous.getKind() == kind;
-        if (!sameStoreAddress) {
+            atlasSlotIndex(previous) == runtimeIndex && shiftOf(previous) == shift;
+        if (!sameAddress) {
           if (shift) {
             emit<ALUImmOp>(loc, "slli", temporary, scalar(runtimeIndex), shift);
             emit<ALURegOp>(loc, "add", temporary, base, temporary);

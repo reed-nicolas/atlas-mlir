@@ -64,7 +64,7 @@ def penguin_and_tools():
 
 
 @pytest.mark.usefixtures("penguin_and_tools")
-@pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 26_112), ("bf16_to_f32", 43_520)))
+@pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 102 * 512), ("bf16_to_f32", 425 * 512)))
 @pytest.mark.usefixtures("frozen_instruction_cap")
 def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     from atlas_mlir.deploy_authored import deployment_design
@@ -77,12 +77,12 @@ def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     design = deployment_design(None)
     row = source_family("aten.to.dtype", name)
     if name == "f32_to_bf16":
-        inputs = np.resize(NARROW_WORDS, cap + 35)
+        inputs = np.resize(NARROW_WORDS, 170 * 512 + 35)
         outputs = np.resize(NARROW_EXPECTED, inputs.size)
         byte_in_slice = 2
         byte_in_result = 0
     else:
-        inputs = np.arange(65536, dtype=np.uint16)
+        inputs = np.resize(np.arange(65536, dtype=np.uint16), cap + 35)
         outputs = inputs.astype(np.uint32) << 16
         byte_in_slice = 0
         byte_in_result = 2
@@ -127,7 +127,7 @@ def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
 
 
 @pytest.mark.usefixtures("penguin_and_tools")
-def test_ddr_cast_streams_every_slice_in_order_past_the_window(tmp_path, instruction_cap):
+def test_ddr_cast_streams_every_slice_in_order_past_the_window(tmp_path, instruction_cap, monkeypatch):
     import ctypes as ct
     from hashlib import sha256
     import subprocess
@@ -203,10 +203,17 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
     actual, _ = execute(entry, changed, "changed")
     assert np.flatnonzero(actual != expected).tolist() == [60_000]
     assert actual[60_000] == expected[60_000] ^ 0x0100_0000
+    assert len(launches) == 1
+    assert record["launches"][0]["instructions"] <= max(streamed.bounds.values()) < 420_000
     if instruction_cap == "default":
-        assert len(launches) == 1
-        assert 1_000_000 < record["launches"][0]["instructions"] <= max(streamed.bounds.values())
         return
+    from atlas_mlir_native import limits
+    monkeypatch.setattr(limits, "DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT", 101 * 2_350 + 128)
+    streamed, launches, traffic, entry = publish("split", ())
+    actual, record = execute(entry, values, "split")
+    np.testing.assert_array_equal(actual, expected)
+    actual, _ = execute(entry, changed, "split-changed")
+    np.testing.assert_array_equal(actual, changed.astype("<u4") << 16)
     tail = ("cast", "bf16_to_f32", 69 * 512 + 77)
     assert [key[-1] for key in streamed] == [101 * 512, 69 * 512 + 77] and streamed.layout_streams == {stream, tail}
     assert len(launches) == 2 and traffic == (175_104, 350_272)
@@ -415,10 +422,98 @@ def test_fp32_product_uses_proved_ddr_width_and_retries_linked_overflow(tmp_path
         run = run_program(image, scratch=tmp_path, interlocked=True, max_cycles=10_000_000,
                           dram=[(p["address"], x.tobytes()) for p, x in zip(inputs, (a, b), strict=True)],
                           dump_dram=[(p["address"], p["bytes"]) for p in outputs])
-        assert run.halted and run.instructions <= tiles.bounds[key]
+        assert run.halted and run.instructions <= tiles.bounds[key] < 1_900_000
         assert run.dram == [(a * b).tobytes(), bytes(32)]
 
     retry = ImageTiles(selection, building=False)
     retry.layout_refusals.add(key)
     _, launches, traffic = _fp32_phase(retry, match, op, "multiply")
     assert launches == [0, 0, 0] and traffic == 3 * (2 * 512 * 12 + 32)
+
+
+@pytest.mark.usefixtures("penguin_and_tools")
+def test_fp32_mul_launches_match_ieee_products():
+    from m2m.ir.decompositions import _elementwise
+    from xdsl.dialects import arith, builtin
+    from xdsl.ir import Block
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.exactness.penguin_model import penguin_identity, run_at
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _fp32_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.families import FP32_MUL
+
+    special = np.array([
+        0x00000000, 0x00000001, 0x00000003, 0x00400000, 0x007FFFFF, 0x00800000, 0x00800001, 0x00FFFFFF,
+        0x0C000000, 0x1F800000, 0x20000000, 0x2F800001, 0x33FFFFFF, 0x34000000, 0x3F000000, 0x3F7FFFFF,
+        0x3F800000, 0x3F800001, 0x3FC00000, 0x3FFFFFFF, 0x40490FDB, 0x4B000001, 0x5EFFFFFF, 0x5F000000,
+        0x5F7FFFFF, 0x7E800000, 0x7F000000, 0x7F7FFFFE, 0x7F7FFFFF, 0x7F800000, 0x3F801000, 0x3FA00800,
+    ], dtype=np.uint32)
+    special = np.concatenate([special, special | 0x80000000])
+    left, right = np.repeat(special, special.size), np.tile(special, special.size)
+    rng = np.random.default_rng(20261213)
+    words = rng.integers(0, 1 << 32, (2, 3115), dtype=np.uint32)
+    exponents = rng.integers(64, 191, (2, 3115), dtype=np.uint32)
+    exponents[1, :1536] = np.clip(103 - exponents[0, :1536].astype(np.int64) + rng.integers(0, 48, 1536), 0, 254)
+    exponents[1, 2048:2560] = np.clip(254 - exponents[0, 2048:2560].astype(np.int64) + rng.integers(0, 3, 512), 0, 254)
+    words = words & 0x807FFFFF | exponents << 23
+    words[:, 1024:2048] &= 0xFFFFF800
+    left, right = np.concatenate([left, words[0]]), np.concatenate([right, words[1]])
+    zero_inf = ((left & 0x7FFFFFFF) == 0) & ((right & 0x7FFFFFFF) == 0x7F800000)
+    zero_inf |= ((right & 0x7FFFFFFF) == 0) & ((left & 0x7FFFFFFF) == 0x7F800000)
+    left, right = left[~zero_inf], right[~zero_inf]
+
+    def multiply(a, b):
+        with np.errstate(over="ignore", under="ignore"):
+            return np.multiply(a.view(np.float32), b.view(np.float32), dtype=np.float32).view(np.uint32)
+
+    expected = multiply(left, right)
+    assert left.size % 1024 == 35 and np.unique(expected[-35:]).size == 35
+    assert not np.isnan(expected.view(np.float32)).any()
+
+    kind = builtin.TensorType(builtin.f32, (left.size,))
+    operands = Block(arg_types=[kind, kind]).args
+
+    def compute(values, _):
+        product = arith.MulfOp(*values)
+        return [product], product.result
+
+    (_, op), _ = _elementwise(list(operands), kind, compute)
+    tiles = ImageSelection(deployment_design(None), bin_dir()).candidates
+    _, launches, traffic = _fp32_phase(tiles, (FP32_MUL, ((0,), (0,))), op, "test_mul")
+    (key,) = tuple(tiles)
+    _, image, ((first, second), (result, status)), _, _ = tiles[key]
+    step = result["bytes"] // 4
+    assert key == ("fp32_mul", step // 512, (4, 4), 4) and len(launches) == -(-left.size // step)
+    assert second["address"] == first["address"] + first["bytes"] == result["address"] - second["bytes"]
+    binary = penguin_identity()["binary"]
+    guard = bytes([0xA5]) * 32
+    out, flag = 32 + 2 * first["bytes"], 32 + 2 * first["bytes"] + result["bytes"]
+    observed = [0, 0]
+    for start in range(0, left.size, step):
+        def frame(a, b):
+            return (guard + a.tobytes().ljust(first["bytes"], b"\0") + b.tobytes().ljust(second["bytes"], b"\0")
+                    + bytes(result["bytes"] + status["bytes"]) + guard)
+
+        a, b, want = left[start:start + step], right[start:start + step], expected[start:start + step]
+        padded = want.tobytes().ljust(result["bytes"], b"\0")
+        run, memory = run_at(image, first["address"] - 32, frame(a, b), binary=binary, interlocked=True)
+        assert run.halted and run.halt in ("ecall", "ebreak")
+        assert memory[out:flag] == padded and memory[flag:flag + 32] == bytes(32)
+        assert memory[:32] == memory[-32:] == guard
+        for axis, direction in enumerate(("load", "store")):
+            observed[axis] += sum(event["bytes"] for event in run.dma if event["op"] == direction)
+        if start == 0:
+            lane = 15 * special.size + 18
+            changed = a.copy()
+            changed.view(np.uint8)[4 * lane] ^= 1
+            moved = multiply(changed, b)
+            assert np.count_nonzero(moved != want) == 1 and moved[lane] != want[lane]
+            run, memory = run_at(image, first["address"] - 32, frame(changed, b), binary=binary, interlocked=True)
+            assert run.halted and memory[out:flag] == moved.tobytes().ljust(result["bytes"], b"\0")
+            invalid = a.copy()
+            invalid[lane] = 0x7FC00000
+            run, memory = run_at(image, first["address"] - 32, frame(invalid, b), binary=binary, interlocked=True)
+            assert run.halted and memory[flag:flag + 4] == (1).to_bytes(4, "little")
+    assert sum(observed) == traffic
