@@ -1516,6 +1516,22 @@ def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False):
     return _attention(geometry, shape, selected, entry), launches
 
 
+def _bias_domain(selection, mapping):
+    from .tile_abi import MAPPING
+
+    design = selection.design
+    row = design.software.get("tile_operations", {}).get(mapping, {})
+    if (selection.mapping != MAPPING or row.get("product") != MAPPING
+            or row.get("tile") != [32, 32] or selection.geometry.tile_k != 32
+            or row.get("instructions") != ["VMUL_BF16", "VADD_BF16"]
+            or design.reduction_policy(MAPPING).get("model") != {"engine": "anchored_integer_dot", "version": 47}):
+        raise ValueError("bias epilogue requires the scaled K32 product")
+    low, high, limit = readout_domain(design, mapping)
+    if low < -100 or high > 95 or limit > 0x7b00:
+        raise ValueError("scaled bias domain exceeds the K32 proof")
+    return low, high, limit
+
+
 def _prove_bias(tiles, adapter, linear, add, mapping):
     from .authored_images import ImageTiles
 
@@ -1523,7 +1539,7 @@ def _prove_bias(tiles, adapter, linear, add, mapping):
     if not isinstance(quantizer, QuantizeActOp) or not isinstance(linear.rhs_exp, BlockArgument):
         raise ValueError("bias epilogue requires bound exponents")
     fixed, _ = _quantizer_contract(quantizer)
-    low, high, limit = readout_domain(tiles.selection.design, mapping)
+    low, high, limit = _bias_domain(tiles.selection, mapping)
     weights = adapter.constants.get(f"arg{linear.rhs_exp.index}")
     bias = adapter.constants[f"arg{add.inputs[1].index}"].view(np.uint16)
     if fixed is None or weights is None or np.any((bias & 0x7fff) >= limit):
@@ -1546,7 +1562,7 @@ def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
     geometry = tiles.selection.geometry
     domain = None
     if isinstance(operation, GenericOp):
-        domain = readout_domain(tiles.selection.design, vpu_match(operation)[0].epilogue)
+        domain = _bias_domain(tiles.selection, vpu_match(operation)[0].epilogue)
         operation = operation.inputs[0].owner
     quantizer = operation.lhs_codes.owner
     if not isinstance(quantizer, QuantizeActOp):

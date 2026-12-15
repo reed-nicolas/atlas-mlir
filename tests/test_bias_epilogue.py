@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -113,6 +114,27 @@ def test_private_bias_choice(tmp_path, monkeypatch):
     (tmp_path / "global-opt/plan.json").write_text('{"placement":{"automatic":{}}}')
     monkeypatch.setattr("atlas_mlir.toolchain.data_root", lambda: tmp_path)
     separate()
+
+
+@pytest.mark.parametrize("domain", [None, {"exponent_sums": [-101, 95]}, {"exponent_sums": [-100, 96]},
+                                    {"bias_magnitude_limit": 0x7b01}])
+def test_unsupported_bias_contract_keeps_standalone_ops(tmp_path, domain):
+    design = deployment_design(None)
+    if domain is None:
+        software = dict(design.software)
+        software.pop("tile_chains")
+        software.pop("tile_operations")
+        design = replace(design, software=software)
+    else:
+        functions = dict(design.numerics["tile_functions"])
+        functions["scaled_bias"] = functions["scaled_bias"] | domain
+        design = replace(design, numerics=dict(design.numerics, tile_functions=functions))
+    selection = ImageSelection(design, bin_dir())
+    source = place(tmp_path / "unsupported.mlir", selection)
+    assert not source.bias_epilogues
+    _, product, add = source.commands
+    assert product["target"] == add["target"] == "device"
+    assert add["reads"] == [*product["writes"], "arg3"]
 
 
 def test_bias_image_words_and_placement(tmp_path):
