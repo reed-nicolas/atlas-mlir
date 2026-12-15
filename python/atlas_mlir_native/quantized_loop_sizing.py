@@ -13,7 +13,7 @@ from pathlib import Path
 import tempfile
 
 from atlas_mlir_native.options import current_codegen_options
-from merlin.compiler.semantic.search.exploration import SearchLimits
+from merlin.compiler.semantic import target_binding
 from merlin.compiler.semantic.target_binding import NativeCompilationError, verify_native_publication
 
 from .binding import (AtlasNativeBinding, DRAM_BASE, TILE_BYTES, NATIVE_CHECKS,
@@ -101,6 +101,12 @@ def untimed_bound(source, report):
     return bound
 
 
+def _search_limits(limits=None):
+    if limits is None and hasattr(target_binding, "SearchLimits"):
+        limits = target_binding.SearchLimits()
+    return {} if limits is None else asdict(limits)
+
+
 def _identity(plan, virtual, target_source, tools, limits, operand_reuse):
     from .exponent_page_cache import enabled as exponent_page_cache_enabled
     options = current_codegen_options()
@@ -116,7 +122,7 @@ def _identity(plan, virtual, target_source, tools, limits, operand_reuse):
         pipeline_arguments=list(NATIVE_PIPELINES[pipeline]), codegen=options.identity_record(),
         effective_pipeline_arguments=arguments,
         selected_io_memory_bytes=dram_slots()*TILE_BYTES,
-        search_limits=asdict(limits),
+        search_limits=_search_limits(limits),
         compiler_proof_limits='defaults',
         physical_instruction_limit=functional_instruction_limit(),
         profile_sha256=AtlasNativeBinding.profile().digest(),
@@ -173,7 +179,6 @@ def _size_counted(plan, *, target_source=None, limits=None, operand_reuse=None):
 
     from atlas_mlir.toolchain import data_root
     target_source = Path(target_source or data_root())
-    limits = SearchLimits() if limits is None else limits
     from .quantized_operand_reuse import reuse_policy
     operand_reuse = reuse_policy() if operand_reuse is None else operand_reuse
     geometry, end = _execution_geometry(plan)
@@ -368,7 +373,7 @@ def _check_construction_evidence(plan, compiled, sizing, route, role, manifest):
             or identity.get('target_identity') != plan.source.target_identity
             or identity.get('codegen') != current_codegen_options().identity_record()
             or identity.get('profile_sha256') != AtlasNativeBinding.profile().digest()
-            or identity.get('search_limits') != asdict(SearchLimits())
+            or identity.get('search_limits') != _search_limits()
             or identity.get('compiler_proof_limits') != 'defaults'
             or identity.get('physical_instruction_limit') != functional_instruction_limit()
             or any(identity.get('tool_sha256',{}).get(name) != manifest.get(name.replace('-','_')+'_sha256')

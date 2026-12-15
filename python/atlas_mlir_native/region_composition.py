@@ -87,7 +87,7 @@ def _prepare_source(stage, buffers, program_size_limit_bytes):
     from xdsl.dialects.builtin import IntegerAttr
     from xdsl.dialects.func import FuncOp
     from xdsl.printer import Printer
-    from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+    from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
 
     module = parse_mlir_text(stage.source)
     functions = list(module.body.block.ops)
@@ -125,7 +125,7 @@ def rematerialize_scalar_constants(source):
     """
     from xdsl.dialects.builtin import IntegerAttr
     from xdsl.printer import Printer
-    from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+    from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
 
     module = parse_mlir_text(source)
     for operation in list(module.walk()):

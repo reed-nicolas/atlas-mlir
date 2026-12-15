@@ -37,8 +37,7 @@ from math import prod
 from merlin.compiler.semantic.model import (
     ConstantBinding, KernelRequest, SemanticNode, TensorType, pointwise_identity_maps,
 )
-from merlin.compiler.transforms.pointwise import PointwiseTiling
-from merlin.compiler.quantization.contraction.values import FloatBoundarySpec
+from .pointwise import BF16Input, PointwiseTiling
 
 from .binding import (
     BF16_BINARY_ATTRS, BF16_BOUNDED_RECIP_ATTRS, BF16_TANH_ATTRS,
@@ -51,8 +50,8 @@ RNE_ADD_ATTRS = (INPUT_DOMAIN, ("numeric_semantics", RNE_ADD_POLICY))
 
 
 def input_spec():
-    return FloatBoundarySpec(
-        RNE_ADD_POLICY, "bf16", "encode",
+    return BF16Input(
+        RNE_ADD_POLICY,
         admitted_code_ranges=((0, 0), (0x2F80, 0x4F80),
                               (0x8000, 0x8000), (0xAF80, 0xCF80)),
     )

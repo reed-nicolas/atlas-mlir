@@ -29,7 +29,9 @@ def _validate_act_frame(plan, base, memory_bytes):
     if schema == "atlas.exact_float.v1":
         widths = {"bf16_to_f32": (2, 4), "f32_to_bf16": (4, 2),
                   "bf16_neg": (2, 2), "f32_neg": (4, 4),
-                  "bf16_add": (2, 2), "bf16_sub": (2, 2)}
+                  "bf16_add": (2, 2), "bf16_sub": (2, 2),
+                  "u8_to_i64": (1, 8), "i32_to_f32": (4, 4),
+                  "i64_to_f32": (8, 4), "f32_to_bool": (4, 1)}
         operation = plan.get("operation")
         if operation not in widths:
             raise AssertionError("unknown exact-float operation")

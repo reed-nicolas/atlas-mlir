@@ -10,7 +10,7 @@ from merlin.compiler.semantic.model import (
     TensorType,
     pointwise_identity_maps,
 )
-from merlin.compiler.transforms.pointwise import PointwiseTiling
+from .pointwise import PointwiseTiling
 
 from .binding import (
     BF16_BOUNDED_RECIP_ATTRS,

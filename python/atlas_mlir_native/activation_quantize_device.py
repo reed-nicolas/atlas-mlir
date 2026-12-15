@@ -252,7 +252,7 @@ def prepare_c_package(region, compiled, name, *, target_source, runtime_linkage=
     import os
     from pathlib import Path
     from merlin.compiler.lower.c.dispatch import c_source_pair
-    from merlin.compiler.build.regions import CompiledCRegion
+    from .c_runtime import CompiledCRegion
     from merlin.compiler.semantic.target_binding import verify_native_publication
     from .binding import NATIVE_CHECKS, _run, _scheduled_virtual_pipeline, NATIVE_PIPELINES
     from .c_runtime import RUNTIME_SHARED_FILES, program_array, runtime_headers, runtime_members

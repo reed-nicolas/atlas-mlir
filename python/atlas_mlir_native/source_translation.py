@@ -2,7 +2,7 @@
 
 Providers register their source operation names explicitly. Translation preserves
 authored bytes and dtypes; closed diagnostic intake additionally validates known
-Atlas values through the generic decoder. Nothing encodes or calibrates weights;
+Atlas values with the local FP8 contract. Nothing encodes or calibrates weights;
 device arithmetic and packing remain provider responsibilities.
 """
 from __future__ import annotations
@@ -13,12 +13,9 @@ import json
 
 import numpy as np
 
-from merlin.compiler.semantic.linalg.linalg_types import _type
 from merlin.compiler.semantic.model import KernelRequest, SemanticNode
-from merlin.compiler.semantic.linalg.registered_source import operation_name
-from merlin.compiler.quantization.contraction.scaled_fp8 import ContractionNumerics, require_same_numerics
 
-from .fp8_contract import OPS, admit_rank2_nt, atlas_numerics
+from .fp8_contract import OPS, ContractionNumerics, admit_rank2_nt, atlas_numerics
 
 _CONTRACTION = "prequantized_contraction"
 _QUANTIZER = "static_activation_quantizer"
@@ -63,6 +60,9 @@ def _attributes(op) -> tuple:
 
 def translate_prequantized_contraction(op, operand_ids, result_ids):
     """Source translator callback for an explicitly registered NT contraction."""
+    from merlin.compiler.semantic.linalg.linalg_types import _type
+    from merlin.compiler.semantic.linalg.registered_source import operation_name
+
     if len(operand_ids) not in {4, 5} or len(result_ids) != 1:
         raise ValueError("prequantized contraction needs code/exponent pairs and an optional bias")
     name = operation_name(op)
@@ -80,6 +80,9 @@ def translate_prequantized_contraction(op, operand_ids, result_ids):
 
 def translate_activation_quantizer(op, operand_ids, result_ids):
     """Preserve authored static or dynamic quantizers without calculating scales."""
+    from merlin.compiler.semantic.linalg.linalg_types import _type
+    from merlin.compiler.semantic.linalg.registered_source import operation_name
+
     if len(operand_ids) != 1 or len(result_ids) != 2:
         raise ValueError("activation quantizer needs one source and ordered code/exponent results")
     source_attrs = _attributes(op)
@@ -250,7 +253,9 @@ def lower_already_quantized_contraction(source: KernelRequest, *, candidate_nume
         if operands[0].type.shape[:-2] != batch or operands[2].type.shape[:-2] not in (batch, ()):
             raise ValueError("Atlas numerical value admission requires identical batch prefixes or one shared weight")
         numerics = atlas_numerics(node.op, output_dtype=node.type.dtype)
-        require_same_numerics(numerics, numerics if candidate_numerics is None else candidate_numerics)
+        if candidate_numerics is not None and (type(candidate_numerics) is not ContractionNumerics
+                                               or candidate_numerics != numerics):
+            raise ValueError("candidate changes declared contraction numerical semantics")
         value_admission = _admit_atlas_constants(source, node, operands)
     elif candidate_numerics is not None:
         raise ValueError("Atlas numerical admission requires an Atlas source operation")
@@ -279,8 +284,6 @@ def _admit_atlas_constants(source, node, operands):
             raise ValueError("Atlas constant exponent leaves [-127,127]")
         values[index] = value
     # Each batch slice is one rank-two NT contraction; a shared weight serves every slice.
-    # The narrow helper accepts these source layouts and makes their logical
-    # exponent axes explicit before invoking Merlin's generic decoder.
     batch = node.type.shape[:-2]
     for exp, code in ((operands[1], operands[0]), (operands[3], operands[2])):
         if exp.type.shape not in ((), (*code.type.shape[:-1], 1), (*code.type.shape[:-2], 1, 1)):

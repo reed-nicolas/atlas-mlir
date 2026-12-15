@@ -11,6 +11,8 @@ from merlin.compiler.semantic.target_binding import verify_native_publication
 
 from .already_quantized import prepare_source
 from .binding import TARGET_IDENTITY
+from .c_runtime import CompiledCRegion, RUNTIME_SHARED_FILES
+from .options import current_codegen_options
 from .exponent_restoration import EXPONENT_PAGE_PAYLOAD_BYTES
 from .quantized_loop import execution_layout
 from .quantized_loop_sizing import selected_route
@@ -391,7 +393,6 @@ def prepare_c_package(source, compiled, name, *, target_source, _resident_runtim
     extra_bytes = extra_index = 0
     extra_encoder = ''
     if plan.epilogue_precision is not None:
-        from merlin.compiler.lower.c.conversions import render_f32_array_c, render_bf16_codes_c
         if (len(execution['input_addresses']) != 3 or len(execution['input_buffer_bytes']) != 3
                 or execution['input_addresses'][2] != execution['status_address']+execution['status_bytes']
                 or execution['input_buffer_bytes'][2] != device_output_bytes):
@@ -399,10 +400,24 @@ def prepare_c_package(source, compiled, name, *, target_source, _resident_runtim
         extra_bytes = execution['input_buffer_bytes'][2]
         extra_index = plan.input_ids.index(plan.epilogue_other_id)
         spec = plan.epilogue_precision.operand_specs[1-plan.epilogue_contract_operand]
-        encode = render_bf16_codes_c if plan.epilogue_other_dtype == 'bf16' else render_f32_array_c
-        extra_encoder = encode(spec,batches*m*n,name+'_encode_extra')
-        # A uniform pointer type for the shared routine; the encoder keeps its own signature.
-        extra_encoder += f"static int {name}_extra(const void *source,uint8_t *output) {{ return {name}_encode_extra(source,output); }}\n"
+        width = {'bf16': 2, 'f32': 4}[plan.epilogue_other_dtype]
+        admitted = ' || '.join(f'(code>={lo}u && code<={hi}u)' if lo != hi else f'code=={lo}u'
+                              for lo, hi in spec.admitted_code_ranges)
+        extra_encoder = f"""
+static int {name}_extra(const void *source,uint8_t *output) {{
+  for(size_t i=0;i<{batches*m*n}u;i++) {{
+    uint32_t code=0;
+    __builtin_memcpy(&code,(const uint8_t *)source+i*{width}u,{width}u);
+    if ({width}u==4u) {{
+      if ((code&0x7f800000u)==0x7f800000u) return 1;
+      code=(code+0x7fffu+((code>>16)&1u))>>16;
+    }}
+    if (!({admitted})) return 1;
+    __builtin_memcpy(output+2u*i,&code,2u);
+  }}
+  return 0;
+}}
+"""
     raw,converted,count = extra_offset+extra_bytes,output_bytes,len(inputs)
     image_offset = (converted+3)//4*4
     if _resident_runtime is not None:
@@ -526,3 +541,86 @@ int {name}_source_bind_index({name}_source_context *ctx,{name}_context *region,v
         record.update(kind='quantized_narrowing', schema='atlas.quantized_narrowing_c_package.v1',
                       narrowing=plan.record()['narrowing'])
     return record,files
+
+
+class CountedLoopPackages:
+    """Bind one checked counted image to each trip's resident addresses."""
+
+    def export_counted(self, region, name, segments, target_source):
+        record, files = prepare_c_package(region, segments / name, name, target_source=target_source)
+        # Existing publication verification above remains mandatory. The
+        # extra ABI owns a single immutable native template and checked
+        # address rows; it never republishes relocated bytes as native output.
+        if (record.get('execution_route') == 'checked_counted_image'
+                and record.get('resident_bindings')
+                and current_codegen_options().native_pipeline == 'mandatory'):
+            try:
+                runtime_record, runtime_files, state = prepare_resident_c_package(
+                    region, segments / name, name, target_source=target_source)
+            except ValueError:
+                pass  # A checked ordinary image can retain its separate body.
+            else:
+                record, files = runtime_record, runtime_files
+                if not hasattr(self, '_resident_loop_packages'):
+                    self._resident_loop_packages = {}
+                self._resident_loop_packages[name+'_source_dispatch'] = state
+        paths = record.get("native_program_paths")
+        programs = (("segments/" + name,) if paths is None else
+                    tuple("segments/" + name + "/" + path for path in paths))
+        return CompiledCRegion(name + "_source_dispatch", name + ".h",
+            tuple(record["input_node_ids"]), region.outputs, files, RUNTIME_SHARED_FILES,
+            programs, record)
+
+    def bind_counted(self, representative, region, alternative):
+        from dataclasses import replace
+        from .already_quantized import prepare_source
+
+        state = getattr(self, '_resident_loop_packages', {}).get(getattr(representative, 'symbol', None))
+        if (dict(getattr(alternative, 'metadata', ())).get('kind') != 'already_quantized' or state is None
+                or representative.files is not state['files']):
+            return None
+        try:
+            bound = state['image'].bind(region)
+            state['image'].verify_binding(region, bound)
+        except ValueError:
+            # Structural candidates may still have different source policies,
+            # resident layouts, or native options. They keep separate bodies.
+            return None
+        index = len(state['bindings'])
+        state['bindings'].append(bound)
+        state['sources'].append(region)
+        precision = prepare_source(region)
+        description = dict(representative.description,
+            precision_plan=precision.record(), input_node_ids=list(precision.input_ids),
+            output_node_ids=list(region.outputs), resident_bindings=bound.execution_plan['resident_bindings'],
+            source_binding_index=index)
+        return replace(representative, inputs=precision.input_ids, outputs=region.outputs,
+                       description=description)
+
+    def finalize_loop_regions(self, compiled, *, target_source):
+        """Freeze pending resident tables after every trip has been authenticated."""
+        from dataclasses import replace
+
+        states = getattr(self, '_resident_loop_packages', {})
+        finalized = {}
+        for package in compiled:
+            state = states.get(package.symbol)
+            if state is None or package.files is not state['files']:
+                continue
+            if package.symbol not in finalized:
+                finalized[package.symbol] = finalize_resident_c_package(state, target_source=target_source)
+        result = []
+        for package in compiled:
+            state = states.get(package.symbol)
+            if state is None or package.files is not state['files']:
+                result.append(package)
+                continue
+            files, receipt = finalized[package.symbol]
+            index = package.description['source_binding_index']
+            if not 0 <= index < len(receipt['trip_bindings']):
+                raise ValueError('resident runtime context binding index differs')
+            result.append(replace(package, files=files,
+                                  description=dict(package.description, resident_loop_runtime=receipt)))
+        self._resident_loop_packages = {}
+        self._loop_body_packages = {}
+        return tuple(result)

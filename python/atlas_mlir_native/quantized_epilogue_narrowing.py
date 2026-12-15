@@ -1,9 +1,20 @@
 """Publish a checked quantized product through its private exact BF16 cast."""
 from dataclasses import replace
 
-from merlin.compiler.transforms.result_narrowing import split_private_bf16_cast
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
+from merlin.compiler.semantic.model import pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError
+
+
+def split_private_bf16_cast(source):
+    *nodes, cast = source.nodes
+    product = nodes[-1]
+    if (cast.op != 'f32_to_bf16' or cast.effect != 'pure' or cast.inputs != (product.id,)
+            or product.type.dtype != 'f32' or cast.type != replace(product.type, dtype='bf16')
+            or cast.attrs != (('numeric_semantics', 'f32-to-bf16-rne-v1'),)
+            or cast.index_maps != pointwise_identity_maps(len(cast.type.shape), 1)
+            or source.outputs != (cast.id,) or source.output_storages != ('external',)):
+        raise ValueError('expected a private exact BF16 result cast')
+    return replace(source, nodes=tuple(nodes), outputs=(product.id,))
 
 
 def prepare_source(source):
@@ -23,7 +34,7 @@ def prepare_source(source):
 
 
 def alternatives(adapter, source, choices):
-    from merlin.compiler.partition.global_plan import CycleInterval
+    from .quantized_epilogue import adjacent_region, unmeasured
     from .quantized_loop_sizing import size_counted
 
     choices = list(choices)
@@ -39,7 +50,7 @@ def alternatives(adapter, source, choices):
         if last is None:
             continue
         try:
-            region = extract_semantic_region(source, tuple(pure[i].id for i in (*first.nodes, *last.nodes)))
+            region = adjacent_region(source, tuple(pure[i].id for i in (*first.nodes, *last.nodes)))
             group = prepare_source(region)
         except (ValueError, NativeCompilationError):
             continue
@@ -55,7 +66,7 @@ def alternatives(adapter, source, choices):
             inputs=tuple(ports[key] for key in group.input_ids),
             outputs=tuple(ports[key] for key in region.outputs),
             scratch_bytes=sizing['counted_frame_bytes'],
-            cycles=CycleInterval.unknown('unchanged checked product; private exact cast omitted'),
+            cycles=unmeasured(first, 'unchanged checked product with private exact cast omitted'),
             metadata=(('kind', 'quantized_epilogue_narrowing'),)))
     return tuple(choices)
 

@@ -8,7 +8,6 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
 from merlin.compiler.semantic.model import pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
@@ -31,8 +30,18 @@ def prepare_source(source):
     other = source.node(other_id)
     if other.type != product.type or other.effect not in ('input', 'constant'):
         raise ValueError('quantized epilogue other operand must be a complete matching source boundary')
-    plan = prepare_contraction(extract_semantic_region(source, (contraction.id,)))
-    precision = prepare_pointwise(extract_semantic_region(source, (product.id,)),
+    if other_id in contraction.inputs or source.output_storages != ('external',):
+        raise ValueError('expected a separate product operand and one external output')
+    plan = prepare_contraction(replace(source,
+        nodes=tuple(n for n in source.nodes if n not in (other, product)), outputs=(contraction.id,),
+        input_storages=tuple(item for item in source.input_storages if item[0] != other_id),
+        constants=tuple(item for item in source.constants if item.node_id != other_id)))
+    boundary = replace(contraction, op='input', effect='input', inputs=(), attrs=(), index_maps=())
+    ports = (boundary, other) if operand == 0 else (other, boundary)
+    pointwise = replace(source, nodes=(*ports, product),
+        input_storages=tuple((n.id, 'external') for n in ports if n.effect == 'input'),
+        constants=tuple(item for item in source.constants if item.node_id == other_id))
+    precision = prepare_pointwise(pointwise,
         bf16_policy=BF16_POINTWISE_POLICY if product.type.dtype == 'bf16' else None)
     if (precision.request.nodes[-1].op != 'mul_bf16_zero'
             or len(precision.request.nodes[-1].inputs) != 2
@@ -51,12 +60,26 @@ def alternatives(adapter, source, choices):
                                  kind='quantized_epilogue', consumer_kind='pointwise', prepare=prepare_source)
 
 
+def adjacent_region(source, ids):
+    pure = tuple(node.id for node in source.nodes if node.effect == 'pure')
+    if pure == ids:
+        return source
+    if len(pure) == 3 and pure[:-1] == ids and source.nodes[-1].op == 'f32_to_bf16':
+        from .quantized_epilogue_narrowing import split_private_bf16_cast
+        return split_private_bf16_cast(source)
+    from merlin.compiler.partition.semantic_regions import extract_semantic_region
+    return extract_semantic_region(source, ids)
+
+
+def unmeasured(first, reason):
+    return None if first.cycles is None else type(first.cycles).unknown(reason)
+
+
 def adjacent_alternatives(adapter, source, choices, *, kind, consumer_kind, prepare):
     """Offer a recognized quantized group only after counted sizing succeeds.
 
     A refused group is recorded on its split contraction as ``declined_<kind>``, so the plan says why it is split.
     """
-    from merlin.compiler.partition.global_plan import CycleInterval
     from .quantized_loop_sizing import size_counted
 
     def decline(row, reason):
@@ -76,7 +99,7 @@ def adjacent_alternatives(adapter, source, choices, *, kind, consumer_kind, prep
             continue
         ids = tuple(pure[row.nodes[0]].id for row in (first, last))
         try:
-            region = extract_semantic_region(source, ids)
+            region = adjacent_region(source, ids)
             plan = prepare(region)
         # Each prepare() reports an adjacent pair that is not its pattern with a plain ValueError, so that
         # error declines and is recorded; telling pattern absence from a contract error needs matchers that
@@ -99,7 +122,7 @@ def adjacent_alternatives(adapter, source, choices, *, kind, consumer_kind, prep
             nodes=(*first.nodes, *last.nodes), implementation='source_' + kind,
             inputs=tuple(ports[key] for key in plan.input_ids), outputs=tuple(ports[key] for key in region.outputs),
             demands=(), occupancy=(), scratch_bytes=arena,
-            cycles=CycleInterval.unknown('checked contraction epilogue; no measured cost'),
+            cycles=unmeasured(first, 'checked contraction epilogue with no measured cost'),
             metadata=(('kind', kind),)))
     return tuple(choices)
 
@@ -110,8 +133,7 @@ def compile_group(group, snapshot, *, target_source, destination, limits):
 
 
 def export_group(group, compiled, name, *, target_source, kind='quantized_epilogue'):
-    from merlin.compiler.build.regions import CompiledCRegion
-    from .c_runtime import RUNTIME_SHARED_FILES
+    from .c_runtime import CompiledCRegion, RUNTIME_SHARED_FILES
     from .quantized_loop_c import prepare_c_package
 
     record, files = prepare_c_package(group.source, Path(compiled), name, target_source=Path(target_source))

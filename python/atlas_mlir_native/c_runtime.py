@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from hashlib import sha256
 
 IMAGE_SECTION = ".atlas_images"
@@ -61,3 +62,67 @@ def runtime_members(headers: dict[str, str], source: str, linkage: str):
         },
         {"runtime_linkage": "separate", "runtime_source": "runtime/atlas_host.c"},
     )
+
+
+@dataclass(frozen=True)
+class CompiledCRegion:
+    symbol: str
+    header: str
+    inputs: tuple[str, ...]
+    outputs: tuple[str, ...]
+    files: dict[str, bytes]
+    shared_files: tuple[str, ...]
+    programs: tuple[str, ...]
+    description: dict
+    body_index: int | None = None
+
+
+def launch_schedule(segments, launches):
+    images = [segment["binary_sha256"] for segment in segments]
+    runs = []
+    for launch in launches:
+        index = launch["body_index"]
+        if type(index) is not int or not 0 <= index < len(images):
+            raise ValueError("launch outside the compiled image list")
+        if runs and runs[-1]["image"] == index:
+            runs[-1]["count"] += 1
+        else:
+            runs.append(dict(image=index, count=1))
+    return make_launch_schedule(images, [dict(repeat=1, runs=runs)])
+
+
+def make_launch_schedule(images, groups, *, placement="accelerator"):
+    if placement != "accelerator":
+        raise ValueError("device launch schedule requires accelerator placement")
+    if not isinstance(images, (tuple, list)) or not 1 <= len(images) <= 1024 or any(
+        type(image) is not str or len(image) != 64 or set(image) - set("0123456789abcdef") for image in images
+    ):
+        raise ValueError("expected ordered program digests")
+    if type(groups) is not list or not 1 <= len(groups) <= 1024:
+        raise ValueError("expected bounded nonempty launch groups")
+    total = runs_seen = 0
+    seen = set()
+    checked = []
+    for group in groups:
+        if type(group) is not dict or set(group) != {"repeat", "runs"}:
+            raise ValueError("launch group has missing or unknown fields")
+        repeat, runs = group["repeat"], group["runs"]
+        if type(repeat) is not int or not 1 <= repeat < 1 << 31 or type(runs) is not list or not runs:
+            raise ValueError("expected a nonempty launch group and bounded repeat")
+        runs_seen += len(runs)
+        if runs_seen > 16384:
+            raise ValueError("too many launch runs")
+        for run in runs:
+            if type(run) is not dict or set(run) != {"image", "count"}:
+                raise ValueError("launch run has missing or unknown fields")
+            index, count = run["image"], run["count"]
+            if type(index) is not int or not 0 <= index < len(images) or type(count) is not int or not 1 <= count < 1 << 31:
+                raise ValueError("invalid image or launch count")
+            seen.add(index)
+            total += repeat * count
+            if total >= 1 << 31:
+                raise ValueError("too many device launches")
+        checked.append(dict(repeat=repeat, runs=[run.copy() for run in runs]))
+    if len(seen) != len(images):
+        raise ValueError("unused device launch image")
+    return dict(schema="merlin.device_launch_schedule.v1", images=list(images), groups=checked, total_launches=total)

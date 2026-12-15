@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from merlin.compiler.frontend.inputs import StagedCompileInputs
+from merlin.compiler.semantic import target_binding
 from merlin.compiler.semantic.search.allocation import (
     AllocationResult,
     CandidateGraph,
@@ -29,30 +29,12 @@ from merlin.compiler.semantic.model import (
     TensorType,
     pointwise_identity_maps,
 )
-from merlin.compiler.quantization.contraction.constants import (
-    PreparedStaticInput,
-    load_declared_static_operand,
-)
-from merlin.compiler.quantization.contraction.transform import (
-    DiagnosticMatmulTile,
-    MatmulTileProfile,
-    build_diagnostic_batched_matmul_tiles,
-    build_diagnostic_matmul_tile,
-    build_diagnostic_matmul_tiles,
-)
-from merlin.compiler.quantization.contraction.values import FloatBoundarySpec
 from merlin.compiler.semantic.rules import (
     AddressConstraint,
     AxisBound,
     InstructionDescriptor,
     IntegerAttributeBound,
 )
-from merlin.compiler.semantic.search.exploration import (
-    MaterializationDecision,
-    SearchLimits,
-    SearchResult,
-)
-from merlin.compiler.semantic.target_binding import NativeSnapshot, NativeTargetProfile
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
 from .layout import pack_bf16_pair_halves
@@ -760,6 +742,9 @@ def check_mxu1_cap448_stream(program, *, request, source_ids, input_slots, outpu
 
 def diagnostic_mxu0_f32_profile() -> MatmulTileProfile:
     """Describe the source-bound f32-to-MXU0 tile as an explicit approximation."""
+    from merlin.compiler.quantization.contraction.transform import MatmulTileProfile
+    from merlin.compiler.quantization.contraction.values import FloatBoundarySpec
+
     operand_conversion = FloatBoundarySpec(
         "f32-to-e4m3-finite-normal-rne-flush-subnormal", "fp8_e4m3", "encode",
         max_normal_exponent_code=14, flush_below_normal=True,
@@ -788,6 +773,9 @@ def diagnostic_mxu0_f32_profile() -> MatmulTileProfile:
 
 def diagnostic_mxu1_f32_profile() -> MatmulTileProfile:
     """Keep MXU1's anchor-tree arithmetic distinct from ordered MXU0."""
+    from merlin.compiler.quantization.contraction.transform import MatmulTileProfile
+    from merlin.compiler.quantization.contraction.values import FloatBoundarySpec
+
     base = diagnostic_mxu0_f32_profile()
     operand_conversion = FloatBoundarySpec(
         "f32-to-e4m3-finite-normal-rne-flush-subnormal", "fp8_e4m3", "encode",
@@ -814,6 +802,9 @@ def diagnostic_mxu0_scaled_f32_profile(scale_code: int) -> MatmulTileProfile:
     policy records the selected pack-equivalent activation scale and the
     compensating constant-weight scale; it does not insert a VPU pack.
     """
+    from merlin.compiler.quantization.contraction.transform import MatmulTileProfile
+    from merlin.compiler.quantization.contraction.values import FloatBoundarySpec
+
     if type(scale_code) is not int or scale_code not in range(SCALED_PACK_RANGE[0], SCALED_PACK_RANGE[1] + 1):
         raise ValueError("source-bound MXU0 scale code is outside the selected pack range")
     base = diagnostic_mxu0_f32_profile()
@@ -2709,6 +2700,17 @@ def _with_tile_io_base(function):
     return compile_with_base
 
 
+@dataclass(frozen=True)
+class AtlasProfile:
+    target_identity: str
+    descriptors: tuple[InstructionDescriptor, ...]
+    banks: tuple[StorageBank, ...]
+
+    def digest(self):
+        from dataclasses import asdict
+        return _sha256(json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode())
+
+
 class AtlasNativeBinding:
     from .options import configure_codegen_parser, expand_codegen_arguments
     configure_codegen_parser = staticmethod(configure_codegen_parser)
@@ -2925,6 +2927,9 @@ class AtlasNativeBinding:
         staged: StagedCompileInputs, region_id: str, *, tile_index: int | None = None,
         whole_contraction: bool = False,
     ) -> DiagnosticMatmulTile:
+        from merlin.compiler.quantization.contraction.transform import (
+            build_diagnostic_batched_matmul_tiles, build_diagnostic_matmul_tile, build_diagnostic_matmul_tiles,
+        )
         if staged.precision_policy_document is None:
             raise NativeCompilationError("unsupported_semantics", "source-bound tile needs a selected policy")
         try:
@@ -3030,6 +3035,7 @@ class AtlasNativeBinding:
         plan: DiagnosticMatmulTile, staged_root: Path, execution_plan: dict,
     ) -> tuple[PreparedStaticInput, ...]:
         """Pack declared parameters for the selected physical input addresses."""
+        from merlin.compiler.quantization.contraction.constants import PreparedStaticInput, load_declared_static_operand
         from .precision_abi import pack_source_operand
 
         addresses = execution_plan.get("input_addresses") if isinstance(execution_plan, dict) else None
@@ -3071,7 +3077,7 @@ class AtlasNativeBinding:
         return tuple(prepared)
 
     @staticmethod
-    def profile() -> NativeTargetProfile:
+    def profile() -> AtlasProfile:
         def signature(dtype: str) -> dict:
             return {
                 "output_dtype": dtype, "numerical_policy": "raw-bit-pattern", "ranks": (2,),
@@ -3479,7 +3485,8 @@ class AtlasNativeBinding:
             StorageBank("tensor_mxu0_acc", "mxu0_accumulator_slots", 1,
                         "one_accumulator_slot"),
         )
-        return NativeTargetProfile(TARGET_IDENTITY, descriptors, banks)
+        profile = getattr(target_binding, "NativeTargetProfile", AtlasProfile)
+        return profile(TARGET_IDENTITY, descriptors, banks)
 
     @staticmethod
     @_with_tile_io_base
@@ -4023,6 +4030,7 @@ class AtlasNativeBinding:
                 if not valid:
                     materialized = None
                     return False, f"physical lowering changed the selected assignment: {reason}"
+            from merlin.compiler.semantic.search.exploration import MaterializationDecision
             return MaterializationDecision(
                 True, realized_allocation=realized
             )

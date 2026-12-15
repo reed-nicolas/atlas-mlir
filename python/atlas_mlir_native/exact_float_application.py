@@ -46,8 +46,10 @@ def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_la
             raise ValueError('exact float saved chunk exceeds the selected resource envelope')
         chunk = _chunk_elements
     elif private_output:
-        from merlin.compiler.transforms.slice_sizes import uniform_slice_elements
-        chunk = uniform_slice_elements(p.count, chunk, p.tile_lanes)
+        slices = (p.count + chunk - 1) // chunk
+        equal, tail = divmod(p.count, slices)
+        if slices > 1 and not tail and equal % p.tile_lanes == 0:
+            chunk = equal
     for start in range(0,p.count,chunk):
         size=min(chunk,p.count-start)
         if size not in sizes:
@@ -121,8 +123,7 @@ def _verify_publication(root,manifest,p):
 
 def prepare_c_package(region,compiled,name,*,target_source,runtime_linkage="separate",input_layout=None):
     from merlin.compiler.lower.c.dispatch import c_source_pair
-    from merlin.compiler.build.regions import CompiledCRegion
-    from merlin.compiler.schedule.launch_schedule import make_launch_schedule
+    from .c_runtime import CompiledCRegion, launch_schedule
     from .c_runtime import RUNTIME_SHARED_FILES
     if runtime_linkage!="separate":raise ValueError("scheduled exact float requires shared runtime linkage")
     compiled=Path(compiled)
@@ -171,15 +172,9 @@ def prepare_c_package(region,compiled,name,*,target_source,runtime_linkage="sepa
             else:raise ValueError("unexpected exact float export member")
     sources["float_schedule.c"]=implementation
     files.update({filename:data.encode() for filename,data in c_source_pair(name,public_headers=public,private_headers={},sources=sources,declarations=declarations).items()})
-    runs=[]
-    for call in p.launches:
-        i=call["body_index"]
-        if runs and runs[-1]["image"]==i:runs[-1]["count"]+=1
-        else:runs.append(dict(image=i,count=1))
-    launch_schedule=make_launch_schedule([r["binary_sha256"] for r in manifest["segments"]],[dict(repeat=1,runs=runs)])
     description=dict(kind="exact_float_device",context_type=name+"_context",source_context_type=name+"_source_context",binding_function=name+"_bind",
                      source_binding_function=name+"_source_bind",dispatch_function=name+"_source_dispatch",workspace_bytes=workspace_bytes,source_workspace_bytes=1,
-                     input_node_ids=[n.id for n in p.plan.operands],output_node_ids=list(region.outputs),device_launch_schedule=launch_schedule,
+                     input_node_ids=[n.id for n in p.plan.operands],output_node_ids=list(region.outputs),device_launch_schedule=launch_schedule(manifest["segments"], p.launches),
                      launches_per_invocation=len(p.launches),float_schedule=p.record(),weight_conversion="none",runtime_arithmetic="none",
                      runtime_linkage="separate",runtime_source="runtime/atlas_host.c",native_manifest_sha256=sha256((compiled/"float-manifest.json").read_bytes()).hexdigest())
     return CompiledCRegion(name+"_source_dispatch",name+".h",tuple(n.id for n in p.plan.operands),tuple(region.outputs),files,RUNTIME_SHARED_FILES,

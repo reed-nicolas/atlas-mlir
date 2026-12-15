@@ -10,10 +10,8 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from merlin.common.fp8_formats import float_format_params
+from math import prod
 from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
-from merlin.compiler.transforms.pointwise import PointwiseTiling
-from merlin.compiler.quantization.contraction.values import FloatBoundarySpec
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
 from .memory_windows import dma_span_in_window
@@ -36,16 +34,122 @@ _OPS = {
 _UNARY_RULES = {"atlas.vpu_exp_bf16_tile": "exp"}
 
 
+@dataclass(frozen=True)
+class BF16Input:
+    canonicalize_negative_zero = False
+    policy: str
+    admitted_code_ranges: tuple[tuple[int, int], ...]
+
+    def record(self):
+        return dict(policy=self.policy, format="bf16", direction="encode",
+                    min_normal_exponent_code=1, max_normal_exponent_code=None, flush_below_normal=False,
+                    admitted_code_ranges=[list(pair) for pair in self.admitted_code_ranges])
+
+    def encode(self, source):
+        import numpy as np
+
+        if source.dtype != np.float32 or not np.isfinite(source).all():
+            raise ValueError("expected finite float32 input")
+        bits = source.view(np.uint32)
+        words = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype("<u2")
+        if not np.logical_or.reduce([(lo <= words) & (words <= hi) for lo, hi in self.admitted_code_ranges]).all():
+            raise ValueError("encoded operand is outside the selected target input domain")
+        return words
+
+
+@dataclass(frozen=True)
+class PointwiseTiling:
+    source: KernelRequest
+    tile_shape: tuple[int, int]
+    element_bytes: int
+    pad_element: bytes
+    operand_pad_elements: tuple[bytes, ...] = ()
+    compact_broadcasts: bool = False
+
+    def __post_init__(self):
+        from .layout_device import _validate_gather
+        source = self.source
+        *inputs, result = source.nodes
+        if (source.constants or source.physical_extents or source.boundary_layouts or source.output_layouts
+                or source.outputs != (result.id,) or result.effect != "pure" or not result.type.shape
+                or tuple(dict.fromkeys(result.inputs)) != tuple(node.id for node in inputs)
+                or source.input_storages != tuple((node.id, "external") for node in inputs)
+                or len(result.index_maps) != len(result.inputs) + 1
+                or result.index_maps[-1] != pointwise_identity_maps(len(result.type.shape), 1)[-1]
+                or self.tile_shape != (32, 32) or self.element_bytes != 2 or type(self.compact_broadcasts) is not bool
+                or self.operand_pad_elements and len(self.operand_pad_elements) != len(inputs)
+                or any(type(x) is not bytes or len(x) != 2 for x in (self.pad_element, *self.operand_pad_elements))):
+            raise ValueError("expected a closed pointwise BF16 tile")
+        for i, node in enumerate(inputs):
+            if node.op != "input" or node.effect != "input" or node.index_maps or node.type.dtype != "bf16":
+                raise ValueError("expected dense pointwise BF16 operands")
+            _validate_gather(node.type.shape, result.type.shape, self.input_map(i))
+
+    @property
+    def logical_shape(self):
+        return self.source.nodes[-1].type.shape
+
+    @property
+    def shape(self):
+        return prod(self.logical_shape[:-1]), self.logical_shape[-1]
+
+    @property
+    def tile_counts(self):
+        return tuple((n + 31) // 32 for n in self.shape)
+
+    @property
+    def tile_bytes(self):
+        return prod(self.tile_shape) * self.element_bytes
+
+    @property
+    def packed_bytes(self):
+        return prod(self.tile_counts) * self.tile_bytes
+
+    def input_pad(self, index):
+        return self.operand_pad_elements[index] if self.operand_pad_elements else self.pad_element
+
+    def input_map(self, index):
+        result = self.source.nodes[-1]
+        key = self.source.nodes[index].id
+        maps = {m for name, m in zip(result.inputs, result.index_maps[:-1], strict=True) if name == key}
+        if len(maps) != 1:
+            raise ValueError("shared pointwise input needs one physical view")
+        return maps.pop()
+
+    def input_tile_counts(self, index):
+        rows, cols = self.tile_counts
+        if self.compact_broadcasts:
+            coefficients = self.input_map(index).coefficients
+            if not any(any(row[:-1]) for row in coefficients):
+                rows = 1
+            if not any(row[-1] for row in coefficients):
+                cols = 1
+        return rows, cols
+
+    def input_tile_strides(self, index):
+        rows, cols = self.input_tile_counts(index)
+        return (cols if rows == self.tile_counts[0] else 0, int(cols == self.tile_counts[1]))
+
+    @property
+    def input_packed_bytes(self):
+        return tuple(prod(self.input_tile_counts(i)) * self.tile_bytes for i in range(len(self.source.nodes) - 1))
+
+    def body_request(self):
+        *inputs, result = self.source.nodes
+        nodes = tuple(replace(node, type=replace(node.type, shape=self.tile_shape)) for node in inputs)
+        result = replace(result, type=replace(result.type, shape=self.tile_shape),
+                         index_maps=pointwise_identity_maps(2, len(result.inputs)))
+        return replace(self.source, nodes=(*nodes, result))
+
+
 def input_spec(*, policy=POINTWISE_POLICY):
     # A product of two admitted nonzero BF16 inputs is normal and finite;
     # sums/differences also stay in the normal-or-zero FP32/BF16 domain.
-    eb, mb, bias, _ = float_format_params("bf16")
+    eb, mb, bias = 8, 7, 127
     low = (bias + (1 - bias) // 2) << mb
     high = (bias + (((1 << eb) - 2 - bias) // 2)) << mb
-    return FloatBoundarySpec(
+    return BF16Input(
         policy,
-        "bf16",
-        "encode",
         admitted_code_ranges=(
             (0, 0),
             (low, high),
@@ -392,7 +496,7 @@ def virtual_program(plan, addresses, output, descriptor, *, static_output_expone
     if static_output_exponent is None:
         return text
     from io import StringIO
-    from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+    from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
     from xdsl.printer import Printer
 
     module = parse_mlir_text(text)
