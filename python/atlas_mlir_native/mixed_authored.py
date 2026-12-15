@@ -567,7 +567,8 @@ class AuthoredSource(TypedSource):
         self.source_results = {}
         self.views = views
         super().__init__(path, arguments=arguments, values=values, image_selection=image_selection)
-        self.folded_constants = receipt["atlas"].get("folded_constants", {})
+        self.folded_constants = (receipt["atlas"].get("folded_constants", {})
+                                 | receipt["atlas"].get("folded_math", {}).get("rows", {}))
         if self.folded_constants:
             self._check_constant_bindings(arguments)
         self.quantizer_reference_sites = receipt["atlas"].get("quantizer_reference_sites", {})

@@ -9,7 +9,7 @@ import numpy as np
 
 from atlas_mlir_native.export_loader import load_export
 from . import EvaluationError, evaluate, inspect_ops
-from .source_io import capture_inputs, capture_sources, checked_path, digest, export_capture_rules, export_nodes, safetensor_constants
+from .source_io import capture_inputs, capture_sources, checked_path, digest, export_capture_checks, export_nodes, safetensor_constants
 
 
 EVALUATOR_FILES = ("__init__.py", "evaluator.py", "source_io.py", "__main__.py", "host.py", "device.py", "export_io.py", "target_rules.py", "compare.py", "decisions.py", "placed_device.py", "stages.py", "coverage.py", "constant_rows.py", "gather_rows.py")
@@ -107,9 +107,9 @@ def main():
                 if args.export_capture_binding is None or not args.receipt_sha256:
                     raise ValueError("--evaluate-export requires --export-capture-binding and --receipt-sha256")
                 nodes, constants, inputs = export_sources(bundle)
-                capability, host_orders = export_capture_rules(
+                capability, host_orders, observer = export_capture_checks(
                     args.export_capture_binding, args.receipt_sha256, bundle.inventory, nodes,
-                    rules.get("device_source_sites"))
+                    rules.get("device_source_sites"), config)
                 record["export_capture_binding_sha256"] = args.receipt_sha256
                 record["host_orders"] = host_orders
                 declared = rules.get("source_cpu_capability")
@@ -121,7 +121,7 @@ def main():
                 dead = dead_forward_values(nodes)
                 record["dead_forward_values"] = dead
                 result = evaluate([node for node in nodes if node["id"] not in dead], constants, inputs, rules,
-                                  host_orders=host_orders)
+                                  host_orders=host_orders, observer=observer)
                 values = result.outputs if isinstance(result.outputs, (list, tuple)) else [result.outputs]
                 outputs = {f"output_{i}": v.raw for i, v in enumerate(values)}
                 if not outputs or not any(np.count_nonzero(a) for a in outputs.values()):

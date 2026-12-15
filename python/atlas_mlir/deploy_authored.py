@@ -173,10 +173,12 @@ class AuthoredStages:
         hashes.update({str(program.directory / name): entry['sha256']
                        for name, entry in program.record['files'].items()})
         check_hashes(hashes)
-        host_math = deployment_stages.authored_host_math(out, application.parent)
+        folded = record['adapter']['atlas'].get('folded_math', {})
+        host_math = deployment_stages.authored_host_math(out, application.parent, folded.get('functions', ()))
         if host_math:
             hashes.update(host_math['reference_hashes'])
-        context.update(authored_export=source, authored_hashes=hashes, authored_host_math=host_math,
+        context.update(authored_export=source, authored_hashes=hashes, reference_math=host_math,
+                       authored_host_math=host_math if host_math and host_math['functions'] else None,
                        authored_capture_binding=binding)
         deployment_link.objects(context)
 
@@ -265,7 +267,7 @@ class AuthoredStages:
                    for site, axes in gather_maps.items()):
                 raise Refusal('published gather maps differ from the authenticated capture')
             selected['device_gather_maps'] = gather_maps
-        if math := context['authored_host_math']:
+        if math := context['reference_math']:
             check_hashes(math['reference_hashes'])
             selected['host_math'] = math['reference']
         rules.write_text(json.dumps(selected, indent=2) + '\n')

@@ -175,3 +175,69 @@ def authenticate_constant_rows(nodes, claims):
     if matched != claims.keys():
         raise ValueError("constant claim is absent from the authenticated source graph")
     return env
+
+
+MATH_ROWS = {"aten.sin.default": "sinf", "aten.cos.default": "cosf", "aten.exp.default": "expf"}
+
+
+def tensor_record(value):
+    return dict(dtype=value.dtype, shape=list(value.raw.shape), sha256=sha256(value.raw.tobytes()).hexdigest())
+
+
+def math_identity(config):
+    from pathlib import Path
+    from .source_io import digest
+
+    binding = Path(config["binding_path"])
+    build = Path(config["build_dir"])
+    return dict(rounding="rne", subnormals="preserve", binding=digest(binding),
+                policy=digest(config.get("policy_path", binding.parent / "host-unary-math-policy.json")),
+                library=digest(build / "libmerlin-host-math.so"), receipt=digest(build / "build-receipt.json"))
+
+
+def math_observer(nodes, atlas, config):
+    """Check every folded word against independent execution of the original export."""
+    claim = atlas.get("folded_math")
+    if not claim:
+        return None
+    if not config or claim["supplier"] != math_identity(config):
+        raise ValueError("folded math supplier differs")
+    rows, inputs = claim["rows"], claim["inputs"]
+    functions = sorted({MATH_ROWS[row["target"]] for row in rows.values() if row["target"] in MATH_ROWS})
+    if not functions or functions != claim["functions"]:
+        raise ValueError("folded math functions differ")
+    written = written_storage(nodes)
+    proved = set(atlas.get("folded_constants", {}))
+    pending = {}
+    for node in nodes:
+        for site in _sites(node):
+            if site not in rows and site not in inputs:
+                continue
+            result, = node["results"]
+            if site in proved or result["id"] in written or result.get("storage_offset", 0):
+                raise ValueError(f"unsafe folded math storage at {site}")
+            if site in inputs:
+                if (node["op"] != "placeholder" or node["input_kind"] not in {"PARAMETER", "BUFFER", "CONSTANT_TENSOR"}
+                        or site in rows):
+                    raise ValueError(f"folded math needs stored state at {site}")
+                pending[node["id"]] = inputs[site]
+            else:
+                row = rows[site]
+                refs = [ref.removeprefix("value:") for ref in dict.fromkeys(
+                    _references((node["args"], node["kwargs"])))]
+                if (node["op"] != "call_function" or node["target"] != row["target"]
+                        or row["operands"] != refs or not refs or not proved.issuperset(refs)):
+                    raise ValueError(f"folded math ancestry differs at {site}")
+                pending[node["id"]] = row
+            proved.add(site)
+    if len(pending) != len(inputs) + len(rows):
+        raise ValueError("missing folded math source")
+
+    def compare(node, value):
+        row = pending.pop(node["id"], None)
+        if row is not None and any(row[k] != v for k, v in tensor_record(value).items()):
+            raise ValueError(f"folded math bytes differ at {node['id']}")
+        if node["op"] == "output" and pending:
+            raise ValueError("folded math source was not executed")
+
+    return compare

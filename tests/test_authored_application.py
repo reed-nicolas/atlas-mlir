@@ -734,3 +734,29 @@ def test_host_exp2_uses_qualified_powf(tmp_path):
     text = buffered.read_text()
     assert 'math.exp2' not in text
     assert 'math.powf' in text
+
+
+def test_resident_launch_error_reports_origin(tmp_path, capsys):
+    import json
+    from atlas_mlir.exactness.sources import bind
+    from atlas_mlir.toolchain import data_root
+
+    root = data_root()
+    bind(root / "python/atlas_mlir/exactness", root)
+    from penguin_runtime import PenguinFunctionalRuntime
+
+    def failed_launch():
+        raise TypeError("missing launch data")
+
+    runtime = object.__new__(PenguinFunctionalRuntime)
+    runtime.output = tmp_path
+    runtime._launch = failed_launch
+    runtime._instructions = runtime.starts = 0
+    runtime.running = False
+    runtime.errors, runtime.transfers = [], []
+    runtime._current_image = None
+    runtime.write(None, 0x40018, 1)
+    progress = json.loads((tmp_path / "progress.json").read_text())
+    assert progress["status"] == "failed" and progress["errors"] == ["TypeError('missing launch data')"]
+    assert runtime.read(None, 0x40008) == 0 and runtime.read(None, 0x40008) == 3
+    assert "in failed_launch" in capsys.readouterr().err

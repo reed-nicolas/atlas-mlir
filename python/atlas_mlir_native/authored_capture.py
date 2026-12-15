@@ -26,10 +26,11 @@ from xdsl.ir import Block
 
 from atlas_mlir.export_intake import load_saved_program
 from atlas_m2m_adapter import atlas_fp8_adapter
-from .authored_constants import fold_constants, prove_constants
+from .authored_constants import fold_constants, fold_math, prove_constants
 from .authored_gather import gather_sites
 from .authored_windows import window_sites
 from .authored_rmsnorm import rms_norm_body
+from .dense_alias import saved_sites
 from .export_loader import ExportBundle, load_export
 from .families import FP32_MUL_ONE, QK_SCALE, bf16_literal_word, source_families, source_family
 from .mixed import digest
@@ -877,6 +878,11 @@ def capture_authored(source, output):
         saved, inputs, contract_bytes=(source.export_dir / "manifest.json").read_bytes(),
         policy_bytes=(source.export_dir / "policy.json").read_bytes(), authored=True,
     )
+    # Determine view eligibility before lifting adds inputs to the signature.
+    original_views = saved_sites(saved, saved.graph.nodes)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        if math := fold_math(saved, Path(temp)):
+            receipt["atlas"]["folded_math"] = math
     live_nodes = _live_export_nodes(saved)
     candidates = {}
     if receipt["atlas"].get("reduction_precision") == "chip_bf16":
@@ -913,9 +919,8 @@ def capture_authored(source, output):
             source_results.add((name, 0))
             if claim["source"] not in native_sites:
                 source_results.add((claim["source"], 0))
-    from .dense_alias import saved_sites
-
-    if views := saved_sites(saved, live_nodes):
+    views = {n.name: original_views[n.name] for n in live_nodes if n.name in original_views}
+    if views:
         receipt["atlas"]["dense_alias_sites"] = views
         for name, binding in views.items():
             source_results.update(((name, 0), (binding["operand"], 0)))

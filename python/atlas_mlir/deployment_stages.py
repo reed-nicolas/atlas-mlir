@@ -28,7 +28,7 @@ _QUALIFIED_POLICY = 'e44cf94a3f8683d98645db1c7990afedb8b05b4fee6c5d5950150bf0c56
 _QUALIFIED_VECTORS = '9206a4920fa34d8ef3c0f358abe5774e5d33e5af85560cdd6ea63ee63b798815'
 
 
-def authored_host_math(out, application):
+def authored_host_math(out, application, reference_functions=()):
     from merlin.runtime.host_math_supplier import POLICY_PATH, ROOT
     from merlin.runtime.host_math_supplier.qualification import qualify_supplier
     from .deploy import safe_path
@@ -45,10 +45,11 @@ def authored_host_math(out, application):
     try:
         functions, archives = qualify_supplier(objects, out / 'host-math', out / 'host-math.log',
                                                policy_sha256=_QUALIFIED_POLICY,
-                                               vectors_sha256=_QUALIFIED_VECTORS)
+                                               vectors_sha256=_QUALIFIED_VECTORS,
+                                               reference_functions=reference_functions)
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise Refusal(str(error)) from error
-    if not functions:
+    if not archives:
         return None
     x86 = out / 'host-math/x86'
     library = x86 / 'libmerlin-host-math.so'

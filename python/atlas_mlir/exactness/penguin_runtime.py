@@ -21,6 +21,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import traceback
 
 from model_runtime import READ, WRITE, MEMORY, output_ranges, active_dram_prefix, check_immutable_memory
 import penguin_model
@@ -302,6 +303,7 @@ class PenguinFunctionalRuntime:
             self._launch()
         except Exception as error:
             self.errors.append(repr(error))
+            traceback.print_exc()
             try:
                 self._refresh_progress("failed")
             except Exception as progress_error:

@@ -53,6 +53,11 @@ def digest(path):
 
 
 def export_capture_rules(path, binding_sha256, inventory, nodes, device_sites=None):
+    capability, orders, _ = export_capture_checks(path, binding_sha256, inventory, nodes, device_sites)
+    return capability, orders
+
+
+def export_capture_checks(path, binding_sha256, inventory, nodes, device_sites=None, host_math=None):
     binding = checked_path(path)
     raw = binding.read_bytes()
     if sha256(raw).hexdigest() != binding_sha256:
@@ -67,7 +72,7 @@ def export_capture_rules(path, binding_sha256, inventory, nodes, device_sites=No
     if not isinstance(orders, dict):
         raise ValueError("authored capture has no authenticated host orders")
     from .evaluator import _sites
-    from .constant_rows import authenticate_constant_rows
+    from .constant_rows import authenticate_constant_rows, math_observer
     from .gather_rows import authenticate_gather_rows
 
     atlas = record.get("adapter", {}).get("atlas", {})
@@ -82,7 +87,7 @@ def export_capture_rules(path, binding_sha256, inventory, nodes, device_sites=No
         if target not in HOST_ORDER_TARGETS.get(order, ()):
             raise ValueError(f"reference cannot reproduce captured host order {order!r} at {site} ({target})")
     _bind_reductions(nodes, device_sites or {}, atlas.get("reduction_precision"))
-    return json.loads(bundle)["environment"]["cpu_capability"], orders
+    return json.loads(bundle)["environment"]["cpu_capability"], orders, math_observer(nodes, atlas, host_math)
 
 
 def _bind_reductions(nodes, device_sites, precision):

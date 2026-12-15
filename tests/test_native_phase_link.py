@@ -54,7 +54,8 @@ def test_authored_host_math_refuses_mismatched_probe(tmp_path, monkeypatch):
     for obj in objects:
         obj.write_bytes(b'object')
 
-    def fail_probe(paths, out, log, *, policy_sha256, vectors_sha256):
+    def fail_probe(paths, out, log, *, policy_sha256, vectors_sha256, reference_functions):
+        assert reference_functions == ()
         assert paths == objects
         assert policy_sha256 == host_math_supplier.sha256(host_math_supplier.POLICY_PATH)
         assert vectors_sha256 == host_math_supplier.sha256(qualification.VECTORS_PATH)
