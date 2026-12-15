@@ -507,3 +507,52 @@ def test_scaled_scores_refuse_mask_writes_through_sibling_views(monkeypatch, sou
     saved = torch.export.export(Scores(), inputs)
     monkeypatch.setattr(authored_capture, "_fp32_literal_sites", lambda *a, **kw: {"scores": "qk"})
     assert _finite_softmax_sites(saved, inputs) == {"softmax"}
+
+
+@pytest.fixture(scope="module")
+def qk_matmul():
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from exporter.atlas_fx_ops import qk_matmul
+
+    return qk_matmul
+
+
+@pytest.mark.parametrize("case", [
+    "direct", "non_qk", "overflow", "wrong_scale", "shared_qk", "shared_wide", "shared_softmax",
+    "write_scaled", "write_narrow", "write_wide",
+])
+def test_unmasked_scaled_scores(case, qk_matmul):
+    from atlas_mlir_native.authored_capture import _reduction_candidates
+
+    class Scores(torch.nn.Module):
+        def forward(self, q, k, exponent, other):
+            qk = qk_matmul(q, exponent, k, exponent)
+            scaled = qk * (0.25 if case == "wrong_scale" else 0.125)
+            if case in ("non_qk", "overflow"):
+                scaled = other
+            if case == "write_scaled":
+                scaled.view(-1)[:1].fill_(torch.finfo(torch.float32).max)
+            narrow = scaled.bfloat16()
+            if case == "write_narrow":
+                narrow.view(-1)[:1].fill_(-torch.inf)
+            wide = narrow.float()
+            if case == "write_wide":
+                wide.view(-1)[:1].fill_(-torch.inf)
+            soft = wide.softmax(-1)
+            return soft.bfloat16(), {"shared_qk": qk, "shared_wide": wide, "shared_softmax": soft}.get(case)
+
+    inputs = (torch.zeros((1, 2, 64), dtype=torch.uint8), torch.zeros((1, 4, 64), dtype=torch.uint8),
+              torch.zeros((), dtype=torch.int32),
+              torch.full((1, 2, 4), torch.finfo(torch.float32).max if case == "overflow" else 1.0))
+    saved = torch.export.export(Scores(), inputs)
+    finite = _finite_softmax_sites(saved, inputs)
+    rows = _reduction_candidates(saved, finite_softmax=finite)
+    if case == "direct":
+        narrow, wide, terminal = [n for n in saved.graph.nodes if n.target == torch.ops.aten.to.dtype]
+        row = rows[terminal.name]
+        assert row["mapping"] == "softmax" and row["operand"] == narrow.name
+        assert row["cover"] == [wide.name, terminal.args[0].name, terminal.name]
+    else:
+        assert not rows

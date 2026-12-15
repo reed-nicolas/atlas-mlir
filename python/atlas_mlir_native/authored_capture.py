@@ -303,7 +303,7 @@ def _matches_default_layer_norm(ops, literals):
 
 
 def _finite_softmax_sites(saved, inputs):
-    """Admit known finite score inputs and the checked QK scale with a finite additive mask."""
+    """Admit known finite inputs and checked QK scores with or without a finite additive mask."""
     import torch
     from torch.fx import Node
 
@@ -348,12 +348,17 @@ def _finite_softmax_sites(saved, inputs):
                     and type(other) in (float, int) and finite(torch.tensor(other, dtype=torch.float32)))
         return finite(values.get(mask.name))
 
+    def scaled_scores(node):
+        cast = casts.get(node.name, {})
+        return node.name in scales or (cast.get("family") == "f32_to_bf16" and cast["operand"] in scales
+                                       and unchanged(node.args[0], node))
+
     def allowed(node, read):
         if not isinstance(node, Node) or not unchanged(node, read):
             return False
         if casts.get(node.name, {}).get("family") == "bf16_to_f32":
             return allowed(node.args[0], node)
-        if node.name in scales or finite(values.get(node.name)):
+        if scaled_scores(node) or finite(values.get(node.name)):
             return True
         if (str(node.target) != "aten.add.Tensor" or node.kwargs or len(node.args) != 2
                 or not all(isinstance(arg, Node) for arg in node.args)):
@@ -361,9 +366,7 @@ def _finite_softmax_sites(saved, inputs):
         scores, mask = node.args
         if not unchanged(scores, node):
             return False
-        cast = casts.get(scores.name, {})
-        if scores.name in scales or (cast.get("family") == "f32_to_bf16" and cast["operand"] in scales
-                                     and unchanged(scores.args[0], scores)):
+        if scaled_scores(scores):
             return finite_mask(mask, node)
         bias = values.get(mask.name)
         value = values.get(scores.name)
