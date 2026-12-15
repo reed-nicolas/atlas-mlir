@@ -340,6 +340,7 @@ FAMILIES = (
     Family("patch_gather", source="aten.im2col.default", transport="window"),
     Family("max_pool2d", source="aten.max_pool2d.default", transport="window"),
     Family("static_gather", source="aten.index.Tensor"),
+    Family("live_gather", source="aten.index.Tensor", transport="window"),
     Family("min", source="aten.minimum.default", sequence=(("y", "min", ("x", "w")),),
            lowered=(("arith.minimumf", "linalg.yield"),), bound=(0, 0.0),
            declared=(((0x8000, 0x0000), 0x0000, 0x8000),)),  # IEEE -0.0 on penguin and atlas-torchao --modes chip

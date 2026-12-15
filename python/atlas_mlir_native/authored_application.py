@@ -1707,21 +1707,28 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             from .authored_gather import gather_phase
 
             op, = ops
-            operands, _, plan = adapter.gathers[op]
-            if tuple(reads) != operands or writes != list(op.results):
+            operands, selected, plan = adapter.gathers[op]
+            if implementation != selected or tuple(reads) != operands or writes != list(op.results):
                 raise ValueError("gather differs from its authenticated dense boundary")
             site, = op.attributes["prov.original_sites"]
-            claim = adapter.gather_sites[site.data]
-            table_slot = step.inputs[0]
+            table_slot = step.inputs[-1]
             parameter = table_slot if not selection.onchip and table_slot in adapter.constants else None
-            source, launches, dma_bytes = gather_phase(tiles, plan, entry, parameter=parameter)
-            details = dict(family="static_gather", source_gather_map=claim["mapping"],
-                           dma_bytes_per_invocation=2 * dma_bytes)
+            if selected == "static_gather":
+                source, launches, dma_bytes = gather_phase(tiles, plan, entry, parameter=parameter)
+                details = dict(source_gather_map=adapter.gather_sites[site.data]["mapping"],
+                               dma_bytes_per_invocation=2 * dma_bytes)
+            elif selected == "live_gather":
+                from .live_gather_device import live_gather_phase
+
+                source, launches, dma_bytes = live_gather_phase(tiles, plan, entry, parameter=parameter)
+                details = dict(index_input=step.inputs[0], dma_bytes_per_invocation=dma_bytes)
+            else:
+                raise ValueError("unknown gather implementation")
             if parameter is not None:
                 details["table_parameter"] = parameter
             sources.append(source)
             entries.append((entry, None))
-            calls[index].update(details, source_sites=[site.data], launches_per_invocation=len(launches))
+            calls[index].update(details, family=selected, source_sites=[site.data], launches_per_invocation=len(launches))
         elif step.target == "device" and row is not None and isinstance(ops[0], QuantizeActOp):
             if len(ops) != 1 or reads != list(ops[0].operands) or set(writes) != set(ops[0].results):
                 raise ValueError("activation quantizer must publish its source operand and both results")
