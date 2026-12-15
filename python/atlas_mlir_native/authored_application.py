@@ -307,6 +307,11 @@ class DeviceWindowOverflow(ValueError):
     pass
 
 
+def _frame_end(tile):
+    outputs = tile[2][1]
+    return max(p["address"] + p["bytes"] for p in ((outputs,) if isinstance(outputs, dict) else outputs))
+
+
 def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     selection = tiles.selection
     base = selection.geometry.input_base
@@ -326,9 +331,7 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     host_map = dict(imem_address=imem.base, imem_bytes=imem.capacity_bytes,
                     csr_address=SOC.resource("atlas.csr").address)
     window = dict(address=base, bytes=memory.end - base)
-    extent = max(port["address"] + port["bytes"] - base
-                 for _, _, (_, outputs), _, _ in tiles.values()
-                 for port in ((outputs,) if isinstance(outputs, dict) else outputs))
+    extent = max(map(_frame_end, tiles.values())) - base
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -364,12 +367,14 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
                       sha256=sha256(params).hexdigest())
     if packed:
         parameters["packed_weights"] = packed
+    if cursor > window["bytes"]:
+        raise DeviceWindowOverflow("OOT application exceeds the selected memory window")
     # Gather table ports use the same read-only parameter bytes as the host bindings.
     tiles.bind_parameters(parameters["address"], offsets)
-    _, images, ports, _, residency = zip(*tiles.values(), strict=True)
+    images = [tile[1] for tile in tiles.values()]
     reservations, image_rows, plans = [], [], []
 
-    for index, ((image_inputs, image_outputs), raw, sides) in enumerate(zip(ports, images, residency, strict=True)):
+    for key, (index, raw, (image_inputs, image_outputs), _, sides) in tiles.items():
         image_outputs = (image_outputs,) if isinstance(image_outputs, dict) else image_outputs
         output_end = max(p["address"] + p["bytes"] for p in image_outputs)
         folder = f"tiles/{index}"
@@ -377,7 +382,7 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
                             for i, p in enumerate([*image_inputs, *image_outputs]))
         image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
                                capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
-                               upload_convention="counted_ensure_loaded"))
+                               upload_convention="counted_ensure_loaded", launch_instruction_bound=tiles.bounds[key]))
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in image_inputs],
                           input_payload_bytes=[p["bytes"] for p in image_inputs],
                           output_addresses=[image_outputs[0]["address"]], output_bytes=output_end - image_outputs[0]["address"]))
@@ -1207,14 +1212,36 @@ def _staged_phase(tiles, match, op, entry, *, mapping=None, image_dir=None):
     if limit < 1:
         raise ValueError("a staged reduction group does not fit the TileABI windows")
     launches = -(-groups // limit)
-    count = -(-groups // launches) * parts
-    key = row, width, count, f32_input
-    def build(work):
-        work = image_dir or work
-        image, ports = vpu_image.compile_staged_image(
-            row, count, selection.design, geometry, selection.binaries, work, group_width=width, f32_input=f32_input)
-        return image, ports, True, None, work
 
+    def candidate(batches, frame=None):
+        count = -(-groups // batches) * parts
+
+        def build(work):
+            if image_dir is not None:
+                work = image_dir / str(count)
+            image, ports = vpu_image.compile_staged_image(
+                row, count, selection.design, geometry, selection.binaries, work,
+                group_width=width, f32_input=f32_input, score_frame=frame)
+            return image, ports, True, None, work
+
+        return (row, width, count, f32_input), build
+
+    key, build = candidate(launches)
+    if f32_input and launches > 1 and not selection.onchip:
+        frame = selection.memory.end - geometry.input_base
+        capacity = vpu_image.staged_tile_limit(row, width, geometry, f32_input=True, score_frame=frame)
+        batches = -(-groups // capacity) if capacity > 0 else launches
+        step = 1
+        while batches < launches:
+            stream = candidate(batches, frame)
+            if tiles.admits(*stream, layout_optional=True):
+                key, build = stream
+                launches = -(-groups // key[2])
+                break
+            batches += step
+            step *= 2
+        if tiles.layout_refusals:
+            selection._prove(key, build)
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype,
@@ -1642,18 +1669,29 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     selection = mixed.adapter.image_selection
     if selection is None:
         raise ValueError("application placement requires an image selection target")
-    tiles = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
-    if not onchip:
-        tiles.packed_weights = _packed_parameters(mixed, selection)
-    try:
-        _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
-    except DeviceWindowOverflow:
-        if not tiles.packed_weights:
-            raise
-        # Panel padding and resident image variants must fit the existing window.
-        dense = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
-        with TemporaryDirectory(prefix="atlas-dense-parameters-") as directory:
-            _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=dense, host_root=Path(directory))
+    packed = set() if onchip else _packed_parameters(mixed, selection)
+    refused = set()
+    first = True
+    while True:
+        tiles = selection.publication(design, binaries, onchip=onchip, target_memory=target_memory)
+        tiles.packed_weights = packed
+        tiles.layout_refusals = refused
+        try:
+            if first:
+                return _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles)
+            with TemporaryDirectory(prefix="atlas-publication-") as directory:
+                return _publish_application(mixed, out, clock=clock, runtime=runtime, tiles=tiles,
+                                            host_root=Path(directory))
+        except DeviceWindowOverflow:
+            streams = (key for key in tiles if key in tiles.layout_streams)
+            largest = max(streams, key=lambda key: _frame_end(tiles[key]), default=None)
+            if largest is not None:
+                refused.add(largest)
+            elif packed:
+                packed = set()
+            else:
+                raise
+            first = False
 
 
 def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False, host_root=None):

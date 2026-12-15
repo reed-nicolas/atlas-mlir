@@ -251,3 +251,85 @@ def test_score_entry_has_its_own_proved_image():
     for operand, mapping in ((x, "softmax_rne"), (y, "softmax")):
         _staged_phase(selection.candidates, (row, [], [operand], 64, 1), op, "entry", mapping=mapping)
     assert [ports[0][0]["dtype"] for _, _, ports, _, _ in selection.candidates.values()] == ["f32", "bf16"]
+
+
+def _score_phase(tiles, shape, **kwargs):
+    from types import SimpleNamespace
+    from atlas_mlir_native.authored_application import _staged_phase
+
+    x, y = Block(arg_types=[TensorType(element, shape) for element in (f32, bf16)]).args
+    match = source_family("aten.softmax.int"), [], [x], shape[-1], 1
+    return _staged_phase(tiles, match, SimpleNamespace(results=[y]), "entry", mapping="softmax_rne", **kwargs)
+
+
+SCORE_SHAPES = ((1, 32, 64, 64), (1, 15, 177, 177), (1, 15, 50, 227), (1, 15, 50, 177))
+
+
+def test_streamed_score_budget(tmp_path):
+    import json
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    with codegen_options(CodegenOptions(execution_instruction_limit=1_000_000)):
+        for i, (shape, expected) in enumerate(zip(SCORE_SHAPES, (4, 12, 5, 4), strict=True)):
+            work = tmp_path / str(i)
+            _, launches, _ = _score_phase(selection.candidates, shape, image_dir=work)
+            assert launches == [i] * expected
+            count = len(list(selection.candidates.values())[i][2][1])
+            proof = json.loads((work / str(count) / "instruction_bound.json").read_text())
+            assert proof["admitted"] and proof["launch_instruction_bound"] <= 1_000_000
+    refused = json.loads((tmp_path / "0/683/instruction_bound.json").read_text())
+    assert not refused["admitted"] and refused["launch_instruction_bound"] > 1_000_000
+
+
+def test_streamed_score_frames():
+    from math import prod
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    with codegen_options(CodegenOptions(execution_instruction_limit=128_000_000)):
+        for shape in SCORE_SHAPES:
+            tiles = selection.candidates
+            source, launches, dma = _score_phase(tiles, shape)
+            rows = prod(shape[:-1])
+            pitch = 128 * -(-shape[-1] // 32)
+            assert launches == [len(tiles) - 1]
+            _, _, (inputs, outputs), _, _ = list(tiles.values())[-1]
+            assert len(outputs) == rows and len(inputs) == rows + 8
+            assert inputs[0]["dtype"] == "f32" and "0x7f7f8000u" in source
+            assert inputs[rows]["address"] == inputs[0]["address"] + rows * pitch
+            assert outputs[0]["address"] == inputs[rows]["address"] + 8 * 2048
+            assert dma == rows * (pitch + 2048) + 8 * 2048
+
+
+def test_score_stream_layout_retry(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.authored_images import ImageSelection
+
+    design, binaries = deployment_design(None), bin_dir()
+    shapes = ((257, 64), (255, 96))
+    onchip = ImageSelection(design, binaries, onchip=True)
+    assert len(_score_phase(onchip.candidates, shapes[0])[1]) == 3
+    selection = ImageSelection(design, binaries)
+    for shape in shapes:
+        assert len(_score_phase(selection.candidates, shape)[1]) == 1
+    attempts = []
+    adapter = SimpleNamespace(image_selection=selection, inputs=[], returns=[], constants={})
+    workspace = selection.memory.end - selection.geometry.input_base - 300_000
+
+    def publish(*args, tiles, **kwargs):
+        sequences = [_score_phase(tiles, shape)[1] for shape in shapes]
+        attempts.append(tuple(map(len, sequences)))
+        layout, *_ = app._layout(adapter, {}, tiles, sequences=sequences, clock=1, workspace_bytes=workspace, calls=[])
+        assert [r["launch_instruction_bound"] for r in layout["provider"]["images"]] == list(tiles.bounds.values())
+
+    monkeypatch.setattr(app, "_packed_parameters", lambda *args: set())
+    monkeypatch.setattr(app, "_publish_application", publish)
+    app.publish_application(SimpleNamespace(adapter=adapter), design, tmp_path, clock=1, binaries=binaries, runtime=None)
+    assert attempts == [(1, 1), (1, 2), (2, 2), (2, 3), (3, 3)]
