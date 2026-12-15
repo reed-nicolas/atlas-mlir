@@ -13,10 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
 
 
-def run(source: str, limit: int, *passes: str):
+def run(source: str, limit: int | None, *passes: str):
+    flags = [] if limit is None else [f"--atlas-max-work={limit}"]
     return subprocess.run(
         [str(BIN / "atlas-opt"), "--mlir-print-op-on-diagnostic=false",
-         f"--atlas-max-work={limit}", "--atlas-report-work", *passes, "-"],
+         *flags, "--atlas-report-work", *passes, "-"],
         input=source, text=True, capture_output=True, check=False, timeout=30)
 
 
@@ -36,6 +37,31 @@ def work_report(result):
 
 
 class NativeWorkBudgetTest(unittest.TestCase):
+    def test_stream_timing_checks_every_pair_past_the_default_work_limit(self):
+        from test_delay_insertion import nop, program
+
+        count = 14_143
+        probes = count * (count - 1) // 2
+        valid = program([nop()] * count)
+        flags = ("--verify-atlas-timing", "-o", os.devnull)
+        timed = run(valid, None, *flags)
+        self.assertEqual(timed.returncode, 0, timed.stderr)
+        report = work_report(timed)
+        self.assertEqual(report["algorithms"]["stream-timing-verification"]["used"], probes)
+        self.assertEqual(report["algorithms"]["stream-timing-verification"]["limit"], 536_854_528)
+        self.assertEqual(report["total_limit"], 1_000_000_000)
+        self.assertEqual(report["algorithms"]["dma-cfg-dataflow"]["limit"], 100_000_000)
+
+        bounded = run(valid, 100_000_000, *flags)
+        self.assertNotEqual(bounded.returncode, 0)
+        self.assertIn("Atlas work budget exhausted: stream-timing-verification", bounded.stderr)
+
+        load = ("vload", 'dst = 0 : i32, base = 0 : i32, offset = 0 : i32, format = "raw"')
+        bad = run(program([nop()] * (count - 2) + [load, load]), None, *flags)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("insufficient issue spacing", bad.stderr)
+        self.assertEqual(work_report(bad)["algorithms"]["stream-timing-verification"]["used"], probes)
+
     def test_process_total_bounds_multiple_affordable_invocations(self):
         function = pressure(count=2).removeprefix("module {").rsplit("}", 1)[0]
         source = "module {" + function + function.replace("@test", "@second") + "}"

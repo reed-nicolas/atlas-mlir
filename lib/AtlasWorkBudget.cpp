@@ -1,4 +1,5 @@
 #include "Atlas/AtlasWorkBudget.h"
+#include "Atlas/AtlasGeneratedArtifact.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Diagnostics.h"
 #include "llvm/Support/CommandLine.h"
@@ -25,6 +26,12 @@ std::atomic<bool> workExhausted{false};
 llvm::cl::opt<bool> reportWork(
     "atlas-report-work", llvm::cl::init(false),
     llvm::cl::desc("Report deterministic Atlas algorithm work as JSON on stderr"));
+uint64_t workLimit(llvm::StringRef name) {
+  if (name != "stream-timing-verification" || maxWork.getNumOccurrences())
+    return maxWork;
+  constexpr uint64_t words = kAtlasGeneratedWordLimit;
+  return words * (words - 1) / 2;
+}
 struct Counts {
   uint64_t invocations = 0, used = 0, maximum = 0, exhausted = 0;
 };
@@ -40,7 +47,7 @@ void emitReport() {
   llvm::json::Object algorithms;
   for (const auto &[name, c] : r.counts)
     algorithms[name] = llvm::json::Object{
-        {"invocations", c.invocations}, {"used", c.used},
+        {"invocations", c.invocations}, {"used", c.used}, {"limit", workLimit(name)},
         {"maximum_used", c.maximum}, {"exhaustions", c.exhausted}};
   llvm::errs() << llvm::json::Value(llvm::json::Object{
       {"schema", "atlas-work-budget-v1"}, {"limit", uint64_t(maxWork)},
@@ -54,7 +61,7 @@ void enableReport() {
 }
 } // namespace
 AtlasWorkBudget::AtlasWorkBudget(Operation *operation, llvm::StringRef name, bool *failureFlag)
-    : operation(operation), name(name), limit(maxWork), failureFlag(failureFlag) {
+    : operation(operation), name(name), limit(workLimit(name)), failureFlag(failureFlag) {
   if (reportWork) enableReport();
 }
 AtlasWorkBudget::~AtlasWorkBudget() {

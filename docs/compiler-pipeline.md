@@ -42,6 +42,13 @@ command-line switch, is for audit runs that also need
 does not scrape diagnostic IR. Capture uses the same bounded compilation, with
 no compiler replay or extra spill budget.
 
+Stream timing verification checks every pair of instructions in each block.
+Its default work limit covers all pairs in a full instruction memory, or
+536,854,528 checks for 32,768 words. Other algorithms retain the 100,000,000
+default. An explicit `--atlas-max-work` applies to every algorithm, including
+timing. The process limit remains 1,000,000,000. Use `--atlas-report-work`
+to see each algorithm's limit and actual charges.
+
 ### Device temporaries
 
 An allocated DRAM buffer is not initialized storage. Explicit DMA may read a
