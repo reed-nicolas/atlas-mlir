@@ -118,7 +118,7 @@ def test_private_bias_choice(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("domain", [None, {"exponent_sums": [-101, 95]}, {"exponent_sums": [-100, 96]},
                                     {"bias_magnitude_limit": 0x7b01}])
-def test_unsupported_bias_contract_keeps_standalone_ops(tmp_path, domain):
+def test_unsupported_bias_contract_keeps_standalone_ops(tmp_path, monkeypatch, domain):
     design = deployment_design(None)
     if domain is None:
         software = dict(design.software)
@@ -130,6 +130,12 @@ def test_unsupported_bias_contract_keeps_standalone_ops(tmp_path, domain):
         functions["scaled_bias"] = functions["scaled_bias"] | domain
         design = replace(design, numerics=dict(design.numerics, tile_functions=functions))
     selection = ImageSelection(design, bin_dir())
+    prove = selection._prove
+
+    def admit_contraction_images(key, build):
+        return (b"", (), False, None) if isinstance(key[0], int) else prove(key, build)
+
+    monkeypatch.setattr(selection, "_prove", admit_contraction_images)
     source = place(tmp_path / "unsupported.mlir", selection)
     assert not source.bias_epilogues
     _, product, add = source.commands
