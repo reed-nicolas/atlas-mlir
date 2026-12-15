@@ -163,8 +163,9 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
     from types import SimpleNamespace
 
     from atlas_mlir_native import authored_application
+    from atlas_mlir_native.authored_images import ImageTiles
 
-    selection = SimpleNamespace(publication=lambda *args, **kwargs: SimpleNamespace(packed_weights=set()))
+    selection = SimpleNamespace(publication=lambda *args, **kwargs: ImageTiles(selection, building=False))
     mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
     attempts = []
 
@@ -177,8 +178,10 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
     monkeypatch.setattr(authored_application, "_publish_application", publish)
     authored_application.publish_application(mixed, None, tmp_path / "application", clock=1,
                                              binaries=None, runtime=None)
+    assert len(attempts) == 2
     assert attempts[0] == ({"weight"}, None)
     assert attempts[1][0] == set() and attempts[1][1] is not None
+
 
 def test_emitted_readout_edges_and_seed(tmp_path):
     import ctypes
