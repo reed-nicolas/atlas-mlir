@@ -8,8 +8,8 @@ from test_vector_activation_quantize import CASES, check
 def test_live_generation_meets_the_frozen_oracle(name):
     from atlas_mlir_native import vector_quantize as vector
     from atlas_mlir_native.activation_quantize_device import virtual_program
+    from atlas_test_fixtures.quantizer import quantizer_source
     from test_activation_quantize_device import dynamic_source
-    from test_already_quantized import quantizer_source
 
     source = {"static": lambda: quantizer_source(count=32, fixed=-127),
               "head": lambda: dynamic_source(shape=(1, 1, 64), reduce="head"),

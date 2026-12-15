@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from atlas_test_fixtures import requires_merlin
 from atlas_mlir_native import exact_float_application as app
 from atlas_mlir_native import exact_float_device as device
 from atlas_mlir_native.options import CodegenOptions,codegen_options
@@ -33,6 +34,7 @@ class ExactFloatScheduleTest(unittest.TestCase):
                 self.assertEqual(p.chunk_elements,expected)
                 self.assertTrue(all(device.prepare_plan(body).workspace_bytes<=window for body in p.bodies))
 
+@requires_merlin("merlin.compiler.build.regions")
 @unittest.skipUnless((BIN/'atlas-opt').is_file(),'select built Atlas tools')
 class ExactFloatCompilationTest(unittest.TestCase):
     def test_every_op_two_chunks_c_export_and_rehashed_slice_rejection(self):

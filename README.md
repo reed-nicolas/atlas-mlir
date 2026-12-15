@@ -39,6 +39,8 @@ Use MLIR and LLVM from one installation (tested with LLVM/MLIR 24.0.0git,
 `eec153d7cb0fd334d6e1f71d66bbfa3619333809`). The build also needs CMake, Ninja
 (or `-G "Unix Makefiles"` in place of `-G Ninja`), and a C/C++ compiler.
 
+Check out Merlin in `../merlin` at the revision pinned by the `oot` extra in [pyproject.toml](pyproject.toml). For a checkout elsewhere, set `ATLAS_MERLIN_SPEC` to the absolute path of its `examples/designs/atlas/spec` directory.
+
 ```sh
 python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu'
 python -m pip install -e '.[oot,test]'
@@ -58,9 +60,9 @@ from the system runtime; check with `build/bin/atlas-opt --version`.
 
 `ATLAS_PENGUIN_ROOT` must name a clean penguin-perfmodel checkout at `PENGUIN_PIN` in [`penguin_model.py`](python/atlas_mlir/exactness/penguin_model.py), with `target/release/npu-model-rs` built by `cargo build --release --features rtl-numerics`. Configure checks the checkout and binary using `Python3_EXECUTABLE`. Optional execution tests still require their explicit environment settings.
 
-The modules in `test/merlin-frontend-api-tests.txt` run on penguin-perfmodel or need no model but import the Merlin frontend API that the pinned Merlin no longer has, so CTest registers them only when `ATLAS_MERLIN_FRONTEND_SRC` names a Merlin `src` folder that has it, such as an export of Merlin 14449d5. The modules in `test/merlin-application-api-tests.txt` also need the application adapter port before CTest can register them.
+Default CTest skips individual cases that need missing Merlin APIs. To include the modules in `test/merlin-frontend-api-tests.txt`, configure a separate `build-legacy` directory with `-DATLAS_MERLIN_FRONTEND_SRC=/path/to/legacy/merlin/src`, build it, and run `ctest --test-dir build-legacy -L merlin-frontend-api`. The selected Merlin applies to entire suites. Compatibility varies by module. The modules in `test/merlin-application-api-tests.txt` still need the application adapter port.
 
-CTest runs the portable tests with no hardware. Tests that run the RTL need
+Default CTest runs Penguin simulations without hardware. Tests that run the RTL need
 `ATLAS_RTL_ROOT`, `ATLAS_ARC_MODEL`, `ATLAS_ARC_STATE`, `ATLAS_MODELIR_ROOT`, and `ATLAS_LLVM_BIN`; without them they
 skip. To run the Python tests against another build, set `ATLAS_OOT_BIN_DIR` to
 its `bin` directory.
@@ -71,8 +73,6 @@ The full native suite also needs the selected Merlin source:
 export MERLIN_NATIVE_ROOT=/path/to/merlin
 export PYTHONPATH="$MERLIN_NATIVE_ROOT/src:$MERLIN_NATIVE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 ```
-
-Hardware and model-execution tests remain opt-in.
 
 The full native C export tests also need Clang with RISC-V target support, both
 on `PATH` and in `ATLAS_LLVM_BIN`. The native independence test uses

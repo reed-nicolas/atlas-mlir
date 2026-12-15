@@ -9,6 +9,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from atlas_test_fixtures import requires_merlin
 from test_looped_mnk import ROOT
 
 
@@ -103,6 +104,7 @@ int main(void) {
                     for dependency in re.findall(r'^\s*#include\s*"([^"]+)"', text, re.M):
                         self.assertIn(dependency, bundle, f"{name} requires {dependency}")
 
+    @requires_merlin("merlin.compiler.backend")
     @unittest.skipUnless(
         os.environ.get("MERLIN_NATIVE_ROOT") and os.environ.get("ATLAS_OOT_BIN_DIR"),
         "select Merlin and Atlas tools",

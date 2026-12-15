@@ -1,12 +1,13 @@
 """Exact activation quantization through ordinary virtual source contracts."""
 from __future__ import annotations
 
-from .binding import io_memory_base as selected_io_base
-
 from dataclasses import dataclass
 from math import prod
-from .binding import DRAM_BASE
-from .native_support import _aligned
+
+from .native_support import (
+    DRAM_BASE, TARGET_IDENTITY, TILE_BYTES, _aligned, dram_slots,
+    io_memory_base as selected_io_base, validate_explicit_io_base,
+)
 from .shared_dispatch_c import REGION_TYPES, guarded
 
 
@@ -69,7 +70,6 @@ class QuantizePlan:
         return result
 
     def descriptor(self):
-        from .binding import TILE_BYTES, dram_slots
         result = dict(shape=list(self.x.type.shape), input_dtype=self.x.type.dtype,
                     mode=self.attrs['mode'], reduce=self.attrs['reduce'], rule=self.attrs['rule'],
                     rows=self.attrs['rows'], static_exp=self.attrs.get('static_exp', 0),
@@ -83,9 +83,7 @@ def prepare_plan(source, *, io_memory_base=None):
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base
     if type(io_memory_base) is not int or io_memory_base % 32:
         raise ValueError("I/O memory base requires an aligned integer address")
-    from .binding import validate_explicit_io_base
     validate_explicit_io_base(io_memory_base)
-    from .binding import TARGET_IDENTITY, TILE_BYTES, dram_slots
     from .static_quantize import prepare_source as static
     from .dynamic_quantize import prepare_source as dynamic
     node = next((node for node in source.nodes if node.op == 'atlas.quantize_act.codes'), None)
@@ -135,7 +133,7 @@ def prove_plan(plan, *, target_source=None, limits=None, _pipeline=None):
     import os
     from pathlib import Path
     from merlin.compiler.semantic.target_binding import NativeCompilationError
-    from .binding import NATIVE_CHECKS, RTL_REVISION, _run, _native_pipeline, _scheduled_virtual_pipeline
+    from .native_support import NATIVE_CHECKS, RTL_REVISION, _run, _native_pipeline, _scheduled_virtual_pipeline
     if target_source is None:
         from atlas_mlir.toolchain import data_root
         target_source = data_root()

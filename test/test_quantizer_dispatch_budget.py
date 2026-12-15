@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from atlas_test_fixtures import requires_merlin
 from atlas_mlir_native import activation_quantize_application as application
 from atlas_mlir_native import activation_quantize_device as quantizer_device
 from atlas_mlir_native import vector_quantize as device
@@ -67,6 +68,7 @@ def test_resource_refused_packs_retry_and_preserve_complete_groups():
 
 
 @pytest.mark.parametrize('status', ['compile_error', 'unqualified_target', 'search_timeout', 'tool_unavailable'])
+@requires_merlin("merlin.compiler.backend")
 def test_non_resource_planning_errors_propagate_without_repacking(status):
     from atlas_mlir_native.application import AtlasApplicationAdapter
 
@@ -79,6 +81,7 @@ def test_non_resource_planning_errors_propagate_without_repacking(status):
     assert proof.call_count == 1
 
 
+@requires_merlin("merlin.compiler.backend")
 def test_only_singleton_resource_refusal_selects_host():
     from atlas_mlir_native.application import AtlasApplicationAdapter
 
@@ -90,23 +93,25 @@ def test_only_singleton_resource_refusal_selects_host():
 
 @pytest.mark.parametrize('emitted,status', [('not JSON', 'compile_error'), ('[]', 'compile_error'),
                                           ('{"selected_rtl_revision":"different"}', 'unqualified_target')])
+@requires_merlin("merlin.compiler.backend")
 def test_emitter_failures_do_not_select_host(emitted, status):
     from atlas_mlir_native.application import AtlasApplicationAdapter
 
     source = dynamic_source(shape=(2, 1, 32), reduce='head')
-    with patch('atlas_mlir_native.binding._run', side_effect=['machine', '', emitted]):
+    with patch('atlas_mlir_native.native_support._run', side_effect=['machine', '', emitted]):
         with pytest.raises(NativeCompilationError) as caught:
             AtlasApplicationAdapter._is_vector_quantizer(source, source.outputs)
     assert caught.value.status == status
 
 
 @pytest.mark.parametrize('error', [ValueError('invalid bound'), KeyError('missing'), IndexError('missing')])
+@requires_merlin("merlin.compiler.backend")
 def test_bound_analyzer_failures_do_not_select_host(error):
     from atlas_mlir_native.application import AtlasApplicationAdapter
-    from atlas_mlir_native.binding import RTL_REVISION
+    from atlas_mlir_native.native_support import RTL_REVISION
 
     source = dynamic_source(shape=(2, 1, 32), reduce='head')
-    with patch('atlas_mlir_native.binding._run', side_effect=['machine', '', json.dumps({'selected_rtl_revision': RTL_REVISION})]), \
+    with patch('atlas_mlir_native.native_support._run', side_effect=['machine', '', json.dumps({'selected_rtl_revision': RTL_REVISION})]), \
          patch('atlas_mlir_native.restoration_budget.instruction_bound', side_effect=error):
         with pytest.raises(NativeCompilationError) as caught:
             AtlasApplicationAdapter._is_vector_quantizer(source, source.outputs)
@@ -118,6 +123,7 @@ def test_bound_analyzer_failures_do_not_select_host(error):
 @pytest.mark.parametrize('pipeline,rows,packed', [
     ('mandatory',64,8), ('mandatory',128,4), ('mandatory',256,2),
     ('optimized',64,8), ('optimized',128,4), ('optimized',256,2)])
+@requires_merlin("merlin.compiler.backend")
 def test_default_budget_reduces_head_packs_before_host(pipeline, rows, packed):
     from atlas_mlir_native.application import AtlasApplicationAdapter
 
@@ -171,6 +177,7 @@ def test_exponent_slot_io_and_indivisible_group_limits_remain_active(_proof):
 
 
 @pytest.mark.skipif(not os.environ.get('ATLAS_OOT_BIN_DIR'), reason='select Atlas tools')
+@requires_merlin("merlin.compiler.build.regions")
 def test_replayed_budget_and_resource_rejections(tmp_path):
     source = dynamic_source(shape=(12, 1, 1024), reduce='head')
     with options():

@@ -240,11 +240,27 @@ class VirtualMXUExtendedTest(unittest.TestCase):
                                      for row in instructions(machine)), 4)
 
     def test_unrolled_prefetch_keeps_ordered_cfg_boundaries_and_verified_machine(self) -> None:
+        from math import ceil
+        from pathlib import Path
+        from types import SimpleNamespace
         from atlas_mlir_native.looped_tiling import _virtual, prepare_plan
-        from test_looped_mnk import source_request
+        from atlas_mlir_native.tile_abi import TileABI
 
         # Eighteen K tiles exercise the unrolled body and its one-tile tail.
-        plan = prepare_plan(source_request(33, 65, 545))
+        shape = (33, 65, 545)
+        if os.environ.get("ATLAS_MERLIN_FRONTEND_SRC"):
+            from test_looped_mnk import source_request
+
+            plan = prepare_plan(source_request(*shape))
+        else:
+            from merlin.contracts import load_design
+
+            spec = Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec"))
+            abi = TileABI.selected(load_design(spec), BIN, mapping="mxu0_matmul")
+            m, n, k = (ceil(size / tile) for size, tile in zip(shape, (abi.tile_m, abi.tile_n, abi.tile_k)))
+            fp8, bf16 = abi.register_bytes, abi.result_bytes
+            plan = SimpleNamespace(counts=(m, n, k), tile_bytes=(fp8, fp8, bf16),
+                                   buffer_bytes=(m * k * fp8, n * k * fp8, m * n * bf16))
         for factor in (4, 8):
             virtual = _virtual(plan, (0x90000000, 0x90010000), 0x90020000,
                                k_unroll=factor)

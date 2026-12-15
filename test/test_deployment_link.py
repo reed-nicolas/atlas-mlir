@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from atlas_test_fixtures import requires_merlin
 from elf_fixture import _executable_code
 from atlas_mlir import deployment_link as d
 from atlas_mlir.deploy import Refusal, digest
@@ -322,6 +323,7 @@ int run(int x) { volatile char b[64]; b[0] = (char)x; return table[x & 1](b[0]) 
                 with self.assertRaisesRegex(Refusal, expected):
                     d.generated_stack(objects, readelf)
 
+    @requires_merlin("merlin.compiler.frontend.inputs")
     def test_resident_regions_load_their_image_by_direct_call_so_the_bound_accepts_them(self):
         """The resident runtime's call shape: a region binds and loads its image, then dispatches with the status.
 
@@ -511,6 +513,7 @@ class HostArchiveTests(unittest.TestCase):
             return context['objects']
         return SOC.memory_region('ddr'), out, context, objects
 
+    @requires_merlin("merlin.compiler.build.memory_budget")
     def test_measured_host_binds_the_window_after_it_through_merlins_budget(self):
         # The measuring link puts the host after the window data; Merlin measures its code, runtime, and stack from
         # the ELF's symbols, and the window starts at the first page after that host moved to the DDR base.
@@ -537,6 +540,7 @@ class HostArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, 'overlaps the device window'):
             d.final_budget_check(final, dict(window=dict(window, address=ddr.base + 0x6000)))
 
+    @requires_merlin("merlin.compiler.build.memory_budget")
     def test_measured_host_over_the_declared_ddr_refuses_before_moving_outputs(self):
         ddr, out, context, objects = self.measured(0x80005000, 0x80005000 + (1 << 30))
         with patch.object(d, 'objects', side_effect=objects):

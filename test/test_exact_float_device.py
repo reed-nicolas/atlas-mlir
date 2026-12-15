@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import patch
 from hashlib import sha256
 from atlas_mlir_native.exact_float_device import prepare_plan,prepare_source_plan,chunk_elements,machine_program,OPS,MAX_LEAF_ELEMENTS,compile_source,prepare_c_package
-from atlas_mlir_native.binding import TARGET_IDENTITY
+from atlas_mlir_native.families import INTEGER_CASTS
+from atlas_mlir_native.native_support import TARGET_IDENTITY
 from atlas_mlir_native.limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
 from merlin.compiler.semantic.model import TensorType,pointwise_identity_maps
 from atlas_test_fixtures.bf16_arithmetic_c import request as binary_request
@@ -20,11 +21,12 @@ from atlas_test_fixtures.bf16_arithmetic_c import request as binary_request
 def request(operation,count=35,shared=False):
     source=binary_request((count,),"bf16_add",shared)
     width,ow,policy=OPS[operation]
+    src,dst,_=INTEGER_CASTS.get(operation,("bf16" if width==2 else "f32","bf16" if ow==2 else "f32",policy))
     binary=operation in ("bf16_add","bf16_sub")
     operands=source.nodes[:-1] if binary else source.nodes[:1]
-    operands=tuple(replace(n,type=TensorType((count,),"bf16" if width==2 else "f32","raw-bit-pattern")) for n in operands)
+    operands=tuple(replace(n,type=TensorType((count,),src,"raw-bit-pattern")) for n in operands)
     out=replace(source.nodes[-1],op=operation,inputs=source.nodes[-1].inputs if binary else (operands[0].id,),
-                type=TensorType((count,),"bf16" if ow==2 else "f32","raw-bit-pattern"),
+                type=TensorType((count,),dst,"raw-bit-pattern"),
                 attrs=(("numeric_semantics",policy),),index_maps=pointwise_identity_maps(1,2 if binary else 1))
     return replace(source,target_identity=TARGET_IDENTITY,lowering_policy="diagnostic",nodes=(*operands,out),input_storages=tuple((n.id,"external") for n in operands))
 

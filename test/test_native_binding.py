@@ -211,7 +211,7 @@ class NativeBindingTest(unittest.TestCase):
                               "native search deadline expired during exploration\n")
         stream = io.StringIO()
         hang = subprocess.TimeoutExpired(["atlas-opt"], 600)
-        with patch.object(binding.subprocess, "run", side_effect=hang), contextlib.redirect_stderr(stream), \
+        with patch.object(subprocess, "run", side_effect=hang), contextlib.redirect_stderr(stream), \
                 self.assertRaisesRegex(NativeCompilationError, "hang detector exceeded 600 seconds"):
             binding._run([str(Path(ATLAS_BIN) / "atlas-opt")], input_text="")
         self.assertEqual(stream.getvalue(), "atlas tool: wall-clock limit fired: hang detector of 600 s on atlas-opt\n")

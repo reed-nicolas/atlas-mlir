@@ -1,10 +1,9 @@
-"""Opt-in all-class publication gates over an authenticated saved application.
+"""Quantizer publication replay and optional saved application checks.
 
 Set ATLAS_MATERIALIZATION_CORPUS and MERLIN_NATIVE_SNAPSHOT to run the complete
 real-tool gate. Native publications and generated C are compared byte for byte.
 """
 
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import json
@@ -12,16 +11,9 @@ import os
 
 import pytest
 
-from atlas_mlir_native.application import AtlasApplicationAdapter
-from atlas_mlir_native.pointwise import BF16_POINTWISE_POLICY
-from atlas_mlir_native.reduction import REDUCTION_POLICY
-from atlas_mlir_native.source_exp import POLICY as EXP_POLICY
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
 from atlas_mlir_native.options import CodegenOptions, codegen_options
 from merlin.compiler.build.materialization import canonical_request_record, canonical_request
 from merlin.compiler.semantic.model import KernelRequest
-from merlin.compiler.semantic.search.exploration import SearchLimits
-from merlin.compiler.semantic.target_binding import open_native_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("exact_float_device", "layout_device", "activation_quantize_device", "pointwise",
@@ -38,10 +30,34 @@ def _members(root):
     return result
 
 
+def test_quantizer_publication_matches_fresh_compilation(tmp_path):
+    from atlas_mlir_native.activation_quantize_application import compile_source
+    from atlas_mlir_native.application_materialization import bind_quantizer
+    from atlas_mlir_native.publication_options import publication_options
+    from test_activation_quantize_device import dynamic_source
+
+    with codegen_options(CodegenOptions(io_memory_bytes=67108864)), publication_options(deterministic_receipts=True):
+        original = dynamic_source(shape=(3, 96), reduce="token")
+        canonical = canonical_request(original, source_identity_policy="provenance")
+        fresh = compile_source(None, original, target_source=ROOT, destination=tmp_path / "fresh", limits=None)
+        compile_source(None, canonical, target_source=ROOT, destination=tmp_path / "private", limits=None)
+        rebound = bind_quantizer(original, canonical, tmp_path / "private", tmp_path / "cached")
+        assert fresh == rebound
+        assert _members(tmp_path / "fresh") == _members(tmp_path / "cached")
+
+
 @pytest.mark.skipif(not (os.environ.get("ATLAS_MATERIALIZATION_CORPUS") and os.environ.get("MERLIN_NATIVE_SNAPSHOT")),
                     reason="select saved application and exact native snapshot for all-class gate")
 @pytest.mark.parametrize("kind", KINDS)
 def test_every_saved_source_class_retains_every_published_byte(tmp_path, kind):
+    from atlas_mlir_native.application import AtlasApplicationAdapter
+    from atlas_mlir_native.pointwise import BF16_POINTWISE_POLICY
+    from atlas_mlir_native.reduction import REDUCTION_POLICY
+    from atlas_mlir_native.source_exp import POLICY as EXP_POLICY
+    from merlin.compiler.partition.semantic_regions import extract_semantic_region
+    from merlin.compiler.semantic.search.exploration import SearchLimits
+    from merlin.compiler.semantic.target_binding import open_native_snapshot
+
     root = Path(os.environ["ATLAS_MATERIALIZATION_CORPUS"])
     manifest = json.loads((root / "manifest.json").read_bytes())
     whole = KernelRequest.from_record(json.loads((root / "source-request.json").read_bytes()))

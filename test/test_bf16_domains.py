@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from dataclasses import replace
 
+from atlas_test_fixtures import requires_merlin
+
 ROOT = Path(__file__).resolve().parents[1]
 MERLIN = os.environ.get("MERLIN_NATIVE_ROOT")
 BIN = os.environ.get("ATLAS_OOT_BIN_DIR")
@@ -57,6 +59,7 @@ class BF16DomainsReferenceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mul(code,0x3f80)
 
+    @requires_merlin("merlin.compiler.semantic.reference")
     def test_sub_asymmetric_infinity_and_callback_contracts(self):
         from atlas_mlir_native.reference import evaluate_bf16_sub_nonnan, evaluate_bf16_mul_finite, evaluate_bf16_exp_nonpositive
         from merlin.compiler.semantic.reference import TensorValue
@@ -79,6 +82,7 @@ class BF16DomainsReferenceTest(unittest.TestCase):
                 callback(replace(node,attrs=()),values)
 
 
+@requires_merlin("merlin.compiler.frontend.inputs")
 @unittest.skipUnless(MERLIN and BIN, "set MERLIN_NATIVE_ROOT and ATLAS_OOT_BIN_DIR")
 class BF16DomainsNativeTest(unittest.TestCase):
     @classmethod

@@ -156,19 +156,16 @@ if(NOT "${atlas_model_identity_result}" STREQUAL "0")
     "with an rtl-numerics release build.\n"
     "${atlas_model_identity_output}${atlas_model_identity_error}")
 endif()
-# Modules in test/merlin-frontend-api-tests.txt run on penguin-perfmodel or need no model, but they import the Merlin
-# frontend API that Merlin removed before every pinned revision. They are
-# registered, with the label merlin-frontend-api, only when ATLAS_MERLIN_FRONTEND_SRC names a Merlin src folder that
-# still has that API.
 set(ATLAS_MERLIN_FRONTEND_SRC "" CACHE PATH
-  "Merlin src folder with merlin.compiler.frontend.inputs, for the tests in test/merlin-frontend-api-tests.txt")
+  "Merlin src folder for modules in test/merlin-frontend-api-tests.txt and legacy cases in mixed suites")
 file(STRINGS ${PROJECT_SOURCE_DIR}/test/merlin-frontend-api-tests.txt atlas_merlin_api_tests REGEX "^test_")
 if("${ATLAS_MERLIN_FRONTEND_SRC}" STREQUAL "")
   list(LENGTH atlas_merlin_api_tests atlas_merlin_api_count)
-  message(STATUS "Skipping ${atlas_merlin_api_count} test modules that need the removed Merlin frontend API "
-                 "(set ATLAS_MERLIN_FRONTEND_SRC to run them)")
+  message(STATUS "Omitting ${atlas_merlin_api_count} legacy Merlin test modules (set ATLAS_MERLIN_FRONTEND_SRC to register them)")
 elseif(NOT EXISTS "${ATLAS_MERLIN_FRONTEND_SRC}/merlin/compiler/frontend/inputs.py")
   message(FATAL_ERROR "ATLAS_MERLIN_FRONTEND_SRC=${ATLAS_MERLIN_FRONTEND_SRC} has no merlin/compiler/frontend/inputs.py.")
+else()
+  get_filename_component(atlas_merlin_root "${ATLAS_MERLIN_FRONTEND_SRC}" DIRECTORY)
 endif()
 # One test per Python test module, run from test/ as discovery would, with the
 # native binding package importable. Modules with test functions or pytest
@@ -198,16 +195,23 @@ foreach(test_file IN LISTS atlas_python_tests)
   else()
     set(runner pytest -v -p no:cacheprovider ${module}.py)
   endif()
+  file(STRINGS ${test_file} legacy_cases REGEX "@requires_merlin|ATLAS_MERLIN_FRONTEND_SRC")
+  set(legacy_runner "")
+  if(ATLAS_MERLIN_FRONTEND_SRC AND (legacy_cases OR NOT atlas_merlin_api_index EQUAL -1))
+    set(legacy_runner run_legacy)
+  endif()
   add_test(NAME atlas-python-${module}
-    COMMAND ${Python3_EXECUTABLE} -m ${runner}
+    COMMAND ${Python3_EXECUTABLE} -m ${legacy_runner} ${runner}
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/test)
   set_tests_properties(atlas-python-${module} PROPERTIES
     ENVIRONMENT ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
-  if(NOT atlas_merlin_api_index EQUAL -1)
+  if(legacy_runner)
     set_tests_properties(atlas-python-${module} PROPERTIES LABELS merlin-frontend-api)
     set_property(TEST atlas-python-${module} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+      "ATLAS_MERLIN_FRONTEND_SRC=set:${ATLAS_MERLIN_FRONTEND_SRC}"
+      "MERLIN_NATIVE_ROOT=set:${atlas_merlin_root}"
       "PYTHONPATH=path_list_prepend:${ATLAS_MERLIN_FRONTEND_SRC}")
   endif()
 endforeach()

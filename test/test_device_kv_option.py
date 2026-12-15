@@ -3,12 +3,12 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
+from atlas_test_fixtures import requires_merlin
 from atlas_mlir_native import activation_quantize_application as quantizer
 from atlas_mlir_native import activation_quantize_device
 from atlas_mlir_native.layout_device import prepare_source, virtual_program
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 from test_activation_quantize_device import dynamic_source
-from test_layout_device import cases
 
 
 def test_dynamic_default_uses_existing_group_geometry_without_proof():
@@ -28,7 +28,10 @@ def test_dynamic_default_uses_existing_group_geometry_without_proof():
         assert proof.call_count == 1
 
 
+@requires_merlin("merlin.compiler.lower.c.layout")
 def test_ragged_transpose_default_keeps_scalar_program():
+    from test_layout_device import cases
+
     source = cases()["ragged_xlu"]
     with codegen_options(replace(current_codegen_options(), device_kv_quantizer=False)):
         default = prepare_source(source)

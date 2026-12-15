@@ -6,10 +6,12 @@ import tempfile
 import unittest
 import copy
 
+from atlas_test_fixtures import requires_merlin
 from atlas_mlir_native.contraction_source_c import fp8_invalid_c
 
 
 class SourceDomainTests(unittest.TestCase):
+    @requires_merlin("merlin.compiler.backend")
     def test_source_bound_schedule_mutations_refuse(self):
         from atlas_mlir_native.application import AtlasApplicationAdapter
         from atlas_mlir_native.application_precision import CONTRACTION_POLICY, COLUMN_SCALED_CONTRACTION_POLICY, prepare_contraction

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from atlas_test_fixtures import requires_merlin
 
 from atlas_mlir.export_intake import host_math_contract, prepare, wrapper_prefix
 
@@ -23,6 +24,7 @@ def test_missing_or_ambiguous_prefix_refuses(fx_sites, export_sites):
         wrapper_prefix(fx_sites, export_sites)
 
 
+@requires_merlin("merlin.compiler.lower.c.unary_math")
 def test_host_math_contract_declares_the_built_rv64_archive(tmp_path):
     from merlin.compiler.lower.c.unary_math import validate_policy
     from atlas_mlir.deploy import digest

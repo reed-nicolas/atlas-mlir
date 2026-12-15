@@ -7,6 +7,7 @@ import json
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from merlin.compiler.semantic.model import (
     KernelRequest,
@@ -14,13 +15,10 @@ from merlin.compiler.semantic.model import (
     TensorType,
     pointwise_identity_maps,
 )
-from merlin.compiler.transforms.tiling import (
-    OrderedKTilingError,
-    _validated_oriented_source,
-    partition_ordered_matmul_k,
-)
-from merlin.compiler.transforms.tiling import LoopedMNKTiling
 from merlin.compiler.semantic.target_binding import NativeCompilationError
+
+if TYPE_CHECKING:
+    from merlin.compiler.transforms.tiling import LoopedMNKTiling
 
 
 def is_looped_request(request: KernelRequest) -> bool:
@@ -68,6 +66,7 @@ def split_seeded_request(request):
 
 
 def prepare_plan(request: KernelRequest) -> LoopedMNKTiling:
+    from merlin.compiler.transforms.tiling import LoopedMNKTiling, OrderedKTilingError, _validated_oriented_source
     from .binding import (
         MXU0_INPUT_DOMAIN,
         MXU0_POLICY,
@@ -652,6 +651,7 @@ def _virtual_schedule(plan, addresses, output, *, seed_address=None, k_unroll=1)
 
 
 def compile_looped(snapshot, request, *, fixed_inputs, fixed_outputs, target_source, destination, limits):
+    from merlin.compiler.transforms.tiling import partition_ordered_matmul_k
     from atlas_mlir_native.options import choose_reduction_unroll
 
     from .binding import (

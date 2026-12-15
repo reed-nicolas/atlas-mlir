@@ -7,13 +7,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from atlas_test_fixtures import requires_merlin
 from atlas_mlir_native.activation_quantize_application import prepare_plan
-from atlas_mlir_native.application import AtlasApplicationAdapter
-from atlas_mlir_native.binding import RTL_REVISION
+from atlas_mlir_native.native_support import RTL_REVISION
 from atlas_mlir_native.options import CodegenOptions, codegen_options
 from atlas_mlir_native.work_budget import CountedWorkExhausted
 from test_activation_quantize_device import dynamic_source
-from test_layout_device import cases
 
 
 class CountedWorkRoutingTest(unittest.TestCase):
@@ -38,7 +37,7 @@ class CountedWorkRoutingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tools, \
                 patch.dict(os.environ, ATLAS_OOT_BIN_DIR=tools), \
                 codegen_options(options):
-            with patch("atlas_mlir_native.binding.subprocess.run",
+            with patch("atlas_mlir_native.native_support.subprocess.run",
                        return_value=exhausted) as run:
                 with self.assertRaises(CountedWorkExhausted) as failure:
                     prepare_plan(source)
@@ -50,7 +49,7 @@ class CountedWorkRoutingTest(unittest.TestCase):
 
             # A completed proof refuses the two-head pack, then admits one
             # head. The second head reuses that admitted body.
-            with patch("atlas_mlir_native.binding.subprocess.run",
+            with patch("atlas_mlir_native.native_support.subprocess.run",
                        return_value=success) as run, \
                     patch("atlas_mlir_native.restoration_budget.instruction_bound",
                           side_effect=[
@@ -71,7 +70,11 @@ class CountedWorkRoutingTest(unittest.TestCase):
                 self.assertEqual([row["exponent_bytes"] for row in scheduled.launches],
                                  [4, 4])
 
+    @requires_merlin("merlin.compiler.backend")
     def test_layout_exhaustion_propagates_but_bound_refusal_returns_false(self):
+        from atlas_mlir_native.application import AtlasApplicationAdapter
+        from test_layout_device import cases
+
         source = cases()["ragged_xlu"]
         options = CodegenOptions(
             device_kv_quantizer=True,
@@ -97,7 +100,7 @@ class CountedWorkRoutingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tools, \
                 patch.dict(os.environ, ATLAS_OOT_BIN_DIR=tools), \
                 codegen_options(options):
-            with patch("atlas_mlir_native.binding.subprocess.run",
+            with patch("atlas_mlir_native.native_support.subprocess.run",
                        return_value=exhausted) as run:
                 with self.assertRaises(CountedWorkExhausted) as failure:
                     supports()
@@ -106,7 +109,7 @@ class CountedWorkRoutingTest(unittest.TestCase):
                               failure.exception.reason)
                 self.assertEqual(run.call_count, 1)
 
-            with patch("atlas_mlir_native.binding.subprocess.run",
+            with patch("atlas_mlir_native.native_support.subprocess.run",
                        return_value=success) as run, \
                     patch("atlas_mlir_native.restoration_budget.instruction_bound",
                           return_value={"admitted": False,

@@ -9,6 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from atlas_mlir_native.cube_lane import vcube_bf16_bits
+from atlas_test_fixtures import requires_merlin
 
 
 def source_request():
@@ -56,6 +57,7 @@ class CubeReferenceTest(unittest.TestCase):
         got = penguin_numerics.unary("cube", codes)
         self.assertEqual(tuple(int(x) for x in got), tuple(vcube_bf16_bits(int(code)) for code in codes))
 
+    @requires_merlin("merlin.compiler.frontend.inputs")
     @unittest.skipUnless(os.environ.get("MERLIN_NATIVE_ROOT") and os.environ.get("ATLAS_OOT_BIN_DIR"),
                          "select Merlin and Atlas tools")
     def test_native_rule_emits_cube_and_refuses_a_changed_policy(self):

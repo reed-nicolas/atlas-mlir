@@ -11,6 +11,7 @@ import unittest
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 
+from atlas_test_fixtures import requires_merlin
 from test_looped_mnk import ROOT, build_snapshot
 
 
@@ -196,6 +197,7 @@ def build_cases(root):
     "select Merlin and Atlas tools",
 )
 class SoftmaxPrimitivesTest(unittest.TestCase):
+    @requires_merlin("merlin.compiler.semantic.reference")
     def test_native_compilation_and_independent_lane_references(self):
         from atlas_mlir_native.reference import (
             evaluate_bf16_binary_rne,

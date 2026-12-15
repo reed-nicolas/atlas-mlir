@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from atlas_test_fixtures import requires_merlin
 
 from atlas_mlir_native.options import (
     CodegenOptions,
@@ -147,6 +148,7 @@ def invocation(command, application):
 
 
 @pytest.fixture(scope="module")
+@requires_merlin("merlin.development")
 def parser():
     from merlin.development.targetgen.cli import build_parser
 

@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from atlas_mlir_native.binding import _run
+from atlas_test_fixtures import requires_merlin
+from atlas_mlir_native.native_support import _run
 from atlas_mlir_native import work_budget
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
@@ -43,6 +44,7 @@ def test_refusal_classification(stderr, status):
     assert stderr in caught.value.reason
 
 
+@requires_merlin("merlin.compiler.frontend.inputs")
 def test_reduction_buffer_solver_exhaustion_is_named(monkeypatch):
     from atlas_mlir_native.reduction import plan_abi, request_for
     monkeypatch.setattr(work_budget, 'BUFFER_SOLVER_RLIMIT', 1)
@@ -52,6 +54,7 @@ def test_reduction_buffer_solver_exhaustion_is_named(monkeypatch):
     assert 'buffer_solver_rlimit_per_query=1' in caught.value.reason
 
 
+@requires_merlin("merlin.compiler.semantic.search.exploration")
 def test_counted_exhaustion_cannot_become_quantized_capacity_fallback(tmp_path, monkeypatch):
     from atlas_mlir_native import quantized_loop_sizing as sizing
     from merlin.compiler.semantic.codegen import codegen_options, current_codegen_options
@@ -82,6 +85,7 @@ def test_counted_exhaustion_cannot_become_quantized_capacity_fallback(tmp_path, 
     assert run.call_count == 1
 
 
+@requires_merlin("merlin.compiler.semantic.search.exploration")
 def test_retained_sizing_failure_keeps_counted_exhaustion(tmp_path, monkeypatch):
     from atlas_mlir_native import quantized_loop_sizing as sizing
     from merlin.compiler.semantic.codegen import codegen_options, current_codegen_options

@@ -9,6 +9,7 @@ import unittest
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 
+from atlas_test_fixtures import requires_merlin
 from atlas_mlir_native.tanh_lane import TANH_LUT_Q1_16, vtanh_bf16_bits
 
 
@@ -70,6 +71,7 @@ class TanhReferenceTest(unittest.TestCase):
         self.assertEqual(tuple(int(x) for x in got), tuple(vtanh_bf16_bits(int(code)) for code in codes))
 
 
+@requires_merlin("merlin.compiler.frontend.inputs")
 @unittest.skipUnless(os.environ.get("MERLIN_NATIVE_ROOT") and os.environ.get("ATLAS_OOT_BIN_DIR"),
                      "select Merlin and Atlas tools")
 class TanhNativeTest(unittest.TestCase):
