@@ -95,7 +95,15 @@ def authored_support(manifest, design):
     return partial(supports_region, manifest, tile_operations=design.software["tile_operations"].keys() | rows)
 
 
-def schedule(adapter, commands, aliases):
+def withdraw(search, keys, refused):
+    row, = (r for r in search["alternatives"] if r["id"] in search["selected"] and tuple(r["sites"]) == keys)
+    ops = tuple(row["ops"])
+    if ops in refused:
+        raise ValueError("selected a refused tile chain")
+    refused.add(ops)
+
+
+def schedule(adapter, commands, aliases, *, refused=None):
     selection = adapter.image_selection
     adapter.chains = {}
     if selection.mapping != MAPPING or selection.onchip:
@@ -141,7 +149,8 @@ def schedule(adapter, commands, aliases):
     prepared = FrontendProgram.from_prepared_ir(adapter.prepared.name, ir.print_generic(module),
                                                 captured=adapter.prepared)
     supports = authored_support(policy.manifest, design)
-    refused = set()
+    if refused is None:
+        refused = set()
 
     def available(region):
         return supports(region) and ("chain" not in region["parameters"] or tuple(region["ops"]) not in refused)
@@ -154,14 +163,8 @@ def schedule(adapter, commands, aliases):
             return commands, {}
         selected, chains = prove_dispatches(adapter, contracts, dispatches)
         for keys, dispatch in chains.items():
-            optional = bool(design.software["tile_chains"].get("joins"))
-            if phase(selection.candidates, adapter, dispatch, "proof", optional=optional) is None:
-                search = lowered.dispatch_search
-                row, = (r for r in search["alternatives"] if r["id"] in search["selected"]
-                        and tuple(r["sites"]) == keys)
-                if tuple(row["ops"]) in refused:
-                    raise ValueError("selected a refused tile chain")
-                refused.add(tuple(row["ops"]))
+            if phase(selection.candidates, adapter, dispatch, "proof", optional=True) is None:
+                withdraw(lowered.dispatch_search, keys, refused)
                 break
         else:
             adapter.chains = chains
@@ -360,7 +363,10 @@ def phase(tiles, adapter, dispatch, entry, *, optional=False):
         from .reduction_mapping import row_chain
 
         reduction, product, end = dispatch.regions[0].block.ops
-        source, launches, dma = row_chain(tiles, reduction, product, len(end.operands) == 2, entry)
+        result = row_chain(tiles, reduction, product, len(end.operands) == 2, entry, optional=optional)
+        if result is None:
+            return None
+        source, launches, dma = result
         return source, launches, dict(members=records, unit=selection.unit, dma_bytes_per_invocation=dma)
 
     source, ports = virtual_program(dispatch, selection.geometry.input_base)

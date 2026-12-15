@@ -174,9 +174,14 @@ def test_selected_row_stream_and_observed_intermediate(tmp_path):
         assert dma == 2048 * (len(inputs) + len(outputs))
 
 
-def test_captured_feature_chain(tmp_path):
-    import torch
+def test_captured_feature_chain(tmp_path, monkeypatch):
+    import json
+    from dataclasses import replace
     from types import SimpleNamespace
+    import pytest
+    import torch
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.mixed import MixedProgram, _describe
     from m2m import convert
     from atlas_mlir.toolchain import bin_dir
     from atlas_mlir_native.authored_capture import _reduction_candidates
@@ -214,11 +219,42 @@ def test_captured_feature_chain(tmp_path):
                               norm_literals=literals, dialects=(), image_selection=ImageSelection(design, bin_dir()),
                               intrinsics={k: (None, ops.index(v), v) for k, v in nodes.items()},
                               prepared=FrontendProgram.from_prepared_ir("forward", ir.print_generic(module)))
-    commands = [dict(key=k, target="device", reads=[]) for k in nodes]
-    result, info = schedule(adapter, commands, {})
-    assert [c.get("dispatch") for c in result] == ["normalize", "normalize"]
+    adapter.inputs, adapter.returns = ["x", "w"], ["out"]
+    adapter.bindings, adapter.constants = {}, {}
+    adapter.fixture, adapter.mlir_sha256, adapter.bind = None, "", lambda region: None
+    adapter.slots = dict(x=match[2][0], w=block.args[1], norm=norm.results[0], out=mul.results[0])
+    commands = adapter.commands = [
+        dict(key="normalize", target="device", reads=["x"], writes=["norm"]),
+        dict(key="scale", target="device", reads=["w", "norm"], writes=["out"]),
+    ]
+    info = _describe(adapter, authored=True)
+    assert [c.get("dispatch") for c in info["instructions"]] == ["normalize", "normalize"]
     assert len(info["dispatch_search"]["selected"]) == 1
     assert len(adapter.chains) == 1
+    out = tmp_path / "application"
+    app.publish_application(MixedProgram(adapter, info, "test"), design, out, clock=1, binaries=bin_dir(),
+                            runtime=app.data_root() / "runtime")
+    placed = json.loads((out / "deployment.json").read_text())
+    end = placed["window"]["address"] + placed["window_required_bytes"] + placed["window_image_reserve_bytes"]
+    memory, identity, declaration = app.deployment_ddr({})
+    alignment = placed["provider"]["allocation_alignment"]
+    tight = replace(memory, capacity_bytes=(end - memory.base - 1) // alignment * alignment)
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "deployment_ddr", lambda _: (tight, identity, declaration))
+        assert _describe(adapter, authored=True) == _describe(adapter)
+        assert not adapter.chains
+        patch.setitem(adapter.slots, "w", adapter.slots["x"])
+        with pytest.raises(ValueError, match="chain differs"):
+            _describe(adapter, authored=True)
+
+    def refuse(self, image, ports):
+        raise ValueError("refused row chain")
+
+    monkeypatch.setattr(ImageSelection, "_check_frame", refuse)
+    adapter.image_selection = ImageSelection(design, bin_dir())
+    assert schedule(adapter, commands, {}) == (commands, {})
+    assert not adapter.chains
+    assert "refused row chain" in adapter.image_selection._refusals.values()
 
 
 def test_standalone_row_shares_body_across_groups():

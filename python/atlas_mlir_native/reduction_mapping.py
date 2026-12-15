@@ -99,7 +99,7 @@ def compile_tile(tile, design, binaries, out, *, onchip):
     return report, abi
 
 
-def row_chain(tiles, reduction, product, keep, entry):
+def row_chain(tiles, reduction, product, keep, entry, *, optional=False):
     from dataclasses import replace
     from math import prod
     from . import vpu_image
@@ -130,7 +130,10 @@ def row_chain(tiles, reduction, product, keep, entry):
             group_width=width, stream=True, keep=side)
         return image, ports, True, None, work
 
-    index, _, ports, _, _ = tiles.image(("row_chain", row, width, count, side), build)
+    key = ("row_chain", row, width, count, side)
+    if optional and not tiles.admits(key, build):
+        return None
+    index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, 1, (("x", x), ("w", weight)),
                             "bf16", finite=design.reduction_policy(mapping)["nonfinite"] == "forbid",
                             results=1 + keep, shared_weight=True)

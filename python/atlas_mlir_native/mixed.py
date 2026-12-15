@@ -99,15 +99,30 @@ def _source(source, output, *, build, manifest, design=None, views=False):
 
 def _describe(adapter, *, views=False, authored=False):
     commands, aliases = adapter.forward_affine_views() if views else (adapter.commands, {})
-    schedule = {}
-    if authored:
-        from .connected import schedule as select_schedule
+    if not authored:
+        return _assemble(adapter, commands, aliases, views)
 
-        commands, schedule = select_schedule(adapter, commands, aliases)
+    from .authored_application import DeviceWindowOverflow, qualify_chains
+    from .connected import schedule, withdraw
+
+    refused = set()
+    while True:
+        placed, metadata = schedule(adapter, commands, aliases, refused=refused)
+        description = _assemble(adapter, placed, aliases, views)
+        if adapter.chains:
+            try:
+                qualify_chains(MixedProgram(adapter, description, ""))
+            except DeviceWindowOverflow:
+                withdraw(metadata["dispatch_search"], max(adapter.chains, key=len), refused)
+                continue
+        return description | metadata
+
+
+def _assemble(adapter, commands, aliases, views):
     edges = {"aliases": aliases} if aliases else {}
     regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings), **edges)
     description = {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,
-                   "regions": regions, "returns": adapter.returns, **schedule}
+                   "regions": regions, "returns": adapter.returns}
     if views:
         # An empty map still tells load_mixed to repeat the forwarding proof.
         description["affine_views"] = aliases

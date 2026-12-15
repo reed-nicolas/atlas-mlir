@@ -2019,7 +2019,17 @@ def qualify_onchip(adapter):
                                                     onchip=True, target_memory=None), publish, replan=replan)
 
 
-def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
+def qualify_chains(mixed):
+    """Check the linked DDR footprint before saving the selected dispatches."""
+    selection = mixed.adapter.image_selection
+    with TemporaryDirectory(prefix="atlas-chain-layout-") as directory:
+        publish_application(mixed, selection.design, Path(directory) / "application", clock=1,
+                            binaries=selection.binaries, runtime=data_root() / "runtime",
+                            target_memory=selection.target_memory, window_only=True)
+
+
+def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None,
+                        window_only=False):
     selection = mixed.adapter.image_selection
     if selection is None:
         raise ValueError("application placement requires an image selection target")
@@ -2038,7 +2048,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 
         host_phases = {}
         _retry_layout(packed_tiles, lambda tiles, _: _publish_application(
-            mixed, out, clock=clock, runtime=runtime, tiles=tiles, host_phases=host_phases, host_root=host_root))
+            mixed, out, clock=clock, runtime=runtime, tiles=tiles, host_phases=host_phases, host_root=host_root,
+            window_only=window_only))
 
     packed = _packed_parameters(mixed, selection)
     try:
