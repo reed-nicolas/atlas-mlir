@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 
+from .authored_quantize import align_dma
 from .float_virtual import Builder, S
 from .vpu_image import compile_virtual
 
@@ -14,10 +15,17 @@ class Table:
     data: bytes
     digest: str
     exponent: int | None = None
+    entries: int = 0
 
     def check(self):
         if sha256(self.data).hexdigest() != self.digest:
             raise ValueError("table digest changed")
+        if self.entries:
+            if (not 1 <= self.entries <= 2048 // 5 or len(self.data) != 5 * self.entries
+                    or self.exponent is None or not -127 <= self.exponent <= 127
+                    or self.rows != 1 or not 1 <= self.width <= 131072):
+                raise ValueError("invalid transition table")
+            return
         if (not 1 <= self.rows <= 512 or self.width & (self.width - 1)
                 or not 32 <= self.width <= 2048):
             raise ValueError("unsupported table geometry")
@@ -83,12 +91,67 @@ def _scaled(b, plan, inputs, outputs):
     b.dma_store(c(status), b.restore("status"), 32)
 
 
+def _transitions(b, plan, inputs, outputs):
+    values, table = inputs
+    codes, exponent, status = outputs
+    c, op = b.constant, b.binary
+    b.save("lut", b.dma_load(c(table), align_dma(len(plan.data))))
+
+    def tile(index, errors):
+        address = op("add", c(values), op("shl", index, c(7)))
+        b.save("indices", b.dma_load(address, 128))
+
+        def lookup(lane, errors):
+            word = b.load("indices", lane, 4)
+            magnitude = op("and", word, c(0x7fffffff))
+            invalid = b.compare("ult", c(0x7f7fffff), magnitude)
+            sign = op("sub", c(0), op("shr", word, c(31)))
+            key = op("xor", word, op("or", sign, c(0x80000000)))
+            pos = c(0)
+            # The strides sum to entries - 1, so even the last probe stays in bounds.
+            power = 1 << (plan.entries.bit_length() - 1)
+            strides = [plan.entries - power] if plan.entries > power else []
+            while power > 1:
+                power //= 2
+                strides.append(power)
+            for stride in strides:
+                step = c(stride)
+                probe = op("add", pos, step)
+                below = b.compare("ult", key, b.load("lut", probe, 4))
+                pos = op("add", pos, op("and", step, op("sub", below, c(1))))
+            b.store("result", lane, b.load("lut", (pos, 4 * plan.entries), 1), 1)
+            return [op("or", errors[0], invalid)]
+
+        errors = b.loop("lookup", 32, errors, lookup)
+        address = op("add", c(codes), op("shl", index, c(5)))
+        b.dma_store(address, b.restore("result"), 32)
+        return errors
+
+    error, = b.loop("tile", align_dma(plan.width) // 32, [c(0)], tile)
+    b.store("status", 0, error, 4)
+    b.save("result", b.splat(0))
+    b.store("result", 0, c(plan.exponent), 4)
+    b.dma_store(c(exponent), b.restore("result"), 32)
+    b.dma_store(c(status), b.restore("status"), 32)
+
+
 def virtual_table(plan, base):
     plan.check()
     packed = plan.exponent is not None
     size = plan.width * plan.rows
-    reads = [32, size] if packed else [size, plan.rows * 4, 1024]
-    writes = [plan.width, 32, 32] if packed else [2 * size, 32]
+    slots = ("indices", "result", "status")
+    if plan.entries:
+        reads = [4 * align_dma(size), align_dma(len(plan.data))]
+        writes = [align_dma(size), 32, 32]
+        slots += ("lut",)
+        emit = _transitions
+    elif packed:
+        reads, writes = [32, size], [plan.width, 32, 32]
+        emit = _packed
+    else:
+        reads, writes = [size, plan.rows * 4, 1024], [2 * size, 32]
+        slots += ("lut", "scales")
+        emit = _scaled
     ports = []
     cursor = base
     for count in reads + writes:
@@ -100,21 +163,19 @@ def virtual_table(plan, base):
              f"atlas.output_dram_bytes = {sum(writes)} : i64}} {{",
              f'    %start = "atlas.virtual_start"() : () -> {S}']
     b = Builder(lines)
-    slots = ("indices", "result", "status") if packed else ("indices", "result", "status", "lut", "scales")
     for name in slots:
         b.slot(name)
     zero = b.splat(0)
     for name in slots:
         b.save(name, zero)
-    emit = _packed if packed else _scaled
     emit(b, plan, [p["address"] for p in inputs], [p["address"] for p in outputs])
     lines.extend((f"    return {b.state} : {S}", "  }", "}"))
     return "\n".join(lines) + "\n", (inputs, tuple(outputs))
 
 
 def table_phase(tiles, plan, entry, batches=1):
-    if (type(batches) is not int or batches <= 0 or (batches > 1 and plan.exponent is not None)
-            or (plan.exponent is None and batches * plan.width * plan.rows > 131072)):
+    if (type(batches) is not int or batches <= 0 or (batches > 1 and plan.exponent is not None and not plan.entries)
+            or ((plan.entries or plan.exponent is None) and batches * plan.width * plan.rows > 131072)):
         raise ValueError("invalid integer table batch count")
     selected = tiles.selection
     virtual, ports = virtual_table(plan, selected.geometry.input_base)
@@ -123,23 +184,29 @@ def table_phase(tiles, plan, entry, batches=1):
         image, _, _ = compile_virtual(virtual, selected.design, selected.geometry, selected.binaries, work)
         return image, ports, True, None, work
 
-    key = ("integer_table", plan.rows, plan.width, plan.exponent)
+    key = ("integer_table", plan.rows, plan.width, plan.exponent, plan.entries)
     index, _, (reads, writes), _, _ = tiles.image(key, build)
     packed = plan.exponent is not None
     literal = ""
     if packed:
-        literal = f"static const uint8_t {entry}_data[] = {{" + ",".join(map(str, plan.data)) + "};\n"
+        literal = f"static const uint8_t {entry}_data[{reads[-1]['bytes']}] = {{" + ",".join(map(str, plan.data)) + "};\n"
     transfers = []
     for i, port in enumerate(reads):
         count = port["bytes"]
         pointer = f"(const uint8_t *)inputs[{i}] + batch * {count}u"
+        if plan.entries and i == 0 and plan.width % 32:
+            live = 4 * plan.width
+            transfers.extend([f"    uint8_t tail[{count - live}] = {{0}};",
+                              f"    if (ctx->io.write(ctx->io.context, {port['address'] + live}u, tail, sizeof tail)) return -2;"])
+            count = live
+            pointer = f"(const uint8_t *)inputs[0] + batch * {live}u"
         if i == len(reads) - 1:
             pointer = f"{entry}_data" if packed else f"inputs[{i}]"
         transfers.append(f"    if (ctx->io.write(ctx->io.context, {port['address']}u, {pointer}, {count}u)) return -2;")
     copies = []
     for i, port in enumerate(writes[:-1]):
-        count = 4 if i else port["bytes"]
-        pointer = f"(uint8_t *)outputs[{i}] + batch * {count}u"
+        count = 4 if i else plan.width if plan.entries else port["bytes"]
+        pointer = "outputs[1]" if i else f"(uint8_t *)outputs[0] + batch * {count}u"
         copies.append(f"    if (ctx->io.read(ctx->io.context, {port['address']}u, {pointer}, {count}u)) return -2;")
     source = f"""
 {literal}int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
@@ -158,5 +225,7 @@ def table_phase(tiles, plan, entry, batches=1):
   return 0;
 }}
 """
-    traffic = plan.width * 2 + 96 if packed else plan.width * plan.rows * 3 + plan.rows * 4 + 1056
+    traffic = sum(p["bytes"] for p in (*reads, *writes))
+    if packed and not plan.entries:
+        traffic -= (plan.rows - 1) * plan.width
     return source, [index] * batches, traffic * batches

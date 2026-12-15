@@ -1,4 +1,4 @@
-"""Typed, exhaustive proofs for the two integer-table lowering recipes."""
+"""Typed, exhaustive proofs for integer-table lowering recipes."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -127,6 +127,51 @@ def _packed(adapter, ops, slots):
                       positions=_hash(positions.tobytes()), multiplier=literal, exponent=exponent)
 
 
+def _silu(adapter, ops, slots):
+    from merlin.runtime.host_math_supplier import HostMath, POLICY_PATH
+    from atlas_mlir.deployment_stages import _host_math, _QUALIFIED_POLICY
+    from .authored_application import _quantizer_contract
+    from xdsl.dialects.arith import FastMathFlagsAttr
+    from xdsl.dialects.builtin import f32
+    from .mixed_authored import _at, _site, _stage
+    from .silu_table import transitions
+
+    linear, add, empty, op, quant = ops
+    exponent, _ = _quantizer_contract(quant)
+    bias = adapter.constants.get(slots["bias"])
+    shape = quant.input.type.get_shape()
+    axes = tuple(range(len(shape)))
+    body = ("arith.constant", "arith.negf", "math.exp", "arith.addf", "arith.divf", "linalg.yield")
+    if (exponent is None or not shape or prod(shape) > 131072 or linear.bias is not None
+            or linear.result.type != quant.input.type or quant.input.type.element_type != f32
+            or bias is None or bias.shape != (shape[-1],) or bias.dtype != np.float32
+            or add not in adapter.fp32_binaries or adapter.fp32_binaries[add][0].fp32_binary != "add"
+            or adapter.fp32_binaries[add][1] != (axes, (axes[-1],))
+            or tuple(add.inputs) != (linear.result, adapter.slots[slots["bias"]])
+            or add.results[0].type != quant.input.type or not add.results[0].has_one_use()
+            or op.library_call is not None or _at(op, "prov.aten") != "aten.silu.default"
+            or _site(op) is None or quant.input is not adapter.source_results.get((_site(op), 0))
+            or not _stage(op, body, op.attributes.get("prov.original_sites"), shape, (axes,))
+            or tuple(op.operands) != (add.results[0], empty.results[0]) or op.results[0] is not quant.input
+            or _hash(POLICY_PATH.read_bytes()) != _QUALIFIED_POLICY):
+        return None
+    one, neg, exp, plus, div, end = op.body.block.ops
+    x = op.body.block.args[0]
+    if (one.result.type != f32 or one.value.value.data != 1.0
+            or any(step.fastmath != FastMathFlagsAttr("none") for step in (neg, exp, plus, div))
+            or tuple(neg.operands) != (x,) or tuple(exp.operands) != (neg.result,)
+            or tuple(plus.operands) != (one.result, exp.result)
+            or tuple(div.operands) != (x, plus.result) or tuple(end.operands) != (div.result,)):
+        return None
+    with TemporaryDirectory(prefix="table-math-") as directory:
+        supplier = HostMath(_host_math(Path(directory))["build_dir"])
+        keys, codes = transitions(bias, exponent, supplier)
+    data = keys.astype("<u4").tobytes() + codes.tobytes()
+    plan = Table(1, prod(shape), data, _hash(data), exponent, len(keys))
+    return plan, dict(source=slots["bias"], bias=_hash(bias.tobytes()), supplier=_QUALIFIED_POLICY,
+                      entries=len(keys), exponent=exponent)
+
+
 def _scaled(adapter, ops, slots):
     scales, codes, _, lookup, _, product = ops
     lut = adapter.constants.get(slots["lut"])
@@ -156,11 +201,20 @@ def _admit(adapter, prove, rows, slots):
             return None
         plan, proof = result
         batches = 1
+        elements = plan.width
         while not adapter.image_selection.allows(table_phase, plan, "proof", batches):
-            if plan.exponent is not None or plan.rows % 16:
+            if plan.entries:
+                batches += 1
+                while batches <= elements and elements % batches:
+                    batches += 1
+                if batches > elements or elements // batches < 32:
+                    return None
+                plan = replace(plan, width=elements // batches)
+            elif plan.exponent is None and plan.rows % 16 == 0:
+                batches *= 2
+                plan = replace(plan, rows=plan.rows // 2)
+            else:
                 return None
-            plan = replace(plan, rows=plan.rows // 2)
-            batches *= 2
         proof.update(digest=plan.digest, rows=plan.rows, width=plan.width, batches=batches)
         adapter.tables[rows[-1]["key"]] = plan
         return proof
@@ -200,7 +254,14 @@ def select(adapter, program):
         device_row("vpu.fp32_integral_exp2", ("powers",), "factors"),
         device_row("vpu.fp32_mul", ("decoded", "factors"), "result"),
     )
+    silu = (
+        device_row("atlas.qlinear", ("x", "x_exp", "w", "w_exp"), "wide"),
+        device_row("vpu.fp32_add", ("wide", "bias"), "sum"),
+        *unary("sum", "activated"),
+        device_row("atlas.quantize_act", ("activated",), "codes", "exponent"),
+    )
     choices = select_guarded(program, (
+        Alternative("silu_pack", silu, 2, ("sum",), partial(_admit, adapter, _silu)),
         Alternative("packed_rows", packed, 5, ("scalar",), partial(_admit, adapter, _packed)),
         Alternative("scaled_words", scaled, 2, ("codes", "powers", "lut"), partial(_admit, adapter, _scaled)),
     ))
@@ -219,11 +280,12 @@ def bind(mixed, tiles, aliases, sources):
         key = mixed.manifest["regions"][end]["operations"][-1]
         plan = adapter.tables[key]
         proof = choice["proof"]
-        if ((plan.digest, plan.rows, plan.width, plan.exponent)
+        if (plan.entries != proof.get("entries", 0) or (plan.digest, plan.rows, plan.width, plan.exponent)
                 != (proof["digest"], proof["rows"], proof["width"], proof.get("exponent"))):
             raise ValueError("table differs from selected proof")
         reads = [aliases.get(slot, slot) for slot in choice["inputs"]]
-        expected = proof["scales"] if plan.exponent is None else proof["positions"]
+        source_kind = {"silu_pack": "bias", "scaled_words": "scales", "packed_rows": "positions"}[choice["name"]]
+        expected = proof[source_kind]
         if _hash(adapter.constants[proof["source"]].tobytes()) != expected:
             raise ValueError("table source changed after selection")
         if plan.exponent is None and adapter.constants[reads[-1]].tobytes() != plan.data:

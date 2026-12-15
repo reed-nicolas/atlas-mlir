@@ -140,6 +140,14 @@ Merlin copies one i64 into a zero-padded 32-byte slot and calls the original reg
 The image checks both words before reading a row, then returns codes and exponent through private buffers.
 The selected table binds the qualified math policy, constant bytes, scalar multiplier, and static exponent.
 
+A private FP32 SiLU followed by static tensor pack can use a transition table after a widened BF16 linear readout and an FP32 feature bias add.
+The add remains on device with its original rounding.
+Atlas enumerates every finite BF16 readout with each immutable bias, computes FP32 SiLU with the qualified exponential, and rounds to BF16 only at pack.
+Admission checks every reachable code independently and binds the bias bytes, supplier, exponent, and table digest.
+The image searches ordered FP32 keys, reports nonfinite inputs through status, and returns both codes and the scalar exponent.
+If the complete image exceeds the launch budget, Atlas tries equal slices and checks the padded transfer sizes.
+An unproved table or schedule leaves the original calls in place.
+
 Two checked gathers feeding a byte decoder and integral power of two can use an exhaustive static guard.
 All decoder entries and every stored exponent must admit exact normal BF16 scaling or preserve a signed zero.
 A failed proof retains the original operations.
