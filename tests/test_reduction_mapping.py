@@ -105,6 +105,8 @@ def test_manifest_compiles_one_bound_row(tmp_path):
     abi = json.loads((out / "abi.json").read_text())
     assert abi["shape"] == [2, 24] and abi["launches"] == 1 and abi["entry"] == "f32"
     assert (out / abi["host_phase"]).is_file()
+    assert abi["inputs"][0]["dtype"] == "f32"
+    assert "0x7fffu" not in (out / abi["host_phase"]).read_text()
 
 
 def test_single_site_rows_and_policy_limits():
@@ -153,7 +155,12 @@ def test_independent_reference_requires_private_last_axis_and_policy():
     assert nodes[1]["args"] == [x, -1] and nodes[1]["chip_score_entry"]
 
 
-def test_selected_row_stream_and_observed_intermediate(tmp_path):
+def test_selected_row_stream_and_observed_intermediate():
+    for dtype, mapping in ((bf16, "rms_norm"), (f32, "softmax_rne")):
+        _check_feature_chain(dtype, mapping)
+
+
+def _check_feature_chain(dtype, mapping):
     from atlas_mlir.toolchain import bin_dir
     from atlas_mlir_native.authored_images import ImageSelection
     from atlas_mlir_native.reduction_mapping import row_chain
@@ -161,8 +168,8 @@ def test_selected_row_stream_and_observed_intermediate(tmp_path):
 
     design = deployment_design(None)
     shape = (1, 50, 720)
-    x, w = Block(arg_types=[TensorType(bf16, shape), TensorType(bf16, shape[-1:])]).args
-    norm = reduction_op(design, "rms_norm", x, source=False)
+    x, w = Block(arg_types=[TensorType(dtype, shape), TensorType(bf16, shape[-1:])]).args
+    norm = reduction_op(design, mapping, x, source=False)
     mul = tile_op(design, "feature_mul", [w, norm.results[0]])
     selection = ImageSelection(design, bin_dir())
     for keep in (False, True):
@@ -171,7 +178,9 @@ def test_selected_row_stream_and_observed_intermediate(tmp_path):
         _, _, (inputs, outputs), _, _ = list(selection.candidates.values())[index]
         assert len(outputs) == 50 * (1 + keep)
         assert sum(p.get("operand") == "w" for p in inputs) == 1
-        assert dma == 2048 * (len(inputs) + len(outputs))
+        assert inputs[0]["dtype"] == str(dtype)
+        assert inputs[50]["dtype"] == "bf16"
+        assert dma == 2048 * (len(inputs) + len(outputs)) + (50 * (736 * 4 - 2048) if dtype == f32 else 0)
 
 
 def test_captured_feature_chain(tmp_path, monkeypatch):
@@ -274,12 +283,13 @@ def test_standalone_row_shares_body_across_groups():
     index, = launches
     _, image, (inputs, outputs), _, _ = list(selection.candidates.values())[index]
     assert len(outputs) == 2048 and len(image) < 32768 * 4
-    assert dma == 2048 * (len(inputs) + len(outputs))
+    assert dma == sum(port["bytes"] for port in inputs + outputs)
+    assert inputs[0]["dtype"] == "f32" and inputs[0]["bytes"] == 64 * 4
     placed = selection.publication(design, bin_dir(), onchip=False, target_memory=None)
     assert _staged_phase(placed, match, op, "phase")[1:] == (launches, dma)
 
 
-def test_large_row_splits_only_after_failed_proof():
+def test_large_row_splits_only_after_failed_proof(instruction_cap):
     from atlas_mlir.toolchain import bin_dir
     from atlas_mlir_native.authored_application import _staged_phase
     from atlas_mlir_native.authored_images import ImageSelection
@@ -292,11 +302,14 @@ def test_large_row_splits_only_after_failed_proof():
     op = reduction_op(design, "softmax", x, source=False)
     selection = ImageSelection(design, bin_dir())
     _, launches, dma = _staged_phase(selection.candidates, (row, [op], [x], 1024, 1), op, "phase")
-    assert "instruction budget" in selection._refusals[row, 1024, 12288, "stream"]
-    assert launches == [0, 0]
+    if instruction_cap == "frozen":
+        assert "instruction budget" in selection._refusals[row, 1024, 12288, "stream", False]
+        assert launches == [0, 0]
+    else:
+        assert launches == [0]
     (_, _, (inputs, outputs), _, _), = selection.candidates.values()
-    assert len(outputs) == 6144
-    assert dma == 2 * 2048 * (len(inputs) + len(outputs))
+    assert len(outputs) * len(launches) == 12288
+    assert dma == len(launches) * 2048 * (len(inputs) + len(outputs))
 
 
 def test_mapping_bounds_and_arithmetic_gate_capture():
@@ -379,3 +392,20 @@ def test_unsafe_softmax_inputs_stay_on_host():
 
     inputs = torch.ones(2, 16), torch.zeros(2, 16, dtype=torch.bool)
     assert not _finite_softmax_sites(torch.export.export(UnknownMask(), inputs), inputs)
+
+
+def test_score_entry_has_its_own_proved_image():
+    from types import SimpleNamespace
+
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _staged_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    row = source_family("aten.softmax.int")
+    shape = (2, 64)
+    x, y = Block(arg_types=[TensorType(element, shape) for element in (f32, bf16)]).args
+    op = SimpleNamespace(results=[y])
+    for operand, mapping in ((x, "softmax_rne"), (y, "softmax")):
+        _staged_phase(selection.candidates, (row, [], [operand], 64, 1), op, "entry", mapping=mapping)
+    assert [ports[0][0]["dtype"] for _, _, ports, _, _ in selection.candidates.values()] == ["f32", "bf16"]

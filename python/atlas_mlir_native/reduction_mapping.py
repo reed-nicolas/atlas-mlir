@@ -123,14 +123,15 @@ def row_chain(tiles, reduction, product, keep, entry, *, optional=False):
     groups = -(-rows // vpu_image.LANES) if width <= vpu_image.LANES else rows
     count = groups * -(-width // vpu_image.TILE)
     side = result if keep else None
+    f32_input = design.reduction_policy(mapping)["entry"] == "f32_rne"
 
     def build(work):
         image, ports = vpu_image.compile_staged_image(
             row, count, design, selection.geometry, selection.binaries, work,
-            group_width=width, stream=True, keep=side)
+            group_width=width, stream=True, keep=side, f32_input=f32_input)
         return image, ports, True, None, work
 
-    key = ("row_chain", row, width, count, side)
+    key = ("row_chain", row, width, count, side, f32_input)
     if optional and not tiles.admits(key, build):
         return None
     index, _, ports, _, _ = tiles.image(key, build)

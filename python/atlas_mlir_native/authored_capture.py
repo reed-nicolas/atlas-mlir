@@ -303,7 +303,7 @@ def _matches_default_layer_norm(ops, literals):
 
 
 def _finite_softmax_sites(saved, inputs):
-    """Admit known finite score inputs and the checked QK scale with a finite additive mask."""
+    """Admit known finite inputs and checked QK scores with or without a finite additive mask."""
     import torch
     from torch.fx import Node
 
@@ -315,27 +315,67 @@ def _finite_softmax_sites(saved, inputs):
         return (isinstance(value, torch.Tensor) and value.dtype in (torch.float32, torch.bfloat16)
                 and not value.is_meta and bool(torch.isfinite(value.bfloat16()).all()))
 
-    def allowed(node):
-        if not isinstance(node, Node):
+    def unchanged(source, read):
+        """Follow possible aliases until a fresh result. Even _unsafe_view lacks an alias annotation."""
+        pending = [source]
+        seen = set()
+        while pending:
+            for user in pending.pop().users:
+                if user in seen or user >= read:
+                    continue
+                seen.add(user)
+                if user.target in (torch.ops.aten.add.Tensor, torch.ops.aten.where.ScalarOther):
+                    continue
+                schema = getattr(user.target, "_schema", None)
+                if user.target != operator.getitem and (schema is None or schema.is_mutable):
+                    return False
+                pending.append(user)
+        return True
+
+    def finite_mask(mask, add):
+        while mask.target in (torch.ops.aten.slice.Tensor, torch.ops.aten.unsqueeze.default):
+            mask = mask.args[0]
+        if not unchanged(mask, add):
+            return False
+        if mask.target == torch.ops.aten.where.ScalarOther:
+            if len(mask.args) != 3 or mask.kwargs:
+                return False
+            _, value, other = mask.args
+            result = mask.meta.get("val")
+            return (isinstance(value, Node) and value.target == torch.ops.aten.zeros.default
+                    and unchanged(value, mask)
+                    and isinstance(result, torch.Tensor) and result.dtype in (torch.bfloat16, torch.float32)
+                    and type(other) in (float, int) and finite(torch.tensor(other, dtype=torch.float32)))
+        return finite(values.get(mask.name))
+
+    def narrowed_scores(node):
+        cast = casts.get(node.name, {})
+        return (cast.get("family") == "f32_to_bf16" and cast["operand"] in scales
+                and unchanged(node.args[0], node))
+
+    def allowed(node, read):
+        if not isinstance(node, Node) or not unchanged(node, read):
             return False
         if casts.get(node.name, {}).get("family") == "bf16_to_f32":
-            node = node.args[0]
+            return allowed(node.args[0], node)
         if node.name in scales or finite(values.get(node.name)):
+            return True
+        if casts.get(read.name, {}).get("family") == "bf16_to_f32" and narrowed_scores(node):
             return True
         if (str(node.target) != "aten.add.Tensor" or node.kwargs or len(node.args) != 2
                 or not all(isinstance(arg, Node) for arg in node.args)):
             return False
         scores, mask = node.args
-        bias = values.get(mask.name)
-        if not finite(bias):
+        if not unchanged(scores, node):
             return False
-        if scores.name in scales:
-            return True
+        if scores.name in scales or narrowed_scores(scores):
+            return finite_mask(mask, node)
+        bias = values.get(mask.name)
         value = values.get(scores.name)
-        return finite(value) and finite(value + bias)
+        return unchanged(mask, node) and finite(bias) and finite(value) and finite(value + bias)
 
     return {node.name for node in saved.graph.nodes if node.op == "call_function"
-            and str(node.target) in SOFTMAX_TARGETS and node.args and allowed(node.args[0])}
+            and str(node.target) in SOFTMAX_TARGETS and node.args and allowed(node.args[0], node)}
 
 
 def _staged_source_sites(saved, *, finite_softmax):
