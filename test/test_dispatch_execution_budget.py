@@ -70,7 +70,7 @@ class DispatchBudgetTest(unittest.TestCase):
     def test_counted_contraction_records_and_replays_selected_budget(self):
         from atlas_mlir_native import quantized_loop, quantized_loop_c
         from test_already_quantized import source_request
-        from atlas_test_fixtures.mxu1_tiles import MXU1Tiles
+        from atlas_mlir_native.mxu1_tiles import MXU1Tiles
         from atlas_mlir_native.options import current_codegen_options
 
         source = source_request(32, 32, 64, batch=())

@@ -425,7 +425,7 @@ def prepare_c_package(region,compiled,name,*,target_source,runtime_linkage="sepa
     input_sizes = [logical] * n
     mapped_index, packing_helper = None, ""
     if input_layout is not None:
-        from merlin.compiler.lower.c.layout import render_indexed_slice_copy
+        from .float_input_layout import render_indexed_slice_copy
         physical, view = input_layout
         mapped_index = [operand.id for operand in p.operands].index(view.id)
         if (p.operands[mapped_index].type.dtype != view.type.dtype

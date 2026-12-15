@@ -1,6 +1,6 @@
 """Quantized epilogues preserve intake, source guards and five-input C ABI."""
 import ctypes
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from math import prod
@@ -21,14 +21,13 @@ from atlas_mlir_native import quantized_loop_c as native_c
 from atlas_mlir_native.quantized_loop import execution_layout
 from atlas_mlir_native.source_translation import contraction_numerics_attribute
 from merlin.compiler.semantic.model import SemanticNode, pointwise_identity_maps
-from merlin.compiler.partition.global_plan import BufferRepresentation, CycleInterval, RegionAlternative, ValueRepresentation
 from test_already_quantized import source_request
 from test_quantized_loop import packed, output_read_spans
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def case(dtype='bf16', operand=0, *, escape=False, m=3, n=35, k=65, batch=(2,)):
+def product_source(dtype='bf16', operand=0, *, escape=False, m=3, n=35, k=65, batch=(2,)):
     contraction = source_request(m, n, k, batch)
     if dtype == 'f32':
         original = contraction.nodes[-1]
@@ -47,10 +46,32 @@ def case(dtype='bf16', operand=0, *, escape=False, m=3, n=35, k=65, batch=(2,)):
         outputs=(product.id, result.id) if escape else (product.id,),
         output_storages=('external', 'external') if escape else ('external',),
         input_storages=(*contraction.input_storages, (other.id, 'external')))
-    ports = lambda keys: tuple(BufferRepresentation(key, ValueRepresentation('host_memory', 'dense', source.node(key).type.dtype))
-                               for key in dict.fromkeys(keys))
-    choices = tuple(RegionAlternative('r' + str(index), (index,), 'source', 'accelerator',
-        CycleInterval.unknown('test'), ports(node.inputs), ports((node.id,)), metadata=(('kind', kind),))
+    return source, contraction
+
+
+@dataclass(frozen=True)
+class ProductChoice:
+    id: str
+    nodes: tuple
+    inputs: tuple
+    outputs: tuple
+    metadata: tuple
+    placement: str = 'accelerator'
+    implementation: str = 'source'
+    scratch_bytes: int = 0
+    demands: tuple = ()
+    occupancy: tuple = ()
+    cycles: object = None
+
+
+def case(dtype='bf16', operand=0, **kwargs):
+    source, contraction = product_source(dtype, operand, **kwargs)
+    result, product = contraction.nodes[-1], source.nodes[-1]
+    def ports(keys):
+        return tuple(SimpleNamespace(buffer=key, dtype=source.node(key).type.dtype) for key in dict.fromkeys(keys))
+
+    choices = tuple(ProductChoice('r' + str(index), (index,), ports(node.inputs), ports((node.id,)),
+                                  metadata=(('kind', kind),))
         for index, (node, kind) in enumerate(((result, 'already_quantized'), (product, 'pointwise'))))
     return source, contraction, choices
 

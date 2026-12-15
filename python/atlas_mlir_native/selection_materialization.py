@@ -10,7 +10,6 @@ from pathlib import Path
 from dataclasses import asdict
 
 from merlin.compiler.semantic.target_binding import verify_native_publication
-from merlin.compiler.semantic.search.verification import check_selection
 
 
 def _json(value):
@@ -55,10 +54,18 @@ def replay_selection(original, canonical, capture):
     if len(records) != 1:
         raise ValueError("canonical body needs exactly one retained selection")
     kwargs, selected = records[0]
+    from .mxu1_tiles import MXU1Tiles
+
+    if type(capture.snapshot) is MXU1Tiles:
+        if kwargs != {"limits": None} or capture.replay(canonical, selected) != selected.check_fingerprint:
+            raise ValueError("canonical MXU1 tile evidence differs")
+        return selected, capture.replay(original, selected)
     profile = capture.profile
     if selected.status != "selected":
         raise ValueError("canonical body has no retained checked selection")
     def check(request):
+        from merlin.compiler.semantic.search.verification import check_selection
+
         return check_selection(
             request, profile.descriptors, selected.rules, selected.exploration, selected.candidate,
             selected.graph, selected.allocation, profile.banks, views=profile.views,
@@ -87,6 +94,8 @@ def bind_tile(original, canonical, materialized, destination, capture):
     if selected.status != "selected" or selected.check_fingerprint != manifest["native_check_fingerprint"]:
         raise ValueError("canonical native body has no retained checked selection")
     def check(request):
+        from merlin.compiler.semantic.search.verification import check_selection
+
         return check_selection(
             request, profile.descriptors, selected.rules, selected.exploration, selected.candidate,
             selected.graph, selected.allocation, profile.banks, views=profile.views,

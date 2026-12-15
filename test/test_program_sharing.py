@@ -143,9 +143,9 @@ def test_every_incoming_address_is_checked_including_unaligned_interior():
         assert 'bounded DMA address' in refused.stderr
 
 
-def execute(program, initial):
+def execute(program, initial, *, max_cycles=1000000):
     binary = b''.join(row['word_u32'].to_bytes(4,'little') for row in program['instructions'])
-    run, memory = penguin_model.run_at(binary, 0x90000000, initial, max_cycles=1000000, interlocked=True)
+    run, memory = penguin_model.run_at(binary, 0x90000000, initial, max_cycles=max_cycles, interlocked=True)
     assert run.halted and run.halt == 'ecall', (run.stop, run.halt, run.error)
     return memory
 

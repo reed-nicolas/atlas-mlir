@@ -1,14 +1,60 @@
 """Absorb a private dense read into exact-float input byte packing.
 
-Merlin owns the graph and affine-index proofs. Atlas retains the original
-arithmetic, domain checks, slice schedule and atomic output publication.
+Check the Merlin affine maps before emitting the Atlas staging callback.
 """
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 
-from merlin.compiler.lower.c.layout import render_indexed_slice_copy
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
+from math import prod
+
+from merlin.compiler.semantic.model import pointwise_identity_maps
+from merlin.compiler.analysis.programs.storage_encoding import _element_bytes
+
+from .layout_device import _flatten, _validate_gather
+
+
+def _packed_map(physical, view):
+    shape = view.type.shape
+    if (not shape or view.op not in ('gather', 'transpose') or view.attrs or view.inputs != (physical.id,)
+            or view.type != replace(physical.type, shape=shape) or len(view.index_maps) != 2
+            or view.index_maps[1] != pointwise_identity_maps(len(shape), 1)[0]):
+        raise ValueError('expected an unchanged affine float read')
+    mapping = view.index_maps[0]
+    _validate_gather(physical.type.shape, shape, mapping)
+    width = _element_bytes(view.type.dtype)
+    if max(prod(shape), prod(physical.type.shape)) * width >= 1 << 32:
+        raise ValueError('float transport exceeds the Atlas address window')
+    return _flatten(mapping, physical.type.shape, width)
+
+
+def repeated_dense_read_period(physical, view):
+    _, strides = _packed_map(physical, view)
+    for axis, stride in enumerate(strides):
+        if stride:
+            return prod(view.type.shape[axis:]) if axis else None
+    return 1
+
+
+def render_indexed_slice_copy(physical, view, name):
+    offset, strides = _packed_map(physical, view)
+    shape = view.type.shape
+    width = _element_bytes(view.type.dtype)
+    terms = [f'{offset}LL']
+    for axis, (size, stride) in enumerate(zip(shape, strides, strict=True)):
+        if size > 1 and stride:
+            divisor = prod(shape[axis+1:])
+            terms.append(f'((int64_t)((first+i)/{divisor}u%{size}u)*({stride}LL))')
+    return f"""
+static int {name}(void *out,const void *in,size_t first,size_t count) {{
+  if (first>{prod(shape)}u || count>{prod(shape)}u-first) return 1;
+  for (size_t i=0;i<count;i++) {{
+    size_t at=(size_t)({' + '.join(terms)});
+    __builtin_memcpy((uint8_t *)out+i*{width}u,(const uint8_t *)in+at,{width}u);
+  }}
+  return 0;
+}}
+"""
 
 
 @dataclass(frozen=True)
@@ -36,8 +82,12 @@ def prepare_source(source):
             or physical.attrs or physical.index_maps):
         raise ValueError('float input layout requires an external dense operand')
     # Includes the signed affine-index and host size_t overflow checks.
-    render_indexed_slice_copy(physical, view, 'check_input_layout')
-    arithmetic = extract_semantic_region(source, tuple(node.id for node in pure if node != view))
+    _packed_map(physical, view)
+    arithmetic = replace(source,
+        nodes=tuple(replace(physical, id=view.id, type=view.type) if node == physical else node
+                    for node in source.nodes if node != view),
+        input_storages=tuple((view.id if key == physical.id else key, storage)
+                             for key, storage in source.input_storages))
     plan = prepare_plan(arithmetic).plan
     operand_ids = tuple(node.id for node in plan.operands)
     if view.id not in operand_ids or physical.id in operand_ids:

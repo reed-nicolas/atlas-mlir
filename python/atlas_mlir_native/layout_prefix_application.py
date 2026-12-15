@@ -192,7 +192,7 @@ def _verify(root, source, schedule):
 
 def prepare_c_package(source, compiled, name, *, target_source, runtime_linkage="separate", io_memory_base=None):
     from merlin.compiler.lower.c.dispatch import c_source_pair
-    from merlin.compiler.schedule.launch_schedule import make_launch_schedule
+    from .c_runtime import make_launch_schedule
     from .c_runtime import RUNTIME_SHARED_FILES
     from .slice_dispatch import render_slice_dispatch
     schedule = prepare_plan(device.prepare_source(source, io_memory_base=io_memory_base))

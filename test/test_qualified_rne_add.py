@@ -1,8 +1,8 @@
 """Independent integer RNE oracle versus the selected primitive expression DAG."""
 
 from dataclasses import replace
-import json
-import os
+import ctypes as ct
+import struct
 from pathlib import Path
 import random
 import tempfile
@@ -11,7 +11,10 @@ import unittest
 from atlas_mlir_native.binding import TARGET_IDENTITY
 from atlas_mlir_native.qualified_rne_add import input_spec, prepare_plan, prepare_source
 from merlin.compiler.semantic.model import KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
-from merlin.compiler.semantic.reference import TensorValue, evaluate_graph
+from atlas_mlir_native import exact_float_device as device
+from penguin_model import run_at
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def source_request(dtype="bf16", shape=(32, 32), *, repeated=False):
@@ -55,35 +58,32 @@ def integer_rne_add(left, right):
 
 
 def evaluate_body(body, pairs):
-    """Interpret selected primitive nodes only; no composite RNE callback exists."""
-    from atlas_mlir_native.reference import (
-        evaluate_bf16_binary_rne, evaluate_bf16_binary_zero, evaluate_bf16_max,
-        evaluate_bf16_recip, evaluate_bf16_tanh,
-    )
-
-    callbacks = {
-        (op, "raw-bit-pattern"): callback for ops, callback in (
-            (("add_bf16_rne", "sub_bf16_rne"), evaluate_bf16_binary_rne),
-            (("mul_bf16_zero",), evaluate_bf16_binary_zero),
-            (("max_bf16",), evaluate_bf16_max),
-            (("recip_bf16_bounded",), evaluate_bf16_recip),
-            (("tanh_bf16",), evaluate_bf16_tanh),
-        ) for op in ops
-    }
-    expected_inputs = [node for node in body.nodes if node.effect == "input"]
-    tensor = body.nodes[-1].type
-    padded = tuple(pairs) + ((0, 0),) * (1024 - len(pairs))
-    inputs = {node.id: TensorValue(tensor, tuple(pair[i] for pair in padded))
-              for i, node in enumerate(expected_inputs)}
-    constants = {
-        binding.node_id: TensorValue(tensor, tuple(int.from_bytes(bytes.fromhex(binding.data_hex)[i:i + 2], "little")
-                                                  for i in range(0, len(binding.data_hex) // 2, 2)))
-        for binding in body.constants
-    }
-    return evaluate_graph(body, inputs, constants=constants, primitives=callbacks)[0].elements[:len(pairs)]
+    assert body == prepare_plan(prepare_source(source_request()).request).body_request()
+    plan = device.prepare_plan(source_request())
+    initial = bytearray([0xa5]) * (plan.workspace_bytes + 64)
+    for index, address in enumerate(plan.input_addresses):
+        words = [pair[index] for pair in pairs] + [0] * (1024 - len(pairs))
+        struct.pack_into("<1024H", initial, address - plan.io_memory_base, *words)
+    run, actual = run_at(RneAddTest.binary, plan.io_memory_base, initial, interlocked=True, max_cycles=100_000_000)
+    assert run.halted and run.halt == "ecall", (run.stop, run.halt, run.error)
+    offset = plan.output_address - plan.io_memory_base
+    assert actual[:offset] == initial[:offset] and actual[-64:] == initial[-64:]
+    assert actual[plan.status_address - plan.io_memory_base:plan.workspace_bytes] == bytes(32)
+    return struct.unpack_from("<1024H", actual, offset)[:len(pairs)]
 
 
 class RneAddTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.root = Path(directory.name)
+        cls.compiled = cls.root / "compiled"
+        cls.manifest = device.compile_source(None, source_request(), target_source=ROOT,
+                                             destination=cls.compiled, limits=None)
+        cls.binary = (cls.compiled / "program.bin").read_bytes()
+        cls.package = device.prepare_c_package(source_request(), cls.compiled, "packed", target_source=ROOT)
+
     def test_source_precision_is_explicit_and_domain_is_bounded(self):
         import numpy as np
 
@@ -200,50 +200,60 @@ class RneAddTest(unittest.TestCase):
         for (a, b), observed in zip(pairs, actual, strict=True):
             self.assertEqual(observed, integer_rne_add(a, b), (hex(a), hex(b), hex(observed)))
 
-    @unittest.skipUnless(os.environ.get("ATLAS_RNE_ADD_COMPILE") == "1", "select targeted native RNE add compile")
     def test_native_compilation_and_source_c_package(self):
-        from atlas_mlir_native.binding import AtlasNativeBinding
-        from atlas_mlir_native.pointwise import plan_abi, prepare_source as pointwise_source
-        from atlas_mlir_native.pointwise_c import prepare_c_package
-        from atlas_mlir_native.qualified_rne_add import RNE_ADD_POLICY
-        from merlin.compiler.semantic.search.exploration import SearchLimits
-        from test_looped_mnk import ROOT, build_snapshot
+        self.assertEqual(self.manifest["engine"], "merlin_native")
+        precision = prepare_source(source_request())
+        pure = [node for node in prepare_plan(precision.request).body_request().nodes if node.effect == "pure"]
+        virtual = (self.compiled / "atlas-virtual.mlir").read_text()
+        self.assertEqual(virtual.count('"atlas.virtual_vpu_binary"') + virtual.count('"atlas.virtual_vpu_unary"'), len(pure))
+        self.assertEqual(self.package.description["input_node_ids"], ["a", "b"])
+        self.assertEqual(precision.record()["output_conversion"], "bf16-bit-preserving")
 
-        def check(root):
-            root.mkdir(parents=True, exist_ok=True)
-            snapshot = build_snapshot(root)
-            source = source_request()
-            precision = pointwise_source(source, rne_add_policy=RNE_ADD_POLICY)
-            abi = plan_abi(precision.request)
-            compiled = root / "compiled"
-            manifest = AtlasNativeBinding.compile(
-                snapshot, precision.request, fixed_inputs=abi["fixed_inputs"],
-                fixed_outputs=tuple(abi["fixed_outputs"]), target_source=ROOT,
-                destination=compiled,
-                limits=SearchLimits(candidate_nodes=256, candidates=64, orders_per_candidate=4,
-                                    wall_timeout_s=180),
-            )
-            self.assertEqual(manifest["engine"], "merlin_native")
-            pure = [node for node in prepare_plan(precision.request).body_request().nodes if node.effect == "pure"]
-            self.assertEqual(len(manifest["selected_body_descriptor"]), len(pure))
-            record, files = prepare_c_package(source, compiled, "pointwise", target_source=ROOT,
-                                               runtime_linkage="embedded", rne_add_policy=RNE_ADD_POLICY)
-            self.assertEqual(record["input_node_ids"], ["a", "b"])
-            self.assertEqual(record["precision_plan"]["output_conversion"], "bf16-bit-preserving")
-            package = root / "package"
-            package.mkdir()
-            for name, data in files.items():
-                path = package / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-            (root / "source-c-package.json").write_text(json.dumps(record, indent=2) + "\n")
+    def test_penguin_through_generated_bf16_source_c(self):
+        from test_float_input_layout import compile_float_dispatch
 
-        selected = os.environ.get("ATLAS_RNE_ADD_ARTIFACT_ROOT")
-        if selected:
-            check(Path(selected))
-        else:
-            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
-                check(Path(directory))
+        rng = random.Random(62184)
+        codes = [0, 0x8000, *(sign | code for sign in (0, 0x8000) for code in range(0x2F80, 0x4F81))]
+        pairs = [(a, b) for a in (0, 0x8000) for b in (0, 0x8000)]
+        pairs += [(0x3F80, 0x3B80), (0x3F81, 0x3B80), (0xBF81, 0xBB80), (0x3F80, 0xBF80)]
+        pairs += [(rng.choice(codes), rng.choice(codes)) for _ in range(1024 - len(pairs))]
+        plan = device.prepare_plan(source_request())
+        inputs = [struct.pack("<1024H", *(pair[i] for pair in pairs)) for i in (0, 1)]
+        wanted = struct.pack("<1024H", *(integer_rne_add(a, b) for a, b in pairs))
+        initial = bytearray([0xa5]) * 262144
+        for base, raw in zip(plan.input_addresses, inputs, strict=True):
+            at = base - plan.io_memory_base
+            initial[at:at + len(raw)] = raw
+        expected = initial.copy()
+        expected[plan.output_address - plan.io_memory_base:plan.workspace_bytes] = wanted + bytes(32)
+        library, callback = compile_float_dispatch(self.root, self.package, len(initial))
+        calls, errors = [], []
+
+        @callback
+        def run(image, words, memory, size):
+            try:
+                self.assertEqual(ct.string_at(image, words * 4), self.binary)
+                self.assertEqual(ct.string_at(memory, size), bytes(initial))
+                result, actual = run_at(self.binary, plan.io_memory_base, initial,
+                                        interlocked=True, max_cycles=100_000_000)
+                self.assertTrue(result.halted and result.halt == "ecall", result.error)
+                self.assertEqual(actual, bytes(expected))
+                ct.memmove(memory, actual, size)
+                calls.append(result.instructions)
+            except Exception as error:
+                errors.append(error)
+
+        values = [ct.create_string_buffer(raw) for raw in inputs]
+        args = (ct.c_void_p * 2)(*(ct.addressof(buf) for buf in values))
+        guard = bytes([0xa7]) * 16
+        output = ct.create_string_buffer(guard + bytes(2048) + guard)
+        status = library.invoke(args, ct.byref(output, 16), run)
+        if errors:
+            raise errors[0]
+        self.assertEqual(status, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(output.raw[:-1], guard + wanted + guard)
+        self.assertEqual([buf.raw[:-1] for buf in values], inputs)
 
 
 if __name__ == "__main__":

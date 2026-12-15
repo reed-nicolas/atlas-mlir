@@ -2,18 +2,23 @@
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 
 from dataclasses import replace
+from math import prod
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
+import numpy as np
 
 from atlas_mlir_native.already_quantized import prepare_source
 from atlas_mlir_native.binding import DRAM_BASE, NATIVE_PIPELINES
 from atlas_mlir_native.quantized_loop import execution_layout, virtual_source
 from atlas_mlir_native.quantized_operand_reuse import activation_residency
+from atlas_mlir_native.restoration_budget import instruction_bound
 from test_already_quantized import source_request
-from test_exponent_restoration import BIN, ROOT
+from test_exponent_restoration import BIN, ROOT, compile_fixture
+from test_quantized_loop import shared, head, packed
+from quantized_efficiency_support import cycle
 
 
 class QuantizedOperandReuseTest(unittest.TestCase):
@@ -45,40 +50,38 @@ class QuantizedOperandReuseTest(unittest.TestCase):
 
     def test_default_layout_and_sizing_identity_omit_new_fields(self):
         from atlas_mlir_native.quantized_loop_sizing import _identity
-        from merlin.compiler.semantic.search.exploration import SearchLimits
         plan = prepare_source(source_request(m=1, n=65, k=257, batch=()))
         with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='ordered')):
             layout = execution_layout(plan)
         self.assertNotIn('operand_reuse_requested', layout)
         self.assertNotIn('operand_reuse', layout)
-        identity = _identity(plan, virtual_source(plan, layout), ROOT, BIN, SearchLimits(), 'ordered')
+        identity = _identity(plan, virtual_source(plan, layout), ROOT, BIN, None, 'ordered')
         self.assertNotIn('exact_float_unroll', identity['codegen'])
         self.assertNotIn('operand_reuse_requested', identity)
 
     def test_default_materialization_identity_omits_ordered_policy(self):
-        from atlas_mlir_native.application import AtlasApplicationAdapter
+        from atlas_mlir_native.application_materialization import materialization_identity
         from types import SimpleNamespace
         choice = SimpleNamespace(to_dict=lambda: dict(id='test', nodes=[], inputs=[], outputs=[],
                                                       resident_inputs=[], resident_outputs=[]))
-        adapter = AtlasApplicationAdapter.__new__(AtlasApplicationAdapter)
         source = source_request(m=1, n=64, k=32, batch=())
         with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='ordered')):
-            original = adapter.materialization_identity(source, choice)
+            original = materialization_identity(source, choice, {})
         self.assertNotIn('quantized_operand_reuse', original['compilation_identity'])
         self.assertNotIn('exact_float_unroll', original['compilation_identity'])
         self.assertNotIn('exact_binary_lane_groups', original['compilation_identity'])
         with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='ordered', exact_binary_lane_groups=True)):
-            grouped = adapter.materialization_identity(source, choice)
+            grouped = materialization_identity(source, choice, {})
         self.assertIs(grouped['compilation_identity'].pop('exact_binary_lane_groups'), True)
         self.assertEqual(grouped, original)
 
         with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='ordered')), \
                 codegen_options(replace(current_codegen_options(), exact_float_unroll=True)):
-            unrolled = adapter.materialization_identity(source, choice)
+            unrolled = materialization_identity(source, choice, {})
         self.assertIs(unrolled['compilation_identity'].pop('exact_float_unroll'), True)
         self.assertEqual(unrolled, original)
         with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='row-cache')):
-            cached = adapter.materialization_identity(source, choice)
+            cached = materialization_identity(source, choice, {})
         self.assertEqual(cached['compilation_identity']['quantized_operand_reuse'], 'row-cache')
         del cached['compilation_identity']['quantized_operand_reuse']
         self.assertEqual(cached, original)
@@ -86,21 +89,20 @@ class QuantizedOperandReuseTest(unittest.TestCase):
     def test_native_sizing_binding_and_export_use_recorded_policy(self):
         from atlas_mlir_native import quantized_loop as loop, quantized_loop_c as native_c
         from atlas_mlir_native.quantized_loop_sizing import size_counted, selected_route
-        from atlas_mlir_native.selection_materialization import SelectionCapture, bind_counted
+        from atlas_mlir_native.selection_materialization import SelectionCapture, bind_counted, replay_selection
 
-        from merlin.compiler.semantic.search.exploration import SearchLimits
-        from test_looped_mnk import build_snapshot
+        from atlas_mlir_native.mxu1_tiles import MXU1Tiles
         source = source_request(m=1, n=65, k=65, batch=())
         canonical = replace(source, source_identity='canonical-policy-test')
         plan = prepare_source(canonical)
         with tempfile.TemporaryDirectory(prefix='atlas-row-cache-policy-') as directory, \
                 codegen_options(replace(current_codegen_options(), io_memory_bytes=67108864)):
             directory = Path(directory)
-            capture = SelectionCapture(build_snapshot(directory/'native'))
+            capture = SelectionCapture(MXU1Tiles())
             with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='row-cache')):
                 sized = size_counted(plan, target_source=ROOT)
                 loop.compile_source(capture, canonical, target_source=ROOT,
-                                    destination=directory/'materialized', limits=SearchLimits())
+                                    destination=directory/'materialized', limits=None)
             with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='ordered')):
                 self.assertIsNot(size_counted(plan, target_source=ROOT, operand_reuse='row-cache'), sized)
                 recorded_layout = execution_layout(plan, operand_reuse=sized.record()['operand_reuse_requested'])
@@ -118,6 +120,15 @@ class QuantizedOperandReuseTest(unittest.TestCase):
                 self.assertTrue(files)
             self.assertEqual((directory/'bound/atlas-virtual.mlir').read_bytes(),
                              (directory/'materialized/atlas-virtual.mlir').read_bytes())
+
+            body, kwargs, selected = capture.records[0]
+            allocation = replace(selected.allocation, order=tuple(reversed(selected.allocation.order)))
+            capture.records[0] = (body, kwargs, replace(selected, allocation=allocation))
+            with self.assertRaisesRegex(ValueError, "invalid MXU1 allocation"):
+                replay_selection(body, body, capture)
+            capture.records[0] = (body, kwargs, replace(selected, check_fingerprint='0' * 64))
+            with self.assertRaisesRegex(ValueError, "tile evidence differs"):
+                replay_selection(body, body, capture)
 
     def test_capacity_single_consumer_and_expansion_refusals_keep_ordered_source(self):
         for k, n, admitted in ((1, 33, True), (2048, 64, True), (2049, 64, False), (32, 32, False)):
@@ -146,6 +157,60 @@ class QuantizedOperandReuseTest(unittest.TestCase):
         result = subprocess.run([str(BIN/'atlas-opt'), *NATIVE_PIPELINES['mandatory'], '-'],
                                 input=changed, text=True, capture_output=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_cycle_model_shared_batched_tails_scales_and_status(self):
+        self.check_cycle_sources((source_request(m=1, n=33, k=1, batch=()), shared, head,
+                                  source_request(m=33, n=65, k=257, batch=())))
+
+    def test_functional_model_k2048_n64_tiles(self):
+
+        with codegen_options(replace(current_codegen_options(), io_memory_bytes=67108864)):
+            self.check_cycle_sources((source_request(m=1, n=2048, k=2048, batch=()),), functional=True)
+
+    def check_cycle_sources(self, sources, *, functional=False):
+        rng = np.random.default_rng(4029)
+        for source in sources:
+            plan = prepare_source(source)
+            layout = execution_layout(plan)
+            variants = []
+            for policy in ('ordered', 'row-cache'):
+                with codegen_options(replace(current_codegen_options(), quantized_operand_reuse=policy)):
+                    selected_layout = execution_layout(plan)
+                    virtual = virtual_source(plan, selected_layout)
+                machine, physical = compile_fixture(virtual)
+                self.assertTrue(instruction_bound(virtual, machine, physical)['admitted'])
+                variants.append(physical)
+            end = layout['status_address'] - DRAM_BASE + layout['status_bytes']
+            memory = bytearray([0xa5]) * (end + 4096)
+            for node, address, size in zip(plan.operand_ids, layout['input_addresses'], layout['input_buffer_bytes']):
+                codes = np.array([0, 0x08, 0x28, 0x38, 0x3f, 0x77, 0x78, 0x7e, 0x88, 0xb8, 0xfe], dtype=np.uint8)
+                values = rng.choice(codes, size=source.node(node).type.shape)
+                data = packed(values).tobytes()
+                self.assertEqual(len(data), size)
+                memory[address - DRAM_BASE:address - DRAM_BASE + size] = data
+            for geometry, address in zip(layout['exponent_layouts'], layout['exponent_addresses']):
+                page = np.zeros(geometry['bytes']//4, dtype='<i4').reshape(-1, 512)
+                if geometry['mode'] == 'row':
+                    for batch in range(geometry['batches']):
+                        for row in range(geometry['rows']):
+                            page[batch*geometry['tiles'] + row//32, row%32] = (row//32 + batch) % 3 - 1
+                else:
+                    page[:, 0] = np.arange(len(page)) % 3 - 1
+                memory[address-DRAM_BASE:address-DRAM_BASE+geometry['bytes']] = page.tobytes()
+            for refused in (False, True):
+                if refused:
+                    address = layout['exponent_addresses'][0] - DRAM_BASE
+                    memory[address:address+4] = (1000).to_bytes(4, 'little')
+                original, baseline = cycle(variants[0], layout, memory, functional=functional)
+                actual, cached = cycle(variants[1], layout, memory, functional=functional)
+                self.assertEqual(actual, original)
+                at = layout['status_address'] - DRAM_BASE
+                self.assertEqual(bool(int.from_bytes(actual[at:at+4], 'little')), refused)
+                mc, nc, kc = ((value + 31)//32 for value in (plan.m, plan.n, plan.k))
+                saved = prod(plan.batch_shape) * mc * (nc - 1) * kc * min(plan.m, 32) * 32
+                self.assertEqual((baseline.load_beats - cached.load_beats) * 32, saved)
+                self.assertEqual(cached.store_beats, baseline.store_beats)
+
 
 if __name__ == '__main__':
     unittest.main()

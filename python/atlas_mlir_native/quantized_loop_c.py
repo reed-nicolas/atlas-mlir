@@ -393,7 +393,6 @@ def prepare_c_package(source, compiled, name, *, target_source, _resident_runtim
     extra_bytes = extra_index = 0
     extra_encoder = ''
     if plan.epilogue_precision is not None:
-        from merlin.compiler.lower.c.conversions import render_f32_array_c, render_bf16_codes_c
         if (len(execution['input_addresses']) != 3 or len(execution['input_buffer_bytes']) != 3
                 or execution['input_addresses'][2] != execution['status_address']+execution['status_bytes']
                 or execution['input_buffer_bytes'][2] != device_output_bytes):
@@ -401,10 +400,24 @@ def prepare_c_package(source, compiled, name, *, target_source, _resident_runtim
         extra_bytes = execution['input_buffer_bytes'][2]
         extra_index = plan.input_ids.index(plan.epilogue_other_id)
         spec = plan.epilogue_precision.operand_specs[1-plan.epilogue_contract_operand]
-        encode = render_bf16_codes_c if plan.epilogue_other_dtype == 'bf16' else render_f32_array_c
-        extra_encoder = encode(spec,batches*m*n,name+'_encode_extra')
-        # A uniform pointer type for the shared routine; the encoder keeps its own signature.
-        extra_encoder += f"static int {name}_extra(const void *source,uint8_t *output) {{ return {name}_encode_extra(source,output); }}\n"
+        width = {'bf16': 2, 'f32': 4}[plan.epilogue_other_dtype]
+        admitted = ' || '.join(f'(code>={lo}u && code<={hi}u)' if lo != hi else f'code=={lo}u'
+                              for lo, hi in spec.admitted_code_ranges)
+        extra_encoder = f"""
+static int {name}_extra(const void *source,uint8_t *output) {{
+  for(size_t i=0;i<{batches*m*n}u;i++) {{
+    uint32_t code=0;
+    __builtin_memcpy(&code,(const uint8_t *)source+i*{width}u,{width}u);
+    if ({width}u==4u) {{
+      if ((code&0x7f800000u)==0x7f800000u) return 1;
+      code=(code+0x7fffu+((code>>16)&1u))>>16;
+    }}
+    if (!({admitted})) return 1;
+    __builtin_memcpy(output+2u*i,&code,2u);
+  }}
+  return 0;
+}}
+"""
     raw,converted,count = extra_offset+extra_bytes,output_bytes,len(inputs)
     image_offset = (converted+3)//4*4
     if _resident_runtime is not None:

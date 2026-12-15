@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from hashlib import sha256
-from atlas_mlir_native.exact_float_device import prepare_plan,prepare_source_plan,chunk_elements,machine_program,OPS,MAX_LEAF_ELEMENTS,compile_source,prepare_c_package
+from atlas_mlir_native.exact_float_device import prepare_plan,prepare_source_plan,chunk_elements,OPS,MAX_LEAF_ELEMENTS,compile_source,prepare_c_package
 from atlas_mlir_native.binding import TARGET_IDENTITY
 from atlas_mlir_native.limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
 from merlin.compiler.semantic.model import TensorType,pointwise_identity_maps
@@ -100,6 +100,15 @@ class ExactFloatPortableTest(unittest.TestCase):
             for pairs in (accepted,rejected):
                 raw=[b"".join(pair[k].to_bytes(2,"little") for pair in pairs) for k in (0,1)]
                 self.assertEqual(scalar_execute(source,raw)[:2],host_reference(source,raw))
+
+    def test_bf16_widening_and_narrowing_preserve_all_non_nan_codes(self):
+        codes = np.arange(65536, dtype='<u2')
+        for limit in (0x7f7f, 0x7f80):
+            admitted = codes[(codes & 0x7fff) <= limit]
+            widened = (admitted.astype('<u4') << 16).tobytes()
+            result, status = host_reference(request('f32_to_bf16', len(admitted)), [widened])
+            self.assertEqual(status, 0)
+            self.assertEqual(result, admitted.tobytes())
 
     def test_shared_inputs(self):
         for operation in ("bf16_add","bf16_sub"):

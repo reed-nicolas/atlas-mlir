@@ -36,6 +36,7 @@ _UNARY_RULES = {"atlas.vpu_exp_bf16_tile": "exp"}
 
 @dataclass(frozen=True)
 class BF16Input:
+    canonicalize_negative_zero = False
     policy: str
     admitted_code_ranges: tuple[tuple[int, int], ...]
 
@@ -103,6 +104,9 @@ class PointwiseTiling:
     @property
     def packed_bytes(self):
         return prod(self.tile_counts) * self.tile_bytes
+
+    def input_pad(self, index):
+        return self.operand_pad_elements[index] if self.operand_pad_elements else self.pad_element
 
     def input_map(self, index):
         result = self.source.nodes[-1]

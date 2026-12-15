@@ -19,7 +19,7 @@ from atlas_mlir_native import quantized_loop
 from atlas_mlir_native.quantized_resident import pack_resident_input
 from atlas_mlir_native.resident_loop_image import ResidentLoopImage, _checked_constant_sites
 from test_vmem_window import source_request
-from atlas_test_fixtures.mxu1_tiles import MXU1Tiles
+from atlas_mlir_native.mxu1_tiles import MXU1Tiles
 from test_quantized_resident import options
 
 

@@ -16,7 +16,7 @@ from atlas_mlir_native.already_quantized import prepare_source
 from atlas_mlir_native.quantized_loop import execution_layout
 from penguin_runtime import PenguinFunctionalRuntime
 from atlas_mlir_native.options import CodegenOptions, codegen_options
-from atlas_test_fixtures.mxu1_tiles import MXU1Tiles
+from atlas_mlir_native.mxu1_tiles import MXU1Tiles
 from test_already_quantized import source_request
 
 

@@ -8,7 +8,7 @@ from xdsl.dialects.builtin import IntegerAttr, StringAttr
 from xdsl.dialects.func import FuncOp
 from xdsl.printer import Printer
 
-from merlin.compiler.frontend.linalg_mlir import make_context, parse_mlir_text
+from merlin.compiler.linalg.linalg_mlir import make_context, parse_mlir_text
 
 _MARKER = 'atlas.private_staging_slot'
 # Candidate limit: reserve at most 192 KiB of the selected 240 KiB temporary

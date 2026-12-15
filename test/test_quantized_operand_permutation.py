@@ -16,7 +16,7 @@ from merlin.compiler.semantic.model import (
     SemanticNode,
     pointwise_identity_maps,
 )
-from atlas_test_fixtures.mxu1_tiles import MXU1Tiles
+from atlas_mlir_native.mxu1_tiles import MXU1Tiles
 from penguin_model import run_at
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 from test_already_quantized import source_request

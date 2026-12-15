@@ -1,17 +1,24 @@
 """Invariant exponent pages retain guards, batch identity and exact results."""
+from collections import Counter
 from dataclasses import replace
+import json
+from math import prod
+from penguin_model import run_at
 from types import SimpleNamespace
 
 import pytest
 
 from atlas_mlir_native.options import CodegenOptions, codegen_options, current_codegen_options
 from atlas_mlir_native.already_quantized import prepare_source
+from atlas_mlir_native.binding import DRAM_BASE
 from atlas_mlir_native.exponent_page_cache import enabled
 from atlas_mlir_native.quantized_loop import execution_layout, virtual_source
+from atlas_mlir_native.restoration_budget import instruction_bound
 from atlas_mlir_native.source_translation import contraction_numerics_attribute
 
 from test_already_quantized import source_request
 from test_exponent_restoration import compile_fixture
+from test_quantized_prefix_reuse import memory_fixture
 
 
 OPTIONS = CodegenOptions(io_memory_bytes=67108864, execution_instruction_limit=128000000)
@@ -38,24 +45,23 @@ def fixture(m, n, k, batch, left, right, shared):
 
 
 def test_explicit_policy_identity_recorded_replay_and_scope_tampering(monkeypatch, select_codegen_options):
-    from atlas_mlir_native.application import AtlasApplicationAdapter
+    from atlas_mlir_native.application_materialization import materialization_identity
 
     source = fixture(35, 65, 65, (2,), 'batch', 'batch', False)
     plan = prepare_source(source)
     choice = SimpleNamespace(to_dict=lambda: dict(
         id='test', nodes=[], inputs=[], outputs=[], resident_inputs=[], resident_outputs=[]))
-    adapter = AtlasApplicationAdapter.__new__(AtlasApplicationAdapter)
     with codegen_options(replace(current_codegen_options(), io_memory_bytes=OPTIONS.io_memory_bytes, execution_instruction_limit=OPTIONS.execution_instruction_limit)):
         select_codegen_options(exponent_page_cache=False)
         old = execution_layout(plan)
         plain = virtual_source(plan, old)
-        identity = adapter.materialization_identity(source, choice)
+        identity = materialization_identity(source, choice, {})
         assert not enabled() and 'exponent_page_cache' not in old
         select_codegen_options(exponent_page_cache=True)
         cached = execution_layout(plan)
         selected = virtual_source(plan, cached)
         assert cached['exponent_page_cache_scopes'] == ['batch', 'batch']
-        changed = adapter.materialization_identity(source, choice)
+        changed = materialization_identity(source, choice, {})
         assert changed['compilation_identity'].pop('exponent_page_cache') is True
         assert changed == identity
         assert virtual_source(plan, old) == plain
@@ -68,6 +74,79 @@ def test_explicit_policy_identity_recorded_replay_and_scope_tampering(monkeypatc
                 ('exponent_page_cache_scopes', ['invocation', 'batch'])):
             with pytest.raises(ValueError):
                 virtual_source(plan, {**cached, key: value})
+
+
+@pytest.mark.parametrize('m,n,k,batch,left,right,shared,policy', [
+    (3, 35, 65, (), 'scalar', 'row', True, 'ordered'),
+    (33, 35, 65, (2, 3), 'batch', 'batch', False, 'wide-cache'),
+    (65, 35, 33, (2,), 'scalar', 'batch', False, 'wide-cache'),
+    (35, 65, 65, (2,), 'row', 'batch', False, 'wide-cache'),
+    (35, 65, 65, (2,), 'batch', 'row', False, 'wide-cache'),
+    (128, 65, 257, (), 'scalar', 'row', True, 'panel-cache'),
+    (225, 35, 3073, (), 'scalar', 'row', True, 'panel-cache'),
+    (64, 35, 257, (2,), 'scalar', 'row', True, 'panel-cache'),
+    (1, 35, 65, (2,), 'row', 'row', False, 'wide-cache'),
+])
+def test_penguin_cache_exact_memory_batch_scales_and_late_refusal(
+        tmp_path, m, n, k, batch, left, right, shared, policy):
+    with codegen_options(replace(current_codegen_options(), io_memory_bytes=OPTIONS.io_memory_bytes, execution_instruction_limit=OPTIONS.execution_instruction_limit)):
+        plan = prepare_source(fixture(m, n, k, batch, left, right, shared))
+        programs = []
+        for selected in (False, True):
+            layout = execution_layout(plan, operand_reuse=policy, exponent_page_cache=selected)
+            virtual = virtual_source(plan, layout)
+            machine, physical = compile_fixture(virtual, pipeline='optimized')
+            assert instruction_bound(virtual, machine, physical)['admitted']
+            binary = b''.join(row['word_u32'].to_bytes(4, 'little')
+                              for row in physical['instructions'])
+            assert len(binary) <= 131072
+            programs.append(binary)
+        initial = memory_fixture(plan, layout)
+        initial.extend(bytes([0xa5]) * (-len(initial) % 4096))
+        for trial in ('valid', 'fallback', 'last-invalid'):
+            memory = bytearray(initial)
+            if trial == 'fallback':
+                for geometry, address in zip(layout['exponent_layouts'], layout['exponent_addresses']):
+                    if geometry['mode'] != 'row':
+                        offset = address - DRAM_BASE + (geometry['pages'] - 1) * 2048
+                        memory[offset:offset + 4] = (-51).to_bytes(4, 'little', signed=True)
+            if trial == 'last-invalid':
+                geometry = layout['exponent_layouts'][0]
+                offset = layout['exponent_addresses'][0] - DRAM_BASE + (geometry['pages'] - 1) * 2048
+                memory[offset:offset + 4] = (1000).to_bytes(4, 'little')
+            outputs, stats, traces = [], [], []
+            for program in programs:
+                run, actual = run_at(program, DRAM_BASE, memory, interlocked=True, scratch=tmp_path)
+                assert run.halted and run.halt == 'ecall', (run.stop, run.halt, run.error)
+                stats.append(run)
+                if trial == 'valid' and k <= 65:
+                    traces.append(Counter(row['op'] for row in run.dma))
+                start = layout['output_addresses'][0] - DRAM_BASE
+                end = layout['status_address'] - DRAM_BASE + layout['status_bytes']
+                assert actual[:start] == memory[:start] and actual[end:] == memory[end:]
+                if trial == 'last-invalid':
+                    status = layout['status_address'] - DRAM_BASE
+                    assert int.from_bytes(actual[status:status + 4], 'little') == 1
+                outputs.append(actual)
+            assert outputs[0] == outputs[1]
+            if trial == 'valid' and (left != 'row' or right != 'row'):
+                assert stats[1].cycles < stats[0].cycles
+            if traces:
+                tiles = prod(batch) * ((m + 31) // 32) * ((n + 31) // 32)
+                saved_reads = sum(tiles - (1 if scope == 'invocation' else prod(batch))
+                                  for scope in layout['exponent_page_cache_scopes'] if scope != 'tile')
+                assert traces[0]['load'] - traces[1]['load'] == saved_reads
+                assert traces[0]['store'] == traces[1]['store']
+
+
+def test_generated_c_panels_preserve_atomic_epilogue_guard(tmp_path, monkeypatch, select_codegen_options):
+    from test_quantized_epilogue_narrowing import test_generated_c_and_penguin_preserve_every_output_and_guards
+
+    select_codegen_options(exponent_page_cache=True)
+    select_codegen_options(quantized_operand_reuse='panel-cache')
+    test_generated_c_and_penguin_preserve_every_output_and_guards(tmp_path, 64, 35, 257, (2,), 0)
+    execution = json.loads((tmp_path / 'compiled/execution_plan.json').read_text())
+    assert execution['exponent_page_cache_scopes'] == ['invocation', 'tile']
 
 
 @pytest.mark.parametrize('selected', ['0', '1'])

@@ -19,12 +19,16 @@ def packed_vectors(a, w):
     return tuple(packed(np.frombuffer(vector, dtype=np.uint8)[None, :]).tobytes() for vector in (a, w))
 
 
+def matrix_geometry(m, n, k):
+    mc, nc, kc = ((size + 31) // 32 for size in (m, n, k))
+    return SimpleNamespace(counts=(mc, nc, kc), tile_bytes=(1024, 1024, 2048),
+                           buffer_bytes=(mc * kc * 1024, nc * kc * 1024, mc * nc * 2048))
+
+
 def composed_source(factor, k=65):
     from atlas_mlir_native.looped_tiling import _virtual
 
-    tiles = (k + 31) // 32
-    plan = SimpleNamespace(counts=(1, 1, tiles), tile_bytes=(1024, 1024, 2048),
-                           buffer_bytes=(tiles * 1024, tiles * 1024, 2048))
+    plan = matrix_geometry(1, 1, k)
     functions = []
     for name, output in (("first", 0x90010000), ("second", 0x90010800)):
         source = _virtual(plan, (0x90000000, 0x90004000), output, k_unroll=factor)
