@@ -69,8 +69,12 @@ def test_private_concat_layout(tmp_path):
     source._place()
     assert source.commands == [concat, folded]
 
+    def check_incumbent(binding=receipt, values=inputs, decline=None):
+        incumbent = place(dict(binding, concat_repeats={}), values, decline)
+        assert place(binding, values, decline).commands == incumbent.commands
+
     for key in ("concat_layout", "repeated_permutation"):
-        assert len(place(decline=key).commands) > 2
+        check_incumbent(decline=key)
     for key in ("axis", "operands", "repeat", "permutation"):
         changed = deepcopy(receipt)
         if key == "axis":
@@ -81,9 +85,9 @@ def test_private_concat_layout(tmp_path):
             changed["repeat_reshape_sites"][repeat]["shapes"][1][2] += 1
         else:
             changed["permutation_sites"][cats[site]["operands"][1]]["axes"] = [0, 1, 2, 3]
-        assert len(place(changed).commands) > 2
+        check_incumbent(changed)
     strided = inputs[0].transpose(1, 2).contiguous().transpose(1, 2)
-    assert len(place(values=(strided, inputs[1])).commands) > 2
+    check_incumbent(values=(strided, inputs[1]))
     for name in (site, *cats[site]["operands"], "x"):
         node = next(n for n in nodes if n.name == name)
         with node.graph.inserting_after(node):
@@ -101,18 +105,20 @@ def test_concat_and_repeat_images(tmp_path):
 
     place, receipt, inputs, _ = _bind(tmp_path)
     binary = penguin_identity()["binary"]
-    expected = Join()(*inputs).contiguous().view(torch.int16).numpy().tobytes()
+    mutated = (inputs[0], inputs[1].clone())
+    mutated[1].view(torch.uint8).flatten()[0] ^= 1
+    original = Join()(*inputs).contiguous().view(torch.int16).numpy().tobytes()
+    changed = Join()(*mutated).contiguous().view(torch.int16).numpy().tobytes()
+    assert sum(x != y for x, y in zip(original, changed, strict=True)) == 3
     for enabled in (False, True):
         selection = ImageSelection(deployment_design(None), bin_dir())
         binding = receipt if enabled else dict(receipt, concat_repeats={})
         adapter = place(binding, selection=selection)
         assert len(adapter.commands) == (2 if enabled else 5)
         tiles = selection.publication(selection.design, bin_dir(), onchip=False, target_memory=None)
-        for mutate in (False, True):
+        for values, expected in ((inputs, original), (mutated, changed)):
             frame = {key: bytearray(x.view(torch.int16).numpy().tobytes())
-                     for key, x in zip(adapter.inputs, inputs, strict=True)}
-            if mutate:
-                frame["arg1"][0] ^= 1
+                     for key, x in zip(adapter.inputs, values, strict=True)}
             traffic = 0
             for command in adapter.commands:
                 op = adapter.nodes[command["key"]]
@@ -126,7 +132,7 @@ def test_concat_and_repeat_images(tmp_path):
                 traffic += count
                 frame[command["writes"][0]] = run.dram[0]
             actual = frame[adapter.returns[0]]
-            assert sum(x != y for x, y in zip(actual, expected, strict=True)) == (3 if mutate else 0)
+            assert actual == expected
             assert traffic == (871680 if enabled else 1452800)
 
 
