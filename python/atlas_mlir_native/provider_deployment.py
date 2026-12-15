@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 from merlin.compiler.semantic.target_binding import NativeCompilationError
+from .limits import host_poll_budget, require_frozen_instruction_limit
 from .soc import HOST_STACK_BYTES, SOC, carrier_clock
 
 
@@ -46,7 +47,29 @@ def _check_dma_ring(programs, refuse):
                "unqualified_target")
 
 
+def _max_polls(root, program_paths, entry_words):
+    """Polls for the largest checked bound of any placed image, plus the resident entry words once."""
+    bounds = []
+    for relative in {path for paths in program_paths for path in paths}:
+        proofs = sorted((root / relative).glob("*instruction-bound.json"))
+        if not proofs:
+            raise NativeCompilationError("unsupported_semantics", "deployment: placed image lacks an instruction bound proof")
+        for proof_path in proofs:
+            proof = json.loads(proof_path.read_bytes())
+            bound, cap = proof.get("instruction_bound"), proof.get("max_instructions")
+            if proof.get("admitted") is not True or type(bound) is not int or type(cap) is not int or not 0 < bound <= cap:
+                raise NativeCompilationError("unsupported_semantics", "deployment: placed image instruction bound is not admitted")
+            bounds.append(bound)
+    if not bounds:
+        raise NativeCompilationError("unsupported_semantics", "deployment: no proved launch images")
+    try:
+        return host_poll_budget(max(bounds) + entry_words)
+    except ValueError as error:
+        raise NativeCompilationError("resource_limit", "deployment: " + str(error)) from None
+
+
 def deployment_requirements(regions, native_root, *, soc=None):
+    require_frozen_instruction_limit("provider placement")
     from .binding import validate_io_window
     from .c_runtime import IMAGE_SECTION
     from .imem_residency import call_programs, choose, relocatable
@@ -413,7 +436,7 @@ def deployment_requirements(regions, native_root, *, soc=None):
                 host_map=dict(imem_address=imem.base, imem_bytes=imem.capacity_bytes,
                               csr_address=soc.resource("atlas.csr").address),
                 imem_address_convention="host_map.imem_address + image.imem_offset_bytes",
-                max_polls=10000000,
+                max_polls=_max_polls(root, program_paths, 2 if residency else 0),
                 transport_timeout_seconds=60, transport_clock_hz_bound=1_000_000_000,
                 runtime=dict(host_type="atlas_host", io_type="atlas_tile_memory_io",
                              start="atlas_host_start", wait="atlas_host_wait",

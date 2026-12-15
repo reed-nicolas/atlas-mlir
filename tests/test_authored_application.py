@@ -163,14 +163,21 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
     from types import SimpleNamespace
 
     from atlas_mlir_native import authored_application
+    from atlas_mlir_native.authored_images import ImageSelection, ImageTiles
 
-    selection = SimpleNamespace(exclude_largest=lambda tiles: False)
-    selection.publication = lambda *args, **kwargs: SimpleNamespace(packed_weights=set(), selection=selection)
+    selection = SimpleNamespace(onchip=False)
+    selection.publication = lambda *args, **kwargs: ImageTiles(selection, building=False)
+    selection.exclude_largest = lambda tiles: ImageSelection.exclude_largest(selection, tiles)
     mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
     attempts = []
 
     def publish(mixed, out, *, clock, runtime, tiles, host_root=None, host_phases=None):
         attempts.append((tiles.packed_weights, host_root))
+        stream = ("cast", "bf16_to_f32", 51200)
+        if stream not in tiles.layout_refusals:
+            tiles[stream] = (0, b"image", ([], [{"address": 0, "bytes": 32}]), True, None)
+            tiles.layout_streams.add(stream)
+            raise authored_application.DeviceWindowOverflow("cast exceeds the window")
         if tiles.packed_weights:
             raise authored_application.DeviceWindowOverflow("packed weights exceed the window")
 
@@ -179,7 +186,11 @@ def test_packed_parameter_overflow_keeps_dense_publication(monkeypatch, tmp_path
     authored_application.publish_application(mixed, None, tmp_path / "application", clock=1,
                                              binaries=None, runtime=None)
     assert attempts[0] == ({"weight"}, None)
-    assert attempts[1][0] == set() and attempts[1][1] is not None
+    assert attempts[1] == ({"weight"}, None)
+    assert attempts[2][0] == set() and attempts[2][1] is not None
+    assert attempts[3] == attempts[2]
+    assert len(attempts) == 4
+
 
 @pytest.mark.parametrize("available, expected", [(482_896, 4), (339_264, 2), (339_200, "overflow")])
 def test_ddr_layout_overflow_retries_smaller_row_batches(monkeypatch, tmp_path, available, expected):
@@ -618,6 +629,8 @@ int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write w
 
     resident_tiles = ImageTiles(selection, building=False)
     resident_by_use = {(5, 3): resident_tiles.resident(admitted[5][3][0])[0]}
+    assert resident_tiles.bounds == {key: selection.bounds[key] for key in resident_tiles}
+    assert resident_tiles.bounds[(*admitted[5][3][0], "resident")] > 2
     resident = library("resident", resident_tiles, _linear(geometry, shape, linear, None, True, "phase",
         batched=(count, resident_by_use), packed=True))
 
@@ -1500,7 +1513,7 @@ def test_ddr_publication_downshifts_column_pv_and_vpu_streams_largest_first(tmp_
 
 
 @pytest.mark.parametrize("onchip, cap, refused, expected", [
-    (True, 20, (), None), (False, 20, (), 20), (False, 4, (), None), (False, 40, (32,), 16), (False, 40, (9,), None)])
+    (True, 20, (), None), (False, 20, (), 20), (False, 4, (), None), (False, 40, (32,), 14), (False, 40, (9,), None)])
 def test_ddr_vpu_count_proves_candidates_and_keeps_window_on_refusal(onchip, cap, refused, expected):
     from types import SimpleNamespace
     from atlas_mlir_native.authored_application import _ColumnKey, _VpuStreamKey, _ddr_vpu_count

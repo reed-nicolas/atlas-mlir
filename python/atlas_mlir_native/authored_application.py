@@ -31,6 +31,7 @@ from .authored_readout import EXPONENT_MAX, EXPONENT_MIN, check_bias, check_expo
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .families import QK_SCALE, bind_vpu_literal, family, vpu_family
 from .imem_residency import choose
+from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit, host_poll_budget
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
 from .mixed import MixedProgram, _describe, digest
 from .mixed_authored import _literals, vpu_match, vpu_operand_maps
@@ -506,10 +507,15 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     imem_policy = _imem_policy(selection.design, image_rows, images, sequences, imem.capacity_bytes // 4)
     if imem_policy:
         provider["imem_residency"] = imem_policy
+    bounds = [tiles.bounds.get(key) for key in tiles]
+    limit = min(DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit())
+    if any(type(bound) is not int or not 0 < bound <= limit for bound in bounds):
+        raise ValueError("placed image lacks a valid launch bound")
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
                       host_linker_abi="symbolic_reservations_v1", host_allocation=host, host_map=host_map,
                       inputs=inputs, outputs=outputs, hash_ranges=outputs, allocations=allocations,
-                      provider=provider, window=window, parameters=parameters, max_polls=10_000_000,
+                      provider=provider, window=window, parameters=parameters,
+                      max_polls=host_poll_budget(max(bounds)),
                       calls=calls,
                       window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
     if target_memory is not None:
@@ -525,7 +531,7 @@ def _tile_source(geometry, images, ports, vpu, residency, keys):
     contractions = [key[:-1] if key[-1] == "resident" else key
                     for key, standalone in zip(keys, vpu, strict=True) if not standalone]
     stream = max((key[4] * (key[5] if len(key) > 5 else 1) for key in contractions), default=1)
-    # Keep the ownership records alive when atlas_host_wait times out.
+    # Keep the ownership records alive after an idle timeout.
     packed = any(not standalone and key[-1] == "resident" for key, standalone in zip(keys, vpu, strict=True))
     owned_buffers = "\n  atlas_host_buffer weight_buffers[3];" if packed else ""
     panel = ""
@@ -615,7 +621,7 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
 {chr(10).join(calls)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(access)}u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   return ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)ctx->result, {output['bytes']}u) ? -2 : 0;
 }}
@@ -646,7 +652,7 @@ static int atlas_tiles_{index}(atlas_authored_context *ctx, const uint8_t *const
 {chr(10).join(sides)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {buffers}u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   return ctx->io.read(ctx->io.context, {outputs[0]['address']}u, (uint8_t *)ctx->result,
                       {count * outputs[0]['bytes']}u) ? -2 : 0;
@@ -700,7 +706,7 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
 {chr(10).join(calls)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, {launch_buffers}, {buffers}u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   return ctx->io.read(ctx->io.context, {first['address']}u, (uint8_t *)ctx->result, {total}u) ? -2 : 0;
 }}
@@ -744,7 +750,7 @@ static int atlas_cols_{index}(atlas_authored_context *ctx, const uint8_t *activa
 {chr(10).join(writes)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {buffers}u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   return ctx->io.read(ctx->io.context, {first['address']}u, (uint8_t *)ctx->result, {total}u) ? -2 : 0;
 }}
@@ -974,7 +980,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     }}
     int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
     if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
-    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
     if (status) return status;
     const size_t live = {count}u - base < {width * tile}u ? {count}u - base : {width * tile}u;
     if (ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)(result + base), live * 2u)) return -2;
@@ -1017,6 +1023,11 @@ def _ddr_vpu_count(tiles, needed, today, family, candidate):
         low, high = high, min(2 * high, limit)
     else:
         _search_counts(low + 1, high - 1, high - 1, admit)
+    if best:
+        launches = -(-needed // best[0])
+        even = -(-needed // launches)
+        if even < best[0]:
+            admit(even)
     return best if best and -(-needed // best[0]) < -(-needed // today) else None
 
 
@@ -1074,7 +1085,7 @@ static int atlas_cast_{index}(atlas_authored_context *ctx, const uint8_t *input,
   if (pad && ctx->io.write(ctx->io.context, {source['address']}u + input_bytes, zeros, pad)) return -2;
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 3u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   if (ctx->io.read(ctx->io.context, {status['address']}u, (uint8_t *)&status_word, sizeof status_word)) return -2;
   if (status_word) return -1;
@@ -1088,19 +1099,18 @@ def _cast_phase(tiles, row, shape, entry, *, discard=False):
     selection = tiles.selection
     geometry = selection.geometry
     request = exact_float_device.cast_request(row, prod(shape))
-    schedule = exact_float_application.prepare_plan(request, io_memory_base=geometry.input_base)
-    indices, dma = [], []
-    for body in schedule.bodies:
-        plan = exact_float_device.prepare_plan(body, io_memory_base=geometry.input_base)
-        key = "cast", row.name, plan.count
+    base = geometry.input_base
+
+    def leaf(body, window):
+        plan = exact_float_device.prepare_plan(body, io_memory_base=base, io_memory_bytes=window)
 
         def build(folder):
             from merlin.compiler.semantic.target_binding import NativeCompilationError
 
             try:
                 exact_float_device.compile_source(None, body, target_source=data_root(), destination=folder,
-                                                  limits=None, io_memory_base=geometry.input_base,
-                                                  binaries=selection.binaries)
+                                                  limits=None, io_memory_base=base, binaries=selection.binaries,
+                                                  io_memory_bytes=window)
             except NativeCompilationError as error:
                 raise ValueError(str(error)) from error
             ports = ([dict(address=plan.input_addresses[0], bytes=plan.input_bytes)],
@@ -1110,6 +1120,24 @@ def _cast_phase(tiles, row, shape, entry, *, discard=False):
                 (folder / f"{stage}.mlir").write_bytes((folder / f"atlas-{stage}.mlir").read_bytes())
             return (folder / "program.bin").read_bytes(), ports, True, None, folder
 
+        return plan, ("cast", row.name, plan.count), build
+
+    schedule = exact_float_application.prepare_plan(request, io_memory_base=base)
+    window = None
+    if not selection.onchip and len(schedule.launches) > 1:
+        frame = selection.memory.end - base
+        floor = schedule.plan.descriptor()["io_memory_bytes"]
+        while frame > floor:
+            stream = exact_float_application.prepare_plan(request, io_memory_base=base, io_memory_bytes=frame)
+            if len(stream.launches) >= len(schedule.launches):
+                break
+            if all(tiles.admits(*leaf(body, frame)[1:], layout_optional=True) for body in stream.bodies):
+                schedule, window = stream, frame
+                break
+            frame //= 2
+    indices, dma = [], []
+    for body in schedule.bodies:
+        plan, key, build = leaf(body, window)
         index, _, _, _, _ = tiles.image(key, build)
         indices.append(index)
         dma.append((plan.input_bytes * (1 + plan.requires_preflight), plan.output_bytes + 32))
@@ -1180,8 +1208,6 @@ def _layout_parts(segments):
     segment, = segments
     groups = segment["counts"][0]
     if segment["mode"] == "word_gather":
-        from .limits import functional_instruction_limit
-
         # Two scalar accesses per gathered halfword, two per copied 32-bit
         # word and 32 DMA operations make up the minimum work of each tile.
         minimum = prod(segment["counts"]) * (2 * 256 + 2 * 128 + 32)
@@ -1207,7 +1233,7 @@ def _word_gather_phase(tiles, match, op, entry, segment, parts):
         calls.append(f"""
   status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 2u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   if (ctx->io.read(ctx->io.context, {output['address']}u,
                    (uint8_t *)outputs[0] + {part * output['bytes']}u, {output['bytes']}u)) return -2;""")
@@ -1262,7 +1288,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   for (size_t part = 0; part < {parts}u; ++part) {{
 {upload}
     status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 1}u);
-    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
     if (status) return status;
     if (ctx->io.read(ctx->io.context, {dst}u, (uint8_t *)outputs[0] + part * {size}u, {size}u)) return -2;
   }}
@@ -1289,21 +1315,39 @@ def _fp32_phase(tiles, match, op, entry, *,
     if rotary and lanes % 64:
         raise ValueError("FP32 rotary tile must hold a whole number of full rows")
     needed = -(-count // lanes)
-    # Bounded scalar loops leave headroom under the instruction limit.
     # Each physical slice has two input spans, a result span and a status word.
-    max_tiles = min(1 if row.fp32_binary == "mul" else 4,
-                    geometry.input_slots // len(widths), geometry.output_slots - 1)
-    if max_tiles <= 0:
+    window = min(needed, geometry.input_slots // len(widths), geometry.output_slots - 1)
+    if window <= 0:
         raise ValueError("FP32 row cannot fit the selected DMA windows")
-    launches = -(-needed // max_tiles)
-    width = -(-needed // launches)
-    key = row.name, width, widths, output_width
 
-    def build(work):
-        image, ports = fp32_image.lower_image(row, geometry, width, widths, selection.design,
-                                             selection.binaries, work, narrow=narrow)
-        return image, ports, True, None, work
+    def candidate(size):
+        def build(work):
+            image, ports = fp32_image.lower_image(row, geometry, size, widths, selection.design,
+                                                 selection.binaries, work, narrow=narrow)
+            return image, ports, True, None, work
+        return (row.name, size, widths, output_width), build
 
+    def proves(size):
+        try:
+            selection._prove(*candidate(size))
+        except (ValueError, subprocess.CalledProcessError):
+            return False
+        return True
+
+    width = window if proves(window) else _search_counts(1, window - 1, window - 1, proves)
+    if width < 1:
+        raise ValueError("FP32 tile exceeds the instruction budget")
+    launches = -(-needed // width)
+    even = -(-needed // launches)
+    if even < width and proves(even):
+        width = even
+    family = ("fp32-stream", row.name, widths, output_width)
+    plan = _ddr_vpu_count(tiles, needed, width, family,
+                          lambda size: (_VpuStreamKey(family, size), candidate(size)[1]))
+    key, build = candidate(width)
+    if plan is not None:
+        width, key, build = plan
+        launches = -(-needed // width)
     index, _, (inputs, outputs), _, _ = tiles.image(key, build)
     capacity = width * lanes
     pointers, copies = [], []
@@ -1365,7 +1409,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 {chr(10).join(copies)}
     int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
     if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
-    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
     if (status) return status;
     if (ctx->io.read(ctx->io.context, {flag['address']}u, (uint8_t *)&flag, sizeof flag)) return -2;
     if (flag) return -3;
@@ -1435,7 +1479,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     }}
     int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
     if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
-    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
     if (status) return status;
     for (size_t slot = 0; slot < {results}u; ++slot) {{
       uint{16 if output_dtype == "bf16" else 32}_t *result = outputs[slot];
@@ -1603,6 +1647,7 @@ def _driver(deployment, workspace, sources):
 #define MERLIN_DEPLOYMENT_CSR_BASE UINT64_C({host_map['csr_address']})
 #define MERLIN_DEPLOYMENT_IMEM_BYTES {host_map['imem_bytes']}u
 #define MERLIN_DEPLOYMENT_MAX_POLLS {deployment['max_polls']}u
+_Static_assert(MERLIN_DEPLOYMENT_MAX_POLLS <= SIZE_MAX, "host poll budget exceeds size_t");
 int merlin_deployment_bind(atlas_host *, atlas_tile_memory_io, size_t);
 int merlin_deployment_run(void);
 typedef struct {{ uintptr_t address; size_t bytes; const char *name; const char *role; }} atlas_authored_hash_range;
@@ -1624,7 +1669,7 @@ const atlas_authored_hash_range merlin_deployment_hash_ranges[] = {{
 }};
 const size_t merlin_deployment_hash_count = {len(outputs)}u;
 int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t polls) {{
-  if (!host || !io.write || !io.read || !polls) return -1;
+  if (!host || !io.write || !io.read || polls < MERLIN_DEPLOYMENT_MAX_POLLS) return -1;
   int status = atlas_host_keep_images(host, {keep});
   if (status) return status;
   driver.host = host;

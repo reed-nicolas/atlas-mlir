@@ -266,7 +266,7 @@ def test_bound_packer_checks_the_selected_domain(target, tmp_path):
 typedef struct { struct { void *context; int (*read)(); int (*write)(); } io; } atlas_authored_context;
 #define atlas_host_ensure_loaded(...) 1
 #define atlas_host_start(...) 1
-#define atlas_host_wait(...) 1
+#define atlas_host_wait_for_completion(...) 1
 """ + phase + """
 int main(void) {
     uint32_t words[16] = {0};

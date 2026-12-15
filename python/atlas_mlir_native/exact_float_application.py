@@ -26,10 +26,11 @@ class FloatSchedule:
                     launches=list(self.launches),launches_per_invocation=len(self.launches),runtime_arithmetic="none",
                     publication="copy logical output only after every device status succeeds",weight_conversion="none")
 
-def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_layout=None, io_memory_base=None):
+def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_layout=None, io_memory_base=None,
+                 io_memory_bytes=None):
     if type(private_output) is not bool:
         raise ValueError('private result selection must be Boolean')
-    p=device.prepare_source_plan(source,io_memory_base=io_memory_base);bodies=[];sizes={};launches=[]
+    p=device.prepare_source_plan(source,io_memory_base=io_memory_base,io_memory_bytes=io_memory_bytes);bodies=[];sizes={};launches=[]
     if private_output:
         if p.op not in ('bf16_add', 'bf16_sub'):
             raise ValueError('private float publication currently requires an exact binary operation')
@@ -56,7 +57,7 @@ def prepare_plan(source, *, private_output=False, _chunk_elements=None, input_la
                 index_maps=() if n.effect=="input" else pointwise_identity_maps(1,len(n.inputs))) for n in source.nodes),
                 source_identity=sha256(_json(dict(source_request_digest=source.digest(),count=size))).hexdigest())
             device.prepare_plan(body,io_memory_base=io_memory_base,private_output=private_output,input_layout=input_layout,
-                                cache_input=p.repeated_input is not None);bodies.append(body)
+                                cache_input=p.repeated_input is not None,io_memory_bytes=io_memory_bytes);bodies.append(body)
         launches.append(dict(body_index=sizes[size],input_offset_bytes=start*p.width,input_bytes=size*p.width,
                              output_offset_bytes=start*p.output_width,output_bytes=size*p.output_width))
     return FloatSchedule(p,tuple(bodies),tuple(launches),chunk)

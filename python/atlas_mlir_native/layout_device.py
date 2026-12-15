@@ -304,7 +304,7 @@ def prove_plan(plan, *, target_source=None, limits=None):
     except (ValueError, KeyError, IndexError) as error:
         raise NativeCompilationError("compile_error", "layout instruction bound is unproved: " + str(error)) from error
     if not bound["admitted"]:
-        raise NativeCompilationError("resource_limit", "layout worst-case instruction bound exceeds 1000000: " + str(bound["instruction_bound"]))
+        raise NativeCompilationError("resource_limit", "layout worst-case instruction bound exceeds " + str(bound["max_instructions"]) + ": " + str(bound["instruction_bound"]))
     budget = current_codegen_options().program_size_limit_bytes
     if budget is not None and len(program["instructions"]) * 4 > budget:
         raise NativeCompilationError("resource_limit", "device layout exceeds selected program budget")
