@@ -1309,6 +1309,7 @@ extern const size_t merlin_deployment_hash_count;
         keep = f"imem_copy, {policy['copy_words']}u, image_slots, {policy['slots']}u"
     else:
         storage, keep = "", "NULL, 0, NULL, 0"
+    preference = "  host->image_free_first = 1;\n" if policy and policy.get("free_first") else ""
     return adapter, f"""
 {storage}static atlas_authored_context driver;
 const atlas_authored_hash_range merlin_deployment_hash_ranges[] = {{
@@ -1319,7 +1320,7 @@ int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t pol
   if (!host || !io.write || !io.read || !polls) return -1;
   int status = atlas_host_keep_images(host, {keep});
   if (status) return status;
-  driver.host = host;
+{preference}  driver.host = host;
   driver.io = io;
   driver.polls = polls;
   return 0;

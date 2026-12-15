@@ -105,6 +105,7 @@ atlas_host_result atlas_host_keep_images(atlas_host *host, uint32_t *copy, size_
   host->imem_copy_words = copy_words;
   host->image_slots = slots;
   host->image_slot_capacity = slot_capacity;
+  host->image_free_first = 0;
   drop_images(host);
   return ATLAS_HOST_OK;
 }
@@ -142,17 +143,17 @@ static atlas_host_result place_image(atlas_host *host, const uint32_t *words, si
     if (same_words(host->imem_copy + candidate->offset, words, count)) slot = candidate;
     else if (!oldest || candidate->last_use < oldest->last_use) oldest = candidate;
   }
+  int full = host->image_slot_count == host->image_slot_capacity ||
+             count > host->imem_copy_words - host->image_slot_end;
   if (slot) {
     ++host->image_reuses;
-  } else if (oldest) {
+  } else if (oldest && (!host->image_free_first || full)) {
     slot = oldest;
     for (size_t i = 0; i < count; ++i)
       if (host->imem_copy[slot->offset + i] != words[i]) write_word(host, slot->offset + i, words[i]);
     ++host->image_loads;
   } else {
-    if (host->image_slot_count == host->image_slot_capacity ||
-        count > host->imem_copy_words - host->image_slot_end)
-      drop_images(host);
+    if (full) drop_images(host);
     slot = &host->image_slots[host->image_slot_count++];
     *slot = (atlas_host_image_slot){host->image_slot_end, count, 0};
     host->image_slot_end += count;

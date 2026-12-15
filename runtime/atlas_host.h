@@ -100,6 +100,7 @@ typedef struct {
   int raw_completion;
   uint32_t invocation_sequence;
   /* Resident images (atlas_host_keep_images); null keeps one image at word 0. */
+  int image_free_first;
   uint32_t *imem_copy;
   size_t imem_copy_words;
   atlas_host_image_slot *image_slots;
@@ -136,9 +137,11 @@ atlas_host_result atlas_host_ensure_loaded(atlas_host *host,
  * share a host must do the same. load and ensure_loaded then reuse a resident image whose
  * words equal the request, else rewrite only the differing words of the least
  * recently used resident image of the same length, else place the image after
- * the others, starting again at word 2 when IMEM or the table is full. Raw
- * loads, invalidation, and reset drop all resident images but keep the policy
- * and its buffers. atlas_slots_init refuses a host that keeps images. */
+ * the others, starting again at word 2 when IMEM or the table is full.
+ * Setting image_free_first after binding prefers a free slot to rewriting.
+ * Each bind clears this preference. Raw loads, invalidation, and reset drop
+ * all resident images but keep the policy and its buffers. atlas_slots_init
+ * refuses a host that keeps images. */
 atlas_host_result atlas_host_keep_images(atlas_host *host, uint32_t *copy, size_t copy_words,
                                          atlas_host_image_slot *slots, size_t slot_capacity);
 /* The reset-entry word that jumps to entry_word (instruction-index PC). */

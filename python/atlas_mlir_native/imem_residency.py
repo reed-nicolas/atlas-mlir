@@ -64,7 +64,7 @@ def one_image_words(order, words, always_loaded):
     return written
 
 
-def resident_words(order, words, capacity_words):
+def resident_words(order, words, capacity_words, *, free_first=False):
     """IMEM words, peak resident images, image loads, and each start's entry word under atlas_host_keep_images."""
     copy = [None] * capacity_words
     slots, end, selected, written, loads, peak, entries = [], 2, None, 0, 0, 0, []
@@ -75,7 +75,7 @@ def resident_words(order, words, capacity_words):
         slot = next((slot for slot in same if copy[slot[0]:slot[0] + count] == image), None)
         if slot is None:
             loads += 1
-            if same:
+            if same and (not free_first or count > capacity_words - end):
                 slot = min(same, key=lambda row: row[2])
                 written += sum(old != new for old, new in zip(copy[slot[0]:slot[0] + count], image))
             else:
@@ -101,6 +101,12 @@ def choose(order, words, always_loaded, relocatable, capacity_words):
         return None
     today = one_image_words(order, words, always_loaded)
     written, slots, loads, entries = resident_words(order, words, capacity_words)
+    fresh = resident_words(order, words, capacity_words, free_first=True)
+    new_words, _, new_loads, _ = fresh
+    free_first = (new_words <= written and new_loads <= loads
+                  and (new_words < written or new_loads < loads))
+    if free_first:
+        written, slots, loads, entries = fresh
     if written >= today:
         return None
     # The checker binds every start to its compiled image and entry word: word 0 holds JAL x0 to the entry,
@@ -109,6 +115,7 @@ def choose(order, words, always_loaded, relocatable, capacity_words):
     index = {digest: i for i, digest in enumerate(images)}
     return dict(schema="atlas.imem_residency.v1", runtime="atlas_host_keep_images",
                 copy_words=capacity_words, slots=slots, launches=len(order), image_loads=loads,
+                **({"free_first": True} if free_first else {}),
                 imem_words=dict(one_image=today, resident=written),
                 images=images, starts=[[index[digest], entry] for digest, entry in zip(order, entries)])
 

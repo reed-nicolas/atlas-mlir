@@ -34,6 +34,7 @@ int main(void) {
   if (atlas_host_init(&h, (atlas_host_map){ATLAS_IMEM_BASE, ATLAS_CSR_BASE, %(capacity)du * 4u},
                       (atlas_host_mmio){read32, write32, 0}, (atlas_host_memory){1, 0, 0})) return 1;
   if (%(resident)d && atlas_host_keep_images(&h, copy, %(capacity)du, slots, %(slots)du)) return 2;
+  h.image_free_first = %(free_first)d;
   for (size_t i = 0; i < sizeof order / sizeof order[0]; ++i) {
     if (atlas_host_ensure_loaded(&h, order[i], counts[i])) return 3;
     size_t entry = 0;
@@ -44,7 +45,7 @@ int main(void) {
     for (size_t j = 0; j < counts[i]; ++j) if (imem[entry + j] != order[i][j]) return 5;
     printf("%%zu ", entry);
   }
-  printf("\n%%lu %%llu\n", writes, (unsigned long long)h.imem_words_written);
+  printf("\n%%lu %%llu %%llu\n", writes, (unsigned long long)h.imem_words_written, (unsigned long long)h.image_loads);
   return 0;
 }
 '''
@@ -68,12 +69,13 @@ def images_and_order(seed):
 
 
 class ImemResidencyTest(unittest.TestCase):
-    def run_runtime(self, words, order, capacity, resident):
+    def run_runtime(self, words, order, capacity, resident, *, free_first=False):
         compiler = shutil.which("cc")
         self.assertIsNotNone(compiler, "a C compiler is required")
         names = {key: f"image_{i}" for i, key in enumerate(words)}
+        _, slots, expected_loads, _ = resident_words(order, words, capacity, free_first=free_first)
         source = HARNESS % dict(
-            capacity=capacity, slots=max(1, resident_words(order, words, capacity)[1]), resident=int(resident),
+            capacity=capacity, slots=max(1, slots), resident=int(resident), free_first=int(free_first),
             images="\n".join(f"static const uint32_t {names[key]}[] = {{{','.join(f'{w}u' for w in image)}}};"
                              for key, image in words.items()),
             order=",".join(names[key] for key in order), counts=",".join(str(len(words[key])) for key in order))
@@ -85,8 +87,10 @@ class ImemResidencyTest(unittest.TestCase):
             result = subprocess.run([str(Path(directory, "check"))], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, "an image reached from word 0 differs from the request")
         entries, counters = result.stdout.splitlines()
-        mmio, counted = map(int, counters.split())
+        mmio, counted, loads = map(int, counters.split())
         self.assertEqual(mmio, counted)
+        if resident:
+            self.assertEqual(loads, expected_loads)
         return mmio, [int(entry) for entry in entries.split()]
 
     def test_rule_predicts_the_runtime_word_for_word(self):
@@ -96,6 +100,8 @@ class ImemResidencyTest(unittest.TestCase):
             with self.subTest(capacity=capacity):
                 predicted, _, _, entries = resident_words(order, words, capacity)
                 self.assertEqual(self.run_runtime(words, order, capacity, True), (predicted, entries))
+                fresh, _, _, starts = resident_words(order, words, capacity, free_first=True)
+                self.assertEqual(self.run_runtime(words, order, capacity, True, free_first=True), (fresh, starts))
                 self.assertEqual(self.run_runtime(words, order, capacity, False),
                                  (one_image_words(order, words, ()), [0] * len(order)))
         record = choose(order, words, (), dict.fromkeys(words, True), 48)
@@ -104,6 +110,20 @@ class ImemResidencyTest(unittest.TestCase):
         # The published schedule names each start's image and the entry word the runtime selects.
         self.assertEqual([record["images"][image] for image, _ in record["starts"]], order)
         self.assertEqual([entry for _, entry in record["starts"]], resident_words(order, words, 48)[3])
+
+    def test_equal_lengths_share_only_when_patching_is_cheaper_or_space_runs_out(self):
+        words = {"a": [NOP] * 15 + [ECALL], "b": [0x00100013] * 15 + [ECALL]}
+        order = ["a", "b"] * 2
+        for capacity, loads, writes in ((34, 2, 40), (33, 4, 63)):
+            record = choose(order, words, (), dict.fromkeys(words, True), capacity)
+            self.assertEqual(record["image_loads"], loads)
+            self.assertEqual(record["imem_words"]["resident"], writes)
+            self.assertEqual(self.run_runtime(words, order, capacity, True, free_first=record.get("free_first", False)),
+                             (writes, [entry for _, entry in record["starts"]]))
+        words["b"][1:] = words["a"][1:]
+        record = choose(order, words, (), dict.fromkeys(words, True), 34)
+        self.assertEqual(record["imem_words"]["resident"], 21)
+        self.assertFalse(record.get("free_first"))
 
     def test_rule_keeps_one_image_unless_it_writes_fewer_words(self):
         words, order = images_and_order(2)

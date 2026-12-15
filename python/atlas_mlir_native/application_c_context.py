@@ -57,6 +57,8 @@ def application_binding(name, regions, interface):
     policy = (f"  if (atlas_host_keep_images(host,ctx->imem_copy,{residency['copy_words']}u,ctx->image_slots,"
               f"{residency['slots']}u)) return -1;\n" if residency else
               "  if (atlas_host_keep_images(host,0,0,0,0)) return -1;\n" if initialization else "")
+    if residency and residency.get("free_first"):
+        policy += "  host->image_free_first = 1;\n"
     fields = "\n".join(declarations)
     scratch_fields = ("\n".join(f"  unsigned char *{key};" for key in sizes) if deployment is not None else
                       "\n".join(f"  _Alignas(64) unsigned char {key}[{size}];" for key, size in sizes.items()))

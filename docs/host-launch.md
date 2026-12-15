@@ -307,9 +307,12 @@ images in IMEM at once, each from its own offset after word 1. A start runs the
 selected image through word 0, a `JAL x0` to its offset with a NOP in the delay
 slot, so images must be position independent. `copy` holds the words the host
 wrote to IMEM; a request whose words equal a resident image writes at most the two
-jump words, and a new image of the same length as a resident one rewrites only its
-differing words in the least recently used one. In a loop over repeated layers
-those are the per-trip operand addresses. Both `atlas_host_load` and
+jump words. By default a new image of the same length rewrites only differing
+words in the least recently used one. These can be just the per-trip operand
+addresses. The provider also replays placing distinct images in free space
+before replacement. It selects this order when it reduces image loads or
+written words without increasing either. The generated binding then sets
+`image_free_first` after `atlas_host_keep_images` clears it. Both `atlas_host_load` and
 `atlas_host_ensure_loaded` follow this rule while it is enabled; raw loads,
 invalidation, and reset drop every resident image but keep the policy and its
 buffers, which must stay alive until the host is released by

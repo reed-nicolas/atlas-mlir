@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import torch
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir.torchao import activate
 from atlas_mlir_native import device_image
+from atlas_mlir_native.authored_application import _imem_policy
 from atlas_mlir_native.authored_images import ImageSelection
 from atlas_mlir_native.authored_quantize import QuantizerImage, compile_image
 from atlas_mlir_native.limits import functional_instruction_limit
@@ -65,6 +67,21 @@ def test_static_edges_match_atlas_torchao(target, quantize, tmp_path, exponent):
                                       "static", "tensor", "ref", exponent, "uint8")
     np.testing.assert_array_equal(codes, ref_codes.numpy())
     np.testing.assert_array_equal(exponents, [ref_exponent.item()])
+
+
+@pytest.mark.parametrize("width", [2049, 2081])
+def test_alternating_head_images_stay_resident(target, tmp_path, width):
+    payloads, images = [], []
+    for size in (1537, width):
+        plan = QuantizerImage(size, None, target[1].input_base, axes="last2")
+        image, _ = compile_image(plan, *target, tmp_path / str(size))
+        payloads.append(image)
+        images.append(dict(path=f"{size}/program.bin", sha256=hashlib.sha256(image).hexdigest()))
+    policy = _imem_policy(target[0], images, payloads, [[0, 1, 0, 1]], 32768)
+    assert [len(image) // 4 for image in payloads] == [535, 535]
+    assert policy["image_loads"] == 2
+    assert policy["imem_words"]["resident"] == 1078
+    assert policy["starts"] == [[0, 2], [1, 537]] * 2
 
 
 def test_large_static_quantizer_has_one_proved_launch(target, tmp_path):
