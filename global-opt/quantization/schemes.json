@@ -32,6 +32,14 @@
       "0bfdc15d912714fdcfae14247919d9e13cc8eaad8f32e4886b2a647c055ee69d": "rms_norm / staged BF16 last-axis reduction",
       "a6ad22b4ae0eb53345ac7a3cc1f9d2777a3410decf8ffab8ae72f08b3d2cfe4b": "softmax / staged BF16 last-axis reduction",
       "a2c09e1ce19f4ba978402ad02ec7d484999a7210b5359f9f6251d41b91a92dd8": "softmax_rne / staged BF16 last-axis reduction"
+    },
+    "7377896316cc529da6366b3f712f907276a6a4ee44ac892e346297000a212965": {
+      "be69f1d892006ca6c7c2a212ec8839e25c28ebfda913e054e720d859ebbcab00": "mxu0_matmul / systolic cap448 / signed power-of-two exponents / BF16 per step",
+      "0bc991fd086522ee8d369a8fb7c158c65edefa02ea7880481c145a399c3b114a": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32",
+      "3bc9202be6dfe65aafc356c95db16f78af2c6a3b4c7b7b62496c4ec7a1483512": "mxu0_matmul / raw finite FP8 / per-step BF16 RNE / K32",
+      "7efc74ace7a5afcb6b7c1481af00cb679a5934fcca4438e2604cea888483cbe7": "rms_norm / staged BF16 last-axis reduction",
+      "15b4390242f03e5a8414f5107a355cd733dfe0dabaaff907755ec73958cd5151": "softmax / staged BF16 last-axis reduction",
+      "794ee907f910623888726c47137def0ee98f8a4f9db8a60ea38e44fc7105e15f": "softmax_rne / staged BF16 last-axis reduction"
     }
   }
 }

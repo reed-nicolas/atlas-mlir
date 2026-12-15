@@ -491,3 +491,30 @@ def test_gelu_tile_requires_the_exact_standalone_arithmetic(rtl):
     engine["sha256"] = digest
     binding["instructions"].remove("VTANH")
     assert _contract(adapter, op) is None
+
+
+def test_product_join_requires_two_matching_dense_tiles():
+    from atlas_mlir_native.connected import _contract
+    from atlas_mlir_native.mixed_authored import vpu_match
+
+    class Product(torch.nn.Module):
+        def forward(self, x, y):
+            return x * y
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    adapter = SimpleNamespace(reductions={}, image_selection=SimpleNamespace(design=design))
+    design.numerics["tile_functions"]["multiply"] = "bf16_mul_rne"
+    binding = {"function": "multiply", "tile": [32, 32], "instructions": ["VMUL_BF16"]}
+    design.software["tile_operations"]["vpu_mul"] = binding
+
+    def contract(shape):
+        args = tuple(torch.ones(size, dtype=torch.bfloat16) for size in ((32, 32), shape))
+        result = convert(Product(), args, decompositions=decompositions("chip_bf16"))
+        result.module.verify()
+        op, = (op for op in result.module.walk() if vpu_match(op))
+        return _contract(adapter, op)
+
+    assert contract((32, 32)) == ("vpu_mul", None)
+    assert contract((32,)) is None
+    design.numerics["tile_functions"]["multiply"] = "bf16_last_axis_mul_rne"
+    assert contract((32, 32)) is None

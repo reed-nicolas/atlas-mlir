@@ -147,3 +147,9 @@ Other linear shapes, dynamic quantizers, on-chip placement, and forwarded views 
 ## Packed projections with GELU
 
 The Merlin example `examples/designs/atlas/experiments/gelu_chain.py` exports a separate design with a BF16 GELU between a scaled, biased MXU1 tile and a static quantizer. The ordinary design keeps its existing replay identity. On the example design, the authored binding requires the standalone tanh approximation, its full BF16 table digest, and a 32 by 32 tile. Merlin selects the adjacent chain and retains the code and exponent edges of each quantizer. Atlas runs the same VPU steps as the standalone operation and restores the row layout before the second pack. Wider intermediate tensors and other activation contracts retain the existing routes.
+
+## Product of two projections
+
+The Merlin example `examples/designs/atlas/experiments/join.py` declares two adjacent projections of the same 32 by 32 BF16 input followed by a dense BF16 product. Each projection uses its own static exponent and scaled, biased MXU1 readout. The joined image loads the input once and multiplies the readouts in the original operand order. It returns any live intermediate before the product in definition order. A broadcast multiply retains its standalone route.
+
+With this design, if a proposed image fails admission, the backend withdraws that chain at its specific sites and asks Merlin to select again. Each remaining chain still requires a single proved image. The backend checks the source bindings and exact operand order separately.

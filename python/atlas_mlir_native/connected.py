@@ -27,6 +27,7 @@ GELU = "vpu_gelu_tanh"
 PRODUCTS = {32: LINEAR, 64: "mxu1_scaled_bias_wide"}
 SHAPE = (32, 32)
 FEATURE = "feature_mul"
+MUL = "vpu_mul"
 
 
 def _contract(adapter, op):
@@ -64,6 +65,13 @@ def _contract(adapter, op):
                     and any(v.type.get_shape() == shape[-1:] for v in op.inputs)
                     and op.outputs[0].has_one_use() and op.outputs[0].owner.name == "tensor.empty"):
                 return FEATURE, None
+            design = adapter.image_selection.design
+            binding = design.software["tile_operations"].get(MUL)
+            if (shape == SHAPE and str(result.element_type) == "bf16" and len(op.inputs) == 2
+                    and all(v.type == result for v in op.inputs)
+                    and binding == {"function": "multiply", "tile": list(SHAPE), "instructions": ["VMUL_BF16"]}
+                    and design.numerics["tile_functions"]["multiply"] == "bf16_mul_rne"):
+                return MUL, None
             return None
         if (result.get_shape() == SHAPE and str(result.element_type) == "bf16"
                 and op.outputs[0].has_one_use() and op.outputs[0].owner.name == "tensor.empty"):
@@ -118,7 +126,7 @@ def schedule(adapter, commands, aliases):
             erase = [ops[m] for m in members[:-1]]
         else:
             operands = op.operands
-            if mapping in (RELU, GELU, FEATURE):
+            if mapping in (RELU, GELU, FEATURE, MUL):
                 _, chain = vpu_match(original)
                 operands = ops[chain[0]].inputs
                 erase = [ops[m.outputs[0].owner] for m in chain] + [ops[m] for m in chain[:-1]]
@@ -132,13 +140,32 @@ def schedule(adapter, commands, aliases):
     recipes = [reference_recipe(design, name) for name in dict.fromkeys(m for m, _ in contracts.values())]
     prepared = FrontendProgram.from_prepared_ir(adapter.prepared.name, ir.print_generic(module),
                                                 captured=adapter.prepared)
-    lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes,
-                             supports_region=authored_support(policy.manifest, design))
-    function = ir.entry_function(ir.parse(lowered.text, dialects=adapter.dialects))
-    dispatches = [op for op in function.body.block.ops if ir.op_name(op) == "merlin_iface.dispatch"]
-    if not dispatches:
-        return commands, {}
-    selected = prove_dispatches(adapter, contracts, dispatches)
+    supports = authored_support(policy.manifest, design)
+    refused = set()
+
+    def available(region):
+        return supports(region) and ("chain" not in region["parameters"] or tuple(region["ops"]) not in refused)
+
+    while True:
+        lowered = lower_prepared(prepared, [design], policy.plan, tile_recipe=recipes, supports_region=available)
+        function = ir.entry_function(ir.parse(lowered.text, dialects=adapter.dialects))
+        dispatches = [op for op in function.body.block.ops if ir.op_name(op) == "merlin_iface.dispatch"]
+        if not dispatches:
+            return commands, {}
+        selected, chains = prove_dispatches(adapter, contracts, dispatches)
+        for keys, dispatch in chains.items():
+            optional = bool(design.software["tile_chains"].get("joins"))
+            if phase(selection.candidates, adapter, dispatch, "proof", optional=optional) is None:
+                search = lowered.dispatch_search
+                row, = (r for r in search["alternatives"] if r["id"] in search["selected"]
+                        and tuple(r["sites"]) == keys)
+                if tuple(row["ops"]) in refused:
+                    raise ValueError("selected a refused tile chain")
+                refused.add(tuple(row["ops"]))
+                break
+        else:
+            adapter.chains = chains
+            break
     commands = [dict(cmd, dispatch=selected[cmd["key"]]) if cmd["key"] in selected else cmd for cmd in commands]
     return commands, {"dispatch_search": lowered.dispatch_search, "interface": lowered.text}
 
@@ -158,9 +185,7 @@ def prove_dispatches(adapter, contracts, dispatches):
                 raise ValueError("selected tile differs from its authenticated binding")
         chains[keys] = dispatch
         selected.update(dict.fromkeys(keys, keys[0]))
-        phase(adapter.image_selection.candidates, adapter, dispatch, "proof")
-    adapter.chains = chains
-    return selected
+    return selected, chains
 
 
 def _word(b, state, slot, index, offset=0):
@@ -271,6 +296,12 @@ def virtual_program(dispatch, base):
                 state, offset = _broadcast(b, state, f"bias{k}_{panel}", (raw, scratch), address(bias, 64))
                 outputs.append(b.combine("add", scaled, offset))
             values[op.results[0]] = outputs
+        elif mapping == MUL:
+            left, right = op.operands
+            if left == right or any(v not in values or v.owner.attributes["mapping"].data != LINEAR
+                                    for v in (left, right)):
+                raise ValueError("a product join requires two distinct scaled projections")
+            values[op.results[0]] = b.combine("mul", values[left][0], values[right][0])
         elif mapping == GELU:
             from .vpu_image import _pointwise
 
@@ -303,7 +334,7 @@ def virtual_program(dispatch, base):
     return source, (ports, outputs)
 
 
-def phase(tiles, adapter, dispatch, entry):
+def phase(tiles, adapter, dispatch, entry, *, optional=False):
     from .vpu_image import compile_virtual
 
     selection = tiles.selection
@@ -315,7 +346,7 @@ def phase(tiles, adapter, dispatch, entry):
         if ir.op_name(tile) == ROW:
             row = adapter.staged[adapter.nodes[key]][0]
             record = dict(family=row.name, source_sites=[site], reduction_interface=adapter.reductions[adapter.nodes[key]][1])
-        elif mapping == FEATURE:
+        elif mapping in (FEATURE, MUL):
             row, _ = vpu_match(adapter.nodes[key])
             record = dict(family=row.name, source_sites=[site], source_operand_maps=vpu_operand_maps(row, adapter.nodes[key]))
         else:
@@ -341,6 +372,7 @@ def phase(tiles, adapter, dispatch, entry):
                                          "VMUL_BF16", "VADD_BF16")}
         products["VFP8PACK"] = sum(row["family"] == "quantize_act" for row in records)
         products["VRELU"] = sum(row["family"] == "relu" for row in records)
+        products["VMUL_BF16"] += sum(row["family"] == "mul" for row in records)
         activations = sum(row["family"] == "gelu_tanh" for row in records)
         if activations:
             products["VTANH"] = activations
@@ -350,7 +382,10 @@ def phase(tiles, adapter, dispatch, entry):
                                       mapping=selection.mapping, products=products)
         return image, ports, True, None, work
 
-    index, _, (inputs, outputs), _, _ = tiles.image(("chain", source), build)
+    key = ("chain", source)
+    if optional and not tiles.admits(key, build):
+        return None
+    index, _, (inputs, outputs), _, _ = tiles.image(key, build)
     writes = [f"  if (ctx->io.write(ctx->io.context, {p['address']}u, inputs[{i}], {p['bytes']}u)) return -2;"
               for i, p in enumerate(inputs)]
     reads = []
