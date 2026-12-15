@@ -24,7 +24,7 @@ from .families import (
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
-from .source_ops import Atlas, QKMatmulOp
+from .source_ops import Atlas, QKMatmulOp, QLinearOp
 
 
 def _literals(op):
@@ -541,6 +541,7 @@ class AuthoredSource(TypedSource):
         self.concat_sites = receipt["atlas"].get("concat_sites", {})
         self.affine_view_sites = receipt["atlas"].get("affine_view_sites", {})
         self.repeat_reshape_sites = receipt["atlas"].get("repeat_reshape_sites", {})
+        self.concat_repeats = receipt["atlas"].get("concat_repeats", {})
         self.window_sites = receipt["atlas"].get("windows", {})
         self.layouts = {}
         self.layout_inputs = {}
@@ -827,6 +828,61 @@ class AuthoredSource(TypedSource):
         fused = row, dict(claim, repeated_permutation=dict(site=site.data, axes=axes)), (segment,)
         return fused, (original,), (*covered, singleton, flatten, permutation, permutation.outputs[0].owner)
 
+    def _dense_concat_input(self, value):
+        if value.type.element_type != bf16 or not value.has_one_use():
+            return False
+        if isinstance(value, BlockArgument):
+            slot = f"arg{value.index}"
+            if not self.fixture or slot not in self.inputs:
+                return False
+            data = self.fixture[self.inputs.index(slot)]
+            return data.is_contiguous() if hasattr(data, "is_contiguous") else data.flags.c_contiguous
+        if (view := _flat_reshape(value.owner)) is not None:
+            return isinstance(view[0].owner, QLinearOp) and view[0].has_one_use()
+        binding = self._checked_cast(value.owner, "f32_to_bf16")
+        return binding is not None and value.owner.inputs[0] is self.source_results.get((binding["operand"], 0))
+
+    def _concat_layout(self, candidate):
+        from .authored_application import _layout_phase
+        from .layout_transport import aligned_concat_segments
+
+        concat, restore = candidate.concat, candidate.restore
+        site = _site(concat)
+        repeat_site = self.concat_repeats.get(site)
+        result = self.source_results.get((repeat_site, 0))
+        if (result is None or not isinstance(result.owner, ExpandShapeOp) or _site(result.owner) != repeat_site
+                or candidate.axis != 1 or concat.dim.value.data != 2
+                or len(concat.attributes.get("prov.source_results", ())) != 1
+                or not all(self._dense_concat_input(value) for value in candidate.inputs)
+                or (original := self._concat_match(concat)) is None):
+            return None
+        axes = [0, 2, 1, 3]
+        copies = (*candidate.sources, restore)
+        if any((match := self._permutation_match(op)) is None or match[1]["permutation"] != axes
+               or len(op.attributes.get("prov.source_results", ())) != 1
+               or "prov.source_results" in op.outputs[0].owner.attributes for op in copies):
+            return None
+        op = result.owner
+        repeat = self._repeat_reshape_match(op)
+        if repeat is None or (fold := self._fold_repeat_permutation(op, repeat)) is None:
+            return None
+        layout, operands, _ = fold
+        shape = concat.result.type.get_shape()
+        if (operands != tuple(restore.results) or layout[1]["repeated_permutation"]["axes"] != axes
+                or layout[1]["repeat_input_shape"] != [*shape[:2], 1, *shape[2:]]
+                or not self.image_selection.allows(_layout_phase, layout, op, "proof", operation=op)):
+            return None
+        try:
+            segments = aligned_concat_segments(tuple(v.type.get_shape() for v in candidate.inputs),
+                                               restore.results[0].type.get_shape(), candidate.axis, 2)
+        except ValueError:
+            return None
+        claim = dict(site=site, axis=candidate.axis, repeat=repeat_site, copies=[_site(copy) for copy in copies],
+                     swap=layout[1]["repeated_permutation"]["site"])
+        match = original[0], dict(original[1], concat_layout=claim), segments
+        if self.image_selection.allows(_layout_phase, match, restore, "proof", operation=restore):
+            return match
+
     def _check_constant_bindings(self, arguments):
         by_target = {argument.target: (self.slots[key].type, self.constants[key])
                      for i, argument in enumerate(arguments) if (key := f"arg{i}") in self.constants}
@@ -880,7 +936,7 @@ class AuthoredSource(TypedSource):
         self._bind_integral_exp2(block)
         self._bind_reductions()
         self.cover_search = None
-        if not self.window_sites:
+        if not self.window_sites and not self.concat_repeats:
             return super().bind_source(block)
 
         from merlin.compiler.placement.automatic import apply_patterns
@@ -888,7 +944,17 @@ class AuthoredSource(TypedSource):
         from atlas_mlir.toolchain import data_root
 
         ops = list(block.ops)
-        regions = window_regions(ops, self.window_sites, producers, self.image_selection)
+        regions = list(window_regions(ops, self.window_sites, producers, self.image_selection))
+        joins = {}
+        if self.concat_repeats:
+            from merlin.compiler.global_opt.layout.concat import concat_layouts
+
+            indices = {op: i for i, op in enumerate(ops)}
+            for candidate in concat_layouts(block):
+                if (match := self._concat_layout(candidate)) is not None:
+                    joins[candidate.restore] = match, candidate.inputs
+                    regions.append(dict(ops=sorted(indices[m] for m in candidate.members),
+                                        mapping=match[0].source, parameters=match[1]))
         plan = json.loads((data_root() / "global-opt/plan.json").read_text())
         fusion = plan["placement"]["automatic"].get("fusion", {})
         indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion)
@@ -896,6 +962,10 @@ class AuthoredSource(TypedSource):
         for _, region, _ in placement.regions:
             op = ops[region["ops"][-1]]
             params = region["parameters"]
+            if "concat_layout" in params:
+                match, self.layout_inputs[op] = joins[op]
+                self.layouts[op] = (match, 1)
+                continue
             claim = params["window"]
             self.layouts[op] = ((source_family(region["mapping"]), {"window": claim}, ()), params["band"])
             self.layout_inputs[op] = (producers[claim["source"], 0],)

@@ -93,6 +93,25 @@ def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
             raise Refusal('published contraction has an unexpected fused producer')
 
 
+def _check_concat_layouts(calls, regions, bindings):
+    pending = dict(bindings)
+    repeats = {site: call for call in calls if call.get('family') == 'repeat_reshape'
+               for site in call['source_sites']}
+    for call, region in zip(calls, regions, strict=True):
+        expected = pending.pop(tuple(region['operations']), None)
+        if expected is None and 'concat_layout' not in call:
+            continue
+        claim = call.get('concat_layout')
+        if (expected is None or claim != expected or call.get('family') != 'concat'
+                or call.get('source_sites') != [claim['site']] or call.get('concat_axis') != 2
+                or call.get('elided_sites') != claim['copies'] or call.get('launches_per_invocation') != 1
+                or repeats.get(claim['repeat'], {}).get('repeated_permutation')
+                != dict(site=claim['swap'], axes=[0, 2, 1, 3])):
+            raise Refusal('published concat differs from its bound layout or repeat')
+    if pending:
+        raise Refusal('missing bound concat layout')
+
+
 class AuthoredStages:
     bind = staticmethod(deployment_gate.bind)
     exact = staticmethod(deployment_gate.exact)
@@ -129,6 +148,9 @@ class AuthoredStages:
         adapter = mixed.adapter
         self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
                           for key, op in adapter.nodes.items() if op in adapter.qk_scales}
+        self.concat_layouts = {(key,): adapter.layouts[op][0][1]['concat_layout']
+                               for key, op in adapter.nodes.items()
+                               if op in adapter.layouts and 'concat_layout' in adapter.layouts[op][0][1]}
         self.chains = {}
         for keys in adapter.chains:
             records = []
@@ -203,6 +225,7 @@ class AuthoredStages:
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
         _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains)
+        _check_concat_layouts(deployment['calls'], mixed['regions'], self.concat_layouts)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         calls = [member for call in deployment['calls'] for member in call.get('members', [call])]

@@ -846,6 +846,42 @@ def _repeat_reshape_sites(nodes):
     return sites
 
 
+def _concat_repeats(nodes, permutations, concats, repeats):
+    """Bind private export edges and dense original operands before importing tensor SSA."""
+    from torch.fx import Node
+
+    by_name = {node.name: node for node in nodes}
+
+    def private_input(value):
+        if value.name not in permutations:
+            return False
+        source = value.args[0]
+        if len(source.users) != 1 or not source.meta["val"].is_contiguous():
+            return False
+        return str(source.target) != "aten.view.default" or len(source.args[0].users) == 1
+
+    sites = {}
+    for site, repeat in repeats.items():
+        singleton = by_name[repeat["operand"]]
+        if (str(singleton.target) != "aten.unsqueeze.default" or singleton.kwargs
+                or len(singleton.args) != 2 or type(singleton.args[1]) is not int or singleton.args[1] != 2):
+            continue
+        swap = singleton.args[0]
+        if not isinstance(swap, Node) or swap.name not in permutations:
+            continue
+        restore = swap.args[0]
+        if restore.name not in permutations:
+            continue
+        concat = restore.args[0]
+        if concat.name not in concats:
+            continue
+        inputs = concat.args[0]
+        if (all(private_input(value) for value in inputs)
+                and all(len(value.users) == 1 for value in (*inputs, concat, restore, swap, singleton))):
+            sites[concat.name] = site
+    return sites
+
+
 def _quantizer_reference_sites(saved, archive):
     sites = quantizer_sites(archive)
     bound = {}
@@ -935,6 +971,8 @@ def capture_authored(source, output):
             source_results.update(((name, 0), (binding["operand"], 0)))
     if repeats := _repeat_reshape_sites(live_nodes):
         receipt["atlas"]["repeat_reshape_sites"] = repeats
+        if joins := _concat_repeats(live_nodes, permutations, concats, repeats):
+            receipt["atlas"]["concat_repeats"] = joins
         for name, binding in repeats.items():
             source_results.update(((name, 0), (binding["expand"], 0), (binding["operand"], 0)))
     casts = _cast_sites(saved)

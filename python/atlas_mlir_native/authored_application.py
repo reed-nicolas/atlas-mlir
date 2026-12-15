@@ -1837,6 +1837,9 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             entries.append((entry, None))
             site, = op.attributes["prov.original_sites"]
             sites = [site.data]
+            if join := match[1].get("concat_layout"):
+                sites = [join["site"]]
+                calls[index]["elided_sites"] = join["copies"]
             if window := match[1].get("window"):
                 sites = window["sites"][:1]
                 calls[index]["elided_sites"] = ([window["pad_site"]] if window["pad_site"] else []) + window["sites"][1:]
