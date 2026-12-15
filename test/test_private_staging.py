@@ -2,14 +2,12 @@
 
 from dataclasses import replace
 import io
-import os
 
 import pytest
 from xdsl.printer import Printer
 
 from atlas_mlir_native import private_staging
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
-from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
 
 BASE = 0x90000000
 
@@ -45,7 +43,13 @@ def request():
 def marked(source, ids, read, write, slots):
     module = parse_mlir_text(fragment(read,write))
     function, = module.body.block.ops
-    region = extract_semantic_region(source,ids)
+    x, a, b = source.nodes
+    if ids == ('a',):
+        region = replace(source, nodes=(x, a), outputs=('a',), output_storages=('external',))
+    else:
+        assert ids == ('b',)
+        region = replace(source, nodes=(replace(x, id='a'), b), input_storages=(('a', 'external'),),
+                         outputs=('b',), output_storages=('external',))
     private_staging.mark_fragment(function, source=source, region=region,
         slots=slots, sizes=dict.fromkeys(slots,2048), dram_base=BASE)
     stream=io.StringIO()
@@ -78,7 +82,7 @@ def test_unknown_partial_and_misaligned_accesses_refuse():
         function,=parse_mlir_text(text).body.block.ops
         with pytest.raises(ValueError):
             private_staging.mark_fragment(function,source=source,
-                region=extract_semantic_region(source,('a',)),
+                region=replace(source, nodes=source.nodes[:2], outputs=('a',)),
                 slots={'x':0,'a':1,'b':2},sizes={'x':2048,'a':2048,'b':2048},dram_base=BASE)
 
 
@@ -101,7 +105,6 @@ def test_policy_requires_an_explicit_supported_storage(monkeypatch, select_codeg
         select_codegen_options(staging_storage='automatic')
 
 
-@pytest.mark.skipif(not os.environ.get('ATLAS_OOT_BIN_DIR'),reason='select Atlas tools')
 def test_native_checks_still_reject_uninitialized_slots_and_exhausted_capacity():
     from test_virtual_ssa import run, BIN
     from atlas_mlir_native.resident_graph import compose_fragments

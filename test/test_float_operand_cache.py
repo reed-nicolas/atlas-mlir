@@ -1,8 +1,7 @@
-"""Repeated input transport is checked against source indexing and Rust execution."""
+"""Repeated input transport is checked against source indexing and Penguin execution."""
 from dataclasses import replace
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -12,7 +11,7 @@ from atlas_mlir_native import exact_float_device as device
 from atlas_mlir_native import float_input_layout as folded
 from atlas_mlir_native.private_staging import PRIVATE_STAGING_TILE_LIMIT
 from atlas_mlir_native.options import codegen_options,current_codegen_options
-from test_float_input_layout import fixture
+from test_float_input_layout import fixture,run_c_penguin_layout
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -87,7 +86,35 @@ def test_runtime_cache_footprint_rejects_changed_geometry_and_contract():
                 published_input_sizes(record, [dense[0]])
 
 
-@pytest.mark.skipif(not os.environ.get('ATLAS_OOT_BIN_DIR'),reason='select Atlas tools')
+@pytest.mark.parametrize('operation,port,shape,budget,multiple', [
+    ('bf16_add',0,(60,768),5000000,True),
+    ('bf16_sub',1,(60,768),5000000,True),
+    ('bf16_add',1,(16,2048),16000000,True),
+    ('bf16_sub',0,(16,3072),16000000,True),
+    ('bf16_add',1,(64,64),4000000,False),
+    ('bf16_add',1,(61,768),5000000,True),
+])
+def test_cached_c_dispatch_preserves_words_guards_and_rejection(
+        tmp_path,operation,port,shape,budget,multiple):
+    result=run_c_penguin_layout(tmp_path,operation,'broadcast',port,67108864,budget,True,
+                             shape=shape,multiple=multiple)
+    assert any(plan.cached_tiles for plan in result['plans'])
+
+
+def test_cache_reduces_actual_dma_loads_against_the_same_dense_program(tmp_path):
+    results=[]
+    for cache in (False,True):
+        root=tmp_path/str(cache);root.mkdir()
+        results.append(run_c_penguin_layout(root,'bf16_add','broadcast',1,67108864,5000000,True,
+                                        shape=(60,768),multiple=True,cache_input=cache))
+    before,after=results
+    assert before['schedule'].launches==after['schedule'].launches
+    for call,old,new in zip(after['schedule'].launches,before['statistics'],after['statistics'],strict=True):
+        plan=after['plans'][call['body_index']]
+        saved=plan.count//plan.tile_lanes-plan.cached_tiles if plan.cached_tiles else 0
+        assert old-new==saved
+
+
 def test_legacy_transport_replay_and_rehashed_cache_contract_refusal(tmp_path):
     with codegen_options(options()):
         group,_,_=schedule((60,768))
@@ -108,7 +135,6 @@ def test_legacy_transport_replay_and_rehashed_cache_contract_refusal(tmp_path):
                 folded.export_group(group,root,'wrong',target_source=ROOT)
 
 
-@pytest.mark.skipif(not os.environ.get('ATLAS_OOT_BIN_DIR'),reason='select Atlas tools')
 def test_largest_candidate_cache_still_has_native_frame_and_instruction_proofs(tmp_path):
     with codegen_options(options(128000000)):
         group,plan,leaves=schedule((2,PRIVATE_STAGING_TILE_LIMIT*1024))
@@ -116,7 +142,8 @@ def test_largest_candidate_cache_still_has_native_frame_and_instruction_proofs(t
         root=tmp_path/'compiled'
         folded.compile_group(group,None,target_source=ROOT,destination=root,limits=None)
         folded.export_group(group,root,'checked',target_source=ROOT)
-        for path in root.rglob('float-instruction-bound.json'):
+        for index in range(len(plan.bodies)):
+            path=root/f'float/segments/body_{index:03d}/float-instruction-bound.json'
             bound=json.loads(path.read_text())
             assert bound['admitted'] and bound['instruction_bound']<=128000000
             assert path.with_name('program.bin').stat().st_size<=131072

@@ -11,7 +11,6 @@ from unittest.mock import patch
 import numpy as np
 
 from atlas_mlir_native.already_quantized import prepare_source as prepare_dispatch
-from atlas_mlir_native.composition_adapter import AdjacentDeviceAdapter
 from atlas_mlir_native.quantized_loop import execution_layout, virtual_source
 from atlas_mlir_native.quantized_narrowing import alternatives, prepare_source
 from merlin.compiler.semantic.model import SemanticNode, pointwise_identity_maps
@@ -29,27 +28,13 @@ def case(**kwargs):
         (('numeric_semantics', 'f32-to-bf16-rne-v1'),),
         index_maps=pointwise_identity_maps(len(result.type.shape), 1))
     source = replace(contraction, nodes=(*contraction.nodes, cast), outputs=(cast.id,))
-    port = replace(choices[0].outputs[0], buffer=cast.id,
-                   representation=replace(choices[0].outputs[0].representation, dtype='bf16'))
+    port = SimpleNamespace(buffer=cast.id, dtype='bf16')
     choices = (choices[0], replace(choices[1], inputs=choices[0].outputs, outputs=(port,),
                                   metadata=(('kind', 'exact_float_device'),)))
     return source, contraction, choices
 
 
 class QuantizedNarrowingTest(unittest.TestCase):
-    def test_real_application_adapter_selects_the_cast_group(self):
-        from atlas_mlir_native.already_quantized import POLICY
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from test_application_float_arithmetic import policy
-
-        selected = {**policy(), 'already_quantized': POLICY}
-        base = AtlasApplicationAdapter(selected, original_source_sha256=selected['source_sha256'])
-        source, _, _ = case()
-        self.assertEqual([dict(row.metadata)['kind'] for row in base.plan(source).selected],
-                         ['already_quantized', 'exact_float_device'])
-        group, = AdjacentDeviceAdapter(base).plan(source).selected
-        self.assertEqual(dict(group.metadata)['kind'], 'quantized_narrowing')
-
     def test_private_exact_cast_keeps_arithmetic_and_device_program(self):
         for m, n, k, batch in ((3,35,65,(2,)), (32,32,32,()), (1,33,2049,())):
             source, contraction, _ = case(m=m, n=n, k=k, batch=batch)
@@ -66,15 +51,14 @@ class QuantizedNarrowingTest(unittest.TestCase):
 
     def test_rejects_changed_contracts_and_preserves_smaller_choices(self):
         source, _, choices = case()
-        base = SimpleNamespace(plan=lambda request: SimpleNamespace(selected=choices))
-        adapter = AdjacentDeviceAdapter(base)
-        rows = adapter.application_region_alternatives(source)
+        adapter = SimpleNamespace()
+        rows = alternatives(adapter, source, choices)
+        self.assertEqual([dict(row.metadata)['kind'] for row in rows[:2]],
+                         ['already_quantized', 'exact_float_device'])
         self.assertEqual(len(rows), 3)
         self.assertEqual(dict(rows[-1].metadata)['kind'], 'quantized_narrowing')
         self.assertEqual(rows[-1].nodes, (0, 1))
-        selected = adapter.plan(source).selected
-        self.assertEqual(len(selected), 1)
-        self.assertEqual(dict(selected[0].metadata)['kind'], 'quantized_narrowing')
+        self.assertEqual(list(adapter._quantized_narrowing_groups), [source.digest()])
         cast = source.nodes[-1]
         changed = [replace(source, outputs=('y', 'narrowed'), output_storages=('external', 'external'))]
         for node in (replace(cast, attrs=()), replace(cast, index_maps=()),
@@ -120,12 +104,50 @@ class QuantizedNarrowingTest(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(result, codes.tobytes())
 
+    def test_cycle_model_preserves_ordered_result_padding_and_rejection(self):
+        from atlas_mlir_native.binding import DRAM_BASE
+        from test_exponent_restoration import compile_fixture
+        from quantized_efficiency_support import cycle
+        from test_quantized_loop import packed
+        from test_quantized_epilogue import packed_extra, packed_exponents
+
+        source, _, _ = case(m=3, n=35, k=65, batch=(2,))
+        plan = prepare_source(source)
+        layout = execution_layout(plan)
+        _, program = compile_fixture(virtual_source(plan, layout))
+        memory = bytearray([0xa5])*(layout['status_address']-DRAM_BASE+layout['status_bytes']+4096)
+        for key, address in zip(plan.operand_ids, layout['input_addresses']):
+            payload = packed(np.full(source.node(key).type.shape, 0x38, np.uint8)).tobytes()
+            memory[address-DRAM_BASE:address-DRAM_BASE+len(payload)] = payload
+        sx = np.zeros(source.node('sx').type.shape, '<i4')
+        sw = (np.arange(35, dtype='<i4')%3-1).reshape(35,1)
+        for values, geometry, address in zip((sx,sw), layout['exponent_layouts'], layout['exponent_addresses']):
+            payload = packed_exponents(values, geometry).tobytes()
+            memory[address-DRAM_BASE:address-DRAM_BASE+len(payload)] = payload
+        actual, _ = cycle(program, layout, memory)
+        # 65 products of exactly one, then an exact per-column power of two.
+        expected = np.broadcast_to((0x4282+sw[:,0]*128).astype('<u2'), (2,3,35))
+        wanted = bytearray(memory)
+        at = layout['output_addresses'][0]-DRAM_BASE
+        payload = packed_extra(expected, plan).tobytes()
+        extent = 1024 + 32 * plan.m
+        self.assertEqual(layout['output_tile_store_bytes'], extent)
+        for i in range(0, len(payload), 2048):
+            wanted[at+i:at+i+extent] = payload[i:i+extent]
+        status = layout['status_address']-DRAM_BASE
+        wanted[status:status+32] = bytes(32)
+        self.assertEqual(actual, wanted)
+        # Last exponent page rejects after earlier output tiles have completed.
+        at = layout['exponent_addresses'][1]-DRAM_BASE+2048
+        memory[at:at+4] = (1000).to_bytes(4, 'little')
+        rejected, _ = cycle(program, layout, memory)
+        self.assertEqual(int.from_bytes(rejected[status:status+4], 'little'), 1)
+
     def test_native_binding_exports_bf16_and_atomic_source_dispatch(self):
         from atlas_mlir_native import quantized_loop, quantized_loop_c
         from atlas_mlir_native.selection_materialization import SelectionCapture, bind_counted
         from atlas_mlir_native.quantized_narrowing import export_group
-        from merlin.compiler.semantic.search.exploration import SearchLimits
-        from test_looped_mnk import build_snapshot
+        from atlas_mlir_native.mxu1_tiles import MXU1Tiles
         from test_quantized_epilogue import packed_extra
 
         source, _, _ = case(m=3, n=35, k=65, batch=(2,))
@@ -134,9 +156,9 @@ class QuantizedNarrowingTest(unittest.TestCase):
         layout = execution_layout(plan)
         with tempfile.TemporaryDirectory(prefix='atlas-narrowing-') as directory:
             root = Path(directory)
-            capture = SelectionCapture(build_snapshot(root/'native'))
+            capture = SelectionCapture(MXU1Tiles())
             quantized_loop.compile_source(capture, canonical, target_source=ROOT,
-                destination=root/'compiled', limits=SearchLimits())
+                destination=root/'compiled', limits=None)
             bind_counted(source, canonical, root/'compiled', root/'bound', capture, target_source=ROOT)
             package = export_group(plan, root/'bound', 'probe', target_source=ROOT)
             record, files = quantized_loop_c.prepare_c_package(source, root/'bound', 'probe', target_source=ROOT)

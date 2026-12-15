@@ -1,5 +1,4 @@
 """Unit dimensions cannot create movement or constrain DMA alignment."""
-import os
 
 import pytest
 
@@ -16,8 +15,6 @@ def singleton_transpose(shape, permutation, dtype):
                                                     for i in range(len(shape))), (0,)*len(shape)))
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('shape,permutation,dtype', [
     ((32,32,1), (2,0,1), 'bf16'), ((1,3,32), (1,0,2), 'i8'),

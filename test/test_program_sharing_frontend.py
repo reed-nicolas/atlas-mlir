@@ -1,29 +1,18 @@
-"""Shared stage code built through the Merlin frontend API (looped M/N/K plans, inputs, and parsed stages).
-
-The cases in test_program_sharing.py run with the pinned Merlin. These import merlin.compiler.transforms and
-merlin.compiler.frontend, which the pinned Merlin no longer has, so merlin-frontend-api-tests.txt gates this module.
-"""
+"""Shared K loops and parsed stages keep intermediates on device."""
 import json
-import os
 
 import pytest
 
-from test_program_sharing import EXAMPLES, NATIVE, TOOLS, compile_program, copy_stages, execute
+from test_program_composition import packed_vectors
+from test_program_sharing import EXAMPLES, TOOLS, compile_program, copy_stages, execute
 
 
-@pytest.mark.skipif(not NATIVE or not os.environ.get('ATLAS_PENGUIN_ROOT'),
-                    reason='select Atlas tools and penguin-perfmodel')
 def test_shared_matrix_body_preserves_ordered_k_and_resets_each_invocation():
-    from atlas_mlir_native.looped_tiling import prepare_plan
-    from merlin.compiler.transforms.tiling import materialize_looped_mnk_inputs
-    from test_looped_mnk import source_request
-
-    plan = prepare_plan(source_request(1, 1, 257))
     _, _, program = compile_program((EXAMPLES / 'nested_k_sharing.mlir').read_text(), True)
     for trial in range(3):
         a = bytes(0x38 if i in (0,256) else 0 for i in range(257))
         w = bytes((0x38 if trial != 1 else 0xb8) if i in (0,256) else 0 for i in range(257))
-        operands = materialize_looped_mnk_inputs(plan, {'a':a,'w':w})
+        operands = packed_vectors(a, w)
         initial = bytearray((i*29+trial*47)%256 for i in range(81920))
         for offset, payload in zip((0,16384),operands,strict=True):
             initial[offset:offset+len(payload)] = payload
@@ -33,11 +22,9 @@ def test_shared_matrix_body_preserves_ordered_k_and_resets_each_invocation():
         assert execute(program, initial) == expected
 
 
-@pytest.mark.skipif(not NATIVE or not os.environ.get('ATLAS_PENGUIN_ROOT'),
-                    reason='select Atlas tools and penguin-perfmodel')
 def test_composition_api_keeps_dependent_intermediates_on_device(tmp_path):
     from atlas_mlir_native.region_composition import DeviceBuffer, VirtualStage, compose_regions
-    from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+    from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
     from xdsl.dialects.builtin import ModuleOp
     from xdsl.printer import Printer
     import io
@@ -73,7 +60,7 @@ def test_composition_api_keeps_dependent_intermediates_on_device(tmp_path):
     expected = bytearray(initial)
     expected[16384:16384+6144] = initial[:2048]*3
     assert execute(program, initial) == expected
-    from merlin.compiler.semantic.codegen import CodegenOptions, codegen_options
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
     with codegen_options(CodegenOptions(execution_instruction_limit=1)):
         with pytest.raises(ValueError, match='execution instruction budget'):
             compose_regions(stages,buffers=buffers,initialized=('input',),outputs=('out2',),

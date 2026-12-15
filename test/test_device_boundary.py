@@ -50,7 +50,6 @@ class DeviceBoundaryTest(unittest.TestCase):
         self.assertEqual(page_count(35,37),4)
         self.assertEqual(page_count(35,1,'column_to_row'),2)
 
-    @unittest.skipUnless((BIN/'atlas-opt').is_file(),'Atlas compiler binaries unavailable')
     def test_each_layout_lowers_with_default_checks(self):
         for kind in ('identity','column_to_row','broadcast_column'):
             with self.subTest(kind=kind):
@@ -61,7 +60,6 @@ class DeviceBoundaryTest(unittest.TestCase):
                 self.assertTrue(program['instructions'])
                 self.assertIn('atlas.exponent_scratch = "status"',source)
 
-    @unittest.skipUnless((BIN/'atlas-opt').is_file(),'Atlas compiler binaries unavailable')
     def test_layout_admission_zero_canonicalization_padding_and_guard_bytes(self):
         groups=[]
         source_address=DRAM_BASE+2048;destination_address=DRAM_BASE+0x10000;status=DRAM_BASE+0x18000

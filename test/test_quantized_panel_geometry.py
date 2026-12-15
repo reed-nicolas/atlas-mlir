@@ -82,17 +82,16 @@ def test_selected_panels_survive_native_rebinding_and_c_export(tmp_path):
     from atlas_mlir_native import quantized_loop, quantized_loop_c
     from atlas_mlir_native.selection_materialization import SelectionCapture, bind_counted
     from merlin.compiler.build.materialization import canonical_request
-    from merlin.compiler.semantic.search.exploration import SearchLimits
+    from atlas_mlir_native.mxu1_tiles import MXU1Tiles
     from test_exponent_restoration import ROOT
-    from test_looped_mnk import build_snapshot
 
     source = source_request(m=97, n=35, k=257, batch=())
     canonical = canonical_request(source, source_identity_policy='provenance')
     with codegen_options(replace(current_codegen_options(), io_memory_bytes=67108864, execution_instruction_limit=128000000)):
-        capture = SelectionCapture(build_snapshot(tmp_path/'snapshot'))
+        capture = SelectionCapture(MXU1Tiles())
         with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='panel-cache')):
             quantized_loop.compile_source(capture, canonical, target_source=ROOT,
-                destination=tmp_path/'compiled', limits=SearchLimits())
+                destination=tmp_path/'compiled', limits=None)
         with codegen_options(replace(current_codegen_options(), quantized_operand_reuse='ordered')):
             with pytest.raises(ValueError, match='sizing context changed'):
                 bind_counted(source, canonical, tmp_path/'compiled', tmp_path/'different-options', capture, target_source=ROOT)
@@ -117,3 +116,43 @@ def test_real_oversized_panel_uses_checked_paired_candidate():
         selected = size_counted(plan, target_source=ROOT, operand_reuse='panel-cache')
         assert selected.record()['route'] == 'counted'
         assert selected.record()['operand_reuse_requested'] == 'paired-cache'
+
+
+@pytest.mark.parametrize('m,n,k,row_scales', [(97, 35, 257, True), (225, 65, 768, False), (225, 35, 3073, False)])
+def test_penguin_panels_preserve_all_memory_and_late_rejection(tmp_path, m, n, k, row_scales):
+    from atlas_mlir_native.binding import DRAM_BASE
+    from atlas_mlir_native.restoration_budget import instruction_bound
+    from penguin_application import execute
+    from test_exponent_restoration import compile_fixture
+    from test_quantized_prefix_reuse import memory_fixture
+
+    with codegen_options(replace(current_codegen_options(), io_memory_bytes=67108864, execution_instruction_limit=128000000)):
+        source = source_request(m=m, n=n, k=k, batch=())
+        if row_scales:
+            source = replace(source, nodes=tuple(replace(node, type=replace(node.type, shape=(m, 1)))
+                             if node.id == 'sx' else node for node in source.nodes))
+        plan = prepare_source(source)
+        programs = []
+        for policy in ('wide-cache', 'panel-cache'):
+            layout = execution_layout(plan, operand_reuse=policy)
+            virtual = virtual_source(plan, layout)
+            machine, physical = compile_fixture(virtual, pipeline='optimized')
+            assert instruction_bound(virtual, machine, physical)['admitted']
+            assert 4 * len(physical['instructions']) <= 131072
+            programs.append(physical)
+        initial = memory_fixture(plan, layout)
+        initial.extend(bytes([0xa5]) * (-len(initial) % 4096))
+        for rejected in (False, True):
+            if rejected:
+                offset = layout['exponent_addresses'][1] - DRAM_BASE + ((n-1)//32*512 + (n-1)%32)*4
+                initial[offset:offset+4] = (1000).to_bytes(4, 'little')
+            outputs = []
+            for index, program in enumerate(programs):
+                actual, _ = execute(program, initial, DRAM_BASE, tmp_path / f'{rejected}-{index}')
+                start = layout['output_addresses'][0] - DRAM_BASE
+                status = layout['status_address'] - DRAM_BASE
+                end = status + layout['status_bytes']
+                assert actual[:start] == initial[:start] and actual[end:] == initial[end:]
+                assert bool(int.from_bytes(actual[status:status+4], 'little')) == rejected
+                outputs.append(actual)
+            assert outputs[0] == outputs[1]

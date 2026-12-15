@@ -2,7 +2,7 @@
 import ctypes
 from dataclasses import replace
 import json
-import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -14,8 +14,6 @@ from test_exponent_page_cache import fixture
 from test_quantized_loop import output_read_spans
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline',['mandatory','optimized'])
 @pytest.mark.parametrize('shape',[
     (35,37,65,(2,),'row','row',True),
@@ -26,26 +24,48 @@ from test_quantized_loop import output_read_spans
     (32,32,32,(),'scalar','row',True),
 ])
 def test_host_prefixes_keep_padding_and_late_refusal_atomic(tmp_path,pipeline,shape):
-    from atlas_mlir_native.application import AtlasApplicationAdapter
-    from merlin.compiler.build.regions import compile_semantic_application, verify_semantic_application
-    from merlin.compiler.semantic.search.exploration import SearchLimits
+    from atlas_mlir_native import quantized_loop, quantized_loop_c
+    from atlas_mlir_native.mxu1_tiles import MXU1Tiles
     from penguin_application import Application
-    from test_already_quantized import _policy
-    from test_looped_mnk import ROOT, build_snapshot
 
     source = fixture(*shape)
     plan = prepare_source(source)
-    adapter = AtlasApplicationAdapter(_policy(),original_source_sha256='0'*64)
-    artifact = tmp_path/'application'
-    with codegen_options(replace(current_codegen_options(),io_memory_bytes=1048576,
+    root = Path(__file__).resolve().parents[1]
+    artifact = tmp_path/'compiled'
+    with codegen_options(replace(current_codegen_options(), io_memory_bytes=1048576,
                                  native_pipeline=pipeline)):
-        snapshot = build_snapshot(tmp_path)
-        manifest = compile_semantic_application(source,adapter=adapter,snapshot=snapshot,
-            target_source=ROOT,destination=artifact,limits=SearchLimits(),name='transport',capacity=1048576)
-        assert len(manifest['regions']) == 1
-        assert verify_semantic_application(source,adapter=adapter,snapshot=snapshot,
-            target_source=ROOT,artifact=artifact)['status'] == 'checked'
-    layout = json.loads((artifact/'segments/region_000/execution_plan.json').read_text())
+        quantized_loop.compile_source(MXU1Tiles(), source, target_source=root, destination=artifact, limits=None)
+        record, files = quantized_loop_c.prepare_c_package(source, artifact, 'tile', target_source=root)
+        assert record['launches_per_invocation'] == 1
+        assert record['precision_plan'] == plan.record()
+    layout = json.loads((artifact/'execution_plan.json').read_text())
+    package = tmp_path/'package'
+    for name, data in files.items():
+        target = package/name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    combined = package/'combined'
+    combined.mkdir()
+    (combined/'transport_combined.h').write_text('''#include "tile.h"
+typedef struct {
+  tile_context region;
+  tile_source_context source;
+  unsigned char scratch[TILE_WORKSPACE_BYTES], conversion[TILE_SOURCE_WORKSPACE_BYTES];
+} transport_context;
+int transport_bind(transport_context *, atlas_host *, atlas_tile_memory_io, size_t);
+int transport_run(transport_context *, const void *const *, void *const *);
+''')
+    (combined/'transport_combined.c').write_text('''#include "transport_combined.h"
+#include "runtime/atlas_host.c"
+#include "tile.c"
+int transport_bind(transport_context *ctx, atlas_host *host, atlas_tile_memory_io io, size_t polls) {
+  return tile_bind(&ctx->region,host,io,ctx->scratch,sizeof(ctx->scratch),polls) ||
+         tile_source_bind(&ctx->source,&ctx->region,ctx->conversion,sizeof(ctx->conversion));
+}
+int transport_run(transport_context *ctx, const void *const *inputs, void *const *outputs) {
+  return tile_source_dispatch(&ctx->source,inputs,outputs);
+}
+''')
     arrays = {}
     for key in plan.input_ids:
         dimensions = source.node(key).type.shape
@@ -62,7 +82,7 @@ def test_host_prefixes_keep_padding_and_late_refusal_atomic(tmp_path,pipeline,sh
     assert len(expected) == int(np.prod(source.node(plan.output_id).type.shape))*width
     arguments = [ctypes.create_string_buffer(arrays[key].tobytes()) for key in plan.input_ids]
     output = ctypes.create_string_buffer(bytes([0x7a])*(len(expected)+64))
-    app = Application(artifact/'c-package','transport',tmp_path/'runtime',
+    app = Application(package,'transport',tmp_path/'runtime',
                       base=DRAM_BASE-64,size=1048704)
     app.invoke(arguments,[output])
     assert output.raw[:len(expected)] == expected

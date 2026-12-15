@@ -1,5 +1,4 @@
 """Single M/N tiles load valid rows and synthesize their private zero padding."""
-import os
 from unittest.mock import patch
 
 import pytest
@@ -14,15 +13,13 @@ from test_exponent_restoration import compile_fixture
 from test_quantized_prefix_reuse import memory_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('shape,policy', [
     ((1,65,257,(),'row','row',True), 'ordered'),
-    ((1,65,2048,(),'row','row',True), 'batch-panel-cache'),
+    ((1,65,2048,(),'row','row',True), 'panel-cache'),
     ((3,5,65,(),'row','row',True), 'ordered'),
-    ((65,3,33,(),'row','row',True), 'batch-panel-cache'),
-    ((3,35,65,(2,),'row','batch',False), 'batch-panel-cache'),
+    ((65,3,33,(),'row','row',True), 'panel-cache'),
+    ((3,35,65,(2,),'row','batch',False), 'panel-cache'),
     ((3,35,65,(2,),'scalar','batch',False), 'ordered'),
     ((35,3,65,(2,),'batch','row',False), 'ordered'),
     ((3,5,97,(2,),'row','row',True), 'ordered'),

@@ -1,26 +1,22 @@
-"""One native counted image, checked address bindings, and original-model replay.
-
-This suite deliberately has no environment skips: run with the selected native
-tools and the Python 3.14 model environment. The 2/22-trip cases are synthetic
-quantized contractions, not a complete model or a timing measurement.
-"""
+"""Checked resident image bindings over two and 22 trips."""
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
+from atlas_mlir_native.binding import DRAM_BASE
 from atlas_mlir_native.options import codegen_options
 from atlas_mlir_native import quantized_loop
 from atlas_mlir_native.resident_loop_image import ResidentLoopImage, _checked_constant_sites
-from merlin.compiler.semantic.search.exploration import SearchLimits
 from test_vmem_window import source_request
-from test_looped_mnk import build_snapshot
+from atlas_mlir_native.mxu1_tiles import MXU1Tiles
 from test_quantized_resident import options
 
 
@@ -36,6 +32,35 @@ def moved_options(source, selected, trip):
     return replace(selected, resident_bindings=bindings)
 
 
+def fixture_values(trip):
+    """Small integer operands keep every MXU partial exactly BF16 representable."""
+    a = np.full((3, 33), 0x38, np.uint8)
+    a[1::2] = 0x40
+    w = np.full((5, 33), 0x38, np.uint8)
+    w[(trip % 5), :] = 0x40
+    sx = np.array(trip % 3 - 1, dtype='<i4')
+    sw = np.array([-1, 0, 1, 0, -1], dtype='<i4').reshape(5, 1)
+    return dict(a=a, sx=sx, w=w, sw=sw)
+
+
+def expected_tile(values):
+    # Independent integer arithmetic and IEEE binary32 packing. These fixtures
+    # need no model numeric helper, compiler reference, or deferred rounding.
+    decode = {0x38: 1, 0x40: 2}
+    result = bytearray(2048)
+    for r in range(3):
+        for c in range(5):
+            total = sum(decode[int(values['a'][r, k])] * decode[int(values['w'][c, k])]
+                        for k in range(33))
+            value = np.float32(total * 2.0 ** (int(values['sx']) + int(values['sw'][c, 0])))
+            word = int(value.view(np.uint32))
+            if word & 0xffff:
+                raise AssertionError('fixture arithmetic is not exactly BF16 representable')
+            at = (c // 16) * 1024 + (r * 16 + c % 16) * 2
+            result[at:at+2] = (word >> 16).to_bytes(2, 'little')
+    return bytes(result)
+
+
 class ResidentLoopImageTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -48,10 +73,10 @@ class ResidentLoopImageTest(unittest.TestCase):
                                io_memory_capacity_bytes=SOPHIALAKE_BYTES)
         cls.compiled = cls.root / 'compiled'
         with codegen_options(cls.selected):
-            cls.snapshot = build_snapshot(cls.root / 'native')
+            cls.snapshot = MXU1Tiles()
             with patch.object(quantized_loop, 'compile_source', wraps=quantized_loop.compile_source) as compile_once:
                 quantized_loop.compile_source(cls.snapshot, cls.source, target_source=ROOT,
-                    destination=cls.compiled, limits=SearchLimits())
+                    destination=cls.compiled, limits=None)
                 if compile_once.call_count != 1:
                     raise AssertionError('fixture must compile exactly one native counted image')
             cls.image = ResidentLoopImage(cls.source, cls.compiled)
@@ -121,14 +146,13 @@ class ResidentLoopImageTest(unittest.TestCase):
         with codegen_options(replace(self.selected, resident_bindings=malformed)):
             with self.assertRaises(Exception):
                 self.image.bind(self.source)
-        with tempfile.TemporaryDirectory(prefix='atlas-resident-tamper-') as temporary:
-            damaged = Path(temporary) / 'compiled'
-            shutil.copytree(self.compiled, damaged)
-            payload = bytearray((damaged / 'program.bin').read_bytes())
-            payload[0] ^= 1
-            (damaged / 'program.bin').write_bytes(payload)
+        path = self.compiled / 'program.bin'
+        try:
+            path.write_bytes(bytes([self.template[0] ^ 1]) + self.template[1:])
             with codegen_options(self.selected), self.assertRaises(Exception):
-                ResidentLoopImage(self.source, damaged)
+                ResidentLoopImage(self.source, self.compiled)
+        finally:
+            path.write_bytes(self.template)
 
     def test_partial_address_recognition_refuses_an_independent_scalar_reordering(self):
         layout = json.loads((self.compiled / 'execution_plan.json').read_text())
@@ -157,6 +181,15 @@ class ResidentLoopImageTest(unittest.TestCase):
         missing_provenance['instructions'][sites['w'][0][0]]['fields'].pop('atlas.virtual_cfg_source')
         with self.assertRaisesRegex(ValueError, 'resident LUI lacks virtual source provenance'):
             _checked_constant_sites(missing_provenance, addresses)
+
+    def test_relocated_2_and_22_trip_bindings(self):
+        self.assertEqual(self.selected.io_memory_capacity_base, SOPHIALAKE_BASE)
+        self.assertEqual(self.selected.io_memory_capacity_bytes, SOPHIALAKE_BYTES)
+        for trips in (2, 22):
+            with self.subTest(trips=trips):
+                for trip in range(trips):
+                    self.bind(trip)
+
 
 if __name__ == '__main__':
     unittest.main()

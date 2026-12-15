@@ -1,5 +1,4 @@
 """Constant mask setup is bounded, reused, and absent for scalar RHS factors."""
-import os
 from unittest.mock import patch
 
 import pytest
@@ -15,13 +14,11 @@ from test_exponent_restoration import compile_fixture
 from test_quantized_prefix_reuse import memory_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('shape,policy', [
     ((1,1,32,(),'scalar','scalar',True), 'ordered'),
     ((3,35,33,(),'scalar','row',True), 'ordered'),
-    ((64,65,65,(),'row','row',True), 'batch-panel-cache'),
+    ((64,65,65,(),'row','row',True), 'panel-cache'),
     ((3,35,65,(2,),'row','batch',False), 'ordered'),
 ])
 def test_mask_setup_preserves_scale_domains_tails_and_all_memory(tmp_path, pipeline, shape, policy):

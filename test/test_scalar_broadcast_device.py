@@ -4,12 +4,11 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
 
-from atlas_mlir_native.binding import TARGET_IDENTITY
+from atlas_mlir_native.binding import DRAM_BASE, TILE_BYTES, TARGET_IDENTITY
 from atlas_mlir_native.scalar_broadcast import compile_source, prepare_c_package, prepare_source, virtual_program
 from merlin.compiler.semantic.model import ConstantBinding, IndexMap, KernelRequest, SemanticNode, TensorType, pointwise_identity_maps
 
@@ -26,22 +25,6 @@ def request(raw=b"\x00\x00\x80\x3f", shape=(3, 257), dtype="f32", encoding="f32-
 
 
 class ScalarBroadcastRecognitionTest(unittest.TestCase):
-    def test_application_selects_device_broadcast_before_host_layout(self):
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from atlas_mlir_native.application_precision import SCALED_CONTRACTION_POLICY
-        from atlas_mlir_native.pointwise import POINTWISE_POLICY
-        from atlas_mlir_native.row_softmax import SOFTMAX_POLICY
-
-        policy = dict(schema="atlas.diagnostic_application_precision.v4", source_sha256="0" * 64,
-                      target_identity=TARGET_IDENTITY,
-                      contraction=dict(policy=SCALED_CONTRACTION_POLICY, operand_scale_exponents=[4, 4]),
-                      row_softmax=SOFTMAX_POLICY, host_support=["transpose", "reshape", "copy"],
-                      epilogues=["relu"], pointwise=POINTWISE_POLICY)
-        selected = AtlasApplicationAdapter(policy, original_source_sha256="0" * 64).plan(request()).selected
-        self.assertEqual(len(selected), 1)
-        self.assertEqual(selected[0].placement, "accelerator")
-        self.assertEqual(dict(selected[0].metadata)["kind"], "scalar_broadcast")
-
     def test_bits_and_private_tail(self):
         for raw, dtype, encoding in ((b"\x34\x12\xc0\x7f", "f32", "f32-le-raw"),
                                      (b"\x00\x80", "bf16", "bf16-le-raw"),
@@ -70,7 +53,6 @@ class ScalarBroadcastRecognitionTest(unittest.TestCase):
             virtual_program(prepare_source(request(shape=(131072,))))
 
 
-@unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
 class ScalarBroadcastCompilationTest(unittest.TestCase):
     def test_checked_loop_c_export_and_publication_replay(self):
         source = request()
@@ -91,7 +73,7 @@ class ScalarBroadcastCompilationTest(unittest.TestCase):
                 path = package / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(payload)
-            if shutil.which("cc"):
+            with self.subTest(compiler="cc"):
                 subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
                                 str(package / "broadcast.c"), "-I", str(package)], check=True, capture_output=True)
             # Even a self-consistently rehashed native manifest cannot replace the source loop.
@@ -104,17 +86,28 @@ class ScalarBroadcastCompilationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "virtual source differs"):
                 prepare_c_package(source, compiled, "broadcast", target_source=ROOT)
 
-    def test_pin_shape_compiles_with_constant_image_size(self):
-        from atlas_mlir_native.options import CodegenOptions, codegen_options
+    def test_raw_nan_payload_signed_zero_and_tail_on_penguin(self):
+        from penguin_model import run_at
 
-        sizes = []
-        with codegen_options(CodegenOptions(io_memory_bytes=16 * 1024 * 1024)):
-            for shape in ((3, 257), (1, 64, 5632)):
-                with tempfile.TemporaryDirectory(prefix="atlas-broadcast-shape-") as directory:
-                    compiled = Path(directory) / "compiled"
-                    compile_source(None, request(shape=shape), target_source=ROOT, destination=compiled, limits=None)
-                    sizes.append(len((compiled / "program.bin").read_bytes()) // 4)
-        self.assertEqual(sizes, [42, 42])
+        with tempfile.TemporaryDirectory(prefix="atlas-broadcast-model-") as directory:
+            for raw, dtype, encoding in ((b"\x34\x12\xc0\x7f", "f32", "f32-le-raw"),
+                                         (b"\x00\x80", "bf16", "bf16-le-raw"),
+                                         (b"\xfe", "i8", "i8")):
+                with self.subTest(dtype=dtype):
+                    source = request(raw, shape=(1031,), dtype=dtype, encoding=encoding)
+                    plan = prepare_source(source)
+                    compiled = Path(directory) / dtype
+                    compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
+                    initial = bytearray((i * 17 + 23) % 256 for i in range(TILE_BYTES + plan.physical_bytes + 64))
+                    initial[:1024] = plan.tile
+                    run, actual = run_at((compiled / "program.bin").read_bytes(), DRAM_BASE, initial,
+                                         interlocked=True, vmem_fill=0xcd, max_cycles=100_000_000)
+                    self.assertTrue(run.halted and run.halt == "ecall", run.error)
+                    expected = bytearray(initial)
+                    expected[TILE_BYTES:TILE_BYTES + plan.physical_bytes] = plan.tile * plan.tiles
+                    self.assertEqual(actual, bytes(expected))
+                    self.assertEqual(actual[TILE_BYTES:TILE_BYTES + plan.output_bytes], raw * 1031)
+
 
 if __name__ == "__main__":
     unittest.main()

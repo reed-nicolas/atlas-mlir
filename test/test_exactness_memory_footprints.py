@@ -36,8 +36,7 @@ def plan():
 
 
 def exact_float_plan(operation="bf16_to_f32"):
-    # Literal ABI sizes from the accepted R3 layer0 images; include all unary
-    # and binary families without relying on the target provider's builder.
+    # Literal ABI sizes, independent of the provider frame builder.
     logical, sizes, result = {
         "bf16_to_f32": (8192, [4096], 8192),
         "f32_to_bf16": (4096, [8192], 4096),
@@ -45,6 +44,10 @@ def exact_float_plan(operation="bf16_to_f32"):
         "f32_neg": (8192, [8192], 8192),
         "bf16_add": (2048, [2048, 2048], 2048),
         "bf16_sub": (2048, [2048, 2048], 2048),
+        "u8_to_i64": (8192, [1024], 8192),
+        "i32_to_f32": (4096, [4096], 4096),
+        "i64_to_f32": (4096, [8192], 4096),
+        "f32_to_bool": (1024, [4096], 1024),
     }[operation]
     output = BASE + sum(sizes)
     return dict(schema="atlas.exact_float.v1", operation=operation,
@@ -133,7 +136,8 @@ class MemoryFootprintTests(unittest.TestCase):
                 check_immutable_memory(before, broken, ranges)
 
     def test_exact_float_combined_status_and_all_operations(self):
-        for operation in ('bf16_to_f32', 'f32_to_bf16', 'bf16_neg', 'f32_neg', 'bf16_add', 'bf16_sub'):
+        for operation in ('bf16_to_f32', 'f32_to_bf16', 'bf16_neg', 'f32_neg', 'bf16_add', 'bf16_sub',
+                          'u8_to_i64', 'i32_to_f32', 'i64_to_f32', 'f32_to_bool'):
             with self.subTest(operation=operation):
                 self.assert_act_writes_only_its_complete_output(exact_float_plan(operation))
         p = exact_float_plan('bf16_add')

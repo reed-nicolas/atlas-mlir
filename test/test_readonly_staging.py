@@ -4,7 +4,7 @@ import io
 
 import pytest
 from xdsl.printer import Printer
-from merlin.compiler.frontend.linalg_mlir import make_context, parse_mlir_text
+from merlin.compiler.linalg.linalg_mlir import make_context, parse_mlir_text
 from atlas_mlir_native.readonly_staging import cache_readonly
 
 BASE=0x90000000

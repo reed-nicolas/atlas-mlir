@@ -5,12 +5,11 @@ import json
 import os
 import re
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
 
-from atlas_mlir_native.binding import TARGET_IDENTITY, _run
+from atlas_mlir_native.binding import DRAM_BASE, TARGET_IDENTITY, _run
 from atlas_mlir_native.layout_device import compile_source, prepare_c_package, prepare_source, virtual_program
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 from atlas_mlir_native.options import CodegenOptions, codegen_options
@@ -18,7 +17,7 @@ from merlin.compiler.semantic.model import ConstantBinding, IndexMap, KernelRequ
 
 
 import pytest
-from atlas_mlir_native.options import codegen_options
+from atlas_mlir_native.layout_device import prove_plan
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,7 +83,8 @@ def reference(source, raw):
 
 class LayoutDeviceRecognitionTest(unittest.TestCase):
     def test_modes_are_selected_from_semantics(self):
-        selected = {name: [s["mode"] for s in prepare_source(source).segments] for name, source in cases().items()}
+        with codegen_options(CodegenOptions(device_kv_quantizer=True)):
+            selected = {name: [s["mode"] for s in prepare_source(source).segments] for name, source in cases().items()}
         self.assertEqual(selected["xlu"], ["xlu"])
         self.assertEqual(selected["ragged_xlu"], ["ragged_xlu"])
         self.assertEqual(selected["small_scalar_reshape"], ["dma"])
@@ -194,12 +194,11 @@ class LayoutDeviceRecognitionTest(unittest.TestCase):
 
     def test_ragged_provider_classifies_only_explicit_lowered_image_policy(self):
         from unittest.mock import patch
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from atlas_mlir_native.layout_device import prove_plan
         source = request("transpose", ((163, 64),), (64, 163), dtype="i8",
             mapping=IndexMap(2, ((0,1),(1,0)), (0,0)))
         diagnostic = "Atlas tool rejected selected program: lowered program exceeds the 32768-word policy limit"
-        plan = prepare_source(source)
+        with codegen_options(CodegenOptions(device_kv_quantizer=True)):
+            plan = prepare_source(source)
         for status, reason, expected in (("compile_error", diagnostic, "resource_limit"),
                 ("compile_error", "unsupported virtual operation", "compile_error"),
                 ("search_timeout", diagnostic, "search_timeout")):
@@ -208,46 +207,20 @@ class LayoutDeviceRecognitionTest(unittest.TestCase):
                 with self.assertRaises(NativeCompilationError) as failure:
                     prove_plan(plan)
                 self.assertEqual(failure.exception.status, expected)
-        with patch("atlas_mlir_native.layout_device._run",
-                side_effect=NativeCompilationError("compile_error", diagnostic)):
-            self.assertFalse(AtlasApplicationAdapter._supports_device_source(source, source.nodes[-1], "layout_device"))
 
-    def test_ragged_provider_resource_refusal_preserves_host_layout(self):
+    def test_ragged_provider_recognition_and_proof_are_separate(self):
         from unittest.mock import patch
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from atlas_mlir_native.already_quantized import POLICY
-        from atlas_mlir_native.application_precision import CONTRACTION_POLICY
-        from atlas_mlir_native.row_softmax import SOFTMAX_POLICY
-        from atlas_mlir_native.options import CodegenOptions, codegen_options
         source = request("transpose", ((80, 65, 64),), (80, 64, 65), dtype="i8",
             mapping=IndexMap(3, ((1,0,0),(0,0,1),(0,1,0)), (0,0,0)))
-        policy = dict(schema="atlas.diagnostic_application_precision.v1", source_sha256="0" * 64,
-            target_identity=TARGET_IDENTITY, contraction=CONTRACTION_POLICY, row_softmax=SOFTMAX_POLICY,
-            host_support=["transpose", "reshape", "copy"], already_quantized=POLICY)
-        adapter = AtlasApplicationAdapter(policy, original_source_sha256="0" * 64)
         with codegen_options(CodegenOptions(device_kv_quantizer=True, io_memory_bytes=67108864)):
             # Shape recognition stays tool-free even for an oversized prefix.
             with patch("atlas_mlir_native.layout_device.prove_plan") as proof:
                 self.assertEqual(prepare_source(source).segments[0]["mode"], "ragged_xlu")
                 proof.assert_not_called()
-            refusal = NativeCompilationError("resource_limit", "complete prefix exceeds default instruction bound")
-            with patch("atlas_mlir_native.layout_device.prove_plan", side_effect=refusal):
-                self.assertFalse(adapter._supports_device_source(source, source.nodes[-1], "layout_device"))
-                selected, = adapter.plan(source).selected
-                self.assertEqual((selected.placement, dict(selected.metadata)["kind"]), ("host", "layout"))
-            for status in ("search_timeout", "compile_error", "tool_unavailable"):
-                with self.subTest(status=status), patch("atlas_mlir_native.layout_device.prove_plan",
-                        side_effect=NativeCompilationError(status, "native tool failure")):
-                    with self.assertRaises(NativeCompilationError) as failure:
-                        adapter._supports_device_source(source, source.nodes[-1], "layout_device")
-                    self.assertEqual(failure.exception.status, status)
-            with patch("atlas_mlir_native.layout_device.prove_plan", return_value=None) as proof:
-                self.assertTrue(adapter._supports_device_source(source, source.nodes[-1], "layout_device"))
-                proof.assert_called_once()
             with patch("atlas_mlir_native.layout_device.prove_plan", side_effect=AssertionError("unexpected preflight")):
                 for name in ("xlu", "dense_dma", "small_scalar_reshape"):
                     existing = cases()[name]
-                    self.assertTrue(adapter._supports_device_source(existing, existing.nodes[-1], "layout_device"))
+                    self.assertTrue(prepare_source(existing).segments)
                 # Byte-granular scalar transport stays on the checked host layout, including convolution gathers:
                 # a stride-2 1x1 shortcut and a 5x5 stride-2 im2col window over BF16 NCHW images.
                 shortcut = request("gather", ((1, 4, 8, 8),), (1, 4, 4, 4),
@@ -256,13 +229,12 @@ class LayoutDeviceRecognitionTest(unittest.TestCase):
                     mapping=IndexMap(6, ((1, 0, 0, 0, 0, 0), (0, 1, 0, 0, 0, 0), (0, 0, 1, 2, 0, 0), (0, 0, 0, 0, 1, 2)), (0, 0, 0, 0)))
                 for existing in (cases()["ragged_scalar_transpose"], shortcut, window):
                     self.assertEqual({s["mode"] for s in prepare_source(existing).segments}, {"scalar"})
-                    self.assertFalse(adapter._supports_device_source(existing, existing.nodes[-1], "layout_device"))
 
     def test_layout_proof_errors_are_not_resource_refusals(self):
         from unittest.mock import patch
         from atlas_mlir_native.binding import RTL_REVISION
-        from atlas_mlir_native.layout_device import prove_plan
-        plan = prepare_source(cases()["ragged_xlu"])
+        with codegen_options(CodegenOptions(device_kv_quantizer=True)):
+            plan = prepare_source(cases()["ragged_xlu"])
         emitted = json.dumps(dict(selected_rtl_revision=RTL_REVISION, instructions=[]))
         with patch("atlas_mlir_native.layout_device._native_pipeline", return_value="mandatory"):
             for error in (ValueError("unsupported bound structure"), KeyError("missing field"), IndexError("missing instruction")):
@@ -324,32 +296,9 @@ class LayoutDeviceRecognitionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "selected image or instruction budget"):
                 prepare_source(transpose(65))
 
-    def test_ragged_xlu_admission_uses_completed_policy_proofs(self):
-        from unittest.mock import patch
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from merlin.compiler.lower.c.layout import emit_layout_c
-        for rows in (65, 163, 255, 400, 511, 513):
-            source = request("transpose", ((rows, 64),), (64, rows), dtype="i8",
-                mapping=IndexMap(2, ((0, 1), (1, 0)), (0, 0)))
-            with self.subTest(rows=rows):
-                self.assertEqual(prepare_source(source).segments[0]["mode"], "ragged_xlu")
-                with patch("atlas_mlir_native.layout_device.prove_plan", return_value=None) as proof:
-                    self.assertTrue(AtlasApplicationAdapter._supports_device_source(source, source.nodes[-1], "layout_device"))
-                    proof.assert_called_once()
-                for reason in ("lowered image exceeds selected program budget",
-                               "layout worst-case instruction bound exceeds 1000000"):
-                    with patch("atlas_mlir_native.layout_device.prove_plan",
-                            side_effect=NativeCompilationError("resource_limit", reason)) as proof:
-                        self.assertFalse(AtlasApplicationAdapter._supports_device_source(source, source.nodes[-1], "layout_device"))
-                        proof.assert_called_once()
-                record, _ = emit_layout_c(source, "bounded_transpose")
-                self.assertEqual(record["source_request_digest"], source.digest())
-
-
-@unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
 class LayoutDeviceCompilationTest(unittest.TestCase):
     def test_all_modes_compile_export_and_replay(self):
-        with tempfile.TemporaryDirectory(prefix="atlas-layout-device-") as directory:
+        with codegen_options(CodegenOptions(device_kv_quantizer=True)), tempfile.TemporaryDirectory() as directory:
             for label, source in cases().items():
                 with self.subTest(label=label):
                     compiled = Path(directory) / label
@@ -365,7 +314,7 @@ class LayoutDeviceCompilationTest(unittest.TestCase):
                     record, files = prepare_c_package(source, compiled, "layout_" + label, target_source=ROOT)
                     self.assertEqual(record["launches_per_invocation"], 1)
                     self.assertEqual(record["input_node_ids"], [key for key, _ in source.input_storages])
-                    if shutil.which("cc"):
+                    with self.subTest(compiler="cc"):
                         package = Path(directory) / (label + "_c")
                         package.mkdir()
                         for name, payload in files.items():
@@ -393,8 +342,7 @@ class LayoutDeviceCompilationTest(unittest.TestCase):
                     compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
                     bound = json.loads((compiled / "layout-instruction-bound.json").read_text())
                     self.assertTrue(bound["admitted"])
-                    from atlas_mlir_native.application import AtlasApplicationAdapter
-                    self.assertTrue(AtlasApplicationAdapter._supports_device_source(source, source.nodes[-1], "layout_device"))
+
                     machine = (compiled / "atlas-machine.mlir").read_text()
                     for contract in ("dma", "mxu", "tile", "cfg", "source_memory", "buffer"):
                         self.assertIn("atlas.virtual_" + contract + "_contract", machine)
@@ -405,9 +353,7 @@ class LayoutDeviceCompilationTest(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         _run([str(BIN / "atlas-opt"), *NATIVE_CHECKS, "-"], input_text=altered)
 
-    def test_large_ragged_offsets_keep_generated_host_route(self):
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from merlin.compiler.lower.c.layout import emit_layout_c
+    def test_large_ragged_offsets_exceed_device_policy(self):
         for heads, rows, columns in ((1, 673, 64), (1, 700, 64),
                                      (2, 1000, 64), (1, 9000, 32)):
             source = request("transpose", ((heads, rows, columns),),
@@ -415,24 +361,14 @@ class LayoutDeviceCompilationTest(unittest.TestCase):
                 mapping=IndexMap(3, ((1,0,0),(0,0,1),(0,1,0)), (0,0,0)))
             with self.subTest(shape=source.nodes[0].type.shape), codegen_options(
                     CodegenOptions(device_kv_quantizer=True, io_memory_bytes=67108864)):
-                self.assertFalse(AtlasApplicationAdapter._supports_device_source(
-                    source, source.nodes[-1], "layout_device"))
-                record, files = emit_layout_c(source, "large_transpose")
-                self.assertEqual(record["source_request_digest"], source.digest())
-                if shutil.which("cc"):
-                    with tempfile.TemporaryDirectory(prefix="atlas-large-host-layout-") as directory:
-                        for name, payload in files.items():
-                            path = Path(directory) / name
-                            path.parent.mkdir(parents=True, exist_ok=True)
-                            path.write_bytes(payload.encode() if isinstance(payload, str) else payload)
-                        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                            "-fsyntax-only", str(Path(directory) / "large_transpose.c"),
-                            "-I", directory], check=True, capture_output=True)
+                with self.assertRaises((ValueError, NativeCompilationError)):
+                    prove_plan(prepare_source(source))
 
     def test_counted_slab_initialization_requires_complete_coverage(self):
         source = request("transpose", ((65, 64),), (64, 65), dtype="i8",
             mapping=IndexMap(2, ((0,1),(1,0)), (0,0)))
-        virtual = virtual_program(prepare_source(source))
+        with codegen_options(CodegenOptions(device_kv_quantizer=True)):
+            virtual = virtual_program(prepare_source(source))
         # The initialization is the first counted loop; later loops pack and
         # publish the same slab and must not supply its initial footprint.
         mutations = (
@@ -450,15 +386,12 @@ class LayoutDeviceCompilationTest(unittest.TestCase):
                          input_text=virtual.replace(old, new, 1))
 
     def test_ragged_xlu_oversized_complete_prefix_is_ineligible_before_compilation(self):
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from merlin.compiler.lower.c.layout import emit_layout_c
-        from atlas_mlir_native.options import CodegenOptions, codegen_options
         source = request("transpose", ((80, 65, 64),), (80, 64, 65), dtype="i8",
             mapping=IndexMap(3, ((1,0,0),(0,0,1),(0,1,0)), (0,0,0)))
         with codegen_options(CodegenOptions(device_kv_quantizer=True, io_memory_bytes=67108864)):
-            self.assertFalse(AtlasApplicationAdapter._supports_device_source(source, source.nodes[-1], "layout_device"))
-        record, _ = emit_layout_c(source, "oversized_transpose")
-        self.assertEqual(record["source_request_digest"], source.digest())
+            with self.assertRaises(NativeCompilationError) as failure:
+                prove_plan(prepare_source(source))
+            self.assertEqual(failure.exception.status, "resource_limit")
 
     def test_scratchpad_compile_and_memory_holes(self):
         source = cases()["dense_dma"]
@@ -504,24 +437,39 @@ class LayoutDeviceCompilationTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     _run([str(BIN / "atlas-opt"), "--verify-atlas-generated-schedule", "-"], input_text=changed)
 
+    def test_raw_bits_and_guards_on_penguin(self):
+        from penguin_model import run_at
+
+        with codegen_options(CodegenOptions(device_kv_quantizer=True)), tempfile.TemporaryDirectory() as directory:
+            for label, source in cases().items():
+                with self.subTest(label=label):
+                    plan = prepare_source(source)
+                    compiled = Path(directory) / label
+                    compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
+                    initial = bytearray((i * 17 + 23) % 256 for i in range(plan.workspace_bytes + 64))
+                    raw = []
+                    bindings = {b.node_id: bytes.fromhex(b.data_hex) for b in source.constants}
+                    for node, address, size in zip(plan.operands, plan.input_addresses, plan.input_bytes):
+                        start = address - DRAM_BASE
+                        if node.effect == "constant":
+                            initial[start:start+size] = bindings[node.id]
+                        raw.append(bytes(initial[start:start+size]))
+                        initial[start+size:start+(size+31)//32*32] = bytes((size+31)//32*32-size)
+                    run, actual = run_at((compiled / "program.bin").read_bytes(), DRAM_BASE, initial,
+                                         interlocked=True, vmem_fill=0xcd, max_cycles=100_000_000)
+                    self.assertTrue(run.halted and run.halt == "ecall", run.error)
+                    offset = plan.output_address - DRAM_BASE
+                    self.assertEqual(actual[:offset], bytes(initial[:offset]))
+                    self.assertEqual(actual[offset:offset+plan.output_bytes], reference(source, raw))
+                    self.assertEqual(actual[plan.workspace_bytes:], bytes(initial[plan.workspace_bytes:]))
+
+
 if __name__ == "__main__":
     unittest.main()
 
 
-def test_adapter_names_a_layout_slice_the_planner_refuses(tmp_path):
-    """A staged column slice of a head-repeating gather leaves only scalar copies past the proof budget.
-
-    The adapter names that refusal, so staging rejects only the slice and tries its next option.
-    """
-    from types import SimpleNamespace
-
-    from atlas_mlir_native.application import AtlasApplicationAdapter
-
+def test_layout_slice_exceeds_default_proof_work():
     mapping = IndexMap(5, ((1, 0, 0, 0, 0), (0, 1, 0, 0, 0), (0, 0, 0, 0, 0), (0, 0, 0, 1, 0), (0, 0, 0, 0, 1)), (0,) * 5)
     source = request("gather", ((1, 5, 1, 227, 8),), (1, 5, 3, 227, 8), mapping=mapping)
     with pytest.raises(ValueError, match="default proof work budget"):
         prepare_source(source)
-    layout = SimpleNamespace(metadata=(("kind", "layout_device"),))
-    with pytest.raises(NativeCompilationError, match="layout_device: ragged scalar layout") as refused:
-        AtlasApplicationAdapter.compile_region(None, None, source, layout, "slice", tmp_path, ROOT, None)
-    assert refused.value.status == "unsupported_semantics" and not (tmp_path / "slice").exists()
