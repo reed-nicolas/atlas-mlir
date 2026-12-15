@@ -46,6 +46,10 @@ class QuantizePlan:
     def workspace_bytes(self):
         return self.exponent_address + self.exponent_bytes - self.io_memory_base
 
+    @property
+    def split_heads(self):
+        return self.attrs['reduce'] == 'head_block' and self.head_elements % self.group_elements != 0
+
     def record(self):
         result = dict(schema='atlas.activation_quantize_vector_plan.v1',
                     source_request_digest=self.source.digest(), count=self.count,
@@ -60,12 +64,18 @@ class QuantizePlan:
                     input_addresses=[self.io_memory_base], input_payload_bytes=[self.input_bytes],
                     output_addresses=[self.code_address], output_bytes=self.workspace_bytes-self.input_bytes)
         if self.engine == 'vector':
-            vector_path=self.width==2 and not any(n%32 for n in (self.count,self.group_elements,self.head_elements))
+            vector_path=self.width==2 and not any(n%32 for n in (self.count,self.group_elements))
+            if self.attrs['mode'] == 'static':
+                correction = 'none'
+            elif self.split_heads and self.head_elements % 32:
+                correction = 'scalar finite-only scan of all live words in shared DMA windows'
+            else:
+                correction = 'scalar finite-only scan of exceptional tiles'
             result.update(schema='atlas.activation_quantize_vector_plan.v1',
                           engine='vector' if vector_path else 'unsupported_device_body',
                           qualification='ordinary virtual scheduling, allocation, DMA, MXU, tile, CFG, source-memory and buffer contracts',
-                          exceptional_correction='scalar finite-only scan of exceptional tiles',
-                          exponent_selection='scalar once per authored group')
+                          exceptional_correction=correction,
+                          exponent_selection='fixed' if self.attrs['mode'] == 'static' else 'scalar once per authored group')
         return result
 
     def descriptor(self):
@@ -135,7 +145,8 @@ def prove_plan(plan, *, target_source=None, limits=None, _pipeline=None):
     from .virtual_quantizer import program
 
     virtual = virtual_program(plan)
-    if plan.attrs['mode'] == 'dynamic' and plan.group_elements != gcd(1024, plan.group_elements):
+    if (plan.attrs['mode'] == 'dynamic' and not plan.split_heads
+            and plan.group_elements != gcd(1024, plan.group_elements)):
         # Reuse must not expand the set of accepted shapes or caller budgets.
         # Apply the same pipeline and limits to the original group traversal.
         _prove_program(program(plan, group_scan=True), target_source, limits, _pipeline)

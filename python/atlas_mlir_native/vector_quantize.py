@@ -22,9 +22,9 @@ def prepare_c_package(region, compiled, name, *, target_source, runtime_linkage=
     result=scalar.prepare_c_package(region, compiled, name, target_source=target_source,
                                     runtime_linkage=runtime_linkage, _plan=plan,
                                     input_permutation=input_permutation)
-    vector_path=plan.width==2 and not any(n%32 for n in (plan.count,plan.group_elements,plan.head_elements))
+    record = plan.record()
     return replace(result,description={**result.description, 'kind':'vector_quantize',
-                   'quantizer_engine':'vector' if vector_path else 'unsupported_device_body',
+                   'quantizer_engine':record['engine'],
                    'launches_per_invocation':1,
-                   'scalar_correction':'counted indexed finite-only scan on exceptional full tiles; exponent selection once per group',
+                   'scalar_correction':record['exceptional_correction'],
                    'pipeline':'scheduled common native pipeline and six source contracts'})

@@ -95,7 +95,7 @@ def test_reuse_preserves_instruction_refusals(pipeline):
     from merlin.compiler.semantic.target_binding import NativeCompilationError
 
     with codegen_options(replace(current_codegen_options(), io_memory_bytes=1048576)):
-        source = dynamic_source(shape=(2, 3, 5408), reduce='head_block', rows=2, rule='nc')
+        source = dynamic_source(shape=(2, 3, 5408), reduce='block', rows=2, rule='nc')
         with pytest.raises(NativeCompilationError, match='instruction bound exceeds'):
             prove_plan(prepare_plan(source), _pipeline=pipeline)
 
@@ -117,3 +117,132 @@ def test_reuse_preserves_caller_limits(pipeline, steps, size):
     with codegen_options(replace(options, program_size_limit_bytes=size - 4)):
         with pytest.raises(NativeCompilationError, match='policy limit'):
             prove_plan(plan, _pipeline=pipeline)
+
+
+@pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
+@pytest.mark.parametrize('shape,rule,values', [
+    ((2, 3, 16), 'nc', [0x3f80] * 3 + [0x4400] + [0x3f80] * 2),
+    ((2, 3, 48), 'ref', [0x3f80] * 2 + [0x4200] + [0x3f80] * 3),
+    ((2, 3, 96), 'ref', [0x3f80] * 2 + [0x4200] + [0x3f80] * 3),
+    ((2, 3, 96), 'nc', [0x3f80] * 3 + [0x4400] + [0x3f80] * 2),
+    ((3, 5, 96), 'ref', [0x3f80, 0x7f80, 0xc200, 0xff80, 0x807f] * 3),
+    ((2, 3, 5408), 'nc', [0x3f80] * 3 + [0x4400] + [0x3f80] * 2),
+])
+def test_head_block_stops_at_each_head(tmp_path, pipeline, shape, rule, values):
+    from atlas_mlir_native.activation_quantize_device import prove_plan
+    from penguin_application import execute
+
+    source = dynamic_source(shape=shape, reduce='head_block', rows=2, rule=rule)
+    raw = b''.join(word.to_bytes(2, 'little') * shape[-1] for word in values)
+    with codegen_options(replace(current_codegen_options(), io_memory_bytes=1048576)):
+        plan = prepare_plan(source)
+        _, _, program, proof, _ = prove_plan(plan, _pipeline=pipeline)
+        codes, exponents = host_reference(source, raw)
+    assert proof['instruction_bound'] <= proof['max_instructions'] == 1_000_000
+    memory = bytearray([0xa5]) * (plan.workspace_bytes + 64)
+    memory[:len(raw)] = raw
+    actual, stats = execute(program, memory, DRAM_BASE, tmp_path / 'run')
+    assert actual == raw + codes + exponents.ljust(plan.exponent_bytes, b'\0') + bytes([0xa5]) * 64
+    expected_reads = {16: 576, 48: 1472}.get(shape[-1], 2 * len(raw))
+    assert stats['dram_read_bytes'] == expected_reads
+
+
+@pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
+@pytest.mark.parametrize('shape,rows,budget', [
+    ((2, 3, 16), 2, 4000),
+    ((8, 9, 4), 8, 13000),
+    ((4, 5, 264), 4, 1_000_000),
+    ((2, 10, 32), 4, 1_000_000),
+])
+def test_head_block_live_lanes(tmp_path, pipeline, shape, rows, budget):
+    from atlas_mlir_native.activation_quantize_device import prove_plan
+    from penguin_application import execute
+
+    source = dynamic_source(shape=shape, reduce='head_block', rows=rows, rule='nc')
+    with codegen_options(replace(current_codegen_options(), io_memory_bytes=1048576,
+                                 execution_instruction_limit=budget)):
+        plan = prepare_plan(source)
+        virtual, _, program, proof, _ = prove_plan(plan, _pipeline=pipeline)
+        assert proof['instruction_bound'] <= proof['max_instructions'] == budget
+        words = [0x3f80] * plan.count
+        words[1] = 0x4400
+        if shape[-1] == 16:
+            words[plan.group_elements + 2] = 0x4400
+        if rows == 4 and shape[-1] == 32:
+            words[plan.group_elements:2 * plan.group_elements] = [0x7f80] * plan.group_elements
+            words[2 * plan.group_elements:plan.head_elements] = [0xff80] * (2 * shape[-1])
+            words[plan.head_elements - 1] = 0x807f
+        if plan.group_elements > 992:
+            assert '^full_chunk_lane(' in virtual
+            words[991] = 0x7f80
+            words[plan.head_elements + 991] = 0xc200
+            words[2 * plan.head_elements + 992] = 0xff80
+            words[2 * plan.head_elements + plan.group_elements - 1] = 0x4400
+        raw = b''.join(word.to_bytes(2, 'little') for word in words)
+        codes, exponents = host_reference(source, raw)
+    memory = bytearray([0xa5]) * (plan.workspace_bytes + 64)
+    memory[:len(raw)] = raw
+    actual, _ = execute(program, memory, DRAM_BASE, tmp_path / 'run')
+    assert actual == raw + codes + exponents.ljust(plan.exponent_bytes, b'\0') + bytes([0xa5]) * 64
+
+
+@pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
+@pytest.mark.parametrize('width,limit,scan', [(16, None, 'all live words'), (96, 2048, 'exceptional tiles')])
+def test_head_block_publication(tmp_path, pipeline, width, limit, scan):
+    import ctypes
+    from pathlib import Path
+
+    from atlas_mlir_native import vector_quantize
+    from penguin_application import Application
+
+    root = Path(__file__).resolve().parents[1]
+    source = dynamic_source(shape=(2, 3, width), reduce='head_block', rows=2, rule='nc')
+    with codegen_options(replace(current_codegen_options(), native_pipeline=pipeline,
+                                 program_size_limit_bytes=limit, io_memory_bytes=1048576)):
+        record = prepare_plan(source).record()
+        out = tmp_path / 'compiled'
+        manifest = vector_quantize.compile_source(None, source, target_source=root, destination=out, limits=None)
+        package = vector_quantize.prepare_c_package(source, out, 'quant', target_source=root)
+    assert manifest['lowering_pipeline'] == pipeline
+    if limit is not None:
+        assert (out / 'program.bin').stat().st_size <= limit
+    assert package.description['quantizer_engine'] == record['engine'] == 'vector'
+    assert package.description['scalar_correction'] == record['exceptional_correction']
+    assert scan in record['exceptional_correction']
+
+    for name, data in package.files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    combined = tmp_path / 'combined'
+    combined.mkdir()
+    (combined / 'probe_combined.c').write_text('#include "quant.c"\n#include "runtime/atlas_host.c"\n')
+    (combined / 'probe_combined.h').write_text("""
+#include "quant.h"
+typedef struct {
+  quant_context region;
+  quant_source_context source;
+  uint8_t workspace[QUANT_WORKSPACE_BYTES];
+} probe_context;
+static int probe_bind(probe_context *ctx, atlas_host *host, atlas_tile_memory_io io, size_t polls) {
+  return quant_bind(&ctx->region, host, io, ctx->workspace, sizeof(ctx->workspace), polls) ||
+         quant_source_bind(&ctx->source, &ctx->region, NULL, 0);
+}
+static int probe_run(probe_context *ctx, const void *const *inputs, void *const *outputs) {
+  return quant_source_dispatch(&ctx->source, inputs, outputs);
+}
+""")
+    raw = b''.join(word.to_bytes(2, 'little') * width for word in [0x3f80] * 3 + [0x4400] + [0x3f80] * 2)
+    codes, exponents = host_reference(source, raw)
+    guard = bytes([0xa5]) * 64
+    argument = ctypes.create_string_buffer(raw, len(raw))
+    outputs = [ctypes.create_string_buffer(b'\xa5' * n, n) for n in (len(codes) + 64, len(exponents) + 64)]
+    app = Application(tmp_path, 'probe', tmp_path / 'runtime-run',
+                      base=DRAM_BASE - 64, size=record['workspace_bytes'] + 128)
+    app.invoke([argument], outputs)
+    assert len(app.stats) == 1
+    uploaded = b''.join(app.words[i].to_bytes(4, 'little') for i in range(len(app.words)))
+    assert uploaded == (out / 'program.bin').read_bytes()
+    assert argument.raw == raw
+    assert [value.raw for value in outputs] == [codes + guard, exponents + guard]
+    assert app.memory == guard + raw + codes + exponents.ljust(record['exponent_bytes'], b'\0') + guard
