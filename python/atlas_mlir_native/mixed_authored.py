@@ -20,7 +20,7 @@ from .authored_rotary import match_rotary, match_split
 from . import dense_alias
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
+    DEVICE_OPS, FAMILIES, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -548,6 +548,7 @@ class AuthoredSource(TypedSource):
         self.dense_aliases = {}
         self.vpu_matches = {}
         self.qk_scales = {}
+        self.pv_inputs = {}
         self.fp32_binaries = {}
         self.fp32_rotaries = {}
         self.fp32_split_offsets = {}
@@ -845,6 +846,7 @@ class AuthoredSource(TypedSource):
         self.layout_inputs.clear()
         self.gathers.clear()
         self.qk_scales.clear()
+        self.pv_inputs.clear()
         self.fp32_binaries.clear()
         self.fp32_rotaries.clear()
         self.fp32_split_offsets.clear()
@@ -880,7 +882,7 @@ class AuthoredSource(TypedSource):
         self._bind_integral_exp2(block)
         self._bind_reductions()
         self.cover_search = None
-        if not self.window_sites:
+        if not self.window_sites and not any("private_pv" in item for item in self.permutation_sites.values()):
             return super().bind_source(block)
 
         from merlin.compiler.placement.automatic import apply_patterns
@@ -888,7 +890,10 @@ class AuthoredSource(TypedSource):
         from atlas_mlir.toolchain import data_root
 
         ops = list(block.ops)
-        regions = window_regions(ops, self.window_sites, producers, self.image_selection)
+        regions = list(window_regions(ops, self.window_sites, producers, self.image_selection))
+        regions.extend(self._pv_regions(ops))
+        if not regions and not self.window_sites:
+            return super().bind_source(block)
         plan = json.loads((data_root() / "global-opt/plan.json").read_text())
         fusion = plan["placement"]["automatic"].get("fusion", {})
         indexed, placement = apply_patterns(block, self.image_selection.design, regions, fusion)
@@ -896,10 +901,31 @@ class AuthoredSource(TypedSource):
         for _, region, _ in placement.regions:
             op = ops[region["ops"][-1]]
             params = region["parameters"]
+            if "input_permutation" in params:
+                self.pv_inputs[op] = op.rhs_codes.owner.inputs[0]
+                continue
             claim = params["window"]
             self.layouts[op] = ((source_family(region["mapping"]), {"window": claim}, ()), params["band"])
             self.layout_inputs[op] = (producers[claim["source"], 0],)
         return indexed
+
+    def _pv_regions(self, ops):
+        from merlin.compiler.placement.automatic import input_permutations
+        from .authored_application import _attention_phase
+        from .source_ops import QuantizeActOp
+
+        declarations = {row.op: row.input_permutation for row in FAMILIES if row.input_permutation}
+        for region in input_permutations(ops, declarations):
+            _, transpose, pv = (ops[i] for i in region["ops"])
+            binding = self.permutation_sites.get(_site(transpose), {})
+            if (binding.get("dtype") != "u8" or not _site(pv) or binding.get("private_pv") != _site(pv)
+                    or self._permutation_match(transpose) is None):
+                continue
+            codes = transpose.inputs[0]
+            if (isinstance(codes.owner, QuantizeActOp) and codes is codes.owner.codes
+                    and pv.rhs_exp is codes.owner.exponent and codes.has_one_use() and pv.rhs_exp.has_one_use()
+                    and self.image_selection.allows(_attention_phase, self, pv, "proof", operation=pv, transpose_rhs=True)):
+                yield region
 
     def _bind_reductions(self):
         from .authored_application import _staged_phase
@@ -1219,6 +1245,8 @@ class AuthoredSource(TypedSource):
             return (self.dense_aliases[op],)
         if op in self._fp32_cast_inputs:
             return self._fp32_cast_inputs[op]
+        if op in self.pv_inputs:
+            return (op.lhs_codes, op.lhs_exp, self.pv_inputs[op], op.rhs_exp)
         if op in self.qk_scales:
             return self.qk_scales[op].operands
         if op in self.layout_inputs:

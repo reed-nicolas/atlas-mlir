@@ -104,6 +104,8 @@ def _describe(adapter, *, views=False, authored=False):
         from .connected import schedule as select_schedule
 
         commands, schedule = select_schedule(adapter, commands, aliases)
+        if getattr(adapter, "pv_inputs", None):
+            schedule["pattern_search"] = adapter.cover_search
     edges = {"aliases": aliases} if aliases else {}
     regions = assemble_regions(commands, adapter.returns, inputs=(*adapter.inputs, *adapter.bindings), **edges)
     description = {"inputs": adapter.inputs, "bindings": adapter.bindings, "instructions": commands,

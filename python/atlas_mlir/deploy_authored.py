@@ -44,7 +44,7 @@ def tile_mapping(source):
     return MAPPINGS[selected]
 
 
-def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
+def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None, pv_inputs=None):
     from atlas_mlir_native import dense_alias
     from atlas_mlir_native.authored_application import _DEVICE_BUILDERS
     from atlas_mlir_native.families import FAMILIES, QK_SCALE, family, vpu_family
@@ -70,6 +70,14 @@ def _check_contraction_units(calls, unit, mixed, qk_scales, chains=None):
         key, = region['operations']
         op = instructions[key]
         row = family(op) or vpu_family(op)
+        site = (pv_inputs or {}).get(key)
+        if site is not None:
+            if (row is None or not row.input_permutation or call.get('source_sites') != [site]
+                    or call.get('source_families') != {site: 'permute'}
+                    or call.get('permutation') != list(row.input_permutation[1])):
+                raise Refusal('published PV input differs from its placed permutation')
+        elif row and row.input_permutation and ('permutation' in call or 'source_families' in call):
+            raise Refusal('unexpected PV input permutation')
         name = call.get('family')
         if name is not None and name not in families:
             raise Refusal(f'unknown published accelerator family {name!r}')
@@ -129,6 +137,7 @@ class AuthoredStages:
         adapter = mixed.adapter
         self.qk_scales = {key: (_site(op), _site(adapter.qk_scales[op]))
                           for key, op in adapter.nodes.items() if op in adapter.qk_scales}
+        self.pv_inputs = {key: _site(op.rhs_codes.owner) for key, op in adapter.nodes.items() if op in adapter.pv_inputs}
         self.chains = {}
         for keys in adapter.chains:
             records = []
@@ -202,7 +211,7 @@ class AuthoredStages:
                         })
         deployment = json.loads((out / 'compiled/application/deployment.json').read_text())
         mixed = json.loads((out / 'compiled/mixed/program.json').read_text())
-        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains)
+        _check_contraction_units(deployment['calls'], unit, mixed, self.qk_scales, self.chains, self.pv_inputs)
         source = context['authored_export']
         binding = context['authored_capture_binding']
         calls = [member for call in deployment['calls'] for member in call.get('members', [call])]

@@ -84,6 +84,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                               llvm::cl::desc("Packed contraction boundary and terminal arithmetic")};
   Option<unsigned> loadSides{*this, "load-sides", llvm::cl::init(0),
                              llvm::cl::desc("Resident side slots initialized by this image (bit mask)")};
+  Option<bool> transposeRhs{*this, "transpose-rhs", llvm::cl::init(false),
+                            llvm::cl::desc("Packed weight panels arrive in K by N order")};
   Option<unsigned> tileCount{*this, "tile-count", llvm::cl::init(1),
                              llvm::cl::desc("Consecutive packed tiles streamed by one counted loop")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
@@ -121,6 +123,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     const bool packed = !readout.empty();
     const bool scoreScale = readout == "qk_scale";
+    if (transposeRhs && ((readout != "partial" && readout != "scale") ||
+                         source.getNumResults() != 1 || !weightProducer.empty())) {
+      source.emitError("expected a packed single-result contraction with private RHS panels");
+      return signalPassFailure();
+    }
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
         (!packed && tileCount != 1) ||
         (packed &&
@@ -348,6 +355,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         weight = weights[previous->second];
       } else {
         Value sourceWeight = valueOf(tile->getOperand(1));
+        if (transposeRhs)
+          sourceWeight = VirtualXLUTransposeOp::create(b, loc, fp8, sourceWeight).getDst();
         auto load = VirtualMXULoadWeightOp::create(b, loc, token, wType, state, sourceWeight, unit);
         state = load.getNext();
         weight = load.getWeight();
@@ -472,6 +481,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       llvm::json::Object record{{"schema", "atlas.oot.tile-abi.v1"}, {"entry", name},
                                 {"inputs", std::move(inputs)}, {"outputs", std::move(outputs)}};
+      if (transposeRhs)
+        record["rhs_layout"] = "kn";
       if (packed)
         record["resident_vmem"] = llvm::json::Object{
             {"address", kAtlasVmemBusBase + 4 * kAtlasContractionSideWord},

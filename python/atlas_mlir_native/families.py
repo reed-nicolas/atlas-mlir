@@ -42,6 +42,7 @@ class Family:
     literals: tuple = ()
     standalone_device_producers: tuple = ()
     standalone_broadcast: bool = False
+    input_permutation: tuple = ()
     cast: tuple = ()  # input dtype, output dtype, exact float policy
     plan: str = ""
     axes: str = ""
@@ -302,7 +303,7 @@ FAMILIES = (
     Family("qlinear", "atlas.qlinear"),
     Family("qconv2d", "atlas.qconv2d"),
     Family("qk_matmul", "atlas.qk_matmul"),
-    Family("pv_matmul", "atlas.pv_matmul"),
+    Family("pv_matmul", "atlas.pv_matmul", input_permutation=(2, (0, 1, 3, 2))),
     Family("f32_to_bf16", source="aten.to.dtype", lowered=(("arith.truncf", "linalg.yield"),),
            cast=("f32", "bf16", PYTORCH_RNE),
            standalone_device_producers=("qk_matmul", "pv_matmul")),

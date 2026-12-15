@@ -700,6 +700,22 @@ def _live_export_nodes(saved):
     return graph.nodes
 
 
+def _private_pv(node):
+    if len(node.users) != 1:
+        return None
+    pv, = node.users
+    if str(pv.target) != "atlas.pv_matmul.default" or len(pv.args) < 4 or pv.args[2] is not node:
+        return None
+    codes, exponent = node.args[0], pv.args[3]
+    if (getattr(codes, "target", None) is not operator.getitem or len(codes.users) != 1
+            or getattr(exponent, "target", None) is not operator.getitem or len(exponent.users) != 1):
+        return None
+    quantizer = codes.args[0]
+    if (str(quantizer.target) == "atlas.quantize_act.default" and len(quantizer.users) == 2
+            and codes.args == (quantizer, 0) and exponent.args == (quantizer, 1)):
+        return pv.name
+
+
 def _permutation_sites(nodes):
     from torch import Tensor, bfloat16, uint8
     from torch.fx import Node
@@ -729,6 +745,8 @@ def _permutation_sites(nodes):
         sites[node.name] = dict(target=target, operand=operand.name, axes=list(axes),
                                 input_shape=list(input_shape), output_shape=list(output_shape),
                                 dtype="u8" if data.dtype == uint8 else "bf16")
+        if data.dtype == uint8 and (consumer := _private_pv(node)):
+            sites[node.name]["private_pv"] = consumer
     return sites
 
 

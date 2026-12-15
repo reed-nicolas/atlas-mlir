@@ -55,7 +55,7 @@ def test_deploy_refuses_missing_or_mismatched_contraction_unit(tmp_path, mxu, wr
     call = {"placement": "accelerator", "context_index": 0}
     mixed = tmp_path / "compiled/mixed/program.json"
     mixed.parent.mkdir()
-    stages = SimpleNamespace(qk_scales={}, chains={})
+    stages = SimpleNamespace(qk_scales={}, chains={}, pv_inputs={})
     if family == "qk_scale":
         call.update(fused_producer_site="qk_matmul", source_sites=["mul_6"])
         stages.qk_scales[0] = ("mul_6", "qk_matmul")
@@ -133,3 +133,15 @@ def test_deploy_checks_every_member_of_a_selected_dispatch():
             check(call | change)
     with pytest.raises(Refusal, match="unexpected chain"):
         _check_contraction_units([call], "mxu1", placed("atlas.qlinear"), {})
+
+
+def test_pv_input_binding():
+    mixed = placed("atlas.pv_matmul")
+    call = dict(placement="accelerator", context_index=0, unit="mxu1", source_sites=["t"],
+                source_families={"t": "permute"}, permutation=[0, 1, 3, 2])
+    _check_contraction_units([call], "mxu1", mixed, {}, pv_inputs={0: "t"})
+    for change in (dict(permutation=[0, 2, 1, 3]), dict(source_sites=["other"]), dict(source_families={})):
+        with pytest.raises(Refusal, match="PV input"):
+            _check_contraction_units([call | change], "mxu1", mixed, {}, pv_inputs={0: "t"})
+    with pytest.raises(Refusal, match="PV input"):
+        _check_contraction_units([call], "mxu1", mixed, {})

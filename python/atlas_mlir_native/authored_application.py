@@ -250,30 +250,39 @@ def _row_batches(tiles, k, *, bias, masks, row_tiles):
     return low, admitted
 
 
-def _tile_image(tiles, panels, seeded, readout, mask, count=1):
+def _tile_image(tiles, panels, seeded, readout, mask, count=1, *, transpose_rhs=False):
     from .model_executor import _compile
 
     selection = tiles.selection
     geometry = selection.geometry
 
     def build(job):
-        _compile(selection.design, geometry, panels, seeded, job, root=data_root(), onchip=selection.onchip,
-                 readout=readout, load_sides=mask, tile_count=count, mapping=selection.mapping)
+        try:
+            _compile(selection.design, geometry, panels, seeded, job, root=data_root(), onchip=selection.onchip,
+                     readout=readout, load_sides=mask, tile_count=count, mapping=selection.mapping,
+                     transpose_rhs=transpose_rhs)
+        except RuntimeError as error:
+            if not transpose_rhs:
+                raise
+            raise ValueError("cannot lower the transposed RHS image") from error
         root = job / "compiled"
         abi = json.loads((root / "abi.json").read_text())
         raw = (root / "program.bin").read_bytes()
+        if abi.get("rhs_layout", "nk") != ("kn" if transpose_rhs else "nk"):
+            raise ValueError("packed image differs from its selected RHS layout")
         ports, residency = _tile_ports(abi, geometry, panels, seeded, readout, mask, count)
         return raw, ports, False, residency, root
 
-    return (panels, seeded, readout, mask, count), build
+    key = (panels, seeded, readout, mask, count)
+    return ((*key, 1, "kn") if transpose_rhs else key), build
 
 
-def _tiles(tiles, k, *, bias, first_masks, score_scale=False, resident=False):
+def _tiles(tiles, k, *, bias, first_masks, score_scale=False, resident=False, transpose_rhs=False):
     segments = list(tiles.selection.geometry.segments(k))
     terminal = QK_SCALE.name if score_scale else "bias" if bias else "scale"
 
     def image(panels, seeded, readout, mask):
-        key, build = _tile_image(tiles, panels, seeded, readout, mask)
+        key, build = _tile_image(tiles, panels, seeded, readout, mask, transpose_rhs=transpose_rhs)
         return (tiles.resident(key) if resident else tiles.image(key, build))[0]
 
     return [
@@ -474,19 +483,21 @@ static inline int atlas_readout_admitted(uint16_t result, uint16_t bias) {{
                 parts.append(_cast_launch(index, inputs[0], *outputs))
             continue
         panels, seeded, _, _, count = key[:5]
-        if len(key) > 5:
+        transpose_rhs = key[-1] == "kn"
+        if len(key) > 5 and not transpose_rhs:
             parts.append(_row_tile_function(geometry, index, symbol, inputs, outputs, resident, panels, key[5],
                                             len(access)))
             continue
         if count > 1:
-            parts.append(_tile_stream(geometry, index, symbol, inputs, outputs, panels, resident, len(access)))
+            parts.append(_tile_stream(geometry, index, symbol, inputs, outputs, panels, resident, len(access), transpose_rhs))
             continue
         output, = outputs
         calls = []
         for position, port in enumerate(inputs[:2 * panels]):
             operand, count = ("activation", rows) if position % 2 == 0 else ("weight", cols)
             offset = position // 2 * width
-            calls.append(f"""  atlas_panel(ctx->operand, {operand}, stride, offset + {offset}u, {operand}_rows, {count}u);
+            panel = _panel_call(operand, count, f"offset + {offset}u", transpose_rhs)
+            calls.append(f"""  {panel}
   if (ctx->io.write(ctx->io.context, {port['address']}u, ctx->operand, {port['bytes']}u)) return -2;""")
         if seeded:
             seed = inputs[2 * panels]
@@ -498,7 +509,7 @@ static inline int atlas_readout_admitted(uint16_t result, uint16_t bias) {{
             calls.append(f"  if (ctx->io.write(ctx->io.context, {load['address']}u, (const uint8_t *){name}, {cols * 2}u)) return -2;")
         parts.append(f"""
 static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activation, const uint8_t *weight,
-                             size_t stride, size_t offset, size_t activation_rows, size_t weight_rows{side_args}) {{
+                             size_t stride, size_t offset, size_t activation_rows, size_t weight_extent{side_args}) {{
 {chr(10).join(calls)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(access)}u);
@@ -510,13 +521,22 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
     return "\n".join(parts)
 
 
-def _tile_stream(geometry, index, symbol, inputs, outputs, panels, resident, buffers):
+def _panel_call(operand, extent, offset, transpose_rhs, index=""):
+    if operand == "weight" and transpose_rhs:
+        return (f"atlas_panel(ctx->operand, weight{index} + ({offset}) * weight_extent{index}, "
+                f"weight_extent{index}, 0, stride - ({offset}) < {extent}u ? stride - ({offset}) : {extent}u, {extent}u);")
+    rows = "weight_extent" if operand == "weight" else "activation_rows"
+    return f"atlas_panel(ctx->operand, {operand}{index}, stride, {offset}, {rows}{index}, {extent}u);"
+
+
+def _tile_stream(geometry, index, symbol, inputs, outputs, panels, resident, buffers, transpose_rhs):
     rows, cols, width = geometry.tile_m, geometry.tile_n, geometry.tile_k
     count, stride = len(outputs), inputs[2 * panels]["address"] - inputs[0]["address"]
     writes = []
     for position, port in enumerate(inputs[:2 * panels]):
         operand, extent = ("activation", rows) if position % 2 == 0 else ("weight", cols)
-        writes.append(f"""    atlas_panel(ctx->operand, {operand}[tile], stride, {position // 2 * width}u, {operand}_rows[tile], {extent}u);
+        panel = _panel_call(operand, extent, f"{position // 2 * width}u", transpose_rhs, "[tile]")
+        writes.append(f"""    {panel}
     if (ctx->io.write(ctx->io.context, {port['address']}u + tile * {stride}u, ctx->operand, {port['bytes']}u)) return -2;""")
     side_args, sides = "", []
     for load in resident["loads"]:
@@ -526,7 +546,7 @@ def _tile_stream(geometry, index, symbol, inputs, outputs, panels, resident, buf
     return f"""
 static int atlas_tiles_{index}(atlas_authored_context *ctx, const uint8_t *const *activation,
                               const uint8_t *const *weight, size_t stride, const size_t *activation_rows,
-                              const size_t *weight_rows{side_args}) {{
+                              const size_t *weight_extent{side_args}) {{
   for (size_t tile = 0; tile < {count}u; ++tile) {{
 {chr(10).join(writes)}
   }}
@@ -594,14 +614,14 @@ static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activa
 """
 
 
-def _tile_calls(geometry, k, selected, side_mask, weight_stride):
+def _tile_calls(geometry, k, selected, side_mask, weight_stride, *, rhs_extent="nr"):
     calls, offset = [], 0
     for panels, images in selected:
         variants = []
         for mask, index in images.items():
             sides = "".join(f", {name}" for slot, name in enumerate(_SIDE_NAMES) if mask & (1 << slot))
             variants.append((mask, f"atlas_tile_{index}(ctx, activation + row * {k}u, weight + col * {weight_stride}u, "
-                                   f"{k}u, {offset}u, mr, nr{sides})"))
+                                   f"{k}u, {offset}u, mr, {rhs_extent}{sides})"))
         if len(variants) > 1:
             calls.append(f"      const unsigned side_mask = {side_mask};")
         for mask, call in variants[:-1]:
@@ -1239,13 +1259,14 @@ def _attention_contract(op):
     return prod(batch), m, n, k, tuple(not shape for _, shape in exponents)
 
 
-def _attention(geometry, shape, selected, entry):
+def _attention(geometry, shape, selected, entry, *, transpose_rhs=False):
     batch, m, n, k, shared = shape
     lhs_index, rhs_index = ("0" if whole else "matrix" for whole in shared)
     rows, cols = geometry.tile_m, geometry.tile_n
     group = cols // geometry.result_registers
     first_matrix = " && !matrix" if all(shared) else ""
-    calls = _tile_calls(geometry, k, selected, f"!row && !col{first_matrix}", k)
+    calls = _tile_calls(geometry, k, selected, f"!row && !col{first_matrix}", 1 if transpose_rhs else k,
+                        rhs_extent=f"{n}u" if transpose_rhs else "nr")
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
@@ -1398,7 +1419,7 @@ def _device_quantize_phase(tiles, op, entry, writes, *, view=None):
     return source, launches
 
 
-def _attention_groups(tiles, panels, tiles_per_scale, score_scale):
+def _attention_groups(tiles, panels, tiles_per_scale, score_scale, transpose_rhs):
     readout = QK_SCALE.name if score_scale else "scale"
 
     def plan(count):
@@ -1421,10 +1442,13 @@ def _attention_groups(tiles, panels, tiles_per_scale, score_scale):
     if best is None:
         return None
     sizes, images = best
+    if transpose_rhs:
+        images = {(size, mask): _tile_image(tiles, panels, False, readout, mask, size, transpose_rhs=True)
+                  for size, mask in images}
     return sizes, {variant: tiles.image(*image)[0] for variant, image in images.items()}
 
 
-def _streamed_attention(geometry, shape, sizes, images, entry):
+def _streamed_attention(geometry, shape, sizes, images, entry, *, transpose_rhs=False):
     batch, m, n, k, shared = shape
     lhs_index, rhs_index = ("0" if whole else "matrix" for whole in shared)
     rows, cols = geometry.tile_m, geometry.tile_n
@@ -1437,8 +1461,8 @@ def _streamed_attention(geometry, shape, sizes, images, entry):
     for position, ((size, first), index) in enumerate(variants):
         condition = f"queued == {size}u && {'!' if first else ''}launched"
         prefix = "" if not position else "else "
-        call = (f"atlas_tiles_{index}(ctx, activation, weight, {k}u, activation_rows, weight_rows" if size > 1 else
-                f"atlas_tile_{index}(ctx, activation[0], weight[0], {k}u, 0u, activation_rows[0], weight_rows[0]")
+        call = (f"atlas_tiles_{index}(ctx, activation, weight, {k}u, activation_rows, weight_extent" if size > 1 else
+                f"atlas_tile_{index}(ctx, activation[0], weight[0], {k}u, 0u, activation_rows[0], weight_extent[0]")
         call += ", tile_scale)" if first else ")"
         dispatch.append(f"        {prefix}{'' if position + 1 == len(variants) else f'if ({condition}) '}status = {call};")
     return f"""
@@ -1448,7 +1472,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
   float *result = outputs[0];
   const uint8_t *activation[{count}], *weight[{count}];
-  size_t activation_rows[{count}], weight_rows[{count}], origin[{count}], queued = 0{", launched = 0" * tracked};
+  size_t activation_rows[{count}], weight_extent[{count}], origin[{count}], queued = 0{", launched = 0" * tracked};
   uint16_t tile_scale[{cols}];
   for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
     const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}];
@@ -1458,9 +1482,9 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     for (size_t row = 0; row < {m}u; row += {rows}u) {{
       for (size_t col = 0; col < {n}u; col += {cols}u) {{
         activation[queued] = lhs + matrix * {m * k}u + row * {k}u;
-        weight[queued] = rhs + matrix * {n * k}u + col * {k}u;
+        weight[queued] = rhs + matrix * {n * k}u + col * {1 if transpose_rhs else k}u;
         activation_rows[queued] = {m}u - row < {rows}u ? {m}u - row : {rows}u;
-        weight_rows[queued] = {n}u - col < {cols}u ? {n}u - col : {cols}u;
+        weight_extent[queued] = {f"{n}u" if transpose_rhs else f"{n}u - col < {cols}u ? {n}u - col : {cols}u"};
         origin[queued] = (matrix * {m}u + row) * {n}u + col;
         if (++queued < {count}u && !(row + {rows}u >= {m}u && col + {cols}u >= {n}u{last})) continue;
         int status;
@@ -1468,7 +1492,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
         if (status) return status;
         for (size_t tile = 0; tile < queued; ++tile) {{
           for (size_t i = 0; i < activation_rows[tile]; ++i) {{
-            for (size_t j = 0; j < weight_rows[tile]; ++j) {{
+            for (size_t j = 0; j < {f"{cols}u" if transpose_rhs else "weight_extent[tile]"}; ++j) {{
               const size_t physical = tile * {rows * cols}u + (j / {group}u) * {rows * group}u + i * {group}u + j % {group}u;
               const uint16_t word = ctx->result[physical];
               if (!atlas_readout_admitted(word, 0)) return -3;
@@ -1487,27 +1511,30 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False):
+def _attention_phase(tiles, adapter, operation, entry, *, score_scale=False, transpose_rhs=False):
     geometry = tiles.selection.geometry
     shape = _attention_contract(operation)
     batch, m, n, k = shape[:4]
+    if transpose_rhs and (score_scale or (geometry.tile_n, geometry.tile_k) != (32, 32) or n % 32):
+        raise ValueError("XLU needs full 32-column RHS panels")
     per_matrix = -(-m // geometry.tile_m) * -(-n // geometry.tile_n)
     tiles_per_scale = per_matrix * batch if all(shape[4]) else per_matrix
     segments = list(geometry.segments(k))
-    groups = (_attention_groups(tiles, segments[0][0], tiles_per_scale, score_scale)
+    groups = (_attention_groups(tiles, segments[0][0], tiles_per_scale, score_scale, transpose_rhs)
               if len(segments) == 1 and tiles_per_scale > 1 else None)
     if groups is not None:
         sizes, images = groups
         launches = [images[size, int(not position)] for _ in range(batch * per_matrix // tiles_per_scale)
                     for position, size in enumerate(sizes)]
-        return _streamed_attention(geometry, shape, sizes, images, entry), launches
+        return _streamed_attention(geometry, shape, sizes, images, entry, transpose_rhs=transpose_rhs), launches
     reuse = m > geometry.tile_m or n > geometry.tile_n or (batch > 1 and all(shape[4]))
-    selected = _tiles(tiles, k, bias=False, first_masks=(1, 0) if reuse else (1,), score_scale=score_scale)
+    selected = _tiles(tiles, k, bias=False, first_masks=(1, 0) if reuse else (1,),
+                      score_scale=score_scale, transpose_rhs=transpose_rhs)
     launches = [images[int(row == col == 0 and (matrix == 0 or not all(shape[4])))] if len(images) > 1
                 else next(iter(images.values()))
                 for matrix in range(batch) for row in range(0, m, geometry.tile_m)
                 for col in range(0, n, geometry.tile_n) for _, images in selected]
-    return _attention(geometry, shape, selected, entry), launches
+    return _attention(geometry, shape, selected, entry, transpose_rhs=transpose_rhs), launches
 
 
 def _linear_phase(tiles, adapter, operation, entry, *, packed=False):
@@ -1842,6 +1869,17 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                 calls[index]["elided_sites"] = ([window["pad_site"]] if window["pad_site"] else []) + window["sites"][1:]
             calls[index].update(family=match[0].name, source_sites=sites, **match[1],
                                 launches_per_invocation=len(launches), dma_bytes_per_invocation=dma_bytes)
+        elif step.target == "device" and ops[0] in getattr(adapter, "pv_inputs", {}):
+            op, = ops
+            if reads != list(adapter.covered_inputs(op)) or writes != list(op.results):
+                raise ValueError("PV differs from its selected input permutation")
+            source, launches = _attention_phase(tiles, adapter, op, entry, transpose_rhs=True)
+            sources.append(source)
+            site, = op.rhs_codes.owner.attributes["prov.original_sites"]
+            calls[index].update(launches_per_invocation=len(launches), unit=selection.unit,
+                                source_families={site.data: "permute"}, source_sites=[site.data],
+                                permutation=list(row.input_permutation[1]))
+            entries.append((entry, None))
         elif step.target == "device":
             if len(ops) != 1 or reads != list(ops[0].operands):
                 raise ValueError("authored contraction differs from placed operand order")

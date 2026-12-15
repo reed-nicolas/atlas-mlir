@@ -94,6 +94,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
     readout = context.get("atlas_authored_readout")
     load_sides = context.get("atlas_load_sides", 0)
     tile_count = context.get("atlas_tile_count", 1)
+    transpose_rhs = context.get("atlas_transpose_rhs", False)
+    if type(transpose_rhs) is not bool or transpose_rhs and (row or readout not in ("scale", "partial")):
+        raise ValueError("invalid packed RHS layout")
     if readout not in (None, "partial", "scale", "bias", "qk_scale"):
         raise ValueError("unsupported authored contraction readout")
     if type(load_sides) is not int or not 0 <= load_sides <= 3 or (load_sides and readout is None):
@@ -156,6 +159,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             options = f"abi-report=abi.json window-base={geometry.input_base}"
             if readout is not None:
                 options += f" authored-readout={readout} load-sides={load_sides} tile-count={tile_count}"
+            if transpose_rhs:
+                options += " transpose-rhs=true"
+                products["VTRPOSE_XLU"] = sum(count for name, count in products.items() if name.startswith("VMATMUL"))
             lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
             abi = json.loads(abi_path.read_text())
             input_bytes = (sum(port["bytes"] for port in abi["inputs"]) if readout is not None
