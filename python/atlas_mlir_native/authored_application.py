@@ -511,12 +511,14 @@ def _layout(adapter, types, tiles, *, sequences, clock, workspace_bytes, calls):
     limit = functional_instruction_limit()
     if any(type(bound) is not int or not 0 < bound <= limit for bound in bounds):
         raise ValueError("placed image lacks a valid launch bound")
+    for image, bound in zip(image_rows, bounds, strict=True):
+        image["launch_instruction_bound"] = bound
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
                       host_linker_abi="symbolic_reservations_v1", host_allocation=host, host_map=host_map,
                       inputs=inputs, outputs=outputs, hash_ranges=outputs, allocations=allocations,
                       provider=provider, window=window, parameters=parameters,
                       max_polls=host_poll_budget(max(bounds)),
-                      calls=calls,
+                      calls=calls, launch_image_indices=sequences,
                       window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
     if target_memory is not None:
         deployment["target_memory"] = target_memory

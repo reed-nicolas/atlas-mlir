@@ -208,6 +208,27 @@ def device_initial_loads(deployment, device, arena=b""):
                       capacity_bytes=capacity)
 
 
+def checked_launch_trace(deployment, launches):
+    images = deployment["provider"]["images"]
+    indices = []
+    for call, sequence in zip(deployment["calls"], deployment["launch_image_indices"], strict=True):
+        if len(sequence) != call["launches_per_invocation"]:
+            raise AssertionError("launch count differs from the published call")
+        indices.extend(sequence)
+    trace = []
+    for index, launch in zip(indices, launches, strict=True):
+        if type(index) is not int or not 0 <= index < len(images):
+            raise AssertionError("invalid published image index")
+        image = images[index]
+        bound = image["launch_instruction_bound"]
+        retired = launch["instructions"]
+        if (image["sha256"] != launch["image_sha256"] or type(bound) is not int
+                or type(retired) is not int or not 0 < retired <= bound):
+            raise AssertionError("executed image or instruction count differs from its proof")
+        trace.append([index, retired])
+    return trace
+
+
 def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
              atlas_root):
     from penguin_runtime import PenguinFunctionalRuntime, resident_schedule
@@ -296,6 +317,8 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
         host_counters=counters,
         runtime_path="execution/runtime.json", runtime_sha256=digest((output / "execution/runtime.json").read_bytes()),
         public_buffers_hashed_at_published_addresses=True, immutable_buffers_unchanged=True)
+    if "launch_image_indices" in deployment:
+        record["launch_trace"] = checked_launch_trace(deployment, execution["launches"])
     write_json(output / "result.json", record)
     return record
 
