@@ -1,8 +1,8 @@
-from .virtual_quantizer import BF16, FP8, SLOT, STATE, Builder, exponent
+from .virtual_quantizer import BF16, FP8, SLOT, STATE, Builder, exponent, finite_max
 from .vpu_image import TILE, TileReduction
 
 
-def program(plan, row, *, phase=None):
+def program(plan, row, *, phase=None, group_scan=False):
     inputs, outputs = plan.ports()
     output_base = outputs[0]["address"]
     extent = sum(port["bytes"] for port in outputs)
@@ -26,6 +26,25 @@ def program(plan, row, *, phase=None):
         return b.binary("add", address, b.constant(words * byte_width))
 
     def reduce_group(state, src):
+        if not single and not group_scan:
+            # Pair lanes for whole tiles. With a separate tail scan the
+            # shorter halfword loop keeps the combined image compact.
+            masks = min_mask, max_mask
+
+            def reduce_tile(state, unused, pointer, maximum):
+                state, tile = b.load_bf16(state, pointer, TILE)
+                state, maximum = finite_max(b, reduction, masks, scratch, "full_", state, tile,
+                                            TILE, maximum, pairs=not tail)
+                return state, [tile_at(pointer, TILE, 2), maximum]
+
+            state, (_, maximum) = b.loop("reduce", state, tiles,
+                                         [(src, "i32"), (b.constant(0), "i32")], reduce_tile)
+            if tail:
+                state, tile = b.load_bf16(state, tile_at(src, tiles * TILE, 2), tail)
+                state, maximum = finite_max(b, reduction, masks, scratch, "tail_", state, tile,
+                                            width - tiles * TILE, maximum)
+            return state, maximum, None
+
         def reductions(state, src, lanes, minimum, maximum):
             state, tile = b.load_bf16(state, src, lanes)
             return state, *reduction.combine((minimum, maximum), tile)

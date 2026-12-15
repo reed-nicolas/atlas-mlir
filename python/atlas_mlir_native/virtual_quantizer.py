@@ -50,17 +50,26 @@ class Builder(ScalarBuilder):
         return self.op('virtual_slot_load', operands, types, [STATE, 'i32'],
                        'kind = "lhu", byte_offset = 0 : i32')
 
-    def scan(self, label, state, slot, tile, count, maximum):
+    def scan(self, label, state, slot, tile, count, maximum, limit=None, *, pairs=False):
         state = self.save(state, slot, tile, BF16)
 
-        def lane(state, index, maximum):
-            state, value = self.load(state, slot, index)
+        def merge(maximum, value):
             value = self.binary("and", value, self.constant(0x7fff))
             update = self.binary("and", self.compare("ult", maximum, value),
-                                 self.compare("ult", value, self.constant(0x7f80)))
-            return state, [self.select(value, maximum, update)]
+                                 self.compare("ult", value, limit or self.constant(0x7f80)))
+            return self.select(value, maximum, update)
 
-        state, (maximum,) = self.loop(label, state, count, [(maximum, "i32")], lane)
+        def lane(state, index, maximum):
+            if not pairs:
+                state, value = self.load(state, slot, index)
+                return state, [merge(maximum, value)]
+            state, pair = self.op('virtual_slot_load', [state, slot, index], [STATE, SLOT, 'i32'],
+                                  [STATE, 'i32'], 'kind = "lw", byte_offset = 0 : i32')
+            maximum = merge(maximum, pair)
+            return state, [merge(maximum, self.binary('shr', pair, self.constant(16)))]
+
+        trips = count // 2 if pairs else count
+        state, (maximum,) = self.loop(label, state, trips, [(maximum, "i32")], lane)
         return state, maximum
 
     def extrema_masks(self, state, scratch):
@@ -145,7 +154,22 @@ def exponent(b, maximum, rule):
     return selected, clamped
 
 
-def program(p):
+def finite_max(b, reduction, masks, scratch, label, state, tile, lanes, maximum, *, pairs=False):
+    state, absolute = reduction.handoff(state, scratch, reduction.tile(tile), masks)
+    limit = b.constant(0x7f80)
+    exceptional = b.cmp('uge', absolute, limit)
+    b.emit(f'cf.cond_br {exceptional}, ^{label}exception({state} : {STATE}), ^{label}fast({state} : {STATE})')
+    b.emit(f'^{label}fast(%{label}fast_state: {STATE}):')
+    absolute = b.select(absolute, maximum, b.compare('ult', maximum, absolute))
+    b.emit(f'cf.br ^{label}join(%{label}fast_state, {absolute} : {STATE}, i32)')
+    b.emit(f'^{label}exception(%{label}es: {STATE}):')
+    state, finite = b.scan(label + 'lane', f'%{label}es', scratch, tile, lanes, maximum, limit, pairs=pairs)
+    b.emit(f'cf.br ^{label}join({state}, {finite} : {STATE}, i32)')
+    b.emit(f'^{label}join(%{label}js: {STATE}, %{label}jm: i32):')
+    return f'%{label}js', f'%{label}jm'
+
+
+def program(p, *, group_scan=False):
     if p.width != 2 or any(n % 32 for n in (p.count, p.group_elements)) or p.count % p.group_elements:
         raise ValueError('ordinary virtual quantizer body requires complete aligned BF16 groups')
     b = Builder()
@@ -172,7 +196,18 @@ def program(p):
     more = b.cmp('ult', '%gi', c(groups))
     b.emit(f'cf.cond_br {more}, ^group_body(%gs : {STATE}), ^finish(%gs : {STATE})')
     b.emit(f'^group_body(%gbs: {STATE}):')
-    if p.attrs['mode'] == 'dynamic':
+    if p.attrs['mode'] == 'dynamic' and not single_tile and not group_scan:
+        reduction = TileReduction(b, QUANTIZE_ROW)
+
+        def reduce_tile(state, index, pointer, maximum):
+            state, tile = b.load_bf16(state, pointer, lanes)
+            state, maximum = finite_max(b, reduction, masks, scratch, '', state, tile, lanes, maximum)
+            return state, [add(pointer, c(lanes * 2)), maximum]
+
+        state, (_, maximum) = b.loop('amax', '%gbs', p.group_elements // lanes,
+                                     [('%gip', 'i32'), (c(0), 'i32')], reduce_tile)
+        exp, clamped = exponent(b, maximum, p.attrs['rule'])
+    elif p.attrs['mode'] == 'dynamic':
         reduction = TileReduction(b, QUANTIZE_ROW)
         if cache_input:
             state, cached_tile = b.load_bf16('%gbs', '%gip', lanes)

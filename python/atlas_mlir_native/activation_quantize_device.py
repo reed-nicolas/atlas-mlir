@@ -64,7 +64,7 @@ class QuantizePlan:
             result.update(schema='atlas.activation_quantize_vector_plan.v1',
                           engine='vector' if vector_path else 'unsupported_device_body',
                           qualification='ordinary virtual scheduling, allocation, DMA, MXU, tile, CFG, source-memory and buffer contracts',
-                          exceptional_correction='scalar finite-only scan of exceptional groups',
+                          exceptional_correction='scalar finite-only scan of exceptional tiles',
                           exponent_selection='scalar once per authored group')
         return result
 
@@ -131,6 +131,18 @@ def virtual_program(plan):
 
 def prove_plan(plan, *, target_source=None, limits=None, _pipeline=None):
     """Lower and prove a body without publishing files or creating directories."""
+    from math import gcd
+    from .virtual_quantizer import program
+
+    virtual = virtual_program(plan)
+    if plan.attrs['mode'] == 'dynamic' and plan.group_elements != gcd(1024, plan.group_elements):
+        # Reuse must not expand the set of accepted shapes or caller budgets.
+        # Apply the same pipeline and limits to the original group traversal.
+        _prove_program(program(plan, group_scan=True), target_source, limits, _pipeline)
+    return _prove_program(virtual, target_source, limits, _pipeline)
+
+
+def _prove_program(virtual, target_source, limits, _pipeline):
     import json
     import os
     from pathlib import Path
@@ -140,7 +152,6 @@ def prove_plan(plan, *, target_source=None, limits=None, _pipeline=None):
         from atlas_mlir.toolchain import data_root
         target_source = data_root()
     tools=Path(os.environ.get('ATLAS_OOT_BIN_DIR', Path(target_source)/'build/bin'))
-    virtual=virtual_program(plan)
     pipeline = _native_pipeline() if _pipeline is None else _pipeline
     if pipeline not in ("mandatory", "optimized"):
         raise ValueError("unknown quantizer proof pipeline")

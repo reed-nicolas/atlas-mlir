@@ -57,7 +57,6 @@ def host_reference(source, raw):
         return codes.raw, exps.raw
 
 
-@unittest.skipUnless((BIN/'atlas-opt').is_file(), 'build Atlas tools')
 class QuantizerVirtualPipelineTest(unittest.TestCase):
     def test_counted_loop_source_has_no_machine_resources(self):
         source = dynamic_source(shape=(1, 64), reduce='tensor')
@@ -72,8 +71,17 @@ class QuantizerVirtualPipelineTest(unittest.TestCase):
         self.assertIn('arith.constant 2048 : i32', text)
         self.assertIn('arith.constant 1024 : i32', text)
         self.assertIn('^lane(', text)
-        self.assertEqual(text.count('"atlas.virtual_slot_load"'), 3)
-        self.assertEqual(text.count('"atlas.virtual_slot_store"'), 1)
+        slots = re.findall(r'"atlas.virtual_slot_(load|store)"\((.*?)\) \{kind = "(\w+)", byte_offset = 0 : i32\}', text)
+        self.assertEqual(text.count('"atlas.virtual_slot_'), 5)
+        self.assertEqual([(op, kind) for op, _, kind in slots],
+                         [('store', 'sw'), ('store', 'sw'), ('load', 'lw'), ('load', 'lhu'), ('store', 'sw')])
+        low, high, pair, scan, exponent = [args.split(', ') for _, args, _ in slots]
+        constants = dict(re.findall(r'(%\w+) = arith.constant (-?\d+) : i32', text))
+        self.assertEqual([int(constants[mask[2]]) & 0xffffffff for mask in (low, high)], [0xffff7fff, 0x7fffffff])
+        self.assertEqual([low[1], high[1], scan[1]], [pair[1]] * 3)
+        self.assertEqual(scan[2:], ['%lane_i'])
+        self.assertNotEqual(exponent[1], pair[1])
+        self.assertEqual(len(exponent), 4)
         single = virtual_program(prepare_plan(dynamic_source(shape=(1, 64, 64), reduce='head')))
         self.assertEqual(len(text.splitlines()), len(single.splitlines()))
 

@@ -1730,11 +1730,10 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
             launches = [batch["image"] for batch in quantizer_launches]
             sources.append(source)
             finite = sum(batch["load_bytes"] + batch["store_bytes"] for batch in quantizer_launches)
-            extra = sum(batch["groups"] * batch["exceptional_group_load_bytes"] for batch in quantizer_launches)
             source_site, = ops[0].attributes["prov.original_sites"]
             reference_site = adapter.quantizer_reference_sites[source_site.data]
             calls[index].update(family=row.name, launches_per_invocation=len(launches),
-                                dma_bytes_per_invocation=finite, dma_max_bytes_per_invocation=finite + extra,
+                                dma_bytes_per_invocation=finite, dma_max_bytes_per_invocation=finite,
                                 quantizer_launches=quantizer_launches, source_sites=[source_site.data],
                                 reference_sites=[reference_site])
             entries.append((entry, None))

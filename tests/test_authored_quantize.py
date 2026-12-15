@@ -136,7 +136,7 @@ def test_fp32_static_pack_rounds_before_packing(target, quantize, tmp_path):
         baseline = codes.copy()
 
 
-@pytest.mark.parametrize("width", [31, 1057])
+@pytest.mark.parametrize("width", [31, 1057, 2048])
 def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, width):
     from atlas_mlir_native import families
     from atlas_mlir_native.reference_eval import placed_device
@@ -173,8 +173,15 @@ def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, width):
         assert run.instructions <= proof["instruction_bound"] <= 1_000_000
         traffic = plan.traffic()
         executed = re.findall(r"^L\t\d+\t0\t\s*\d+: dma\.(load|store)\b", run.trace, flags=re.MULTILINE)
-        extra = 0 if case == "finite" else 2 * traffic["exceptional_group_load_commands"]
-        assert executed.count("load") == traffic["load_commands"] + extra
+        assert traffic["exceptional_group_load_commands"] == traffic["exceptional_group_load_bytes"] == 0
+        reads = [event for event in run.dma if event["op"] == "load"]
+        assert sum(event["bytes"] for event in reads) == traffic["load_bytes"]
+        group_bytes = plan.padded * 2
+        for group in range(plan.groups):
+            start = plan.base + group * group_bytes
+            loaded = sum(e["bytes"] for e in reads if start <= e["addr"] < start + group_bytes)
+            assert loaded == group_bytes * (1 if plan.tiles == 1 else 2)
+        assert executed.count("load") == traffic["load_commands"]
         assert executed.count("store") == traffic["store_commands"]
         if case == "original":
             baseline = codes.copy()
@@ -213,6 +220,55 @@ def test_dynamic_capacity_estimate_bounds_emitted_program(target, tmp_path, widt
     compile_image(plan, *target, out)
     proof = json.loads((out / "instruction_bound.json").read_text())
     assert proof["admitted"] and proof["instruction_bound"] <= 512 + capacity * per_group
+
+
+def test_exceptional_padded_tail_includes_last_live_lane(target, quantize, tmp_path):
+    words = np.full((2, 1057), 0x3f80, dtype="<u2")
+    words[0, -2:] = (0x7f80, 0xc200)
+    words[1, :-1] = 0xff80
+    words[1, -1] = 0x807f
+    plan = QuantizerImage(words.size, None, target[1].input_base, len(words), "last2")
+    image, ports = compile_image(plan, *target, tmp_path / "image")
+    codes, exponents, run = replay(plan, image, ports, words, tmp_path)
+    expected, scales = quantize(torch.from_numpy(words[:, :, None]).view(torch.bfloat16),
+                                "dynamic", "head", "ref", None, "uint8")
+    np.testing.assert_array_equal(codes, expected.numpy()[:, :, 0])
+    np.testing.assert_array_equal(exponents, scales.numpy().reshape(-1))
+    assert exponents.tolist() == [-3, -135]
+    assert sum(e["bytes"] for e in run.dma if e["op"] == "load") == plan.traffic()["load_bytes"]
+
+
+@pytest.mark.parametrize("peak", [1, 2])
+def test_split_maximum_scans_loaded_tiles(target, tmp_path, peak):
+    from atlas_mlir_native.authored_quantize import MaximumImage
+
+    plan = MaximumImage(2048, None, target[1].input_base)
+    image, (inputs, (output,)) = compile_image(plan, *target, tmp_path / "image")
+    words = np.full(plan.elements, 0x3f80, "<u2")
+    words[0], words[peak], words[-1] = 0x7f80, 0xc200, 0xff80
+    dram = [(inputs[0]["address"], words.tobytes())]
+    dram.extend((port["address"], np.array(mask, "<u2").tobytes())
+                for port, mask in zip(inputs[1:], handoff_masks(), strict=True))
+    model, _ = device.penguin()
+    run = model.run_program(image, interlocked=True, scratch=tmp_path, dram=dram,
+                            dump_dram=[(output["address"], output["bytes"])])
+    assert run.halted and run.halt in ("ecall", "ebreak")
+    assert run.dram[0] == (0x4200).to_bytes(output["bytes"], "little")
+    assert sum(e["bytes"] for e in run.dma if e["op"] == "load") == words.nbytes + 128
+    assert plan.traffic()["exceptional_group_load_bytes"] == 0
+
+
+def test_dynamic_image_preserves_caller_limits(target, tmp_path):
+    from dataclasses import replace
+    from atlas_mlir_native.options import codegen_options, current_codegen_options
+
+    plan = QuantizerImage(2048, None, target[1].input_base, 1, "last2")
+    with codegen_options(replace(current_codegen_options(), execution_instruction_limit=50000)):
+        with pytest.raises(ValueError, match="functional instruction budget"):
+            compile_image(plan, *target, tmp_path / "steps")
+    design, geometry, binaries = target
+    with pytest.raises(ValueError, match="instruction memory capacity"):
+        compile_image(plan, design, replace(geometry, imem_bytes=1600), binaries, tmp_path / "size")
 
 
 def test_split_head_proof_requires_both_images(target, monkeypatch):

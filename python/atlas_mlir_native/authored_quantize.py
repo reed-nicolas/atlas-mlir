@@ -1,6 +1,8 @@
 from dataclasses import dataclass, replace
 import json
 from math import prod
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from . import dynamic_body, vpu_image
 from .device_image import prove_instruction_budget
@@ -126,13 +128,12 @@ class QuantizerImage:
     def traffic(self):
         inputs, outputs = self.ports()
         reread = self.exponent is None and self.tiles > 1
-        group_bytes = inputs[0]["bytes"] // self.groups
         return dict(load_bytes=inputs[0]["bytes"] * (1 + reread) + sum(p["bytes"] for p in inputs[1:]),
                     store_bytes=sum(p["bytes"] for p in outputs),
-                    exceptional_group_load_bytes=group_bytes if reread else 0,
+                    exceptional_group_load_bytes=0,
                     load_commands=self.tiles * self.groups * (1 + reread) + len(inputs) - 1,
                     store_commands=self.tiles * self.groups + 1,
-                    exceptional_group_load_commands=self.tiles if reread else 0)
+                    exceptional_group_load_commands=0)
 
 
 class MaximumImage(QuantizerImage):
@@ -147,7 +148,7 @@ class MaximumImage(QuantizerImage):
         payload = inputs[0]["bytes"]
         return dict(load_bytes=payload + sum(p["bytes"] for p in inputs[1:]), store_bytes=maximum["bytes"],
                     load_commands=self.tiles + 2, store_commands=1,
-                    exceptional_group_load_bytes=payload, exceptional_group_load_commands=self.tiles)
+                    exceptional_group_load_bytes=0, exceptional_group_load_commands=0)
 
 
 class HeadPackImage(QuantizerImage):
@@ -236,7 +237,16 @@ def lower_image(plan, design, geometry, binaries, out):
     if plan.exponent is None:
         if not 1 <= plan.groups <= 256:
             raise ValueError("activation quantizer can store at most 256 exponents per launch")
-        source = dynamic_body.program(plan, family("atlas.quantize_act"), phase=plan.phase)
+        row = family("atlas.quantize_act")
+        if plan.tiles > 1 and plan.phase != "pack":
+            # Preserve the original IMEM and execution limits even for a
+            # caller lowering an individual image outside batch selection.
+            with TemporaryDirectory() as directory:
+                work = Path(directory) / "group"
+                group = dynamic_body.program(plan, row, phase=plan.phase, group_scan=True)
+                vpu_image.compile_virtual(group, design, geometry, binaries, work)
+                prove_instruction_budget(work, binaries)
+        source = dynamic_body.program(plan, row, phase=plan.phase)
     else:
         source = virtual_program(plan)
     image, _, _ = vpu_image.compile_virtual(source, design, geometry, binaries, out)
