@@ -1,6 +1,5 @@
 """Single-iteration specialization preserves static and grouped exponents."""
 from dataclasses import replace
-import os
 
 import pytest
 
@@ -13,8 +12,6 @@ from test_already_quantized import quantizer_source
 from test_exponent_restoration import compile_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('source', [
     pytest.param(quantizer_source(count=32), id='static-prefix'),

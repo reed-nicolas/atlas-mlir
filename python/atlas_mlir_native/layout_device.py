@@ -79,16 +79,22 @@ class LayoutPlan:
                     weight_conversion="none", padding="private input tail zero-filled; output tail private")
 
 
-def aligned_gather_segment(input_shape, output_shape, mapping, width):
-    """Prove a raw-byte affine gather before constructing counted transfers."""
+def _validate_gather(input_shape, output_shape, mapping):
     if (mapping.loop_rank != len(output_shape) or len(mapping.coefficients) != len(input_shape)
-            or any(n <= 0 for n in (*input_shape, *output_shape)) or width not in (1, 4, 8)):
+            or any(n <= 0 for n in (*input_shape, *output_shape))):
         raise ValueError("invalid dense gather map or element width")
     for size, origin, row in zip(input_shape, mapping.offsets, mapping.coefficients, strict=True):
         deltas = [step * (extent - 1) for step, extent in zip(row, output_shape, strict=True)]
         if (origin + sum(min(0, d) for d in deltas) < 0
                 or origin + sum(max(0, d) for d in deltas) >= size):
             raise ValueError("gather source map leaves its tensor")
+
+
+def aligned_gather_segment(input_shape, output_shape, mapping, width):
+    """Prove a raw-byte affine gather before constructing counted transfers."""
+    if width not in (1, 4, 8):
+        raise ValueError("invalid dense gather element width")
+    _validate_gather(input_shape, output_shape, mapping)
     offset, strides = _flatten(mapping, input_shape, width)
     segment = _segment(0, output_shape, strides, _strides(output_shape, width), offset, 0, width)
     if segment["mode"] != "dma" or any(step < 0 for step in segment["source_strides"]):
@@ -98,7 +104,7 @@ def aligned_gather_segment(input_shape, output_shape, mapping, width):
 
 def prepare_source(source, *, io_memory_base=None):
     """Plan byte transport in an explicitly selected device I/O window."""
-    from merlin.compiler.lower.c.layout import _element_bytes, _flat_map
+    from merlin.compiler.analysis.programs.storage_encoding import _element_bytes
     from .options import current_codegen_options
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base
     if (type(io_memory_base) is not int or io_memory_base < 0 or io_memory_base % 32
@@ -149,7 +155,7 @@ def prepare_source(source, *, io_memory_base=None):
         if len(operands) != 1 or output.attrs or len(output.index_maps) != 2 or output.index_maps[-1] != identity:
             raise ValueError("device gather needs one affine source map and identity output")
         mapping = output.index_maps[0]
-        _flat_map(mapping, shape, operands[0].type.shape)
+        _validate_gather(operands[0].type.shape, shape, mapping)
         if output.op == "transpose" and (len(mapping.coefficients) != len(shape)
                 or mapping.offsets != (0,) * len(shape)
                 or any(set(row) - {0, 1} or sum(row) != 1 for row in mapping.coefficients)

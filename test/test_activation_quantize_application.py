@@ -1,6 +1,7 @@
 """Exact source grouping, slicing, publication, and C export for quantizers."""
 
 from dataclasses import replace
+import ctypes
 from hashlib import sha256
 import json
 import os
@@ -24,7 +25,6 @@ from test_activation_quantize_device import dynamic_source, host_reference
 def device_kv_enabled():
     with codegen_options(replace(current_codegen_options(), device_kv_quantizer=True)):
         yield
-
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
@@ -71,7 +71,8 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
         source = dynamic_source(shape=(2, 64, 64), reduce="head")
         for captured_pipeline in ("mandatory", "optimized"):
             other = "optimized" if captured_pipeline == "mandatory" else "mandatory"
-            with self.subTest(pipeline=captured_pipeline), patch.dict(os.environ, ATLAS_NATIVE_PIPELINE=other):
+            with self.subTest(pipeline=captured_pipeline), codegen_options(
+                    replace(current_codegen_options(), native_pipeline=other)):
                 proof.reset_mock()
                 plan = prepare_plan(source, _pipeline=captured_pipeline)
                 self.assertTrue(proof.called)
@@ -107,7 +108,6 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
         self.assertEqual(scheduled_reference(source, raw), host_reference(source, raw))
         self.assertEqual(prepare_plan(source).source.outputs, source.outputs)
 
-    @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
     def test_large_application_geometry_reuses_bodies(self):
 
         with codegen_options(replace(current_codegen_options(), io_memory_bytes=4325376)):
@@ -115,7 +115,8 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
         self.assertEqual(len(static.launches), 1)
         self.assertEqual(len(static.bodies), 1)
         for pipeline, packs in (("mandatory", [8] * 4), ("optimized", [8] * 4)):
-            with self.subTest(pipeline=pipeline), patch.dict(os.environ, ATLAS_NATIVE_PIPELINE=pipeline):
+            with self.subTest(pipeline=pipeline), codegen_options(
+                    replace(current_codegen_options(), native_pipeline=pipeline)):
                 dynamic = prepare_plan(dynamic_source(shape=(1, 32, 64, 64), reduce="head"))
                 self.assertEqual(len(dynamic.launches), len(packs))
                 self.assertEqual(len(dynamic.bodies), len(set(packs)))
@@ -162,7 +163,6 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "indivisible dynamic reduction group"):
                 prepare_plan(source)
 
-    @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
     def test_decode_heads_preserve_complete_reduction_groups(self):
         source = dynamic_source(shape=(1, 32, 65, 64), reduce="head", rule="ref", rows=32)
         plan = prepare_plan(source)
@@ -177,7 +177,6 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
             self.assertEqual(launch["exponent_offset_bytes"], head * 4)
             self.assertEqual(launch["exponent_bytes"], 4)
 
-    @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
     def test_window496_heads_keep_one_complete_group_per_launch(self):
         source = dynamic_source(shape=(1, 32, 496, 64), reduce="head")
         plan = prepare_plan(source)
@@ -192,7 +191,6 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
             self.assertEqual(launch["exponent_offset_bytes"], head * 4)
             self.assertEqual(launch["exponent_bytes"], 4)
 
-    @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
     def test_large_head_batching_scales_the_complete_group_budget(self):
         from atlas_mlir_native.options import CodegenOptions, codegen_options
 
@@ -207,34 +205,30 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
                 self.assertEqual(len(plan.launches), 8 // packed)
                 self.assertTrue(all(item["code_bytes"] == packed * length for item in plan.launches))
 
-    @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
-    @patch.dict(os.environ, ATLAS_NATIVE_PIPELINE="optimized")
     def test_machine_bound_rejects_large_aligned_groups_during_planning(self):
-        from atlas_mlir_native.application import AtlasApplicationAdapter
-        from atlas_mlir_native.options import CodegenOptions, codegen_options
+        from atlas_mlir_native.activation_quantize_application import admits_vector_quantizer
 
-        for length in (32736,):
-            with self.subTest(length=length):
-                source = dynamic_source(shape=(1, 1, length), reduce="head", rule="ref")
-                with self.assertRaisesRegex(ValueError, "indivisible dynamic reduction group.*instruction bound"):
-                    prepare_plan(source)
-                self.assertFalse(AtlasApplicationAdapter._is_vector_quantizer(source, source.outputs))
-                with codegen_options(CodegenOptions(device_kv_quantizer=True, execution_instruction_limit=128000000)):
-                    self.assertEqual(len(prepare_plan(source).launches), 1)
+        length = 32736
+        with codegen_options(replace(current_codegen_options(), native_pipeline="optimized")):
+            source = dynamic_source(shape=(1, 1, length), reduce="head", rule="ref")
+            with self.assertRaisesRegex(ValueError, "indivisible dynamic reduction group.*instruction bound"):
+                prepare_plan(source)
+            self.assertFalse(admits_vector_quantizer(source))
+            with codegen_options(replace(current_codegen_options(), execution_instruction_limit=128000000)):
+                self.assertEqual(len(prepare_plan(source).launches), 1)
 
-    @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
     def test_full_tile_head32768_admits_under_default_bound(self):
         from atlas_mlir_native.activation_quantize_device import prepare_plan as body_plan, prove_plan
         source = dynamic_source(shape=(1, 1, 32768), reduce="head", rule="ref")
         for pipeline in ("mandatory", "optimized"):
-            with self.subTest(pipeline=pipeline), patch.dict(os.environ, ATLAS_NATIVE_PIPELINE=pipeline):
+            with self.subTest(pipeline=pipeline), codegen_options(
+                    replace(current_codegen_options(), native_pipeline=pipeline)):
                 plan = prepare_plan(source)
                 self.assertEqual(len(plan.launches), 1)
                 bound = prove_plan(body_plan(plan.bodies[0]))[3]
                 self.assertTrue(bound["admitted"])
                 self.assertLessEqual(bound["instruction_bound"], 1000000)
 
-    @unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
     def test_large_irregular_groups_use_actual_bound_and_selected_limit(self):
         from types import SimpleNamespace
 
@@ -249,7 +243,6 @@ class QuantizerApplicationScheduleTest(unittest.TestCase):
                     prepare_plan(source, limits=SimpleNamespace(functional_instruction_limit=bound - 1))
 
 
-@unittest.skipUnless((BIN / "atlas-opt").is_file(), "select built Atlas tools")
 class QuantizerApplicationCompilationTest(unittest.TestCase):
     def test_multiple_bodies_default_proof_c_export_and_source_seal(self):
         with codegen_options(replace(current_codegen_options(), native_pipeline="optimized", static_quantizer_sizing=True)):
@@ -319,6 +312,86 @@ class QuantizerApplicationCompilationTest(unittest.TestCase):
             compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
             region = prepare_c_package(source, compiled, "head4160", target_source=ROOT)
             self.assertEqual(region.description["launches_per_invocation"], 1)
+
+
+class QuantizerApplicationModelTest(unittest.TestCase):
+    def test_large_irregular_groups_codes_exponents_padding_and_guards(self):
+        from atlas_mlir_native import vector_quantize as device
+        from atlas_mlir_native.limits import functional_instruction_limit
+        from penguin_runtime import PenguinFunctionalRuntime
+        from model_runtime import READ, WRITE, MEMORY
+
+        # Both groups use 32-lane tiles; the second is close to the default
+        # machine-bound limit. The complete group must select one exponent.
+        for length in (4128, 27680):
+            with self.subTest(length=length), tempfile.TemporaryDirectory(prefix="atlas-quantizer-model-") as directory:
+                root = Path(directory)
+                source = dynamic_source(shape=(1, 1, length), reduce="head", rule="ref")
+                compiled = root / "compiled"
+                manifest = compile_source(None, source, target_source=ROOT, destination=compiled, limits=None)
+                exported = prepare_c_package(source, compiled, "quant_test", target_source=ROOT)
+                for filename, data in exported.files.items():
+                    path = root / filename
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                (root / "harness.c").write_text('''#include "quant_test.h"
+static quant_test_context region; static quant_test_source_context source;
+static uint8_t workspace[QUANT_TEST_WORKSPACE_BYTES]; static atlas_host host;
+int run(atlas_host_read32 read,atlas_host_write32 write,atlas_tile_write put,atlas_tile_read get,const void *const *inputs,void *const *outputs) {
+ if(atlas_host_init(&host,(atlas_host_map){0x20000u,0x40000u,131072u},(atlas_host_mmio){read,write,0},(atlas_host_memory){1,0,0}))return 9;
+ if(quant_test_bind(&region,&host,(atlas_tile_memory_io){put,get,0},workspace,sizeof(workspace),8u))return 8;
+ if(quant_test_source_bind(&source,&region,0,0))return 7;
+ return quant_test_source_dispatch(&source,inputs,outputs);
+}
+''')
+                subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-O2",
+                                "quant_test.c", "runtime/atlas_host.c", "harness.c", "-o", "test.so"],
+                               cwd=root, check=True, capture_output=True)
+                library = ctypes.CDLL(str(root / "test.so"))
+                function = library.run
+                function.argtypes = [READ, WRITE, MEMORY, MEMORY, ctypes.POINTER(ctypes.c_void_p),
+                                     ctypes.POINTER(ctypes.c_void_p)]
+                images, plans = [], {}
+                for segment in manifest["segments"]:
+                    leaf = compiled / segment["path"]
+                    binary = (leaf / "program.bin").read_bytes()
+                    images.append(binary)
+                    plans[sha256(binary).hexdigest()] = json.loads((leaf / "execution_plan.json").read_text())
+                plan = device.prepare_plan(prepare_plan(source).bodies[0])
+                runtime = PenguinFunctionalRuntime(ROOT, None, images, root / "run",
+                    memory_bytes=plan.workspace_bytes + 64, image_plans=plans, trace_payloads=False,
+                    compact_dram_prefix=False,
+                    max_instructions=functional_instruction_limit())
+                finite = np.resize(np.array([0, 0x8000, 1, 127, 128, 0x3f88, 0x3f98, 0x3ff8,
+                                             0xbf88, 0xbff8], dtype="<u2"), length)
+                exceptional = finite.copy()
+                exceptional[::19], exceptional[::31] = 0x7f80, 0xffc1
+                # A finite maximum in a mixed final tile catches both splitting
+                # amax and omitting the finite-only exceptional-lane correction.
+                exceptional[-3:] = (0x7f80, 0x7f7f, 0xffc1)
+                subnormal = np.resize(np.array([0x7f80, 0xff80, 0x7fc1, 0xffff], dtype="<u2"), length)
+                subnormal[-2] = 1
+                ca, ea = plan.code_address - plan.io_memory_base, plan.exponent_address - plan.io_memory_base
+                for payload in (finite, exceptional, subnormal):
+                    raw = payload.tobytes()
+                    code, exp = host_reference(source, raw)
+                    initial = bytearray([0xa5]) * len(runtime.memory)
+                    initial[:plan.input_bytes] = raw + bytes(plan.input_bytes - len(raw))
+                    runtime.memory[:] = initial
+                    expected = bytearray(initial)
+                    expected[ca:ea] = code + bytes(ea - ca - len(code))
+                    expected[ea:plan.workspace_bytes] = exp + bytes(plan.exponent_bytes - len(exp))
+                    input_ = ctypes.create_string_buffer(raw)
+                    codes = ctypes.create_string_buffer(bytes([0xa5]) * len(code))
+                    exponents = ctypes.create_string_buffer(bytes([0xa5]) * len(exp))
+                    inputs = (ctypes.c_void_p * 1)(ctypes.addressof(input_))
+                    outputs = (ctypes.c_void_p * 2)(ctypes.addressof(codes), ctypes.addressof(exponents))
+                    self.assertEqual(function(*runtime.callbacks, inputs, outputs), 0, runtime.errors)
+                    self.assertEqual((codes.raw[:-1], exponents.raw[:-1]), (code, exp))
+                    self.assertEqual(bytes(runtime.memory), bytes(expected))
+                result = runtime.finish()
+                self.assertFalse(result["errors"])
+                self.assertEqual(len(result["launches"]), 3)
 
 
 if __name__ == "__main__":

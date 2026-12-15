@@ -10,8 +10,7 @@ from merlin.compiler.semantic.model import (
     TensorType,
     pointwise_identity_maps,
 )
-from merlin.compiler.transforms.pointwise import PointwiseTiling
-from merlin.compiler.quantization.contraction.values import FloatBoundarySpec
+from .pointwise import BF16Input, PointwiseTiling
 
 from .binding import (
     BF16_ACTIVATION_DOMAIN,
@@ -45,8 +44,8 @@ def input_spec():
     # |x| in [2^-32, 2^32], or signed zero. The chopped cube is normal,
     # coefficient products stay normal, and 1+tanh is zero or at least 2^-8.
     # Thus the selected binary primitives never need subnormal results.
-    return FloatBoundarySpec(
-        GELU_POLICY, "bf16", "encode",
+    return BF16Input(
+        GELU_POLICY,
         admitted_code_ranges=((0, 0), (0x2F80, 0x4F80),
                               (0x8000, 0x8000), (0xAF80, 0xCF80)),
     )

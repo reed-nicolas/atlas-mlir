@@ -1,5 +1,4 @@
 """Contiguous affine spans use bounded aligned bursts of arbitrary beat count."""
-import os
 
 import pytest
 
@@ -10,8 +9,6 @@ from test_exponent_restoration import compile_fixture
 from test_layout_device import reference, request
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('source', [
     request('copy', ((192,),), (192,), dtype='i8'),

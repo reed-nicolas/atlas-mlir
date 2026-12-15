@@ -1,6 +1,10 @@
 """Mutable scratch dependencies allow independent transfers to overlap."""
+import json
+from penguin_application import execute
 
-from atlas_mlir_native.binding import DRAM_BASE
+import numpy as np
+import pytest
+from atlas_mlir_native.binding import DRAM_BASE, NATIVE_CHECKS, NATIVE_PIPELINES
 from test_virtual_scheduling import (
     S,
     T,
@@ -12,6 +16,7 @@ from test_virtual_scheduling import (
     scheduled_lines,
     start,
 )
+from test_virtual_ssa import run
 
 P = '!atlas.virtual_spill'
 
@@ -103,3 +108,68 @@ def test_cache_priority_reaches_first_output_through_mutable_slots():
     # Both loads are independent, but B is needed for the first output. The
     # original SSA-only priority could not follow save/restore through B's slot.
     assert order[lines['load_b']] < order[lines['load_a']]
+
+
+def test_rust_random_schedules_preserve_whole_memory(tmp_path):
+    initial = bytearray([0xa5]) * 73728
+    # Raw patterns include NaNs/subnormals; this graph only moves their bytes.
+    rng = np.random.default_rng(62019)
+    initial[:4096] = rng.integers(0, 65536, 2048, dtype='<u2').tobytes()
+    expected = bytearray(initial)
+    expected[65536:67584] = initial[:2048]
+    expected[67584:69632] = initial[2048:4096]
+    expected[69632:71680] = initial[:2048]
+    for seed in (None, *range(8)):
+        source = schedule(fixture(), "enhanced-virtual-scheduling=true",
+                          *((f'random-seed={seed}',) if seed is not None else ()))
+        assert source.returncode == 0, source.stderr
+        machine = run('atlas-opt', source.stdout, *NATIVE_PIPELINES['mandatory'])
+        assert machine.returncode == 0, machine.stderr
+        verified = run('atlas-opt', machine.stdout, *NATIVE_CHECKS, '--verify-atlas-timing')
+        assert verified.returncode == 0, verified.stderr
+        emitted = run('atlas-emit', machine.stdout, '--program-json')
+        assert emitted.returncode == 0, emitted.stderr
+        physical = json.loads(emitted.stdout)
+        actual, _ = execute(physical, initial, DRAM_BASE, tmp_path / str(seed))
+        assert actual == expected
+
+
+@pytest.mark.parametrize('k', [2048, 5632])
+def test_bounded_operand_panels_keep_address_witnesses_and_restores_in_registers(tmp_path, k):
+    from atlas_mlir_native.already_quantized import prepare_source
+    from atlas_mlir_native.quantized_loop import execution_layout, virtual_source
+    from atlas_mlir_native.restoration_budget import instruction_bound
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+    from test_already_quantized import source_request
+    from test_exponent_restoration import compile_fixture
+    from test_quantized_prefix_reuse import memory_fixture
+
+    with codegen_options(CodegenOptions(io_memory_bytes=67108864, execution_instruction_limit=128000000)):
+        plan = prepare_source(source_request(m=64, n=65, k=k, batch=()))
+        layout = execution_layout(plan, operand_reuse='paired-cache')
+        original = virtual_source(plan, layout)
+        scheduled = schedule(original, "enhanced-virtual-scheduling=true")
+        assert scheduled.returncode == 0, scheduled.stderr
+        programs = []
+        for index, virtual in enumerate((original, scheduled.stdout)):
+            machine, physical = compile_fixture(virtual, pipeline="optimized")
+            assert instruction_bound(virtual, machine, physical)['admitted']
+            assert len(physical['instructions']) * 4 <= 131072
+            programs.append(physical)
+        initial = memory_fixture(plan, layout)
+        initial.extend(bytes([0xa5]) * (-len(initial) % 4096))
+        for rejected in (False, True):
+            if rejected:
+                at = layout['exponent_addresses'][1] - DRAM_BASE
+                initial[at:at + 4] = (1000).to_bytes(4, 'little')
+            outputs = []
+            for index, program in enumerate(programs):
+                actual, _ = execute(program, initial, DRAM_BASE, tmp_path / f'state-{index}-{rejected}')
+                start = layout['output_addresses'][0] - DRAM_BASE
+                status = layout['status_address'] - DRAM_BASE
+                end = status + layout['status_bytes']
+                assert actual[:start] == initial[:start]
+                assert actual[end:] == initial[end:]
+                assert bool(int.from_bytes(actual[status:status + 4], 'little')) == rejected
+                outputs.append(actual)
+            assert outputs[0] == outputs[1]

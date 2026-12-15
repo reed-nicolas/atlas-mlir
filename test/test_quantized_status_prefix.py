@@ -1,5 +1,4 @@
 """Completion needs one beat; reserved padding is neither read nor overwritten."""
-import os
 from unittest.mock import patch
 
 import pytest
@@ -15,12 +14,10 @@ from test_exponent_restoration import compile_fixture
 from test_quantized_prefix_reuse import memory_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('shape,policy', [
     ((3,35,33,(),'scalar','row',True), 'ordered'),
-    ((64,65,65,(),'row','row',True), 'batch-panel-cache'),
+    ((64,65,65,(),'row','row',True), 'panel-cache'),
     ((3,35,65,(2,),'batch','batch',False), 'ordered'),
 ])
 def test_status_prefix_preserves_outputs_refusal_reset_and_padding(tmp_path, pipeline, shape, policy):

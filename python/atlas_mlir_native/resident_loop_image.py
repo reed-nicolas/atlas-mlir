@@ -153,11 +153,10 @@ class ResidentLoopImage:
         # was emitted from this source. Replay the trusted virtual construction
         # through the current mandatory tools (or their immutable sizing cache).
         # This runs once per template; bind() never selects or lowers a trip.
-        from merlin.compiler.semantic.search.exploration import SearchLimits
         from .quantized_loop_sizing import size_counted
         from .restoration_budget import fallback_tiles, instruction_bound
 
-        sizing = size_counted(self._plan, target_source=target, limits=SearchLimits())
+        sizing = size_counted(self._plan, target_source=target)
         if sizing.record().get('route') != 'counted':
             raise ValueError('resident template current source replay does not admit a counted image')
         machine = sizing.read('checked/atlas-machine.mlir')

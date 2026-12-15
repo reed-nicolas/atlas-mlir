@@ -15,7 +15,6 @@ from dataclasses import replace
 from math import prod
 from pathlib import Path
 
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
 from merlin.compiler.semantic.model import TensorType
 from merlin.compiler.semantic.target_binding import (
     NativeCompilationError,
@@ -150,6 +149,7 @@ def mixed_boundary_request(region):
 
 def is_staged_mixed(request):
     """Recognize a complete mixed tile DAG with explicit numerical policies."""
+    from merlin.compiler.partition.semantic_regions import extract_semantic_region
     from .binding import MXU1_CAP448_POLICY
 
     pure = [node for node in request.nodes if node.effect == "pure"]
@@ -310,6 +310,7 @@ def staged_memory_plan(request):
 
 def regions(request):
     """Cut exact semantic edges; representation changes are checked below."""
+    from merlin.compiler.partition.semantic_regions import extract_semantic_region
     if (
         request.target_identity != TARGET_IDENTITY
         or request.lowering_policy != "diagnostic"
@@ -564,7 +565,7 @@ def compose_fragments(fragments, *, tools, boundaries_lowered=False, share_bodie
     from xdsl.dialects.func import FuncOp
     from xdsl.printer import Printer
 
-    from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+    from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
 
     if type(share_bodies) is not bool:
         raise ValueError('program body sharing must be Boolean')
@@ -651,7 +652,7 @@ def compile_resident(
     from xdsl.dialects.builtin import IntegerAttr
     from xdsl.printer import Printer
 
-    from merlin.compiler.frontend.linalg_mlir import parse_mlir_text
+    from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
 
     fragments, records = [], []
     unroll, codegen = choose_reduction_unroll(

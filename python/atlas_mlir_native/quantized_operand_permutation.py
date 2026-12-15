@@ -1,15 +1,11 @@
 """Read a private matrix transpose during the existing FP8 tile packing.
 
-Merlin proves complete permutation semantics and ownership. Atlas restricts the
-mapping to unchanged batch axes and its counted unchanged-code MXU route.
+Only an exact last-two-axis swap is legal for this packer.
 """
 from dataclasses import replace
 
-from merlin.compiler.lower.c.layout import permutation_axes
-from merlin.compiler.transforms.operand_permutations import private_operand_permutations
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
+from merlin.compiler.semantic.model import IndexMap, pointwise_identity_maps
 from merlin.compiler.semantic.target_binding import NativeCompilationError
-from merlin.compiler.partition.global_plan import CycleInterval
 
 
 def prepare_source(source):
@@ -23,12 +19,23 @@ def prepare_source(source):
     if len(view.inputs) != 1 or view.id in source.outputs:
         raise ValueError('quantized operand permutation must have one input and remain private')
     base = source.node(view.inputs[0])
-    axes = permutation_axes(base, view)
     rank = len(view.type.shape)
-    if (rank < 2 or axes != (*range(rank - 2), rank - 1, rank - 2)
-            or base.effect not in {'input', 'constant'}):
+    axes = (*range(rank - 2), rank - 1, rank - 2)
+    if (rank < 2 or view.attrs or base.effect not in {'input', 'constant'}
+            or source.physical_extents or source.boundary_layouts or source.output_layouts
+            or base.type != replace(view.type, shape=tuple(view.type.shape[i] for i in axes))
+            or sum(node.inputs.count(base.id) for node in pure) != 1 or base.id in source.outputs):
         raise ValueError('quantized operand permutation must preserve every batch axis')
-    logical = extract_semantic_region(source, tuple(node.id for node in pure if node != view))
+    identity = pointwise_identity_maps(rank, 1)[0]
+    transpose = IndexMap(rank, tuple(identity.coefficients[i] for i in axes), (0,) * rank)
+    if view.index_maps != (transpose, identity):
+        raise ValueError('quantized operand permutation must preserve every batch axis')
+    operand = replace(base, id=view.id, type=view.type, op='input', effect='input')
+    logical = replace(source,
+        nodes=tuple(operand if node == base else node for node in source.nodes if node != view),
+        input_storages=tuple((view.id if key == base.id else key, storage)
+                             for key, storage in source.input_storages),
+        constants=tuple(item for item in source.constants if item.node_id != base.id))
     plan = prepare_contraction(logical)
     if (plan.operand_ids.count(view.id) != 1
             or sum(node.inputs.count(view.id) for node in pure) != 1):
@@ -42,6 +49,8 @@ def prepare_source(source):
 
 
 def alternatives(adapter, source, choices):
+    from merlin.compiler.transforms.operand_permutations import private_operand_permutations
+    from merlin.compiler.partition.global_plan import CycleInterval
     from .quantized_loop_sizing import size_counted
 
     groups = {}

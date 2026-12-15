@@ -31,6 +31,7 @@ from .application_precision import (
 )
 from .binding import TARGET_IDENTITY, AtlasNativeBinding
 from .c_runtime import RUNTIME_SHARED_FILES
+from .quantized_loop_c import CountedLoopPackages
 from .gelu import is_source_gelu
 from .row_softmax import SOFTMAX_POLICY, SOFTMAX_DOMAIN
 from .publication_options import publication_options
@@ -161,7 +162,7 @@ def checked_host_layouts(operations, *, allow_embedding=False, allow_indexed_upd
     return tuple(operations)
 
 
-class AtlasApplicationAdapter(LoopBodyBinding, ResidentParameters, PlatformDeployment):
+class AtlasApplicationAdapter(CountedLoopPackages, LoopBodyBinding, ResidentParameters, PlatformDeployment):
     """Structural first-valid policy, with uncalibrated costs kept unknown.
 
     Source softmax is fused only after its closed-region recognizer succeeds.
@@ -219,30 +220,7 @@ class AtlasApplicationAdapter(LoopBodyBinding, ResidentParameters, PlatformDeplo
                     segments, target_source, state=state)
             if current_codegen_options().application_deployment == 'onchip':
                 return None
-            from dataclasses import replace
-            from .already_quantized import prepare_source
-
-            state = getattr(self, '_resident_loop_packages', {}).get(getattr(representative, 'symbol', None))
-            if (dict(getattr(alternative, 'metadata', ())).get('kind') != 'already_quantized' or state is None
-                    or representative.files is not state['files']):
-                return None
-            try:
-                bound = state['image'].bind(region)
-                state['image'].verify_binding(region, bound)
-            except ValueError:
-                # Structural candidates may still have different source policies,
-                # resident layouts, or native options. They keep separate bodies.
-                return None
-            index = len(state['bindings'])
-            state['bindings'].append(bound)
-            state['sources'].append(region)
-            precision = prepare_source(region)
-            description = dict(representative.description,
-                precision_plan=precision.record(), input_node_ids=list(precision.input_ids),
-                output_node_ids=list(region.outputs), resident_bindings=bound.execution_plan['resident_bindings'],
-                source_binding_index=index)
-            return replace(representative, inputs=precision.input_ids, outputs=region.outputs,
-                           description=description)
+            return self.bind_counted(representative, region, alternative)
         if representative.programs:
             return None
         package = self.export_region(region, alternative, representative.symbol, segments, target_source)
@@ -264,35 +242,6 @@ class AtlasApplicationAdapter(LoopBodyBinding, ResidentParameters, PlatformDeplo
             "files": package.files, "options": options, "root": root.resolve(),
             "source_digest": region.digest(), "native_manifest_sha256": record["native_manifest_sha256"],
         }
-
-    def finalize_loop_regions(self, compiled, *, target_source):
-        """Freeze pending resident tables after every trip has been authenticated."""
-        from dataclasses import replace
-        from .quantized_loop_c import finalize_resident_c_package
-
-        states = getattr(self, '_resident_loop_packages', {})
-        finalized = {}
-        for package in compiled:
-            state = states.get(package.symbol)
-            if state is None or package.files is not state['files']:
-                continue
-            if package.symbol not in finalized:
-                finalized[package.symbol] = finalize_resident_c_package(state, target_source=target_source)
-        result = []
-        for package in compiled:
-            state = states.get(package.symbol)
-            if state is None or package.files is not state['files']:
-                result.append(package)
-                continue
-            files, receipt = finalized[package.symbol]
-            index = package.description['source_binding_index']
-            if not 0 <= index < len(receipt['trip_bindings']):
-                raise ValueError('resident runtime context binding index differs')
-            result.append(replace(package, files=files,
-                                  description=dict(package.description, resident_loop_runtime=receipt)))
-        self._resident_loop_packages = {}
-        self._loop_body_packages = {}
-        return tuple(result)
 
     @staticmethod
     def resident_memory_geometry(*, soc=None):
@@ -1658,22 +1607,13 @@ class AtlasApplicationAdapter(LoopBodyBinding, ResidentParameters, PlatformDeplo
 
     @staticmethod
     def _is_vector_quantizer(source, keys):
-        from math import prod
-        from .vector_quantize import prepare_plan
-        from .activation_quantize_application import prepare_plan as schedule
+        from .activation_quantize_application import admits_vector_quantizer
 
         try:
             region = extract_semantic_region(source, keys)
-            scheduled = schedule(region)
-            plans = [prepare_plan(body) for body in scheduled.bodies]
-            # Each body stages repeated authored exponents in one FP8 slot.
-            # Larger exponent rows keep the explicit host route selectable.
-            if any(prod(plan.exponents.type.shape) > 256 for plan in plans):
-                return False
         except ValueError:
             return False
-        return all(plan.width == 2 and not any(n % 32 for n in
-                   (plan.count, plan.group_elements, plan.head_elements)) for plan in plans)
+        return admits_vector_quantizer(region)
 
     def _is_host_k1(self, source, node):
         # An explicit device precision schedule retains ownership of its source.
@@ -2014,33 +1954,7 @@ class AtlasApplicationAdapter(LoopBodyBinding, ResidentParameters, PlatformDeplo
                 tuple(record["input_node_ids"]), region.outputs, files, RUNTIME_SHARED_FILES,
                 ("segments/" + name,), record)
         if kind == "already_quantized":
-            from .quantized_loop_c import prepare_c_package
-
-            record, files = prepare_c_package(region, segments / name, name, target_source=target_source)
-            # Existing publication verification above remains mandatory. The
-            # extra ABI owns a single immutable native template and checked
-            # address rows; it never republishes relocated bytes as native output.
-            if (record.get('execution_route') == 'checked_counted_image'
-                    and record.get('resident_bindings')
-                    and current_codegen_options().native_pipeline == 'mandatory'):
-                from .quantized_loop_c import prepare_resident_c_package
-
-                try:
-                    runtime_record, runtime_files, state = prepare_resident_c_package(
-                        region, segments / name, name, target_source=target_source)
-                except ValueError:
-                    pass  # A checked ordinary image can retain its separate body.
-                else:
-                    record, files = runtime_record, runtime_files
-                    if not hasattr(self, '_resident_loop_packages'):
-                        self._resident_loop_packages = {}
-                    self._resident_loop_packages[name+'_source_dispatch'] = state
-            paths = record.get("native_program_paths")
-            programs = (("segments/" + name,) if paths is None else
-                        tuple("segments/" + name + "/" + path for path in paths))
-            return CompiledCRegion(name + "_source_dispatch", name + ".h",
-                tuple(record["input_node_ids"]), region.outputs, files, RUNTIME_SHARED_FILES,
-                programs, record)
+            return self.export_counted(region, name, segments, target_source)
         if kind in {"static_quantize", "dynamic_quantize"}:
             from . import dynamic_quantize, static_quantize
 

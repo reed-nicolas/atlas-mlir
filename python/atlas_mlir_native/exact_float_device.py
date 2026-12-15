@@ -392,7 +392,7 @@ def prepare_c_package(region,compiled,name,*,target_source,runtime_linkage="sepa
     import hashlib,json,os
     from pathlib import Path
     from merlin.compiler.lower.c.dispatch import c_source_pair
-    from merlin.compiler.build.regions import CompiledCRegion
+    from .c_runtime import CompiledCRegion
     from merlin.compiler.semantic.target_binding import verify_native_publication
     from .native_support import NATIVE_CHECKS,_run
     from .c_runtime import RUNTIME_SHARED_FILES,program_array,runtime_headers,runtime_members

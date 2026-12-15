@@ -6,7 +6,6 @@ private result back to BF16 therefore needs no additional arithmetic or guard.
 """
 from dataclasses import replace
 
-from merlin.compiler.partition.semantic_regions import extract_semantic_region
 from merlin.compiler.semantic.model import pointwise_identity_maps
 
 
@@ -23,7 +22,8 @@ def prepare_source(source):
             or cast.index_maps != pointwise_identity_maps(len(cast.type.shape), 1)
             or source.outputs != (cast.id,)):
         raise ValueError('quantized narrowing requires a private restored FP32 result and exact dense BF16 cast')
-    plan = prepare_contraction(extract_semantic_region(source, (contraction.id,)))
+    plan = prepare_contraction(replace(source, nodes=tuple(n for n in source.nodes if n != cast),
+                                       outputs=(contraction.id,)))
     inputs = tuple(node.id for node in source.nodes if node.effect in ('input', 'constant'))
     if (len(inputs) != 4 or set(inputs) != set(plan.input_ids)
             or any(node.effect not in ('pure', 'input', 'constant') for node in source.nodes)):

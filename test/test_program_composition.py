@@ -7,15 +7,24 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from test_looped_mnk import source_request
+from types import SimpleNamespace
+
+import numpy as np
+from test_quantized_loop import packed
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def composed_source(factor, k=65):
-    from atlas_mlir_native.looped_tiling import _virtual, prepare_plan
+def packed_vectors(a, w):
+    return tuple(packed(np.frombuffer(vector, dtype=np.uint8)[None, :]).tobytes() for vector in (a, w))
 
-    plan = prepare_plan(source_request(1, 1, k))
+
+def composed_source(factor, k=65):
+    from atlas_mlir_native.looped_tiling import _virtual
+
+    tiles = (k + 31) // 32
+    plan = SimpleNamespace(counts=(1, 1, tiles), tile_bytes=(1024, 1024, 2048),
+                           buffer_bytes=(tiles * 1024, tiles * 1024, 2048))
     functions = []
     for name, output in (("first", 0x90010000), ("second", 0x90010800)):
         source = _virtual(plan, (0x90000000, 0x90004000), output, k_unroll=factor)
@@ -23,10 +32,6 @@ def composed_source(factor, k=65):
     return 'module attributes {atlas.program_entries = ["first", "second"]} {\n' + "\n".join(functions) + "\n}\n"
 
 
-@unittest.skipUnless(
-    os.environ.get("ATLAS_OOT_BIN_DIR") and os.environ.get("MERLIN_NATIVE_ROOT"),
-    "select Atlas tools and Merlin",
-)
 class ProgramCompositionTest(unittest.TestCase):
     def compile(self, source, pipeline="optimized"):
         from atlas_mlir_native.binding import NATIVE_PIPELINES
@@ -128,19 +133,11 @@ class ProgramCompositionTest(unittest.TestCase):
 
     def test_whole_program_unroll_variants_execute_in_one_launch(self):
         """penguin-perfmodel (run_program, interlocked) executes every unroll variant in one launch."""
-        if not os.environ.get("ATLAS_PENGUIN_ROOT"):
-            self.skipTest("set ATLAS_PENGUIN_ROOT for penguin-perfmodel")
-        from atlas_mlir_native.looped_tiling import prepare_plan
         from penguin_model import run_program
         from tools.check_program_decode import decode_binary
         from tools.model_instructions import model_instruction
 
-        from merlin.compiler.transforms.tiling import (
-            materialize_looped_mnk_inputs,
-        )
-
         inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
-        plan = prepare_plan(source_request(1, 1, 257))
         base = 0x90000000
         rows = []
         for factor in (1, 2, 4, 8):
@@ -154,7 +151,7 @@ class ProgramCompositionTest(unittest.TestCase):
                     variant = iteration % 2
                     a = bytes((0x38 if variant == 0 else 0x40) if i in (0, 256) else 0 for i in range(257))
                     w = bytes((0x38 if variant == 0 else 0xB8) if i in (0, 256) else 0 for i in range(257))
-                    packed = materialize_looped_mnk_inputs(plan, {"a": a, "w": w})
+                    packed = packed_vectors(a, w)
                     initial = bytearray((i * 13 + 31) % 256 for i in range(0x14000))
                     for offset, payload in zip((0, 0x4000), packed, strict=True):
                         initial[offset : offset + len(payload)] = payload

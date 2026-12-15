@@ -1,11 +1,10 @@
 from dataclasses import replace
-import ctypes
+import numpy as np
 import json
 import os
 from pathlib import Path
 import random
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -19,30 +18,44 @@ from atlas_test_fixtures.bf16_arithmetic_c import request as binary_request
 
 def request(operation,count=35,shared=False):
     source=binary_request((count,),"bf16_add",shared)
-    width,ow,policy=OPS[operation]
+    policy = OPS[operation][2]
+    src, dst = operation.split("_to_") if "_to_" in operation else (operation.split("_")[0],) * 2
     binary=operation in ("bf16_add","bf16_sub")
     operands=source.nodes[:-1] if binary else source.nodes[:1]
-    operands=tuple(replace(n,type=TensorType((count,),"bf16" if width==2 else "f32","raw-bit-pattern")) for n in operands)
+    operands=tuple(replace(n,type=TensorType((count,),src,"raw-bit-pattern")) for n in operands)
     out=replace(source.nodes[-1],op=operation,inputs=source.nodes[-1].inputs if binary else (operands[0].id,),
-                type=TensorType((count,),"bf16" if ow==2 else "f32","raw-bit-pattern"),
+                type=TensorType((count,),dst,"raw-bit-pattern"),
                 attrs=(("numeric_semantics",policy),),index_maps=pointwise_identity_maps(1,2 if binary else 1))
     return replace(source,target_identity=TARGET_IDENTITY,lowering_policy="diagnostic",nodes=(*operands,out),input_storages=tuple((n.id,"external") for n in operands))
 
-def host_reference(source,raw):
-    from merlin.compiler.lower.c.float_casts import emit_float_cast_c
-    from merlin.compiler.lower.c.float_arithmetic import emit_float_arithmetic_c
-    emitter=emit_float_cast_c if source.nodes[-1].op in ("bf16_to_f32","f32_to_bf16") else emit_float_arithmetic_c
-    with tempfile.TemporaryDirectory(prefix="atlas-float-reference-") as path:
-        path=Path(path);_,files=emitter(source,"reference")
-        for name,data in files.items():
-            (path/name).parent.mkdir(parents=True,exist_ok=True);(path/name).write_bytes(data.encode() if isinstance(data,str) else data)
-        subprocess.run([shutil.which("cc"),"-shared","-fPIC","-O2",str(path/"reference.c"),"-o",str(path/"reference.so")],check=True,capture_output=True)
-        lib=ctypes.CDLL(str(path/"reference.so"));fn=lib.reference
-        fn.argtypes=[ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p),ctypes.POINTER(ctypes.c_void_p)]
-        inputs=[ctypes.create_string_buffer(data) for data in raw]
-        p=prepare_source_plan(source);out=ctypes.create_string_buffer(bytes([0xa5])*(p.count*p.output_width))
-        status=fn(None,(ctypes.c_void_p*len(inputs))(*(ctypes.addressof(a) for a in inputs)),(ctypes.c_void_p*1)(ctypes.addressof(out)))
-        return out.raw[:-1],status
+def host_reference(source, raw):
+    plan = prepare_source_plan(source)
+    casts = {"u8_to_i64": ("u1", "<i8"), "i32_to_f32": ("<i4", "<f4"),
+             "i64_to_f32": ("<i8", "<f4"), "f32_to_bool": ("<f4", "?")}
+    if plan.op in casts:
+        src, dst = casts[plan.op]
+        return np.frombuffer(raw[0], dtype=src).astype(dst).tobytes(), 0
+    words = [np.frombuffer(data, dtype=f"<u{plan.width}") for data in raw]
+    x = words[0]
+    if plan.op.endswith("_neg"):
+        return (x ^ (1 << (8 * plan.width - 1))).tobytes(), 0
+    if plan.op == "bf16_to_f32":
+        result = x.astype("<u4") << 16
+    else:
+        if plan.op == "f32_to_bf16":
+            result = x
+        else:
+            assert plan.op in ("bf16_add", "bf16_sub")
+            left, right = ((v.astype("<u4") << 16).view("<f4") for v in (x, words[-1]))
+            with np.errstate(invalid="ignore", over="ignore"):
+                result = (left + right if plan.op == "bf16_add" else left - right).view("<u4")
+        if not np.isnan(result.view("<f4")).any():
+            rounded = result + 0x7fff + ((result >> 16) & 1)
+            return (rounded >> 16).astype("<u2").tobytes(), 0
+    if np.isnan(result.view("<f4")).any():
+        return bytes([0xa5]) * (plan.count * plan.output_width), 1
+    return result.tobytes(), 0
+
 
 def scalar_execute(source, raw, max_instructions=DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT):
     from float_isa_c import execute
@@ -97,7 +110,6 @@ class ExactFloatPortableTest(unittest.TestCase):
 ROOT=Path(__file__).resolve().parents[1]
 BIN=Path(os.environ.get('ATLAS_OOT_BIN_DIR',ROOT/'build/bin'))
 
-@unittest.skipUnless((BIN/'atlas-opt').is_file(),'select built Atlas tools')
 class ExactFloatTypedTest(unittest.TestCase):
     def lower(self,source):
         from atlas_mlir_native.exact_float_device import virtual_program

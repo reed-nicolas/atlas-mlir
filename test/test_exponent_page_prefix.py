@@ -1,6 +1,5 @@
 """Exponent pages need only their first 32 signed words, including refusal paths."""
 from unittest.mock import patch
-import os
 
 import pytest
 
@@ -15,13 +14,11 @@ from test_exponent_restoration import compile_fixture
 from test_quantized_prefix_reuse import memory_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory','optimized'])
 @pytest.mark.parametrize('shape,policy', [
     ((3,35,33,(),'scalar','row',True), 'ordered'),
-    ((65,35,65,(),'row','row',True), 'batch-panel-cache'),
-    ((64,65,257,(),'row','row',True), 'batch-panel-cache'),
+    ((65,35,65,(),'row','row',True), 'panel-cache'),
+    ((64,65,257,(),'row','row',True), 'panel-cache'),
     ((3,35,65,(2,),'batch','batch',False), 'ordered'),
 ])
 def test_partial_page_loads_match_full_pages_and_preserve_padding(tmp_path, pipeline, shape, policy):

@@ -14,12 +14,6 @@ from merlin.compiler.semantic.model import (
     TensorType,
     pointwise_identity_maps,
 )
-from merlin.compiler.transforms.tiling import (
-    OrderedKTilingError,
-    _validated_oriented_source,
-    partition_ordered_matmul_k,
-)
-from merlin.compiler.transforms.tiling import LoopedMNKTiling
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
 
@@ -68,6 +62,7 @@ def split_seeded_request(request):
 
 
 def prepare_plan(request: KernelRequest) -> LoopedMNKTiling:
+    from merlin.compiler.transforms.tiling import LoopedMNKTiling, OrderedKTilingError, _validated_oriented_source
     from .binding import (
         MXU0_INPUT_DOMAIN,
         MXU0_POLICY,
@@ -716,6 +711,7 @@ def compile_looped(snapshot, request, *, fixed_inputs, fixed_outputs, target_sou
         ),
     )
     representative = replace(contraction, nodes=nodes)
+    from merlin.compiler.transforms.tiling import partition_ordered_matmul_k
     body = partition_ordered_matmul_k(
         representative, tile_k=plan.tile_k, qualified_policy=plan.qualified_policy
     ).request

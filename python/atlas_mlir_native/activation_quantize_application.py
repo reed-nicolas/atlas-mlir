@@ -262,6 +262,17 @@ def prepare_plan(source, *, limits=None, _pipeline=None, _static_capacity=None, 
                              instruction_limit, pipeline, static_capacity, static_sizing, device_kv)
 
 
+def admits_vector_quantizer(region):
+    try:
+        schedule = prepare_plan(region)
+        plans = [device.prepare_plan(body) for body in schedule.bodies]
+    except ValueError:
+        return False
+    return all(prod(plan.exponents.type.shape) <= 256 and plan.width == 2
+               and not any(n % 32 for n in (plan.count, plan.group_elements, plan.head_elements))
+               for plan in plans)
+
+
 def compile_source(snapshot, region, *, target_source, destination, limits):
     plan = prepare_plan(region, limits=limits)
     destination = Path(destination)
@@ -347,7 +358,7 @@ def _verify_publication(root, manifest, plan):
 
 def prepare_c_package(region, compiled, name, *, target_source, runtime_linkage="separate", input_permutation=None):
     from merlin.compiler.lower.c.dispatch import c_source_pair
-    from merlin.compiler.build.regions import CompiledCRegion
+    from .c_runtime import CompiledCRegion, launch_schedule
     from .c_runtime import RUNTIME_SHARED_FILES
 
     if runtime_linkage != "separate":
@@ -418,22 +429,12 @@ def prepare_c_package(region, compiled, name, *, target_source, runtime_linkage=
     sources["quantizer_schedule.c"] = implementation
     files.update({filename: data.encode() for filename, data in c_source_pair(name, public_headers=public,
                  private_headers={}, sources=sources, declarations=declarations).items()})
-    from merlin.compiler.schedule.launch_schedule import make_launch_schedule
-    runs = []
-    for call in plan.launches:
-        index = call["body_index"]
-        if runs and runs[-1]["image"] == index:
-            runs[-1]["count"] += 1
-        else:
-            runs.append(dict(image=index, count=1))
-    launch_schedule = make_launch_schedule([row["binary_sha256"] for row in manifest["segments"]],
-                                          [dict(repeat=1, runs=runs)])
     description = dict(kind="activation_quantize_device", quantizer_kind=plan.attrs["mode"] + "_quantize",
                        context_type=name + "_context", source_context_type=name + "_source_context",
                        binding_function=name + "_bind", source_binding_function=name + "_source_bind",
                        dispatch_function=name + "_source_dispatch", workspace_bytes=workspace_bytes,
                        source_workspace_bytes=1, input_node_ids=[plan.x.id], output_node_ids=list(region.outputs),
-                       device_launch_schedule=launch_schedule, launches_per_invocation=len(plan.launches),
+                       device_launch_schedule=launch_schedule(manifest["segments"], plan.launches), launches_per_invocation=len(plan.launches),
                        quantizer_schedule=plan.record(), weight_conversion="none", runtime_arithmetic="none",
                        runtime_linkage="separate", runtime_source="runtime/atlas_host.c",
                        native_manifest_sha256=sha256((compiled / "quantizer-manifest.json").read_bytes()).hexdigest())

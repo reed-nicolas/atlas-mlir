@@ -1,6 +1,13 @@
 """Generate application context setup from each compiled region's public ABI."""
 
-from merlin.compiler.build.regions import ApplicationCBinding
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ApplicationCBinding:
+    declarations: str
+    implementation: str
+    description: dict
 
 
 def application_binding(name, regions, interface):

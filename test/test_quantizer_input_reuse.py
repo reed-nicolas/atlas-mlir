@@ -1,6 +1,5 @@
 """Single-tile dynamic groups retain exact input bytes across scale selection."""
 from dataclasses import replace
-import os
 
 import pytest
 
@@ -12,8 +11,6 @@ from test_activation_quantize_device import dynamic_source, host_reference
 from test_exponent_restoration import compile_fixture
 
 
-@pytest.mark.skipif(not (os.environ.get('ATLAS_PENGUIN_ROOT') and os.environ.get('ATLAS_OOT_BIN_DIR')),
-                    reason='select penguin-perfmodel and Atlas tools')
 @pytest.mark.parametrize('pipeline', ['mandatory', 'optimized'])
 @pytest.mark.parametrize('width', [32,64,96,128,256,512,1024,2048])
 def test_exact_group_codes_exponents_guards_and_read_traffic(tmp_path, pipeline, width):
@@ -42,4 +39,15 @@ def test_exact_group_codes_exponents_guards_and_read_traffic(tmp_path, pipeline,
     assert actual[exponent_at:exponent_at+len(expected_exponents)] == expected_exponents
     assert actual[plan.workspace_bytes:] == bytes([0xa5])*64
     single_tile = width <= 1024 and width & (width-1) == 0
-    assert stats['dram_read_bytes'] == len(raw)*(1 if single_tile else 2)
+    # Only the first group contains nonfinite values. Its finite-only scan rereads uncached tiles.
+    scan_bytes = 0 if single_tile else width * 2
+    assert stats['dram_read_bytes'] == len(raw) * (1 if single_tile else 2) + scan_bytes
+    if not single_tile:
+        raw[:2 * len(special)] = bytes(2 * len(special))
+        memory[:len(raw)] = raw
+        finite, traffic = execute(program, memory, DRAM_BASE, tmp_path / 'finite')
+        assert traffic['dram_read_bytes'] == len(raw) * 2
+        codes, exponents = host_reference(source, bytes(raw))
+        assert finite[code_at:code_at+len(codes)] == codes
+        assert finite[exponent_at:exponent_at+len(exponents)] == exponents
+        assert finite[:len(raw)] == raw and finite[plan.workspace_bytes:] == memory[plan.workspace_bytes:]

@@ -2,7 +2,6 @@
 from dataclasses import dataclass, replace
 from math import gcd, prod
 
-from merlin.compiler.lower.c.layout import repeated_dense_read_period
 from .binding import TILE_BYTES
 from .private_staging import PRIVATE_STAGING_TILE_LIMIT
 
@@ -27,6 +26,7 @@ def with_repeated_input(plan, input_layout):
     if (input_layout is None or not plan.private_output
             or plan.op not in ('bf16_add','bf16_sub') or len(plan.operands) != 2):
         return plan
+    from merlin.compiler.lower.c.layout import repeated_dense_read_period
     physical, view = input_layout
     keys = [node.id for node in plan.operands]
     if (view.id not in keys or physical.id in keys or physical.effect != 'input' or physical.op != 'input'

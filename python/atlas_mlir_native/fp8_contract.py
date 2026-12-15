@@ -1,20 +1,27 @@
-"""Admission-only Atlas facts for Merlin's generic scaled-FP8 contract.
+"""Admission-only Atlas facts for the diagnostic scaled-FP8 contract.
 
 This helper neither lowers operations nor qualifies device execution. Source
 names and the model47 numerical policy stay here, outside the generic compiler.
 """
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import numpy as np
-
-from merlin.compiler.quantization.contraction.scaled_fp8 import (
-    ContractionNumerics, ScaledFP8Spec,
-)
-
 
 OPS = ("atlas.qlinear", "atlas.qk_matmul", "atlas.pv_matmul")
 # atlas-torchao's unpacker decodes exponent field 0 and the codes 0x7f and 0xff as signed zero.
 EXPORT_ENCODING = "e4m3fn-zero-flush"
+
+
+@dataclass(frozen=True)
+class ContractionNumerics:
+    accumulation: str
+    readout: str
+    stages: tuple[str, ...]
+    bias_rounding: str
+    activation: str = "none"
+
+    def record(self):
+        return {"schema": "merlin.contraction_numerics.v1", **asdict(self)}
 
 
 def atlas_numerics(op_name, *, output_dtype="bf16", bias=False):
@@ -60,20 +67,17 @@ def _operand(codes, exponents):
         raise ValueError("Atlas operand requires finite normal cap448 codes or positive zero")
     if not isinstance(exponents, np.ndarray) or exponents.dtype != np.int32:
         raise ValueError("Atlas exponents require signed i32 storage")
-    if exponents.shape == ():
-        axes, compact = (), exponents
-        rows = np.broadcast_to(exponents, (codes.shape[0],))
+    if exponents.shape in ((), (1, 1)):
+        rows = np.broadcast_to(exponents.reshape(()), (codes.shape[0],))
     elif exponents.shape == (codes.shape[0], 1):
-        axes, compact = (0,), exponents[:, 0]
-        rows = compact
-    elif exponents.shape == (1, 1):
-        axes, compact = (), exponents.reshape(())
-        rows = np.broadcast_to(compact, (codes.shape[0],))
+        rows = exponents[:, 0]
     else:
         raise ValueError("Atlas exponents must be scalar or per-row and cannot vary over K")
     if np.any((exponents < -127) | (exponents > 127)):
         raise ValueError("Atlas operand exponent leaves [-127,127]")
-    return ScaledFP8Spec(exponent_axes=axes, encoding=EXPORT_ENCODING).decode(codes, compact), rows
+    exponent = ((raw & 0x7f) >> 3).astype(np.int32) - 7 + rows[:, None]
+    decoded = np.ldexp(1.0 + (raw & 7) / 8.0, exponent)
+    return np.where(raw == 0, 0.0, np.where(raw & 0x80, -decoded, decoded)), rows
 
 
 def admit_rank2_nt(op_name, lhs_codes, lhs_exponents, rhs_codes, rhs_exponents):

@@ -10,7 +10,7 @@ from pathlib import Path
 def prepare_c_package(source, compiled, name, *, target_source):
     """Reuse checked child arithmetic, slicing only unchanged source bytes."""
     from merlin.compiler.lower.c.dispatch import c_source_pair
-    from merlin.compiler.schedule.launch_schedule import make_launch_schedule
+    from .c_runtime import make_launch_schedule
     from .c_runtime import RUNTIME_SHARED_FILES
     from .quantized_loop_c import prepare_c_package as prepare_child
     from .quantized_row_blocks import verify_publication
