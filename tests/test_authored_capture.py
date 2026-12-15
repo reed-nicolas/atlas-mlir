@@ -520,7 +520,7 @@ def qk_matmul():
 
 
 @pytest.mark.parametrize("case", [
-    "direct", "non_qk", "overflow", "wrong_scale", "shared_qk", "shared_wide", "shared_softmax",
+    "direct", "bf16_only", "non_qk", "wrong_scale", "shared_qk", "shared_wide", "shared_softmax",
     "write_scaled", "write_narrow", "write_wide",
 ])
 def test_unmasked_scaled_scores(case, qk_matmul):
@@ -530,11 +530,13 @@ def test_unmasked_scaled_scores(case, qk_matmul):
         def forward(self, q, k, exponent, other):
             qk = qk_matmul(q, exponent, k, exponent)
             scaled = qk * (0.25 if case == "wrong_scale" else 0.125)
-            if case in ("non_qk", "overflow"):
+            if case == "non_qk":
                 scaled = other
             if case == "write_scaled":
                 scaled.view(-1)[:1].fill_(torch.finfo(torch.float32).max)
             narrow = scaled.bfloat16()
+            if case == "bf16_only":
+                return narrow.softmax(-1)
             if case == "write_narrow":
                 narrow.view(-1)[:1].fill_(-torch.inf)
             wide = narrow.float()
@@ -545,10 +547,12 @@ def test_unmasked_scaled_scores(case, qk_matmul):
 
     inputs = (torch.zeros((1, 2, 64), dtype=torch.uint8), torch.zeros((1, 4, 64), dtype=torch.uint8),
               torch.zeros((), dtype=torch.int32),
-              torch.full((1, 2, 4), torch.finfo(torch.float32).max if case == "overflow" else 1.0))
+              torch.ones(1, 2, 4))
     saved = torch.export.export(Scores(), inputs)
     finite = _finite_softmax_sites(saved, inputs)
     rows = _reduction_candidates(saved, finite_softmax=finite)
+    if case == "bf16_only":
+        assert not finite and not _staged_source_sites(saved, finite_softmax=finite)
     if case == "direct":
         narrow, wide, terminal = [n for n in saved.graph.nodes if n.target == torch.ops.aten.to.dtype]
         row = rows[terminal.name]

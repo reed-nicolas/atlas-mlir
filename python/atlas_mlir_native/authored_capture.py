@@ -348,17 +348,19 @@ def _finite_softmax_sites(saved, inputs):
                     and type(other) in (float, int) and finite(torch.tensor(other, dtype=torch.float32)))
         return finite(values.get(mask.name))
 
-    def scaled_scores(node):
+    def narrowed_scores(node):
         cast = casts.get(node.name, {})
-        return node.name in scales or (cast.get("family") == "f32_to_bf16" and cast["operand"] in scales
-                                       and unchanged(node.args[0], node))
+        return (cast.get("family") == "f32_to_bf16" and cast["operand"] in scales
+                and unchanged(node.args[0], node))
 
     def allowed(node, read):
         if not isinstance(node, Node) or not unchanged(node, read):
             return False
         if casts.get(node.name, {}).get("family") == "bf16_to_f32":
             return allowed(node.args[0], node)
-        if scaled_scores(node) or finite(values.get(node.name)):
+        if node.name in scales or finite(values.get(node.name)):
+            return True
+        if casts.get(read.name, {}).get("family") == "bf16_to_f32" and narrowed_scores(node):
             return True
         if (str(node.target) != "aten.add.Tensor" or node.kwargs or len(node.args) != 2
                 or not all(isinstance(arg, Node) for arg in node.args)):
@@ -366,7 +368,7 @@ def _finite_softmax_sites(saved, inputs):
         scores, mask = node.args
         if not unchanged(scores, node):
             return False
-        if scaled_scores(scores):
+        if scores.name in scales or narrowed_scores(scores):
             return finite_mask(mask, node)
         bias = values.get(mask.name)
         value = values.get(scores.name)

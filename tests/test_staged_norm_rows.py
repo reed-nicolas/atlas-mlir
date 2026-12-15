@@ -265,7 +265,9 @@ def test_bound_packer_checks_the_selected_domain(target, tmp_path):
     match = row, [], [x], 16, 1
     phase, _, _ = _staged_phase(tiles, match, op, "run", mapping="softmax_rne")
     ports[0][0].update(bytes=2048, dtype="bf16")
-    unbound, _, _ = _staged_phase(tiles, (row, [], [y], 16, 1), op, "run")
+    narrow = (row, [], [y], 16, 1)
+    bound, _, _ = _staged_phase(tiles, narrow, op, "run_bf16", mapping="softmax")
+    unbound, _, _ = _staged_phase(tiles, narrow, op, "run")
     assert "0x7f80u" not in unbound
     source = tmp_path / "check.c"
     source.write_text("""
@@ -275,7 +277,7 @@ typedef struct { struct { void *context; int (*read)(); int (*write)(); } io; } 
 #define atlas_host_ensure_loaded(...) 1
 #define atlas_host_start(...) 1
 #define atlas_host_wait(...) 1
-""" + phase + """
+""" + phase + bound + """
 int main(void) {
     uint32_t words[16] = {0};
     uint16_t result[16];
@@ -286,6 +288,13 @@ int main(void) {
     for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
         words[0] = refused[i];
         if (run(&ctx, x, y) != -2) return 1;
+    }
+    uint16_t scores[16] = {0};
+    uint16_t nonfinite[] = {0x7f80u, 0xff80u, 0x7fc0u};
+    x[0] = scores;
+    for (size_t i = 0; i < sizeof nonfinite / sizeof *nonfinite; i++) {
+        scores[15] = nonfinite[i];
+        if (run_bf16(&ctx, x, y) != -2) return 2;
     }
     return 0;
 }
