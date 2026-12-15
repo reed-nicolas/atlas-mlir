@@ -208,6 +208,33 @@ def device_initial_loads(deployment, device, arena=b""):
                       capacity_bytes=capacity)
 
 
+def _table_schedule(deployment):
+    """Resolve the published branch independently for call boundaries and image replay."""
+    calls = [dict(row) for row in deployment["calls"]]
+    order = list(deployment["incumbent_images"])
+    if len(order) != len(calls) or any(len(group) != call["launches_per_invocation"]
+                                       for group, call in zip(order, calls, strict=True)):
+        raise AssertionError("invalid incumbent launch schedule")
+    last = -1
+    for choice in deployment["guarded_tables"]:
+        start, end = choice["first"], choice["last"]
+        if not last < start <= end < len(calls) or not choice["images"]:
+            raise AssertionError("invalid table call interval")
+        last = end
+        if guard := choice["proof"].get("guard"):
+            row, = [r for r in deployment["inputs"] if r["id"] == choice["bound_inputs"][0]]
+            if row["bytes"] != 8:
+                raise AssertionError("invalid scalar input")
+            index = int.from_bytes(ct.string_at(row["address"], 8), "little", signed=True)
+            if not 0 <= index < guard["extent"]:
+                continue
+        for i in range(start, end+1):
+            order[i] = choice["images"] if i == start else []
+            calls[i]["launches_per_invocation"] = len(order[i])
+    images = deployment["provider"]["images"]
+    return dict(deployment, calls=calls), [images[i]["sha256"] for group in order for i in group]
+
+
 def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
              atlas_root):
     from penguin_runtime import PenguinFunctionalRuntime, resident_schedule
@@ -234,6 +261,9 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
         ct.memmove(deployment["resident"]["address"], arena, len(arena))
         immutable.append(deployment["resident"])
     before = [(row, ct.string_at(row["address"], row["bytes"])) for row in immutable]
+    schedule = None
+    if deployment.get("guarded_tables"):
+        deployment, schedule = _table_schedule(deployment)
     residency = resident_schedule(deployment)
     placement = deployment.get("placement")
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
@@ -251,6 +281,8 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     bind_status = library.model_bind(*runtime.callbacks)
     status = library.model_run() if bind_status == 0 else bind_status
     execution = runtime.finish()
+    if schedule is not None and [row["image_sha256"] for row in execution["launches"]] != schedule:
+        raise AssertionError("executed images differ from the selected table route")
     if status or not execution["launches"] or not runtime.dma["load"] or not runtime.dma["store"]:
         raise AssertionError(f"{label}: generated application failed: bind={bind_status}, run={status}")
     counters = dict(zip(("image_loads", "image_reuses", "imem_words_written", "launches"),

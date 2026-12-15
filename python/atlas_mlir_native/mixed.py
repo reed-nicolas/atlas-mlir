@@ -111,6 +111,11 @@ def _describe(adapter, *, views=False, authored=False):
     if views:
         # An empty map still tells load_mixed to repeat the forwarding proof.
         description["affine_views"] = aliases
+    if authored:
+        from .guarded_tables import select
+
+        if choices := select(adapter, description):
+            description["guarded_tables"] = choices
     return description
 
 
@@ -216,7 +221,8 @@ def load_mixed(source, output, *, design=None):
     adapter = _source(source, output, build=False, manifest=manifest, design=design, views=views)
     description = _describe(adapter, views=views, authored=manifest["format"] == "authored_bundle")
     interface = output / "interface.mlir"
-    if (manifest.get("dispatch_search") != description.get("dispatch_search")
+    if (manifest.get("guarded_tables") != description.get("guarded_tables")
+            or manifest.get("dispatch_search") != description.get("dispatch_search")
             or manifest.get("interface") != description.get("interface")
             or (interface.read_text() if interface.exists() else None) != description.get("interface")):
         raise ValueError("mixed program differs from its selected dispatches")

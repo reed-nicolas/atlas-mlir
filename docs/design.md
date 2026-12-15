@@ -129,3 +129,21 @@ For a full 32 by 32 BF16 tile, the static reference quantizer returns E4M3 codes
 The scaled product requires a bias and immutable parameters. Both admission and the independent evaluator read the scale and bias limits from the design numerics. Exponent sums in [-100, 95] keep the [K32 domain](already-quantized-k32-domain.md) within the normal BF16 range for every nonzero product. Bias magnitudes below BF16 word `0x7b00` exclude ambiguity at the upper bound. The device truncates the BF16 bias sum where FX rounds to nearest even. The device ReLU sign clamp maps negative zero and negative NaNs to positive zero where FX preserves them.
 
 Other shapes, dynamic quantizers, on-chip placement, and forwarded views keep their existing routes. An intervening host scan separates two dispatches. A raw reduction chain uses the existing native tile compiler and carries the unchanged weight or rounded partial retention requests. The standalone raw compiler rejects mixed mappings, which require the authenticated authored parameter binding.
+
+### Guarded integer tables
+
+Merlin matches the ordered operands and complete private regions declared in `guarded_tables.py`.
+The ordinary mixed instructions remain the source reference and the fallback.
+A static tensor pack of ordered FP32 sine and cosine can use a cache of 100 nonnegative integer rows.
+The cache bounds the optimization only.
+Merlin copies one i64 into a zero-padded 32-byte slot and calls the original regions for every miss.
+The image checks both words before reading a row, then returns codes and exponent through private buffers.
+The selected table binds the qualified math policy, constant bytes, scalar multiplier, and static exponent.
+
+Two checked gathers feeding a byte decoder and integral power of two can use an exhaustive static guard.
+All decoder entries and every stored exponent must admit exact normal BF16 scaling or preserve a signed zero.
+A failed proof retains the original operations.
+The generated image reads the original decoder and repeats on smaller complete row batches when needed.
+The call schedule records incumbent and selected image indices separately.
+The checker computes the taken route from the public input and verifies every executed image in order.
+Guarded deployments use counted image loading because a single resident start sequence cannot describe both routes.

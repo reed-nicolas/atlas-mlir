@@ -1873,11 +1873,18 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
         sequences.append(launches)
     if not tiles:
         raise ValueError("the authored deployment needs an Atlas device contraction")
+    from .guarded_tables import bind as bind_tables
+
+    alternatives, records = bind_tables(mixed, tiles, aliases, sources)
     graph, returns, entries = dense_alias.bind_driver(mixed.graph, adapter.returns, inputs, types, entries, aliases)
     driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
-                           host_temporaries=host_temporaries)
+                           host_temporaries=host_temporaries, alternatives=alternatives)
     placement, plans, workspace, params, offsets = _layout(
         adapter, types, tiles, sequences=sequences, clock=clock, workspace_bytes=driver.workspace_bytes, calls=calls)
+    if records:
+        placement["guarded_tables"] = records
+        placement["incumbent_images"] = sequences
+        placement["provider"].pop("imem_residency", None)
     if window_only:
         return
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
