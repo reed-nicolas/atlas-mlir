@@ -574,6 +574,13 @@ def call(target, args, kwargs, rules):
         from .evaluator import _convert
         device._rules(rules, contraction=False)
         return _convert(args[0], row.cast[1], cast_policy=row.cast[2])
+    if row is not None and row.fp32_row and selected_family is not None:
+        from . import host
+        from .source_io import DEFAULT_X86_F32_MEAN
+
+        _rtl(rules)
+        order = DEFAULT_X86_F32_MEAN if row.fp32_row == "inner_mean" else None
+        return host.call(target, args, kwargs, rules, capture_order=order)
     if row is not None and row.fp32_binary == "mul_one":
         _rtl(rules)
         with np.errstate(invalid="ignore"):

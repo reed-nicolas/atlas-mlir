@@ -829,6 +829,17 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
             if site in literals:
                 claims["source_literal"] = literals[site]
         rules.update(_check_vpu_source(node, args, kwargs, producers, values, row, claims))
+    elif row.fp32_row:
+        from ..families import fp32_row_shape
+
+        _arity(args, kwargs, 3 if row.fp32_row == "inner_mean" else 1)
+        source = _tensor(args[0])
+        shape = fp32_row_shape(row, source.raw.shape, args[1:])
+        result, = node["results"]
+        if (shape is None or tuple(result["shape"]) != shape
+                or source.dtype != "f32" or _dtype(result["dtype"]) != "f32"
+                or not source.raw.flags.c_contiguous):
+            raise ValueError("FP32 row differs from the captured shape, layout, or arguments")
     elif row.fp32_binary == "square":
         _arity(args, kwargs, 2)
         source = _tensor(args[0])

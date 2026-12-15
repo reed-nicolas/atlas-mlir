@@ -30,7 +30,7 @@ from .authored_gather import gather_sites
 from .authored_rmsnorm import rms_norm_body
 from .export_loader import ExportBundle, load_export
 from .families import (
-    FP32_MUL_ONE, QK_SCALE, bf16_literal_word, fp32_form, fp32_literal_word, source_families, source_family,
+    FP32_MUL_ONE, QK_SCALE, bf16_literal_word, fp32_form, fp32_literal_word, fp32_row_shape, source_families, source_family,
 )
 from .mixed import digest
 from .model_import import decompositions
@@ -467,6 +467,25 @@ def _cast_sites(saved):
                                     operand_single_use=len(readers(operand)) == 1,
                                     sole_reader=uses[0].name if len(uses) == 1 else None)
             break
+    return sites
+
+
+def _fp32_norm_sites(saved, *, covered=()):
+    from torch import Tensor, float32, strided
+    from torch.fx import Node
+
+    sites = {}
+    for node in saved.graph.nodes:
+        if node.name in covered or node.op != "call_function" or node.kwargs or not node.args:
+            continue
+        row = next((r for r in source_families(str(node.target)) if r.fp32_row), None)
+        if row is None or not isinstance(node.args[0], Node):
+            continue
+        x, y = node.args[0].meta.get("val"), node.meta.get("val")
+        if (all(isinstance(t, Tensor) and t.dtype == float32 and t.device.type == "cpu"
+                and t.layout == strided and t.is_contiguous() for t in (x, y))
+                and fp32_row_shape(row, tuple(x.shape), node.args[1:]) == tuple(y.shape)):
+            sites[node.name] = dict(family=row.name, operand=node.args[0].name, shape=list(x.shape))
     return sites
 
 
@@ -981,6 +1000,10 @@ def capture_authored(source, output):
         source_results = sorted(set(source_results) | {
             (name, 0) for site, entry in scales.items() for name in (site, entry["table"])})
     covered = {site for item in candidates.values() for site in item["cover"]}
+    if rows := _fp32_norm_sites(saved, covered=covered):
+        receipt["atlas"]["fp32_norm_sites"] = rows
+        source_results = sorted(set(source_results) | {
+            (name, 0) for site, entry in rows.items() for name in (site, entry["operand"]) if name not in native_sites})
     if binaries := _fp32_binary_sites(saved, covered=covered):
         receipt["atlas"]["fp32_binary_sites"] = binaries
         source_results = sorted(set(source_results) | {

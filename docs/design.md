@@ -75,6 +75,23 @@ NaNs to BF16 `0x7fc0`. A counted launch handles three tiles for the square or si
 product and five for the feature product. A normalized BF16 significand times an
 FP32 significand fits in 32 bits before alignment to the common rounding step.
 
+An open FP32 mean binds before decomposition. The complete captured x86 inner sum,
+division by the width, and keepdim reshape must match before Merlin can place
+that site. Existing closed BF16 reductions have priority. The FP32 image takes
+contiguous final axes of 520 through 1,016 words in multiples of eight. It
+accumulates the suffix and the first sixteen 32-word blocks independently,
+combines suffix first, adds remaining eight-word vectors to the first chain,
+then folds the four chains and eight lanes in order. Division rounds once,
+including subnormals. A NaN sum sets the refusal status. The schedule tries
+up to 3,600 input words under the instruction proof.
+
+For a contiguous FP32 tensor with a singleton last axis, the reciprocal square
+root row rounds the integer square root with its remainder, then divides one
+by that rounded FP32 value. Both zero signs give the corresponding signed
+infinity. Negative nonzero and nonfinite inputs set the refusal status.
+Each row retains every external reader of its result. The host checks status
+before copying the result from each launch.
+
 Authored activation quantize places fixed tensor scales and BF16 dynamic head scales with `ref` arithmetic and `uint8` codes on Atlas. For a static FP32 source, each tile rounds the original FP32 words to BF16 with ties to even and canonicalizes NaNs before PACK. The chunks all use the declared tensor exponent and stitch the codes in source order.
 
 A dynamic launch carries at most 256 heads. When a whole head exceeds the launch budget, two full-tile halves can each publish an unsigned finite BF16 absolute maximum. The authored phase relays the aligned records through the existing memory callbacks after each launch completes. The PACK image merges the two maxima for each head, writes its exact signed exponent, and uses that exponent for all of its tiles. A zero maximum also represents an all-nonfinite half. The DMA declaration includes the reduction and PACK transfers and the extra scan cost for each exceptional half.

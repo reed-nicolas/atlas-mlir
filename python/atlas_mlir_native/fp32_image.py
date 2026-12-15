@@ -66,24 +66,30 @@ def add(builder, left, right):
     return op("or", choose(inf, result, large_inf), sign), bad
 
 
+def unpack(builder, word):
+    op, cmp, c = builder.binary, builder.compare, builder.constant
+
+    def imm(kind, value, bits):
+        return op(kind, value, c(bits))
+
+    exponent = imm("shr", word, 23)
+    normal = cmp("ne", exponent, c(0))
+    exponent = op("add", exponent, op("xor", normal, c(1)))
+    significand = op("or", imm("and", word, HIDDEN - 1), imm("shl", normal, 23))
+    for bits in (16, 8, 4, 2, 1):
+        room = cmp("ult", significand, c(HIDDEN >> (bits - 1)))
+        delta = imm("shl", room, bits.bit_length() - 1) if bits > 1 else room
+        significand = op("shl", significand, delta)
+        exponent = op("sub", exponent, delta)
+    return significand, exponent
+
+
 def multiply(builder, left, right, *, unroll=False, feature=False):
     """Multiply full significands into two words before one FP32 rounding."""
     op, cmp, choose, c = builder.binary, builder.compare, builder.select, builder.constant
 
     def imm(kind, value, bits):
         return op(kind, value, c(bits))
-
-    def unpack(word):
-        exponent = imm("shr", word, 23)
-        normal = cmp("ne", exponent, c(0))
-        exponent = op("add", exponent, op("xor", normal, c(1)))
-        significand = op("or", imm("and", word, HIDDEN - 1), imm("shl", normal, 23))
-        for bits in (16, 8, 4, 2, 1):
-            room = cmp("ult", significand, c(HIDDEN >> (bits - 1)))
-            delta = imm("shl", room, bits.bit_length() - 1) if bits > 1 else room
-            significand = op("shl", significand, delta)
-            exponent = op("sub", exponent, delta)
-        return significand, exponent
 
     sign = imm("and", op("xor", left, right), SIGN)
     left = imm("and", left, MAGNITUDE)
@@ -93,8 +99,8 @@ def multiply(builder, left, right, *, unroll=False, feature=False):
     any_inf = op("or", cmp("eq", left, inf), cmp("eq", right, inf))
     bad = op("or", op("or", cmp("ult", inf, left), cmp("ult", inf, right)),
              op("and", any_inf, any_zero))
-    a, x = unpack(left)
-    b, y = unpack(right)
+    a, x = unpack(builder, left)
+    b, y = unpack(builder, right)
 
     def step(index, words):
         high, low, multiplier = words

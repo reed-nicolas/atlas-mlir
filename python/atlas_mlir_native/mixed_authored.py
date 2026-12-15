@@ -20,7 +20,7 @@ from . import dense_alias
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
     DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE,
-    VPU_SOURCES, bf16_literal_word, bind_norm, family, fp32_form, fp32_literal_word, source_families,
+    VPU_SOURCES, bf16_literal_word, bind_norm, family, fp32_form, fp32_literal_word, fp32_row_shape, source_families,
     source_family, standalone_operand_maps, vpu_implementation,
 )
 from .mixed_linalg import LinalgSource, _at
@@ -212,6 +212,44 @@ def _static_slice(op, operand, axis, start, size, step):
             and tuple(op.static_sizes.iter_values()) == sizes
             and tuple(op.static_strides.iter_values()) == tuple(step if i == axis else 1 for i in range(len(shape)))
             and op.results[0].type == TensorType(operand.type.element_type, sizes))
+
+
+def _fp32_norm_match(members, binding, producers):
+    from .authored_capture import DEFAULT_X86_F32_MEAN, _external_tensors, _matches_mean, _qualified_body
+
+    root = members[-1]
+    row = source_family(_at(root, "prov.aten"), binding["family"])
+    source = producers.get((binding["operand"], 0))
+    if (row is None or not row.fp32_row or source is None or not isinstance(source.type, TensorType)
+            or source.type.element_type != f32 or list(source.type.get_shape()) != binding["shape"]
+            or len(root.results) != 1 or root.results[0] is not producers.get((_site(root), 0))
+            or _external_tensors(members) != (source,)
+            or any(_at(m, "prov.aten") != row.source for m in members)):
+        return None
+    shape = source.type.get_shape()
+    args = ()
+    if row.fp32_row == "inner_mean":
+        axes = root.attributes.get("prov.mean_axes")
+        if (not hasattr(axes, "get_values") or _at(root, "prov.mean_order") != "pytorch_2_10_default_x86_fp32"):
+            return None
+        args = (axes.get_values(), True)
+    result = fp32_row_shape(row, shape, args)
+    if result is None or root.results[0].type != TensorType(f32, result):
+        return None
+    if row.fp32_row == "inner_mean":
+        sums = [m for m in members if isinstance(m, GenericOp) and not m.inputs]
+        if (len(sums) != 1 or len(sums[0].results) != 1
+                or _qualified_body(sums[0], sums[0].results[0].type, True) != DEFAULT_X86_F32_MEAN
+                or not _matches_mean(members, sums[0], DEFAULT_X86_F32_MEAN, root.results[0].type)):
+            return None
+    else:
+        if (len(members) != 2 or not isinstance(root, GenericOp) or root.library_call is not None
+                or not _stage(root, ("math.rsqrt", "linalg.yield"), root.attributes["prov.original_sites"],
+                              shape, (tuple(range(len(shape))),))
+                or root.outputs[0].owner is not members[0] or not _unary_body(root)
+                or root.body.block.first_op.fastmath != FastMathFlagsAttr("none")):
+            return None
+    return (row, ()), (source,)
 
 
 def _fp32_binary_match(op, sites, producers, *, narrow=False):
@@ -561,6 +599,7 @@ class AuthoredSource(TypedSource):
         self._rotary_cover = {}
         self._rotary_members = set()
         self.fp32_mul_one_sites = receipt["atlas"].get("fp32_mul_one_sites", {})
+        self.fp32_norm_sites = receipt["atlas"].get("fp32_norm_sites", {})
         self.fp32_binary_sites = receipt["atlas"].get("fp32_binary_sites", {})
         self.integral_exp2_sites = receipt["atlas"].get("integral_exp2_sites", {})
         self.fp32_casts = {}
@@ -958,6 +997,21 @@ class AuthoredSource(TypedSource):
         indices = {op: i for i, op in enumerate(ops)}
         regions, proved = [], {}
         self._fp32_forms = set()
+        windows = {}
+        for op in ops:
+            site = _site(op)
+            if site in self.fp32_norm_sites:
+                windows.setdefault(site, []).append(op)
+        for site, members in windows.items():
+            candidate = _fp32_norm_match(members, self.fp32_norm_sites[site], self.source_results)
+            if candidate is None:
+                continue
+            match, inputs = candidate
+            root = members[-1]
+            if self._allows_fp32(match, root, inputs=inputs):
+                proved[root] = root, match, inputs, None
+                regions.append(dict(ops=[indices[m] for m in members], mapping=match[0].name,
+                                    parameters={"window": match[0].fp32_row}))
         for op in ops:
             match = _fp32_binary_match(op, self.fp32_binary_sites, self.source_results)
             if match is None:

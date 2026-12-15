@@ -1003,12 +1003,65 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     return source, [index] * parts, parts * transfer_dma_bytes(segments)
 
 
+def _fp32_norm_phase(tiles, row, width, count, entry):
+    from . import fp32_norm
+
+    selection = tiles.selection
+    if (row.fp32_row == "rsqrt") != (width == 1) or count <= 0:
+        raise ValueError("invalid FP32 row dimensions")
+    limit = min(512, 3600 // width)
+    launches = -(-count // limit)
+    capacity = -(-count // launches)
+
+    def build(work):
+        image, ports = fp32_norm.lower_image(selection.geometry, width, capacity, selection.design,
+                                              selection.binaries, work)
+        return image, ports, True, None, work
+
+    index, _, (inputs, outputs), _, _ = tiles.image((row.name, width, capacity), build)
+    operand, = inputs
+    result, flag = outputs
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  const uint8_t *x = inputs[0];
+  uint32_t *y = outputs[0];
+  uint8_t staged[2048];
+  for (size_t base = 0; base < {count}u; base += {capacity}u) {{
+    const size_t live = {count}u - base < {capacity}u ? {count}u - base : {capacity}u;
+    for (size_t offset = 0; offset < {operand['bytes']}u; offset += sizeof staged) {{
+      const size_t left = {operand['bytes']}u - offset;
+      const size_t size = left < sizeof staged ? left : sizeof staged;
+      const size_t end = live * {width * 4}u;
+      const size_t bytes = offset >= end ? 0 : end - offset < size ? end - offset : size;
+      if (bytes) memcpy(staged, x + base * {width * 4}u + offset, bytes);
+      memset(staged + bytes, 0, size - bytes);
+      if (ctx->io.write(ctx->io.context, {operand['address']}u + offset, staged, size)) return -2;
+    }}
+    int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+    if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 3u);
+    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (status) return status;
+    uint32_t flag;
+    if (ctx->io.read(ctx->io.context, {flag['address']}u, (uint8_t *)&flag, sizeof flag)) return -2;
+    if (flag) return -3;
+    if (ctx->io.read(ctx->io.context, {result['address']}u, (uint8_t *)(y + base), live * 4u)) return -2;
+  }}
+  return 0;
+}}
+"""
+    return source, [index] * launches, launches * sum(p["bytes"] for p in (*inputs, *outputs))
+
+
 def _fp32_phase(tiles, match, op, entry, *,
                 split_offsets=(), rotary=(), inputs=None, literal=None):
     selection = tiles.selection
     geometry = selection.geometry
     row, maps = match
     shape = op.results[0].type.get_shape()
+    if row.fp32_row:
+        operand, = inputs
+        return _fp32_norm_phase(tiles, row, operand.type.get_shape()[-1], prod(shape), entry)
     values = inputs if inputs is not None else rotary[0].inputs if rotary else op.inputs
     types = tuple(_dtype(value)[0] for value in values[:len(maps)])
     if literal is not None:
@@ -1754,7 +1807,7 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                                 source_sites=[site.data for site in ops[0].attributes["prov.original_sites"]],
                                 unit=selection.unit, fused_producer_site=producer.attributes["prov.original_sites"].data[0].data)
             entries.append((entry, None))
-        elif step.target == "device" and row is not None and row.fp32_binary:
+        elif step.target == "device" and row is not None and (row.fp32_binary or row.fp32_row):
             op = ops[0]
             if reads != list(adapter.covered_inputs(op)):
                 raise ValueError("FP32 phase differs from its bound source operand order")

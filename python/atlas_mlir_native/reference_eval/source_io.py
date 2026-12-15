@@ -81,6 +81,9 @@ def export_capture_rules(path, binding_sha256, inventory, nodes, device_sites=No
         target = targets.get(site)
         if target not in HOST_ORDER_TARGETS.get(order, ()):
             raise ValueError(f"reference cannot reproduce captured host order {order!r} at {site} ({target})")
+    for site, family in (device_sites or {}).items():
+        if family == "fp32_mean" and orders.get(site) != DEFAULT_X86_F32_MEAN:
+            raise ValueError("FP32 mean requires the authenticated inner-axis reduction order")
     _bind_reductions(nodes, device_sites or {}, atlas.get("reduction_precision"))
     return json.loads(bundle)["environment"]["cpu_capability"], orders
 

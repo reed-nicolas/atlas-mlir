@@ -50,11 +50,12 @@ class Family:
     params: tuple = ()
     fp32_binary: str = ""
     fp32_forms: tuple = ()
+    fp32_row: str = ""
     inputs: tuple = field(init=False, default=())
 
     @property
     def checks_source(self):
-        return bool(self.lowered or self.fp32_binary or self.plan == "staged_row" or self.name == "qk_scale")
+        return bool(self.lowered or self.fp32_row or self.fp32_binary or self.plan == "staged_row" or self.name == "qk_scale")
 
     def __post_init__(self):
         if self.cast:
@@ -63,6 +64,8 @@ class Family:
             object.__setattr__(self, "inputs", ("x",))
         elif self.sequence or self.plan or self.params or self.axes or self.layout:
             object.__setattr__(self, "inputs", check_sequence(self))
+        if self.fp32_row:
+            object.__setattr__(self, "inputs", ("x",))
         if self.fp32_binary:
             unary = self.fp32_binary in ("mul_one", "integral_exp2", "square")
             object.__setattr__(self, "inputs", ("x",) if unary else ("x", "w"))
@@ -335,6 +338,22 @@ FP32_MUL_ONE = Family("fp32_mul_one", source="aten.mul.Tensor", fp32_binary="mul
 FP32_INTEGRAL_EXP2 = Family("fp32_integral_exp2", source="aten.exp2.default", fp32_binary="integral_exp2")
 FP32_SQUARE = Family("fp32_square", source="aten.pow.Tensor_Scalar", fp32_binary="square",
                      fp32_forms=((("f32",), ("dense",)),), literals=(("exponent", 2),))
+FP32_MEAN = Family("fp32_mean", source="aten.mean.dim", fp32_row="inner_mean")
+FP32_RSQRT = Family("fp32_rsqrt", source="aten.rsqrt.default", fp32_row="rsqrt")
+
+
+def fp32_row_shape(row, shape, args):
+    if not shape or any(type(size) is not int or size <= 0 for size in shape):
+        return None
+    if row == FP32_RSQRT and not args and shape[-1] == 1:
+        return shape
+    if (row == FP32_MEAN and 512 < shape[-1] < 1024 and shape[-1] % 8 == 0
+            and len(args) == 2 and args[1] is True and isinstance(args[0], (list, tuple))
+            and len(args[0]) == 1 and type(args[0][0]) is int and args[0][0] in (-1, len(shape) - 1)):
+        return (*shape[:-1], 1)
+    return None
+
+
 FP32_ROTARY = Family("fp32_rotary", fp32_binary="rotary")
 QK_SCALE = Family("qk_scale", source="aten.mul.Tensor", literals=(("scale", 0.125),))
 
@@ -465,6 +484,8 @@ FAMILIES = (
     Family("permute", source="aten.permute.default", transport="aligned_dma"),
     FP32_INTEGRAL_EXP2,
     FP32_SQUARE,
+    FP32_MEAN,
+    FP32_RSQRT,
     Family("concat", source="aten.cat.default", transport="aligned_dma"),
     Family("repeat_reshape", source="aten.reshape.default", transport="aligned_dma"),
     Family("materialize_slice", source="aten.slice.Tensor", transport="affine_view"),
