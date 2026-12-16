@@ -44,8 +44,9 @@ def _reference_row(positions, literal, index, exponent):
     import torch
 
     logs = torch.tensor(positions, dtype=torch.float32) * float(literal)
-    angle = index * logs.exp()
-    pair = torch.cat((angle.sin(), angle.cos())).bfloat16().float()
+    # Avoid CPU-specific FP32 unary approximations. Round each result before its next use.
+    angle = (index * logs.double().exp().float()).double()
+    pair = torch.cat((angle.sin(), angle.cos())).float().bfloat16().float()
     if not pair.isfinite().all():
         raise ValueError("nonfinite reference table row")
     fraction, power = torch.frexp(pair.abs())

@@ -203,3 +203,16 @@ def test_reject_shared_table_error(monkeypatch, fault):
         monkeypatch.setattr(device, "pack_bf16", broken_pack)
     with pytest.raises(ValueError, match="table row"):
         packed_rows(np.arange(16, dtype=np.int64), -0.125, -8, 100, Supplier())
+
+
+@pytest.mark.parametrize("literal,digest", [
+    (-0.0725223646, "536449925bc51f79db52c356d9fd6ec2823d420e3ea48fbbf2fb889ea6724b62"),
+    (0.01, "24274221c586a19020259051f3bcdffed6f248520f0ed95ac5d6560922448384"),
+])
+def test_packed_rows_near_rounding_boundaries(tmp_path, literal, digest):
+    from merlin.runtime.host_math_supplier import HostMath
+    from atlas_mlir.deployment_stages import _host_math
+
+    supplier = HostMath(_host_math(tmp_path)["build_dir"])
+    rows = packed_rows(np.arange(128, dtype=np.int64), np.float32(literal), -8, 100, supplier)
+    assert sha256(rows).hexdigest() == digest
