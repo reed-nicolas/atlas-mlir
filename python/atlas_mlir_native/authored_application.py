@@ -1316,8 +1316,42 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     return source, [index] * parts, parts * transfer_dma_bytes(segments)
 
 
+def _split_rotation_phase(tiles, shape, entry):
+    selection = tiles.selection
+    tokens, heads = prod(shape[:2]), shape[2]
+
+    def build(work):
+        virtual, ports = fp32_image.split_rotation(selection.geometry, tokens, heads)
+        image, _, _ = vpu_image.compile_virtual(virtual, selection.design, selection.geometry,
+                                                selection.binaries, work)
+        return image, ports, True, None, work
+
+    index, _, (inputs, outputs), _, _ = tiles.image(("split_rotation", tokens, heads), build)
+    result, flag = outputs
+    writes = "\n".join(
+        f"  if (ctx->io.write(ctx->io.context, {port['address']}u, inputs[{i}], {port['bytes']}u)) return -2;"
+        for i, port in enumerate(inputs))
+    source = f"""
+int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+  uint32_t flag;
+{writes}
+  int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + len(outputs)}u);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
+  if (status) return status;
+  if (ctx->io.read(ctx->io.context, {flag['address']}u, (uint8_t *)&flag, sizeof flag)) return -2;
+  if (flag) return -3;
+  return ctx->io.read(ctx->io.context, {result['address']}u, outputs[0], {result['bytes']}u) ? -2 : 0;
+}}
+"""
+    return source, [index], sum(port["bytes"] for port in (*inputs, *outputs))
+
+
 def _fp32_phase(tiles, match, op, entry, *,
-                split_offsets=(), rotary=(), inputs=None, literal=None):
+                split_offsets=(), rotary=(), inputs=None, literal=None, split_rotation=False):
+    if split_rotation:
+        return _split_rotation_phase(tiles, op.results[0].type.get_shape(), entry)
     selection = tiles.selection
     geometry = selection.geometry
     row, maps = match
@@ -2230,8 +2264,15 @@ def _publish_application(mixed, out, *, clock, runtime, tiles, window_only=False
                 calls[index]["source_families"] = {
                     site.data: name for arithmetic, name in zip(rotary, ("fp32_sub", "fp32_add"), strict=True)
                     for site in arithmetic.attributes["prov.original_sites"]}
+                if op in adapter.split_rotations:
+                    maps = adapter.split_rotations[op]
+                    calls[index]["product_operand_maps"] = maps
+                    calls[index]["source_families"].update(dict.fromkeys(maps, "fp32_mul"))
+                    producer_views = tuple(value.owner.inputs[0].owner for value in rotary[0].inputs)
+                else:
+                    producer_views = ()
                 calls[index]["elided_sites"] = sorted({
-                    site.data for member in (*adapter._rotary_cover[producer], producer)
+                    site.data for member in (*adapter._rotary_cover[producer], *producer_views, producer)
                     for site in member.attributes.get("prov.original_sites", ())
                     if site.data not in calls[index]["source_families"]})
             else:

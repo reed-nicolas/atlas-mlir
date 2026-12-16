@@ -47,6 +47,8 @@ cast. The image reads or writes dense BF16 at that boundary and uses the
 standalone conversion arithmetic. The compiler commits the coverage only after
 the folded image passes the DMA, timing, memory and instruction-count checks.
 
+For a private split rotation, Merlin can select a single window from the BF16 input through the final BF16 cast. The two 32-wide views of the widened input feed four FP32 products. The image loads both coefficient rows once per token, keeps separately rounded products in scratch, and computes low times cosine minus high times sine and high times cosine plus low times sine. It narrows once and checks the accumulated invalid flag before publishing the result. An escaping intermediate or a failed image proof leaves the original operations available.
+
 ## Numerics
 
 Authored FP32 addition lowers to scalar integer instructions. Capture binds both saved tensor operands

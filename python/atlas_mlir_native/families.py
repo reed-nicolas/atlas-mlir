@@ -36,6 +36,30 @@ FULL_ROTATION = (
 )
 
 
+def _pointwise(name, *inputs):
+    init = name + "_init"
+    return ((init, "tensor.empty", ()), (name, "linalg.generic", (*inputs, init)))
+
+
+SPLIT_ROTATION = (
+    *_pointwise("wide", "base"),
+    ("low", "tensor.extract_slice", ("wide",)),
+    ("high", "tensor.extract_slice", ("wide",)),
+    ("dest", "tensor.empty", ()),
+    *_pointwise("lc", "low", "cos"),
+    *_pointwise("hs", "high", "sin"),
+    *_pointwise("diff", "lc", "hs"),
+    *_pointwise("left", "diff"),
+    ("first", "tensor.insert_slice", ("left", "dest")),
+    *_pointwise("hc", "high", "cos"),
+    *_pointwise("ls", "low", "sin"),
+    *_pointwise("sum", "hc", "ls"),
+    *_pointwise("right", "sum"),
+    ("update", "tensor.insert_slice", ("right", "first")),
+    *_pointwise("exit", "update"),
+)
+
+
 PYTORCH_RNE = "pytorch-f32-to-bf16-rne-v1"
 RAW_BF16_WIDEN = "bf16-to-f32-raw-shift-v1"
 INTEGER_CASTS = {

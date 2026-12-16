@@ -65,7 +65,7 @@ def add(builder, left, right):
     return op("or", choose(inf, result, large_inf), sign), bad
 
 
-def multiply(builder, left, right):
+def multiply(builder, left, right, label="significand_product"):
     """Multiply full significands into two words before one FP32 rounding."""
     op, cmp, choose, c = builder.binary, builder.compare, builder.select, builder.constant
 
@@ -108,7 +108,7 @@ def multiply(builder, left, right):
             words = step(index, words)
         return words
 
-    high, low, _ = builder.loop("significand_product", 2, [c(0), c(0), imm("shl", b, 8)], steps)
+    high, low, _ = builder.loop(label, 2, [c(0), c(0), imm("shl", b, 8)], steps)
     carry = imm("and", imm("shr", high, 15), 1)
     shift = op("or", c(20), carry)
     shifted_low = op("shr", low, shift)
@@ -158,9 +158,7 @@ def ports(geometry, tiles, widths, *, narrow=False):
     return inputs, outputs
 
 
-def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=False):
-    lanes = tile_lanes(geometry, widths)
-    output_width = 2 if narrow else 4
+def _start(inputs, outputs):
     lines = [
         "module {",
         f'  func.func @fp32_binary() -> {S} attributes '
@@ -170,7 +168,20 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=Fal
         f'atlas.output_dram_bytes = {sum(port["bytes"] for port in outputs)} : i64}} {{',
         f'    %start = "atlas.virtual_start"() : () -> {S}',
     ]
-    builder = Builder(lines)
+    return Builder(lines)
+
+
+def _finish(builder, outputs, bad):
+    builder.store("status", 0, bad, 4)
+    builder.dma_store(builder.constant(outputs[1]["address"]), builder.restore("status"), 32)
+    builder.lines.extend((f"    return {builder.state} : {S}", "  }", "}"))
+    return "\n".join(builder.lines) + "\n"
+
+
+def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=False):
+    lanes = tile_lanes(geometry, widths)
+    output_width = 2 if narrow else 4
+    builder = _start(inputs, outputs)
     c, op = builder.constant, builder.binary
     zero = builder.splat(0)
     operand_slots = ("left", "right")[:len(widths)]
@@ -228,10 +239,64 @@ def virtual_program(row, geometry, tiles, widths, inputs, outputs, *, narrow=Fal
 
     initial = [c(0), *(c(port["address"]) for port in (*inputs, outputs[0]))]
     bad, *_ = builder.loop("tile", tiles, initial, tile_body)
-    builder.store("status", 0, bad, 4)
-    builder.dma_store(c(outputs[1]["address"]), builder.restore("status"), 32)
-    lines.extend((f"    return {builder.state} : {S}", "  }", "}"))
-    return "\n".join(lines) + "\n"
+    return _finish(builder, outputs, bad)
+
+
+def split_rotation(geometry, tokens, heads):
+    size = tokens * heads * 128
+    table = tokens * 128
+    base = geometry.input_base
+    dst = base + size + 2 * table
+    inputs = [dict(index=i, address=addr, bytes=count, dtype=dtype, layout="dense")
+              for i, (addr, count, dtype) in enumerate(((base, size, "bf16"), (base + size, table, "f32"),
+                                                        (base + size + table, table, "f32")))]
+    outputs = [dict(index=0, address=dst, bytes=size, dtype="bf16", layout="dense"),
+               dict(index=1, address=dst + size, bytes=32, dtype="i32", layout="status")]
+    b = _start(inputs, outputs)
+    c, op = b.constant, b.binary
+    zero = b.splat(0)
+    for slot in ("source", "cos", "sin", "direct", "turned", "result", "status"):
+        b.slot(slot)
+        b.save(slot, zero)
+
+    def products(slot, table, bad):
+        def step(lane, flags):
+            index = lane if slot == "direct" else op("xor", lane, c(32))
+            value = widen_bf16(b, b.load("source", index, 2))
+            factor = b.load(table, op("and", lane, c(31)), 4)
+            word, invalid = multiply(b, value, factor, slot + "_product")
+            b.store(slot, lane, word, 4)
+            return [op("or", flags[0], invalid)]
+
+        return b.loop(slot + "_lanes", 64, [bad], step)
+
+    def lane_body(lane, flags):
+        first = b.load("direct", lane, 4)
+        second = b.load("turned", lane, 4)
+        sign = op("shl", b.compare("ult", lane, c(32)), c(31))
+        result, bad = add(b, first, op("xor", second, sign))
+        b.store("result", lane, narrow_bf16(b, result, canonical_nan=True), 2)
+        return [op("or", flags[0], bad)]
+
+    def head_body(index, values):
+        bad, src = values
+        b.save("source", b.dma_load(src, 128))
+        bad, = products("direct", "cos", bad)
+        bad, = products("turned", "sin", bad)
+        bad, = b.loop("lane", 64, [bad], lane_body)
+        b.dma_store(op("add", src, c(dst - base)), b.restore("result"), 128)
+        return [bad, op("add", src, c(128))]
+
+    def token_body(index, values):
+        bad, src = values
+        offset = op("shl", index, c(7))
+        b.save("cos", b.dma_load(op("add", c(base + size), offset), 128))
+        b.save("sin", b.dma_load(op("add", c(base + size + table), offset), 128))
+        bad, _ = b.loop("head", heads, [bad, src], head_body)
+        return [bad, op("add", src, c(heads * 128))]
+
+    bad, _ = b.loop("token", tokens, [c(0), c(base)], token_body)
+    return _finish(b, outputs, bad), (inputs, outputs)
 
 
 def lower_image(row, geometry, tiles, widths, design, binaries, out, *, narrow=False):

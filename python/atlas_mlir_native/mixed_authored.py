@@ -20,7 +20,7 @@ from .authored_rotary import match_rotary, match_split
 from . import dense_alias
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    FULL_ROTATION, HALF_ROTATION,
+    FULL_ROTATION, HALF_ROTATION, SPLIT_ROTATION,
     DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
@@ -553,6 +553,7 @@ class AuthoredSource(TypedSource):
         self.qk_scales = {}
         self.fp32_binaries = {}
         self.fp32_rotaries = {}
+        self.split_rotations = {}
         self.fp32_split_offsets = {}
         self.fp32_split_sites = {}
         self._rotary_cover = {}
@@ -860,6 +861,7 @@ class AuthoredSource(TypedSource):
         self.qk_scales.clear()
         self.fp32_binaries.clear()
         self.fp32_rotaries.clear()
+        self.split_rotations.clear()
         self.fp32_split_offsets.clear()
         self.fp32_split_sites.clear()
         self._rotary_cover.clear()
@@ -903,8 +905,16 @@ class AuthoredSource(TypedSource):
 
         ops = list(block.ops)
         indices = {op: i for i, op in enumerate(ops)}
-        regions, proved = [], {}
+        regions, proved, split = [], {}, {}
         for op in ops:
+            if op in self.fp32_cast_producers and (group := match_pattern(op, SPLIT_ROTATION)):
+                if candidate := self._admit_split_rotation(group):
+                    inputs, maps = candidate
+                    split[op] = inputs, maps, group["wide"]
+                    members = set(group.values()).union(self._rotary_cover[group["update"]])
+                    regions.append(dict(ops=sorted(indices[item] for item in members),
+                                        mapping="fp32_rotary", parameters={"window": maps}))
+                continue
             if group := match_pattern(op, HALF_ROTATION):
                 candidate = self._admit_rotation(group)
             elif group := match_pattern(op, FULL_ROTATION):
@@ -943,24 +953,59 @@ class AuthoredSource(TypedSource):
         for unit, region, sites in placement.regions:
             op = ops[region["ops"][-1]]
             mapping = region["mapping"]
-            operands = gathers[op][0] if mapping == "live_gather" else proved[op][1]
+            if mapping == "fp32_rotary":
+                operands = split[op][0]
+            else:
+                operands = gathers[op][0] if mapping == "live_gather" else proved[op][1]
             rows = [row for row in placement.search["alternatives"]
                     if row["id"] in selected and row["unit"] == unit and row["sites"] == sites
                     and row["ops"] == region["ops"] and row["signature"]["mapping"] == mapping]
             boundary = operands
-            if mapping == "bf16_rotary":
+            if mapping in ("bf16_rotary", "fp32_rotary"):
                 # Merlin orders ports by first use. The image always reads base, cosine, sine.
                 boundary = dict.fromkeys(v for i in region["ops"] for v in ops[i].operands if v in operands)
             inputs = [f"arg:{v.index}" if isinstance(v, BlockArgument) else f"op:{indices[v.owner]}:{v.index}"
                       for v in boundary]
             if len(rows) != 1 or rows[0]["inputs"] != inputs:
                 raise ValueError(f"selected {mapping} inputs differ from the source at {_site(op)}")
-            if mapping == "live_gather":
+            if mapping == "fp32_rotary":
+                _, maps, wide = split[op]
+                self.split_rotations[op] = maps
+                self.fp32_casts[op] = (wide, op)
+                self._fp32_cast_inputs[op] = operands
+                self._fp32_cast_cover[op] = ()
+            elif mapping == "live_gather":
                 self.gathers[op] = operands, mapping, gathers[op][2]
             else:
                 self.layouts[op] = (proved[op][0], 1)
                 self.layout_inputs[op] = operands
         return indexed
+
+    def _admit_split_rotation(self, ops):
+        root, update, wide = (ops[k] for k in ("exit", "update", "wide"))
+        if (self.fp32_cast_producers.get(root) is not update or update not in self.fp32_rotaries
+                or self.fp32_casts[root] != (root,)):
+            return None
+        binding = self._checked_cast(wide, "bf16_to_f32")
+        if binding is None or wide.inputs[0] is not self.source_results.get((binding["operand"], 0)):
+            return None
+        tables = (ops["lc"].inputs[1], ops["hs"].inputs[1])
+        shape = root.results[0].type.get_shape()
+        if tables[0] is tables[1] or any(v.type != TensorType(f32, (*shape[:2], 1, 32)) for v in tables):
+            return None
+        maps = {}
+        for name, offset in (("lc", 0), ("hs", 32), ("hc", 32), ("ls", 0)):
+            product = ops[name]
+            if self.fp32_split_offsets.get(product) != (offset, None):
+                return None
+            axes = tuple(tuple(m) for m in self.fp32_binary_sites[_site(product)]["maps"])
+            if axes != ((0, 1, 2, 3), (0, 1, None, 3)):
+                return None
+            maps[_site(product)] = axes
+        sites = {*maps, _site(wide), _site(root), _site(ops["diff"]), _site(ops["sum"])}
+        if len(sites) == 8 and self._allows_fp32(self.fp32_binaries[root], root, split_rotation=True):
+            return (wide.inputs[0], *tables), maps
+        return None
 
     def _admit_rotation(self, ops):
         from .authored_application import _layout_phase
@@ -1369,7 +1414,7 @@ class AuthoredSource(TypedSource):
 
     def fp32_layout(self, op):
         producer = self.fp32_cast_producers.get(op, op)
-        return dict(rotary=self.fp32_rotaries.get(producer, ()),
+        return dict(rotary=self.fp32_rotaries.get(producer, ()), split_rotation=op in self.split_rotations,
                     split_offsets=self.fp32_split_offsets.get(producer, ()),
                     inputs=self._fp32_cast_inputs.get(op), literal=self._fp32_literals.get(op))
 
