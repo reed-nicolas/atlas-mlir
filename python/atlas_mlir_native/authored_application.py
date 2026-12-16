@@ -1187,20 +1187,26 @@ def _layout_key(match, op):
 def _layout_image(selection, segments, out):
     from itertools import accumulate
 
-    from .layout_transport import virtual_transfers
+    from .layout_transport import virtual_rotary, virtual_transfers
 
     moved_bytes = tuple(prod(segment["counts"]) * segment["block_bytes"] for segment in segments)
     input_sizes = [0] * (max(segment["input"] for segment in segments) + 1)
     for segment, count in zip(segments, moved_bytes, strict=True):
         port = segment["input"]
         input_sizes[port] = max(input_sizes[port], segment.get("input_span_bytes", count))
+    rotary = segments[0]["mode"] == "rotary"
+    if rotary:
+        input_sizes.extend(segments[0]["table_bytes"])
     size = sum(count * segment.get("repeat", 1) for count, segment in zip(moved_bytes, segments, strict=True))
     physical_size = (size + 31) // 32 * 32
     src = selection.geometry.input_base
     dst = src + sum(input_sizes)
     addresses = tuple(accumulate(input_sizes[:-1], initial=src))
-    virtual = virtual_transfers(segments, input_addresses=addresses, output_address=dst,
-                                output_bytes=physical_size, io_memory_base=src)
+    if rotary:
+        virtual = virtual_rotary(segments[0], addresses, dst, physical_size)
+    else:
+        virtual = virtual_transfers(segments, input_addresses=addresses, output_address=dst,
+                                    output_bytes=physical_size, io_memory_base=src)
     image, _, _ = vpu_image.compile_virtual(virtual, selection.design, selection.geometry,
                                             selection.binaries, out)
     inputs = [dict(address=address, bytes=count)

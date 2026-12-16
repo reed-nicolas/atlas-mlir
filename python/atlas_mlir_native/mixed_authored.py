@@ -20,7 +20,7 @@ from .authored_rotary import match_rotary, match_split
 from . import dense_alias
 from .exact_float_device import MAX_SOURCE_ELEMENTS
 from .families import (
-    HALF_ROTATION,
+    FULL_ROTATION, HALF_ROTATION,
     DEVICE_OPS, FP32_INTEGRAL_EXP2, FP32_MUL_ONE, FP32_ROTARY, INTEGER_CASTS, LAYOUT_SOURCES, QK_SCALE, VPU_SOURCES, bf16_literal_word, bind_norm, family, source_families, source_family, standalone_operand_maps,
     vpu_implementation,
 )
@@ -905,8 +905,13 @@ class AuthoredSource(TypedSource):
         indices = {op: i for i, op in enumerate(ops)}
         regions, proved = [], {}
         for op in ops:
-            group = match_pattern(op, HALF_ROTATION)
-            if group is None or (candidate := self._admit_rotation(group)) is None:
+            if group := match_pattern(op, HALF_ROTATION):
+                candidate = self._admit_rotation(group)
+            elif group := match_pattern(op, FULL_ROTATION):
+                candidate = self._admit_rotary(group, proved.get(group["concat"]))
+            else:
+                continue
+            if candidate is None:
                 continue
             layout, inputs = candidate
             proved[op] = layout, inputs
@@ -937,20 +942,24 @@ class AuthoredSource(TypedSource):
         selected = set(placement.search["selected"])
         for unit, region, sites in placement.regions:
             op = ops[region["ops"][-1]]
-            if region["mapping"] == "live_gather":
-                operands, _, plan = gathers[op]
-                rows = [row for row in placement.search["alternatives"]
-                        if row["id"] in selected and row["unit"] == unit and row["sites"] == sites
-                        and row["ops"] == region["ops"] and row["signature"]["mapping"] == region["mapping"]]
-                inputs = [f"arg:{v.index}" if isinstance(v, BlockArgument) else f"op:{indices[v.owner]}:{v.index}"
-                          for v in operands]
-                if len(rows) != 1 or rows[0]["inputs"] != inputs:
-                    raise ValueError(f"selected live gather inputs differ from the source at {_site(op)}")
-                self.gathers[op] = operands, region["mapping"], plan
-                continue
-            layout, inputs = proved[op]
-            self.layouts[op] = (layout, 1)
-            self.layout_inputs[op] = inputs
+            mapping = region["mapping"]
+            operands = gathers[op][0] if mapping == "live_gather" else proved[op][1]
+            rows = [row for row in placement.search["alternatives"]
+                    if row["id"] in selected and row["unit"] == unit and row["sites"] == sites
+                    and row["ops"] == region["ops"] and row["signature"]["mapping"] == mapping]
+            boundary = operands
+            if mapping == "bf16_rotary":
+                # Merlin orders ports by first use. The image always reads base, cosine, sine.
+                boundary = dict.fromkeys(v for i in region["ops"] for v in ops[i].operands if v in operands)
+            inputs = [f"arg:{v.index}" if isinstance(v, BlockArgument) else f"op:{indices[v.owner]}:{v.index}"
+                      for v in boundary]
+            if len(rows) != 1 or rows[0]["inputs"] != inputs:
+                raise ValueError(f"selected {mapping} inputs differ from the source at {_site(op)}")
+            if mapping == "live_gather":
+                self.gathers[op] = operands, mapping, gathers[op][2]
+            else:
+                self.layouts[op] = (proved[op][0], 1)
+                self.layout_inputs[op] = operands
         return indexed
 
     def _admit_rotation(self, ops):
@@ -987,6 +996,45 @@ class AuthoredSource(TypedSource):
         if not self.image_selection.allows(_layout_phase, layout, concat, "proof", operation=concat):
             return None
         return layout, inputs
+
+    def _admit_rotary(self, ops, rotation):
+        from .authored_application import _layout_phase
+        from .vpu_image import TILE
+
+        if rotation is None:
+            return None
+        (_, half, _), (base,) = rotation
+        shape = base.type.get_shape()
+        if len(shape) != 4 or shape[-1] > 2 * TILE:
+            return None
+        direct, turned, total = (ops[k] for k in ("direct", "turned", "sum"))
+        families = {**half["source_families"], _site(ops["concat"]): "concat"}
+        maps = {}
+        for op, name in ((direct, "mul"), (turned, "mul"), (total, "add")):
+            match = vpu_match(op)
+            site = _site(op)
+            if (match is None or match[0].name != name or site in families
+                    or op.results[0].type != base.type or op.library_call is not None
+                    or any(_literals(op).get(k, default) != expected for k, expected, default in match[0].kwargs)
+                    or op.body.block.first_op.fastmath != FastMathFlagsAttr("none")):
+                return None
+            families[site] = name
+            if name == "mul":
+                axes = vpu_operand_maps(match[0], op)
+                if axes[1] not in ((0, 1, 2, 3), (0, None, 2, 3)):
+                    return None
+                maps[site] = axes
+        tables = (direct.inputs[1], turned.inputs[1])
+        if len({base, *tables}) != 3 or len(families) != 6:
+            return None
+        row = source_family("bf16_rotary")
+        claim = dict(half, source_families=families, product_operand_maps=maps, concat_site=_site(ops["concat"]))
+        segment = dict(mode="rotary", input=0, counts=shape[:-1], block_bytes=2 * shape[-1],
+                       table_bytes=[2 * prod(v.type.get_shape()) for v in tables])
+        layout = row, claim, (segment,)
+        if self.image_selection.allows(_layout_phase, layout, total, "proof", operation=total):
+            return layout, (base, *tables)
+        return None
 
     def _bind_reductions(self):
         from .authored_application import _staged_phase

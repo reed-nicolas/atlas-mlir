@@ -193,7 +193,9 @@ def transfer_dma_bytes(segments):
         count = prod(segment["counts"])
         size = segment["block_bytes"]
         store += count * size * segment.get("repeat", 1)
-        if segment["mode"] == "xlu":
+        if segment["mode"] == "rotary":
+            size *= 3
+        elif segment["mode"] == "xlu":
             size = sum(span for _, _, span in _xlu_load_windows(segment["source_row_bytes"], 32))
         elif segment["mode"] == "ragged_xlu":
             full_tiles, tail = divmod(segment["output_row_bytes"], 32)
@@ -276,6 +278,58 @@ def _ragged_transpose_tile_words(rows, tile_rows):
                 parts[key] = parts.get(key, 0) | mask
                 written |= mask
             yield destination, tuple((*key, mask) for key, mask in parts.items()), written
+
+
+def virtual_rotary(segment, inputs, output, size):
+    from .float_virtual import Builder, S
+    from .vpu_image import _module
+
+    batches, heads, rows = segment["counts"]
+    width = segment["block_bytes"]
+    half = width // 2
+    lines = [f'%start = "atlas.virtual_start"() : () -> {S}']
+    b = Builder(lines)
+
+    def advance(pointer, stride):
+        return b.binary("add", pointer, b.constant(stride)) if stride else pointer
+
+    def row(pointers):
+        x, cos, sin, dst = pointers
+        low = b.dma_load(x, half)
+        high = b.dma_load(advance(x, half), half)
+        neg = b.vector_binary("sub", b.splat(0), high)
+        for offset, value, rotated in ((0, low, neg), (half, high, low)):
+            left = b.vector_binary("mul", value, b.dma_load(advance(cos, offset), half))
+            right = b.vector_binary("mul", rotated, b.dma_load(advance(sin, offset), half))
+            b.dma_store(advance(dst, offset), b.vector_binary("add", left, right), half)
+
+    def loop(label, count, pointers, strides, body):
+        if count == 1:
+            body(pointers)
+            return
+
+        moving = [i for i, stride in enumerate(strides) if stride]
+
+        def step(_, carried):
+            current = list(pointers)
+            for i, pointer in zip(moving, carried, strict=True):
+                current[i] = pointer
+            body(current)
+            return [advance(current[i], strides[i]) for i in moving]
+
+        b.loop(label, count, [pointers[i] for i in moving], step)
+
+    def head(pointers):
+        loop("rows", rows, pointers, [width] * 4, row)
+
+    spans = [size, *segment["table_bytes"], size]
+
+    def batch(pointers):
+        loop("heads", heads, pointers, [rows * width if span == size else 0 for span in spans], head)
+
+    loop("batches", batches, [b.constant(a) for a in (*inputs, output)], [s // batches for s in spans], batch)
+    lines.append(f"return {b.state} : {S}")
+    return _module(lines, inputs[0], output, size)
 
 
 def virtual_transfers(segments, *, input_addresses, output_address, output_bytes,

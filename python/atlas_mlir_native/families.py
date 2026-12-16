@@ -25,6 +25,16 @@ HALF_ROTATION = (
     ("concat", "tensor.concat", ("neg", "low")),
 )
 
+FULL_ROTATION = (
+    ("direct_init", "tensor.empty", ()),
+    ("direct", "linalg.generic", ("base", "cos", "direct_init")),
+    *HALF_ROTATION,
+    ("turned_init", "tensor.empty", ()),
+    ("turned", "linalg.generic", ("concat", "sin", "turned_init")),
+    ("sum_init", "tensor.empty", ()),
+    ("sum", "linalg.generic", ("direct", "turned", "sum_init")),
+)
+
 
 PYTORCH_RNE = "pytorch-f32-to-bf16-rne-v1"
 RAW_BF16_WIDEN = "bf16-to-f32-raw-shift-v1"
@@ -434,6 +444,7 @@ FAMILIES = (
            plan="staged_row", layout="chunk_rows", params=("inv_n",)),
     Family("permute", source="aten.permute.default", transport="aligned_dma"),
     FP32_INTEGRAL_EXP2,
+    Family("bf16_rotary", source="bf16_rotary", transport="window"),
     Family("concat", source="aten.cat.default", transport="aligned_dma"),
     Family("repeat_reshape", source="aten.reshape.default", transport="aligned_dma"),
     Family("materialize_slice", source="aten.slice.Tensor", transport="affine_view"),

@@ -243,6 +243,7 @@ class AuthoredStages:
             selected['device_source_sites'] = sites | dict.fromkeys(repeated_permutations, 'permute')
         maps = {site: call['source_operand_maps'] for call in calls if 'source_operand_maps' in call
                 for site in call.get('source_sites', ())}
+        maps.update({site: axes for call in calls for site, axes in call.get('product_operand_maps', {}).items()})
         if maps:
             selected['device_source_operand_maps'] = maps
         literals = {site: call['source_literal'] for call in deployment['calls'] if 'source_literal' in call
@@ -254,7 +255,7 @@ class AuthoredStages:
         if permutations or repeated_permutations:
             selected['device_permutations'] = permutations | repeated_permutations
         concat_axes = {site: call['concat_axis'] for call in deployment['calls'] if 'concat_axis' in call
-                       for site in call['source_sites']}
+                       for site in ([call['concat_site']] if 'concat_site' in call else call['source_sites'])}
         if concat_axes:
             selected['device_concat_axes'] = concat_axes
         affine_views = {site: geometry for call in deployment['calls']
