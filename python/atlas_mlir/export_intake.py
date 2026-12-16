@@ -51,23 +51,6 @@ def load_saved_program(bundle):
     return program, tuple(args)
 
 
-def host_math_contract(out):
-    """Build the RV64 host-math archive and declare it as the target unary-math library."""
-    from merlin.runtime import host_math_supplier as host_math
-    from merlin.runtime.host_math_supplier.build import build
-    from merlin.compiler.lower.c.unary_math import OPERATIONS
-    from .deploy import digest
-
-    build('rv64', out, host_math.POLICY_PATH)
-    functions = sorted({function for _, function in OPERATIONS.values()})
-    return dict(schema='merlin.compiled_unary_math.v1', policy='selected-host-math-rne-finite-v1',
-                isa='rv64gc', abi='lp64d', effects='enabled-fpu-rne-unobserved-flags-and-errno-v1',
-                operations=sorted(OPERATIONS), linkage=dict(
-                    schema='merlin.host_linkage_contract.v1', supplier='selected_math_archive',
-                    archive_sha256=digest(out / 'rv64' / 'libmerlin-host-math.a'),
-                    symbols=sorted(['merlin_host_check_fp_env', *map(host_math.symbol, functions)])))
-
-
 def check_board_capacity(weights, io_bytes):
     """Early lower bound before the compile: every captured weight and the fixture's inputs and outputs are resident
     together in the declared DDR. The linked ELF decides the complete fit."""

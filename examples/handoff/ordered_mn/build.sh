@@ -14,7 +14,7 @@ fi
 source_root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 startup_root=$source_root
 if [[ ! -f "$startup_root/start.S" || ! -f "$startup_root/link.ld" ]]; then
-  startup_root=$source_root/../captured_attention_mlp
+  startup_root=$source_root/../../../runtime
 fi
 mkdir -p "$output"
 compiler=${ATLAS_HOST_CC:-clang}

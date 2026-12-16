@@ -16,10 +16,8 @@ deployments, the DMA input window is the system-memory aperture in banks 3–5.
 | Piece | Role |
 | --- | --- |
 | [`runtime/atlas_host.h`](../runtime/atlas_host.h) | Load, start, poll, and wait for one Atlas program. |
-| [`runtime/atlas_graph_memref.h`](../runtime/atlas_graph_memref.h) | Convert MLIR f32 memrefs to device tiles, launch, and read results back. |
 | `atlas-boot-pack`, `atlas-host-embed` ([`tools/`](../tools/atlas_boot_pack.py)) | Package a checked program as a capsule; turn a capsule into a C header. |
 | [`tools/atlas_graph_platform.py`](../tools/atlas_graph_platform.py) | Check a compiled graph and host ELF against an SoC memory map. |
-| [`examples/handoff/captured_attention_mlp/`](../examples/handoff/captured_attention_mlp/README.md) | `host_graph_mailbox.c`, `start.S`, `link.ld`, `build_graph_mailbox.sh`. |
 
 ## Memory map
 
@@ -151,7 +149,7 @@ map):
 ```sh
 build/bin/atlas-boot-pack \
   --source out/run/compiled/atlas-machine.mlir --atlas-emit build/bin/atlas-emit \
-  --layout examples/handoff/captured_attention_mlp/layout.json \
+  --layout test/fixtures/attention/layout.json \
   --import-manifest out/run/compiled/import-manifest.json --out out/run/capsule
 build/bin/atlas-host-embed --capsule out/run/capsule \
   --host-map runtime/selected-host-map.json --out out/run/host/atlas_program.h
@@ -187,9 +185,7 @@ bound map and a cache hook; they always need `ATLAS_MAX_POLLS`. For a board:
 4. Write a linker script for the board's host memory. Host segments must not
    overlap IMEM, the CSRs, or any Atlas DMA buffer.
 5. Pick `MAX_POLLS` (a positive integer, at most 9 digits) from a measurement.
-6. Run `build_graph_mailbox.sh ... --platform HOST_MAP SOC_MEMMAP CACHE_SYNC_C
-   LINKER_SCRIPT MAX_POLLS` (see the
-   [example README](../examples/handoff/captured_attention_mlp/README.md)).
+6. Check the platform map and the final linked ELF.
 
 `atlas_graph_platform.py` runs before and after the link. It checks the map
 names a bitstream and the compiled RTL revision, the memmap hash, start CSR

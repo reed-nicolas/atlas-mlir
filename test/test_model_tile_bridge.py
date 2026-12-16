@@ -13,7 +13,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from atlas_model_tile_bridge import _source_file, render_wrapper
+from atlas_test_fixtures.tile_wrapper import _source_file
+from atlas_model_link import render_wrapper
 
 
 class ModelTileBridgeTest(unittest.TestCase):

@@ -5,18 +5,13 @@ splits into six 32×32 output tiles. All six tiles compile to the same request,
 so one verified 54-word Atlas program is launched six times with new activation
 and weight data each time.
 
-Compile with `native-compile --ordered-m-tile 32 --ordered-n-tile 32
---outer-tile-index 4 --ordered-k-tile 32` and verify with `native-verify` (see
-[Merlin OOT guide](../../../docs/merlin-oot.md)). Then bundle the
-host data and build the RV64 bare-metal ELF:
+This diagnostic host consumes an existing verified raw-FP8 tile bundle.
+The original Merlin artifact, verification receipt and matching runtime
+headers are required to regenerate the bundle with
+`tools/atlas_ordered_mn_host_data.py`. For an authored application, use
+[atlascc deploy](../../../docs/deployment.md).
 
 ```sh
-python3 tools/atlas_ordered_mn_host_data.py \
-  --compiled COMPILED --verification VERIFY_JSON \
-  --host-map runtime/selected-host-map.json \
-  --packer-header "$MERLIN_ROOT/merlin/runtime/c/row_major_k_window.h" \
-  --boundary-header "$MERLIN_ROOT/merlin/runtime/c/finite_float_boundary.h" \
-  --out HOST_DATA
 bash examples/handoff/ordered_mn/build.sh HOST_DATA FRESH_OUTPUT_DIR
 ```
 

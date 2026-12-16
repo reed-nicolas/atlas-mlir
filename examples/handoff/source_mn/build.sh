@@ -13,7 +13,7 @@ if [[ -e "$output" ]]; then
 fi
 : "${TMPDIR:?set TMPDIR to a scratch directory}"
 source_root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-startup_root=$source_root/../captured_attention_mlp
+startup_root=$source_root/../../../runtime
 stage=$(mktemp -d "$TMPDIR/atlas-source-mn-build.XXXXXX")
 trap 'echo "incomplete host build retained at $stage" >&2' ERR
 bundle=$stage/host-data
