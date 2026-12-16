@@ -1,5 +1,7 @@
 """Optional native pipeline and exact on-chip PACK relayout regressions."""
 from __future__ import annotations
+from atlas_mlir_native import native_support
+from check_program_decode import audit_program
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 
 from dataclasses import replace
@@ -8,14 +10,12 @@ from dataclasses import replace
 import copy
 import json
 import os
-import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-MERLIN = os.environ.get("MERLIN_NATIVE_ROOT")
-ATLAS_BIN = os.environ.get("ATLAS_OOT_BIN_DIR")
+ATLAS_BIN = os.environ["ATLAS_OOT_BIN_DIR"]
 PACK_VIRTUAL = '''module {
   func.func @pack() -> !atlas.virtual_state attributes {atlas.input_dram_base = 2415925248 : i64, atlas.output_dram_base = 2415990784 : i64} {
     %s0 = "atlas.virtual_start"() : () -> !atlas.virtual_state
@@ -30,65 +30,61 @@ PACK_VIRTUAL = '''module {
 '''
 
 
-@unittest.skipUnless(MERLIN and ATLAS_BIN, "set MERLIN_NATIVE_ROOT and ATLAS_OOT_BIN_DIR")
 class NativePipelinePackTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        for path in (ROOT / "python", Path(MERLIN) / "src"):
-            sys.path.insert(0, str(path))
-            cls.addClassCleanup(sys.path.remove, str(path))
-        from atlas_mlir_native import binding
-        cls.binding = binding
-        machine = binding._run(
-            [str(Path(ATLAS_BIN) / "atlas-opt"), *binding.NATIVE_PIPELINES["mandatory"], "-"],
+        cls.inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
+        machine = native_support._run(
+            [str(Path(ATLAS_BIN) / "atlas-opt"), *native_support.NATIVE_PIPELINES["mandatory"], "-"],
             input_text=PACK_VIRTUAL,
         )
-        cls.program = json.loads(binding._run(
+        cls.program = json.loads(native_support._run(
             [str(Path(ATLAS_BIN) / "atlas-emit"), "--program-json", "-"], input_text=machine,
         ))
 
-    def check_pack(self, program) -> None:
-        self.binding.check_pack_stream(
-            program, input_address=0x90001800, output_address=0x90011800,
-        )
+        words = native_support._run([str(Path(ATLAS_BIN) / "atlas-emit"), "-"], input_text=machine)
+        cls.binary = b"".join(int(w, 16).to_bytes(4, "little") for w in words.split())
+
+    def check_pack(self, program):
+        audit_program(self.inventory, program, self.binary)
 
     def test_pipeline_default_and_choices(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(self.binding._native_pipeline(), "mandatory")
+            self.assertEqual(native_support._native_pipeline(), "mandatory")
         for selected in ("mandatory", "optimized"):
             with self.subTest(selected=selected), codegen_options(replace(current_codegen_options(), native_pipeline=selected)):
-                self.assertEqual(self.binding._native_pipeline(), selected)
+                self.assertEqual(native_support._native_pipeline(), selected)
         with self.assertRaises(ValueError), codegen_options(replace(current_codegen_options(), native_pipeline="typo")):
-            self.binding._native_pipeline()
+            native_support._native_pipeline()
 
     def test_optimized_pipeline_accepts_same_raw_virtual(self) -> None:
-        machine = self.binding._run(
-            [str(Path(ATLAS_BIN) / "atlas-opt"), *self.binding.NATIVE_PIPELINES["optimized"], "-"],
+        machine = native_support._run(
+            [str(Path(ATLAS_BIN) / "atlas-opt"), *native_support.NATIVE_PIPELINES["optimized"], "-"],
             input_text=PACK_VIRTUAL,
         )
-        self.binding._run(
-            [str(Path(ATLAS_BIN) / "atlas-opt"), *self.binding.NATIVE_CHECKS, "-"],
+        native_support._run(
+            [str(Path(ATLAS_BIN) / "atlas-opt"), *native_support.NATIVE_CHECKS, "-"],
             input_text=machine,
         )
 
     def test_optimized_pipeline_enforces_selected_program_budget(self) -> None:
         with codegen_options(replace(current_codegen_options(), program_size_limit_bytes=4)):
-            with self.assertRaises(self.binding.NativeCompilationError):
-                self.binding._run(
+            with self.assertRaises(native_support.NativeCompilationError):
+                native_support._run(
                     [str(Path(ATLAS_BIN) / "atlas-opt"),
-                     *self.binding.NATIVE_PIPELINES["optimized"], "-"],
+                     *native_support.NATIVE_PIPELINES["optimized"], "-"],
                     input_text=PACK_VIRTUAL,
                 )
 
     def test_optimized_pipeline_accepts_mxu_pressure(self) -> None:
         from test_mxu_spilling import mxu_pressure
 
-        machine = self.binding._run(
-            [str(Path(ATLAS_BIN) / "atlas-opt"), *self.binding.NATIVE_PIPELINES["optimized"], "-"],
+        machine = native_support._run(
+            [str(Path(ATLAS_BIN) / "atlas-opt"), *native_support.NATIVE_PIPELINES["optimized"], "-"],
             input_text=mxu_pressure(count=5, reset=True),
         )
-        self.binding._run(
-            [str(Path(ATLAS_BIN) / "atlas-opt"), *self.binding.NATIVE_CHECKS, "-"],
+        native_support._run(
+            [str(Path(ATLAS_BIN) / "atlas-opt"), *native_support.NATIVE_CHECKS, "-"],
             input_text=machine,
         )
 
@@ -96,12 +92,12 @@ class NativePipelinePackTest(unittest.TestCase):
         source = PACK_VIRTUAL.replace('    %y = "atlas.virtual_pack_fp8"(%x)',
             '    %relu = "atlas.virtual_vpu_unary"(%x) {kind = "relu"} '
             ': (!atlas.virtual_bf16) -> !atlas.virtual_bf16\n' '    %y = "atlas.virtual_pack_fp8"(%relu)')
-        machine = self.binding._run([str(Path(ATLAS_BIN) / "atlas-opt"), *self.binding.NATIVE_PIPELINES["mandatory"],
+        machine = native_support._run([str(Path(ATLAS_BIN) / "atlas-opt"), *native_support.NATIVE_PIPELINES["mandatory"],
             "-"], input_text=source,)
-        program = json.loads(self.binding._run([str(Path(ATLAS_BIN) / "atlas-emit"), "--program-json", "-"],
+        program = json.loads(native_support._run([str(Path(ATLAS_BIN) / "atlas-emit"), "--program-json", "-"],
             input_text=machine,))
-        self.binding.check_pack_stream(program, input_address=0x90001800, output_address=0x90011800, source_pair=32,
-            relu_pair=(34, 32),)
+        words = native_support._run([str(Path(ATLAS_BIN) / "atlas-emit"), "-"], input_text=machine)
+        audit_program(self.inventory, program, b"".join(int(w, 16).to_bytes(4, "little") for w in words.split()))
         self.assertEqual(program["word_count"], 39)
 
     def test_pack_uses_exact_on_chip_roundtrip(self) -> None:
@@ -130,14 +126,14 @@ class NativePipelinePackTest(unittest.TestCase):
             with self.subTest(index=index, field=field):
                 program = copy.deepcopy(self.program)
                 program["instructions"][index]["fields"][field] = value
-                with self.assertRaises(self.binding.NativeCompilationError):
+                with self.assertRaises(ValueError):
                     self.check_pack(program)
         for index in (*selected.values(), *(i for i, row in enumerate(rows)
                         if row["operation"] == "atlas.scalar_load")):
             with self.subTest(encoded_word=index):
                 program = copy.deepcopy(self.program)
                 program["instructions"][index]["word_u32"] ^= 1 << 7
-                with self.assertRaises(self.binding.NativeCompilationError):
+                with self.assertRaises(ValueError):
                     self.check_pack(program)
 
     def test_pack_rejects_shortened_conversion_delays(self) -> None:
@@ -146,7 +142,7 @@ class NativePipelinePackTest(unittest.TestCase):
             with self.subTest(delay=index):
                 program = copy.deepcopy(self.program)
                 program["instructions"][index]["fields"]["cycles"] = 0
-                with self.assertRaises(self.binding.NativeCompilationError):
+                with self.assertRaises(ValueError):
                     self.check_pack(program)
 
 
