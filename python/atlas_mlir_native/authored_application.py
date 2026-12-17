@@ -534,8 +534,8 @@ def _tile_stream(geometry, index, symbol, inputs, outputs, panels, resident, buf
         sides.append(f"  if (ctx->io.write(ctx->io.context, {load['address']}u, (const uint8_t *){name}, {cols * 2}u)) return -2;")
     return f"""
 static int atlas_tiles_{index}(atlas_authored_context *ctx, const uint8_t *const *activation,
-                              const uint8_t *const *weight, size_t stride, const size_t *activation_rows,
-                              const size_t *weight_rows{side_args}) {{
+                              const uint8_t *const *weight, size_t stride, const uint16_t *activation_rows,
+                              const uint16_t *weight_rows{side_args}) {{
   for (size_t tile = 0; tile < {count}u; ++tile) {{
 {chr(10).join(writes)}
   }}
@@ -1475,7 +1475,9 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   const int32_t *lhs_exp = inputs[1], *rhs_exp = inputs[3];
   float *result = outputs[0];
   const uint8_t *activation[{count}], *weight[{count}];
-  size_t activation_rows[{count}], weight_rows[{count}], origin[{count}], queued = 0{", launched = 0" * tracked};
+  _Static_assert({rows}u <= UINT16_MAX && {cols}u <= UINT16_MAX, "streamed tile extent exceeds uint16_t");
+  uint16_t activation_rows[{count}], weight_rows[{count}];
+  size_t origin[{count}], queued = 0{", launched = 0" * tracked};
   uint16_t tile_scale[{cols}];
   for (size_t matrix = 0; matrix < {batch}u; ++matrix) {{
     const int64_t exponent = (int64_t)lhs_exp[{lhs_index}] + rhs_exp[{rhs_index}];

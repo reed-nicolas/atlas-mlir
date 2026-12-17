@@ -142,7 +142,7 @@ static inline int atlas_tile_0(atlas_authored_context *ctx, const uint8_t *a, co
         side = ", const uint16_t *scale" if first else ""
         load = "memcpy(ctx->scale, scale, sizeof(ctx->scale));\n  ++ctx->stages;" if first else ""
         c.append(f"""static int atlas_tiles_{index}(atlas_authored_context *ctx, const uint8_t *const *a,
-                              const uint8_t *const *b, size_t k, const size_t *rows, const size_t *cols{side}) {{
+                              const uint8_t *const *b, size_t k, const uint16_t *rows, const uint16_t *cols{side}) {{
   {load}
   ++ctx->launches;
   for (size_t tile = 0; tile < {count}u; ++tile) atlas_compute(ctx, tile, a[tile], b[tile], k, rows[tile], cols[tile]);
