@@ -359,7 +359,7 @@ atlas_host_result atlas_host_start(atlas_host *host,
   return result;
 }
 
-static atlas_host_result poll_program(atlas_host *host, int *progress) {
+atlas_host_result atlas_host_poll(atlas_host *host) {
   if (!host || !host->active)
     return ATLAS_HOST_NOT_READY;
   /* Marker first: a status sample preceding publication could be the old
@@ -367,8 +367,7 @@ static atlas_host_result poll_program(atlas_host *host, int *progress) {
   uint32_t marker =
       host->raw_completion ? host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_DBG0) : 0;
   uint32_t status = host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_STATUS);
-  *progress = !(status & ATLAS_HALTED);
-  if (*progress) {
+  if (!(status & ATLAS_HALTED)) {
     host->launch_acknowledged = 1;
     return ATLAS_HOST_BUSY;
   }
@@ -390,7 +389,6 @@ static atlas_host_result poll_program(atlas_host *host, int *progress) {
   } else if (!host->launch_acknowledged) {
     host->launch_acknowledged =
         (host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_RETIRED) != host->start_retired);
-    *progress = host->launch_acknowledged;
     return ATLAS_HOST_BUSY;
   }
   if (reason != ATLAS_ECALL) {
@@ -417,21 +415,26 @@ static atlas_host_result poll_program(atlas_host *host, int *progress) {
   return ATLAS_HOST_OK;
 }
 
-atlas_host_result atlas_host_poll(atlas_host *host) {
-  int progress;
-  return poll_program(host, &progress);
-}
-
 static atlas_host_result wait_program(atlas_host *host, size_t max_polls, int idle_only) {
   if (!host || !host->active)
     return ATLAS_HOST_NOT_READY;
   size_t remaining = max_polls;
+  uint32_t retired = host->raw_completion ? 0 : host->start_retired;
+  if (idle_only && remaining && host->raw_completion)
+    retired = host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_RETIRED);
   while (remaining) {
-    int progress;
-    atlas_host_result result = poll_program(host, &progress);
+    atlas_host_result result = atlas_host_poll(host);
     if (result != ATLAS_HOST_BUSY)
       return result;
-    remaining = idle_only && progress ? max_polls : remaining - 1;
+    --remaining;
+    if (idle_only) {
+      /* DMA_WAIT can stay running indefinitely. Only retirement proves progress. */
+      uint32_t current = host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_RETIRED);
+      if (current != retired) {
+        retired = current;
+        remaining = max_polls;
+      }
+    }
   }
   return ATLAS_HOST_TIMEOUT;
 }

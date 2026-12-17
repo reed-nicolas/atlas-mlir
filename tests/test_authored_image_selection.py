@@ -453,7 +453,8 @@ def test_estimated_host_poll_budget_and_rv64_size(tmp_path):
         assert (built.returncode == 0) is compiles and polls > 0xFFFFFFFF
 
 
-def test_generated_binding_waits_while_running_and_times_out_only_when_idle(tmp_path):
+@pytest.mark.parametrize("stalled", (False, True))
+def test_generated_binding_waits_for_retirement_and_bounds_stalls(tmp_path, stalled):
     polls = limits.host_poll_budget(1_000_001)
     launch = authored_application._cast_launch(0, dict(address=4, bytes=2), dict(address=8), dict(address=12))
     header, binding = authored_application._driver(dict(outputs=[], provider={}, max_polls=polls,
@@ -475,7 +476,8 @@ static size_t busy, samples, reads;
 static uint32_t halt = 5;
 static uint32_t read_status(void *ctx, uintptr_t addr) {
   atlas_host *host = ctx;
-  if (addr == ATLAS_CSR_RETIRED) return 0;
+  if (addr == ATLAS_CSR_RETIRED)
+    return host->active && !STALLED ? (uint32_t)((samples < busy ? samples : busy) / 1024) : 0;
   assert(addr == ATLAS_CSR_STATUS);
   if (!host->active) return 1;
   return ++samples <= busy ? 0 : halt;
@@ -500,6 +502,12 @@ int main(void) {
   size_t polls = MERLIN_DEPLOYMENT_MAX_POLLS;
   assert(merlin_deployment_bind(&host, io, polls - 1) != 0);
   assert(merlin_deployment_bind(&host, io, polls) == 0);
+  if (STALLED) {
+    busy = polls + 1;
+    assert(merlin_deployment_run() == ATLAS_HOST_TIMEOUT);
+    assert(samples == polls && !reads && host.active);
+    return 0;
+  }
   for (busy = polls - 1; busy <= polls + 1; ++busy) {
     samples = reads = 0;
     fprintf(stderr, "busy=%zu budget=%zu\\n", busy, polls);
@@ -514,12 +522,13 @@ int main(void) {
   busy = 1;
   halt = 1;
   assert(merlin_deployment_run() == ATLAS_HOST_TIMEOUT);
-  assert(samples == busy + polls && !reads && host.active);
+  assert(samples == polls && !reads && host.active);
   assert(merlin_deployment_run() != 0);
 }
 ''')
     runtime = data_root() / "runtime"
-    subprocess.run(["cc", "-O2", "-I", runtime, source, runtime / "atlas_host.c", "-o", tmp_path / "wait"],
+    subprocess.run(["cc", "-O2", f"-DSTALLED={int(stalled)}", "-I", runtime, source,
+                    runtime / "atlas_host.c", "-o", tmp_path / "wait"],
                    check=True)
     subprocess.run([tmp_path / "wait"], check=True, timeout=30)
 

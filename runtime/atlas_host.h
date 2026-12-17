@@ -171,8 +171,8 @@ atlas_host_result atlas_host_start(atlas_host *host,
  * completion never depends on observing a running pulse. */
 atlas_host_result atlas_host_poll(atlas_host *host);
 atlas_host_result atlas_host_wait(atlas_host *host, size_t max_polls);
-/* Running samples and newly observed retirement restart the idle budget.
- * A device that stays running requires external supervision. */
+/* Only a change in the retirement counter restarts the idle budget.
+ * A timeout retains ownership of the active launch and its buffers. */
 atlas_host_result atlas_host_wait_for_completion(atlas_host *host, size_t max_idle_polls);
 
 /* MMIO callbacks for a bare-metal host with directly mapped Atlas registers. */
