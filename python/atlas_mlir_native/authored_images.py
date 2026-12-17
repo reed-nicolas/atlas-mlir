@@ -147,7 +147,8 @@ class ImageTiles(dict):
     def image(self, key, build, *, parameter=None):
         placed_key = (*key, parameter) if parameter is not None else key
         if placed_key not in self:
-            if self.building:
+            # Retrying a shorter stream can require a new tail image.
+            if self.building or self.layout_refusals:
                 image = self.selection._prove(key, build)
             elif key in self.selection._refusals:
                 raise ValueError(self.selection._refusals[key])

@@ -86,6 +86,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                              llvm::cl::desc("Resident side slots initialized by this image (bit mask)")};
   Option<unsigned> tileCount{*this, "tile-count", llvm::cl::init(1),
                              llvm::cl::desc("Consecutive packed tiles streamed by one counted loop")};
+  Option<bool> streamSides{*this, "stream-sides", llvm::cl::init(false),
+                           llvm::cl::desc("Each streamed tile loads its own operands and side vectors inside the loop")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AtlasDialect, arith::ArithDialect, cf::ControlFlowDialect>();
@@ -123,6 +125,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     const bool scoreScale = readout == "qk_scale";
     if (loadSides >= (1u << kAtlasContractionSideSlots) || (!packed && loadSides) || !tileCount ||
         (!packed && tileCount != 1) ||
+        (streamSides && (!loadSides || readout == "partial")) ||
         (packed &&
         ((scoreScale && source.getNumResults() != 1) ||
          !llvm::all_of(ret.getOperands(), [](Value v) { return isa_and_nonnull<MXU0MatmulOp, MXU1MatmulOp>(v.getDefiningOp()); }) ||
@@ -135,10 +138,27 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     abi.inputBase = windowBase;
     abi.inputSlots = source.getNumArguments();
     abi.outputSlots = source.getNumResults() * tileCount;
-    SmallVector<uint64_t> addresses;
+    SmallVector<uint64_t> addresses(source.getNumArguments());
     uint64_t cursor = abi.inputBase;
     llvm::json::Array inputs, outputs, sideLoads;
-    for (unsigned tile = 0; tile < tileCount; ++tile)
+    SmallVector<uint64_t, kAtlasContractionSideSlots> sideAddresses(kAtlasContractionSideSlots);
+    // With per-tile sides, the loop reads the vectors at the end of each
+    // operand frame. Only the final tile's vectors remain resident.
+    auto layoutSides = [&](bool first, bool last) {
+      for (unsigned index = 0; index < kAtlasContractionSideSlots; ++index) {
+        if (!(loadSides & (1u << index)))
+          continue;
+        if (first)
+          sideAddresses[index] = cursor;
+        if (last)
+          sideLoads.push_back(llvm::json::Object{{"slot", index}, {"address", cursor}});
+        inputs.push_back(llvm::json::Object{
+            {"index", inputs.size()}, {"address", cursor}, {"bytes", kAtlasContractionSideBytes},
+            {"dtype", "bf16"}, {"layout", "channels"}});
+        cursor += kAtlasContractionSideBytes;
+      }
+    };
+    for (unsigned tile = 0; tile < tileCount; ++tile) {
       for (auto arg : source.getArguments()) {
         if (!isTile(arg.getType(), false) && !isTile(arg.getType(), true)) {
           source.emitError("invalid physical tile argument");
@@ -146,22 +166,16 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         }
         const bool wide = isTile(arg.getType(), true);
         if (!tile)
-          addresses.push_back(cursor);
+          addresses[arg.getArgNumber()] = cursor;
         inputs.push_back(abiSlot(inputs.size(), cursor, wide));
         cursor += packed && !wide ? kAtlasRegisterBytes : kAtlasBF16TileBytes;
       }
-    const uint64_t inputStride = (cursor - abi.inputBase) / tileCount;
-    SmallVector<uint64_t, kAtlasContractionSideSlots> sideAddresses(kAtlasContractionSideSlots);
-    for (unsigned index = 0; index < kAtlasContractionSideSlots; ++index) {
-      if (!(loadSides & (1u << index)))
-        continue;
-      sideAddresses[index] = cursor;
-      sideLoads.push_back(llvm::json::Object{{"slot", index}, {"address", cursor}});
-      inputs.push_back(llvm::json::Object{
-          {"index", inputs.size()}, {"address", cursor}, {"bytes", kAtlasContractionSideBytes},
-          {"dtype", "bf16"}, {"layout", "channels"}});
-      cursor += kAtlasContractionSideBytes;
+      if (streamSides)
+        layoutSides(!tile, tile + 1 == tileCount);
     }
+    const uint64_t inputStride = (cursor - abi.inputBase) / tileCount;
+    if (!streamSides)
+      layoutSides(true, true);
     abi.outputBase = cursor;
     if (abi.inputBase >= (uint64_t(1) << 32) ||
         abi.inputBase % kAtlasBF16TileBytes ||
@@ -208,15 +222,24 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       sideSlots.push_back(slot("bf16", kAtlasBF16TileWords,
           kAtlasContractionSideWord + index * kAtlasBF16TileWords,
           loadSides & (1u << index) ? "contraction_side_init" : "contraction_side", true));
-    Value scoreScratch = scoreScale ? slot("bf16", kAtlasBF16TileWords, -1, "scratch", false) : Value();
     llvm::DenseMap<Value, Value> results;
     SmallVector<Value> weights, partials;
     auto constant = [&](uint64_t value) {
       return arith::ConstantIntOp::create(b, loc, int64_t(value), 32).getResult();
     };
+    auto streamed = [&](Value pointer, uint64_t address, uint64_t base) -> Value {
+      if (!pointer)
+        return constant(address);
+      if (address == base)
+        return pointer;
+      return arith::AddIOp::create(b, loc, pointer, constant(address - base));
+    };
+    Value channels, rows;
     if (loadSides) {
-      Value channels = slot("fp8", kAtlasRegisterWords, -1, "scratch", false);
-      Value rows = slot("bf16", kAtlasBF16TileWords, -1, "scratch", false);
+      channels = slot("fp8", kAtlasRegisterWords, -1, "scratch", false);
+      rows = slot("bf16", kAtlasBF16TileWords, -1, "scratch", false);
+    }
+    auto expandSides = [&](Value pointer) {
       Value initialized = VirtualVPUSplatOp::create(b, loc, bf16, 0).getDst();
       constexpr unsigned rowBytes = kAtlasContractionSideBytes / 2;
       constexpr unsigned rowWords = rowBytes / 4;
@@ -226,7 +249,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         if (!address)
           continue;
         auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state,
-            constant(address), constant(kAtlasContractionSideBytes));
+            streamed(pointer, address, abi.inputBase), constant(kAtlasContractionSideBytes));
         state = VirtualSaveOp::create(b, loc, token, load.getNext(), channels, load.getValue()).getNext();
         state = VirtualSaveOp::create(b, loc, token, state, rows, initialized).getNext();
         for (unsigned half = 0; half < kAtlasBF16TileBytes / kAtlasRegisterBytes; ++half) {
@@ -269,7 +292,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         auto read = VirtualRestoreOp::create(b, loc, token, bf16, state, rows);
         state = VirtualSaveOp::create(b, loc, token, read.getNext(), sideSlots[index], read.getValue()).getNext();
       }
-    }
+    };
+    if (loadSides && !streamSides)
+      expandSides(Value());
     Value inputPointer, outputPointer;
     Block *tileExit = nullptr;
     if (tileCount > 1) {
@@ -292,13 +317,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       b.setInsertionPointToStart(body);
       state = body->getArgument(0);
     }
-    auto streamed = [&](Value pointer, uint64_t address, uint64_t base) -> Value {
-      if (!pointer)
-        return constant(address);
-      if (address == base)
-        return pointer;
-      return arith::AddIOp::create(b, loc, pointer, constant(address - base));
-    };
+    if (streamSides)
+      expandSides(inputPointer);
     auto loadBF16 = [&](unsigned index) {
       auto load = VirtualDMALoadBF16Op::create(b, loc, token, bf16, state,
                                               streamed(inputPointer, addresses[index], abi.inputBase),
@@ -395,53 +415,19 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         value = VirtualVPUBinaryOp::create(b, loc, bf16, value, bias, b.getStringAttr("add")).getDst();
       }
       if (scoreScale) {
-        // A finite widened BF16 word with exponent >= 4 scales exactly by
-        // 2^-3. Send inadmissible words through the existing readout refusal.
-        state = VirtualSaveOp::create(b, loc, token, state, scoreScratch, value).getNext();
-        auto *header = new Block(), *body = new Block(), *exit = new Block();
-        for (auto *block : {header, body, exit}) {
-          lowered.getBody().push_back(block);
-          block->addArgument(token, loc);
-        }
-        Value index = header->addArgument(b.getI32Type(), loc);
-        auto zero = constant(0), one = constant(1), size = constant(kAtlasBF16TileWords);
-        auto signMask = constant(0x8000), magnitudeMask = constant(0x7fff);
-        auto minimum = constant(0x0200), range = constant(0x7f80 - 0x0200);
-        auto delta = constant(0x0180), rejected = constant(0x7fc0);
-        cf::BranchOp::create(b, loc, header, ValueRange{state, zero});
-        b.setInsertionPointToStart(header);
-        auto more = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, index, size);
-        cf::CondBranchOp::create(b, loc, more, body, ValueRange{header->getArgument(0)},
-                                exit, ValueRange{header->getArgument(0)});
-        b.setInsertionPointToStart(body);
-        state = body->getArgument(0);
-        auto pair = VirtualSlotLoadOp::create(b, loc, token, b.getI32Type(), state, scoreScratch, "lw", 0, index);
-        auto andBits = [&](Value a, Value d) -> Value { return arith::AndIOp::create(b, loc, a, d); };
-        auto orBits = [&](Value a, Value d) -> Value { return arith::OrIOp::create(b, loc, a, d); };
-        auto sub = [&](Value a, Value d) -> Value { return arith::SubIOp::create(b, loc, a, d); };
-        auto mask = [&](arith::CmpIPredicate kind, Value a, Value d) -> Value {
-          Value bit = arith::CmpIOp::create(b, loc, kind, a, d);
-          return sub(zero, arith::ExtUIOp::create(b, loc, b.getI32Type(), bit));
+        // Zero and finite words with exponent >= 4 scale exactly by 2^-3. Any
+        // other word becomes infinite or NaN, which the readout check refuses.
+        auto splat = [&](uint32_t bits) { return VirtualVPUSplatOp::create(b, loc, bf16, bits).getDst(); };
+        auto vpu = [&](Value lhs, Value rhs, StringRef kind) {
+          return VirtualVPUBinaryOp::create(b, loc, bf16, lhs, rhs, b.getStringAttr(kind)).getDst();
         };
-        auto scaleWord = [&](Value word) -> Value {
-          Value magnitude = andBits(word, magnitudeMask);
-          Value normal = mask(arith::CmpIPredicate::ult, sub(magnitude, minimum), range);
-          Value signedZero = mask(arith::CmpIPredicate::eq, magnitude, zero);
-          Value exceptional = arith::XOrIOp::create(b, loc, orBits(normal, signedZero), constant(0xffffffff));
-          return orBits(andBits(word, signMask),
-                        orBits(andBits(sub(magnitude, delta), normal), andBits(rejected, exceptional)));
-        };
-        Value shift = constant(16);
-        Value low = scaleWord(pair.getValue());
-        Value high = scaleWord(arith::ShRUIOp::create(b, loc, pair.getValue(), shift));
-        Value scaled = orBits(low, arith::ShLIOp::create(b, loc, high, shift));
-        state = VirtualSlotStoreOp::create(b, loc, token, pair.getNext(), scoreScratch, scaled, "sw", 0, index).getNext();
-        Value next = arith::AddIOp::create(b, loc, index, one);
-        cf::BranchOp::create(b, loc, header, ValueRange{state, next});
-        b.setInsertionPointToStart(exit);
-        auto restored = VirtualRestoreOp::create(b, loc, token, bf16, exit->getArgument(0), scoreScratch);
-        state = restored.getNext();
-        value = restored.getValue();
+        Value scaled = vpu(value, splat(0x3e00), "mul");
+        Value huge = splat(0x7f00), bound = splat(0x4380);
+        Value raised = vpu(value, huge, "mul");
+        Value square = vpu(raised, raised, "mul");
+        Value low = vpu(square, bound, "min");
+        Value high = vpu(vpu(square, huge, "mul"), bound, "min");
+        value = vpu(scaled, vpu(vpu(high, low, "sub"), huge, "mul"), "sub");
       }
       if (packed)
         state = VirtualDMAStoreBF16Op::create(b, loc, token, state, value,
