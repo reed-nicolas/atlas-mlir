@@ -1259,18 +1259,34 @@ def _staged_phase(tiles, match, op, entry, *, mapping=None, image_dir=None):
         raise ValueError("a staged reduction group does not fit the TileABI windows")
     launches = -(-groups // limit)
     count = -(-groups // launches) * parts
-    key = row, width, count, f32_input
+    key = row, width, f32_input, count
+    stream = False
 
     def build(work):
         work = image_dir or work
         image, ports = vpu_image.compile_staged_image(
-            row, count, selection.design, geometry, selection.binaries, work, group_width=width, f32_input=f32_input)
+            row, count, selection.design, geometry, selection.binaries, work, group_width=width,
+            f32_input=f32_input, stream=stream)
         return image, ports, True, None, work
+
+    # The score loop reads and writes DDR directly, one group at a time.
+    if f32_input and launches > 1 and image_dir is None and not selection.onchip:
+        splits = 1
+        while splits < launches:
+            count = -(-groups // splits) * parts
+            stream = True
+            candidate = row, width, "score_stream", count
+            if tiles.admits(candidate, build, layout_optional=True):
+                key, launches = candidate, -(-groups // (count // parts))
+                break
+            splits *= 2
+        else:
+            count, stream = key[-1], False
 
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype,
-                            finite=policy.get("nonfinite") == "forbid")
+                            finite=f32_input or policy.get("nonfinite") == "forbid")
     dma_bytes = launches * sum(port["bytes"] for port in (*ports[0], *ports[1]))
     return source, [index] * launches, dma_bytes
 

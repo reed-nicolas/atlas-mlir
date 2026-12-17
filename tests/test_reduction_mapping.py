@@ -237,6 +237,33 @@ def test_unsafe_softmax_inputs_stay_on_host():
     assert not _finite_softmax_sites(torch.export.export(UnknownMask(), inputs), inputs)
 
 
+def test_standalone_row_shares_body_across_groups(instruction_cap):
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _staged_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.reduction_mapping import implementation
+    from merlin.compiler.interface.tiles import reduction_op
+
+    design = deployment_design(None)
+    x, = Block(arg_types=[TensorType(f32, (1, 32, 64, 64))]).args
+    row = implementation(design, "softmax_rne", x)
+    op = reduction_op(design, "softmax_rne", x)
+    selection = ImageSelection(design, bin_dir())
+    match = row, [op], [x], 64, 1
+    _, launches, dma = _staged_phase(selection.candidates, match, op, "phase")
+    if instruction_cap == "frozen":
+        assert "instruction budget" in selection._refusals[row, 64, "score_stream", 2048]
+        assert 1 < len(launches) < 16
+    else:
+        assert launches == [0]
+    (_, image, (inputs, outputs), _, _), = selection.candidates.values()
+    assert len(outputs) * len(launches) == 2048 and len(image) < 32768 * 4
+    assert dma == len(launches) * sum(port["bytes"] for port in inputs + outputs)
+    assert inputs[0]["dtype"] == "f32" and inputs[0]["bytes"] == 64 * 4
+    placed = selection.publication(design, bin_dir(), onchip=False, target_memory=None)
+    assert _staged_phase(placed, match, op, "phase")[1:] == (launches, dma)
+
+
 def test_score_entry_has_its_own_proved_image():
     from types import SimpleNamespace
 

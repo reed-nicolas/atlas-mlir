@@ -406,11 +406,13 @@ def staged_tile_limit(row, width, geometry, *, f32_input=False):
     return slots // parts * parts
 
 
-def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_width, f32_input=False):
+def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_width, f32_input=False, stream=False):
     """Compile a staged reduction with optional FP32 score input."""
     if row.plan != "staged_row":
         raise ValueError("staged compilation requires a staged_row sequence")
-    if not 1 <= tiles <= geometry.output_slots:
+    if stream and not f32_input:
+        raise ValueError("only FP32 score images use a counted row loop")
+    if tiles < 1 or (not stream and tiles > geometry.output_slots):
         raise ValueError(f"{tiles} tiles do not fit one VPU launch's TileABI windows")
     staged = _StagedProgram(row, tiles, group_width, score_base=geometry.input_base if f32_input else None)
     port = dict(dtype="bf16", layout="bf16_column_halves", bytes=geometry.result_bytes)
@@ -425,15 +427,15 @@ def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_w
         index = len(inputs)
         inputs.append(dict(index=index, address=base, bf16_row_major=mask.hex(), **port))
         base += geometry.result_bytes
-    if base - geometry.input_base > geometry.input_slots * geometry.result_bytes:
+    if not stream and base - geometry.input_base > geometry.input_slots * geometry.result_bytes:
         raise ValueError("staged inputs exceed the TileABI window")
     outputs = [dict(index=i, address=base + i * geometry.result_bytes, **port) for i in range(tiles)]
     source = _module(staged.lines, inputs[0]["address"], base, tiles * geometry.result_bytes if f32_input else None)
-    return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out)
+    return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, windowed=not stream)
 
 
-def _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out):
-    if len(inputs) > geometry.input_slots:
+def _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out, *, windowed=True):
+    if windowed and len(inputs) > geometry.input_slots:
         raise ValueError(f"{len(inputs)} input tiles do not fit one VPU launch's TileABI windows")
     out = Path(out)
     image, words, counts = compile_virtual(source, design, geometry, binaries, out)
