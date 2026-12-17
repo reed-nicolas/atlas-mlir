@@ -859,6 +859,15 @@ def _device_site_rules(node, target_rules, args, kwargs, producers, values, *, s
         mapping = gather_map(target, source.raw.shape, source.dtype, indices, tuple(result["shape"]))
         if mapping != target_rules.get("device_gather_maps", {}).get(site):
             raise ValueError("device gather map differs from the authenticated source")
+    elif row.name == "live_gather":
+        from .gather_rows import check_gather_call, live_gather
+
+        source, indices = check_gather_call(target, args, kwargs)
+        index, = indices
+        result, = node["results"]
+        if index.dtype != np.dtype("int64") or _dtype(result["dtype"]) != source.dtype:
+            raise ValueError("live gather requires INT64 indices and unchanged element type")
+        live_gather(target, source.raw.shape, source.dtype, index.shape, tuple(result["shape"]))
     elif row.name == "qk_scale":
         _arity(args, kwargs, 2)
         source = args[0]
@@ -876,7 +885,7 @@ def _call(target, args, kwargs, target_rules=None, *, capture_order=None, requir
             raise ValueError("device windows require BF16 pixels")
         _route("placed_device")
         return host.call(target, args, kwargs, target_rules)
-    if (target_rules or {}).get("source_family") == "static_gather":
+    if (target_rules or {}).get("source_family") in {"static_gather", "live_gather"}:
         from .gather_rows import check_gather_call
 
         source, indices = check_gather_call(target, args, kwargs)
