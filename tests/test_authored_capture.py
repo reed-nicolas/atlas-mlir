@@ -483,3 +483,103 @@ def test_staged_reduction_boundaries(family, limit, extra, dtype):
     sites = _staged_source_sites(saved, finite_softmax=_finite_softmax_sites(saved, inputs))
     matches = [m[0].name for op in module.walk() if (m := staged_match(op, precision, literals, sites))]
     assert matches == ([family] if extra == 0 and dtype == torch.bfloat16 else [])
+
+
+@pytest.mark.parametrize("fill, admitted", [
+    (torch.finfo(torch.bfloat16).min, True), (-torch.inf, False), (torch.finfo(torch.float32).min, False),
+])
+def test_scaled_scores_require_finite_mask_sources(monkeypatch, fill, admitted):
+    from atlas_mlir_native import authored_capture
+
+    class Scores(torch.nn.Module):
+        def forward(self, scores, mask, keep):
+            selected = torch.ops.aten.where.ScalarOther(keep, torch.zeros((), dtype=torch.float32), fill)
+            return ((scores + selected).softmax(-1), (scores + mask[:, :4].unsqueeze(1)).softmax(-1),
+                    (scores.bfloat16() + selected).softmax(-1),
+                    (scores + torch.where(keep, scores, fill)).softmax(-1))
+
+    inputs = torch.randn(1, 2, 4), torch.full((1, 5), fill), torch.ones(1, 2, 4, dtype=torch.bool)
+    saved = torch.export.export(Scores(), inputs)
+    monkeypatch.setattr(authored_capture, "_fp32_literal_sites", lambda *a, **kw: {"scores": "qk"})
+    sites = _finite_softmax_sites(saved, inputs)
+    assert sites == ({"softmax", "softmax_1", "softmax_2"} if admitted else set())
+
+
+@pytest.mark.parametrize("fill", [-torch.inf, torch.finfo(torch.float32).min])
+@pytest.mark.parametrize("source", ["fixture", "zeros"])
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_scaled_scores_refuse_mask_writes_through_sibling_views(monkeypatch, source, fill, unsafe):
+    from atlas_mlir_native import authored_capture
+
+    class Scores(torch.nn.Module):
+        def forward(self, scores, mask, keep):
+            zeros = torch.zeros((), dtype=torch.float32)
+            view = mask[:, :4].unsqueeze(1)
+
+            def masked():
+                bias = view if source == "fixture" else torch.ops.aten.where.ScalarOther(keep, zeros, -1.0)
+                return scores + bias
+
+            before = masked()
+            target = mask if source == "fixture" else zeros
+            sibling = torch.ops.aten._unsafe_view.default(target, [-1]) if unsafe else target.view(-1)
+            sibling[:1].fill_(fill)
+            return before.softmax(-1), masked().softmax(-1)
+
+    inputs = torch.randn(1, 2, 4), torch.zeros(1, 5), torch.ones(1, 2, 4, dtype=torch.bool)
+    saved = torch.export.export(Scores(), inputs)
+    monkeypatch.setattr(authored_capture, "_fp32_literal_sites", lambda *a, **kw: {"scores": "qk"})
+    assert _finite_softmax_sites(saved, inputs) == {"softmax"}
+
+
+@pytest.fixture(scope="module")
+def qk_matmul():
+    from atlas_mlir.torchao import activate
+
+    activate()
+    from exporter.atlas_fx_ops import qk_matmul
+
+    return qk_matmul
+
+
+@pytest.mark.parametrize("case", [
+    "direct", "bf16_only", "non_qk", "wrong_scale", "shared_qk", "shared_wide", "shared_softmax",
+    "write_scaled", "write_narrow", "write_wide",
+])
+def test_unmasked_scaled_scores(case, qk_matmul):
+    from atlas_mlir_native.authored_capture import _reduction_candidates
+
+    class Scores(torch.nn.Module):
+        def forward(self, q, k, exponent, other):
+            qk = qk_matmul(q, exponent, k, exponent)
+            scaled = qk * (0.25 if case == "wrong_scale" else 0.125)
+            if case == "non_qk":
+                scaled = other
+            if case == "write_scaled":
+                scaled.view(-1)[:1].fill_(torch.finfo(torch.float32).max)
+            narrow = scaled.bfloat16()
+            if case == "bf16_only":
+                return narrow.softmax(-1)
+            if case == "write_narrow":
+                narrow.view(-1)[:1].fill_(-torch.inf)
+            wide = narrow.float()
+            if case == "write_wide":
+                wide.view(-1)[:1].fill_(-torch.inf)
+            soft = wide.softmax(-1)
+            return soft.bfloat16(), {"shared_qk": qk, "shared_wide": wide, "shared_softmax": soft}.get(case)
+
+    inputs = (torch.zeros((1, 2, 64), dtype=torch.uint8), torch.zeros((1, 4, 64), dtype=torch.uint8),
+              torch.zeros((), dtype=torch.int32),
+              torch.ones(1, 2, 4))
+    saved = torch.export.export(Scores(), inputs)
+    finite = _finite_softmax_sites(saved, inputs)
+    rows = _reduction_candidates(saved, finite_softmax=finite)
+    if case == "bf16_only":
+        assert not finite and not _staged_source_sites(saved, finite_softmax=finite)
+    if case == "direct":
+        narrow, wide, terminal = [n for n in saved.graph.nodes if n.target == torch.ops.aten.to.dtype]
+        row = rows[terminal.name]
+        assert row["mapping"] == "softmax" and row["operand"] == narrow.name
+        assert row["cover"] == [wide.name, terminal.args[0].name, terminal.name]
+    else:
+        assert not rows

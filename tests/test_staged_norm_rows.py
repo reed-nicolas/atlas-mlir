@@ -32,7 +32,7 @@ def replay(row, operands, design, geometry, directory):
     capacity = 1024 // per_tile
     count = -(-rows // per_tile) * parts
     binary, (ports, outputs) = compile_staged_image(
-        row, count, design, geometry, bin_dir(), directory, group_width=width)
+        row, count, design, geometry, bin_dir(), directory, group_width=width, f32_input=x.dtype == np.uint32)
     by_name = dict(zip(row.inputs, operands, strict=True))
     transfers = []
     for port in ports:
@@ -41,7 +41,7 @@ def replay(row, operands, design, geometry, directory):
             tile, _ = divmod(port["index"], len(row.inputs))
             block, part = divmod(tile, parts)
             r0, c0 = block * per_tile, part * 1024
-            values = np.zeros((per_tile, capacity), np.uint16)
+            values = np.zeros((per_tile, capacity), x.dtype)
             if name == "x":
                 live = x[r0:r0 + per_tile, c0:c0 + capacity]
                 values[:live.shape[0], :live.shape[1]] = live
@@ -53,7 +53,13 @@ def replay(row, operands, design, geometry, directory):
         kind, address = bus_target(port["address"], port["bytes"])
         if kind != "dram":
             raise ValueError("directed replay expected the DDR deployment path")
-        transfers.append((address, physical(values)))
+        if values.dtype == np.uint32:
+            assert port["dtype"] == "f32"
+            words = values.reshape(-1, 2, 16).transpose(1, 0, 2).reshape(2, -1)
+            payload = words[:, :port["bytes"] // 8].tobytes()
+        else:
+            payload = physical(values)
+        transfers.append((address, payload))
     size = sum(port["bytes"] for port in outputs)
     _, start = bus_target(outputs[0]["address"], size)
     run = penguin_model.run_program(binary, dram=transfers, dump_dram=[(start, size)],
@@ -222,7 +228,8 @@ def test_contiguous_reference_refuses_non_last_axis(chip_router, family):
         chip_reference(chip_router, family, x, 1e-5, axis=-2)
 
 
-def test_finite_additive_mask(chip_router, target, tmp_path):
+@pytest.mark.parametrize("fp32", [False, True])
+def test_finite_additive_mask(chip_router, target, tmp_path, fp32):
     import torch
 
     scores = torch.randn((3, 64), generator=torch.Generator().manual_seed(32))
@@ -231,7 +238,7 @@ def test_finite_additive_mask(chip_router, target, tmp_path):
     assert (mask == 0).any(dim=-1).all()
     x = scores + mask
     expected = chip_reference(chip_router, "softmax", x)
-    words = x.bfloat16().view(torch.int16).numpy().view(np.uint16)
+    words = x.numpy().view(np.uint32) if fp32 else x.bfloat16().view(torch.int16).numpy().view(np.uint16)
     actual = replay(source_family("aten.softmax.int"), (words,), *target, tmp_path / "masked")
     np.testing.assert_array_equal(actual, merlin_reference(target[0], "softmax_rne", x))
     assert actual.any()
@@ -240,14 +247,13 @@ def test_finite_additive_mask(chip_router, target, tmp_path):
 
 def test_bound_packer_checks_the_selected_domain(target, tmp_path):
     import subprocess
-    from pathlib import Path
     from types import SimpleNamespace
     from xdsl.dialects.builtin import TensorType, bf16, f32
     from xdsl.ir import Block
     from atlas_mlir_native.authored_application import _staged_phase
 
     design, geometry = target
-    ports = ([{"address": 0, "bytes": 2048}], [{"address": 2048, "bytes": 2048}])
+    ports = ([{"address": 0, "bytes": 4096, "dtype": "f32"}], [{"address": 4096, "bytes": 2048}])
     tiles = SimpleNamespace(selection=SimpleNamespace(design=design, geometry=geometry),
                             image=lambda *_: (0, None, ports, None, None))
     x, y = Block(arg_types=[TensorType(t, (1, 16)) for t in (f32, bf16)]).args
@@ -255,30 +261,65 @@ def test_bound_packer_checks_the_selected_domain(target, tmp_path):
     row = source_family("aten.softmax.int")
     match = row, [], [x], 16, 1
     phase, _, _ = _staged_phase(tiles, match, op, "run", mapping="softmax_rne")
-    unbound, _, _ = _staged_phase(tiles, (row, [], [y], 16, 1), op, "run")
+    ports[0][0].update(bytes=2048, dtype="bf16")
+    narrow = (row, [], [y], 16, 1)
+    bound, _, _ = _staged_phase(tiles, narrow, op, "run_bf16", mapping="softmax")
+    unbound, _, _ = _staged_phase(tiles, narrow, op, "run")
     assert "0x7f80u" not in unbound
     source = tmp_path / "check.c"
     source.write_text("""
-#include "atlas_host.h"
-typedef struct { atlas_tile_memory_io io; } atlas_authored_context;
+#include <stdint.h>
+#include <stddef.h>
+typedef struct { struct { void *context; int (*read)(); int (*write)(); } io; } atlas_authored_context;
 #define atlas_host_ensure_loaded(...) 1
 #define atlas_host_start(...) 1
 #define atlas_host_wait_for_completion(...) 1
-""" + phase + """
+""" + phase + bound + """
 int main(void) {
     uint32_t words[16] = {0};
     uint16_t result[16];
     const void *x[] = {words};
     void *y[] = {result};
     atlas_authored_context ctx = {0};
-    uint32_t refused[] = {0xff800000u, 0xff7fffffu, 0x7f800000u, 0x7fc00000u};
-    for (int i = 0; i < 4; i++) {
+    uint32_t refused[] = {0xff800000u, 0xff7fffffu, 0x7f800000u, 0x7fc00000u, 0x7f7f8000u, 0xff7f8000u};
+    for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
         words[0] = refused[i];
         if (run(&ctx, x, y) != -2) return 1;
+    }
+    uint16_t scores[16] = {0};
+    uint16_t nonfinite[] = {0x7f80u, 0xff80u, 0x7fc0u};
+    x[0] = scores;
+    for (size_t i = 0; i < sizeof nonfinite / sizeof *nonfinite; i++) {
+        scores[15] = nonfinite[i];
+        if (run_bf16(&ctx, x, y) != -2) return 2;
     }
     return 0;
 }
 """)
     executable = tmp_path / "check"
-    subprocess.run(["cc", "-I", Path(__file__).parents[1] / "runtime", source, "-o", executable], check=True)
+    subprocess.run(["cc", source, "-o", executable], check=True)
     subprocess.run([executable], check=True)
+
+
+@pytest.mark.parametrize("width", [24, 64, 177, 227, 1024])
+def test_fp32_softmax_entry(width, target, tmp_path, chip_router):
+    import torch
+
+    row = source_family("aten.softmax.int")
+    x = torch.randn((4, width), generator=torch.Generator().manual_seed(width))
+    x[0, 0] = 2
+    x[3] = torch.finfo(torch.bfloat16).min
+    x[1, 1:] = torch.finfo(torch.bfloat16).min
+    x[2, :6] = torch.tensor([0x3f808000, 0x3f818000, 0x3f808001, 0x3f817fff,
+                              0x00008001, -0x80000000], dtype=torch.int32).view(torch.float32)
+    expected = chip_reference(chip_router, row.name, x)
+    words = x.numpy().view(np.uint32)
+    actual = replay(row, (words,), *target, tmp_path / "positive")
+    np.testing.assert_array_equal(actual, merlin_reference(target[0], "softmax_rne", x))
+    assert actual.any()
+    np.testing.assert_array_equal(actual, expected)
+    changed = words.copy()
+    changed[0, 0] ^= 0x80000000
+    negative = replay(row, (changed,), *target, tmp_path / "negative")
+    assert not np.array_equal(negative, expected)
+    np.testing.assert_array_equal(negative, chip_reference(chip_router, row.name, torch.from_numpy(changed.view(np.float32))))

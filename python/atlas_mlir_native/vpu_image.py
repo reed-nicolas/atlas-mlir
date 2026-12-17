@@ -1,6 +1,6 @@
 """Standalone Atlas VPU images from family sequences.
 
-Tile j of a launch reads input slots j * len(row.inputs) + i and writes output slot j, all in one BF16 tile layout.
+Tile j of a launch reads input slots j * len(row.inputs) + i and writes output slot j, using column halves.
 """
 from __future__ import annotations
 
@@ -41,10 +41,12 @@ def _pointwise(kind, args):
     raise ValueError(f"unsupported pointwise VPU step {kind}")
 
 
-def _module(lines, input_base, output_base):
+def _module(lines, input_base, output_base, output_bytes=None):
+    spans = (f"atlas.input_dram_bytes = {output_base - input_base} : i64, "
+             f"atlas.output_dram_bytes = {output_bytes} : i64, ") if output_bytes else ""
     body = "\n".join("    " + line for line in lines)
     return (f"module {{\n  func.func @forward() -> {STATE} attributes {{atlas.input_dram_base = {input_base} : i64, "
-            f"atlas.output_dram_base = {output_base} : i64}} {{\n{body}\n  }}\n}}\n")
+            f"{spans}atlas.output_dram_base = {output_base} : i64}} {{\n{body}\n  }}\n}}\n")
 
 
 def virtual_program(row, tiles, input_base, output_base):
@@ -121,8 +123,12 @@ class TileReduction:
         return state, b.select(minimum, maximum, b.compare("ult", maximum, minimum))
 
 
+def _score_lanes(width):
+    return TILE if width <= LANES else -(-width // LANES) * LANES
+
+
 class _StagedProgram:
-    def __init__(self, row, tiles, width):
+    def __init__(self, row, tiles, width, *, score_base=None):
         self.lines = []
         self.serial = 0
         if type(width) is not int or width < 1:
@@ -140,9 +146,52 @@ class _StagedProgram:
             self.slot = self.value(f'"atlas.virtual_slot"() {{kind = "raw", words = {REG_WORDS} : i32, '
                                    f'slot_word = -1 : i32, purpose = "scratch"}} : () -> {SLOT}')
         params = reduction_params(row, width)
-        for start in range(0, tiles, self.parts):
-            self.group(row, start, params)
+        if score_base is None:
+            for start in range(0, tiles, self.parts):
+                self.group(row, start, params)
+        else:
+            self.score_loop(row, tiles, score_base, params)
         self.lines.append(f"return {self.state} : {STATE}")
+
+    def score_loop(self, row, tiles, base, params):
+        from .float_virtual import Builder
+        from .scalar_ssa import round_f32_to_bf16
+
+        if row.name != "softmax" or self.parts != 1 or self.inputs != ("x",):
+            raise ValueError("FP32 entry requires a single-tile softmax row")
+        b = Builder(self.lines)
+        b.state = self.state
+        lanes = _score_lanes(self.width)
+        size = lanes * 4
+        output = base + tiles * size
+        for bits in _StagedProgram(row, 1, self.width).masks:
+            self.masks[bits] = b.dma_load(b.constant(output), TILE * 2)
+            output += TILE * 2
+        for slot in ("low", "high", "scores"):
+            b.slot(slot)
+        b.save("scores", b.splat(0))
+
+        def convert(i, _):
+            for half, slot in enumerate(("low", "high")):
+                word = b.load(slot, i, 4)
+                b.store("scores", (i, half * (TILE // 2)), round_f32_to_bf16(b, word), 2)
+            return []
+
+        def group(_, addresses):
+            src, dst = addresses
+            high = b.binary("add", src, b.constant(size // 2))
+            b.save("low", b.dma_load(src, size // 2))
+            b.save("high", b.dma_load(high, size // 2))
+            b.loop("convert", lanes // 2, [], convert)
+            scores = b.restore("scores")
+            self.state = b.state
+            result, = self.evaluate(row, {"x": [scores]}, params)
+            b.state = self.state
+            b.dma_store(dst, result, TILE * 2)
+            return [b.binary("add", src, b.constant(size)), b.binary("add", dst, b.constant(TILE * 2))]
+
+        b.loop("rows", tiles, [b.constant(base), b.constant(output)], group)
+        self.state = b.state
 
     def value(self, expression):
         name = f"%v{self.serial}"
@@ -223,6 +272,17 @@ class _StagedProgram:
     def group(self, row, base, params):
         values = {name: [self.read(index * len(self.inputs) + operand) for index in range(base, base + self.parts)]
                   for operand, name in enumerate(self.inputs)}
+        result = self.evaluate(row, values, params)
+        if len(result) == 1:
+            result = result * self.parts
+        for index, value in enumerate(result, base):
+            nxt = f"%sout{index}"
+            self.lines.append(f'{nxt} = "atlas.virtual_output_bf16"({self.state}, {value}) '
+                              f'{{index = {index} : i32}} : ({STATE}, {BF16}) -> {STATE}')
+            self.state = nxt
+
+
+    def evaluate(self, row, values, params):
         full_width = set(values)
         values.update({name: [self.constant(bits)] for name, bits in params.items()})
         for result, kind, operands in row.sequence:
@@ -237,14 +297,7 @@ class _StagedProgram:
             size = max(map(len, args))
             values[result] = [self.value(_pointwise(kind, arguments))
                               for arguments in zip(*(arg * size if len(arg) == 1 else arg for arg in args), strict=True)]
-        result = values[row.sequence[-1][0]]
-        if len(result) == 1:
-            result = result * self.parts
-        for index, value in enumerate(result, base):
-            nxt = f"%sout{index}"
-            self.lines.append(f'{nxt} = "atlas.virtual_output_bf16"({self.state}, {value}) '
-                              f'{{index = {index} : i32}} : ({STATE}, {BF16}) -> {STATE}')
-            self.state = nxt
+        return values[row.sequence[-1][0]]
 
 
 def ports(row, tiles, geometry):
@@ -328,31 +381,43 @@ def compile_image(row, tiles, design, geometry, binaries, out):
     return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out)
 
 
-def staged_tile_limit(row, width, geometry):
+def staged_tile_limit(row, width, geometry, *, f32_input=False):
     parts = (width + TILE - 1) // TILE
     masks = len(_StagedProgram(row, parts, width).masks)
     slots = min((geometry.input_slots - masks) // len(row.inputs), geometry.output_slots)
+    if f32_input:
+        from .limits import functional_instruction_limit
+
+        lanes = _score_lanes(width)
+        # Allow space for the counted scalar loop. Admission proves the emitted instruction bound.
+        slots = min(slots, (geometry.input_slots - masks) * geometry.result_bytes // (4 * lanes),
+                    functional_instruction_limit() // (32 * lanes + 256))
     return slots // parts * parts
 
 
-def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_width):
-    """Compile a staged reduction of pre-grouped BF16 inputs."""
+def compile_staged_image(row, tiles, design, geometry, binaries, out, *, group_width, f32_input=False):
+    """Compile a staged reduction with optional FP32 score input."""
     if row.plan != "staged_row":
         raise ValueError("staged compilation requires a staged_row sequence")
     if not 1 <= tiles <= geometry.output_slots:
         raise ValueError(f"{tiles} tiles do not fit one VPU launch's TileABI windows")
-    staged = _StagedProgram(row, tiles, group_width)
+    staged = _StagedProgram(row, tiles, group_width, score_base=geometry.input_base if f32_input else None)
     port = dict(dtype="bf16", layout="bf16_column_halves", bytes=geometry.result_bytes)
-    names = staged.inputs * tiles
-    inputs = [dict(index=i, address=geometry.input_base + i * geometry.result_bytes, operand=name, **port)
-              for i, name in enumerate(names)]
+    data = dict(dtype="f32", layout="f32_column_halves", bytes=4 * _score_lanes(group_width)) if f32_input else port
+    inputs = []
+    base = geometry.input_base
+    for name in staged.inputs * tiles:
+        spec = data if name == "x" else port
+        inputs.append(dict(index=len(inputs), address=base, operand=name, **spec))
+        base += spec["bytes"]
     for mask in staged.masks:
         index = len(inputs)
-        inputs.append(dict(index=index, address=geometry.input_base + index * geometry.result_bytes,
-                           bf16_row_major=mask.hex(), **port))
-    base = geometry.input_base + len(inputs) * geometry.result_bytes
+        inputs.append(dict(index=index, address=base, bf16_row_major=mask.hex(), **port))
+        base += geometry.result_bytes
+    if base - geometry.input_base > geometry.input_slots * geometry.result_bytes:
+        raise ValueError("staged inputs exceed the TileABI window")
     outputs = [dict(index=i, address=base + i * geometry.result_bytes, **port) for i in range(tiles)]
-    source = _module(staged.lines, inputs[0]["address"], base)
+    source = _module(staged.lines, inputs[0]["address"], base, tiles * geometry.result_bytes if f32_input else None)
     return _compile_image(row, tiles, source, inputs, outputs, design, geometry, binaries, out)
 
 

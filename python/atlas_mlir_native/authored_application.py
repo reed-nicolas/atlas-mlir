@@ -3,6 +3,7 @@ from dataclasses import asdict
 from hashlib import sha256
 from struct import iter_unpack
 import json
+import textwrap
 import os
 import shlex
 import subprocess
@@ -1156,28 +1157,34 @@ def _staged_source(index, entry, ports, rows, width, stride, operands, output_dt
 
     pointers, writes = [], []
     for position, (name, value) in enumerate(operands):
-        dtype, _ = _dtype(value)
-        pointers.append(f"  const uint{16 if dtype == 'bf16' else 32}_t *{name} = inputs[{position}];")
+        port = inputs[position]
+        step = len(operands)
+        dtype = port["dtype"]
+        element = {"bf16": "uint16_t", "f32": "uint32_t"}[dtype]
+        lanes = port["bytes"] // (2 if dtype == "bf16" else 4)
+        if _dtype(value)[0] != dtype or lanes != (1024 if dtype == "bf16" else vpu_image._score_lanes(width)):
+            raise ValueError("staged input differs from its physical port")
+        guard = "if ((bits & 0x7fffffffu) >= 0x7f7f8000u) return -2;" if dtype == "f32" else check
+        pointers.append(f"  const {element} *{name} = inputs[{position}];")
         source = f"{name}[offset]" if name == "x" else f"{name}[c]"
         live = f"r < {rows}u && c < {width}u" if name == "x" else f"c < {width}u"
-        word = f"bits = {source};" if dtype == "bf16" else f"""uint32_t raw = {source};
-          if ((raw & 0x7fffffffu) > 0x7f800000u) return -2;
-          bits = (uint16_t)((raw + 0x7fffu + ((raw >> 16) & 1u)) >> 16);"""
         offset = (f"          size_t offset = ((r / {stride}u) * {width}u + c) * {stride}u + r % {stride}u;\n"
                   if name == "x" else "")
-        position_base = inputs[position]["address"]
         row_coordinate = f"        size_t r = row_base + i / {tile_width}u;\n" if name == "x" else ""
-        writes.append(f"""      for (size_t i = 0; i < 1024u; ++i) {{
+        writes.append(f"""      {element} tile[{lanes}];
+      for (size_t i = 0; i < {lanes}u; ++i) {{
         size_t c = col_base + i % {tile_width}u;
-{row_coordinate}        uint16_t bits = 0;
+{row_coordinate}        {element} bits = 0;
         if ({live}) {{
-{offset}          {word}
-          {check}
+{offset}          bits = {source};
+          {guard}
         }}
-        tile[(i % 32u) / 16u * 512u + (i / 32u) * 16u + i % 16u] = bits;
+        tile[(i % 32u) / 16u * {lanes // 2}u + (i / 32u) * 16u + i % 16u] = bits;
       }}
-      if (ctx->io.write(ctx->io.context, {position_base}u + t * {len(operands)}u * sizeof tile,
+      if (ctx->io.write(ctx->io.context, {port['address']}u + t * {step}u * sizeof tile,
                         (const uint8_t *)tile, sizeof tile)) return -2;""")
+        if len(operands) > 1:
+            writes[-1] = "      {\n" + textwrap.indent(writes[-1], "  ") + "\n      }"
     store = "bits" if output_dtype == "bf16" else "(uint32_t)bits << 16"
     coordinates = f"""      size_t row_base = base + (t / {parts}u) * {tile_rows}u;
       size_t col_base = (t % {parts}u) * 1024u;"""
@@ -1186,7 +1193,6 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   atlas_authored_context *ctx = context;
 {chr(10).join(pointers)}
   uint{16 if output_dtype == "bf16" else 32}_t *result = outputs[0];
-  uint16_t tile[1024];
 {chr(10).join(mask_writes)}
   for (size_t base = 0; base < {rows}u; base += {count // parts * tile_rows}u) {{
     for (size_t t = 0; t < {count}u; ++t) {{
@@ -1198,6 +1204,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
     if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
     if (status) return status;
     for (size_t t = 0; t < {count}u; ++t) {{
+      uint16_t tile[1024];
 {coordinates}
       if (ctx->io.read(ctx->io.context, {outputs[0]['address']}u + t * sizeof tile,
                        (uint8_t *)tile, sizeof tile)) return -2;
@@ -1221,28 +1228,33 @@ def _staged_phase(tiles, match, op, entry, *, mapping=None, image_dir=None):
     selection = tiles.selection
     geometry = selection.geometry
     row, _, operands, width, stride = match
-    _, shape = _dtype(operands[0])
+    dtype, shape = _dtype(operands[0])
+    policy = selection.design.reduction_policy(mapping) if mapping is not None else {}
+    f32_input = dtype == "f32"
+    if policy and f32_input != (policy["entry"] == "f32_rne"):
+        raise ValueError("staged input differs from the selected reduction policy")
     output_dtype, _ = _dtype(op.results[0])
     rows = prod(shape) // width
     tile_rows = vpu_image.LANES if width <= vpu_image.LANES else 1
     groups = -(-rows // tile_rows)
     parts = -(-width // vpu_image.TILE)
-    limit = vpu_image.staged_tile_limit(row, width, geometry) // parts
+    limit = vpu_image.staged_tile_limit(row, width, geometry, f32_input=f32_input) // parts
     if limit < 1:
         raise ValueError("a staged reduction group does not fit the TileABI windows")
     launches = -(-groups // limit)
     count = -(-groups // launches) * parts
-    key = row, width, count
+    key = row, width, count, f32_input
+
     def build(work):
         work = image_dir or work
         image, ports = vpu_image.compile_staged_image(
-            row, count, selection.design, geometry, selection.binaries, work, group_width=width)
+            row, count, selection.design, geometry, selection.binaries, work, group_width=width, f32_input=f32_input)
         return image, ports, True, None, work
 
     index, _, ports, _, _ = tiles.image(key, build)
     source = _staged_source(index, entry, ports, rows, width, stride,
                             tuple(zip(row.inputs, operands, strict=True)), output_dtype,
-                            finite=mapping is not None and selection.design.reduction_policy(mapping)["nonfinite"] == "forbid")
+                            finite=policy.get("nonfinite") == "forbid")
     dma_bytes = launches * sum(port["bytes"] for port in (*ports[0], *ports[1]))
     return source, [index] * launches, dma_bytes
 
