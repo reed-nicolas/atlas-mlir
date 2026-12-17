@@ -164,7 +164,7 @@ def window_phase(tiles, claim, entry, band):
         calls.append(f"""
     status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
     if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 2u);
-    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
     if (status) return status;
     if (ctx->io.read(ctx->io.context, {result}u, dst + {first*row_bytes}u, {rows*row_bytes}u)) return -2;""")
     source = f"""

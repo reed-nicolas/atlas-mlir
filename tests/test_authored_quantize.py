@@ -78,6 +78,7 @@ def test_large_static_quantizer_has_one_proved_launch(target, tmp_path):
 
 
 @pytest.mark.parametrize("kind,elements,reject_at", [("bf16", 12 * 1024 * 1024, 1), ("f32", 32768, 2)])
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_authored_quantizer_keeps_host_route_when_image_bound_fails(target, monkeypatch, kind, elements, reject_at):
     from xdsl.dialects.builtin import StringAttr, TensorType, bf16, f32, i8, i32
     from xdsl.ir import Block
@@ -193,17 +194,18 @@ def test_dynamic_edges_match_atlas_torchao(target, quantize, tmp_path, width):
             assert np.flatnonzero(codes != baseline).tolist() == [8 * width]
 
 
-@pytest.mark.parametrize("groups,width,expected", [
-    (32, 4096, (8, 8, 8, 8)),
-    (15, 3200, (8, 7)),
-    (15, 11328, (2, 2, 2, 2, 2, 2, 2, 1)),
-    (15, 14528, (2, 2, 2, 2, 2, 2, 2, 1)),
-    (12, 65536, ()),
-    (8, 4928, (4, 4)),
-    (48, 12608, (2,) * 24),
-    (8, 1536, (8,)),
+@pytest.mark.parametrize("groups,width,frozen,default", [
+    (32, 4096, (8, 8, 8, 8), (32,)),
+    (15, 3200, (8, 7), (15,)),
+    (15, 11328, (2, 2, 2, 2, 2, 2, 2, 1), (15,)),
+    (15, 14528, (2, 2, 2, 2, 2, 2, 2, 1), (15,)),
+    (12, 65536, (), (12,)),
+    (8, 4928, (4, 4), (8,)),
+    (48, 12608, (2,) * 24, (48,)),
+    (8, 1536, (8,), (8,)),
 ])
-def test_dynamic_head_batches(groups, width, expected):
+def test_dynamic_head_batches(groups, width, frozen, default, instruction_cap):
+    expected = frozen if instruction_cap == "frozen" else default
     plan = QuantizerImage(groups * width, None, 0, groups, "last2")
     batches = plan.batches()
     assert tuple(batch.groups for batch in batches) == expected
@@ -226,6 +228,7 @@ def test_dynamic_capacity_estimate_bounds_emitted_program(target, tmp_path, widt
     assert proof["admitted"] and proof["instruction_bound"] <= 512 + capacity * per_group
 
 
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_split_head_proof_requires_both_images(target, monkeypatch):
     from xdsl.dialects.builtin import StringAttr, TensorType, bf16, i8, i32
     from xdsl.ir import Block
@@ -361,7 +364,7 @@ static int atlas_host_start(void *host, const uint32_t *buffers, size_t count) {
   (void)host, (void)buffers, (void)count;
   return fwrite(staged, 1, sizeof staged, stdout) == sizeof staged ? 7 : 1;
 }}
-static int atlas_host_wait(void *host, size_t polls) {{
+static int atlas_host_wait_for_completion(void *host, size_t polls) {{
   (void)host, (void)polls;
   return 0;
 }}

@@ -1,11 +1,18 @@
-"""Default functional execution budget shared by target audit tools."""
-DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT = 1_000_000
+"""Per-launch execution budget and the host poll budget derived from it."""
+DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT = 128_000_000
+FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT = 1_000_000
+
+# F2 whole-run averages with a fourfold margin estimate a hang guard.
+CYCLES_PER_INSTRUCTION = 1_078
+CYCLES_PER_POLL = 56
+POLL_MARGIN = 4
+HOST_SIZE_MAX = (1 << 64) - 1
 
 
 def functional_instruction_limit(limits=None):
     """Resolve a software execution budget, independently of physical IMEM.
 
-    Merlin owns the optional invocation setting; the target supplies the legacy
+    Merlin owns the optional invocation setting; the target supplies the
     default. A target API caller can further constrain an invocation. Every
     accepted image still requires an independently proved finite dynamic bound
     and the unchanged RTL instruction-memory capacity check.
@@ -18,3 +25,13 @@ def functional_instruction_limit(limits=None):
     if type(value) is not int or value <= 0:
         raise ValueError("functional instruction limit must be a positive integer")
     return min(value, selected)
+
+
+def host_poll_budget(instruction_bound):
+    """Estimate the F2 hang guard without shortening the existing host wait."""
+    if type(instruction_bound) is not int or instruction_bound <= 0:
+        raise ValueError("host poll budget requires a positive proved instruction bound")
+    polls = -(-POLL_MARGIN * CYCLES_PER_INSTRUCTION * instruction_bound // CYCLES_PER_POLL)
+    if polls > HOST_SIZE_MAX:
+        raise ValueError("host poll budget exceeds the host size_t")
+    return max(10_000_000, polls)

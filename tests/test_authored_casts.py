@@ -65,6 +65,7 @@ def penguin_and_tools():
 
 @pytest.mark.usefixtures("penguin_and_tools")
 @pytest.mark.parametrize(("name", "cap"), (("f32_to_bf16", 26_112), ("bf16_to_f32", 43_520)))
+@pytest.mark.usefixtures("frozen_instruction_cap")
 def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
     from atlas_mlir.deploy_authored import deployment_design
     from atlas_mlir.exactness.penguin_model import penguin_identity, run_at
@@ -123,6 +124,144 @@ def test_authored_cast_images_run_full_slices_and_tail(tmp_path, name, cap):
             assert negative[flag:flag + 32] == bytes(32)
             assert negative[:32] == negative[-32:] == guard
     assert tuple(observed) == traffic
+
+
+@pytest.mark.usefixtures("penguin_and_tools")
+def test_ddr_cast_streams_every_slice_in_order_past_the_window(tmp_path, instruction_cap):
+    import ctypes as ct
+    from hashlib import sha256
+    import subprocess
+
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.toolchain import bin_dir, data_root
+    from atlas_mlir_native.authored_application import _cast_phase, _tile_source
+    from atlas_mlir_native.authored_images import ImageSelection, ImageTiles
+    from atlas_mlir_native.limits import functional_instruction_limit
+    from atlas_mlir.exactness.sources import bind
+
+    root = data_root()
+    bind(root / "python/atlas_mlir/exactness", root)
+    from penguin_runtime import PenguinFunctionalRuntime
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    geometry = selection.geometry
+    row = source_family("aten.to.dtype", "bf16_to_f32")
+    count, stream = 170 * 512 + 77, ("cast", "bf16_to_f32", 101 * 512)
+    pattern = lambda n: (np.arange(n, dtype=np.uint32) * 40503 % 65536).astype("<u2")
+    values = pattern(count)
+
+    def publish(name, refusals, size=count):
+        tiles = ImageTiles(selection, building=True)
+        tiles.layout_refusals = set(refusals)
+        phase, launches, traffic = _cast_phase(tiles, row, (size,), "phase")
+        _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
+        plans = {}
+        for raw, (inputs, outputs) in zip(images, ports, strict=True):
+            plans[sha256(raw).hexdigest()] = dict(
+                input_addresses=[p["address"] for p in inputs], input_payload_bytes=[p["bytes"] for p in inputs],
+                output_addresses=[outputs[0]["address"]], resident_vmem=None,
+                output_bytes=outputs[-1]["address"] + outputs[-1]["bytes"] - outputs[0]["address"])
+        source = tmp_path / f"{name}.c"
+        source.write_text('#include "atlas_host.h"\n#include <string.h>\n'
+                          + _tile_source(geometry, images, ports, vpu, residency, tiles) + phase + '''
+int run(atlas_host_read32 read32, atlas_host_write32 write32, atlas_tile_write write,
+        atlas_tile_read read, const void *const *inputs, void *const *outputs) {
+  atlas_host host;
+  atlas_host_map map = {0x20000, 0x40000, 0x20000};
+  atlas_host_mmio mmio = {read32, write32, 0};
+  atlas_host_memory memory = {1, 0, 0};
+  atlas_authored_context ctx = {.host = &host, .io = {write, read, 0}, .polls = 16};
+  int status = atlas_host_init(&host, map, mmio, memory);
+  return status ? status : phase(&ctx, inputs, outputs);
+}
+''')
+        shared = source.with_suffix(".so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-I", root / "runtime", source,
+                        root / "runtime/atlas_host.c", "-o", shared], check=True)
+        return tiles, launches, traffic, (ct.CDLL(str(shared)).run, list(images), plans)
+
+    def execute(entry, words, name):
+        run, images, plans = entry
+        deployment = dict(provider={}, calls=[dict(launches_per_invocation=0)])
+        runtime = PenguinFunctionalRuntime(root, None, images, tmp_path / f"run-{name}",
+                                           max_instructions=functional_instruction_limit(),
+                                           image_plans=plans, memory_base=geometry.input_base,
+                                           memory_bytes=1 << 20, trace_payloads=False, deployment=deployment)
+        run.argtypes = [*map(type, runtime.callbacks), ct.POINTER(ct.c_void_p), ct.POINTER(ct.c_void_p)]
+        result = np.zeros(words.size, dtype="<u4")
+        assert run(*runtime.callbacks, (ct.c_void_p * 1)(words.ctypes.data),
+                   (ct.c_void_p * 1)(result.ctypes.data)) == 0, runtime.errors
+        return result, runtime.finish()
+
+    streamed, launches, traffic, entry = publish("stream", ())
+    expected = values.astype("<u4") << 16
+    changed = values.copy()
+    changed[60_000] ^= 0x0100
+    actual, record = execute(entry, values, "stream")
+    np.testing.assert_array_equal(actual, expected)
+    assert len(record["launches"]) == len(launches)
+    actual, _ = execute(entry, changed, "changed")
+    assert np.flatnonzero(actual != expected).tolist() == [60_000]
+    assert actual[60_000] == expected[60_000] ^ 0x0100_0000
+    if instruction_cap == "default":
+        assert len(launches) == 1
+        assert 1_000_000 < record["launches"][0]["instructions"] <= max(streamed.bounds.values())
+        return
+    tail = ("cast", "bf16_to_f32", 69 * 512 + 77)
+    assert [key[-1] for key in streamed] == [101 * 512, 69 * 512 + 77] and streamed.layout_streams == {stream, tail}
+    assert len(launches) == 2 and traffic == (175_104, 350_272)
+    windowed, window_launches, _, reference = publish("window", (stream,))
+    assert [key[-1] for key in windowed] == [85 * 512, 77] and len(window_launches) == 3
+    actual, record = execute(reference, values, "window")
+    np.testing.assert_array_equal(actual, expected)
+    assert len(record["launches"]) == 3
+
+    size, tail = 95_821, ("cast", "bf16_to_f32", 95_821 - 101 * 512)
+    for name in ("layout", "proof"):
+        if name == "proof":
+            selection._refusals[tail] = "injected tail refusal"
+        tiles, launches, _, program = publish(f"tail-{name}", (tail,) if name == "layout" else (), size)
+        assert [key[-1] for key in tiles] == [85 * 512, size - 170 * 512] and len(launches) == 3
+        actual, record = execute(program, pattern(size), name)
+        np.testing.assert_array_equal(actual, pattern(size).astype("<u4") << 16)
+        assert len(record["launches"]) == 3
+
+
+@pytest.mark.usefixtures("penguin_and_tools")
+@pytest.mark.parametrize("refusal", ("every", "proof", "layout"))
+def test_refused_ddr_cast_stream_steps_down_above_the_window(monkeypatch, refusal):
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native import exact_float_application, exact_float_device, limits
+    from atlas_mlir_native.authored_application import _cast_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+
+    plan, frames, probed = exact_float_application.prepare_plan, [], []
+
+    def recorded(source, **kwargs):
+        schedule = plan(source, **kwargs)
+        frame = kwargs.get("io_memory_bytes") or exact_float_device.prepare_source_plan(
+            source, io_memory_base=kwargs["io_memory_base"]).descriptor()["io_memory_bytes"]
+        frames.append((frame, len(schedule.launches)))
+        return schedule
+
+    def launches(prepare):
+        tiles = ImageSelection(deployment_design(None), bin_dir()).candidates
+        prepare(tiles)
+        frames.clear()
+        row = source_family("aten.to.dtype", "bf16_to_f32")
+        return len(_cast_phase(tiles, row, (1 << 20,), "phase")[1])
+
+    monkeypatch.setattr(limits, "DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT", 128_000_000)
+    monkeypatch.setattr(exact_float_application, "prepare_plan", recorded)
+    window = launches(lambda tiles: setattr(tiles, "admits", lambda key, build, **_: probed.append(key) or False))
+    (floor, expected), *streams = frames
+    assert window == expected and len(streams) > 1 and all(frame > floor for frame, _ in streams)
+    if refusal == "every":
+        return
+    refuse = {"proof": lambda tiles: tiles.selection._refusals.update({probed[0]: "injected proof refusal"}),
+              "layout": lambda tiles: tiles.layout_refusals.add(probed[0])}[refusal]
+    assert streams[0][1] <= launches(refuse) < window
 
 
 @pytest.mark.parametrize("refusal", (None, "extra_reader", "source_binding", "image"))

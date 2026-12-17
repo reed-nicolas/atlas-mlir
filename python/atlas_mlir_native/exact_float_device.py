@@ -38,7 +38,7 @@ CAST_FIXED_INSTRUCTIONS = 128
 
 def max_leaf_elements(plan):
     """Scale the conservative slice policy; prove the actual image separately."""
-    from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
+    from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
     from .options import current_codegen_options
 
     budget = functional_instruction_limit()
@@ -48,7 +48,7 @@ def max_leaf_elements(plan):
         tiles = max(1, (budget - CAST_FIXED_INSTRUCTIONS) // tile_charge)
         full_tile_lanes = TILE_BYTES // max(plan.width, plan.output_width)
         return tiles * full_tile_lanes
-    factor = max(1, budget // DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT)
+    factor = max(1, budget // FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT)
     maximum = MAX_LEAF_ELEMENTS[plan.op] * factor
     if plan.op in ('bf16_add', 'bf16_sub'):
         # One route word per tile in the private 2-KiB admission table.
@@ -80,6 +80,7 @@ class FloatPlan:
     width: int
     output_width: int
     io_memory_base: int = DRAM_BASE
+    io_memory_bytes: int | None = None
     @property
     def op(self): return self.node.op
     @property
@@ -108,7 +109,7 @@ class FloatPlan:
     def workspace_bytes(self): return self.status_address+32-self.io_memory_base
     def descriptor(self):
         from .native_support import TILE_BYTES,dram_slots
-        return dict(operation=self.op,count=self.count,input_count=len(self.operands),right_input=[n.id for n in self.operands].index(self.node.inputs[-1]),source_request_digest=self.source.digest(),io_memory_bytes=dram_slots()*TILE_BYTES)
+        return dict(operation=self.op,count=self.count,input_count=len(self.operands),right_input=[n.id for n in self.operands].index(self.node.inputs[-1]),source_request_digest=self.source.digest(),io_memory_bytes=dram_slots()*TILE_BYTES if self.io_memory_bytes is None else self.io_memory_bytes)
     def record(self):
         return dict(schema="atlas.exact_float.v1",
                     source_request_digest=self.source.digest(),operation=self.op,
@@ -123,7 +124,7 @@ class FloatPlan:
                     vector_admission={"qualified":"signed-zero or abs-code2f80..4f80",
                                       "pair":"normal-or-signed-zero inputs except both-negative-zero; private result must be normal or provably exact zero"} if self.op in ("bf16_add","bf16_sub") else None)
 
-def prepare_source_plan(source, *, io_memory_base=None):
+def prepare_source_plan(source, *, io_memory_base=None, io_memory_bytes=None):
     """Validate logical source semantics before bounded physical slicing."""
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base
     from .native_support import TARGET_IDENTITY
@@ -148,20 +149,19 @@ def prepare_source_plan(source, *, io_memory_base=None):
         any(v.op!="input" or v.effect!="input" or v.inputs or v.attrs or v.index_maps or
             v.type!=TensorType(n.type.shape,input_dtype,"raw-bit-pattern") for v in operands)):
         raise ValueError("exact float source types, maps, domain, or boundaries differ")
-    plan=FloatPlan(source,n,operands,prod(n.type.shape),width,ow,io_memory_base)
-    if type(io_memory_base) is not int or io_memory_base < 0 or io_memory_base % 32:
+    plan=FloatPlan(source,n,operands,prod(n.type.shape),width,ow,io_memory_base,io_memory_bytes)
+    if (type(io_memory_base) is not int or io_memory_base < 0 or io_memory_base % 32 or
+            io_memory_bytes is not None and not dma_span_in_window(io_memory_base, io_memory_bytes)):
         raise ValueError("exact float buffers leave selected DMA memory windows")
     from .native_support import validate_explicit_io_base
     validate_explicit_io_base(io_memory_base)
     return plan
 
 
-def prepare_plan(source, *, io_memory_base=None):
+def prepare_plan(source, *, io_memory_base=None, io_memory_bytes=None):
     """Admit a physical leaf only when its complete frame fits DMA memory."""
-    from .native_support import dram_slots, TILE_BYTES
-
-    plan = prepare_source_plan(source, io_memory_base=io_memory_base)
-    if (plan.workspace_bytes > dram_slots() * TILE_BYTES
+    plan = prepare_source_plan(source, io_memory_base=io_memory_base, io_memory_bytes=io_memory_bytes)
+    if (plan.workspace_bytes > plan.descriptor()["io_memory_bytes"]
             or not dma_span_in_window(plan.io_memory_base, plan.workspace_bytes)):
         raise ValueError("exact float buffers leave selected DMA memory windows")
     return plan
@@ -206,14 +206,14 @@ def machine_program(p, *, binaries=None):
     return _run([str(tools/"atlas-opt"),*_scheduled_virtual_pipeline(),"-"],input_text=virtual_program(p))
 
 
-def compile_source(snapshot,region,*,target_source,destination,limits,io_memory_base=None,binaries=None):
+def compile_source(snapshot,region,*,target_source,destination,limits,io_memory_base=None,binaries=None,io_memory_bytes=None):
     io_memory_base = selected_io_base() if io_memory_base is None else io_memory_base
     import hashlib,json,os
     from pathlib import Path
     from atlas_mlir_native.options import current_codegen_options
     from merlin.compiler.semantic.target_binding import verify_native_publication
     from .native_support import NATIVE_CHECKS,RTL_REVISION,_run
-    p=prepare_plan(region, io_memory_base=io_memory_base)
+    p=prepare_plan(region, io_memory_base=io_memory_base, io_memory_bytes=io_memory_bytes)
     maximum=max_leaf_elements(p)
     if p.count>maximum: raise ValueError(f"exact float leaf requires at most {maximum} elements")
     if p.workspace_bytes>p.descriptor()["io_memory_bytes"]: raise ValueError("exact float exceeds selected I/O window")

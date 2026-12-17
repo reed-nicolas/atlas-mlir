@@ -46,6 +46,7 @@ Include `atlas_host.h` and compile `atlas_host.c`. All calls return an
 | `atlas_host_start(host, buffers, count)` | Checks each DMA buffer (nonzero size, below 4 GiB), runs the cache hook with `before_launch=1` on every buffer, then writes `1` to CSR `0x18`. The `buffers` array must stay valid until completion. |
 | `atlas_host_poll(host)` | Reads status once. Returns `BUSY` while running, `OK` on ECALL halt, `BAD_HALT` on any other halt reason. |
 | `atlas_host_wait(host, max_polls)` | Calls poll up to `max_polls` times. `TIMEOUT` leaves the launch active; call wait again. |
+| `atlas_host_wait_for_completion(host, max_idle_polls)` | Authored launches restart the idle budget on running status or newly observed retirement. A permanently running device requires external supervision. |
 | `atlas_host_direct_read32` / `_write32` | MMIO callbacks for a directly mapped bare-metal host (volatile access plus a fence). |
 
 Results: `ATLAS_HOST_OK`; `INVALID` (bad argument, map, or buffer); `BUSY` (a
