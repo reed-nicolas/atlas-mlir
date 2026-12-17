@@ -31,23 +31,23 @@ class ExactFloatScheduleTest(unittest.TestCase):
 
     def test_selected_io_window_caps_larger_chunks(self):
         for window,expected in ((262144,32256),(67108864,43008)):
-            with codegen_options(CodegenOptions(io_memory_bytes=window)):
+            with codegen_options(CodegenOptions(io_memory_bytes=window, execution_instruction_limit=1_000_000)):
                 p=app.prepare_plan(request('f32_neg',100000))
                 self.assertEqual(p.chunk_elements,expected)
                 self.assertTrue(all(device.prepare_plan(body).workspace_bytes<=window for body in p.bodies))
 
     def test_scoped_budget_preserves_default_and_complete_tail(self):
         source = request('bf16_add', 131075)
-        self.assertEqual(functional_instruction_limit(), 1_000_000)
-        self.assertEqual(len(app.prepare_plan(source).launches), 129)
-        with codegen_options(CodegenOptions(io_memory_bytes=67108864,
-                                            execution_instruction_limit=128_000_000)):
+        self.assertEqual(functional_instruction_limit(), 128_000_000)
+        with codegen_options(CodegenOptions(execution_instruction_limit=1_000_000)):
+            self.assertEqual(len(app.prepare_plan(source).launches), 129)
+        with codegen_options(CodegenOptions(io_memory_bytes=67108864)):
             plan = app.prepare_plan(source)
             self.assertEqual(plan.chunk_elements, 131072)
             self.assertEqual(len(plan.launches), 2)
             self.assertEqual(plan.launches[-1]['input_bytes'], 6)
             self.assertEqual(plan.launches[-1]['output_offset_bytes'], 262144)
-        self.assertEqual(functional_instruction_limit(), 1_000_000)
+        self.assertEqual(functional_instruction_limit(), 128_000_000)
 
     def test_exact_float_refuses_invalid_complete_spans_without_tools(self):
         for op in device.OPS:

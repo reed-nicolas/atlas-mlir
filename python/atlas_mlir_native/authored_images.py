@@ -1,6 +1,7 @@
 """Prove authored launch images before their operations claim device placement."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
@@ -29,6 +30,7 @@ class ImageSelection:
         else:
             self.memory = deployment_ddr({"target_memory": target_memory})[0]
         self._images = {}
+        self.bounds = {}
         self._refusals = {}
         self._contractions = {}
         self.optional = {}
@@ -85,6 +87,8 @@ class ImageSelection:
                     device_image.prove_instruction_budget(lowered, self.binaries)
                     if not standalone and isinstance(key[0], int) and key[-1] != "resident":
                         self._contractions[key] = (lowered / "virtual.mlir").read_text()
+                    proof = json.loads((lowered / "instruction_bound.json").read_text())
+                    self.bounds[key] = proof["launch_instruction_bound"]
             except (ValueError, CalledProcessError) as error:
                 self._refusals[key] = str(error)
                 raise
@@ -135,7 +139,10 @@ class ImageTiles(dict):
         self.selection = selection
         self.building = building
         self.parameter_images = {}
+        self.bounds = {}
         self.packed_weights = set()
+        self.layout_streams = set()
+        self.layout_refusals = set()
 
     def image(self, key, build, *, parameter=None):
         placed_key = (*key, parameter) if parameter is not None else key
@@ -147,6 +154,7 @@ class ImageTiles(dict):
             else:
                 image = self.selection._images[key]
             self[placed_key] = (len(self), *image)
+            self.bounds[placed_key] = self.selection.bounds[key]
             if parameter is not None:
                 self.parameter_images[placed_key] = (key, parameter, build)
         return self[placed_key]
@@ -155,14 +163,19 @@ class ImageTiles(dict):
         placed = (*key, "resident")
         if placed not in self:
             self[placed] = (len(self), *self.selection.resident_weights(key))
+            self.bounds[placed] = self.selection.bounds[placed]
         return self[placed]
 
-    def admits(self, key, build):
+    def admits(self, key, build, *, layout_optional=False):
         """Prove an optional image whose caller keeps a smaller proved schedule."""
+        if layout_optional and key in self.layout_refusals:
+            return False
         try:
             self.selection._prove(key, build)
         except (ValueError, CalledProcessError):
             return False
+        if layout_optional:
+            self.layout_streams.add(key)
         self.selection.streams.add(key)
         return True
 
@@ -174,3 +187,4 @@ class ImageTiles(dict):
             if outputs != image[1][1]:
                 raise ValueError("binding a parameter changed the planned staging footprint")
             self[placed_key] = (index, *image)
+            self.bounds[placed_key] = self.selection.bounds[(*key, address)]

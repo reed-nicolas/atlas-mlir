@@ -359,7 +359,7 @@ atlas_host_result atlas_host_start(atlas_host *host,
   return result;
 }
 
-atlas_host_result atlas_host_poll(atlas_host *host) {
+static atlas_host_result poll_program(atlas_host *host, int *progress) {
   if (!host || !host->active)
     return ATLAS_HOST_NOT_READY;
   /* Marker first: a status sample preceding publication could be the old
@@ -367,7 +367,8 @@ atlas_host_result atlas_host_poll(atlas_host *host) {
   uint32_t marker =
       host->raw_completion ? host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_DBG0) : 0;
   uint32_t status = host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_STATUS);
-  if (!(status & ATLAS_HALTED)) {
+  *progress = !(status & ATLAS_HALTED);
+  if (*progress) {
     host->launch_acknowledged = 1;
     return ATLAS_HOST_BUSY;
   }
@@ -389,6 +390,7 @@ atlas_host_result atlas_host_poll(atlas_host *host) {
   } else if (!host->launch_acknowledged) {
     host->launch_acknowledged =
         (host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_RETIRED) != host->start_retired);
+    *progress = host->launch_acknowledged;
     return ATLAS_HOST_BUSY;
   }
   if (reason != ATLAS_ECALL) {
@@ -415,20 +417,36 @@ atlas_host_result atlas_host_poll(atlas_host *host) {
   return ATLAS_HOST_OK;
 }
 
-static atlas_host_result wait_program(atlas_host *host, size_t max_polls) {
+atlas_host_result atlas_host_poll(atlas_host *host) {
+  int progress;
+  return poll_program(host, &progress);
+}
+
+static atlas_host_result wait_program(atlas_host *host, size_t max_polls, int idle_only) {
   if (!host || !host->active)
     return ATLAS_HOST_NOT_READY;
-  for (size_t poll = 0; poll < max_polls; ++poll) {
-    atlas_host_result result = atlas_host_poll(host);
+  size_t remaining = max_polls;
+  while (remaining) {
+    int progress;
+    atlas_host_result result = poll_program(host, &progress);
     if (result != ATLAS_HOST_BUSY)
       return result;
+    remaining = idle_only && progress ? max_polls : remaining - 1;
   }
   return ATLAS_HOST_TIMEOUT;
 }
 
-atlas_host_result atlas_host_wait(atlas_host *host, size_t max_polls) {
+static atlas_host_result timed_wait(atlas_host *host, size_t max_polls, int idle_only) {
   uint64_t begin = clock_now(host);
-  atlas_host_result result = wait_program(host, max_polls);
+  atlas_host_result result = wait_program(host, max_polls, idle_only);
   if (host && host->clock) host->timings.wait_ticks += clock_now(host) - begin;
   return result;
+}
+
+atlas_host_result atlas_host_wait(atlas_host *host, size_t max_polls) {
+  return timed_wait(host, max_polls, 0);
+}
+
+atlas_host_result atlas_host_wait_for_completion(atlas_host *host, size_t max_idle_polls) {
+  return timed_wait(host, max_idle_polls, 1);
 }

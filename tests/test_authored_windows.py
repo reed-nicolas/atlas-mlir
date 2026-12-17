@@ -95,7 +95,8 @@ def test_window_words_and_mutation(pool):
         x.view(torch.int16).flatten()[1:4] = torch.tensor([-32768, 0x7fc3, 1])
     claim, = window_sites(torch.export.export(model, (x,)).graph.nodes).values()
     tiles = ImageSelection(deployment_design(None), bin_dir()).candidates
-    _, launches, traffic = window_phase(tiles, claim, "test", claim["output"][0])
+    host, launches, traffic = window_phase(tiles, claim, "test", claim["output"][0])
+    assert "atlas_host_wait_for_completion(ctx->host, ctx->polls)" in host
     assert launches == [0]
     (_, image, ([src], dst), _, _), = tiles.values()
     binary = penguin_identity()['binary']

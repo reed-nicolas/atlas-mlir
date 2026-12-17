@@ -310,7 +310,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 {write}{pad_write}
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 3u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   if (ctx->io.read(ctx->io.context, {codes['address']}u, outputs[{outputs[0]}], {plan.elements}u)) return -2;
   return ctx->io.read(ctx->io.context, {exponent['address']}u, outputs[{outputs[1]}], 4u) ? -2 : 0;
@@ -358,7 +358,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
                       source + chunk * {reduction_inputs[0]['bytes']}u, {reduction_inputs[0]['bytes']}u)) return -2;
     int status = atlas_host_ensure_loaded(ctx->host, tile_image_{first}, sizeof(tile_image_{first}) / sizeof(uint32_t));
     if (!status) status = atlas_host_start(ctx->host, tile_buffers_{first}, {len(reduction_inputs) + 1}u);
-    if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+    if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
     if (status) return status;
     if (ctx->io.read(ctx->io.context, {maximum['address']}u, maximum, sizeof(maximum)) ||
         ctx->io.write(ctx->io.context, {partials['address']}u + chunk * sizeof(maximum), maximum, sizeof(maximum))) return -2;
@@ -366,7 +366,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   if (ctx->io.write(ctx->io.context, {source_port['address']}u, source, {source_port['bytes']}u)) return -2;
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{second}, sizeof(tile_image_{second}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{second}, {len(inputs) + 2}u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   if (ctx->io.read(ctx->io.context, {codes['address']}u, outputs[{outputs[0]}], {codes['bytes']}u)) return -2;
   return ctx->io.read(ctx->io.context, {exponent['address']}u, outputs[{outputs[1]}], {pack.groups * 4}u) ? -2 : 0;
@@ -409,7 +409,7 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 {_mask_writes(inputs[1:])}
   int status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs) + 2}u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   for (size_t group = 0; group < {groups}u; ++group)
     if (ctx->io.read(ctx->io.context, {codes['address']}u + group * {stride}u, codes + group * {live}u, {live}u)) return -2;
