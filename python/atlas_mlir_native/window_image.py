@@ -3,7 +3,14 @@
 from math import prod
 
 from .float_virtual import Builder, P, S
-from .limits import functional_instruction_limit
+from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT, functional_instruction_limit
+
+MAX_BAND_BYTES = 128 * 1024
+
+
+def _row_bytes(claim):
+    depth = 1 if claim["pool"] else claim["image"][1] * prod(claim["kernel"])
+    return 2 * claim["output"][1] * depth
 
 
 def band_sizes(claim):
@@ -11,10 +18,18 @@ def band_sizes(claim):
     # Initial estimate only. Every band must pass the lowered image proof.
     taps = prod(claim["kernel"])
     cost = 44 if claim["pool"] else 16 * claim["image"][1]
-    band = min(height, max(1, functional_instruction_limit() // (cost * taps * width)))
+    per_row = cost * taps * width
+    band = min(height, MAX_BAND_BYTES // _row_bytes(claim), max(1, functional_instruction_limit() // per_row))
+    legacy = min(height, max(1, FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT // per_row))
     while band:
         yield band
-        band //= 2
+        smaller = band // 2
+        # A refused large image can halve past a better, previously viable band.
+        while legacy >= band:
+            legacy //= 2
+        if legacy > smaller and (height - 1) // legacy < (height - 1) // smaller:
+            yield legacy
+        band = smaller
 
 
 def _maximum(b, old, pixel):
@@ -39,7 +54,7 @@ def window_image(base, result, length, *, channels, height, width, rows, columns
     depth = 1 if pool else channels * kh * kw
     # A row can start fifteen halfwords into its first aligned beat.
     load_bytes = (width + 30) // 16 * 32
-    if max(sh*width, sw, dh, dw) >= 1 << 32 or load_bytes > 2048 or length > 128 * 1024 or kh * kw > 256:
+    if max(sh*width, sw, dh, dw) >= 1 << 32 or load_bytes > 2048 or length > MAX_BAND_BYTES or kh * kw > 256:
         raise ValueError("window exceeds one row tile or band")
     lines = ["module {", f"  func.func @windows() -> {S} attributes {{atlas.input_dram_base = {base} : i64, "
              f"atlas.input_dram_bytes = {result-base} : i64, atlas.output_dram_base = {result} : i64, "
@@ -135,11 +150,10 @@ def window_phase(tiles, claim, entry, band):
     base = selection.geometry.input_base
     n, channels, height, width = claim["image"]
     oh, ow = claim["output"]
-    kh, kw = claim["kernel"]
     pool = claim["pool"]
     groups = n * channels if pool else n
     planes = 1 if pool else channels
-    row_bytes = 2 * ow * (1 if pool else planes * kh * kw)
+    row_bytes = _row_bytes(claim)
     size = 2 * planes * height * width
     full = size // 32 * 32
     result = base + full + 64

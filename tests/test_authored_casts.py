@@ -377,3 +377,40 @@ def test_fp32_image_widens_load_and_narrows_store_with_rne(tmp_path):
                           dump_dram=[(port["address"], port["bytes"]) for port in (result, status)])
         assert run.halted and run.dram == [expected.tobytes(), bytes(32)]
         assert sum(event["bytes"] for event in run.dma if event["op"] == "store") == result["bytes"] + 32
+
+
+def test_ddr_cast_candidate_respects_declared_capacity():
+    from atlas_mlir.deploy_authored import deployment_design
+    from atlas_mlir.toolchain import bin_dir
+    from atlas_mlir_native.authored_application import _cast_phase
+    from atlas_mlir_native.authored_images import ImageSelection
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+
+    selection = ImageSelection(deployment_design(None), bin_dir())
+    base = selection.geometry.input_base
+    with codegen_options(CodegenOptions(io_memory_base=base, io_memory_capacity_base=base,
+                                       io_memory_capacity_bytes=256 << 10)):
+        tiles = selection.candidates
+        row = source_family("aten.to.dtype", "bf16_to_f32")
+        assert len(_cast_phase(tiles, row, (87117,), "phase")[1]) == 3
+        assert not tiles.layout_streams
+
+
+def test_equal_size_layout_retry_is_stable(monkeypatch):
+    from types import SimpleNamespace
+    from atlas_mlir_native import authored_application as app
+
+    widen, narrow = (("cast", name, 87117) for name in ("bf16_to_f32", "f32_to_bf16"))
+
+    def publish(*args, tiles, **kwargs):
+        if not tiles.layout_refusals:
+            raise app.DeviceWindowOverflow("retry")
+        return tiles.layout_refusals
+
+    monkeypatch.setattr(app, "_publish_application", publish)
+    monkeypatch.setattr(app, "_packed_parameters", lambda *_: set())
+    for order in ((widen, narrow), (narrow, widen)):
+        streams = SimpleNamespace(intersection=lambda _: order)
+        selection = SimpleNamespace(publication=lambda *a, **kw: SimpleNamespace(layout_streams=streams))
+        mixed = SimpleNamespace(adapter=SimpleNamespace(image_selection=selection))
+        assert app.publish_application(mixed, None, None, clock=None, binaries=None, runtime=None) == {narrow}

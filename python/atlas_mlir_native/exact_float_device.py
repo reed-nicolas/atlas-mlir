@@ -154,7 +154,7 @@ def prepare_source_plan(source, *, io_memory_base=None, io_memory_bytes=None):
             io_memory_bytes is not None and not dma_span_in_window(io_memory_base, io_memory_bytes)):
         raise ValueError("exact float buffers leave selected DMA memory windows")
     from .native_support import validate_explicit_io_base
-    validate_explicit_io_base(io_memory_base)
+    validate_explicit_io_base(io_memory_base, window_bytes=io_memory_bytes)
     return plan
 
 

@@ -63,7 +63,7 @@ def validate_io_window(base=None, size=None):
     return base, size
 
 
-def validate_explicit_io_base(base, *, alignment=32):
+def validate_explicit_io_base(base, *, alignment=32, window_bytes=None):
     """Check an API override while retaining legacy leaf DMA alignment.
 
     Invocation geometry remains unchanged. A declared capacity contains the
@@ -73,6 +73,8 @@ def validate_explicit_io_base(base, *, alignment=32):
 
     options = current_codegen_options()
     _, size = validate_io_window()
+    if window_bytes is not None:
+        size = window_bytes
     alignment = options.io_memory_alignment or alignment
     if (type(alignment) is not int or alignment < 32 or alignment & (alignment - 1)
             or type(base) is not int or base < 0 or base % alignment):

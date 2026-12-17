@@ -855,7 +855,13 @@ def _cast_phase(tiles, row, shape, entry, *, discard=False):
     schedule = exact_float_application.prepare_plan(request, io_memory_base=base)
     window = None
     if not selection.onchip and len(schedule.launches) > 1:
-        frame = selection.memory.end - base
+        from .options import current_codegen_options
+
+        options = current_codegen_options()
+        end = selection.memory.end
+        if options.io_memory_capacity_bytes is not None:
+            end = min(end, options.io_memory_capacity_base + options.io_memory_capacity_bytes)
+        frame = end - base
         floor = schedule.plan.descriptor()["io_memory_bytes"]
         while frame > floor:
             stream = exact_float_application.prepare_plan(request, io_memory_base=base, io_memory_bytes=frame)
@@ -1685,7 +1691,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         except DeviceWindowOverflow:
             streams = tiles.layout_streams.intersection(tiles)
             if streams:
-                refused.add(max(streams, key=lambda key: key[-1]))
+                refused.add(max(streams, key=lambda key: (key[-1], key)))
             elif packed:
                 packed = set()
             else:

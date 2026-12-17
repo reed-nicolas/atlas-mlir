@@ -66,10 +66,25 @@ class ExecutableBlockPathTest(unittest.TestCase):
                    'output_buffer = 0 : i32, values = []}')
         rows = [dict(word_index=i, fields={'atlas.virtual_cfg_block': 0},
                      control=dict(kind='sequential' if i == 0 else 'trap')) for i in range(2)]
+        from atlas_mlir_native.options import CodegenOptions, codegen_options
+
+        proof = instruction_bound('', machine, {'instructions': rows})
+        self.assertEqual(proof['default_functional_instruction_limit'], 128_000_000)
+        self.assertEqual(proof['instruction_limit_source'], 'atlas_default_with_optional_lower_target_cap')
+        v1 = 'atlas.restoration_instruction_bound.v1'
+        replay = instruction_bound('', machine, {'instructions': rows}, schema=v1)
+        self.assertEqual(replay['max_instructions'], 1_000_000)
+        with self.assertRaisesRegex(ValueError, 'v1 requires'):
+            instruction_bound('', machine, {'instructions': rows}, schema=v1, max_instructions=128_000_000)
+        for cap in (1_000_000, 128_000_000, 150_000_000):
+            with codegen_options(CodegenOptions(execution_instruction_limit=cap)):
+                proof = instruction_bound('', machine, {'instructions': rows}, max_instructions=cap)
+                self.assertEqual(proof['instruction_limit_source'], 'explicit_invocation_execution_budget')
         for cap in (1, 2, 1_000_000):
             proof = instruction_bound('', machine, {'instructions': rows}, max_instructions=cap)
             self.assertEqual(proof['max_instructions'], cap)
             self.assertEqual(proof['admitted'], cap >= 2)
+            self.assertEqual(proof['instruction_limit_source'], 'atlas_default_with_optional_lower_target_cap')
         for cap in (0, -1, True, 1.5):
             with self.assertRaisesRegex(ValueError, 'invalid instruction limit'):
                 instruction_bound('', machine, {'instructions': rows}, max_instructions=cap)

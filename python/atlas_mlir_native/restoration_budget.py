@@ -12,7 +12,9 @@ from math import prod
 import re
 
 
-from .limits import FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT as MAX_INSTRUCTIONS
+from . import limits
+from .options import current_codegen_options
+
 # Full scalar admission remains available for small images. Larger images have
 # an explicit zero fallback budget and report a domain/resource refusal instead.
 MAX_SCALAR_TILES = 2
@@ -269,8 +271,9 @@ def instruction_bound(source, machine, program, *, max_instructions=None,
     producer; this routine adds the stricter per-launch resource admission.
     """
     if max_instructions is None:
-        from .limits import functional_instruction_limit
-        max_instructions = functional_instruction_limit()
+        max_instructions = (limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT
+                            if schema == 'atlas.restoration_instruction_bound.v1'
+                            else limits.functional_instruction_limit())
     if type(max_instructions) is not int or max_instructions <= 0:
         raise ValueError('instruction bound: invalid instruction limit')
     if schema not in {'atlas.restoration_instruction_bound.v1', 'atlas.restoration_instruction_bound.v2'}:
@@ -453,11 +456,11 @@ def instruction_bound(source, machine, program, *, max_instructions=None,
         words[block] += 1
     if schema == 'atlas.restoration_instruction_bound.v1':
         # Replay the original conservative format exactly for existing publications.
-        if max_instructions != MAX_INSTRUCTIONS:
+        if max_instructions != limits.FROZEN_FUNCTIONAL_INSTRUCTION_LIMIT:
             raise ValueError('instruction bound: v1 requires the Atlas default cap')
         bound = sum(words[block]*visits[block] for block in successors)
-        return dict(schema=schema, max_instructions=MAX_INSTRUCTIONS,
-                    instruction_bound=bound, admitted=bound <= MAX_INSTRUCTIONS,
+        return dict(schema=schema, max_instructions=max_instructions,
+                    instruction_bound=bound, admitted=bound <= max_instructions,
                     method='sum_all_encoded_words_times_proved_maximum_block_visits',
                     source_loop_inventory=[dict(bound=bound, trip_count=trips) for bound, trips in sorted(source_loops)],
                     loops=[dict(header=header, trip_count=loop_trips[header], **final_proofs[header], blocks=sorted(members))
@@ -483,10 +486,12 @@ def instruction_bound(source, machine, program, *, max_instructions=None,
             record['instruction_bound'] = max(paths.values())*visits[block]
         blocks.append(record)
     bound = sum(record['instruction_bound'] for record in blocks)
+    default = limits.DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT
+    explicit = current_codegen_options().execution_instruction_limit is not None or max_instructions > default
     return dict(schema=schema, max_instructions=max_instructions,
-                instruction_limit_source=('atlas_default_with_optional_lower_target_cap'
-                    if max_instructions <= MAX_INSTRUCTIONS else 'explicit_invocation_execution_budget'),
-                default_functional_instruction_limit=MAX_INSTRUCTIONS,
+                instruction_limit_source=('explicit_invocation_execution_budget' if explicit
+                                          else 'atlas_default_with_optional_lower_target_cap'),
+                default_functional_instruction_limit=default,
                 instruction_bound=bound, admitted=bound <= max_instructions,
                 method='sum_longest_executable_block_paths_with_counted_header_continue_and_exit_visits',
                 source_loop_inventory=[dict(bound=bound, trip_count=trips) for bound, trips in sorted(source_loops)],

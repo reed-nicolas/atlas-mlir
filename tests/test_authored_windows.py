@@ -120,3 +120,14 @@ def test_window_words_and_mutation(pool):
             assert sum(a != b for a, b in zip(original, raw, strict=True)) == 1 and expected != positive
         else:
             original, positive = raw, expected
+
+
+def test_patch_band_starts_at_output_limit_and_preserves_legacy_fallback():
+    from atlas_mlir_native.options import CodegenOptions, codegen_options
+    from atlas_mlir_native.window_image import band_sizes
+
+    patch = dict(image=[1, 32, 25, 25], output=[25, 25], kernel=[3, 3], pool=False)
+    assert list(band_sizes(patch))[:2] == [9, 8]
+    assert next(band_sizes(dict(patch, pool=True))) == 25
+    with codegen_options(CodegenOptions(execution_instruction_limit=500_000)):
+        assert list(band_sizes(patch)) == [4, 2, 1]

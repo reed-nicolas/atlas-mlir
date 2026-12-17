@@ -29,6 +29,15 @@ class ExactFloatScheduleTest(unittest.TestCase):
             self.assertEqual([r['input_offset_bytes'] for r in p.launches],[i*p.plan.width for i in offsets])
             self.assertEqual([r['output_bytes'] for r in p.launches],[min(chunk,count-i)*p.plan.output_width for i in offsets])
 
+    def test_explicit_frame_respects_declared_capacity(self):
+        from merlin.compiler.semantic.target_binding import NativeCompilationError
+
+        with codegen_options(CodegenOptions(io_memory_base=DRAM_BASE, io_memory_capacity_base=DRAM_BASE,
+                                           io_memory_capacity_bytes=256 << 10)):
+            with self.assertRaisesRegex(NativeCompilationError, "capacity"):
+                device.prepare_plan(request("bf16_to_f32", 87117), io_memory_base=DRAM_BASE,
+                                    io_memory_bytes=525344)
+
     def test_selected_io_window_caps_larger_chunks(self):
         for window,expected in ((262144,32256),(67108864,43008)):
             with codegen_options(CodegenOptions(io_memory_bytes=window, execution_instruction_limit=1_000_000)):
