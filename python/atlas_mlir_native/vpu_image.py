@@ -334,7 +334,7 @@ def _tool_module(name):
     return module
 
 
-def _check_arithmetic(image, inputs, outputs, expected, scratch):
+def _check_arithmetic(image, inputs, outputs, expected, scratch, *, half_bytes=None):
     from .reference_eval.device import penguin
 
     model, _ = penguin()
@@ -344,9 +344,15 @@ def _check_arithmetic(image, inputs, outputs, expected, scratch):
     input_kind, input_at = model.bus_target(inputs[0]["address"], width)
     output_kind, output_at = model.bus_target(outputs[0]["address"], width)
 
+    step = width // 2 if half_bytes else width
+
     def sweep(start, **initial_state):
-        block = words[start:start + width]
-        memory = {input_kind: [(input_at, block.ljust(width, b"\0"))],
+        block = words[start:start + step].ljust(step, b"\0")
+        if half_bytes:
+            high = np.frombuffer(block, dtype="u1").reshape(-1, half_bytes)
+            low = np.bitwise_not(high)
+            block = np.concatenate((low, high), axis=1).tobytes()
+        memory = {input_kind: [(input_at, block)],
                   f"dump_{output_kind}": [(output_at, width)]}
         run = model.run_program(
             image, scratch=scratch, binary=binary, interlocked=True, timeout=60, **memory, **initial_state,
@@ -354,11 +360,16 @@ def _check_arithmetic(image, inputs, outputs, expected, scratch):
         result, = getattr(run, output_kind)
         if not run.halted or run.halt not in ("ebreak", "ecall") or len(result) != width:
             raise ValueError(f"VPU arithmetic sweep failed at word {start // 2:#06x}: {run.stop}, {run.error}")
+        if half_bytes:
+            rows = np.frombuffer(result, dtype="u1").reshape(-1, 2 * half_bytes)
+            if not np.array_equal(rows[:, half_bytes:], low):
+                raise ValueError("half rotation changed copied BF16 words")
+            return rows[:, :half_bytes].tobytes()
         return result
 
-    alternate_start = (0x3f80 * 2 // width) * width
+    alternate_start = (0x3f80 * 2 // step) * step
     digest = sha256()
-    for start in range(0, len(words), width):
+    for start in range(0, len(words), step):
         result = sweep(start)
         digest.update(result[:len(words) - start])
         if start == alternate_start:

@@ -232,6 +232,16 @@ def aligned_concat_segments(input_shapes, output_shape, axis, width):
     return segments
 
 
+def rotation_segments(shape):
+    half_bytes = shape[-1]
+    stride = 2 * half_bytes
+    rows = prod(shape[:-1])
+    return tuple(dict(input=0, mode=mode, counts=[rows], block_bytes=half_bytes,
+                      source_offset=src, output_offset=half_bytes - src, input_span_bytes=rows * stride,
+                      source_strides=[stride], output_strides=[stride])
+                 for mode, src in (("neg", half_bytes), ("dma", 0)))
+
+
 def _ragged_transpose_words(rows, columns=32):
     """Pack the requested output rows from cached, padded 32x32 XLU tiles.
 
@@ -598,12 +608,24 @@ def virtual_transfers(segments, *, input_addresses, output_address, output_bytes
             continue
 
         def transport(sp, dp):
-            if segment["mode"] == "dma":
+            if segment["mode"] in ("dma", "neg"):
                 size = segment["block_bytes"]
                 copies = segment.get("repeat", 1)
                 copy_stride = segment.get("repeat_stride", 0)
 
                 def copy(source, target, count):
+                    nonlocal current
+                    if segment["mode"] == "neg":
+                        from .vpu_image import BF16, _pointwise
+
+                        n = constant(count)
+                        token, high, zero, result = fresh("s"), fresh("high"), fresh("zero"), fresh("neg")
+                        lines.append(f'  {token}, {high} = "atlas.virtual_dma_load_bf16"({current}, {source}, {n}) : ({state}, i32, i32) -> ({state}, {BF16})')
+                        lines.append(f'  {zero} = "atlas.virtual_vpu_splat"() {{bits = 0 : i32}} : () -> {BF16}')
+                        lines.append(f'  {result} = {_pointwise("sub", (zero, high))}')
+                        current = fresh("s")
+                        lines.append(f'  {current} = "atlas.virtual_dma_store_bf16"({token}, {result}, {target}, {n}) : ({state}, {BF16}, i32, i32) -> {state}')
+                        return
                     value = load(source, count)
                     repeat(copies, source, target, 0, copy_stride,
                            lambda unused, destination: store(value, destination, count))

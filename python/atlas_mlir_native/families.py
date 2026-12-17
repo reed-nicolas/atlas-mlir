@@ -17,6 +17,15 @@ from math import isfinite, prod
 import struct
 
 
+HALF_ROTATION = (
+    ("low", "tensor.extract_slice", ("base",)),
+    ("high", "tensor.extract_slice", ("base",)),
+    ("init", "tensor.empty", ()),
+    ("neg", "linalg.generic", ("high", "init")),
+    ("concat", "tensor.concat", ("neg", "low")),
+)
+
+
 PYTORCH_RNE = "pytorch-f32-to-bf16-rne-v1"
 RAW_BF16_WIDEN = "bf16-to-f32-raw-shift-v1"
 INTEGER_CASTS = {
