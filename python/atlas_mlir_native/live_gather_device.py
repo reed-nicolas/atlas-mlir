@@ -145,7 +145,7 @@ def live_gather_phase(tiles, plan, entry, *, parameter=None):
         commands.append(f"""
   status = atlas_host_ensure_loaded(ctx->host, tile_image_{index}, sizeof(tile_image_{index}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, 4u);
-  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (!status) status = atlas_host_wait_for_completion(ctx->host, ctx->polls);
   if (status) return status;
   if (ctx->io.read(ctx->io.context, {status}u, (uint8_t *)&status_word, sizeof status_word)) return -2;
   if (status_word) return -1;""")

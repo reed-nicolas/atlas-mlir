@@ -90,6 +90,7 @@ def test_unequal_slices_check_all_indices_before_staging(tmp_path, monkeypatch, 
     tiles = selection.candidates
     source, launches, _ = live_gather_phase(tiles, plan, "gather")
     assert len(launches) == len(expected) and max(tiles.bounds.values()) <= limit
+    assert source.count("atlas_host_wait_for_completion(") == len(launches)
     _, images, ports, vpu, residency = zip(*tiles.values(), strict=True)
     assert [inputs[0]["bytes"] // 8 for inputs, _ in ports] == expected
     plans = {
