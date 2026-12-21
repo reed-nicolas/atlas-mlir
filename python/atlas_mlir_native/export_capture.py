@@ -211,10 +211,18 @@ class _Reference(torch.fx.Interpreter):
         return result
 
 
+def _host_operations(source):
+    """Name each exported operation without an authored rule. Capture keeps it on the host unchanged."""
+    authored = {torch.ops.atlas.quantize_act.default, torch.ops.atlas.qlinear.default, torch.ops.aten.relu.default}
+    return [{"site": n.name, "target": str(n.target)} for n in source.graph.nodes
+            if n.op == "call_function" and n.target is not operator.getitem and n.target not in authored]
+
+
 def lineage(source, deployed, reports, bindings, identity):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
-    expected = Counter((n.name, str(n.target), "replaced") for n in native)
+    hosts = {row["site"] for row in _host_operations(source)}
+    expected = Counter((n.name, str(n.target), "replaced") for n in native if n.name not in hosts)
     _require(Counter((r["site"], r["overload"], r["status"]) for r in reports) == expected,
              "missing, refused or duplicate authored site")
     inputs = dict(zip(source.graph_signature.user_inputs, deployed.graph_signature.user_inputs, strict=True))
@@ -223,8 +231,8 @@ def lineage(source, deployed, reports, bindings, identity):
     owners, seen = {}, {}
 
     # The current native site owns every step consumed along its reloaded operand path.
-    def claim(node, target):
-        _require(node.target == target and not node.kwargs and owners.get(node, site) is site,
+    def claim(node, target, kwargs=None):
+        _require(node.target == target and node.kwargs == (kwargs or {}) and owners.get(node, site) is site,
                  f"{site.name}: changed operand edge for {target}")
         owners[node] = site
         return node.args
@@ -291,8 +299,17 @@ def lineage(source, deployed, reports, bindings, identity):
             elif site.target is torch.ops.aten.relu.default:
                 node, = claim(node, torch.ops.atlas_contract.relu_bf16.default)
                 site = site.args[0]
-            else:
+            elif site.target is torch.ops.atlas.qlinear.default:
                 site, node = linear(node, bindings[site.name])
+            else:
+                # A host operation stays as exported, with one tensor operand and the same literals.
+                args = claim(node, site.target, site.kwargs)
+                tensors = [i for i, arg in enumerate(site.args) if isinstance(arg, torch.fx.Node)]
+                _require(len(tensors) == 1 and len(args) == len(site.args) and not any(
+                    isinstance(value, torch.fx.Node) for value in site.kwargs.values()) and all(
+                    a == b for i, (a, b) in enumerate(zip(args, site.args)) if i not in tensors),
+                    f"{site.name}: changed host operation")
+                site, node = site.args[tensors[0]], args[tensors[0]]
         if site in seen:
             _require(node is seen[site], "changed shared operand")
         else:
@@ -328,11 +345,14 @@ def _occurrences(deployed, origins, converted, design, recipe):
     """Name each operand by its FX value after checking the actual SSA edge."""
     verified = {op for op, _, _ in source_tiles(converted.module, [design], recipe)}
     nodes = {n.name: n for n in deployed.graph.nodes}
+    device = {torch.ops.merlin_contract.tile.default, torch.ops.atlas_contract.pack_fp8.default,
+              torch.ops.atlas_contract.relu_bf16.default, torch.ops.atlas_contract.bias_bf16.default,
+              torch.ops.aten.mul.Tensor}
     occurrences = {}
     for site, calls in origins.items():
         for name in calls:
             node = nodes[name]
-            if node.target is torch.ops.aten.full.default:  # unused exponent constant
+            if node.target not in device:  # unused exponent constant or unchanged host operation
                 continue
             value = converted.fx_values[name]
             operands = [n.name for n in node.all_input_nodes]
@@ -428,5 +448,6 @@ def capture(oot, design, source, output, *, fixture=0):
         "golden_seal_sha256": sha256_file(output / "goldens/seal.json"),
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
+        "host_operations": _host_operations(original),
     })
     return root
