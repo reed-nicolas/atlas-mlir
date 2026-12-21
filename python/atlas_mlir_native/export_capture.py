@@ -325,8 +325,9 @@ def _host_panels(model, tiled):
     """Place each other pointwise activation on the padded panels of its logical host value.
 
     A chain keeps its panels into the next activation or a PACK, and otherwise
-    crops them back. Return the source sites that split a logical input and
-    the source sites that keep their panels.
+    crops them back. A PACK read only by linears packs each panel of any other
+    logical value. Return the source sites that split a logical input and the
+    source sites that keep their panels.
     """
     from .row_capture import ACTIVATIONS
 
@@ -345,6 +346,17 @@ def _host_panels(model, tiled):
         if keep:
             kept[node] = site
         setattr(model, node.target, _HostPanels(model.get_submodule(node.target), shape, site in split, not keep))
+    for node in list(model.graph.nodes):
+        x = node.args[0] if node.target is _pack else None
+        if (x is None or x in tiled or x in kept or tuple(x.meta["val"].shape) == (32, 32)
+                or any(_rule(u) != "atlas.qlinear" for item in node.users for u in item.users)):
+            continue
+        with model.graph.inserting_before(node):
+            parts = model.graph.call_function(_split, (x,))
+        parts.meta["custom"] = node.meta["custom"]
+        node.update_arg(0, parts)
+        site = kept[node] = node.meta["m2m_authored_annotation"]["site"]
+        split.add(site)
     return split, set(kept.values())
 
 
@@ -580,7 +592,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         origin = producer.args[0]
         while origin.target in ACTIVATIONS:
             origin = origin.args[0]
-        panel_input = ports and origin.name in inputs or producer.args[0].name in kept
+        panel_input = ports and origin.name in inputs or producer.args[0].name in kept or producer.name in kept
         packs = {}
         height, width = -(-rows // 32), len(shifts)
         if terminal:
@@ -655,6 +667,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             if not isinstance(node, tuple) and len(leading) != 1:
                 node, shape = claim(node, torch.ops.aten.reshape.default)
                 _require(shape == [-1, depth], "changed activation layout")
+            if site.name in split:
+                node = unsplit(node, tuple(site.args[0].meta["val"].shape))
             pending.append((site.args[0], node))
         elif site.target is torch.ops.aten.relu.default:
             shape = list(site.args[0].meta["val"].shape)
