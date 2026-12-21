@@ -300,14 +300,13 @@ def test_a_k_cut_carries_its_bf16_partial_as_a_seed(deployed, placed, tmp_path):
 def test_one_image_does_not_fit(deployed, tmp_path):
     from atlas_mlir.image_graph import link
 
-    design, _, record, cases, (rows, *_) = deployed
+    design, _, record, cases, _ = deployed
     source = cases[0]["source"]
     groups = [tuple(group["indices"]) for group in record["groups"]]
-    everything = tuple(i for group in groups for i in group)
-    # Rows share no SSA value, so the largest connected run is one row's dispatches. The later rows keep their plan.
-    row = everything[:len(everything) // rows]
-    later = (group for group in groups if group[0] >= len(row))
-    selection = {row: "atlas_image_0"} | {group: f"atlas_image_{n + 1}" for n, group in enumerate(later)}
+    # The first two planned images share packed activations, and together they need more input slots than one image.
+    # The other images keep their plan, so the selection still covers every dispatch once.
+    selection = {groups[0] + groups[1]: "atlas_image_0"} | {
+        group: f"atlas_image_{n + 1}" for n, group in enumerate(groups[2:])}
     # Either link checks the declared capacity first, or the compiler refuses the image's tile boundary.
     with pytest.raises((ValueError, RuntimeError), match="exceeds image capacity|tile boundary exceeds the selected design"):
         link(source, tmp_path / "one", design=design, design_path=SPEC, context=source.with_name("context.json"),
