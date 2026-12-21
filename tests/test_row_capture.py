@@ -199,7 +199,7 @@ def test_fp32_silu_preserves_the_exported_dtype():
 @pytest.mark.parametrize("op,shape,dtype", [
     (torch.nn.SiLU(), (32, 32), torch.float32),
     (torch.nn.GELU(), (1, 24, 64), torch.bfloat16),
-    (torch.nn.Softmax(-1), (32, 64), torch.bfloat16),
+    (torch.nn.Softmax(-1), (32, 1), torch.bfloat16),
 ])
 def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
     from atlas_mlir_native.export_capture import CaptureRefusal, _ExportQuantizer
@@ -377,3 +377,31 @@ def test_capture_checks_converted_rows(tmp_path, monkeypatch, fault):
     with pytest.raises(VerifyException if fault == "invalid" else ValueError, match=errors[fault]):
         capture(design, rows, source, inputs, [sealed], tmp_path / "row.pt2",
                 extra_rules=[residual_rule(design, lambda node: True)])
+
+
+def _spelled(design, x):
+    """Run a spelled softmax over the padded panels of BF16 rows."""
+    from atlas_mlir_native.export_capture import _HostPanels
+    from atlas_mlir_native.row_capture import Spell, register_rows
+
+    digest = register_rows(design, rows)
+    return _HostPanels(Spell("softmax", digest, x.shape[-1]), tuple(x.shape), True, True)(x)
+
+
+@pytest.mark.parametrize("width", [2, 24, 32, 50, 96, 1056])
+def test_spelled_softmax_reduces_only_its_logical_row(width):
+    from atlas_mlir.exactness.goldens import _row
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    x = torch.randn((1, 2, 24, width), generator=torch.Generator().manual_seed(7))
+    x[:, 0, :, 0] += 4
+    x[:, 1, :, -1] += 6
+    x[0, 0, 1] = -100  # below the zero padding
+    x = x.bfloat16()
+    actual = _spelled(design, x)
+    expected = _row(torch.ops.aten.softmax.int, (x, -1), {})
+    assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))
+    x[0, 0, 0, -1] = 100
+    changed = _spelled(design, x)
+    assert changed[0, 0, 0, 0] != actual[0, 0, 0, 0]
+    assert torch.equal(changed[0, 1], actual[0, 1])

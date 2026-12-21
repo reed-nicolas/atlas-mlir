@@ -134,7 +134,7 @@ def _row(target, args, kwargs):
             return torch.tensor(number, dtype=torch.bfloat16).view(torch.uint16).item()
 
         if target in (aten.softmax.int, aten._softmax.default):
-            if args[1] not in (-1, 1) or (len(args) > 2 and args[2] not in (None, False, value.dtype)):
+            if args[1] not in (-1, value.ndim - 1) or (len(args) > 2 and args[2] not in (None, False, value.dtype)):
                 raise ValueError("expected last-axis softmax without a dtype change")
             peak = x[:, :1]
             for column in range(1, x.shape[1]):

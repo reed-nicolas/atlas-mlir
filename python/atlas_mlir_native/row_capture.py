@@ -11,7 +11,7 @@ from m2m.ir.decompositions import DecompResult
 from m2m.quantize.authored import AuthoredRule, rewrite
 from merlin.compiler.quantization.rows import RowQuantizer, softmax_rules
 from merlin.contracts import load_design
-from xdsl.dialects.builtin import FloatAttr, IntegerAttr, StringAttr, f64, i64
+from xdsl.dialects.builtin import ArrayAttr, FloatAttr, IntegerAttr, StringAttr, f64, i64
 
 from . import model_import
 from .export_capture import _bytes, _require, convert_checked
@@ -103,19 +103,20 @@ def _run(program, x, design_sha256, epsilon=None, **operands):
 
 @lru_cache
 def spelled(program, width, design_sha256):
-    """The design's spelling of a normalization over the tiles of one logical row."""
+    """The design's spelling of a row reduction over the tiles of one logical row."""
     return _reference(program, design_sha256).span(program, width)
 
 
 @torch.library.custom_op("atlas_contract::row_span", mutates_args=())
-def row_span(tiles: list[torch.Tensor], program: str, width: int, eps: float, index: int,
+def row_span(tiles: list[torch.Tensor], program: str, width: int, eps: float | None, index: int,
              design_sha256: str) -> torch.Tensor:
     spec = spelled(program, width, design_sha256)
     names = [name for name in spec["inputs"] if name != "epsilon"]
     _require(len(tiles) == len(names) and all(t.dtype == torch.bfloat16 and t.shape == (32, 32) for t in tiles),
              "expected the BF16 tiles of a spelled row")
     first, *rest = (_array(t) for t in tiles)
-    outputs = _reference(program, design_sha256).evaluate(spec, first, epsilon=eps, **dict(zip(names[1:], rest)))
+    scalars = {} if eps is None else {"epsilon": eps}
+    outputs = _reference(program, design_sha256).evaluate(spec, first, **scalars, **dict(zip(names[1:], rest)))
     words = np.ascontiguousarray(np.broadcast_to(outputs[index], (32, 32)))
     return torch.from_numpy(words).view(torch.bfloat16)
 
@@ -273,14 +274,14 @@ def timestep_rules(design):
 
 
 class Spell(torch.nn.Module):
-    """Spell a normalization over the row-major padded panels of rows of one logical width."""
+    """Spell a row reduction over the row-major padded panels of rows of one logical width."""
 
     def __init__(self, program, design_sha256, width):
         super().__init__()
         self.program, self.digest, self.width = program, design_sha256, width
         self.register_buffer("lanes", torch.from_numpy(_reference(program, design_sha256).lanes()).view(torch.bfloat16))
 
-    def forward(self, tiles, eps):
+    def forward(self, tiles, eps=None):
         count = -(-self.width // 32)
         lanes = [self.lanes] if "lanes" in spelled(self.program, self.width, self.digest)["inputs"] else []
         return tuple(row_span([*tiles[i:i + count], *lanes], self.program, self.width, eps, index, self.digest)
@@ -343,26 +344,28 @@ def expand_rows(converted, design):
     from xdsl.rewriter import Rewriter
 
     rows = [op for op in converted.module.walk() if isinstance(op, RowOp)]
-    spans = [op for op in converted.module.walk() if isinstance(op, SpanOp)]
-    expanded = {}
-    for op in spans:
-        _require(op.design_sha256.data == design.sha256, "row design mismatch")
-        program, width = op.program.data, op.width.value.data
-        eps = torch.tensor(op.epsilon.value.data, dtype=torch.bfloat16).view(torch.uint16).item()
-        key = (program, width, eps, *op.tiles)
-        if key not in expanded:
-            spec = spelled(program, width, design.sha256)
-            # The design checks the spelled program as it checks a declared one.
-            view = replace(design, software={**design.software, "row_programs": {
-                program: {part: spec[part] for part in ("inputs", "stages")}}})
-            stages = emit_rows(view, program, *op.tiles, eps)
-            values = {name: stage.results[0] for (name, *_), stage in zip(spec["stages"], stages[1::2], strict=True)}
-            for stage in stages[1::2]:
-                stage.attributes.update({k: v for k, v in op.attributes.items() if k.startswith("prov.")})
-            expanded[key] = [values[name] for name in spec["outputs"]]
-            Rewriter.replace_op(op, stages, [expanded[key][op.index.value.data]])
-        else:
-            Rewriter.replace_op(op, [], [expanded[key][op.index.value.data]])
+    spans = {}
+    for op in converted.module.walk():
+        if isinstance(op, SpanOp):
+            _require(op.design_sha256.data == design.sha256, "row design mismatch")
+            eps = () if op.epsilon is None else (torch.tensor(op.epsilon.value.data, dtype=torch.bfloat16)
+                                                 .view(torch.uint16).item(),)
+            spans.setdefault((op.program.data, op.width.value.data, eps, *op.tiles), []).append(op)
+    for (program, width, eps, *_), group in spans.items():
+        spec = spelled(program, width, design.sha256)
+        # The design checks the spelled program as it checks a declared one.
+        view = replace(design, software={**design.software, "row_programs": {
+            program: {part: spec[part] for part in ("inputs", "stages")}}})
+        # Expanding an earlier row replaced its results, so read the operands now.
+        stages = emit_rows(view, program, *group[0].tiles, *eps)
+        values = {name: stage.results[0] for (name, *_), stage in zip(spec["stages"], stages[1::2], strict=True)}
+        # Every stage serves all output tiles of the row.
+        sites = dict.fromkeys(site for op in group for site in op.attributes.get("prov.original_sites", ()))
+        for stage in stages[1::2]:
+            stage.attributes.update({k: v for k, v in group[0].attributes.items() if k.startswith("prov.")})
+            stage.attributes["prov.original_sites"] = ArrayAttr(sites)
+        for op in group:
+            Rewriter.replace_op(op, stages if op is group[0] else [], [values[spec["outputs"][op.index.value.data]]])
     for op in rows:
         _require(op.design_sha256.data == design.sha256, "row design mismatch")
         inputs = list(op.operands)
@@ -487,7 +490,8 @@ def decompositions(design):
     def span(operands, meta, name):
         tiles, program, width, eps, index, digest = meta["_fx_args"]
         _require(digest == design.sha256 and len(operands) == len(tiles), f"{name}: row design mismatch")
-        attrs = {"program": StringAttr(program), "design_sha256": StringAttr(digest), "epsilon": FloatAttr(eps, f64),
+        attrs = {"program": StringAttr(program), "design_sha256": StringAttr(digest),
+                 **({} if eps is None else {"epsilon": FloatAttr(eps, f64)}),
                  "width": IntegerAttr(width, i64), "index": IntegerAttr(index, i64)}
         op = SpanOp.create(operands=operands, result_types=meta["_fx_result_types"], attributes=attrs)
         return DecompResult(ops=[op], result=op.result, pattern_hint="row")

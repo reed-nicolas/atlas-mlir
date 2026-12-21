@@ -275,10 +275,10 @@ def _rule(node):
 
 
 def _panel_rows():
-    """Rules that run on any padded panels. A normalization spells its logical rows over them."""
+    """Rules that run on any padded BF16 panels. A row reduction spells its logical rows over them."""
     from .row_capture import ACTIVATIONS
 
-    return (*ACTIVATIONS.values(), *_NORMS)
+    return (*ACTIVATIONS.values(), *_REDUCTIONS)
 
 
 def _panel_paths(model):
@@ -322,26 +322,22 @@ class _ExportQuantizer(RowQuantizer):
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
-            if report and (node.target in ACTIVATIONS or report["rule"] in _NORMS + ("softmax",)):
-                # Pointwise activations take any panels, and normalizations spell their rows over panels.
-                # A softmax needs its whole row in one tile.
+            if report and (node.target in ACTIVATIONS or report["rule"] in _REDUCTIONS):
+                # Pointwise activations take any panels, and row reductions spell their rows over panels.
                 x = node.args[0].meta["val"]
                 if x.dtype != BF16 or x.ndim < 2 or x.shape[-1] < 2:
                     raise CaptureRefusal(f"{node.name} ({report['rule']}): requires BF16 of rank two or more "
                                          f"and two or more lanes, not {x.dtype} {tuple(x.shape)}")
-                if tuple(x.shape) != (32, 32) and report["rule"] == "softmax":
-                    raise CaptureRefusal(f"{node.name} (softmax): requires BF16 of rank two or more "
-                                         f"on one complete tile, not {tuple(x.shape)}")
 
 
-_NORMS = ("rms_norm", "layer_norm")
+_REDUCTIONS = ("rms_norm", "layer_norm", "softmax")
 
 
 def _host_panels(model, tiled, digest):
     """Place each other panel row on the padded panels of its logical host value.
 
     A chain keeps its panels into the next panel row or a PACK, and otherwise
-    crops them back. A normalization that is not on one complete tile is spelled
+    crops them back. A row reduction that is not on one complete BF16 tile is spelled
     over its panels. A PACK read only by linears packs each panel of any other
     logical value. Return the source sites that split a logical input, the
     source sites that keep their panels, and the spelled sites.
@@ -364,8 +360,9 @@ def _host_panels(model, tiled, digest):
             continue
         site = node.meta["m2m_authored_annotation"]["site"]
         rows = model.get_submodule(node.target)
-        if _rule(node) in _NORMS:
-            rows = type(rows)(Spell(_rule(node), digest, shape[-1]), rows.rms)
+        if _rule(node) in _REDUCTIONS:
+            spell = Spell(_rule(node), digest, shape[-1])
+            rows = type(rows)(spell, rows.rms) if hasattr(rows, "rms") else type(rows)(spell)
             setattr(model, node.target, rows)
             spelled.add(site)
         if node in tiled:
@@ -590,15 +587,17 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         return node
 
     def spell(tiles, shape):
-        """Claim each output tile of a spelled normalization and return its input tiles."""
-        program = "rms_norm" if site.target is torch.ops.aten.rms_norm.default else "layer_norm"
+        """Claim each output tile of a spelled row and return its input tiles."""
+        aten = torch.ops.aten
+        program = {aten.rms_norm.default: "rms_norm", aten.layer_norm.default: "layer_norm"}.get(site.target, "softmax")
+        eps = None if program == "softmax" else _epsilon(site, program == "rms_norm")
         width, count = shape[-1], -(-shape[-1] // 32)
         # The norm module sits at its site, or inside the host panels that wrap it.
         lanes = [f"_m2m_authored_{site.name}.{inner}operation.lanes" for inner in ("", "rows.")]
         inputs = []
         for n, tile in enumerate(tiles):
             operands, *attributes = claim(tile, torch.ops.atlas_contract.row_span.default)
-            _require(attributes == [program, width, _epsilon(site, program == "rms_norm"), n % count, design.sha256]
+            _require(attributes == [program, width, eps, n % count, design.sha256]
                      and operands[:count] == (inputs[-count:] if n % count else operands[:count]),
                      f"{site.name}: changed spelled row")
             if n % count == 0:
