@@ -296,7 +296,7 @@ def _row_panels(design, program, source):
     from m2m.ir.decompositions import _cast_scalar_build, _elementwise, _emit_reshape
     from merlin.compiler.interface.rows import emit_rows
     from xdsl.dialects import arith, tensor
-    from xdsl.dialects.builtin import BytesAttr, DenseIntOrFPElementsAttr, TensorType
+    from xdsl.dialects.builtin import TensorType
 
     shape = source.type.get_shape()
     height, width = math.prod(shape[:-1]), shape[-1]
@@ -328,10 +328,11 @@ def _row_panels(design, program, source):
         lanes = [extract(part, 0, 0, 1) for part in partials]
         if len(lanes) < 32:
             count = 32 - len(lanes)
-            literal = DenseIntOrFPElementsAttr(TensorType(bf16, [32, count]),
-                                              BytesAttr(pad.to_bytes(2, "little") * (32 * count)))
-            fill = arith.ConstantOp(literal)
-            ops.append(fill)
+            # Keep the raw BF16 word through text serialization, including negative infinity.
+            bits = arith.ConstantOp.from_int_and_width(pad, 16)
+            word = arith.BitcastOp(bits.result, bf16)
+            fill = tensor.SplatOp(word.result, [], TensorType(bf16, [32, count]))
+            ops.extend([bits, word, fill])
             lanes.append(fill.result)
         empty = tensor.EmptyOp([], stage.results[0].type)
         total = stage.clone({stage.inputs[0]: join(lanes, 1), stage.outputs[0]: empty.tensor})

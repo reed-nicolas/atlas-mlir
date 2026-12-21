@@ -380,6 +380,7 @@ def test_capture_checks_converted_rows(tmp_path, monkeypatch, fault):
 
 
 def _expanded(design, name, x):
+    from m2m.ir.text import module_to_text, parse_module
     from atlas_mlir_native.row_capture import _row_panels
     from merlin.verification import reference
     from xdsl.dialects import func
@@ -392,7 +393,9 @@ def _expanded(design, name, x):
     block.add_ops([*ops, func.ReturnOp(result)])
     module = ModuleOp([func.FuncOp("forward", ([typ], [typ]), Region(block))])
     module.verify()
-    actual, = reference.evaluate(module, [x.numpy()])
+    saved = parse_module(module_to_text(module))
+    saved.verify()
+    actual, = reference.evaluate(saved, [x.numpy()])
     return actual
 
 
