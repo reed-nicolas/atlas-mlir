@@ -216,11 +216,6 @@ class FrozenLinear(torch.nn.Module):
 class FrozenConv2d(FrozenLinear):
     """The exporter already unfolded NCHW to a matrix of windows before PACK."""
 
-    def __init__(self, identity, weight, shifts):
-        channels, depth = weight.shape
-        super().__init__(identity, torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32)), shifts)
-        self.channels = channels
-
     def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt, batch, height, width):
         rows, depth = codes.shape
         if rows % 32 or depth % 32:
