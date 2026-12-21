@@ -1,5 +1,6 @@
 """Authored Atlas row calls and the frozen embedding exponent rule for atlas-torchao."""
 
+import math
 from operator import attrgetter
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from m2m.ir.decompositions import DecompResult
 from m2m.quantize.authored import AuthoredRule, rewrite
 from merlin.compiler.quantization.rows import RowQuantizer, softmax_rules
 from merlin.contracts import load_design
-from xdsl.dialects.builtin import FloatAttr, StringAttr, f64
+from xdsl.dialects.builtin import FloatAttr, StringAttr, bf16, f64
 
 from . import model_import
 from .export_capture import _bytes, _require, convert_checked
@@ -290,6 +291,78 @@ def _epsilon(site, rms):
     return eps
 
 
+def _softmax_panels(design, source):
+    """Reapply each declared broadcast reduction to one lane per partial tile."""
+    from m2m.ir.decompositions import _cast_scalar_build, _elementwise, _emit_reshape
+    from merlin.compiler.interface.rows import emit_rows
+    from xdsl.dialects import arith, tensor
+    from xdsl.dialects.builtin import BytesAttr, DenseIntOrFPElementsAttr, TensorType
+
+    shape = source.type.get_shape()
+    height, width = math.prod(shape[:-1]), shape[-1]
+    _require(height % 32 == width % 32 == 0, "softmax needs complete panels")
+    ops, matrix = _emit_reshape(source, [height, width], source.type.element_type)
+
+    def cast(value, dtype):
+        if value.type.element_type == dtype:
+            return value
+        stages, result = _elementwise([value], TensorType(dtype, [height, width]), _cast_scalar_build(dtype))
+        ops.extend(stages)
+        return result
+
+    def join(parts, axis):
+        if len(parts) == 1:
+            return parts[0]
+        dims = list(parts[0].type.get_shape())
+        dims[axis] = sum(part.type.get_shape()[axis] for part in parts)
+        concat = tensor.ConcatOp(parts, axis, TensorType(bf16, dims))
+        ops.append(concat)
+        return concat.result
+
+    def extract(value, row, col, size):
+        part = tensor.ExtractSliceOp.from_static_parameters(value, [row, col], [32, size])
+        ops.append(part)
+        return part.results[0]
+
+    def reduce_level(stage, partials, pad):
+        lanes = [extract(part, 0, 0, 1) for part in partials]
+        if len(lanes) < 32:
+            count = 32 - len(lanes)
+            literal = DenseIntOrFPElementsAttr(TensorType(bf16, [32, count]),
+                                              BytesAttr(pad.to_bytes(2, "little") * (32 * count)))
+            fill = arith.ConstantOp(literal)
+            ops.append(fill)
+            lanes.append(fill.result)
+        empty = tensor.EmptyOp([], stage.results[0].type)
+        total = stage.clone({stage.inputs[0]: join(lanes, 1), stage.outputs[0]: empty.tensor})
+        ops.extend([empty, total])
+        return total.results[0]
+
+    matrix = cast(matrix, bf16)
+    rows = []
+    spec = design.software["row_programs"]["softmax"]
+    for row in range(0, height, 32):
+        tiles = [emit_rows(design, "softmax", extract(matrix, row, col, 32)) for col in range(0, width, 32)]
+        shared = {}
+        for index, declaration in enumerate(spec["stages"]):
+            partials = []
+            for tile in tiles:
+                empty, stage = tile[2 * index:2 * index + 2]
+                stage.operands = [shared.get(arg, arg) for arg in stage.operands]
+                ops.extend([empty, stage])
+                partials.append(stage.results[0])
+            if len(stage.inputs) == 32 and len(set(stage.inputs)) == 1:
+                level = partials
+                while len(level) > 1:
+                    level = [reduce_level(stage, level[i:i + 32], declaration[-1])
+                             for i in range(0, len(level), 32)]
+                shared.update(dict.fromkeys(partials, level[0]))
+        rows.append(join(partials, 1))
+    result = cast(join(rows, 0), source.type.element_type)
+    reshape, result = _emit_reshape(result, list(shape), source.type.element_type)
+    return ops + reshape, result
+
+
 def expand_rows(converted, design):
     """Expand verified row calls before Merlin's ordinary elementwise discovery."""
     from m2m.ir.text import module_to_text
@@ -299,6 +372,14 @@ def expand_rows(converted, design):
     rows = [op for op in converted.module.walk() if isinstance(op, RowOp)]
     for op in rows:
         _require(op.design_sha256.data == design.sha256, "row design mismatch")
+        if (op.program.data == "softmax" and (op.input.type.get_shape() != (32, 32)
+                                              or op.input.type.element_type != bf16)):
+            stages, result = _softmax_panels(design, op.input)
+            for stage in stages:
+                if stage.name == "linalg.generic":
+                    stage.attributes.update({k: v for k, v in op.attributes.items() if k.startswith("prov.")})
+            Rewriter.replace_op(op, stages, [result])
+            continue
         inputs = list(op.operands)
         if op.epsilon is not None:
             width = op.input.type.get_shape()[-1]

@@ -388,8 +388,11 @@ class _ExportQuantizer(RowQuantizer):
             if report and report["status"] == "refused":
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
             if report and (node.target in ACTIVATIONS or report["rule"] in ("layer_norm", "rms_norm", "softmax")):
-                # Pointwise activations take any panels. A row reduction needs its whole row in one tile.
+                # Softmax joins complete panels at each reduction. Other reductions take one tile.
                 x = node.args[0].meta["val"]
+                if (report["rule"] == "softmax" and x.ndim >= 2 and x.shape[-1] % 32 == 0
+                        and math.prod(x.shape[:-1]) % 32 == 0):
+                    continue
                 if x.dtype != BF16 or x.ndim < 2 or (tuple(x.shape) != (32, 32) and node.target not in ACTIVATIONS):
                     raise CaptureRefusal(f"{node.name} ({report['rule']}): requires BF16 of rank two or more "
                                          "and a complete tile for a row reduction")
@@ -953,7 +956,7 @@ def _occurrences(deployed, origins, converted, design, recipe):
         if (node.target is torch.ops.aten.to.dtype and prepared.get(name) == set()
                 and len(node.args) == 2 and not node.kwargs and node.args[0].meta["val"].dtype == node.args[1]):
             return resolve(node.args[0].name)
-        if nodes[name].target is torch.ops.atlas.quantize_act.default:
+        if hasattr(torch.ops.atlas, "quantize_act") and node.target is torch.ops.atlas.quantize_act.default:
             packs = [op for op in converted.module.walk() if op.name == "atlas.quantize_act"
                      and [s.data for s in op.attributes.get("prov.original_sites", ())] == [name]]
             _require(len(packs) == 1, f"{name}: missing or ambiguous MLIR pack")
@@ -972,7 +975,7 @@ def _occurrences(deployed, origins, converted, design, recipe):
     for site, calls in origins.items():
         for name in calls:
             node = nodes[name]
-            if node.target is torch.ops.aten.full.default:  # unused exponent constant
+            if node.target is torch.ops.aten.full.default:  # exponent constant checked by lineage
                 continue
             if node.target is operator.getitem:
                 producer, index = node.args

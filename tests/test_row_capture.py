@@ -199,7 +199,7 @@ def test_fp32_silu_preserves_the_exported_dtype():
 @pytest.mark.parametrize("op,shape,dtype", [
     (torch.nn.SiLU(), (32, 32), torch.float32),
     (torch.nn.GELU(), (1, 24, 64), torch.bfloat16),
-    (torch.nn.Softmax(-1), (32, 64), torch.bfloat16),
+    (torch.nn.Softmax(-1), (32, 63), torch.bfloat16),
 ])
 def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
     from atlas_mlir_native.export_capture import CaptureRefusal, _ExportQuantizer
@@ -377,3 +377,30 @@ def test_capture_checks_converted_rows(tmp_path, monkeypatch, fault):
     with pytest.raises(VerifyException if fault == "invalid" else ValueError, match=errors[fault]):
         capture(design, rows, source, inputs, [sealed], tmp_path / "row.pt2",
                 extra_rules=[residual_rule(design, lambda node: True)])
+
+
+def test_expanded_softmax_reduces_across_panels_within_each_head():
+    from atlas_mlir.exactness.goldens import _row
+    from atlas_mlir_native.row_capture import _softmax_panels
+    from merlin.verification import reference
+    from xdsl.dialects import func
+    from xdsl.dialects.builtin import ModuleOp, TensorType, f32
+    from xdsl.ir import Block, Region
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    x = torch.randn((1, 2, 32, 96), generator=torch.Generator().manual_seed(7))
+    x[:, 0, :, :32] += 4
+    x[:, 1, :, -32:] += 6
+    typ = TensorType(f32, x.shape)
+    block = Block(arg_types=[typ])
+    ops, result = _softmax_panels(design, block.args[0])
+    block.add_ops([*ops, func.ReturnOp(result)])
+    module = ModuleOp([func.FuncOp("forward", ([typ], [typ]), Region(block))])
+    module.verify()
+    actual, = reference.evaluate(module, [x.numpy()])
+    expected = _row(torch.ops.aten.softmax.int, (x, -1), {})
+    assert actual.tobytes() == expected.numpy().tobytes()
+    x[0, 0, 0, -1] = 100
+    changed, = reference.evaluate(module, [x.numpy()])
+    assert changed[0, 0, 0, 0] != actual[0, 0, 0, 0]
+    assert changed[0, 1].tobytes() == actual[0, 1].tobytes()
