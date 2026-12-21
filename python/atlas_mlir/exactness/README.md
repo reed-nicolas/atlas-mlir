@@ -9,6 +9,24 @@ python check_model.py --bundle OUT/bundle --out OUT/exact --receipt OUT/check.js
 
 The gate supplies every argument: the interpreter is `ATLAS_MODEL_CHECKER_PYTHON`, `--atlas-root` is `toolchain.data_root()`, and `--qualification` is `ATLAS_CHECKER_QUALIFICATION`, the directory holding `qualification.json` (native dot) and `memory-qualification.json` (sparse memory). It hashes all of them, and this directory's files, before and after the run.
 
+## Independent hardware goldens
+
+Run the producer by path with PyTorch 2.10 on CPU and `ATLAS_TORCHAO_ROOT` set to the atlas-torchao checkout at `eea3fae`.
+
+```sh
+python python/atlas_mlir/exactness/goldens.py BUNDLE/fx NEW_DIRECTORY
+```
+
+For each native FP8 fixture it checks the saved file hashes and replays the unchanged graph against the saved outputs.
+It then uses atlas-torchao's `hw_fixtures` MXU1 replay with `numba` short-sum normalization, RNE scale restoration, and truncating bias.
+BF16 ReLU clears every sign-set word to zero and preserves all other bits.
+Other operations retain their captured semantics.
+Use these goldens only when the selected units and arithmetic agree with that scope.
+
+The producer uses `safetensors.torch` and the pinned exporter sources.
+It writes `goldens.safetensors` with the original output keys and `seal.json` with the input, output, source, and file digests.
+Keep the seal with the export before compiling or comparing an image.
+
 ## Qualification
 
 `qualify.py` records `qualification.json`. Run it by path in `ATLAS_MODEL_CHECKER_PYTHON` with the C compiler the checker uses (`cc` on `PATH` unless `--compiler` names it), into a directory that does not exist yet:
@@ -27,7 +45,7 @@ The gate runs this file by path, never as `atlas_mlir.exactness`, so `atlas_mlir
 - npu_model at the pinned revision, which `model_checkout_identity` and `authenticate_model` check before, during, and after execution.
 - Merlin's `merlin.runtime.uniform_sparse_memory`, whose source hash the memory qualification binds.
 - Atlas's instruction decoder, `tools/check_program_decode.py` (with `tools/check_variant_inventory.py`) and `tools/model_instructions.py`, and `docs/selected-variant-inventory.json`. They decode words only: each decoded program is re-encoded by npu_model and must equal the image bytes.
-- numpy, torch, gcc, and git.
+- numpy, torch, `safetensors.torch`, gcc, and git.
 
 `test/test_exactness_imports.py` checks the import statements here; `test/test_exactness_isolation.py` runs the checker's and a step worker's binding and execution in a fresh interpreter with an import audit hook, and fails on a compiler module loaded at any depth (dynamic imports included) or a declared module loaded from another file. Outside a kit, the step worker's runner also reads its memory windows from the SoC declaration (`atlas_mlir_native.soc`); the checker does not.
 
