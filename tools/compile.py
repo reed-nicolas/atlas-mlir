@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from check_compiled_tile import mxu0_operand_domain
-from check_delay_floors import require_floors
+from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
@@ -255,11 +255,14 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
         raise ValueError("native image has a partial instruction word")
     mxu0_weights, mxu0_products = {}, []
     scales = {}
-    packed, loaded, binary_words = {}, {}, {}
+    packed, loaded, spilled, binary_words = {}, {}, {}, {}
+    rows = {row["id"]: row for row in modes}
+    words = [isa.decode(modes, word) for word, in struct.iter_unpack("<I", image)]
+    ranges = _vmem_ranges(design, words) if binary_sites else None
     # A pack converts through a free accumulator: one BF16 push read back by an FP8 pop on that accumulator.
     pushed, conversions = set(), Counter()
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
-        name, operands = isa.decode(modes, word)
+        name, operands = words[pc]
         if name in disallowed:
             raise ValueError(disallowed[name].why())
         if isa.encode(modes, name, operands) != word:
@@ -294,18 +297,33 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
                 _, index, bits = binary_sites[source]
                 binary_words[source] = {"word": pc}
                 if index is not None:
-                    factor = loaded.get(operands[("lhs", "rhs")[index]])
-                    if not factor or factor[0] != (load_sites or {}).get(source, source):
+                    reg = operands[("lhs", "rhs")[index]]
+                    factor = loaded.get(reg)
+                    if (not factor or factor[0] != (load_sites or {}).get(source, source)
+                            or factor[2] != 0 or loaded.get(reg + 1) != (*factor[:2], 1)):
                         raise ValueError(f"word {pc}: {name} has no matching immediate for {source}")
                     binary_words[source].update(load_word=factor[1], immediate_bits=bits)
-            if "destination" in operands:
-                loaded.pop(operands["destination"] & ~1, None)
+            # A BF16 factor can spill as two separate register transfers.
+            # Keep each half only through an exact reload with no aliasing write.
+            for file, reg in _registers(rows[name], operands, "write"):
+                if file == "mreg":
+                    loaded.pop(reg, None)
+            span = ranges[pc] if ranges else None
+            if name in ("VSTORE", "DMA_LOAD_ANY") or name in _SCALAR_STORES:
+                for slot in list(spilled):
+                    if span is None or (span[0] < slot[1] and slot[0] < span[1]):
+                        del spilled[slot]
+                if name == "VSTORE" and span and operands["source"] in loaded:
+                    spilled[span] = loaded[operands["source"]]
+            elif name == "VLOAD" and span in spilled:
+                loaded[operands["destination"]] = spilled[span]
             if name == "VLI_ALL":
                 expected = 0xff80 if source in biases else binary_sites.get(source, (None, None, None))[2]
                 if operands["immediate"] != expected:
                     raise ValueError(f"word {pc}: VLI_ALL immediate differs from verified source {source}")
                 if source not in biases:
-                    loaded[operands["destination"]] = source, pc
+                    for half in range(2):
+                        loaded[operands["destination"] + half] = source, pc, half
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc

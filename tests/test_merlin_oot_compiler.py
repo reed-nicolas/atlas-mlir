@@ -118,6 +118,39 @@ class AtlasTileTests(unittest.TestCase):
                 self.assertIn(reason, refused.stderr)
 
     @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    def test_spilled_immediate_needs_both_original_halves(self):
+        from merlin.contracts import isa, load_design
+
+        design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+        with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            check = runpy.run_path(str(ROOT / "tools/compile.py"))["check_image"]
+
+        def word(name, **args):
+            return struct.pack("<I", isa.encode(design.isa["instructions"], name, args))
+
+        def verify(*middle):
+            image = b"".join((
+                word("VLI_ALL", destination=2, immediate=16128),
+                word("VSTORE", source=2, rs1=0, immediate=0),
+                word("VSTORE", source=3, rs1=0, immediate=8),
+                *middle,
+                word("VLOAD", destination=4, rs1=0, immediate=0),
+                word("VLOAD", destination=5, rs1=0, immediate=8),
+                word("VMUL_BF16", destination=6, lhs=0, rhs=4),
+            ))
+            return check(design, image, {"VLI_ALL": 1}, mappings=(), residency=(),
+                         binary_sites={"scale": ("VMUL_BF16", 1, 16128)}, sites={0: "scale", 5 + len(middle): "scale"})
+
+        self.assertEqual(verify()[3]["scale"]["load_word"], 0)
+        for overwrite in (word("VSTORE", source=2, rs1=0, immediate=8),
+                          word("VSTORE", source=6, rs1=0, immediate=0),
+                          word("SW", rs1=0, rs2=1, immediate_high=0, immediate_low=4),
+                          word("DMA_LOAD_ANY", local_address_register=1, channel=0, host_address_register=2,
+                               size_register=3)):
+            with self.subTest(overwrite=overwrite), self.assertRaisesRegex(ValueError, "no matching immediate"):
+                verify(overwrite)
+
+    @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
     def test_pack_scales_and_immediates_are_checked_at_their_source_sites(self):
         from merlin.contracts import isa, load_design
 
