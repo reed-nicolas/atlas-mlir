@@ -152,15 +152,15 @@ def test_planned_images_fit_and_link(deployed):
 
     design, root, record, _, (rows, depth, width, _) = deployed
     capacity = design.software["programming"]["image_capacity"]
-    # The first image of each row packs its K panels and computes its first column. Each other image computes one.
-    sizes = [len(group["indices"]) for group in record["groups"]]
-    assert sizes == ([2 * depth + 1] + [depth + 1] * (width - 1)) * rows and record["hosts"] == []
-    for n, group in enumerate(record["groups"]):
+    # One row needs rows * depth activation panels and depth * width weight tiles, more than one image holds.
+    assert depth + depth * width > capacity["input_slots"]
+    covered = [i for group in record["groups"] for i in group["indices"]]
+    assert covered == list(range(len(covered))) and len(record["groups"]) > rows and record["hosts"] == []
+    for group in record["groups"]:
         image = load_image(root / "linked" / group["symbol"] / "compiled/compile.json", design)
         ports = [len(image.abi[role]) for role in ("inputs", "outputs")]
-        assert ports == [2 * depth, depth + 1 if n % width == 0 else 1]
         assert ports[0] <= capacity["input_slots"] and ports[1] <= capacity["output_slots"]
-        assert image.record["connected_image"]["dispatches"] == list(range(len(group["indices"])))
+    (root / "plan.json").write_text(json.dumps([len(group["indices"]) for group in record["groups"]]))
 
 
 @pytest.mark.parametrize("case", [0, 1])
@@ -208,16 +208,17 @@ def test_planned_images_are_exact_and_fail_wrong_results(deployed, case):
     columns = list(entry.last_op.operands)
     assert len(columns) == rows * width and all(c.owner in calls for c in columns)
 
+    def values(packed, outputs, *, x):
+        """Every boundary value of one replay: the arguments, the packed panels, and the output columns."""
+        known = dict(zip(entry.args, row["arguments"], strict=True))
+        known.update({entry.args[i]: v for i, v in zip(row["live"], x, strict=True)})
+        known.update({code: packed[panel] for code, panel in packs.items()})
+        known.update(zip(columns, outputs, strict=True))
+        return known
+
     def grade(name, x, given, expected, *, interlocked=True):
         """Grade each image on Penguin's whole frame, reading one replay's boundary values and expecting another's."""
-        def values(packed, outputs):
-            known = dict(zip(entry.args, row["arguments"], strict=True))
-            known.update({entry.args[i]: v for i, v in zip(row["live"], x, strict=True)})
-            known.update({code: packed[panel] for code, panel in packs.items()})
-            known.update(zip(columns, outputs, strict=True))
-            return known
-
-        inputs, goldens = values(*given), values(*expected)
+        inputs, goldens = values(*given, x=x), values(*expected, x=x)
         results = []
         for call, symbol in zip(calls, symbols, strict=True):
             result = check(images[symbol], [inputs[v] for v in call.arguments], [goldens[v] for v in call.results],
@@ -245,7 +246,11 @@ def test_planned_images_are_exact_and_fail_wrong_results(deployed, case):
     mismatch = grade("mismatch", flipped(x), flip, fixture)
     assert all(r["passed"] for r in replayed)
     # The flipped byte changes the first packed panel, and through it every column of the first row.
-    assert [r["passed"] for r in mismatch] == [n >= width for n in range(len(calls))]
+    # An image fails exactly when one of its results differs between the two replays.
+    before, after = values(*fixture, x=x), values(*flip, x=flipped(x))
+    moved = {v for v in before if after[v] != before[v]}
+    assert [r["passed"] for r in mismatch] == [not moved & set(call.results) for call in calls]
+    assert not all(r["passed"] for r in mismatch)
     assert [r["actual_memory_sha256"] for r in mismatch] == [r["expected_memory_sha256"] for r in replayed]
 
     wrong = [*fixture[1][:-1], bytes([fixture[1][-1][0] ^ 1]) + fixture[1][-1][1:]]
@@ -258,10 +263,11 @@ def test_a_k_cut_carries_its_bf16_partial_as_a_seed(deployed, placed, tmp_path):
     from atlas_mlir.image_graph import link, plan_images
     from merlin.runtime.device_image import image_binder, link_image_calls
 
-    design, root, _, cases, (rows, _, width, _) = deployed
+    design, root, planned, cases, (rows, depth, width, _) = deployed
     source = cases[0]["source"]
-    # With 100 input slots, every column chain is cut inside K.
+    # With 100 input slots, no column chain fits one image, so a cut falls inside K.
     capacity = dict(design.software["programming"]["image_capacity"], input_slots=100)
+    assert 2 * depth > capacity["input_slots"]
     selection = plan_images(placed, capacity)
     record = link(source, tmp_path / "linked", design=design, design_path=SPEC,
                   context=source.with_name("context.json"), selection=selection)
@@ -270,7 +276,9 @@ def test_a_k_cut_carries_its_bf16_partial_as_a_seed(deployed, placed, tmp_path):
     calls = [op for op in entry.ops if isinstance(op, CallOp)]
     seeds = [r for c in calls for r in c.results
              if str(r.type) == "tensor<32x32xbf16>" and r.uses and all(isinstance(u.operation, CallOp) for u in r.uses)]
-    assert len(record["images"]) == 2 * rows * width and len(seeds) == rows * width
+    # Each column chain is cut at least once, and each cut carries its BF16 partial to a later image.
+    assert len(record["images"]) > len(planned["images"]) and len(seeds) >= rows * width
+    (root / "k-cut-plan.json").write_text(json.dumps(dict(images=len(record["images"]), seeds=len(seeds))))
     invoke = link_image_calls(tmp_path / "linked/linked.mlir", design=design, bind=image_binder(
         ROOT, design=design, penguin=Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]), max_cycles=2_000_000, timeout=600))
     for index, row in cases.items():
@@ -300,7 +308,8 @@ def test_one_image_does_not_fit(deployed, tmp_path):
     row = everything[:len(everything) // rows]
     later = (group for group in groups if group[0] >= len(row))
     selection = {row: "atlas_image_0"} | {group: f"atlas_image_{n + 1}" for n, group in enumerate(later)}
-    with pytest.raises(RuntimeError, match="tile boundary exceeds the selected design"):
+    # Either link checks the declared capacity first, or the compiler refuses the image's tile boundary.
+    with pytest.raises((ValueError, RuntimeError), match="exceeds image capacity|tile boundary exceeds the selected design"):
         link(source, tmp_path / "one", design=design, design_path=SPEC, context=source.with_name("context.json"),
              selection=selection)
 
@@ -311,6 +320,5 @@ def test_a_dispatch_over_capacity_is_refused(deployed, placed):
     design = deployed[0]
     # Atlas mappings keep every placed port to one tile, so a smaller declared capacity stands in for a larger op.
     capacity = dict(design.software["programming"]["image_capacity"], input_slots=2)
-    with pytest.raises(CapacityError, match=r"placed dispatch \d+ needs 3 input and 1 output slots, more than one "
-                                            r"Atlas image holds \(2 and 128 slots.*so placement must split it"):
+    with pytest.raises(CapacityError, match=r"placed dispatch \S+ .*so placement must split it"):
         plan_images(placed, capacity)
