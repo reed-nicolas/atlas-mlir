@@ -95,12 +95,18 @@ def output_ports(value, authored):
 
 
 def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32):
+    def pack(matrix):
+        # quantize_act rounds to BF16 before E4M3 encoding, including FP32 layers.
+        if matrix.dtype == torch.float32:
+            matrix = torch.ops.aten._to_copy.default(matrix, dtype=BF16)
+        return vector_capture.pack_fp8(matrix, static_exp + 127)
+
     if isinstance(x, tuple):
-        codes = tuple(vector_capture.pack_fp8(panel, static_exp + 127) for panel in x)
+        codes = tuple(pack(panel) for panel in x)
     elif x.ndim == 2:
-        codes = vector_capture.pack_fp8(x, static_exp + 127)
+        codes = pack(x)
     else:  # the pack lanes see a matrix, and the codes keep the exported shape
-        codes = vector_capture.pack_fp8(x.reshape(-1, x.shape[-1]), static_exp + 127).reshape(x.shape)
+        codes = pack(x.reshape(-1, x.shape[-1])).reshape(x.shape)
     return codes, torch.full((), static_exp, dtype=torch.int32)
 
 
@@ -121,7 +127,10 @@ def pack_rule(scale):
                 or not scale["exponent"][0] <= node.args[4] <= scale["exponent"][1]
                 or node.args[5] not in ("uint8", "float8_e4m3fn")):
             return "requires a static E8M0 exponent and E4M3 codes"
-        return _check_bf16(node)
+        value = node.args[0].meta["val"]
+        if (value.dtype not in (BF16, torch.float32) or value.device.type != "cpu"
+                or value.ndim < 2 or any(n <= 0 for n in value.shape)):
+            return "requires a nonempty CPU BF16 or FP32 tensor of rank two or more"
 
     return AuthoredRule(torch.ops.atlas.quantize_act.default, _pack, check, "atlas.pack_fp8", (FP8, torch.int32))
 
@@ -677,7 +686,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             panels = node if isinstance(node, tuple) else (node,)
             args = [claim(panel, torch.ops.atlas_contract.pack_fp8.default) for panel in panels]
             _require(all(code == site.args[4] + 127 for _, code in args), "changed pack exponent")
-            node = tuple(v for v, _ in args) if isinstance(node, tuple) else args[0][0]
+            sources = tuple(v for v, _ in args)
+            if site.args[0].meta["val"].dtype == torch.float32:
+                sources = tuple(claim(v, torch.ops.aten._to_copy.default, {"dtype": BF16})[0] for v in sources)
+            node = sources if isinstance(node, tuple) else sources[0]
             *leading, depth = site.args[0].meta["val"].shape
             if not isinstance(node, tuple) and len(leading) != 1:
                 node, shape = claim(node, torch.ops.aten.reshape.default)
