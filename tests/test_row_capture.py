@@ -1,0 +1,361 @@
+"""Authored row recognition on exported FX, before decomposition."""
+
+import os
+
+import pytest
+import torch
+from m2m.quantize.authored import AuthoredQuantizer, rewrite
+
+from atlas_mlir_native.row_capture import (
+    capture, integral_exp2_rule, lineage, quantizer, residual_rule, timestep_rules,
+)
+from examples.designs.atlas.spec import rows
+from merlin.contracts import load_design
+
+
+def _checked(tmp_path, model, inputs, expected, *, extra_rules=()):
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    source = torch.export.export(model, inputs)
+    path = tmp_path / "deployed.pt2"
+    sealed = expected.contiguous().view(torch.uint8).numpy().tobytes()
+    program, sites = capture(design, rows, source, inputs, [sealed], path, extra_rules=extra_rules)
+    assert sites
+    wrong = bytes([sealed[0] ^ 1]) + sealed[1:]
+    with pytest.raises(ValueError, match="differs from sealed reference"):
+        capture(design, rows, source, inputs, [wrong], tmp_path / "wrong.pt2", extra_rules=extra_rules)
+    return program
+
+
+def _bf16(words):
+    return torch.tensor(words, dtype=torch.uint16).view(torch.bfloat16)
+
+
+def test_exp2_proves_the_whole_table_before_forming_fp32_words(tmp_path):
+    class Decode(torch.nn.Module):
+        def __init__(self, low, high):
+            super().__init__()
+            self.register_buffer("exponents", torch.arange(low, high + 1, dtype=torch.int32)[:, None])
+
+        def forward(self, ids):
+            return torch.exp2(torch.embedding(self.exponents, ids).float())
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    rule = integral_exp2_rule(design)
+    rules = AuthoredQuantizer([rule])
+    ids = torch.arange(254)
+    source = Decode(-126, 127)
+    exported = _checked(tmp_path, source, (ids,), source(ids), extra_rules=[rule])
+    assert all(n.target != torch.ops.aten.exp2.default for n in exported.graph.nodes)
+    assert torch.equal(exported.module()(ids), source(ids))
+    exported.state_dict["exponents"][0] = -127
+    with pytest.raises(RuntimeError, match="invalid integral exp2"):
+        exported.module()(ids)
+    for bounds in [(-127, 127), (-126, 128)]:
+        with pytest.raises(ValueError, match="normal finite FP32"):
+            rewrite(torch.export.export(Decode(*bounds), (ids[1:2],)), rules)
+    with pytest.raises(ValueError, match="frozen int32"):
+        rewrite(
+            torch.export.export(torch.fx.symbolic_trace(lambda x: torch.exp2(x)), (ids.float(),)), rules)
+
+    design.reduction_policy("mxu1_matmul")["scale"]["exponent"] = [-10, 10]
+    narrow = integral_exp2_rule(design)
+    with pytest.raises(ValueError, match="design scale range"):
+        rewrite(torch.export.export(Decode(-11, 10), (ids[1:2],)), AuthoredQuantizer([narrow]))
+    for invalid in (-11., 11., 1.5):
+        with pytest.raises(RuntimeError, match="invalid integral exp2"):
+            narrow.replacement(torch.tensor([invalid]))
+    with pytest.raises(ValueError, match="design mismatch"):
+        quantizer(design, rows)
+
+
+def _capture(model, x):
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+
+    graph, sites = rewrite(torch.export.export(model, (x,)), quantizer(design, rows))
+    assert any(site["status"] == "replaced" for site in sites)
+    return torch.export.export(graph, (x,))
+
+
+def test_softmax_is_one_authored_call_before_decomposition(tmp_path):
+    x = (torch.arange(65).float() / 16 - 2)[None, :]
+    ep = _capture(torch.nn.Softmax(dim=-1), x)
+    path = tmp_path / "softmax.pt2"
+    torch.export.save(ep, path)
+    restored = torch.export.load(path)
+    call, = (n for n in restored.graph.nodes if n.op == "call_function")
+    assert call.target == torch.ops.atlas_contract.softmax.default
+    actual = restored.module()(x)
+    assert actual.dtype == torch.float32
+    assert actual.bfloat16().view(torch.uint16)[0].tolist()[::32] == [14996, 15369, 15740]
+    assert not torch.equal(actual.bfloat16(), torch.softmax(x, -1).bfloat16())
+    with pytest.raises(ValueError, match="design mismatch"):
+        call.target(x, "0" * 64)
+    with pytest.raises(ValueError, match="last axis"):
+        _capture(torch.nn.Softmax(dim=0), x)
+
+
+def test_clamp_precedes_exp_and_preserves_ordered_special_values(tmp_path):
+    class Softmax(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.aten._softmax.default(x, -1, False)
+
+    # Penguin rtl-math 6184baa. -1000 wraps through VEXP without the floor.
+    x = torch.tensor([[0, 0x8000, 0xc47a, 0xff80], [0xff80] * 4, [0xff7f] * 4,
+                      [0x7fc1, 0, 0, 0], [0xffc1, 0, 0, 0], [0x3f80, 0x4000, 0x4040, 0xff80]],
+                     dtype=torch.uint16).view(torch.bfloat16)
+    expected = _bf16([[0x3f00, 0x3f00, 0, 0], [0x7fc0] * 4, [0x3e80] * 4,
+                      [0x7fc0] * 4, [0x7fc0, 0, 0, 0], [0x3db9, 0x3e7a, 0x3f2a, 0]])
+    _checked(tmp_path, Softmax(), (x,), expected)
+
+
+def _small_variance():
+    words = [0x3a80, 0xba80, 0, 0x3b00, 0x3a00, 0xb980, 0x3a80, 0xba80]
+    return torch.tensor([words * 64], dtype=torch.uint16).view(torch.bfloat16)
+
+
+def test_layer_norm_keeps_the_exported_epsilon(tmp_path):
+    class Normalize(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.aten.layer_norm.default(x, [512], None, None, 1e-6, False)
+
+    x = _small_variance()
+    # Independent Penguin 6184baa reference, using VMUL on centered values.
+    expected = [0x3f02, 0xbf68, 0xbe4c, 0x3f9c, 0x3e1e, 0xbec0, 0x3f02, 0xbf68]
+    restored = _checked(tmp_path, Normalize(), (x,), _bf16([expected * 64]))
+    call, = (n for n in restored.graph.nodes if n.op == "call_function")
+    assert call.target == torch.ops.atlas_contract.layer_norm.default
+    assert call.args[1] == 1e-6
+    actual = restored.module()(x)
+    assert not torch.equal(actual, call.target(x, 1e-5, call.args[2]))
+    assert not torch.equal(actual, Normalize()(x))
+
+
+class _Decomposed(torch.nn.Module):
+    def __init__(self, axis=-1, power=2, shared=False):
+        super().__init__()
+        self.axis, self.power, self.shared = axis, power, shared
+
+    def forward(self, x):
+        mean = x.pow(self.power).mean([self.axis], keepdim=True)
+        result = x * torch.rsqrt(mean + 1e-5)
+        return (result, mean) if self.shared else result
+
+
+def test_rms_norm_recognizes_the_whole_chain_and_the_direct_call(tmp_path):
+    x = _small_variance().float()
+    direct = torch.nn.RMSNorm(512, eps=1e-5, elementwise_affine=False)
+    for model, count in [(_Decomposed(), 5), (direct, 1)]:
+        # Penguin 6184baa uses VSQUARE before reduction here.
+        expected = [0x3e97, 0xbe97, 0, 0x3f17, 0x3e17, 0xbd97, 0x3e97, 0xbe97]
+        exported = _checked(tmp_path, model, (x,), _bf16([expected * 64]).float())
+        call, = (n for n in exported.graph.nodes if n.op == "call_function")
+        assert call.target == torch.ops.atlas_contract.rms_norm.default
+        assert len(call.meta["custom"]["m2m_lineage"]) == count
+        actual = exported.module()(x)
+        assert actual.dtype == x.dtype
+        assert not torch.equal(actual, model(x))
+
+
+@pytest.mark.parametrize("model", [_Decomposed(axis=0), _Decomposed(power=3), _Decomposed(shared=True),
+                                  torch.nn.LayerNorm(512), torch.nn.RMSNorm(512)])
+def test_other_reductions_and_affine_parameters_are_not_absorbed(model):
+    with pytest.raises(ValueError, match="no candidate matched"):
+        _capture(model, _small_variance().float())
+
+
+def test_implicit_rms_epsilon_uses_the_accumulation_type():
+    x = _small_variance()
+    default = torch.nn.RMSNorm(512, elementwise_affine=False)
+    expected = torch.finfo(torch.float32).eps
+    assert torch.equal(default(x), torch.nn.functional.rms_norm(x, [512], eps=expected))
+    assert not torch.equal(default(x), torch.nn.functional.rms_norm(x, [512], eps=torch.finfo(x.dtype).eps))
+    call, = (n for n in _capture(default, x).graph.nodes if n.op == "call_function")
+    assert call.args[1] == expected
+
+
+@pytest.mark.parametrize("model,program,words", [
+    (torch.nn.Sigmoid(), "sigmoid", [0x7f80, 0x3f78]),
+    (torch.nn.SiLU(), "silu", [0xff80, 0x404a]),
+    (torch.nn.GELU(), "gelu_tanh", [0x8000, 0x4050]),
+    (torch.nn.GELU(approximate="tanh"), "gelu_tanh", [0x8000, 0x4050]),
+])
+def test_activations_pin_the_program_and_design(model, program, words, tmp_path):
+    x = torch.tensor([[-88.5, 3.25]], dtype=torch.bfloat16)
+    ep = _checked(tmp_path, model, (x,), _bf16([words]))
+    call, = (n for n in ep.graph.nodes if n.op == "call_function")
+    assert call.target == torch.ops.atlas_contract.unary.default and call.args[1] == program
+    assert ep.module()(x).view(torch.uint16).tolist() == [words]
+    with pytest.raises(ValueError, match="design mismatch"):
+        call.target(x, program, "0" * 64)
+
+
+def test_fp32_silu_preserves_the_exported_dtype():
+    x = torch.tensor([[5.0159077644348145]])
+    y = _capture(torch.nn.SiLU(), x).module()(x)
+    assert y.dtype == x.dtype and y.item() == 5.03125
+    assert y.item() != torch.nn.functional.silu(x).item()
+
+
+def test_only_selected_equal_shape_adds_can_truncate(tmp_path):
+    class Add(torch.nn.Module):
+        def forward(self, x, y):
+            return x + y
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    x = torch.ones((32, 32), dtype=torch.bfloat16)
+    y = torch.full_like(x, 3 / 512)
+    y[1, :] = 1
+    source = torch.export.export(Add(), (x, y))
+    rules = [residual_rule(design, lambda node: True)]
+    q = quantizer(design, rows, extra_rules=rules)
+    expected = x.clone()
+    expected[1] = 2
+    result = _checked(tmp_path, Add(), (x, y), expected, extra_rules=rules).module()(x, y)
+    assert result[:2, 0].tolist() == [1., 2.] and not torch.equal(result, x + y)
+    with pytest.raises(ValueError, match="matching BF16"):
+        rewrite(torch.export.export(Add(), (x, y[0])), q)
+    with pytest.raises(ValueError, match="selected residual"):
+        rewrite(source, quantizer(design, rows, extra_rules=[residual_rule(design, lambda node: False)]))
+
+
+def test_phase_is_shared_and_steps_stay_live(tmp_path):
+    class Embed(torch.nn.Module):
+        def __init__(self, shared=False):
+            super().__init__()
+            self.shared = shared
+            self.register_buffer("freq", torch.tensor([[0.7481966614723206, 0.8649836182594299, 0.6471778154373169]]))
+
+        def forward(self, steps):
+            angle = steps.unsqueeze(1) * self.freq
+            pair = torch.cat((angle.sin(), angle.cos()), -1).bfloat16()
+            return (pair, angle) if self.shared else pair
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    q = quantizer(design, rows, extra_rules=timestep_rules(design))
+    steps = torch.tensor([97])
+    graph, sites = rewrite(torch.export.export(Embed(), (steps,)), q)
+    assert [s["rule"] for s in sites if s["status"] == "replaced"] == ["phase", "sin", "cos"]
+    expected = _bf16([[0xbf2f, 0x3f77, 0x3e35, 0xbf3a, 0xbe83, 0x3f7b]])
+    ep = _checked(tmp_path, Embed(), (steps,), expected, extra_rules=timestep_rules(design))
+    phase, = (n for n in ep.graph.nodes if n.target == torch.ops.atlas_contract.phase.default)
+    assert len(phase.users) == 2
+    words = ep.module()(steps).view(torch.uint16)[0]
+    assert words[0] == 0xbf2f and words[4] == 0xbe83
+    assert ep.module()(torch.tensor([80])).view(torch.uint16)[0, 5] == 0xbe2f
+    ep.state_dict["freq"].view(torch.uint8)[0, 0] ^= 1
+    with pytest.raises(ValueError, match="changed frozen bytes"):
+        lineage(graph, ep, sites, design.sha256)
+    with pytest.raises(ValueError, match="no candidate"):
+        rewrite(torch.export.export(Embed(shared=True), (steps,)), q)
+
+    class LiveFrequency(torch.nn.Module):
+        def forward(self, t, f):
+            angle = t.unsqueeze(1) * f.unsqueeze(0)
+            return angle.sin(), angle.cos()
+
+    with pytest.raises(ValueError, match="live input"):
+        rewrite(torch.export.export(LiveFrequency(), (steps, torch.ones(3))), q)
+
+
+@pytest.mark.parametrize("fault", ["labels", "inputs", "outputs", "program", "digest", "duplicate", "refused"])
+def test_same_contract_sites_are_identified_by_edges(tmp_path, fault):
+    class Pair(torch.nn.Module):
+        def forward(self, x, y):
+            return x.sigmoid(), y.sigmoid()
+
+    # The two answers are identical, so a byte comparison alone cannot detect a swap.
+    inputs = tuple(torch.ones((2, 8)) for _ in range(2))
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    model, sites = rewrite(torch.export.export(Pair(), inputs), quantizer(design, rows))
+    path = tmp_path / "pair.pt2"
+    torch.export.save(torch.export.export(model, inputs), path)
+    deployed = torch.export.load(path)
+    assert len(lineage(model, deployed, sites, design.sha256)) == 2
+    a, b = (n for n in deployed.graph.nodes if n.op == "call_function")
+    if fault == "labels":
+        a.meta["custom"], b.meta["custom"] = b.meta["custom"], a.meta["custom"]
+    elif fault == "inputs":
+        x, y = a.args[0], b.args[0]
+        a.update_arg(0, y)
+        b.update_arg(0, x)
+    elif fault == "outputs":
+        next(n for n in deployed.graph.nodes if n.op == "output").args = ((b, a),)
+    elif fault == "program":
+        a.update_arg(1, "silu")
+    elif fault == "digest":
+        a.update_arg(2, "0" * 64)
+    elif fault == "duplicate":
+        sites.append(sites[0])
+    else:
+        sites[0]["status"] = "refused"
+    with pytest.raises(ValueError, match="lineage|changed|authored site"):
+        lineage(model, deployed, sites, design.sha256)
+
+
+def test_refused_softmax_cannot_hide_behind_an_admitted_activation(tmp_path):
+    class Mixed(torch.nn.Module):
+        def forward(self, x):
+            return torch.softmax(x.sigmoid(), 0)
+
+    x = torch.zeros((2, 2))
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    source = torch.export.export(Mixed(), (x,))
+    with pytest.raises(ValueError, match="refused authored site.*last axis"):
+        capture(design, rows, source, (x,), [Mixed()(x).numpy().tobytes()], tmp_path / "mixed.pt2")
+
+
+def test_capture_rejects_a_changed_replay_byte(tmp_path, monkeypatch):
+    from atlas_mlir_native import row_capture
+
+    run = row_capture._run
+
+    def corrupt(*args, **kwargs):
+        result = run(*args, **kwargs)
+        result.view(torch.uint8)[0, 0] ^= 1
+        return result
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    x = torch.tensor([[3.25]], dtype=torch.bfloat16)
+    source = torch.export.export(torch.nn.Sigmoid(), (x,))
+    monkeypatch.setattr(row_capture, "_run", corrupt)
+    with pytest.raises(ValueError, match="differs from sealed reference"):
+        capture(design, rows, source, (x,), [bytes.fromhex("783f")], tmp_path / "corrupted.pt2")
+
+
+@pytest.mark.parametrize("fault", ["opaque", "invalid", "provenance", "operands"])
+def test_capture_checks_converted_rows(tmp_path, monkeypatch, fault):
+    from xdsl.utils.exceptions import VerifyException
+    from atlas_mlir_native import export_capture
+    from atlas_mlir_native.source_ops import RowOp
+
+    class Add(torch.nn.Module):
+        def forward(self, x, y):
+            return x + y
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    inputs = tuple(torch.ones((2, 8), dtype=torch.bfloat16) for _ in range(2))
+    source = torch.export.export(Add(), inputs)
+    sealed = export_capture._bytes(Add()(*inputs))
+    convert = export_capture.convert
+
+    def corrupt(program, args, *, decompositions):
+        if fault == "opaque":
+            del decompositions["atlas_contract.residual_add.default"]
+            return convert(program, args, decompositions=decompositions)
+        result = convert(program, args, decompositions=decompositions)
+        op, = (op for op in result.module.walk() if isinstance(op, RowOp))
+        assert op.program.data == "residual_add" and op.design_sha256.data == design.sha256
+        if fault == "invalid":
+            del op.attributes["design_sha256"]
+        elif fault == "provenance":
+            del op.attributes["prov.original_sites"]
+        else:
+            op.operands = (op.rhs, op.input)
+        return result
+
+    monkeypatch.setattr(export_capture, "convert", corrupt)
+    errors = {"opaque": "opaque call", "invalid": "design_sha256", "provenance": "lost MLIR provenance",
+              "operands": "changed MLIR operands"}
+    with pytest.raises(VerifyException if fault == "invalid" else ValueError, match=errors[fault]):
+        capture(design, rows, source, inputs, [sealed], tmp_path / "row.pt2",
+                extra_rules=[residual_rule(design, lambda node: True)])
