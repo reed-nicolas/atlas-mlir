@@ -16,7 +16,7 @@ from merlin.runtime.native import rename_phase
 from merlin.runtime.static import static_driver
 from xdsl.dialects.math import FmaOp
 
-from atlas_mlir.deploy_placed import direct_ports
+from atlas_mlir.deploy_placed import direct_ports, panel_grid
 from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
@@ -610,15 +610,13 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 
 def _panel_copy(entry, record, panels, *, join):
     # Equal panels tile the logical tensor row-major. Input tails are zero, and output tails are dropped.
-    rows, width = prod(record.shape[:-1]), record.shape[-1]
-    size = record.nbytes // (rows * width)
-    height, span = prod(panels[0].shape[:-1]), panels[0].shape[-1]
+    rows, width, height, span = panel_grid((record,), panels)
     count = -(-width // span)
     copies = []
     for k, panel in enumerate(panels):
         top, left = k // count * height, k % count * span
-        valid, cols = min(height, rows - top), min(span, width - left) * size
-        logical, tile = f"(i + {top}u) * {width * size}u + {left * size}u", f"i * {span * size}u"
+        valid, cols = min(height, rows - top), min(span, width - left)
+        logical, tile = f"(i + {top}u) * {width}u + {left}u", f"i * {span}u"
         if join:
             copies.append(f"  for (size_t i = 0; i < {valid}u; ++i) memcpy((uint8_t *)outputs[0] + {logical}, "
                           f"(const uint8_t *)inputs[{k}] + {tile}, {cols}u);")
@@ -663,7 +661,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         entry = "join_outputs" if join else "split_inputs"
         name = "out" if join else "input"
         types[name] = Param(name, record.dtype.lower(), record.shape)
-        sources.append(_panel_copy(entry, types[name], panels, join=join))
+        sources.append(_panel_copy(entry, record, panels, join=join))
         reads, writes = (names, [name]) if join else ([name], names)
         steps.append((entry, reads, writes, None))
         entries.append((entry, None))

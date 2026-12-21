@@ -210,6 +210,31 @@ def test_conv_site_swap(conv, design, tmp_path):
         capture.lineage(pair, saved, reports, bindings, design)
 
 
+def test_window_relu_after_host_arithmetic(conv, design, tmp_path):
+    source, inputs = load_saved_program(conv)
+
+    class Window(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = source.module()
+
+        def forward(self, x):
+            y = self.layer(torch.relu(x + x))
+            return torch.relu(y + y)
+
+    program = torch.export.export(Window(), inputs)
+    program._atlas_export_prefix = "layer." + source._atlas_export_prefix
+    bindings = {}
+    model, reports = rewrite(program, capture.quantizer(design, program, conv, bindings))
+    split, kept = capture._host_panels(model, capture._panel_paths(model))
+    path = tmp_path / "window.pt2"
+    capture._save(model, inputs, path)
+    saved = torch.export.load(path)
+    capture.lineage(program, saved, reports, bindings, design, split=split, kept=kept)
+    relus = [n for n in saved.graph.nodes if n.target == torch.ops.atlas_contract.relu_bf16.default]
+    assert len(relus) > 2 and all(n.meta["val"].shape == (32, 32) for n in relus)
+
+
 def test_window_replay_refuses_unsupported_boundaries(conv):
     from atlas_mlir.deploy import Refusal
     from atlas_mlir_native.window_panels import check_boundaries

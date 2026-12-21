@@ -40,3 +40,11 @@ def test_one_padded_panel_is_a_grid_not_an_identity():
     assert (grid[0] == row[0]).all() and not grid[1:].any()
     result = _record((1, 2))  # one panel returns a four-byte logical result
     assert _join((grid.tobytes(),), (result,), (port,)) == (row[:, :2].tobytes(),)
+
+
+@pytest.mark.parametrize("join", [False, True])
+def test_generated_copy_rejects_incomplete_grid(join):
+    from atlas_mlir_native.authored_application import _panel_copy
+
+    with pytest.raises(Refusal, match="do not cover"):
+        _panel_copy("copy", _record((1, 33)), [_record((32, 32))], join=join)

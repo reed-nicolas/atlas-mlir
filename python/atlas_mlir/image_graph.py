@@ -122,21 +122,22 @@ def sink_allocations(text):
             op = op.parent_op()
         return op
 
-    def separated(start, end):
-        return any(ir.op_name(op) == "func.call" and op.callee.string_value() in placed for op in ops[start:end])
+    cuts = {op for op in ops if ir.op_name(op) == "func.call" and op.callee.string_value() in placed}
 
     changed = False
     for empty in ops:
         if ir.op_name(empty) != "tensor.empty" or empty.operands or not empty.results[0].uses:
             continue
         current, position = empty, order[empty] + 1
-        for user in sorted({top(use.operation) for use in empty.results[0].uses}, key=order.__getitem__):
-            if separated(position, order[user]):
+        hosts = {top(use.operation) for use in empty.results[0].uses} - cuts
+        for user in sorted(hosts, key=order.__getitem__):
+            if not cuts.isdisjoint(ops[position:order[user]]):
                 copy = empty.clone()
                 block.insert_op_before(copy, user)
                 current.results[0].replace_uses_with_if(
-                    copy.results[0], lambda use, user=user: order[top(use.operation)] >= order[user])
+                    copy.results[0], lambda use: top(use.operation) in hosts)
                 current, changed = copy, True
+            hosts.remove(user)
             position = order[user] + 1
         if not empty.results[0].uses:
             block.erase_op(empty)

@@ -20,7 +20,7 @@ def direct_ports(tensors, ports):
         for t, p in zip(tensors, ports))
 
 
-def _grid(tensors, ports):
+def panel_grid(tensors, ports):
     """Check that equal ports tile one logical (..., N) tensor row-major, the last row and column zero-padded."""
     if len(tensors) != 1:
         raise Refusal('fixture and placed interface disagree')
@@ -40,7 +40,7 @@ def _panels(buffers, tensors, ports):
 
     if direct_ports(tensors, ports):
         return buffers
-    rows, width, height, span = _grid(tensors, ports)
+    rows, width, height, span = panel_grid(tensors, ports)
     data, = buffers
     matrix = np.pad(np.frombuffer(data, dtype=np.uint8).reshape(rows, width), ((0, -rows % height), (0, -width % span)))
     return tuple(matrix[i:i + height, j:j + span].tobytes()
@@ -53,7 +53,7 @@ def _join(buffers, tensors, ports):
 
     if direct_ports(tensors, ports):
         return tuple(buffers)
-    rows, width, height, span = _grid(tensors, ports)
+    rows, width, height, span = panel_grid(tensors, ports)
     parts = [np.frombuffer(b, dtype=np.uint8).reshape(height, span) for b in buffers]
     count = -(-width // span)
     matrix = np.block([parts[i:i + count] for i in range(0, len(parts), count)])

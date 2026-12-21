@@ -110,6 +110,10 @@ def _relu(x):
         x.reshape(-1, x.shape[-1])).reshape(x.shape)
 
 
+def _panel_relu(x):
+    return _crop([vector_capture.relu_bf16(panel) for panel in _split(x)], x.shape)
+
+
 def pack_rule(scale):
     """Share the static pack across linear and unfolded convolution consumers."""
     def check(node):
@@ -332,7 +336,14 @@ def _host_panels(model, tiled):
     from .row_capture import ACTIVATIONS
 
     kept, split = {}, set()
+    window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
+        if window and node.target is _relu and _rule(node.args[0]) is None:
+            # A following PACK already distributes the clamp onto its own panels.
+            if len(node.users) != 1 or _rule(next(iter(node.users))) != "atlas.pack_fp8":
+                node.target = _panel_relu
+                split.add(node.meta["m2m_authored_annotation"]["site"])
+            continue
         if node.op != "call_module" or _rule(node) not in ACTIVATIONS.values() or node in tiled:
             continue
         shape = tuple(node.args[0].meta["val"].shape)
@@ -352,7 +363,7 @@ def _host_panels(model, tiled):
                 or any(_rule(u) != "atlas.qlinear" for item in node.users for u in item.users)):
             continue
         # Window panelization distributes the ReLU and its PACK together after reload.
-        if x.target is _relu and any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes):
+        if window and x.target is _relu:
             continue
         with model.graph.inserting_before(node):
             parts = model.graph.call_function(_split, (x,))
@@ -640,9 +651,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         return next(n for n in program.graph.nodes if n.op == "output").args[0]
 
     original, results = outputs(source), outputs(deployed)
-    if len(original) == 1 and len(results) > 1:
-        _require(panelled, "unexpected split output")
+    if panelled:
         results = (results,)
+    elif len(original) == 1:
+        _require(len(results) == 1, "unexpected split output")
     pending = list(zip(original, results, strict=True))
     while pending:
         site, node = pending.pop()
@@ -675,6 +687,11 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append((site.args[0], node))
         elif site.target is torch.ops.aten.relu.default:
             shape = list(site.args[0].meta["val"].shape)
+            if site.name in split:
+                tiles = uncrop(node, shape)
+                values = [claim(t, torch.ops.atlas_contract.relu_bf16.default)[0] for t in tiles]
+                pending.append((site.args[0], unsplit(values, shape)))
+                continue
             if len(shape) != 2:
                 node, layout = claim(node, torch.ops.aten.reshape.default)
                 _require(layout == shape, "changed ReLU layout")
