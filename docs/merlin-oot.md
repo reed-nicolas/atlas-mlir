@@ -3,14 +3,14 @@
 Merlin passes a `merlin.placed` entry with outlined dispatches. The Atlas compiler consumes its input, output
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles in the spec's declared operand domain and rounds the
-partial to BF16 after each reduction step. The model47 MXU1 contract accepts an optional BF16 partial
-for an ordered K32 continuation. The host owns input encoding, signed exponent
-restoration, bias and other surrounding work.
+partial to BF16 after each reduction step. Both MXU0 and the model47 MXU1 contract accept an optional
+BF16 partial for an ordered K32 continuation, which the image stores and reloads. The host owns
+input encoding, signed exponent restoration, bias and other surrounding work.
 
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `227925426`, model2MLIR `1a5a7b6`, xDSL 0.75.0,
+The OOT extra pins Merlin `2d9e3eb07`, model2MLIR `1a5a7b6`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.

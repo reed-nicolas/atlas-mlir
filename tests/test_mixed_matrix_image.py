@@ -42,8 +42,10 @@ def capture(tmp_path, design_path, model, inputs, recipes):
     from merlin.oot.grading.probe import compile as compile_oot
     from merlin.oot.repository.hooks import lower
 
+    from atlas_mlir_native.vector_capture import decompositions
+
     exported = torch.export.export(model, inputs)
-    result = convert(exported, inputs)
+    result = convert(exported, inputs, decompositions=decompositions())
     assert not result.opaque_calls
     expected = model(*inputs)
     expected = expected if isinstance(expected, tuple) else (expected,)
@@ -251,6 +253,212 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path):
     changed[3] = 0x7f
     with pytest.raises(ValueError, match="input 1: FP8 NaN"):
         execute((arguments[0], bytes(changed)))
+
+
+def hardware():
+    """atlas-torchao's pinned hardware replay, loaded as the golden producer loads it."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("goldens", ROOT / "python/atlas_mlir/exactness/goldens.py")
+    goldens = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(goldens)
+    return goldens.hardware()
+
+
+def seeded_mxu0(hw, activation, weight, seed):
+    """Run atlas-torchao's MXU0 product-add steps from a BF16 seed, K in ascending order."""
+    import torch
+
+    lut = hw.accum.e4m3_mul_to_prod_lut()
+    a, w = (value.view(torch.uint8).to(torch.int32) for value in (activation, weight))
+    acc = seed.view(torch.int16).to(torch.int32) & 0xffff
+    for k in range(a.shape[1]):
+        acc = hw.accum.sa_prod_add_bf16(lut[(a[:, k, None] << 8) | w[None, :, k]], acc)
+    return acc.to(torch.int16).view(torch.bfloat16)
+
+
+def mxu0_program(design):
+    import torch
+    from m2m.contract_tile import register_implementation
+
+    from atlas_mlir_native.tile_reference import ordered_fp8_tile
+    from merlin.compiler.interface.tiles import reference_recipe
+    from merlin.testgen.workload.tile_references import tile_result
+
+    recipe = reference_recipe(design, "mxu0_matmul")
+    pins = (design.name, recipe["mapping"], recipe["design_sha256"], recipe["contract_sha256"])
+    register_implementation(*pins, ordered_fp8_tile, fake=tile_result((32, 32), torch.bfloat16))
+    return recipe, pins
+
+
+def test_seeded_mxu0_continues_k64_from_in_image_packs(tmp_path):
+    design_path, runner = selected()
+    import torch
+    from m2m.contract_tile import tile
+
+    from atlas_mlir_native.vector_capture import pack_fp8
+
+    design = load(design_path)
+    recipe, pins = mxu0_program(design)
+
+    class K64(torch.nn.Module):
+        def forward(self, x0, x1, w0, w1):
+            return tile(pack_fp8(x1, 120), w1, *pins, seed=tile(pack_fp8(x0, 120), w0, *pins))
+
+    rng = torch.Generator().manual_seed(64)
+    xs = tuple((torch.randn(32, 32, generator=rng) / 64).bfloat16() for _ in range(2))
+    codes = torch.tensor([0x00, 0x22, 0x30, 0x38, 0x41, 0x7e, 0xa2, 0xb0, 0xb8, 0xc1, 0xfe], dtype=torch.uint8)
+    ws = tuple(codes[torch.randint(len(codes), (32, 32), generator=rng)] for _ in range(2))
+    inputs = (*xs, *(w.view(torch.float8_e4m3fn) for w in ws))
+    model = K64().eval()
+    source, compiled, record, expected = capture(tmp_path, design_path, model, inputs, [recipe])
+    counts = record["device_image"]["instruction_counts"]
+    # Each pack reaches MXU0 through an accumulator conversion, a BF16 push read back by an FP8 pop.
+    assert counts["VMATMUL_MXU0"] == counts["VMATMUL_ACC_MXU0"] == 1 and counts["VMATPOP_BF16_MXU0"] == 2
+    assert counts["VMATPUSH_ABF16_MXU0"] - counts["VMATPOP_FP8_MXU0"] == 1 and counts["VFP8PACK"] == 2
+    hw = hardware()
+
+    def golden(x0, unit="mxu0"):
+        activation = torch.cat([pack_fp8(x, 120) for x in (x0, xs[1])], 1).view(torch.uint8)
+        words = hw.accumulate(activation, torch.cat(ws, 1), unit, compile=False)
+        return serialize((words.to(torch.int16).view(torch.bfloat16),))
+
+    goldens = golden(xs[0])
+    assert goldens == serialize(expected)
+
+    def replay(changed):
+        return golden(torch.frombuffer(bytearray(changed), dtype=torch.bfloat16).reshape(32, 32))
+
+    image, signature, _, grade = check_pair(tmp_path, source, compiled, design, runner, serialize(inputs), goldens,
+                                            replay, 1)
+    wrong = golden(xs[0], "mxu1")
+    assert wrong != goldens
+    assert not grade("wrong-unit", serialize(inputs), wrong)["passed"]
+    check_early_pop(tmp_path, image, design, signature, runner, serialize(inputs), goldens)
+
+    # The compile counts the seed load and both readouts, so an image without its seed load is refused.
+    import struct
+
+    from merlin.contracts import isa
+    from tools.compile import check_image, checked_input
+
+    products = checked_input(source, json.loads(source.with_name("context.json").read_text()))[5]
+    assert products["VMATPUSH_ABF16_MXU0"] == products["VMATMUL_ACC_MXU0"] == 1 and products["VMATPOP_BF16_MXU0"] == 2
+    modes = design.isa["instructions"]
+    words = [isa.decode(modes, word)[0] for word, in struct.iter_unpack("<I", image.code)]
+    seed = max(pc for pc, name in enumerate(words) if name == "VMATPUSH_ABF16_MXU0")
+    assert words.index("VMATPOP_BF16_MXU0") < seed < words.index("VMATMUL_ACC_MXU0")
+    code = bytearray(image.code)
+    struct.pack_into("<I", code, 4 * seed, isa.encode(modes, "DELAY", {"cycles": 1}))
+    with pytest.raises(ValueError, match="requires 1 occurrences of VMATPUSH_ABF16_MXU0, emitted 0"):
+        check_image(design, bytes(code), products, mappings=("mxu0_matmul",), residency=[])
+
+
+def test_mxu0_seed_keeps_nonzero_and_negative_zero_partials(tmp_path):
+    design_path, runner = selected()
+    import torch
+    from m2m.contract_tile import tile
+
+    design = load(design_path)
+    recipe, pins = mxu0_program(design)
+
+    class Seeded(torch.nn.Module):
+        def forward(self, activation, weight, seed):
+            return tile(activation, weight, *pins, seed=seed)
+
+    rng = torch.Generator().manual_seed(65)
+    codes = torch.tensor([0x00, 0x80, 0x22, 0x38, 0x41, 0x7e, 0xa2, 0xb8, 0xc1, 0xfe], dtype=torch.uint8)
+    activation, weight = (codes[torch.randint(len(codes), (32, 32), generator=rng)] for _ in range(2))
+    # The first four rows have only signed zero codes, so every product is zero and the seed passes through.
+    activation[:4] = codes[torch.randint(2, (4, 32), generator=rng)]
+    activation, weight = (value.view(torch.float8_e4m3fn) for value in (activation, weight))
+    nonzero = (torch.randn(32, 32, generator=rng) * 64).bfloat16()
+    negative = torch.full((32, 32), -0.0, dtype=torch.bfloat16)
+    positive = torch.zeros((32, 32), dtype=torch.bfloat16)
+    model = Seeded().eval()
+    source, compiled, record, expected = capture(tmp_path, design_path, model, (activation, weight, nonzero), [recipe])
+    counts = record["device_image"]["instruction_counts"]
+    assert counts["VMATMUL_ACC_MXU0"] == counts["VMATPUSH_ABF16_MXU0"] == 1 and "VMATMUL_MXU0" not in counts
+    hw = hardware()
+    words = {name: seeded_mxu0(hw, activation, weight, seed)
+             for name, seed in (("nonzero", nonzero), ("negative", negative), ("positive", positive))}
+    reset = hw.accumulate(activation.view(torch.uint8), weight.view(torch.uint8), "mxu0", compile=False)
+    assert torch.equal(words["positive"].view(torch.int16), reset.to(torch.int16))
+    assert serialize(expected) == serialize((words["nonzero"],)) != serialize((words["positive"],))
+    assert torch.equal(words["nonzero"][:4].view(torch.int16), nonzero[:4].view(torch.int16))
+    assert (words["negative"][:4].view(torch.int16) == -0x8000).all()
+    assert not words["positive"][:4].view(torch.int16).any()
+    assert torch.equal(words["negative"][4:].view(torch.int16), words["positive"][4:].view(torch.int16))
+
+    def replay(changed):
+        changed = torch.frombuffer(bytearray(changed), dtype=torch.float8_e4m3fn).reshape(32, 32)
+        return serialize((seeded_mxu0(hw, changed, weight, nonzero),))
+
+    arguments = serialize((activation, weight, nonzero))
+    offset = 32 * 4 + next(i for i, code in enumerate(serialize((activation,))[0][128:]) if code & 0x7f)
+    _, _, execute, grade = check_pair(tmp_path, source, compiled, design, runner, arguments,
+                                      serialize((words["nonzero"],)), replay, offset)
+    signed = serialize((activation, weight, negative))
+    assert model(activation, weight, negative).view(torch.int16).equal(words["negative"].view(torch.int16))
+    assert execute(signed) == serialize((words["negative"],))
+    assert grade("negative-zero", signed, serialize((words["negative"],)))["passed"]
+    assert not grade("positive-zero", signed, serialize((words["positive"],)))["passed"]
+
+
+def test_mxu0_weight_residency_covers_seeded_continuations(tmp_path):
+    design_path, runner = selected()
+    import torch
+    from m2m.contract_tile import tile
+
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.tiles import select_reuse
+    from merlin.compiler.placement import outlined
+    from merlin.oot.grading.probe import compile as compile_oot
+    from merlin.runtime.device_image import emit_image_call, image_binder, link_image_calls
+
+    design = load(design_path)
+    recipe, pins = mxu0_program(design)
+
+    class Chain(torch.nn.Module):
+        def forward(self, a0, a1, weight):
+            return tile(a1, weight, *pins, seed=tile(a0, weight, *pins))
+
+    class Appended(torch.nn.Module):
+        def forward(self, a0, a1, a2, weight):
+            return tile(a1, weight, *pins, seed=tile(a0, weight, *pins)), tile(a2, weight, *pins)
+
+    rng = torch.Generator().manual_seed(66)
+    codes = torch.tensor([0x00, 0x22, 0x38, 0x41, 0x7e, 0xa2, 0xb8, 0xc1, 0xfe], dtype=torch.uint8)
+    a0, a1, a2, weight = (codes[torch.randint(len(codes), (32, 32), generator=rng)].view(torch.float8_e4m3fn)
+                          for _ in range(4))
+    hw = hardware()
+    zero = torch.zeros((32, 32), dtype=torch.bfloat16)
+    chain = seeded_mxu0(hw, a1, weight, seeded_mxu0(hw, a0, weight, zero))
+    for name, model, inputs, goldens, edges in (
+            ("chain", Chain(), (a0, a1, weight), (chain,), [(0, 1)]),
+            ("appended", Appended(), (a0, a1, a2, weight), (chain, seeded_mxu0(hw, a2, weight, zero)),
+             [(0, 1), (1, 2)])):
+        source, _, _, _ = capture(tmp_path / name, design_path, model.eval(), inputs, [recipe])
+        # Select every weight residency Merlin offers, as its residency search may.
+        options = json.loads(source.with_name("placement.json").read_text())["tile_reuse_candidates"]
+        module = ir.parse(source.read_text())
+        select_reuse(module, options, [row["id"] for row in options if row["kind"] == "retain_weight"],
+                     attribute=outlined.REUSE)
+        outlined.verify(module, [design])
+        source = source.with_name("reused.mlir")
+        source.write_text(ir.print_generic(module))
+        compiled = tmp_path / name / "reused"
+        record = compile_oot(ROOT, source, compiled, context=source.with_name("context.json"), design=design_path)
+        # One weight push serves every product, and each selected edge is acknowledged on the physical slot.
+        assert record["device_image"]["instruction_counts"]["VMATPUSH_W_MXU0"] == 1
+        physical = record["physical_weight_residency"]
+        assert [(row["producer"], row["consumer"]) for row in physical] == edges
+        assert [row["id"] for row in physical] == record["selected_weight_residency"]
+        assert len({(row["weight_slot"], row["push_word"]) for row in physical}) == 1
+        linked = tmp_path / name / "linked.mlir"
+        emit_image_call(source, compiled / "compile.json", linked, design=design)
+        invoke = link_image_calls(linked, design=design, bind=image_binder(ROOT, design=design, penguin=runner))
+        assert tuple(invoke(list(serialize(inputs)), lambda timing: None)) == serialize(goldens)
 
 
 def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, replay, offset):
