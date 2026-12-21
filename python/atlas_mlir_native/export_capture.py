@@ -351,6 +351,9 @@ def _host_panels(model, tiled):
         if (x is None or x in tiled or x in kept or tuple(x.meta["val"].shape) == (32, 32)
                 or any(_rule(u) != "atlas.qlinear" for item in node.users for u in item.users)):
             continue
+        # Window panelization distributes the ReLU and its PACK together after reload.
+        if x.target is _relu and any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes):
+            continue
         with model.graph.inserting_before(node):
             parts = model.graph.call_function(_split, (x,))
         parts.meta["custom"] = node.meta["custom"]

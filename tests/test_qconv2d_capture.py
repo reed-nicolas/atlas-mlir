@@ -239,6 +239,23 @@ def test_window_linear_keeps_single_panel_crop():
     assert linear in capture._panel_paths(model)
 
 
+def test_window_relu_and_pack_stay_together_for_panelize():
+    graph = torch.fx.Graph()
+    conv = graph.call_module("conv", (graph.placeholder("x"),))
+    conv.meta["m2m_authored_annotation"] = {"rule": "atlas.qconv2d"}
+    relu = graph.call_function(capture._relu, (conv,))
+    relu.meta["val"] = torch.empty(1, 64)
+    pack = graph.call_function(capture._pack, (relu, "static", "tensor", "ref", -5, "uint8"))
+    pack.meta.update(custom={}, m2m_authored_annotation={"rule": "atlas.pack_fp8", "site": "pack"})
+    codes = graph.call_method("__getitem__", (pack, 0))
+    linear = graph.call_module("linear", (codes,))
+    linear.meta["m2m_authored_annotation"] = {"rule": "atlas.qlinear"}
+    graph.output((linear,))
+    model = torch.fx.GraphModule({"conv": torch.nn.Identity(), "linear": torch.nn.Identity()}, graph)
+    capture._host_panels(model, set())
+    assert pack.args[0] is relu
+
+
 def test_relu_follows_each_private_bias_panel(captured):
     from atlas_mlir_native.window_panels import panelize
 
