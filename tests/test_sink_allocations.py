@@ -1,7 +1,7 @@
 """Check that a shared allocation stays inside each consumer's host region."""
 from merlin.compiler.frontend import ir
 
-from atlas_mlir.image_graph import sink_allocations
+from atlas_mlir.image_graph import rewrite, sink_allocations
 
 TEXT = '''"builtin.module"() ({
   "func.func"() <{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
@@ -25,9 +25,9 @@ def _entry(text):
 
 
 def test_empty_moves_next_to_its_first_user():
-    moved = sink_allocations(TEXT)
+    moved = rewrite(TEXT, sink_allocations)
     assert _entry(moved) == [("func.call", "device"), ("tensor.empty", None), ("func.call", "host"), ("func.return", None)]
-    assert sink_allocations(moved) is moved
+    assert rewrite(moved, sink_allocations) is moved
 
 
 SHARED = '''"builtin.module"() ({
@@ -51,18 +51,18 @@ SHARED = '''"builtin.module"() ({
 
 def test_each_separated_host_consumer_gets_its_own_allocation():
     split = SHARED.replace("@NEXT", "@device")
-    assert _entry(sink_allocations(split)) == [
+    assert _entry(rewrite(split, sink_allocations)) == [
         ("tensor.empty", None), ("func.call", "host"), ("func.call", "device"), ("tensor.empty", None),
         ("func.call", "host"), ("func.return", None)]
     contiguous = SHARED.replace("@NEXT", "@other")  # one host span keeps its single allocation
-    assert sink_allocations(contiguous) is contiguous
+    assert rewrite(contiguous, sink_allocations) is contiguous
 
 
 def test_placed_use_keeps_original_and_separates_host_uses():
     text = SHARED.replace("@NEXT", "@device").replace(
         '%3 = "func.call"(%2)', '%3 = "func.call"(%1)').replace(
         '    %3 =', '    %cut = "func.call"(%2) <{callee = @device}> : (tensor<2xf32>) -> tensor<2xf32>\n    %3 =')
-    block = ir.entry_function(ir.parse(sink_allocations(text))).body.block
+    block = ir.entry_function(ir.parse(rewrite(text, sink_allocations))).body.block
     original, first, cut, device, copy, last, _ = block.ops
     assert device.operands[0] is first.operands[1] is original.results[0]
     assert last.operands[1] is copy.results[0]
