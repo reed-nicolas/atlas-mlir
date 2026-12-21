@@ -2,7 +2,7 @@
 
 By default the placed dispatches are cut into images that fit the
 image capacity declared in the Atlas spec, and an image with a PACK keeps its
-inputs below the native compiler's PACK scratch. A caller can pass its own selection.
+BF16 rows below the native compiler's PACK scratch. A caller can pass its own selection.
 Merlin checks either one, and the OOT compiler still refuses an emitted image
 that exceeds instruction memory. Each host span is compiled twice. The RV64
 object from this repository's host profile is the deployed build. Merlin's
@@ -55,10 +55,11 @@ def _fits(program, rows, capacity):
     incoming = _slots((v.type for v in inputs), capacity)
     outgoing = _slots((v.type for v in outputs), capacity)
     frame = (incoming + outgoing) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
-    limit = capacity["input_slots"]
-    if any(row.mapping == "pack_fp8" for row in rows):
-        limit = min(limit, capacity["pack_input_slots"])
-    return (incoming <= limit and outgoing <= capacity["output_slots"]
+    # Tiles load through DMA staging. Only a BF16 row stays in the input window, which the PACK scratch splits.
+    if any(row.mapping == "pack_fp8" for row in rows) and any(
+            len(v.type.get_shape()) == 1 for v in inputs[capacity["pack_input_slots"]:]):
+        return False
+    return (incoming <= capacity["input_slots"] and outgoing <= capacity["output_slots"]
             and frame <= capacity["frame_bytes"])
 
 
