@@ -22,7 +22,7 @@ from xdsl.dialects.arith import MulfOp
 
 from atlas_mlir.export_intake import load_saved_program
 from . import mxu1_capture, vector_capture
-from .export_loader import load_export
+from .export_loader import _fixtures, _json, _member, _tensors, load_export
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
@@ -107,10 +107,51 @@ class FrozenLinear(torch.nn.Module):
         return result if bias is None else result + bias
 
 
+class FrozenConv2d(FrozenLinear):
+    """The exporter already unfolded NCHW to a matrix of windows before PACK."""
+
+    def __init__(self, identity, weight, shifts):
+        channels, depth = weight.shape
+        super().__init__(identity, torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32)), shifts)
+        self.channels = channels
+
+    def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt, batch, height, width):
+        rows, depth = codes.shape
+        if rows % 32 or depth % 32:
+            codes = torch.nn.functional.pad(codes, (0, -depth % 32, 0, -rows % 32))
+        result = super().forward(codes, exp, weight, weight_exp, None, dtype, fmt)
+        if rows % 32:
+            result = result[:rows]
+        if self.channels % 32:
+            result = torch.ops.aten.slice.Tensor(result, 1, 0, self.channels)
+        if bias is not None:
+            result = vector_capture.bias_bf16(result, bias)
+        return result.reshape(batch, height, width, self.channels).permute(0, 3, 1, 2)
+
+
 def _producer(codes, exponent):
     _require(codes.target is exponent.target is operator.getitem and codes.args[1] == 0
              and exponent.args == (codes.args[0], 1), "codes and exponent must share one quantizer")
     return codes.args[0]
+
+
+def _check_window(node, matrix, name, site):
+    shape, window = site["weight_shape"], site["conv"]
+    n, k = site["weight"]["codes_shape"]
+    _require(matrix.target is torch.ops.aten.reshape.default, f"{name}: expected flattened windows")
+    permute = matrix.args[0]
+    _require(permute.target is torch.ops.aten.permute.default and permute.args[1] == [0, 2, 1],
+             f"{name}: expected windows in batch and spatial order")
+    unfold = permute.args[0]
+    geometry = tuple(window[key] for key in ("kernel_size", "dilation", "padding", "stride"))
+    _require(unfold.target is torch.ops.aten.im2col.default and unfold.args[1:] == geometry,
+             f"{name}: inconsistent im2col policy")
+    batch, channels, h, width = unfold.args[0].meta["val"].shape
+    spatial = [(size + 2 * p - d * (length - 1) - 1) // step + 1
+               for size, length, d, p, step in zip((h, width), *geometry, strict=True)]
+    _require(shape == [n, channels, *geometry[0]] and k == math.prod(shape[1:])
+             and node.args[7:] == (batch, *spatial) and matrix.meta["val"].shape == (batch * math.prod(spatial), k),
+             f"{name}: inconsistent convolution geometry")
 
 
 def quantizer(design, source, bundle, bindings):
@@ -132,7 +173,14 @@ def quantizer(design, source, bundle, bindings):
         if node.args[5:] != ("bfloat16", "atlas_e4m3") or node.kwargs:
             return "requires an E4M3 linear with BF16 readout"
 
+    def check_conv(node):
+        if node.args[5:7] != ("bfloat16", "atlas_e4m3") or node.kwargs or len(node.args) != 10:
+            return "requires an E4M3 convolution with BF16 readout"
+        if any(type(d) is not int or d <= 0 for d in node.args[7:]):
+            return "requires static positive convolution dimensions"
+
     def bind(node):
+        conv = node.target is torch.ops.atlas.qconv2d.default
         codes, exp, w, e, bias = node.args[:5]
         pack = _producer(codes, exp)
         _require(pack.target is _pack, "missing admitted static quantizer")
@@ -143,10 +191,12 @@ def quantizer(design, source, bundle, bindings):
         _require({k: v for k, v in site.items() if k != "pack_plan"} ==
                  {k: v for k, v in other.items() if k != "pack_plan"}, f"{name}: inconsistent site policy")
         activation, weight_policy = site["activation"], site["weight"]
+        n, k = weight_policy["codes_shape"]
+        granularity = "per_panel(32,partial_tail)" if conv and n % 32 else "per_panel(32)"
         shift = pack.args[4]
         calibrated = frozen[activation["tensor"]]
-        _require(site["kind"] == "linear" and site["status"] == "quantized"
-                 and weight_policy["granularity"] == "per_panel(32)" and weight_policy["panel_rows"] == 32
+        _require(site["kind"] == ("conv2d" if conv else "linear") and site["status"] == "quantized"
+                 and weight_policy["granularity"] == granularity and weight_policy["panel_rows"] == 32
                  and activation["mode"] == "static" and activation["source"] == "static_calib"
                  and activation["tensor"] == f"{name}.input_scale_exp"
                  and activation["exp"] == shift and activation["e8m0_code"] == shift + 127
@@ -160,25 +210,34 @@ def quantizer(design, source, bundle, bindings):
                      and _bytes(value) == _bytes(frozen[key]), f"{name}: changed frozen operand {key}")
             return value
 
-        n, k = weight_policy["codes_shape"]
-        _require(n > 0 and n % 32 == 0 and codes.meta["val"].shape[1] == k, "expected complete panels")
+        _require(n > 0 and (conv or n % 32 == 0) and codes.meta["val"].shape[1] == k, "expected complete panels")
+        if conv:
+            _require(sum((s.get("weight") or {}).get("codes") == weight_policy["codes"]
+                         for s in policy["sites"].values()) == 1, f"{name}: ambiguous weight policy")
+            _check_window(node, pack.args[0], name, site)
         weight = operand(w, weight_policy["codes"], torch.uint8, (n, k))
-        scales = operand(e, weight_policy["scale_exp"], torch.int32, (n, 1)).reshape(-1, 32)
+        scales = operand(e, weight_policy["scale_exp"], torch.int32, (n, 1)).flatten()
+        if conv:
+            magnitude = weight & 127
+            _require(torch.all((weight == 0) | ((magnitude >= 8) & (magnitude < 127))), "invalid E4M3 weight")
         _require((bias is None) == (site.get("bias") is None), f"{name}: missing bias evidence")
         if bias is not None:
             operand(bias, site["bias"]["tensor"], BF16, (n,))
-        shifts = [shift + x for x in scales[:, 0].tolist()]
+        shifts = [shift + x for x in scales[::32].tolist()]
         code_range = {"min": min(shifts) - shift + 127, "max": max(shifts) - shift + 127}
         low, high = scale["exponent"]
-        _require(torch.all(scales == scales[:, :1]) and torch.all((scales >= low) & (scales <= high))
+        _require(torch.all(scales == scales[::32].repeat_interleave(32)[:n])
+                 and torch.all((scales >= low) & (scales <= high))
                  and weight_policy["e8m0_code_range"] == code_range
                  and all(scale["sum"][0] <= s <= scale["sum"][1] for s in shifts), f"{name}: invalid panel exponent")
         bindings[node.name] = dict(site=name, unit=unit, codes=w.target, exponent=e.target,
                                    bias=bias.target if bias is not None else None, activation=shift, shifts=shifts)
-        return FrozenLinear(mxu1_capture.register_tile(design), weight, shifts)
+        layer = FrozenConv2d if conv else FrozenLinear
+        return layer(mxu1_capture.register_tile(design), weight, shifts)
 
     return AuthoredQuantizer([
         pack_rule(scale),
+        AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),
         AuthoredRule(torch.ops.aten.relu.default, vector_capture.relu_bf16, _check_bf16, "atlas.relu_bf16"),
     ])
@@ -209,7 +268,8 @@ class _Reference(torch.fx.Interpreter):
 def lineage(source, deployed, reports, bindings, identity):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
-    expected = Counter((n.name, str(n.target), "replaced") for n in native)
+    windows = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
+    expected = Counter((n.name, str(n.target), "replaced") for n in native if n.target not in windows)
     _require(Counter((r["site"], r["overload"], r["status"]) for r in reports) == expected,
              "missing, refused or duplicate authored site")
     inputs = dict(zip(source.graph_signature.user_inputs, deployed.graph_signature.user_inputs, strict=True))
@@ -232,18 +292,26 @@ def lineage(source, deployed, reports, bindings, identity):
         return tensors
 
     def unslice(node, size, dim, start):
-        if size == 32:
+        if size <= 32:
             return node
         parent, *window = claim(node, torch.ops.aten.slice.Tensor)
         _require(window == [dim, start, start + 32], "changed activation slice")
         return parent
 
-    def linear(node, binding):
+    def contraction(node, binding):
         codes, exponent, bias = (frozen[n.name] if n is not None else None for n in site.args[2:5])
         _require([codes, exponent, bias] == [binding[k] for k in ("codes", "exponent", "bias")]
                  and binding["unit"] + "_matmul" == identity[1], "changed native operand or unit")
+        weight = source.state_dict[codes]
+        rows, depth = site.args[0].meta["val"].shape
+        channels = weight.shape[0]
+        conv = site.target is torch.ops.atlas.qconv2d.default
+        if conv:
+            node, order = claim(node, torch.ops.aten.permute.default)
+            node, shape = claim(node, torch.ops.aten.reshape.default)
+            _require(order == [0, 3, 1, 2] and shape == [*site.args[7:], channels], "changed output layout")
         if bias:
-            node, arg = claim(node, torch.ops.aten.add.Tensor)
+            node, arg = claim(node, torch.ops.atlas_contract.bias_bf16.default if conv else torch.ops.aten.add.Tensor)
             _require(bound[arg.name] == bias and _bytes(deployed.state_dict[bias]) == _bytes(source.state_dict[bias]),
                      "changed bias operand")
         producer = _producer(*site.args[:2])
@@ -251,12 +319,16 @@ def lineage(source, deployed, reports, bindings, identity):
         shifts = binding["shifts"]
         scales = torch.tensor(shifts, dtype=torch.int32) - activation
         _require(binding["activation"] == activation
-                 and _bytes(scales.repeat_interleave(32)) == _bytes(source.state_dict[exponent]),
+                 and _bytes(scales.repeat_interleave(32)[:channels]) == _bytes(source.state_dict[exponent]),
                  "changed panel exponent")
-        weight = source.state_dict[codes]
-        rows, depth = site.args[0].meta["val"].shape
+        for dim, size in ((1, channels), (0, rows)):
+            if size % 32:
+                node, *window = claim(node, torch.ops.aten.slice.Tensor)
+                _require(window == [dim, 0, size], "changed output crop")
+        if conv:
+            weight = torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32))
         packs = set()
-        for i, row in enumerate(parts(node, rows // 32, 0)):
+        for i, row in enumerate(parts(node, (rows + 31) // 32, 0)):
             for j, output in enumerate(parts(row, len(shifts), 1)):
                 partial, literal = claim(output, torch.ops.aten.mul.Tensor)
                 _require(literal == 2.0 ** shifts[j], "changed restore literal")
@@ -271,7 +343,11 @@ def lineage(source, deployed, reports, bindings, identity):
                              and _bytes(deployed.state_dict[key]) == _bytes(panel), "changed tile codes")
                     packs.add(unslice(unslice(x, depth, 1, k), rows, 0, 32 * i))
         _require(len(packs) == 1, "changed activation panel producer")
-        return producer, packs.pop()
+        pack = packs.pop()
+        if rows % 32 or depth % 32:
+            pack, padding = claim(pack, torch.ops.aten.pad.default)
+            _require(padding == [0, -depth % 32, 0, -rows % 32], "changed activation padding")
+        return producer, pack
 
     def outputs(program):
         return next(n for n in program.graph.nodes if n.op == "output").args[0]
@@ -286,8 +362,12 @@ def lineage(source, deployed, reports, bindings, identity):
             elif site.target is torch.ops.aten.relu.default:
                 node, = claim(node, torch.ops.atlas_contract.relu_bf16.default)
                 site = site.args[0]
+            elif site.target in windows:
+                node, *args = claim(node, site.target)
+                _require(tuple(args) == site.args[1:], "changed window arguments")
+                site = site.args[0]
             else:
-                site, node = linear(node, bindings[site.name])
+                site, node = contraction(node, bindings[site.name])
         if site in seen:
             _require(node is seen[site], "changed shared operand")
         else:
@@ -323,13 +403,20 @@ def _occurrences(deployed, origins, converted, design, recipe):
     """Name each operand by its FX value after checking the actual SSA edge."""
     verified = {op for op, _, _ in source_tiles(converted.module, [design], recipe)}
     nodes = {n.name: n for n in deployed.graph.nodes}
+    # Decomposition renames reshape and pad. Recover their result using the original FX site.
+    values = dict(converted.fx_values)
+    for value in converted.fx_values.values():
+        attrs = getattr(value.owner, "attributes", {})
+        if sites := attrs.get("prov.original_sites"):
+            name, = sites
+            _require(values.setdefault(name.data, value) is value, f"{name.data}: ambiguous MLIR result")
     occurrences = {}
     for site, calls in origins.items():
         for name in calls:
             node = nodes[name]
             if node.target is torch.ops.aten.full.default:  # unused exponent constant
                 continue
-            value = converted.fx_values[name]
+            value = values[name]
             operands = [n.name for n in node.all_input_nodes]
             if node.target is torch.ops.merlin_contract.tile.default:
                 _require(value.owner in verified, "unverified tile")
@@ -337,27 +424,20 @@ def _occurrences(deployed, origins, converted, design, recipe):
             else:
                 _require([s.data for s in value.owner.attributes["prov.original_sites"]] == [name],
                          f"{name}: lost MLIR provenance")
-            _require(tuple(value.owner.operands[:len(operands)]) == tuple(converted.fx_values[n] for n in operands),
+            # Walk the data edge through the reshape and the padded im2col gather.
+            edge = value.owner
+            if node.target in (torch.ops.aten.im2col.default, torch.ops.aten.reshape.default):
+                prepared = converted.fx_operations[edge]
+                while edge.operands and converted.fx_operations.get(edge.operands[0].owner) == prepared:
+                    edge = edge.operands[0].owner
+            _require(tuple(edge.operands[:len(operands)]) == tuple(values[n] for n in operands),
                      f"{name}: changed MLIR operands")
             occurrences[name] = dict(site=site, target=str(node.target), operands=operands)
     _require(not verified, "unclaimed tile")
     return occurrences
 
 
-def capture(oot, design, source, output, *, fixture=0):
-    """Capture one authenticated fixture and record operand identities before placement."""
-    bundle = load_export(source)
-    case = bundle.fixtures[fixture]
-    original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
-    recipe = reference_recipe(design, mxu1_capture.MAPPING)
-    check_recipe(oot, design, recipe)
-    bindings = {}
-    model, reports = rewrite(original, quantizer(design, original, bundle, bindings))
-    _require(bindings and Counter(b["site"] for b in bindings.values()) == Counter(bundle.metadata["quantized_sites"]),
-             "missing or duplicated linear policy site")
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=False)
-    saved = output / "deployed.pt2"
+def _save(model, inputs, saved):
     # The bound panels and restore literals replace both frozen weight operands.
     # Leaving the old get_attrs live exports duplicate, unused inputs to the ABI.
     for node in model.graph.nodes:
@@ -378,12 +458,52 @@ def capture(oot, design, source, output, *, fixture=0):
     program.graph.eliminate_dead_code(keep)
     program.graph_module.recompile()
     torch.export.save(program, saved)
+
+
+def _mxu1_outputs(bundle, case):
+    # FX fixtures use framework accumulation. Authenticate the hardware replay against the same export.
+    root = _member(bundle.root, "hw")
+    manifest = _member(root, "fixtures_hw.json")
+    seal = _json(manifest)
+    path = _member(root, "fixtures_hw_mxu1.safetensors")
+    _require(seal["results"]["mxu1"]["ipt_variant"] == "numba"
+             and sha256_file(path) == seal["files"][path.name]["sha256"]
+             and all(seal["source_files"][key]["sha256"] == bundle.inventory[f"fx/{key}"]["sha256"]
+                     for key in ("model.pt2", "fixtures.safetensors")), "inconsistent MXU1 fixture seal")
+    golden = _fixtures(_tensors(path))[case.index]
+    _require(all((a.shape, a.dtype, a.sha256()) == (b.shape, b.dtype, b.sha256())
+                 for a, b in zip(case.inputs, golden.inputs, strict=True)), "MXU1 fixture inputs differ")
+    _require([(t.shape, t.dtype) for t in case.outputs] == [(t.shape, t.dtype) for t in golden.outputs],
+             "MXU1 fixture output signature differs")
+    return golden.outputs, {
+        f"hw/{manifest.name}": dict(bytes=manifest.stat().st_size, sha256=sha256_file(manifest)),
+        f"hw/{path.name}": seal["files"][path.name],
+    }
+
+
+def capture(oot, design, source, output, *, fixture=0):
+    """Capture one authenticated fixture and record operand identities before placement."""
+    bundle = load_export(source)
+    case = bundle.fixtures[fixture]
+    original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
+    recipe = reference_recipe(design, mxu1_capture.MAPPING)
+    check_recipe(oot, design, recipe)
+    bindings = {}
+    model, reports = rewrite(original, quantizer(design, original, bundle, bindings))
+    _require(bindings and Counter(b["site"] for b in bindings.values()) == Counter(bundle.metadata["quantized_sites"]),
+             "missing or duplicated contraction policy site")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    saved = output / "deployed.pt2"
+    _save(model, inputs, saved)
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, mxu1_capture.register_tile(design))
     with torch.no_grad():
         outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
-    _require(len(outputs) == len(case.outputs) and all(
-        _bytes(value) == expected.read_bytes() for value, expected in zip(outputs, case.outputs, strict=True)
+    conv = any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes)
+    reference, evidence = _mxu1_outputs(bundle, case) if conv else (case.outputs, {})
+    _require(len(outputs) == len(reference) and all(
+        _bytes(value) == expected.read_bytes() for value, expected in zip(outputs, reference, strict=True)
     ), f"fixture {fixture}: authored output differs from sealed reference")
     rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
     converted = convert(deployed, inputs, decompositions=rules)
@@ -402,7 +522,7 @@ def capture(oot, design, source, output, *, fixture=0):
     })
     check_recipe(oot, design, (hooks.recipe_of(root) or {}).get("recipe"))
     write_pretty_json(output / "source.json", {
-        "fixture": fixture, "source_files": bundle.inventory, "deployed_sha256": sha256_file(saved),
+        "fixture": fixture, "source_files": bundle.inventory | evidence, "deployed_sha256": sha256_file(saved),
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
     })
