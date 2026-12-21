@@ -2,7 +2,6 @@
 import os
 from pathlib import Path
 import struct
-from types import SimpleNamespace
 
 import pytest
 from merlin.contracts import isa, load_design
@@ -143,9 +142,7 @@ def test_halt(design):
 
 
 def test_table_round_trip_and_mutation(design, tmp_path):
-    geometry = TABLE["geometry"]
-    ir = SimpleNamespace(LINE_BYTES=geometry["line_bytes"], VMEM_BANK_BYTES=geometry["bank_bytes"])
-    text = render(ir, TABLE, TABLE["digest"], TABLE["revision"])
+    text = render(TABLE, TABLE["digest"], TABLE["revision"])
     assert text == OUTPUT.read_text()
     path = tmp_path / OUTPUT.name
     row = TABLE["kVpuRowMinMaxTiming"][-1]
@@ -171,3 +168,18 @@ def test_redirect_slot_and_branch_target(design):
     code = image(design, ("VREDMAX_ROW_BF16", {"destination": 2}), branch, ("ADDI", {}), MOVE, ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
     failure, = check_floors(design, code)
     assert failure["block_end"] == 3 and failure["floor"] == TABLE["kVpuRowMinMaxTiming"][-1]
+
+
+@pytest.mark.parametrize("producer, reader, gap", [
+    (("VMATMUL_MXU0", {}), ("VMATPOP_BF16_MXU0", {"destination": 2}), MXU[0][0][0]),
+    (("VMATMUL_MXU1", {}), ("VMATPUSH_AFP8_MXU1", {"source": 2}),
+     MXU[1][0][0] + MXU[1][-1][2][1] - 1 - TABLE["kMxuPushResultAge"]),
+    (("VMATMUL_MXU1", {}), ("VMATMUL_MXU1", {"activation": 2, "accumulator": 1}), MXU[1][-1][0][1] + 1),
+])
+def test_strict_penguin_pair(design, producer, reader, gap):
+    from atlas_mlir.exactness.penguin_model import run_program
+
+    run = run_program(pair(design, producer, reader, gap), interlocked=False, max_cycles=4096)
+    assert run.halted and run.halt == "ecall" and run.error is None
+    with pytest.raises(RuntimeError, match="schedule error: #2 "):
+        run_program(pair(design, producer, reader, gap - 1), interlocked=False, max_cycles=4096)

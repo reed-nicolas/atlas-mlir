@@ -98,6 +98,8 @@ if(SKBUILD)
   set(share atlas_mlir/share)
   install(FILES test/examples/virtual_fp8_two_layer_mlp.mlir DESTINATION ${share}/test/examples ${wheel})
   install(FILES merlin-oot.json DESTINATION ${share} ${wheel})
+  install(FILES dialect/transforms/pipeline.json DESTINATION ${share}/dialect/transforms ${wheel})
+  install(FILES lib/AtlasIssueRulesTable.inc DESTINATION ${share}/lib ${wheel})
   install(DIRECTORY global-opt DESTINATION ${share} ${wheel}
     FILES_MATCHING PATTERN "*.json" PATTERN "*.py")
   install(DIRECTORY tools/ DESTINATION ${share}/tools ${wheel}
@@ -127,31 +129,18 @@ add_subdirectory(test)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 # These portable suites require the model even when no RTL tests are enabled.
 # Validate it with the test interpreter, independently of ambient PYTHONPATH.
-set(ATLAS_NPU_MODEL_ROOT "" CACHE PATH
-  "npu-model checkout containing npu_model, required for CTest")
-if("${ATLAS_NPU_MODEL_ROOT}" STREQUAL "" OR
-    NOT EXISTS "${ATLAS_NPU_MODEL_ROOT}/npu_model/__init__.py")
-  message(FATAL_ERROR
-    "CTest requires -DATLAS_NPU_MODEL_ROOT=/path/to/npu-model "
-    "(a checkout containing npu_model).")
-endif()
+set(ATLAS_PENGUIN_ROOT "" CACHE PATH "Clean penguin-perfmodel checkout with release RTL numerics")
 execute_process(
-  COMMAND "${Python3_EXECUTABLE}" -I -c
-    "import sys; sys.path.insert(0, sys.argv[1]); from npu_model.configs import isa_definition; from npu_model.configs.numerics import RtlNumerics; from npu_model.util.converter import input_to_program"
-    "${ATLAS_NPU_MODEL_ROOT}"
+  COMMAND "${Python3_EXECUTABLE}" -I -B -c
+    "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import penguin_model; penguin_model.penguin_identity(Path(sys.argv[2]))"
+    "${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness" "${ATLAS_PENGUIN_ROOT}"
   RESULT_VARIABLE atlas_model_import_result
-  OUTPUT_VARIABLE atlas_model_import_output
   ERROR_VARIABLE atlas_model_import_error
   TIMEOUT 60)
-if(NOT "${atlas_model_import_result}" STREQUAL "0")
-  message(FATAL_ERROR
-    "Cannot import the required npu_model assembler and RTL numerics from "
-    "ATLAS_NPU_MODEL_ROOT=${ATLAS_NPU_MODEL_ROOT} with ${Python3_EXECUTABLE}. "
-    "Install the model dependencies in that interpreter.\n"
-    "${atlas_model_import_output}${atlas_model_import_error}")
+if(NOT "${atlas_model_import_result}" STREQUAL "0" OR "${ATLAS_PENGUIN_ROOT}" STREQUAL "")
+  message(FATAL_ERROR "CTest requires -DATLAS_PENGUIN_ROOT at the pinned revision with RTL numerics.
+${atlas_model_import_error}")
 endif()
-set(atlas_model_python_path
-  "PYTHONPATH=path_list_prepend:${ATLAS_NPU_MODEL_ROOT}")
 # One test per Python test module, run from test/ as discovery would, with the
 # native binding package importable. Modules with test functions or pytest
 # fixtures use pytest; the rest are unittest suites.
@@ -162,8 +151,9 @@ set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/tools
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python/atlas_mlir/exactness
-  "${atlas_model_python_path}"
-  "ATLAS_NPU_MODEL_ROOT=set:${ATLAS_NPU_MODEL_ROOT}")
+  "ATLAS_PENGUIN_ROOT=set:${ATLAS_PENGUIN_ROOT}"
+  "MERLIN_PENGUIN_PERFMODEL=set:${ATLAS_PENGUIN_ROOT}/target/release/npu-model-rs"
+  "ATLAS_MODEL_CHECKER_PYTHON=set:${Python3_EXECUTABLE}")
 foreach(test_file IN LISTS atlas_python_tests)
   get_filename_component(module ${test_file} NAME_WE)
   file(STRINGS ${test_file} unittest_suite REGEX "unittest\\.TestCase")
@@ -183,18 +173,14 @@ foreach(test_file IN LISTS atlas_python_tests)
       "${atlas_python_paths}")
 endforeach()
 
-# The compiler runs on Python 3.12. Only the original model needs Python 3.14.
-set(ATLAS_COMPILER_PYTHON "python3" CACHE FILEPATH "Python with the oot and test extras")
 if(NOT EXISTS "$ENV{MERLIN_ATLAS_FACTS}/facts.json")
   message(FATAL_ERROR "Set MERLIN_ATLAS_FACTS to the Atlas CIRCT extraction directory for CTest")
 endif()
 list(APPEND atlas_python_paths
   "MERLIN_ATLAS_FACTS=set:$ENV{MERLIN_ATLAS_FACTS}"
   "PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/adapter"
-  "NPU_PYTHON=set:${Python3_EXECUTABLE}"
-  "NPU_MODEL_ROOT=set:${ATLAS_NPU_MODEL_ROOT}"
   "ATEN_CPU_CAPABILITY=set:default")
-add_test(NAME atlas-python-imports COMMAND "${ATLAS_COMPILER_PYTHON}"
+add_test(NAME atlas-python-imports COMMAND "${Python3_EXECUTABLE}"
   "${PROJECT_SOURCE_DIR}/test/check_python_imports.py")
 set_tests_properties(atlas-python-imports PROPERTIES ENVIRONMENT_MODIFICATION "${atlas_python_paths}")
 foreach(suite tests tests/oot adapter/tests)
@@ -204,12 +190,8 @@ foreach(suite tests tests/oot adapter/tests)
   endif()
   foreach(module IN LISTS modules)
     get_filename_component(name "${module}" NAME_WE)
-    set(interpreter "${ATLAS_COMPILER_PYTHON}")
-    if(name STREQUAL "test_merlin_oot_model47")
-      set(interpreter "${Python3_EXECUTABLE}")
-    endif()
     add_test(NAME atlas-required-${name}
-      COMMAND "${interpreter}" -m pytest -v -rs -p no:cacheprovider
+      COMMAND "${Python3_EXECUTABLE}" -m pytest -v -rs -p no:cacheprovider
         --basetemp "${CMAKE_BINARY_DIR}/pytest/${name}" "${module}"
       WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     set_tests_properties(atlas-required-${name} PROPERTIES

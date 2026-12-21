@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_compiled_tile import _check_operands, _frame, _mappings, validate_image
-from atlas_mlir.penguin import verify_runner
+from atlas_mlir.exactness.penguin_model import verify_runner
 from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
 from merlin.oot.grading.image_panel import load_panel, result_record
 from merlin.runtime.device_image import DeviceImage

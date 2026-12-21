@@ -97,7 +97,7 @@ def test_capture_provenance_records_the_selected_exporter_pin():
 
 
 def test_penguin_requires_a_matching_build_receipt(tmp_path):
-    from atlas_mlir import penguin
+    from atlas_mlir.exactness import penguin_model as penguin
 
     runner = tmp_path / penguin.RUNNER
     runner.parent.mkdir(parents=True)

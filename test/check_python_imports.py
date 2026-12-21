@@ -6,10 +6,7 @@ this check. Their callers authenticate the selected source files.
 import ast
 import importlib
 import importlib.util
-import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +52,7 @@ def resolve(module, name, root):
 
 def check(root, *, external=EXTERNAL):
     unused = set(external)
-    failures, numerical = [], {}
+    failures = []
     for directory in ("python", "tools", "adapter"):
         for path in sorted((root / directory).rglob("*.py")):
             package = ".".join(path.relative_to(root if directory == "tools" else root / directory).parent.parts)
@@ -73,36 +70,19 @@ def check(root, *, external=EXTERNAL):
                     continue
                 try:
                     module = importlib.util.resolve_name(module, package)
-                    if module.partition(".")[0] in {"npu_model", "functional_runtime"}:
-                        key = "ATLAS_ISSUE_RULES_ROOT" if module == "npu_model.scheduling" else "ATLAS_NPU_MODEL_ROOT"
-                        numerical.setdefault(key, []).append((where, module, name))
-                    else:
-                        resolve(module, name, root)
+                    resolve(module, name, root)
                 except Exception as error:
                     failures.append(f"{where}: {error}")
-    for key, statements in numerical.items():
-        command = [os.environ["NPU_PYTHON"], __file__, "--numerical", os.environ[key]]
-        result = subprocess.run(command, input=json.dumps(statements), text=True, capture_output=True)
-        if result.returncode:
-            failures.append(result.stderr)
     return failures + [f"unused external import {entry}" for entry in sorted(unused)]
 
 
 if __name__ == "__main__":
     sys.path[:0] = [str(ROOT / folder) for folder in
                     ("python", "adapter", "tools", "python/atlas_mlir/exactness", "python/atlas_mlir/chiprunner", ".")]
-    if sys.argv[1:2] == ["--numerical"]:
-        sys.path.insert(0, sys.argv[2])
-        for where, module, name in json.load(sys.stdin):
-            try:
-                resolve(module, name, ROOT)
-            except Exception as error:
-                raise SystemExit(f"{where}: {error}")
-    else:
-        from atlas_mlir.torchao import activate
+    from atlas_mlir.torchao import activate
 
-        activate()
-        errors = check(ROOT)
-        if errors:
-            raise SystemExit("\n".join(errors))
-        print("All Python imports resolved")
+    activate()
+    errors = check(ROOT)
+    if errors:
+        raise SystemExit("\n".join(errors))
+    print("All Python imports resolved")

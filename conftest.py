@@ -16,7 +16,9 @@ class RequiredSuites:
         if report.skipped:
             path = Path(report.nodeid.split("::")[0])
             if (path.parts[:1] == ("tests",) or path.parts[:2] == ("adapter", "tests")
-                    or path.name in {"test_check_python_imports.py", "test_deployment.py"}):
+                    or path.name in {"test_check_python_imports.py", "test_deployment.py",
+                                     "test_penguin_reference.py", "test_penguin_json_adapter.py",
+                                     "test_slot_scheduling.py"}):
                 self.skipped.append(report.nodeid)
 
     pytest_collectreport = pytest_runtest_logreport

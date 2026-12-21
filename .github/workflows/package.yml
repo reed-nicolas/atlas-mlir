@@ -20,22 +20,6 @@ jobs:
         shell: bash -el {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: ucb-ee194-tapeout/npu_model
-          ref: b97b2f5a97e432141c4ef8504bec396651d77a8f
-          path: out/package-model
-      - uses: actions/checkout@v4
-        with:
-          repository: ucb-ee194-tapeout/npu_model
-          ref: 95fefdcfad3d2b55424e867d3d9c9ebe48140a99
-          path: out/issue-model
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - name: Save numerical interpreter
-        shell: bash
-        run: echo "NPU_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -89,7 +73,7 @@ jobs:
           path: out/Baremetal-IDE
       - name: Read the Penguin revision
         id: penguin
-        run: echo "revision=$(PYTHONPATH=python python -c 'from atlas_mlir.penguin import REVISION; print(REVISION)')" >> "$GITHUB_OUTPUT"
+        run: echo "revision=$(PYTHONPATH=python python -c 'from atlas_mlir.exactness.penguin_model import PENGUIN_PIN; print(PENGUIN_PIN)')" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: ucb-ee194-tapeout/penguin-perfmodel
@@ -97,7 +81,7 @@ jobs:
           path: out/package-penguin
       - name: Build and record the RTL numerics runner for this test job
         run: |
-          PYTHONPATH=python python -m atlas_mlir.penguin out/package-penguin
+          PYTHONPATH=python python -m atlas_mlir.exactness.penguin_model out/package-penguin
           echo "MERLIN_PENGUIN_PERFMODEL=$PWD/out/package-penguin/target/release/npu-model-rs" >> "$GITHUB_ENV"
       - name: Fetch the clean Atlas build's CIRCT facts
         env:
@@ -129,8 +113,6 @@ jobs:
           ln -s "$GITHUB_WORKSPACE/out/spike-install/bin/spike" "$prefix/bin/spike"
       - name: Build and test the compiler
         run: |
-          "$NPU_PYTHON" -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
-          "$NPU_PYTHON" -m pip install dist/*.whl "merlin[test] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" tabulate ml_dtypes
           "$COMPILER_PYTHON" -m pip install "torch==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
           "$COMPILER_PYTHON" -m pip install "$(echo dist/*.whl)[oot,test]" tabulate
           "$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import setup; setup()'
@@ -139,14 +121,11 @@ jobs:
           export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
           export SPIKE="$GITHUB_WORKSPACE/out/spike-install/bin/spike"
           export ATLAS_BAREMETAL_IDE="$GITHUB_WORKSPACE/out/Baremetal-IDE"
-          export COMPOSED_MODEL_PYTHON="$NPU_PYTHON"
+          export COMPOSED_MODEL_PYTHON="$COMPILER_PYTHON"
           export MERLIN_EXT_CHIPYARD="$GITHUB_WORKSPACE/out/runtime"
           export MERLIN_ATLAS_FACTS="$GITHUB_WORKSPACE/out/circt/atlas"
-          export ATLAS_ISSUE_RULES_ROOT="$GITHUB_WORKSPACE/out/issue-model"
-          export ATLAS_CHECKER_QUALIFICATION="$RUNNER_TEMP/qualification"
-          "$NPU_PYTHON" python/atlas_mlir/exactness/qualify.py --model-root "$GITHUB_WORKSPACE/out/package-model" --model-pin b97b2f5a97e432141c4ef8504bec396651d77a8f --out "$ATLAS_CHECKER_QUALIFICATION" --cache "$RUNNER_TEMP/model-cache"
           export MERLIN_MLIR_INSTALL="$CONDA_PREFIX" ATLAS_LLVM_BIN="$CONDA_PREFIX/bin"
-          cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DATLAS_COMPILER_PYTHON="$COMPILER_PYTHON" -DPython3_EXECUTABLE="$NPU_PYTHON" -DATLAS_NPU_MODEL_ROOT="$GITHUB_WORKSPACE/out/package-model"
+          cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$COMPILER_PYTHON" -DATLAS_PENGUIN_ROOT="$GITHUB_WORKSPACE/out/package-penguin"
           cmake --build build --parallel 2
           PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
       - uses: actions/upload-artifact@v4
@@ -194,28 +173,3 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/atlas-work"
           mkdir -p "$TMPDIR"
           python -m pytest adapter/tests/test_adapter.py -q --basetemp out/pytest-adapter
-  numerical-evaluator:
-    needs: build
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - uses: actions/download-artifact@v4
-        with:
-          name: atlas-mlir-linux-x86_64
-          path: dist
-      - name: Install pinned CPU numerical model
-        run: |
-          python -m pip install dist/*.whl "xdsl==0.75.0" "merlin[test] @ https://github.com/ucb-bar/merlin/archive/$MERLIN_REVISION.zip" pytest tabulate
-          python -m pip install torch==2.11.0+cpu --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
-      - name: Requalify the CPU model with emitted programs
-        env:
-          ATLAS_RUN_NPU_MODEL: '1'
-        run: |
-          export ATLAS_OOT_BIN_DIR="$(python -c 'from atlas_mlir.toolchain import bin_dir; print(bin_dir())')"
-          export TMPDIR="$RUNNER_TEMP/atlas-work"
-          mkdir -p "$TMPDIR"
-          python -m pytest test/test_model_provenance.py test/test_virtual_evaluator*.py test/test_spill_model_execution.py -q --basetemp "$TMPDIR/pytest-numerical"

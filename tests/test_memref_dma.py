@@ -100,7 +100,7 @@ class AtlasMemRefDMA(unittest.TestCase):
 
     @unittest.skipUnless(PENGUIN, "set MERLIN_PENGUIN_PERFMODEL to the Atlas RTL-numerics executable")
     def test_both_orders_preserve_full_guarded_dram(self):
-        from atlas_mlir.penguin import verify_runner
+        from atlas_mlir.exactness.penguin_model import verify_runner
 
         verify_runner(PENGUIN)
         for name, addend in (("one_outstanding", 0), ("scalar_update", 23)):

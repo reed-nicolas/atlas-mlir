@@ -27,8 +27,9 @@ ATLAS_ECALL = 2
 CHECK_DIRECTORY = "arc"
 _ARC_LOCK = Lock()
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.toolchain import bin_dir
 
-from atlas_mlir.penguin import verify_runner
+from atlas_mlir.exactness.penguin_model import verify_runner
 from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
 
 
@@ -242,7 +243,7 @@ def validate_image(image, signature, design, native_bin=None):
     """Use the native tile geometry for both matrix and vector-only images."""
     from atlas_mlir_native.tile_abi import TileABI
 
-    native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+    native_bin = Path(native_bin) if native_bin else bin_dir(ROOT)
     mappings = _mappings(image.record)
     matrix = tuple(mapping for mapping in mappings if mapping in design.software["mappings"])
     geometry = TileABI.selected(design, native_bin, **({"mapping": matrix[0]} if matrix else {}))

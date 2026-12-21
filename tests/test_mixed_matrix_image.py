@@ -86,7 +86,7 @@ def test_mixed_matrix_capture_runs_with_two_exact_results(tmp_path):
 
 
 def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, replay, offset):
-    from atlas_mlir.penguin import verify_runner
+    from atlas_mlir.exactness.penguin_model import verify_runner
     from merlin.runtime.device_image import emit_image_call, image_binder, link_image_calls, load_image
     from tools.check_penguin_image import check
 
@@ -192,7 +192,7 @@ def check_early_pop(tmp_path, image, design, signature, runner, inputs, expected
     from dataclasses import replace
     import struct
 
-    from atlas_mlir.penguin import verify_runner
+    from atlas_mlir.exactness.penguin_model import verify_runner
     from merlin.contracts import isa
     from tools.check_delay_floors import check_floors
     from tools.check_penguin_image import check

@@ -6,7 +6,6 @@ from collections import Counter
 from dataclasses import asdict, replace
 from io import StringIO
 import json
-import os
 from pathlib import Path
 import struct
 import subprocess
@@ -30,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.soc import SOC
 from atlas_mlir_native.tile_abi import TileABI
 
@@ -329,10 +329,10 @@ def main() -> None:
     parser.add_argument("input", type=Path)
     parser.add_argument("--context", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--native-bin", type=Path, default=os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
+    parser.add_argument("--native-bin", type=Path)
     args = parser.parse_args()
     try:
-        compile_image(args.input, args.context, args.out, args.native_bin)
+        compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"Atlas compile error: {error}")
 
