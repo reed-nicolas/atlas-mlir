@@ -51,6 +51,8 @@ int main(int argc, char **argv) {
         {"word_bytes", wordBytes}, {"vmem_bytes", kAtlasVmemBytes},
         {"imem_bytes", kAtlasIMEMCapacityBytes},
         {"input_window_bytes", placement.inputWindowWords * wordBytes},
+        {"pack_input_window_bytes",
+         (placement.packWord - placement.inputWord) * wordBytes},
         {"output_window_bytes", placement.outputWindowWords * wordBytes}};
     llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(limits)));
     return 0;

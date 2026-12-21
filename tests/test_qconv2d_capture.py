@@ -306,7 +306,7 @@ def test_conv_bias_truncation(conv):
 def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     """Cross a row boundary with a partial K panel and check the device epilogue."""
     from atlas_mlir.deploy import deploy, verify_placed_kit
-    from atlas_mlir.image_graph import plan_images
+    from atlas_mlir.image_graph import image_capacity, plan_images
     from merlin.oot.placement import PlacedProgram
 
     activate()
@@ -352,7 +352,7 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     assert len(abi["outputs"]) == 2
 
     program = PlacedProgram((out / "lowered/forward/interface.mlir").read_text(), design)
-    capacity = design.software["programming"]["image_capacity"]
+    capacity = image_capacity(design)
     frame = 6 * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
     exact = dict(capacity, input_slots=4, output_slots=2, frame_bytes=frame)
     assert list(plan_images(program, exact)) == [tuple(range(8))]

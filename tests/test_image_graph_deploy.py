@@ -94,7 +94,7 @@ def flipped(value):
 
 @pytest.fixture(scope="module")
 def deployed(cumsum, tmp_path_factory):
-    from atlas_mlir.image_graph import link, plan_images
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
     from atlas_mlir_native.export_capture import capture
     from merlin.oot.repository import hooks
 
@@ -119,7 +119,7 @@ def deployed(cumsum, tmp_path_factory):
         assert sha256(expected).hexdigest() == seal["cases"][case.index]["outputs"][key]
         # Before linking, check the host region natively on independently captured boundary values.
         program = PlacedProgram(source.read_text(), design)
-        selection = plan_images(program, design.software["programming"]["image_capacity"])
+        selection = plan_images(program, image_capacity(design))
         _, _, hosts = program.image_graph(selection)
         (symbol, region), = hosts.items()
         compiled = native.compile_program(region, root / "boundary", name=symbol)
@@ -373,10 +373,10 @@ def _chain(row):
 
 
 def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path):
-    from atlas_mlir.image_graph import link, plan_images
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
 
     design, cases = deployed
-    capacity = design.software["programming"]["image_capacity"]
+    capacity = image_capacity(design)
     row = cases[0]
     options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
     host = tmp_path / "host.mlir"
@@ -395,6 +395,8 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     program.image_graph(split)
     with pytest.raises(ValueError, match="placement must split"):
         plan_images(program, dict(capacity, input_slots=0))
+    with pytest.raises(ValueError, match="placement must split"):
+        plan_images(program, dict(capacity, pack_input_slots=0))
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
@@ -420,7 +422,7 @@ def test_native_host_binder_checks_the_recorded_build(deployed):
 
 
 def test_balance_independent_chains_with_a_shared_weight():
-    from atlas_mlir.image_graph import plan_images
+    from atlas_mlir.image_graph import image_capacity, plan_images
     from merlin.compiler.interface.tiles import PINS, tile_program
     from merlin.compiler.placement import outlined
 
@@ -440,14 +442,14 @@ def test_balance_independent_chains_with_a_shared_weight():
     ret.operands = outputs
     entry.update_function_type()
     program = PlacedProgram(ir.print_generic(module), design)
-    capacity = design.software["programming"]["image_capacity"]
+    capacity = image_capacity(design)
     assert list(plan_images(program, dict(capacity, input_slots=5))) == [(0, 1, 2, 3)]
     # Three chains fit, but two equal images avoid a smaller tail.
     assert list(plan_images(program, dict(capacity, input_slots=4))) == [(0, 1), (2, 3)]
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
-    from atlas_mlir.image_graph import link, plan_images
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
     from merlin.compiler.placement import outlined
 
     design, cases = deployed
@@ -471,7 +473,7 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
     entry.update_function_type()
     source = tmp_path / "chains.mlir"
     source.write_text(ir.print_generic(module))
-    capacity = dict(design.software["programming"]["image_capacity"], input_slots=15)
+    capacity = dict(image_capacity(design), input_slots=15)
     selection = plan_images(PlacedProgram(source.read_text(), design), capacity)
     assert list(map(len, selection)) == [13 * len(chain), 8 * len(chain)]
     link(source, tmp_path, design=design, design_path=SPEC, selection=selection,

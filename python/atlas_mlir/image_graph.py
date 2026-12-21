@@ -1,15 +1,18 @@
 """Link Atlas group images with compiled host regions, as Merlin tutorial 08 does.
 
 By default the placed dispatches are cut into images that fit the
-image capacity declared in the Atlas spec. A caller can pass its own selection.
+image capacity declared in the Atlas spec, and an image with a PACK keeps its
+inputs below the native compiler's PACK scratch. A caller can pass its own selection.
 Merlin checks either one, and the OOT compiler still refuses an emitted image
 that exceeds instruction memory. Each host span is compiled twice. The RV64
 object from this repository's host profile is the deployed build. Merlin's
 native loader builds the verification library.
 """
 
+import json
 import math
 from pathlib import Path
+import subprocess
 
 import numpy as np
 from merlin.common.digest import sha256_file, write_pretty_json
@@ -25,13 +28,20 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 
 from atlas_mlir_native.authored_host import compile_static_host
-from .toolchain import data_root
+from .toolchain import bin_dir, data_root
 
 ROOT = data_root()
 
 
 class CapacityError(ValueError):
     """One placed dispatch needs more than an Atlas image holds."""
+
+
+def image_capacity(design):
+    """The design's image capacity, and the input slots below the native compiler's PACK scratch."""
+    capacity = design.software["programming"]["image_capacity"]
+    abi = json.loads(subprocess.check_output([bin_dir() / "atlas-emit", "--tile-abi"], text=True))
+    return {**capacity, "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"]}
 
 
 def _slots(types, capacity):
@@ -45,7 +55,10 @@ def _fits(program, rows, capacity):
     incoming = _slots((v.type for v in inputs), capacity)
     outgoing = _slots((v.type for v in outputs), capacity)
     frame = (incoming + outgoing) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
-    return (incoming <= capacity["input_slots"] and outgoing <= capacity["output_slots"]
+    limit = capacity["input_slots"]
+    if any(row.mapping == "pack_fp8" for row in rows):
+        limit = min(limit, capacity["pack_input_slots"])
+    return (incoming <= limit and outgoing <= capacity["output_slots"]
             and frame <= capacity["frame_bytes"])
 
 
@@ -156,7 +169,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     text, out = sink_allocations(Path(source).read_text()), Path(out).resolve()
     text = localize_splats(text)
     program = PlacedProgram(text, design)
-    capacity = design.software["programming"]["image_capacity"]
+    capacity = image_capacity(design)
     if selection is None:
         selection = plan_images(program, capacity)
     if not selection:
