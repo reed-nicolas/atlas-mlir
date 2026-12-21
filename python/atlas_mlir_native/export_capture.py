@@ -1,0 +1,409 @@
+"""Bind a frozen atlas-torchao export to authored tiles and unary operations."""
+
+from collections import Counter
+from dataclasses import replace
+import math
+import operator
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file
+
+from m2m.api import convert
+from m2m.bundle import write_manifest, write_program
+from m2m.contract_tile import tile
+from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
+from m2m.quantize.authored import AuthoredQuantizer, AuthoredRule, rewrite
+from merlin.common.digest import sha256_file, write_pretty_json
+from merlin.compiler.interface.tiles import reference_recipe, source_tiles
+from merlin.oot.repository import hooks
+from merlin.oot.repository.quantization import schemes_for
+from xdsl.dialects.arith import MulfOp
+
+from atlas_mlir.export_intake import load_saved_program
+from . import mxu1_capture, vector_capture
+from .export_loader import load_export
+
+FP8 = torch.float8_e4m3fn
+BF16 = torch.bfloat16
+_READOUT = "Atlas MXU1 readout requires finite normal BF16 or zero"
+_RESTORE = "Atlas MXU1 restoration requires finite normal BF16 or zero"
+
+
+def _require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def _bytes(value):
+    return value.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+
+def resolve_unit(policy, name):
+    """Only an explicit site restriction can narrow the export's placement permissions."""
+    _require(policy and name in policy.get("sites", {}) and isinstance(policy.get("accumulate"), dict),
+             f"{name}: missing policy")
+    allowed = policy["accumulate"].get("allowed_mxu", ["mxu1"])
+    units = set(policy["sites"][name].get("allowed_mxu", allowed))
+    _require(units <= set(allowed) and "mxu1" in units, f"{name}: no authorized MXU1 binding")
+    return "mxu1"
+
+
+def _check_bf16(node, *, whole=True):
+    value = node.args[0].meta["val"]
+    if (value.dtype != BF16 or value.device.type != "cpu" or value.ndim != 2
+            or any(n <= 0 or (whole and n % 32) for n in value.shape)):
+        return "requires a CPU BF16 matrix of the supported shape"
+
+
+def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32):
+    return vector_capture.pack_fp8(x, static_exp + 127), torch.full((), static_exp, dtype=torch.int32)
+
+
+def pack_rule(scale):
+    """Share the static pack across linear and unfolded convolution consumers."""
+    def check(node):
+        if (node.args[1] != "static" or type(node.args[4]) is not int
+                or not scale["exponent"][0] <= node.args[4] <= scale["exponent"][1]
+                or node.args[5] not in ("uint8", "float8_e4m3fn")):
+            return "requires a static E8M0 exponent and E4M3 codes"
+        return _check_bf16(node, whole=False)
+
+    return AuthoredRule(torch.ops.atlas.quantize_act.default, _pack, check, "atlas.pack_fp8", (FP8, torch.int32))
+
+
+def _join(parts, dim):
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim)
+
+
+class FrozenLinear(torch.nn.Module):
+    def __init__(self, identity, weight, shifts):
+        super().__init__()
+        self.identity, self.shifts = identity, shifts
+        self.depth = weight.shape[1]
+        for n in range(0, weight.shape[0], 32):
+            for k in range(0, self.depth, 32):
+                self.register_buffer(f"w_{n}_{k}", weight[n:n + 32, k:k + 32].contiguous().view(FP8))
+
+    def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt):
+        rows = []
+        for m in range(0, codes.shape[0], 32):
+            row = codes if codes.shape[0] == 32 else codes[m:m + 32]
+            panels = {k: row if self.depth == 32 else torch.ops.aten.slice.Tensor(row, 1, k, k + 32)
+                      for k in range(0, self.depth, 32)}
+            columns = []
+            for j, shift in enumerate(self.shifts):
+                partial = None
+                for k, panel in panels.items():
+                    partial = tile(panel, getattr(self, f"w_{32 * j}_{k}"), *self.identity, partial)
+                raw_normal = torch.isfinite(partial) & (partial.abs() >= torch.finfo(BF16).smallest_normal)
+                torch._assert_async(torch.where(partial == 0, True, raw_normal).all(), _READOUT)
+                restored = partial * (2.0 ** shift)
+                normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(BF16).smallest_normal)
+                torch._assert_async(torch.where(partial == 0, restored == 0, normal).all(), _RESTORE)
+                columns.append(restored)
+            rows.append(_join(columns, 1))
+        result = _join(rows, 0)
+        return result if bias is None else result + bias
+
+
+def _producer(codes, exponent):
+    _require(codes.target is exponent.target is operator.getitem and codes.args[1] == 0
+             and exponent.args == (codes.args[0], 1), "codes and exponent must share one quantizer")
+    return codes.args[0]
+
+
+def quantizer(design, source, bundle, bindings):
+    scale = design.reduction_policy(mxu1_capture.MAPPING)["scale"]
+    policy, fx = (bundle.metadata[k] for k in ("policy", "fx_policy"))
+    prefix = source._atlas_export_prefix
+    frozen = load_file(bundle.export_dir / "model.safetensors")
+    operand_policy = policy["operand"]
+    _require(all(policy.get(k) and policy[k] == fx.get(k) for k in ("operand", "scale", "accumulate"))
+             and operand_policy["dtype"] == "f8E4M3" and operand_policy["finite_max"] == 448
+             and operand_policy["rounding"] == "rne" and operand_policy["subnormal_flush"]
+             and operand_policy["saturate"] and not operand_policy["signed_zero"]
+             and policy["scale"]["encoding"] == "e8m0_exponent_int32"
+             and policy["accumulate"]["readout"] == "bf16", "inconsistent numerical policy")
+
+    def check(node):
+        if any(size % 32 for size in node.args[0].meta["val"].shape):
+            return "requires complete activation panels"
+        if node.args[5:] != ("bfloat16", "atlas_e4m3") or node.kwargs:
+            return "requires an E4M3 linear with BF16 readout"
+
+    def bind(node):
+        codes, exp, w, e, bias = node.args[:5]
+        pack = _producer(codes, exp)
+        _require(pack.target is _pack, "missing admitted static quantizer")
+        name = w.target.removeprefix(prefix).rsplit(".", 1)[0]
+        unit = resolve_unit(policy, name)
+        site, other = policy["sites"][name], fx["sites"].get(name, {})
+        # The exporter enriches the advisory pack plan after inspecting the FX producers.
+        _require({k: v for k, v in site.items() if k != "pack_plan"} ==
+                 {k: v for k, v in other.items() if k != "pack_plan"}, f"{name}: inconsistent site policy")
+        activation, weight_policy = site["activation"], site["weight"]
+        shift = pack.args[4]
+        calibrated = frozen[activation["tensor"]]
+        _require(site["kind"] == "linear" and site["status"] == "quantized"
+                 and weight_policy["granularity"] == "per_panel(32)" and weight_policy["panel_rows"] == 32
+                 and activation["mode"] == "static" and activation["source"] == "static_calib"
+                 and activation["tensor"] == f"{name}.input_scale_exp"
+                 and activation["exp"] == shift and activation["e8m0_code"] == shift + 127
+                 and calibrated.dtype == torch.int32 and calibrated.shape == () and calibrated.item() == shift,
+                 f"{name}: inconsistent frozen recipe")
+
+        def operand(arg, key, dtype, shape):
+            _require(arg.op == "get_attr" and arg.target == prefix + key, f"{name}: wrong operand {key}")
+            value = source.state_dict[arg.target]
+            _require(value.dtype == frozen[key].dtype == dtype and value.shape == frozen[key].shape == shape
+                     and _bytes(value) == _bytes(frozen[key]), f"{name}: changed frozen operand {key}")
+            return value
+
+        n, k = weight_policy["codes_shape"]
+        _require(n > 0 and n % 32 == 0 and codes.meta["val"].shape[1] == k, "expected complete panels")
+        weight = operand(w, weight_policy["codes"], torch.uint8, (n, k))
+        scales = operand(e, weight_policy["scale_exp"], torch.int32, (n, 1)).reshape(-1, 32)
+        _require((bias is None) == (site.get("bias") is None), f"{name}: missing bias evidence")
+        if bias is not None:
+            operand(bias, site["bias"]["tensor"], BF16, (n,))
+        shifts = [shift + x for x in scales[:, 0].tolist()]
+        code_range = {"min": min(shifts) - shift + 127, "max": max(shifts) - shift + 127}
+        low, high = scale["exponent"]
+        _require(torch.all(scales == scales[:, :1]) and torch.all((scales >= low) & (scales <= high))
+                 and weight_policy["e8m0_code_range"] == code_range
+                 and all(scale["sum"][0] <= s <= scale["sum"][1] for s in shifts), f"{name}: invalid panel exponent")
+        bindings[node.name] = dict(site=name, unit=unit, codes=w.target, exponent=e.target,
+                                   bias=bias.target if bias is not None else None, activation=shift, shifts=shifts)
+        return FrozenLinear(mxu1_capture.register_tile(design), weight, shifts)
+
+    return AuthoredQuantizer([
+        pack_rule(scale),
+        AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),
+        AuthoredRule(torch.ops.aten.relu.default, vector_capture.relu_bf16, _check_bf16, "atlas.relu_bf16"),
+    ])
+
+
+def _multiply(operands, meta, name):
+    # Stock scalar mul widens to f32. Only a verified tile restore has an exact BF16 literal.
+    args = meta["_fx_args"]
+    if len(operands) != 1 or getattr(args[0], "target", None) != torch.ops.merlin_contract.tile.default:
+        return decompose_mul_tensor(operands, meta, name)
+    x, = operands
+    setup, scale = _splat_scalar(args[1], x.type)
+    ops, result = _elementwise([x, scale], x.type, _bin_build(MulfOp))
+    return DecompResult(ops=setup + ops, result=result, pattern_hint="mul")
+
+
+class _Reference(torch.fx.Interpreter):
+    def call_function(self, target, args, kwargs):
+        if target == torch.ops.atlas_contract.pack_fp8.default:
+            _require(torch.isfinite(args[0]).all(), "pack requires finite BF16 source operands")
+        result = super().call_function(target, args, kwargs)
+        if target == torch.ops.aten.mul.Tensor:
+            expected = mxu1_capture._restore(args[0], int(math.log2(args[1])))
+            _require(_bytes(result) == expected.tobytes(), "restore differs from the checked BF16 readout")
+        return result
+
+
+def lineage(source, deployed, reports, bindings, identity):
+    """Walk both graphs from the actual return operands to the user inputs, then check labels."""
+    native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
+    expected = Counter((n.name, str(n.target), "replaced") for n in native)
+    _require(Counter((r["site"], r["overload"], r["status"]) for r in reports) == expected,
+             "missing, refused or duplicate authored site")
+    inputs = dict(zip(source.graph_signature.user_inputs, deployed.graph_signature.user_inputs, strict=True))
+    frozen = {i.arg.name: i.target for i in source.graph_signature.input_specs}
+    bound = {i.arg.name: i.target for i in deployed.graph_signature.input_specs}
+    owners, seen = {}, {}
+
+    # The current native site owns every step consumed along its reloaded operand path.
+    def claim(node, target):
+        _require(node.target == target and not node.kwargs and owners.get(node, site) is site,
+                 f"{site.name}: changed operand edge for {target}")
+        owners[node] = site
+        return node.args
+
+    def parts(node, count, dim):
+        if count == 1:
+            return [node]
+        tensors, *axis = claim(node, torch.ops.aten.cat.default)
+        _require(len(tensors) == count and (axis or [0]) == [dim], "changed panel assembly")
+        return tensors
+
+    def unslice(node, size, dim, start):
+        if size == 32:
+            return node
+        parent, *window = claim(node, torch.ops.aten.slice.Tensor)
+        _require(window == [dim, start, start + 32], "changed activation slice")
+        return parent
+
+    def linear(node, binding):
+        codes, exponent, bias = (frozen[n.name] if n is not None else None for n in site.args[2:5])
+        _require([codes, exponent, bias] == [binding[k] for k in ("codes", "exponent", "bias")]
+                 and binding["unit"] + "_matmul" == identity[1], "changed native operand or unit")
+        if bias:
+            node, arg = claim(node, torch.ops.aten.add.Tensor)
+            _require(bound[arg.name] == bias and _bytes(deployed.state_dict[bias]) == _bytes(source.state_dict[bias]),
+                     "changed bias operand")
+        producer = _producer(*site.args[:2])
+        activation = producer.args[4]
+        shifts = binding["shifts"]
+        scales = torch.tensor(shifts, dtype=torch.int32) - activation
+        _require(binding["activation"] == activation
+                 and _bytes(scales.repeat_interleave(32)) == _bytes(source.state_dict[exponent]),
+                 "changed panel exponent")
+        weight = source.state_dict[codes]
+        rows, depth = site.args[0].meta["val"].shape
+        packs = set()
+        for i, row in enumerate(parts(node, rows // 32, 0)):
+            for j, output in enumerate(parts(row, len(shifts), 1)):
+                partial, literal = claim(output, torch.ops.aten.mul.Tensor)
+                _require(literal == 2.0 ** shifts[j], "changed restore literal")
+                for k in reversed(range(0, depth, 32)):
+                    x, w, *pins = claim(partial, torch.ops.merlin_contract.tile.default)
+                    _require(tuple(pins[:4]) == identity and len(pins) == 4 + (k != 0), "changed tile or seed")
+                    if k:
+                        partial = pins[4]
+                    panel = weight[32 * j:32 * j + 32, k:k + 32]
+                    key = bound[w.name]
+                    _require(key == f"_m2m_authored_{site.name}.w_{32 * j}_{k}"
+                             and _bytes(deployed.state_dict[key]) == _bytes(panel), "changed tile codes")
+                    packs.add(unslice(unslice(x, depth, 1, k), rows, 0, 32 * i))
+        _require(len(packs) == 1, "changed activation panel producer")
+        return producer, packs.pop()
+
+    def outputs(program):
+        return next(n for n in program.graph.nodes if n.op == "output").args[0]
+
+    for site, node in zip(outputs(source), outputs(deployed), strict=True):
+        while site.name not in inputs and site not in seen:
+            seen[site] = node
+            if site.target is torch.ops.atlas.quantize_act.default:
+                node, code = claim(node, torch.ops.atlas_contract.pack_fp8.default)
+                _require(code == site.args[4] + 127, "changed pack exponent")
+                site = site.args[0]
+            elif site.target is torch.ops.aten.relu.default:
+                node, = claim(node, torch.ops.atlas_contract.relu_bf16.default)
+                site = site.args[0]
+            else:
+                site, node = linear(node, bindings[site.name])
+        if site in seen:
+            _require(node is seen[site], "changed shared operand")
+        else:
+            _require(node.name == inputs[site.name], "changed input edge")
+    _require(set(seen) == set(native), "missing site on output edge")
+
+    # The unused second result has no live edges. Require one exact int32 constant per pack.
+    constants = {n.name: n for n in native if n.target is torch.ops.atlas.quantize_act.default}
+    receipt = {n.name: [] for n in native}
+    for node in deployed.graph.nodes:
+        if node.op != "call_function":
+            continue
+        label = (node.meta.get("custom") or {}).get("m2m_lineage", [])
+        owner = owners.get(node)
+        if node.target is torch.ops.aten.full.default and len(label) == 1:
+            owner = constants.pop(label[0], None)
+            _require(owner and not node.users and node.args == ([], owner.args[4])
+                     and node.kwargs.get("dtype") == torch.int32, "changed exponent constant")
+        _require(owner and label == [owner.name], f"{node.name}: missing or inconsistent lineage")
+        receipt[owner.name].append(node.name)
+    _require(not constants, "missing exponent constant")
+    return receipt
+
+
+def check_recipe(oot, design, recipe):
+    _require(recipe is not None, "missing tile recipe")
+    if problems := hooks.admit_recipe(schemes_for(oot, design), recipe):
+        raise ValueError("; ".join(problems))
+    _require(recipe == reference_recipe(design, mxu1_capture.MAPPING), "stale tile recipe")
+
+
+def _occurrences(deployed, origins, converted, design, recipe):
+    """Name each operand by its FX value after checking the actual SSA edge."""
+    verified = {op for op, _, _ in source_tiles(converted.module, [design], recipe)}
+    nodes = {n.name: n for n in deployed.graph.nodes}
+    occurrences = {}
+    for site, calls in origins.items():
+        for name in calls:
+            node = nodes[name]
+            if node.target is torch.ops.aten.full.default:  # unused exponent constant
+                continue
+            value = converted.fx_values[name]
+            operands = [n.name for n in node.all_input_nodes]
+            if node.target is torch.ops.merlin_contract.tile.default:
+                _require(value.owner in verified, "unverified tile")
+                verified.remove(value.owner)
+            else:
+                _require([s.data for s in value.owner.attributes["prov.original_sites"]] == [name],
+                         f"{name}: lost MLIR provenance")
+            _require(tuple(value.owner.operands[:len(operands)]) == tuple(converted.fx_values[n] for n in operands),
+                     f"{name}: changed MLIR operands")
+            occurrences[name] = dict(site=site, target=str(node.target), operands=operands)
+    _require(not verified, "unclaimed tile")
+    return occurrences
+
+
+def capture(oot, design, source, output, *, fixture=0):
+    """Capture one authenticated fixture and record operand identities before placement."""
+    bundle = load_export(source)
+    case = bundle.fixtures[fixture]
+    original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
+    recipe = reference_recipe(design, mxu1_capture.MAPPING)
+    check_recipe(oot, design, recipe)
+    bindings = {}
+    model, reports = rewrite(original, quantizer(design, original, bundle, bindings))
+    _require(bindings and Counter(b["site"] for b in bindings.values()) == Counter(bundle.metadata["quantized_sites"]),
+             "missing or duplicated linear policy site")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    saved = output / "deployed.pt2"
+    # The bound panels and restore literals replace both frozen weight operands.
+    # Leaving the old get_attrs live exports duplicate, unused inputs to the ABI.
+    for node in model.graph.nodes:
+        if node.op == "call_module" and isinstance(model.get_submodule(node.target), FrozenLinear):
+            node.update_arg(2, None)
+            node.update_arg(3, None)
+    model.graph.eliminate_dead_code()
+    program = torch.export.export(torch.fx.GraphModule(model, model.graph), inputs)
+    # Discharge the fixture's readout guards before placement. Keep the unused pack exponents for lineage.
+    with torch.no_grad():
+        program.module()(*inputs)
+
+    def keep(node):
+        if node.target is torch.ops.aten._assert_async.msg and node.args[1] in (_READOUT, _RESTORE):
+            return False
+        return node.is_impure() or node.target is torch.ops.aten.full.default
+
+    program.graph.eliminate_dead_code(keep)
+    program.graph_module.recompile()
+    torch.export.save(program, saved)
+    deployed = torch.export.load(saved)
+    origins = lineage(original, deployed, reports, bindings, mxu1_capture.register_tile(design))
+    with torch.no_grad():
+        outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
+    _require(len(outputs) == len(case.outputs) and all(
+        _bytes(value) == expected.read_bytes() for value, expected in zip(outputs, case.outputs, strict=True)
+    ), f"fixture {fixture}: authored output differs from sealed reference")
+    rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
+    converted = convert(deployed, inputs, decompositions=rules)
+    converted.module.verify()
+    _require(not converted.opaque_calls, "opaque call in authored export")
+    occurrences = _occurrences(deployed, origins, converted, design, recipe)
+    root = output / "bundle"
+    entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
+                          outputs=outputs)
+    path = root / "recipe.json"
+    write_pretty_json(path, recipe)
+    manifest = write_manifest(root, {
+        "format": "as_authored", "workload": {"name": "frozen"},
+        "programs": [{"name": "forward", "dir": "forward", "census": {"integer_contractions": 0}, **entry}],
+        "quantization": {"recipe": {"path": path.name, "schema": recipe["schema"], "sha256": sha256_file(path)}},
+    })
+    check_recipe(oot, design, (hooks.recipe_of(root) or {}).get("recipe"))
+    write_pretty_json(output / "source.json", {
+        "fixture": fixture, "source_files": bundle.inventory, "deployed_sha256": sha256_file(saved),
+        "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
+        "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
+    })
+    return root
