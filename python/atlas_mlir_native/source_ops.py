@@ -1,9 +1,9 @@
 """Atlas source semantics as typed operations, never executed by the importer.
 
-Codes use signless i8 MLIR storage with code_dtype=uint8. Exponents use i32
-storage with exponent_dtype=int32; they are data, not integer scale attributes.
+Codes use signless i8 storage or the authored E4M3FN view of those bytes.
+Exponents are signed i32 tensor results.
 """
-from xdsl.dialects.builtin import (BFloat16Type, Float16Type, Float32Type, Float64Type,
+from xdsl.dialects.builtin import (BFloat16Type, Float8E4M3FNType, Float16Type, Float32Type, Float64Type,
                                    FloatAttr, IntegerType, StringAttr, TensorType, bf16, f32, i64)
 from xdsl.ir import Dialect
 from xdsl.irdl import (IRDLOperation, attr_def, irdl_op_definition, operand_def, opt_attr_def,
@@ -20,8 +20,8 @@ def _tensor(value, bits, label):
     return typ
 
 
-def _metadata(op):
-    for key, expected in (("code_dtype", "uint8"), ("exponent_dtype", "int32"),
+def _metadata(op, code_dtype="uint8"):
+    for key, expected in (("code_dtype", code_dtype), ("exponent_dtype", "int32"),
                           ("weight_format", "atlas_e4m3")):
         if op.attributes.get(key) != StringAttr(expected):
             raise VerifyException(f"{op.name}: {key} must be {expected}")
@@ -36,8 +36,12 @@ class QuantizeActOp(IRDLOperation):
     traits = traits_def(Pure())
 
     def verify_(self):
-        _metadata(self)
-        codes = _tensor(self.codes, 8, "codes")
+        codes = self.codes.type
+        if isinstance(codes.element_type, Float8E4M3FNType):
+            _metadata(self, "float8_e4m3fn")
+        else:
+            _metadata(self)
+            _tensor(self.codes, 8, "codes")
         _tensor(self.exponent, 32, "exponent")
         if codes.get_shape() != self.input.type.get_shape():
             raise VerifyException("quantize_act codes must preserve input shape")
@@ -51,7 +55,7 @@ def _verify_contraction(op):
     _tensor(op.rhs_exp, 32, "rhs_exp")
     if not lhs.get_shape() or not rhs.get_shape() or lhs.get_shape()[-1] != rhs.get_shape()[-1]:
         raise VerifyException("Atlas contraction reduction dimensions must match")
-    if not isinstance(op.result.type.element_type, (BFloat16Type, Float16Type, Float32Type, Float64Type)):
+    if not isinstance(op.result.type.element_type, (BFloat16Type, Float8E4M3FNType, Float16Type, Float32Type, Float64Type)):
         raise VerifyException("Atlas contraction result must be floating point")
 
 

@@ -95,6 +95,9 @@ def output_ports(value, authored):
 
 
 def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32):
+    if mode == "dynamic":
+        return torch.ops.atlas.quantize_act.default(x, mode, reduce, rule, None, "float8_e4m3fn")
+
     def pack(matrix):
         # quantize_act rounds to BF16 before E4M3 encoding, including FP32 layers.
         if matrix.dtype == torch.float32:
@@ -121,8 +124,18 @@ def _panel_relu(x):
 
 
 def pack_rule(scale):
-    """Share the static pack across linear and unfolded convolution consumers."""
+    """Keep live per-head reductions intact, and panelize only fixed scales."""
     def check(node):
+        if node.args[1] == "dynamic":
+            if (node.args[2:5] != ("head", "ref", None) or node.args[5] not in ("uint8", "float8_e4m3fn")
+                    or node.kwargs):
+                return "requires reference per-head dynamic E4M3 quantization"
+            if reason := _check_bf16(node):
+                return reason
+            shape = node.args[0].meta["val"].shape
+            if math.prod(shape[-2:]) % 32 or math.prod(shape[:-2]) > 256:
+                return "requires aligned head reductions and at most 256 exponents"
+            return None
         if (node.args[1] != "static" or type(node.args[4]) is not int
                 or not scale["exponent"][0] <= node.args[4] <= scale["exponent"][1]
                 or node.args[5] not in ("uint8", "float8_e4m3fn")):
@@ -299,7 +312,7 @@ def _panel_paths(model):
     if len(inputs) == 1:
         arg, = inputs
         paths = [path(n) for n in arg.users if n.target != "_guards_fn"]
-        if paths and all(_rule(end) == "atlas.pack_fp8" for end, _ in paths):
+        if paths and all(_rule(end) == "atlas.pack_fp8" and end.args[1] == "static" for end, _ in paths):
             tiled.add(arg)
             for _, chain in paths:
                 tiled.update(chain)
@@ -360,7 +373,8 @@ def _host_panels(model, tiled):
             continue
         site = node.meta["m2m_authored_annotation"]["site"]
         user = next(iter(node.users)) if len(node.users) == 1 else None
-        keep = user is not None and _rule(user) in (*ACTIVATIONS.values(), "atlas.pack_fp8")
+        keep = user is not None and (_rule(user) in ACTIVATIONS.values()
+                                     or _rule(user) == "atlas.pack_fp8" and user.args[1] == "static")
         if node.args[0] not in kept:
             split.add(site)
         if keep:
@@ -412,7 +426,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
         conv = node.target is torch.ops.atlas.qconv2d.default
         codes, exp, w, e, bias = node.args[:5]
         pack = _producer(codes, exp)
-        _require(pack.target is _pack, "missing admitted static quantizer")
+        _require(pack.target is _pack and pack.args[1] == "static", "missing admitted static quantizer")
         name = w.target.removeprefix(prefix).rsplit(".", 1)[0]
         unit = resolve_unit(policy, name, (selected or {}).get(name))
         site, other = policy["sites"][name], fx["sites"].get(name, {})
@@ -679,6 +693,19 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             key = frozen[site.name]
             _require(bound.get(node.name) == key and _bytes(deployed.state_dict.get(key, deployed.constants.get(key)))
                      == _bytes(source.state_dict.get(key, source.constants.get(key))), "changed frozen operand")
+        elif site.target is operator.getitem and site.args[0].target is torch.ops.atlas.quantize_act.default:
+            producer, index = site.args
+            _require(producer.args[1] == "dynamic" and index in (0, 1), "unexpected quantizer projection")
+            site = producer
+            source_pack, result = claim(node, operator.getitem)
+            _require(result == index, "changed live pack result")
+            pending.append((producer, source_pack))
+        elif site.target is torch.ops.atlas.quantize_act.default and site.args[1] == "dynamic":
+            value, *args = claim(node, site.target)
+            _require(args == ["dynamic", "head", "ref", None, "float8_e4m3fn"], "changed live pack policy")
+            _require({u.args[1] for u in node.users if u.target is operator.getitem} == {0, 1},
+                     "missing live pack result")
+            pending.append((site.args[0], value))
         elif site.target is torch.ops.atlas.quantize_act.default:
             if not isinstance(node, tuple) and site.args[0].meta["val"].ndim != 2:
                 node, shape = claim(node, torch.ops.aten.reshape.default)
@@ -736,8 +763,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.extend((a, b) for a, b in pairs if isinstance(a, torch.fx.Node))
     _require(set(seen) >= set(native), "missing site on output edge")
 
-    # The unused second result has no live edges. Require one exact int32 constant per pack.
-    constants = {n.name: n for n in native if n.target is torch.ops.atlas.quantize_act.default}
+    # Only fixed scales leave an unused int32 constant.
+    constants = {n.name: n for n in native if n.target is torch.ops.atlas.quantize_act.default and n.args[1] == "static"}
     receipt = {n.name: [] for n in native}
     for node in deployed.graph.nodes:
         if node.op != "call_function":
@@ -783,6 +810,11 @@ def _occurrences(deployed, origins, converted, design, recipe):
     prepared = {s["site"]: set(s["decomposed_nodes"]) - arguments for s in converted.original_aten_sites}
 
     def resolve(name):
+        if nodes[name].target is torch.ops.atlas.quantize_act.default:
+            packs = [op for op in converted.module.walk() if op.name == "atlas.quantize_act"
+                     and [s.data for s in op.attributes.get("prov.original_sites", ())] == [name]]
+            _require(len(packs) == 1, f"{name}: missing or ambiguous MLIR pack")
+            return packs[0].results[0]
         if nodes[name].target in (torch.ops.aten.reshape.default, torch.ops.aten.flatten.using_ints,
                                   torch.ops.aten.pad.default):
             # A reshape, flatten, or pad may prepare multiple nodes. Only its result carries the original site.
@@ -798,6 +830,13 @@ def _occurrences(deployed, origins, converted, design, recipe):
         for name in calls:
             node = nodes[name]
             if node.target is torch.ops.aten.full.default:  # unused exponent constant
+                continue
+            if node.target is operator.getitem:
+                producer, index = node.args
+                result = resolve(name)
+                _require(producer.target is torch.ops.atlas.quantize_act.default
+                         and result is resolve(producer.name).owner.results[index], "changed MLIR pack result")
+                occurrences[name] = dict(site=site, target=str(node.target), operands=[producer.name], index=index)
                 continue
             value = resolve(name)
             operands = [n.name for n in torch.utils._pytree.tree_leaves((node.args, node.kwargs))

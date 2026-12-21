@@ -34,6 +34,8 @@ def _lower(cls, operands, meta, name):
         raise ValueError(f"{name}: result arity differs from the native source operator")
     attrs = {"code_dtype": "uint8", "exponent_dtype": "int32", "weight_format": "atlas_e4m3",
              "m2m.schema": str(schema), "m2m.fx_node": name}
+    if cls is QuantizeActOp:
+        attrs["code_dtype"] = literals["code_dtype"]
     attrs.update({"m2m.literal." + key: json.dumps(value, sort_keys=True, separators=(",", ":"))
                   for key, value in literals.items()})
     op = cls.create(operands=args, result_types=meta["_fx_result_types"],

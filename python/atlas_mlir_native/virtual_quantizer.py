@@ -4,7 +4,8 @@ A launch owns complete reduction groups. Vector extrema and PACK handle 1,024
 lanes at a time; exceptional tiles use an indexed, counted finite-only scan.
 The standard compiler owns resource placement, waits, scheduling and contracts.
 """
-from math import gcd
+from dataclasses import dataclass
+from math import gcd, prod
 
 from .scalar_ssa import ScalarBuilder
 
@@ -12,6 +13,58 @@ STATE = '!atlas.virtual_state'
 BF16 = '!atlas.virtual_bf16'
 FP8 = '!atlas.virtual_fp8'
 SLOT = '!atlas.virtual_spill'
+
+
+@dataclass(frozen=True)
+class HeadPack:
+    """Dense BF16 input, contiguous E4M3 bytes, then DMA-aligned signed exponents."""
+
+    io_memory_base: int
+    count: int
+    group_elements: int
+    exponent_bytes: int
+    width = 2
+    attrs = {"mode": "dynamic", "reduce": "head", "rule": "ref"}
+
+    @classmethod
+    def lower(cls, op, base):
+        from xdsl.dialects.builtin import Float8E4M3FNType, bf16
+
+        from .memory_windows import dma_span_in_window
+        from .mixed_authored import _literals
+        from .source_ops import QuantizeActOp
+
+        if not isinstance(op, QuantizeActOp):
+            raise ValueError("expected an activation quantizer")
+        op.verify()
+        attrs = _literals(op)
+        shape = op.input.type.get_shape()
+        if (op.input.type.element_type != bf16 or not isinstance(op.codes.type.element_type, Float8E4M3FNType)
+                or attrs != dict(cls.attrs, static_exp=None, code_dtype="float8_e4m3fn", tag="", rows=32)
+                or len(shape) < 2 or any(n <= 0 for n in shape) or prod(shape[-2:]) % 32
+                or op.exponent.type.get_shape() != (*shape[:-2], 1, 1) or prod(shape[:-2]) > 256):
+            raise ValueError("expected aligned BF16 heads with one live reference exponent each")
+        count = prod(shape)
+        size = 32 * ((prod(shape[:-2]) + 7) // 8)
+        if not dma_span_in_window(base, 3 * count + size) or base % 32:
+            raise ValueError("head pack requires an aligned DMA window")
+        return cls(base, count, prod(shape[-2:]), size)
+
+    @property
+    def input_bytes(self):
+        return self.count * self.width
+
+    @property
+    def code_address(self):
+        return self.io_memory_base + self.input_bytes
+
+    @property
+    def exponent_address(self):
+        return self.code_address + self.count
+
+    @property
+    def workspace_bytes(self):
+        return self.input_bytes + self.count + self.exponent_bytes
 
 
 class Builder(ScalarBuilder):

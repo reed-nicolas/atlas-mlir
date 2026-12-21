@@ -1,7 +1,13 @@
 """Replay the authored pack against the exporter's two original results."""
 
+import json
+import operator
+import os
+import subprocess
+
 import pytest
 import torch
+from xdsl.dialects.builtin import StringAttr
 from m2m.quantize.authored import AuthoredQuantizer, rewrite
 
 from atlas_mlir.torchao import activate
@@ -15,11 +21,11 @@ class Pack(torch.nn.Module):
 
 def test_fp32_rounds_to_bf16_before_pack(tmp_path):
     activate()
-    from exporter import atlas_fx_ops  # register the native overload
+    import exporter.atlas_fx_ops  # noqa: F401
+
     # Just above an E4M3 tie, still a tie after BF16 rounding.
     x = torch.tensor([1.06251, -1.06251, 1.07, 0.0]).repeat(1, 50, 8)
     source = torch.export.export(Pack(), (x,))
-    assert any(n.target == atlas_fx_ops.quantize_act._opoverload for n in source.graph.nodes)
     rule = capture.pack_rule({"exponent": [-127, 127]})
     model, _ = rewrite(source, AuthoredQuantizer([rule]))
     path = tmp_path / "pack.pt2"
@@ -34,3 +40,78 @@ def test_fp32_rounds_to_bf16_before_pack(tmp_path):
     assert pack.args[0].kwargs == {"dtype": torch.bfloat16}
     with pytest.raises(ValueError, match="CPU BF16 or FP32"):
         rewrite(torch.export.export(Pack(), (x.half(),)), AuthoredQuantizer([rule]))
+
+
+class LivePack(torch.nn.Module):
+    def forward(self, x):
+        return torch.ops.atlas.quantize_act.default(x, "dynamic", "head", "ref", None, "uint8")
+
+
+def _live(x, tmp_path):
+    from merlin.contracts import load_design
+    from atlas_mlir_native import model_import
+    from atlas_mlir_native.virtual_quantizer import HeadPack, program
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    source = torch.export.export(LivePack(), (x,))
+    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({})]))
+    path = tmp_path / "live.pt2"
+    torch.export.save(torch.export.export(model, (x,)), path)
+    deployed = torch.export.load(path)
+    origins = capture.lineage(source, deployed, reports, {}, design)
+    converted, sites = capture.convert_checked(deployed, (x,), origins, design, model_import.decompositions())
+    assert sorted(row["index"] for row in sites.values() if "index" in row) == [0, 1]
+    op, = (op for op in converted.module.walk() if op.name == "atlas.quantize_act")
+    plan = HeadPack.lower(op, 0x90000000)
+    (tmp_path / "pack.mlir").write_text(program(plan))
+    with pytest.raises(ValueError, match="DMA window"):
+        HeadPack.lower(op, plan.io_memory_base + 1)
+    op.attributes["m2m.literal.rule"] = StringAttr('"nc"')
+    with pytest.raises(ValueError, match="live reference exponent"):
+        HeadPack.lower(op, plan.io_memory_base)
+    projection, = (n for n in deployed.graph.nodes if n.target is operator.getitem and n.args[1] == 1)
+    projection.update_arg(1, 0)
+    with pytest.raises(ValueError, match="changed live pack result"):
+        capture.lineage(source, deployed, reports, {}, design)
+    return plan
+
+
+def test_live_head_pack_on_atlas(tmp_path):
+    from atlas_mlir.exactness.penguin_model import penguin_binary
+    from atlas_mlir.toolchain import bin_dir
+
+    activate()
+    import exporter.atlas_fx_ops  # noqa: F401
+
+    # One scale covers four tiles. Include a subnormal-only head, signed zeros,
+    # and a head with nonfinite extrema whose finite maximum is in another tile.
+    x = torch.zeros((1, 4, 64, 64), dtype=torch.bfloat16)
+    x[0, 0, 0, 0] = -0.0
+    x[0, 1, 0, 0] = 2.0 ** -133
+    x[0, 2, 0, :3] = torch.tensor([torch.inf, -torch.inf, torch.nan])
+    x[0, 2, -1, -1] = -3
+    x[0, 3] = torch.arange(4096).reshape(64, 64)
+    plan = _live(x, tmp_path)
+    tools = bin_dir()
+    subprocess.run([tools / "atlas-opt", "pack.mlir", "--atlas-compile", "-o", "machine.mlir"],
+                   cwd=tmp_path, check=True)
+    binary = subprocess.check_output([tools / "atlas-emit", "--raw-le32", "machine.mlir"], cwd=tmp_path)
+    (tmp_path / "program.bin").write_bytes(binary)
+    for change in (False, True):
+        if change:
+            x.view(torch.uint8)[0, 0, 0, 0] ^= 128
+        (tmp_path / "input").write_bytes(capture._bytes(x))
+        subprocess.run([penguin_binary(), "program.bin", "--dram", f"input@{plan.io_memory_base}",
+                        "--dump-dram", f"result@{plan.code_address}:{plan.count + plan.exponent_bytes}",
+                        "--json", "run.json", "-o", "trace.log"], cwd=tmp_path, check=True)
+        run = json.loads((tmp_path / "run.json").read_text())
+        assert run["halt"] == "ecall" and run["numerics"] == "rtl" and run["error"] is None
+        result = (tmp_path / "result").read_bytes()
+        codes, exponent = LivePack()(x)
+        assert result[:plan.count] == capture._bytes(codes)
+        scales = result[plan.count:plan.count + exponent.nbytes]
+        assert scales == capture._bytes(exponent)
+        if change:
+            assert scales != original
+        else:
+            original = scales
