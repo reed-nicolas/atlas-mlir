@@ -158,7 +158,7 @@ def _align(size, alignment=64):
     return -(-size // alignment) * alignment
 
 
-def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None):
+def _layout(public_inputs, returns, constants, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None):
     base = ports[0][0][0]["address"]
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
@@ -177,17 +177,17 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
     window = dict(address=base, bytes=memory.end - base)
     extent, reservations, image_rows, plans = 0, [], [], []
 
-    for index, ((inputs, output), raw) in enumerate(zip(ports, images, strict=True)):
+    for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
         folder = f"tiles/{index}"
-        extent = max(extent, output["address"] + output["bytes"] - base)
+        extent = max(extent, *(p["address"] + p["bytes"] - base for p in outputs))
         reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"])
-                            for i, p in enumerate([*inputs, output]))
+                            for i, p in enumerate([*inputs, *outputs]))
         image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
                                capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
                                upload_convention="counted_ensure_loaded"))
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
-                          output_addresses=[output["address"]], output_bytes=output["bytes"]))
+                          output_addresses=[p["address"] for p in outputs], output_bytes=outputs[0]["bytes"]))
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -198,7 +198,7 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
         return row
 
     def public(slot, index, role):
-        dtype, shape = _dtype(adapter.slots[slot])
+        dtype, shape = types[slot].element, list(types[slot].shape)
         dtype = "bool" if dtype == "i1" else dtype
         row = allocate(f"{role}:{slot}", types[slot].nbytes, f"public_{role}")
         return dict(**row, id=slot, index=index, layout="dense", endianness="little", ownership="caller",
@@ -206,10 +206,10 @@ def _layout(adapter, types, images, ports, *, clock, workspace_bytes, calls, onc
 
     workspace = allocate("workspace", workspace_bytes, "application_workspace")
     inputs = [dict(**public(slot, i, "input"), path=f"inputs/input_{i:03d}.bin")
-              for i, slot in enumerate(adapter.inputs)]
-    outputs = [public(slot, i, "output") for i, slot in enumerate(adapter.returns)]
+              for i, slot in enumerate(public_inputs)]
+    outputs = [public(slot, i, "output") for i, slot in enumerate(returns)]
     params, offsets = bytearray(), {}
-    for slot, value in adapter.constants.items():
+    for slot, value in constants.items():
         offsets[slot] = len(params)
         params.extend(value.tobytes(order="C"))
         params.extend(bytes(_align(len(params)) - len(params)))
@@ -522,7 +522,16 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     _, images, ports = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
                            host_temporaries=host_temporaries)
-    placement, plans, workspace, params, offsets = _layout(adapter, types, images, ports, clock=clock,
+    _publish(out, runtime, adapter.inputs, adapter.returns, adapter.constants, types, inputs, driver, images,
+             [(args, [result]) for args, result in ports], clock=clock, onchip=onchip, target_memory=target_memory,
+             calls=calls, phases=phases, members=members,
+             implementation=_tile_source(geometry, images, ports) + "\n".join(sources),
+             identity={"mixed_sha256": mixed.program_sha256})
+
+
+def _publish(out, runtime, public, returns, constants, types, inputs, driver, images, ports, *,
+             clock, onchip, target_memory, calls, phases, members, implementation, identity):
+    placement, plans, workspace, params, offsets = _layout(public, returns, constants, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory)
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
@@ -531,7 +540,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     headers = runtime_headers(runtime)
     combined_h = (headers["atlas_host_layout.h"] + headers["atlas_host.h"].replace('#include "atlas_host_layout.h"', ""))
     source = '#include "deployment_adapter.h"\n' + (runtime / "atlas_host.c").read_text().replace('#include "atlas_host.h"', "")
-    source += driver.source + _tile_source(geometry, images, ports) + "\n".join(sources) + binding
+    source += driver.source + implementation + binding
     members.update({
         "deployment.json": placement, "application-c.json": {},
         "handoff/abi.json": {"source": "capsule_combined.c", "header": "capsule_combined.h", "host_phases": phases},
@@ -542,5 +551,83 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         members[f"tiles/{index}/program.bin"] = image
         members[f"tiles/{index}/execution_plan.json"] = plan
     inventory = {name: _write(out, name, value) for name, value in members.items()}
-    _write(out, "manifest.json", {"schema": "atlas.oot.application.v1", "mixed_sha256": mixed.program_sha256,
+    _write(out, "manifest.json", {"schema": "atlas.oot.application.v1", **identity,
                                   "stage_artifacts": inventory})
+
+
+def _placed_source(inputs, outputs, image, live):
+    """Move logical tensors through the physical ports of one verified device call."""
+    access, writes = [], []
+    for i, port in enumerate(inputs):
+        address, size = port["address"], port["bytes"]
+        access.append(f"{{{address}u, {size}u, ATLAS_HOST_DEVICE_READ}}")
+        if i in live:
+            if port["layout"] != "bf16_column_halves":
+                raise ValueError("placed input must be a full BF16 panel")
+            offset = 64 * live.index(i)
+            writes.append(f"  if (transfer(ctx, {address}u, (uint8_t *)inputs[{live[0]}] + {offset}, "
+                          f"1, {64 * len(live)})) return -2;")
+        else:
+            writes.append(f"  if (ctx->io.write(ctx->io.context, {address}u, inputs[{i}], {size}u)) return -2;")
+    reads = []
+    for i, port in enumerate(outputs):
+        if port["layout"] != "bf16_column_halves":
+            raise ValueError("placed deployment requires BF16 tile results")
+        address = port["address"]
+        access.append(f"{{{address}u, {port['bytes']}u, ATLAS_HOST_DEVICE_WRITE}}")
+        reads.append(f"  if (transfer(ctx, {address}u, (uint8_t *)outputs[0] + {64*i}, 0, {64*len(outputs)})) return -2;")
+    return program_array("placed_image", image) + f"""
+typedef struct {{ atlas_host *host; atlas_tile_memory_io io; size_t polls; }} atlas_authored_context;
+static const atlas_host_buffer ports[] = {{{', '.join(access)}}};
+static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, int write, unsigned stride) {{
+  for (unsigned half = 0; half < 2; ++half) {{
+    for (unsigned row = 0; row < 32; ++row) {{
+      uintptr_t at = base + (half * 32 + row) * 32;
+      uint8_t *part = tile + row * stride + half * 32;
+      if (write ? ctx->io.write(ctx->io.context, at, part, 32)
+                : ctx->io.read(ctx->io.context, at, part, 32)) return -2;
+    }}
+  }}
+  return 0;
+}}
+int placed_call(void *context, const void *const *inputs, void *const *outputs) {{
+  atlas_authored_context *ctx = context;
+{chr(10).join(writes)}
+  int status = atlas_host_ensure_loaded(ctx->host, placed_image, sizeof(placed_image) / sizeof(uint32_t));
+  if (!status) status = atlas_host_start(ctx->host, ports, sizeof(ports) / sizeof(ports[0]));
+  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
+  if (status) return status;
+{chr(10).join(reads)}
+  return 0;
+}}
+"""
+
+
+def publish_placed(out, image, receipt, interface, arguments, values, invoke, *, clock, onchip):
+    from merlin.runtime.abi import signature
+    from merlin.runtime.graph import link_calls
+
+    inputs = [arg["name"] for arg in arguments]
+    live = [i for i, arg in enumerate(arguments) if arg["kind"] == "input"]
+    if not live or live != list(range(live[0], len(inputs))):
+        raise ValueError("expected the live column panels after the frozen inputs")
+    public = [inputs[live[0]]]
+    constants = dict(zip(inputs[:live[0]], values[:live[0]], strict=True))
+    params = signature(interface.read_text())
+    ports, outputs = image.abi["inputs"], image.abi["outputs"]
+    if not outputs or any(p.element != "bf16" or p.shape != (32, 32) for p in params if p.output):
+        raise ValueError("expected full BF16 output panels")
+    returns = ("out",)
+    types = dict(zip(inputs, (p for p in params if not p.output), strict=True))
+    inputs = [*constants, *public]
+    types[public[0]] = Param(public[0], "bf16", (32, 32 * len(live)))
+    types["out"] = Param("out", "bf16", (32, 32 * len(outputs)), output=True)
+    graph = link_calls([("forward", inputs, returns, invoke)], inputs=inputs, returns=returns)
+    driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=[("placed_call", None)])
+    members = {f"tiles/0/{path.name}": path.read_bytes() for path in
+               (receipt, receipt.with_name("input.mlir"), receipt.with_name("abi.json"))}
+    _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
+             [image.code], [(ports, outputs)], clock=clock, onchip=onchip, target_memory=None,
+             calls=[dict(placement="accelerator", launches_per_invocation=1)], phases=[], members=members,
+             implementation=_placed_source(ports, outputs, image.code, live),
+             identity={"placed_compile_sha256": image.compile_sha256})

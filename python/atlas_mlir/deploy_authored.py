@@ -39,10 +39,18 @@ class AuthoredStages:
         self.profile = profile
         self.design = deployment_design(profile)
 
-    def admit(self, export, out):
+    def select(self, export):
         from atlas_mlir_native.export_loader import load_export
 
-        source = load_export(export)
+        from .deploy_placed import PlacedStages, supports
+
+        self.source = load_export(export)
+        if not self.f2_pmu and supports(self.source):
+            return PlacedStages(self.design, self.source, self.jtag)
+        return self
+
+    def admit(self, export, out):
+        source = self.source
         from atlas_mlir_native.authored_capture import capture_authored
         bundle = capture_authored(source, out / 'capture')
         return source, bundle, out

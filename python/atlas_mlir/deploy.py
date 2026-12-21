@@ -91,6 +91,13 @@ class Gate:
             raise Refusal('bound positive EXACT and executed output-changing mutation required')
 
 
+def verify_placed(receipt, compile_sha256, fixture):
+    placed = json.loads(safe_path(receipt).read_bytes()).get('placed', {})
+    if (placed.get('compile_sha256') != compile_sha256 or placed.get('fixture') != fixture
+            or set(placed.get('checks', {})) != {'positive', 'strict', 'negative', 'mismatch', 'corrupt'}):
+        raise Refusal('missing or inconsistent placed verification')
+
+
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
            runner_tools: Mapping[str, Path] | None = None) -> Path:
     from .deployment_pmu import export_profile
@@ -143,7 +150,7 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
                 stages = SessionStages(profile, authored.design, hashes)
                 context['export'] = root
             else:
-                stages = authored
+                stages = authored.select(export)
         return stages.admit(context['export'], out)
 
     try:
@@ -160,6 +167,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         if not isinstance(gate, Gate):
             raise Refusal('missing bound EXACT evidence')
         gate.verify()
+        if context.get('placed'):
+            verify_placed(gate.receipt, context['placed'], context['fixture'])
         context['gate'] = gate
         # Recheck directly at the link boundary. The link adapter must check during linking too.
         gate.verify()
@@ -174,6 +183,20 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         package_options = {} if runner_tools is None else {'runner_tools': runner_tools}
         step('package', lambda: stages.package(context, **package_options))
         gate.verify()
+        if context.get('placed'):
+            packaged = out / 'kit/qualification/check.json'
+            if digest(packaged) != gate.hashes[str(gate.receipt)]:
+                raise Refusal('packaged placed verification differs')
+            status['placed_check_sha256'] = digest(packaged)
+            status['placed_compile_sha256'] = context['placed']
+            status['fixture'] = stages.fixture
+            if stages.fixture == 0:
+                status['fixtures'] = len(stages.source.fixtures)
+                for case in stages.source.fixtures[1:]:
+                    deploy(export, out=out / 'fixtures' / str(case.index), jtag=jtag,
+                           allow_host_vector=allow_host_vector, runner_tools=runner_tools,
+                           stages=stages.for_fixture(case.index))
+            gate.verify()
         status['status'] = 'PACKAGED'
         if context.get('blocked'):
             # Blocked steps keep their step applications: the kit simulates, and live runs refuse.

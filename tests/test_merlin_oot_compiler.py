@@ -128,7 +128,7 @@ class AtlasTileTests(unittest.TestCase):
   }
 }"""
         virtual = self.opt(source, "--lower-atlas-tile-to-virtual", "--mlir-print-debuginfo").stdout
-        machine = self.opt(virtual, "--atlas-compile", "--mlir-print-debuginfo").stdout.encode()
+        machine = self.opt(virtual, "--atlas-compile=mxu-pack-relayout=false", "--mlir-print-debuginfo").stdout.encode()
         image = subprocess.check_output([BIN / "atlas-emit", "--raw-le32", "-"], input=machine)
         word_map = json.loads(subprocess.check_output([BIN / "atlas-emit", "--map-json", "-"], input=machine))
         with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):

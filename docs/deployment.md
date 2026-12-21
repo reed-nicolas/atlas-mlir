@@ -16,6 +16,14 @@ live SPI DDR runs currently refuse. Omit `-o` to use `EXPORT-deployment`.
 `--simulate` runs the packaged positive and negative in Spike. Single-ELF
 simulation uses the packaged inputs.
 
+Static linear chains with one 32-row BF16 input, complete K32 panels, optional ReLU, and complete output panels use one placed Merlin image.
+The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
+The required two-MLP test compares both packaged images with independent OOT builds. It uses the workflow's `ATLAS_BAREMETAL_IDE` checkout and RISC-V GCC on `PATH`.
+Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
+Each kit includes the compile record in `kit/application/tiles/0/compile.json` and the placed checks in `kit/qualification/check.json`.
+Use `atlascc run OUT --simulate` for fixture zero and `atlascc run OUT/fixtures/1 --simulate` for the second fixture.
+A failed placement or check stops deployment.
+
 Use the refactor Merlin and model2MLIR source environment with xDSL 0.75,
 Torch 2.10, and `ml-dtypes`. Set `MERLIN_OOT_DESIGN` to Merlin's
 `examples/designs/atlas/spec` and `ATLAS_OOT_BIN_DIR` to the Atlas native

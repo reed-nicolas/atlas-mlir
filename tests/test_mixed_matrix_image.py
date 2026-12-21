@@ -313,9 +313,10 @@ def test_seeded_mxu0_continues_k64_from_in_image_packs(tmp_path):
     model = K64().eval()
     source, compiled, record, expected = capture(tmp_path, design_path, model, inputs, [recipe])
     counts = record["device_image"]["instruction_counts"]
-    # Each pack reaches MXU0 through an accumulator conversion, a BF16 push read back by an FP8 pop.
+    # Only the seed uses a BF16 push. Board PACK relayout must avoid FP8 pop.
     assert counts["VMATMUL_MXU0"] == counts["VMATMUL_ACC_MXU0"] == 1 and counts["VMATPOP_BF16_MXU0"] == 2
-    assert counts["VMATPUSH_ABF16_MXU0"] - counts["VMATPOP_FP8_MXU0"] == 1 and counts["VFP8PACK"] == 2
+    assert counts["VMATPUSH_ABF16_MXU0"] == 1 and counts["VFP8PACK"] == 2
+    assert not {"VMATPOP_FP8_MXU0", "VMATPOP_FP8_MXU1"} & counts.keys()
     hw = hardware()
 
     def golden(x0, unit="mxu0"):
@@ -334,7 +335,8 @@ def test_seeded_mxu0_continues_k64_from_in_image_packs(tmp_path):
     wrong = golden(xs[0], "mxu1")
     assert wrong != goldens
     assert not grade("wrong-unit", serialize(inputs), wrong)["passed"]
-    check_early_pop(tmp_path, image, design, signature, runner, serialize(inputs), goldens)
+    check_early_pop(tmp_path, image, design, signature, runner, serialize(inputs), goldens,
+                    producer="VMATMUL_ACC_MXU0")
 
     # The compile counts the seed load and both readouts, so an image without its seed load is refused.
     import struct
@@ -567,7 +569,7 @@ def test_vector_image_checks_signature_and_live_input(tmp_path):
     check_pair(tmp_path, source, compiled, design, runner, (data,), replay(data), replay, 1)
 
 
-def check_early_pop(tmp_path, image, design, signature, runner, inputs, expected):
+def check_early_pop(tmp_path, image, design, signature, runner, inputs, expected, *, producer="VMATMUL_MXU0"):
     from dataclasses import replace
     import struct
 
@@ -578,18 +580,20 @@ def check_early_pop(tmp_path, image, design, signature, runner, inputs, expected
 
     modes = design.isa["instructions"]
     words = [isa.decode(modes, w) for w, in struct.iter_unpack("<I", image.code)]
-    pop = next(i for i, (name, _) in enumerate(words) if name == "VMATPOP_BF16_MXU0")
+    # The first K64 readout shares its delay with the next weight load. Isolate the final readout.
+    pop = max(i for i, (name, _) in enumerate(words) if name == "VMATPOP_BF16_MXU0")
     delay = max(i for i, (name, _) in enumerate(words[:pop]) if name == "DELAY")
     code = bytearray(image.code)
     cycles = words[delay][1]["cycles"]
     struct.pack_into("<I", code, 4 * delay, isa.encode(modes, "DELAY", {"cycles": cycles - 1}))
     violation, = check_floors(design, code)
-    assert violation["producer"] == "VMATMUL_MXU0" and violation["reader_word"] == pop
+    assert violation["producer"] == producer and violation["reader_word"] == pop
     assert violation["distance"] == violation["floor"] - 1
     result = check(replace(image, code=bytes(code)), inputs, expected, tmp_path / "early", runner=runner,
                    runner_sha256=verify_runner(runner), interlocked=False, design=design, signature=signature)
     assert not result["passed"] and not result["completed"]
-    assert f"#{pop} vmatpop" in result["model"]["error"] and "RAW" in result["model"]["error"]
+    assert result["model"]["pc"] == pop
+    assert "vmatpop.bf16.acc.mxu0" in result["model"]["error"] and "RAW" in result["model"]["error"]
 
 
 @pytest.mark.parametrize("mapping", ["mxu1_matmul", "bias", "scale", "relu"])

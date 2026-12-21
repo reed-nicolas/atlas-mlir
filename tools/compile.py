@@ -35,7 +35,7 @@ PACK_EXPONENT_FIELDS = (1, 15)
 
 sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir.toolchain import bin_dir
-from atlas_mlir_native.soc import SOC
+from atlas_mlir_native.soc import MXU_FP8_POP, SOC
 from atlas_mlir_native.tile_abi import TileABI
 
 
@@ -239,6 +239,8 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
         elif name.startswith("VMATPUSH_ABF16_MXU"):
             pushed.add((name[-1], operands["accumulator"]))
         elif name.startswith("VMATPOP_FP8_MXU"):
+            if not MXU_FP8_POP:
+                raise ValueError(f"word {pc}: target does not support {name}")
             if (name[-1], operands["accumulator"]) not in pushed:
                 raise ValueError(f"word {pc}: FP8 readout without a converted BF16 tile")
             pushed.discard((name[-1], operands["accumulator"]))
@@ -351,6 +353,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
+        # The board erratum rules out MXU FP8 pop, including layout-only copies.
+        if not MXU_FP8_POP:
+            conversion += "=mxu-pack-relayout=false"
         lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
         image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
         if not image:

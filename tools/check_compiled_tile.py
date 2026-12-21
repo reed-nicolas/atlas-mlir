@@ -29,7 +29,7 @@ _ARC_LOCK = Lock()
 sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir.toolchain import bin_dir
 
-from atlas_mlir.exactness.penguin_model import verify_runner
+from atlas_mlir.exactness.penguin_model import bus_target, verify_runner
 from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
 
 
@@ -199,8 +199,9 @@ def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout
         root = Path(directory)
         (root / "program.bin").write_bytes(code)
         (root / "input.bin").write_bytes(frame)
+        kind, offset = bus_target(base, len(frame))
         command = [str(executable), "program.bin", "--interlocked", "--max-cycles", str(max_cycles),
-                   "--dram", f"input.bin@{base}", "--dump-dram", f"output.bin@{base}:{len(frame)}",
+                   f"--{kind}", f"input.bin@{offset}", f"--dump-{kind}", f"output.bin@{offset}:{len(frame)}",
                    "--json", "timing.json"]
         with cpu_pool.slot(1, label="Atlas Penguin image"):
             result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=timeout,

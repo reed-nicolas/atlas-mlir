@@ -340,6 +340,29 @@ def placed(frozen):
     return frozen
 
 
+def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
+    from atlas_mlir.deploy import deploy, digest
+    from frozen_image import _compile
+
+    _, captures = placed
+    out = deploy(two_mlp.root, out=tmp_path / "deployment")
+    for fixture, root in enumerate((out, out / "fixtures/1")):
+        source = captures / str(fixture) / "lowered/forward/interface.mlir"
+        gate = _compile(source, source.with_name("context.json"), tmp_path / str(fixture))
+        status = json.loads((root / "deploy-status.json").read_text())
+        check = root / "kit/qualification/check.json"
+        tile = root / "kit/application/tiles/0"
+        record = json.loads(check.read_text())
+        evidence = record["placed"]
+        assert status["status"] == "PACKAGED" and status["placed_check_sha256"] == digest(check)
+        assert status["fixture"] == evidence["fixture"] == fixture
+        assert status["placed_compile_sha256"] == evidence["compile_sha256"] == digest(tile / "compile.json")
+        assert digest(tile / "input.mlir") == digest(root / "lowered/forward/interface.mlir") == gate["input_sha256"]
+        assert digest(tile / "program.bin") == evidence["image_sha256"] == gate["device_image"]["sha256"]
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        assert record["byte_flip"]["changed_byte_count"] == 1
+
+
 def test_chain_reloads_shared_parameters_without_duplicating_ports(placed, tmp_path):
     from frozen_image import check_shared_parameters
 
