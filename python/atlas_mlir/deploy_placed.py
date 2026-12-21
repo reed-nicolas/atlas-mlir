@@ -11,6 +11,18 @@ from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
 
+def _grid(tensors, ports):
+    """Check that equal ports tile one logical (..., N) tensor row-major, the last row and column zero-padded."""
+    tensor, = tensors
+    rows, width = prod(tensor.shape[:-1]), tensor.shape[-1]
+    height, span = prod(ports[0].shape[:-1]), ports[0].shape[-1]
+    if (any(p.element != tensor.dtype.lower() or p.shape != ports[0].shape for p in ports)
+            or len(ports) != -(-rows // height) * -(-width // span)):
+        raise Refusal('placed panels do not cover the fixture')
+    size = tensor.nbytes // (rows * width)
+    return rows, width * size, height, span * size
+
+
 def _panels(buffers, tensors, ports):
     """Map logical fixture bytes to the ordered arguments or returns of the checked entry."""
     import numpy as np
@@ -20,15 +32,24 @@ def _panels(buffers, tensors, ports):
             if (tensor.dtype.lower(), tensor.shape, tensor.nbytes) != (port.element, port.shape, port.nbytes):
                 raise Refusal('fixture and placed interface disagree')
         return buffers
-    tensor, = tensors
+    rows, width, height, span = _grid(tensors, ports)
     data, = buffers
-    rows = prod(tensor.shape[:-1])
-    if (not ports or any(p.element != tensor.dtype.lower() or p.shape[:-1] != tensor.shape[:-1] for p in ports)
-            or sum(p.shape[-1] for p in ports) != tensor.shape[-1]):
-        raise Refusal('placed panels do not cover the fixture')
-    matrix = np.frombuffer(data, dtype=np.uint8).reshape(rows, -1)
-    cuts = np.cumsum([p.nbytes // rows for p in ports[:-1]])
-    return tuple(part.tobytes() for part in np.split(matrix, cuts, axis=1))
+    matrix = np.pad(np.frombuffer(data, dtype=np.uint8).reshape(rows, width), ((0, -rows % height), (0, -width % span)))
+    return tuple(matrix[i:i + height, j:j + span].tobytes()
+                 for i in range(0, matrix.shape[0], height) for j in range(0, matrix.shape[1], span))
+
+
+def _join(buffers, tensors, ports):
+    """Crop the returned panels back to the logical results. Padded tails are layout, not results."""
+    import numpy as np
+
+    if len(ports) == len(tensors):
+        return tuple(buffers)
+    rows, width, height, span = _grid(tensors, ports)
+    parts = [np.frombuffer(b, dtype=np.uint8).reshape(height, span) for b in buffers]
+    count = -(-width // span)
+    matrix = np.block([parts[i:i + count] for i in range(0, len(parts), count)])
+    return (matrix[:rows, :width].tobytes(),)
 
 
 def _read(path):
@@ -308,7 +329,7 @@ class PlacedStages:
                     raise Refusal('linked host boundaries differ from independent replay')
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
-            if (actual != _panels(expected, fixture.outputs, self.outputs)
+            if (_join(actual, fixture.outputs, self.outputs) != expected
                     or [sha256(x).hexdigest() for x in expected] != [o['sha256'] for o in case['outputs']]
                     or [r['image_sha256'] for r in runtime['launches']] != programs
                     or case['launch_count'] != len(images) or case['host_counters']['image_loads'] != loads):

@@ -605,25 +605,28 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
-def _panel_copy(entry, panels, *, join):
-    rows = prod(panels[0].shape[:-1])
-    stride = sum(p.nbytes for p in panels) // rows
-    copies, offset = [], 0
-    for i, panel in enumerate(panels):
-        width = panel.nbytes // rows
-        source, target = f"i * {stride} + {offset}", f"i * {width}"
-        src, dst = (i, 0) if join else (0, i)
+def _panel_copy(entry, record, panels, *, join):
+    # Equal panels tile the logical tensor row-major. Input tails are zero, and output tails are dropped.
+    rows, width = prod(record.shape[:-1]), record.shape[-1]
+    size = record.nbytes // (rows * width)
+    height, span = prod(panels[0].shape[:-1]), panels[0].shape[-1]
+    count = -(-width // span)
+    copies = []
+    for k, panel in enumerate(panels):
+        top, left = k // count * height, k % count * span
+        valid, cols = min(height, rows - top), min(span, width - left) * size
+        logical, tile = f"(i + {top}u) * {width * size}u + {left * size}u", f"i * {span * size}u"
         if join:
-            source, target = target, source
-        copies.append(f"    memcpy((uint8_t *)outputs[{dst}] + {target}, "
-                      f"(const uint8_t *)inputs[{src}] + {source}, {width});")
-        offset += width
+            copies.append(f"  for (size_t i = 0; i < {valid}u; ++i) memcpy((uint8_t *)outputs[0] + {logical}, "
+                          f"(const uint8_t *)inputs[{k}] + {tile}, {cols}u);")
+        else:
+            copies.append(f"  memset(outputs[{k}], 0, {panel.nbytes}u);\n"
+                          f"  for (size_t i = 0; i < {valid}u; ++i) memcpy((uint8_t *)outputs[{k}] + {tile}, "
+                          f"(const uint8_t *)inputs[0] + {logical}, {cols}u);")
     return f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   (void)context;
-  for (size_t i = 0; i < {rows}; ++i) {{
 {chr(10).join(copies)}
-  }}
   return 0;
 }}
 """
@@ -656,7 +659,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         entry = "join_outputs" if join else "split_inputs"
         name = "out" if join else "input"
         types[name] = Param(name, record.dtype.lower(), record.shape)
-        sources.append(_panel_copy(entry, [types[n] for n in names], join=join))
+        sources.append(_panel_copy(entry, types[name], [types[n] for n in names], join=join))
         reads, writes = (names, [name]) if join else ([name], names)
         steps.append((entry, reads, writes, None))
         entries.append((entry, None))
