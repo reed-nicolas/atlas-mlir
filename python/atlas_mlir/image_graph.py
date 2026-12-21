@@ -130,9 +130,31 @@ def sink_allocations(text):
     return ir.print_generic(module) if changed else text
 
 
+def localize_splats(text):
+    """Keep shared padding constants out of the tensor-only host call ABI."""
+    module = ir.parse(text)
+    block = ir.entry_function(module).body.block
+    region, constants, changed = 0, {}, False
+    for op in list(block.ops):
+        if ir.op_name(op) == "func.call":
+            region += 1
+        elif ir.op_name(op) == "arith.constant":
+            constants[op.results[0]] = region
+        elif ir.op_name(op) == "tensor.splat" and constants.get(op.operands[0], region) != region:
+            value = op.operands[0]
+            local = value.owner.clone()
+            block.insert_op_before(local, op)
+            op.operands[0] = local.results[0]
+            if not value.uses:
+                block.erase_op(value.owner)
+            changed = True
+    return ir.print_generic(module) if changed else text
+
+
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
     text, out = sink_allocations(Path(source).read_text()), Path(out).resolve()
+    text = localize_splats(text)
     program = PlacedProgram(text, design)
     capacity = design.software["programming"]["image_capacity"]
     if selection is None:

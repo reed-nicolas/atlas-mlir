@@ -483,3 +483,23 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
         counts = record["device_image"]["instruction_counts"]
         assert counts["VLI_ALL"] == 2  # One scale and one padding value for the shared bias.
         assert counts["VREDMAX_BF16"] == 2
+
+
+def test_padding_constant_stays_in_each_host_region():
+    from atlas_mlir.image_graph import localize_splats
+
+    text = """builtin.module {
+      func.func private @device(tensor<32xbf16>) -> tensor<32xbf16>
+      func.func @forward() -> tensor<32xbf16> {
+        %c = arith.constant 0.0 : bf16
+        %a = "tensor.splat"(%c) : (bf16) -> tensor<32xbf16>
+        %b = func.call @device(%a) : (tensor<32xbf16>) -> tensor<32xbf16>
+        %d = "tensor.splat"(%c) : (bf16) -> tensor<32xbf16>
+        func.return %d : tensor<32xbf16>
+      }
+    }"""
+    result = localize_splats(text)
+    first, lhs, _, second, rhs, _ = ir.entry_function(ir.parse(result)).body.block.ops
+    assert lhs.operands[0].owner is first and rhs.operands[0].owner is second
+    assert first.properties == second.properties
+    assert localize_splats(result) == result

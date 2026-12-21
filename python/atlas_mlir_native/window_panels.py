@@ -1,4 +1,4 @@
-"""Distribute static pack and row bias over a checked convolution's panel edges."""
+"""Distribute static pack and ReLU over a checked convolution's panel edges."""
 
 import operator
 
@@ -32,28 +32,43 @@ def panelize(program, origins):
     graph = program.graph
     aten = torch.ops.aten
     pack = torch.ops.atlas_contract.pack_fp8.default
-    bias = torch.ops.atlas_contract.bias_bf16.default
+    relu = torch.ops.atlas_contract.relu_bf16.default
     tile = torch.ops.merlin_contract.tile.default
     owners = {name: calls for calls in origins.values() for name in calls}
 
-    def distribute(op, values):
+    def distribute(op, values, *, before=False):
         calls = owners[op.name]
         calls.remove(op.name)
         for value in values:
-            # Keep slices together before the device calls and bias next to its restore.
-            where = graph.inserting_before(next(iter(value.users))) if op.target == pack else graph.inserting_after(value)
+            # Keep the layout operations together and each lane next to its tile.
+            where = graph.inserting_before(next(iter(value.users))) if before else graph.inserting_after(value)
             with where:
-                result = graph.call_function(op.target, (value, op.args[1]))
+                result = graph.call_function(op.target, (value, *op.args[1:]))
             result.meta = dict(op.meta, val=value.meta["val"].to(op.meta["val"].dtype))
             calls.append(result.name)
             value.replace_all_uses_with(result, delete_user_cb=lambda user: user is not result)
         op.replace_all_uses_with(op.args[0])
         graph.erase_node(op)
 
+    def results(value):
+        # A fanout must keep its original, unclamped operand.
+        if len(value.users) != 1:
+            return []
+        if value.target in (aten.reshape.default, aten.permute.default, aten.slice.Tensor):
+            return results(value.args[0])
+        if value.target == aten.cat.default:
+            children = [results(v) for v in value.args[0]]
+            return [panel for row in children for panel in row] if all(children) else []
+        if value.target == torch.ops.atlas_contract.bias_bf16.default or (
+                value.target == aten.mul.Tensor and value.args[0].target == tile):
+            return [value]
+        return []
+
     for op in list(graph.nodes):
         if op.target == pack:
             # One static exponent means every slice uses the same scale. Zero packs to zero.
-            if op.args[0].target != aten.reshape.default or all(user.target == tile for user in op.users):
+            source = op.args[0]
+            if source.target not in (aten.reshape.default, relu) or all(user.target == tile for user in op.users):
                 continue
             layout, panels = set(), []
             pending = list(op.users)
@@ -70,15 +85,11 @@ def panelize(program, origins):
                 if node in layout:
                     node.meta["val"] = node.meta["val"].to(torch.bfloat16)
                     op.prepend(node)
+            distribute(op, panels, before=True)
+            if source.target == relu and all(user in layout for user in source.users):
+                distribute(source, panels, before=True)
+        elif op.target == relu and (panels := results(op.args[0])):
             distribute(op, panels)
-        elif op.target == bias:
-            value = op.args[0]
-            if value.target == aten.slice.Tensor and value.args[1] == 0:
-                value = value.args[0]
-            if value.target == aten.cat.default and value.args[1:] in ((), (0,)):
-                distribute(op, value.args[0])
-            elif value.target == aten.mul.Tensor and value is not op.args[0]:
-                distribute(op, [value])
     graph.lint()
     program.graph_module.recompile()
 
@@ -88,7 +99,7 @@ def check_boundaries(engine, hosts, raw):
     convs = [n for n in engine.env if n.target == torch.ops.atlas.qconv2d.default]
     if len(convs) != 1:
         raise Refusal(f"window replay requires one qconv2d, found {len(convs)}")
-    if len(hosts) != 2:
+    if len(hosts) < 2:
         raise Refusal("window replay requires a host gather and a host result region")
     conv = convs[0]
     codes = conv.args[0]
@@ -97,17 +108,43 @@ def check_boundaries(engine, hosts, raw):
     quantizer = codes.args[0]
     if quantizer.args[0].target != torch.ops.aten.reshape.default:
         raise Refusal("window replay requires a flattened gather before quantization")
-    matrix = engine.env[quantizer.args[0]]
-    padded = torch.nn.functional.pad(matrix, (0, -matrix.shape[1] % 32, 0, -matrix.shape[0] % 32))
-    panels = [raw(panel) for row in padded.split(32) for panel in row.split(32, 1)]
-    inputs = [raw(engine.env[n]) for n in engine.env if n.op == "placeholder"]
-    output = engine.env[conv]
-    rows = output.permute(0, 2, 3, 1).reshape(-1, output.shape[1])
-    tail = -len(rows) % 32
-    if tail:
-        bias = conv.args[4]
-        fill = engine.env[bias] if bias is not None else rows.new_zeros(rows.shape[1])
-        rows = torch.cat((rows, fill.expand(tail, -1)))
-    tiles = [raw(panel) for row in rows.split(32) for panel in row.split(32, 1)]
-    results = [raw(t) for n in engine.env if n.op == "output" for t in torch.utils._pytree.tree_leaves(engine.env[n])]
-    return [(list(args), list(values)) for args, values in hosts] == [(inputs, panels), (tiles, results)]
+
+    def panels(matrix):
+        matrix = matrix.reshape(-1, matrix.shape[-1])
+        padded = torch.nn.functional.pad(matrix, (0, -matrix.shape[1] % 32, 0, -matrix.shape[0] % 32))
+        return [raw(panel) for row in padded.split(32) for panel in row.split(32, 1)]
+
+    def readouts(layer):
+        output = engine.env[layer]
+        if layer is conv:
+            output = output.permute(0, 2, 3, 1)
+        rows = output.reshape(-1, output.shape[-1])
+        # Padded activation rows produce zero before the per-column bias.
+        if tail := -len(rows) % 32:
+            bias = layer.args[4]
+            fill = engine.env[bias] if bias is not None else rows.new_zeros(rows.shape[1])
+            rows = torch.cat((rows, fill.expand(tail, -1)))
+        if len(layer.users) == 1 and next(iter(layer.users)).target == torch.ops.aten.relu.default:
+            rows = rows.view(torch.int16).clamp_min(0).view(torch.bfloat16)
+        return panels(rows)
+
+    # Host inputs follow first use. A residual or affine operand may first
+    # appear after a device run, and a later PACK starts another run.
+    expected, inputs, operands = [], [], {}
+    for node in engine.env:
+        if node.target in (torch.ops.atlas.qconv2d.default, torch.ops.atlas.qlinear.default):
+            inputs = readouts(node)
+            operands.clear()
+        elif node.target == torch.ops.atlas.quantize_act.default:
+            activation = node.args[0]
+            if activation.target == torch.ops.aten.relu.default:
+                activation = activation.args[0]
+            expected.append((inputs + list(operands.values()), panels(engine.env[activation])))
+        elif node.op == "output":
+            values = [raw(t) for t in torch.utils._pytree.tree_leaves(engine.env[node])]
+            expected.append((inputs + list(operands.values()), values))
+        elif node.op == "call_function":
+            for source in node.all_input_nodes:
+                if source.op in ("placeholder", "get_attr"):
+                    operands[source] = raw(engine.env[source])
+    return [(list(args), list(values)) for args, values in hosts] == expected

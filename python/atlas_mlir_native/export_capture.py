@@ -225,8 +225,6 @@ class FrozenConv2d(FrozenLinear):
             result = result[:rows]
         if self.channels % 32:
             result = torch.ops.aten.slice.Tensor(result, 1, 0, self.channels)
-        if bias is not None:
-            result = vector_capture.bias_bf16(result, bias)
         return result.reshape(batch, height, width, self.channels).permute(0, 3, 1, 2)
 
 
@@ -425,7 +423,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
                                    bias=bias.target if bias is not None else None, activation=shift, shifts=shifts)
         identity = _tile_identity(design, unit)
         if conv:
-            return FrozenConv2d(identity, weight, shifts)
+            return FrozenConv2d(identity, weight, shifts, bias_value)
         # One complete tile adds its bias whole. Otherwise each output panel adds its slice.
         module = FrozenLinear(identity, weight, shifts, None if _single(shape, n) else bias_value, shape)
         module.site = node.name
@@ -549,7 +547,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         rows = math.prod(leading)
         channels = weight.shape[0]
         conv = site.target is torch.ops.atlas.qconv2d.default
-        single = conv or _single(site.args[0].meta["val"].shape, channels)
+        single = not conv and _single(site.args[0].meta["val"].shape, channels)
         terminal = site.name in panelled
         if conv:
             node, order = claim(node, torch.ops.aten.permute.default)
