@@ -13,8 +13,17 @@ from .toolchain import data_root
 BF16_HALF_ROW_BYTES = 64 // 2
 
 
+def direct_ports(tensors, ports):
+    """Each port carries its fixture tensor unchanged. Otherwise the ports are panels of one logical tensor."""
+    return len(ports) == len(tensors) and all(
+        (t.dtype.lower(), tuple(t.shape), t.nbytes) == (p.element, tuple(p.shape), p.nbytes)
+        for t, p in zip(tensors, ports))
+
+
 def _grid(tensors, ports):
     """Check that equal ports tile one logical (..., N) tensor row-major, the last row and column zero-padded."""
+    if len(tensors) != 1:
+        raise Refusal('fixture and placed interface disagree')
     tensor, = tensors
     rows, width = prod(tensor.shape[:-1]), tensor.shape[-1]
     height, span = prod(ports[0].shape[:-1]), ports[0].shape[-1]
@@ -25,19 +34,11 @@ def _grid(tensors, ports):
     return rows, width * size, height, span * size
 
 
-def direct_panels(tensors, ports):
-    # A single panel can still contain a padded tail.
-    return len(ports) == len(tensors) and (len(ports) != 1 or ports[0].shape == tensors[0].shape)
-
-
 def _panels(buffers, tensors, ports):
     """Map logical fixture bytes to the ordered arguments or returns of the checked entry."""
     import numpy as np
 
-    if direct_panels(tensors, ports):
-        for tensor, port in zip(tensors, ports, strict=True):
-            if (tensor.dtype.lower(), tensor.shape, tensor.nbytes) != (port.element, port.shape, port.nbytes):
-                raise Refusal('fixture and placed interface disagree')
+    if direct_ports(tensors, ports):
         return buffers
     rows, width, height, span = _grid(tensors, ports)
     data, = buffers
@@ -50,7 +51,7 @@ def _join(buffers, tensors, ports):
     """Crop the returned panels back to the logical results. Padded tails are layout, not results."""
     import numpy as np
 
-    if direct_panels(tensors, ports):
+    if direct_ports(tensors, ports):
         return tuple(buffers)
     rows, width, height, span = _grid(tensors, ports)
     parts = [np.frombuffer(b, dtype=np.uint8).reshape(height, span) for b in buffers]
