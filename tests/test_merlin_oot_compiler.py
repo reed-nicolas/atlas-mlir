@@ -27,6 +27,8 @@ class AtlasTileTests(unittest.TestCase):
     def test_shared_weight_and_ordered_continuation(self):
         virtual = self.opt(EXAMPLE.read_text(), "--lower-atlas-tile-to-virtual").stdout
         self.assertEqual(virtual.count('"atlas.virtual_input_fp8"'), 4)
+        shared = self.opt(EXAMPLE.read_text(), "--lower-atlas-tile-to-virtual=share-inputs=true").stdout
+        self.assertEqual(shared.count('"atlas.virtual_input_fp8"'), 3)
         self.assertEqual(virtual.count('"atlas.virtual_mxu_accumulate"'), 1)
         optimized = self.opt(virtual, "--reuse-atlas-immutable-weights").stdout
         self.assertEqual(optimized.count('"atlas.virtual_input_fp8"'), 3)

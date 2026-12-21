@@ -341,8 +341,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         else:
             lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
                   ["--allow-unregistered-dialect"])
-        lower("tile.mlir", "virtual.mlir",
-              [f"lower-atlas-tile-to-virtual=abi-report=abi.json window-base={geometry.input_base}"])
+        options = f"abi-report=abi.json window-base={geometry.input_base}"
+        if placed:
+            options += " share-inputs=true"
+        lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:

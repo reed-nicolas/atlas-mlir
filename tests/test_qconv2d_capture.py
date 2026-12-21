@@ -254,9 +254,11 @@ def test_conv_bias_truncation(conv):
     assert torch.equal(capture.vector_capture.bias_bf16(words, bias).view(torch.int16), expected)
 
 
-def test_deploy_window_panels(tmp_path, monkeypatch):
+def test_deploy_window_panels(design, tmp_path, monkeypatch):
     """Cross a row boundary with a partial K panel and check the device epilogue."""
     from atlas_mlir.deploy import deploy, verify_placed_kit
+    from atlas_mlir.image_graph import plan_images
+    from merlin.oot.placement import PlacedProgram
 
     activate()
     from scripts.tile_flow import hw_fixtures
@@ -288,7 +290,18 @@ def test_deploy_window_panels(tmp_path, monkeypatch):
     check = json.loads((kit / "qualification/check.json").read_text())
     assert check["positive"]["result"] == "EXACT" and check["negative"]["result"] == "MISMATCH"
     assert check["byte_flip"]["changed_byte_count"] == 1
-    assert [g["indices"] for g in check["placed"]["groups"]] == [list(range(4)), list(range(4, 8))]
-    for index in range(2):
-        image = json.loads((kit / f"application/tiles/{index}/compile.json").read_text())
-        assert set(image["mappings"]) == {"pack_fp8", "mxu1_matmul", "scale", "bias"}
+    assert [g["indices"] for g in check["placed"]["groups"]] == [list(range(8))]
+    image = kit / "application/tiles/0"
+    assert set(json.loads((image / "compile.json").read_text())["mappings"]) == {
+        "pack_fp8", "mxu1_matmul", "scale", "bias"}
+    abi = json.loads((image / "abi.json").read_text())
+    assert [port["bytes"] for port in abi["inputs"]] == [2048, 1024, 64, 2048]
+    assert len(abi["outputs"]) == 2
+
+    program = PlacedProgram((out / "lowered/forward/interface.mlir").read_text(), design)
+    capacity = design.software["programming"]["image_capacity"]
+    frame = 6 * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+    exact = dict(capacity, input_slots=4, output_slots=2, frame_bytes=frame)
+    assert list(plan_images(program, exact)) == [tuple(range(8))]
+    for limit in (dict(input_slots=3), dict(output_slots=1), dict(frame_bytes=frame - 1)):
+        assert list(plan_images(program, exact | limit)) == [tuple(range(4)), tuple(range(4, 8))]

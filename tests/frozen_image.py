@@ -128,8 +128,5 @@ def check_shared_parameters(design, root, out):
         value = bits.short().clamp_min(0).view(torch.bfloat16)
     assert result == value.view(torch.uint8).numpy().tobytes()
     actual, expected = _transfers(image.abi, run)
-    assert len(image.abi["inputs"]) == 3
-    for slot in image.abi["inputs"]:
-        if slot["bytes"] == 64:
-            expected["load", slot["address"], 64] += 1
+    assert sorted(slot["bytes"] for slot in image.abi["inputs"]) == [64, 1024, 2048]
     assert actual == expected

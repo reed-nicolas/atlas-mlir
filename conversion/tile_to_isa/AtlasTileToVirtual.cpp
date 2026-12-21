@@ -89,6 +89,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   TileToVirtual() = default;
   TileToVirtual(const TileToVirtual &other) : PassWrapper(other) {}
   Option<std::string> abiReport{*this, "abi-report", llvm::cl::desc("Write the entry's DRAM ABI JSON")};
+  Option<bool> shareInputs{*this, "share-inputs", llvm::cl::init(false),
+                           llvm::cl::desc("Load each image input once, at its first use")};
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
@@ -168,9 +170,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     Value state = VirtualStartOp::create(b, loc, token).getNext();
     llvm::DenseMap<Value, Value> results;
     SmallVector<Value> weights, partials;
-    // Load arguments at their actual uses. Repeated read-only weight requests
-    // carry the same ABI index for the native immutable-weight reuse pass.
-    auto valueOf = [&](Value v) -> Value {
+    // Placed images bind one immutable input per port. Other callers can
+    // leave repeated weight loads to the allocation-aware reuse pass.
+    auto loadValue = [&](Value v) -> Value {
       if (auto arg = dyn_cast<BlockArgument>(v)) {
         unsigned i = arg.getArgNumber();
         if (isRow(v.getType())) {
@@ -188,6 +190,14 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         return load.getValue();
       }
       return results.lookup(v);
+    };
+    auto valueOf = [&](Value v) -> Value {
+      if (!shareInputs || !isa<BlockArgument>(v))
+        return loadValue(v);
+      auto [it, inserted] = results.try_emplace(v);
+      if (inserted)
+        it->second = loadValue(v);
+      return it->second;
     };
     for (auto *tile : tiles) {
       loc = tile->getLoc();
