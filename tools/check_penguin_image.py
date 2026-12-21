@@ -74,7 +74,8 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
     receipt = {"passed": passed, "summary": summary, "cycles": stats["cycles"] if passed else None,
                "engine": "penguin-perfmodel", "timing_scope": "device", "interlocked": interlocked,
                "runner_sha256": runner_sha256, "compile_sha256": image.compile_sha256,
-               "image_sha256": sha256_bytes(image.code), "expected_memory_sha256": sha256_bytes(expected),
+               "image_sha256": sha256_bytes(image.code), "golden_sha256": [sha256_bytes(g) for g in goldens],
+               "expected_memory_sha256": sha256_bytes(expected),
                "actual_memory_sha256": sha256_bytes(actual), "memory_exact": correct, "completed": finished,
                "exit": result.returncode, "model": stats}
     write_pretty_json(destination / "verification.json", receipt)

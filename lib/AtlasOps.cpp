@@ -107,6 +107,11 @@ void VirtualInputBF16Op::getEffects(
   effects.emplace_back(MemoryEffects::Read::get());
 }
 
+void VirtualInputBF16RowOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>> &effects) {
+  effects.emplace_back(MemoryEffects::Read::get());
+}
+
 void VirtualInputFP8Op::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {

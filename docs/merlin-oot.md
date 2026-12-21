@@ -4,13 +4,17 @@ Merlin passes a `merlin.placed` entry with outlined dispatches. The Atlas compil
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles and rounds the partial to BF16 after each
 reduction step. The model47 MXU1 contract accepts an optional BF16 partial
-for an ordered K32 continuation. The host owns input encoding, signed exponent
-restoration, bias and other surrounding work.
+for an ordered K32 continuation. For placed BF16 tiles, VFP8PACK encodes the input.
+Each scale call restores its own BF16 literal with VLI_ALL and VMUL_BF16.
+VADD_BF16 then adds a tile or a 32-element row with truncation.
+A row occupies the first 64 bytes of an input slot. Atlas loads it once per use
+and copies its raw words into both register halves in VMEM before VLOAD.
+The buffer verifier checks each word against its original DMA offset.
 
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `6c076ccb9`, model2MLIR `1a5a7b6`, xDSL 0.75.0,
+The OOT extra pins Merlin `dbece6eb7`, model2MLIR `e369767`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
@@ -63,6 +67,7 @@ For package CI, set the repository variables `ATLAS_CIRCT_FACTS_URL` and
 export MLIR_DIR="$LLVM_INSTALL/lib/cmake/mlir"
 export PYTHONPATH="$MERLIN/src:$MERLIN${PYTHONPATH:+:$PYTHONPATH}"
 export ATEN_CPU_CAPABILITY=default
+export ATLAS_TORCHAO_ROOT=$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')
 export MERLIN_OOT_DESIGN="$MERLIN/examples/designs/atlas/spec"
 python tools/build_oot.py
 python tests/test_merlin_oot_compiler.py
@@ -80,7 +85,7 @@ change its design digest while leaving the hardware contract unchanged.
 | --- | --- |
 | `merlin-oot.json` | Merlin discovers the target, accepted forms and mappings, compiler entry point, and lowering stages. |
 | `global-opt/` | Merlin reads the shared pass order, fusion policy and numerical admission schemes. |
-| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered functional matrix, BF16 ReLU and fixed-scale FP8 pack operations and verifiers. |
+| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered functional matrix, BF16 scale, bias, ReLU, and fixed-scale FP8 pack operations and verifiers. |
 | `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
 | `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout and store operations. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
 | `dialect/isa/` | The Atlas dialect defines the final machine IR. `atlas-emit` encodes it directly. |

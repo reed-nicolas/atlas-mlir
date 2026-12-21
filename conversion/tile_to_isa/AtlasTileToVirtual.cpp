@@ -22,7 +22,17 @@ bool isTile(Type type, bool bf16) {
          (bf16 ? t.getElementType().isBF16() : isa<Float8E4M3FNType>(t.getElementType()));
 }
 
-llvm::json::Object abiSlot(unsigned index, uint64_t address, bool bf16) {
+bool isRow(Type type) {
+  auto t = dyn_cast<RankedTensorType>(type);
+  return t && t.getShape() == ArrayRef<int64_t>({kAtlasTileSide}) &&
+         t.getElementType().isBF16() && !t.getEncoding();
+}
+
+llvm::json::Object abiSlot(unsigned index, uint64_t address, Type type) {
+  if (isRow(type))
+    return llvm::json::Object{{"index", index}, {"address", address},
+            {"bytes", kAtlasBF16RowBytes}, {"dtype", "bf16"}, {"layout", "bf16_row"}};
+  bool bf16 = isTile(type, true);
   return llvm::json::Object{{"index", index}, {"address", address},
           {"bytes", bf16 ? kAtlasBF16TileBytes : kAtlasRegisterBytes},
           {"dtype", bf16 ? "bf16" : "fp8_e4m3fn"},
@@ -101,7 +111,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     }
     SmallVector<Operation *> tiles, contractions;
     for (Operation &operation : source.front().without_terminator()) {
-      if (!isa<MXU0MatmulOp, MXU1MatmulOp, ReluOp, PackFP8Op>(operation)) {
+      if (!isa<MXU0MatmulOp, MXU1MatmulOp, ReluOp, PackFP8Op, ScaleOp, BiasOp>(operation)) {
         operation.emitError("unexpected operation in physical tile graph");
         return signalPassFailure();
       }
@@ -128,18 +138,18 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     }
     llvm::json::Array inputs, outputs;
     for (auto [i, arg] : llvm::enumerate(source.getArguments())) {
-      if (!isTile(arg.getType(), false) && !isTile(arg.getType(), true)) {
+      if (!isTile(arg.getType(), false) && !isTile(arg.getType(), true) && !isRow(arg.getType())) {
         source.emitError("invalid physical tile argument");
         return signalPassFailure();
       }
-      inputs.push_back(abiSlot(i, abi.inputAddress(i), isTile(arg.getType(), true)));
+      inputs.push_back(abiSlot(i, abi.inputAddress(i), arg.getType()));
     }
     for (auto [i, type] : llvm::enumerate(source.getResultTypes())) {
       if (!isTile(type, true) && !isTile(type, false)) {
         source.emitError("expected BF16 or FP8 result tiles");
         return signalPassFailure();
       }
-      outputs.push_back(abiSlot(i, abi.outputAddress(i), isTile(type, true)));
+      outputs.push_back(abiSlot(i, abi.outputAddress(i), type));
     }
     std::string name = source.getName().str();
     Location loc = source.getLoc();
@@ -163,6 +173,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto valueOf = [&](Value v) -> Value {
       if (auto arg = dyn_cast<BlockArgument>(v)) {
         unsigned i = arg.getArgNumber();
+        if (isRow(v.getType())) {
+          auto load = VirtualInputBF16RowOp::create(b, loc, token, bf16, state, i);
+          state = load.getNext();
+          return load.getValue();
+        }
         if (isTile(v.getType(), true)) {
           auto load = VirtualInputBF16Op::create(b, loc, token, bf16, state, i);
           state = load.getNext();
@@ -186,6 +201,18 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         auto lowered = VirtualPackFP8Op::create(b, loc, fp8, valueOf(pack.getInput()),
                                                  pack.getScaleCodeAttr());
         results[pack.getResult()] = lowered.getResult();
+        continue;
+      }
+      if (auto scale = dyn_cast<ScaleOp>(tile)) {
+        Value input = valueOf(scale.getInput());
+        Value factor = VirtualVPUSplatOp::create(b, loc, bf16, scale.getImmediateBitsAttr()).getDst();
+        results[scale.getResult()] = VirtualVPUBinaryOp::create(b, loc, bf16, input, factor, "mul").getDst();
+        continue;
+      }
+      if (auto bias = dyn_cast<BiasOp>(tile)) {
+        Value input = valueOf(bias.getInput());
+        Value addend = valueOf(bias.getBias());
+        results[bias.getResult()] = VirtualVPUBinaryOp::create(b, loc, bf16, input, addend, "add").getDst();
         continue;
       }
       unsigned index = weights.size();

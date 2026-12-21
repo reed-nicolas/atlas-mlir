@@ -25,6 +25,15 @@ def Atlas_VirtualInputBF16Op :
   let hasVerifier = 1;
 }
 
+def Atlas_VirtualInputBF16RowOp :
+    Atlas_Op<"virtual_input_bf16_row",
+             [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Read one external BF16 row and broadcast it across a tile";
+  let arguments = (ins Atlas_VirtualStateType:$state,
+                       ConfinedAttr<I32Attr, [IntMinValue<0>]>:$index);
+  let results = (outs Atlas_VirtualStateType:$next, Atlas_VirtualBF16Type:$value);
+}
+
 def Atlas_VirtualInputFP8Op :
     Atlas_Op<"virtual_input_fp8",
              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {

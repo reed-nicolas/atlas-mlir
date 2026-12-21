@@ -1,4 +1,4 @@
-"""Torch capture rules for the exact Atlas unary tile operations."""
+"""Torch capture rules for the exact Atlas vector tile operations."""
 
 from functools import partial
 
@@ -36,6 +36,21 @@ def _pack_fake(value, scale_code):
     return torch.empty_like(value, dtype=torch.float8_e4m3fn)
 
 
+@torch.library.custom_op("atlas_contract::bias_bf16", mutates_args=())
+def bias_bf16(value: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    from scripts.tile_flow.hw_fixtures import vadd_trunc
+
+    if value.dtype != torch.bfloat16 or bias.dtype != torch.bfloat16:
+        raise ValueError("Atlas truncating bias requires BF16 lanes")
+    bits = vadd_trunc(value.view(torch.uint16).int(), bias.view(torch.uint16).int())
+    return bits.short().view(torch.bfloat16)
+
+
+@bias_bf16.register_fake
+def _bias_fake(value, bias):
+    return torch.empty_like(value)
+
+
 def decompositions():
     from m2m.ir.decompositions import DecompResult
 
@@ -50,7 +65,14 @@ def decompositions():
         init, body = emit(source, operation, scale_code=scale)
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
 
+    def add(operands, metadata, name):
+        from merlin.compiler.interface.elementwise import emit_add
+
+        init, body = emit_add(*operands, rounding="truncate")
+        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="bias")
+
     return {
+        "atlas_contract.bias_bf16.default": add,
         "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
     }

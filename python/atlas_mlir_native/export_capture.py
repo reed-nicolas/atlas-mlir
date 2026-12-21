@@ -1,10 +1,14 @@
-"""Bind a frozen atlas-torchao export to authored tiles and unary operations."""
+"""Bind a frozen atlas-torchao export to authored tiles and vector operations."""
 
 from collections import Counter
 from dataclasses import replace
+import json
 import math
 import operator
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import torch
 from safetensors.torch import load_file
@@ -21,6 +25,7 @@ from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
 from atlas_mlir.export_intake import load_saved_program
+from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
 from .export_loader import load_export
 
@@ -104,7 +109,7 @@ class FrozenLinear(torch.nn.Module):
                 columns.append(restored)
             rows.append(_join(columns, 1))
         result = _join(rows, 0)
-        return result if bias is None else result + bias
+        return result if bias is None else vector_capture.bias_bf16(result, bias)
 
 
 def _producer(codes, exponent):
@@ -243,7 +248,7 @@ def lineage(source, deployed, reports, bindings, identity):
         _require([codes, exponent, bias] == [binding[k] for k in ("codes", "exponent", "bias")]
                  and binding["unit"] + "_matmul" == identity[1], "changed native operand or unit")
         if bias:
-            node, arg = claim(node, torch.ops.aten.add.Tensor)
+            node, arg = claim(node, torch.ops.atlas_contract.bias_bf16.default)
             _require(bound[arg.name] == bias and _bytes(deployed.state_dict[bias]) == _bytes(source.state_dict[bias]),
                      "changed bias operand")
         producer = _producer(*site.args[:2])
@@ -344,6 +349,23 @@ def _occurrences(deployed, origins, converted, design, recipe):
     return occurrences
 
 
+def _hardware_outputs(bundle, case, target):
+    # Replay the unchanged FX first. Its saved outputs precede the approved
+    # truncating bias and sign clamp, so compare the authored graph to the
+    # independent hardware replay of the same sealed inputs.
+    producer = Path(__file__).parents[1] / "atlas_mlir/exactness/goldens.py"
+    subprocess.run([sys.executable, producer, bundle.fx_dir, target], check=True,
+                   env={**os.environ, "ATLAS_TORCHAO_ROOT": str(source_root())})
+    seal = json.loads((target / "seal.json").read_text())
+    path = target / "goldens.safetensors"
+    _require(seal["producer_sha256"] == sha256_file(producer) and seal["goldens_sha256"] == sha256_file(path),
+             "hardware golden seal differs")
+    record = seal["cases"][case.index]
+    _require(record["inputs"] == {t.name: t.sha256() for t in case.inputs}, "hardware fixture inputs differ")
+    tensors = load_file(path)
+    return [_bytes(tensors[t.name]) for t in case.outputs]
+
+
 def capture(oot, design, source, output, *, fixture=0):
     """Capture one authenticated fixture and record operand identities before placement."""
     bundle = load_export(source)
@@ -382,9 +404,9 @@ def capture(oot, design, source, output, *, fixture=0):
     origins = lineage(original, deployed, reports, bindings, mxu1_capture.register_tile(design))
     with torch.no_grad():
         outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
-    _require(len(outputs) == len(case.outputs) and all(
-        _bytes(value) == expected.read_bytes() for value, expected in zip(outputs, case.outputs, strict=True)
-    ), f"fixture {fixture}: authored output differs from sealed reference")
+    expected = _hardware_outputs(bundle, case, output / "goldens")
+    _require([_bytes(value) for value in outputs] == expected,
+             f"fixture {fixture}: authored output differs from sealed reference")
     rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
     converted = convert(deployed, inputs, decompositions=rules)
     converted.module.verify()
@@ -403,6 +425,7 @@ def capture(oot, design, source, output, *, fixture=0):
     check_recipe(oot, design, (hooks.recipe_of(root) or {}).get("recipe"))
     write_pretty_json(output / "source.json", {
         "fixture": fixture, "source_files": bundle.inventory, "deployed_sha256": sha256_file(saved),
+        "golden_seal_sha256": sha256_file(output / "goldens/seal.json"),
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
     })

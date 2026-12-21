@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   ATEN_CPU_CAPABILITY: default
-  MERLIN_REVISION: 6c076ccb928c21893f0dab087b4459aa4cbb7ad6
+  MERLIN_REVISION: dbece6eb73fcba6b7834a787b4243f42858a89bd
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -36,7 +36,7 @@ jobs:
           PYCODE
       - uses: actions/checkout@v4
         with:
-          repository: ucb-bar/merlin
+          repository: reed-nicolas/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - name: Save compiler interpreter
@@ -116,6 +116,7 @@ jobs:
           "$COMPILER_PYTHON" -m pip install "torch==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
           "$COMPILER_PYTHON" -m pip install "$(echo dist/*.whl)[oot,test]" tabulate
           "$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import setup; setup()'
+          export ATLAS_TORCHAO_ROOT=$("$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import source_root; print(source_root())')
           export MERLIN_NATIVE_ROOT="$GITHUB_WORKSPACE/out/package-merlin"
           export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
           export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
@@ -155,7 +156,7 @@ jobs:
           "$RUNNER_TEMP/oot-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
       - uses: actions/checkout@v4
         with:
-          repository: ucb-bar/merlin
+          repository: reed-nicolas/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - name: Admit an authored FX export outside the checkout

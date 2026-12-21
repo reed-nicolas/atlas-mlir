@@ -40,6 +40,25 @@ def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
 
+def AtlasTile_ScaleOp : AtlasTile_Op<"scale", [Pure]> {
+  let summary = "Multiply each BF16 lane by a BF16 immediate";
+  let arguments = (ins AtlasTileTensor<BF16>:$input,
+                       ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<65535>]>:$immediate_bits);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_BF16Row : RankedTensorOf<[BF16], [
+    CPred<[{::llvm::cast<::mlir::RankedTensorType>($_self).getShape() ==
+            ::llvm::ArrayRef<int64_t>({::mlir::atlas::kAtlasTileSide}) &&
+            !::llvm::cast<::mlir::RankedTensorType>($_self).getEncoding()}]>]>;
+
+def AtlasTile_BiasOp : AtlasTile_Op<"bias", [Pure]> {
+  let summary = "Add a broadcast row or tile with truncating BF16 VADD";
+  let arguments = (ins AtlasTileTensor<BF16>:$input,
+                       AnyTypeOf<[AtlasTile_BF16Row, AtlasTileTensor<BF16>]>:$bias);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
 def AtlasTile_ReluOp : AtlasTile_Op<"relu", [Pure]> {
   let summary = "Apply the Atlas BF16 VRELU lane equation";
   let description = [{Each lane with its sign bit set becomes positive zero.
