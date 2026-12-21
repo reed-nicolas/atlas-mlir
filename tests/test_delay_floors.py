@@ -1,0 +1,173 @@
+"""Exercise issue distances using real Atlas encodings."""
+import os
+from pathlib import Path
+import struct
+from types import SimpleNamespace
+
+import pytest
+from merlin.contracts import isa, load_design
+from tools.atlas_issue_rules_table import OUTPUT, read_table, render
+from tools.check_delay_floors import check_floors, floors
+
+
+@pytest.fixture(scope="module")
+def design():
+    return load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+
+
+def image(design, *commands):
+    modes = design.isa["instructions"]
+    rows = {row["id"]: row for row in modes}
+    code = bytearray()
+    for name, fields in commands:
+        args = {item["name"]: 0 for item in rows[name]["operands"]}
+        code.extend(struct.pack("<I", isa.encode(modes, name, args | fields)))
+    return bytes(code)
+
+
+def pair(design, producer, reader, gap):
+    delay = [("DELAY", {"cycles": gap - 2})] if gap > 1 else []
+    return image(design, producer, *delay, reader, ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+
+
+def boundary(design, producer, reader, distance):
+    assert not check_floors(design, pair(design, producer, reader, distance))
+    if distance > 1:
+        early = pair(design, producer, reader, distance - 1)
+        assert check_floors(design, early) == [dict(word=0, producer=producer[0], reader=reader[0],
+                                                   reader_word=2 if distance > 2 else 1,
+                                                   distance=distance - 1, floor=distance)]
+
+
+TABLE = read_table()
+MXU = TABLE["kMxuTiming"]
+DMA = ("DMA_STORE_ANY", {"size_register": 1})
+MOVE = ("VMOV", {"source": 2, "destination": 4})
+
+
+def test_new_instruction_needs_an_issue_rule(design, monkeypatch):
+    code = image(design, MOVE, ("ECALL", {}))
+    move = next(row for row in design.isa["instructions"] if row["id"] == "VMOV")
+    monkeypatch.setitem(move, "id", "NEW_VECTOR_OP")
+    with pytest.raises(ValueError, match="word 0: no issue floor for NEW_VECTOR_OP"):
+        check_floors(design, code)
+
+
+@pytest.mark.parametrize("name", [
+    "LB", "LH", "LW", "LBU", "LHU", "SELD", "VLOAD", "VSTORE", "VTRPOSE_XLU",
+    "VFP8PACK", "VFP8UNPACK", "VREDSUM_ROW_BF16", "VREDMIN_ROW_BF16", "VREDMAX_ROW_BF16",
+    "VREDSUM_BF16", "VREDMIN_BF16", "VREDMAX_BF16", "VLI_ALL", "VLI_ROW", "VLI_COL", "VLI_ONE",
+    "VADD_BF16", "VSUB_BF16", "VMUL_BF16", "VMIN_BF16", "VMAX_BF16", "VMOV", "VRECIP_BF16", "VEXP",
+    "VEXP2", "VSQUARE_BF16", "VCUBE_BF16", "VRELU", "VSIN", "VCOS", "VTANH", "VLOG2", "VSQRT",
+])
+def test_data_dependency(design, name):
+    if name == "VSTORE":
+        producer, reader = (name, {}), DMA
+    elif name == "SELD":
+        producer, reader = (name, {"scale_register": 1}), ("VFP8PACK", {"scale_register": 1})
+    elif name.startswith("L"):
+        producer, reader = (name, {"rd": 1}), ("ADDI", {"rs1": 1})
+    else:
+        producer, reader = (name, {"destination": 2}), MOVE
+    boundary(design, producer, reader, floors(TABLE, design).uses[name])
+
+
+@pytest.mark.parametrize("unit", [0, 1])
+@pytest.mark.parametrize("producer, reader, resource", [
+    ("MUL", "POP_BF16", "row"), ("MUL", "PUSH_ABF16", "write"), ("MUL_ACC", "PUSH_AFP8", "write"),
+    ("MUL_ACC", "POP_BF16", "read"), ("MUL", "MUL", "different"), ("MUL", "MUL_ACC", "same"),
+    ("PUSH_W", "MUL", "weight"), ("PUSH_ABF16", "POP_BF16", "push"), ("PUSH_AFP8", "POP_FP8", "push"),
+    ("PUSH_W", "PUSH_W", "stream"), ("PUSH_AFP8", "PUSH_AFP8", "stream"),
+    ("PUSH_ABF16", "PUSH_W", "source"), ("PUSH_W", "PUSH_ABF16", "source"),
+])
+def test_mxu_ports_and_slots(design, unit, producer, reader, resource):
+    (row, _), age, _, _, _, (ports, _, stream, read) = MXU[unit]
+    push = TABLE["kMxuPushResultAge"]
+    distance = dict(row=row, write=row + design.software["configuration"]["tile"] - 1 - push,
+                    different=ports[1] + 1, same=max(row, ports[1] + 1), source=ports[1] + 1,
+                    read=max(row, read[1] + 1), stream=stream[1] - stream[0] + 1, push=push + 1,
+                    weight=TABLE["kMxu1WeightUseAfterPush"] if unit else max(1, push + 1 - age))
+    args = {"accumulator": 1} if resource == "different" else {"activation": 2} if resource == "weight" else {}
+    if resource == "stream" and producer == "PUSH_AFP8":
+        args["accumulator"] = 1
+    if reader.startswith("POP"):
+        args["destination"] = 4
+    boundary(design, (f"VMAT{producer}_MXU{unit}", {}), (f"VMAT{reader}_MXU{unit}", args), distance[resource])
+
+
+@pytest.mark.parametrize("unit", [0, 1])
+def test_mreg(design, unit):
+    boundary(design, (f"VMATMUL_MXU{unit}", {}), ("VMOV", {"source": 2}), MXU[unit][2] + 1)
+    for form in ("BF16", "FP8"):
+        boundary(design, (f"VMATPOP_{form}_MXU{unit}", {"destination": 2}), MOVE, MXU[unit][0][1])
+
+
+def test_mxu_specific_hazards(design):
+    ports, results, _, read = MXU[0][-1]
+    boundary(design, ("VMATPUSH_W_MXU0", {}), ("VMATMUL_MXU0", {}), ports[1] + 1)
+    boundary(design, ("VMATMUL_MXU0", {}), ("VMATPUSH_W_MXU0", {}), MXU[0][4])
+    pop = ("VMATPOP_BF16_MXU0", {"destination": 4})
+    boundary(design, pop, pop, results[1] - results[0] + 1)
+    boundary(design, pop, ("VMATMUL_ACC_MXU0", {}), read[1] + 1)
+    boundary(design, ("VMATPUSH_AFP8_MXU1", {}), ("VMATMUL_MXU1", {}), TABLE["kMxu1AccumulatorUseAfterPush"])
+
+
+@pytest.mark.parametrize("name", ["VLOAD", "VSTORE"])
+def test_bank_and_disjoint_bank(design, name):
+    gap = floors(TABLE, design).banks[name]
+    boundary(design, (name, {}), ("LW", {}), gap)
+    bank = design.software["configuration"]["vmem_bank_bytes"]
+    program = image(design, ("LUI", {"rd": 1, "upper_immediate": bank >> 12}), (name, {}),
+                    ("LW", {"rs1": 1}), ("DELAY", {"cycles": gap}), ("ADDI", {}), ("ECALL", {}))
+    assert not check_floors(design, program)
+
+
+@pytest.mark.parametrize("name", ["VLOAD", "VSTORE", "VTRPOSE_XLU", "VREDSUM_BF16", "VREDMAX_BF16", "VREDMIN_BF16"])
+def test_path(design, name):
+    destination = {} if name == "VSTORE" else {"destination": 4}
+    boundary(design, (name, destination), (name, {}), floors(TABLE, design).paths[name])
+
+
+def test_dma_after_scalar_store(design):
+    boundary(design, ("SW", {}), DMA, TABLE["kScalarLsuTiming"][1] + 1)
+
+
+def test_halt(design):
+    finish = MXU[0][0][0] + design.software["configuration"]["tile"] - 1
+    for gap in (finish, finish - 1):
+        before = [("VMATMUL_MXU0", {}), ("DELAY", {"cycles": gap - 3})]
+        violations = check_floors(design, image(design, *before, ("ADDI", {}), ("ECALL", {})))
+        assert violations == ([] if gap == finish else [
+            dict(word=0, producer="VMATMUL_MXU0", block_end=3, distance=gap, floor=finish)])
+    assert "preceding DELAY" in check_floors(design, image(design, *before, ("ECALL", {})))[0]["reason"]
+
+
+def test_table_round_trip_and_mutation(design, tmp_path):
+    geometry = TABLE["geometry"]
+    ir = SimpleNamespace(LINE_BYTES=geometry["line_bytes"], VMEM_BANK_BYTES=geometry["bank_bytes"])
+    text = render(ir, TABLE, TABLE["digest"], TABLE["revision"])
+    assert text == OUTPUT.read_text()
+    path = tmp_path / OUTPUT.name
+    row = TABLE["kVpuRowMinMaxTiming"][-1]
+    first = MXU[0][0][0]
+    for step in (1, -1):
+        path.write_text(text.replace(f"31, {row}}};", f"31, {row+step}}};")
+                        .replace(f"{{{{{first},", f"{{{{{first+step},"))
+        for producer, reader, gap in [(("VREDMAX_ROW_BF16", {"destination": 2}), MOVE, row),
+                                      (("VMATMUL_MXU0", {}), ("VMATPOP_BF16_MXU0", {}), first)]:
+            program = pair(design, producer, reader, min(gap, gap + step))
+            assert bool(check_floors(design, program)) == (step < 0)
+            assert bool(check_floors(design, program, table=path)) == (step > 0)
+    for bad in [text.replace("31, 34};", "34};"), text + "extra\n", text.replace("31, 34};", "31, 34, 1};")]:
+        path.write_text(bad)
+        with pytest.raises(ValueError):
+            read_table(path)
+
+
+def test_redirect_slot_and_branch_target(design):
+    branch = ("BEQ", {"immediate_4_1": 4})
+    with pytest.raises(ValueError, match="illegal redirect delay slot"):
+        check_floors(design, image(design, branch, ("ECALL", {}), ("ECALL", {})))
+    code = image(design, ("VREDMAX_ROW_BF16", {"destination": 2}), branch, ("ADDI", {}), MOVE, ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+    failure, = check_floors(design, code)
+    assert failure["block_end"] == 3 and failure["floor"] == TABLE["kVpuRowMinMaxTiming"][-1]

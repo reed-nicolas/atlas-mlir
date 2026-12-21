@@ -79,7 +79,10 @@ def test_mixed_matrix_capture_runs_with_two_exact_results(tmp_path):
         activation = torch.frombuffer(bytearray(changed), dtype=torch.float8_e4m3fn).reshape(32, 32)
         return serialize(model(activation, *inputs[1:]))
 
-    check_pair(tmp_path, source, compiled, design, runner, serialize(inputs), serialize(expected), replay, 0)
+    arguments, goldens = serialize(inputs), serialize(expected)
+    image, signature = check_pair(tmp_path, source, compiled, design, runner, arguments, goldens, replay, 0)
+    assert "mxu0_matmul" in image.record["mappings"]
+    check_early_pop(tmp_path, image, design, signature, runner, arguments, goldens)
 
 
 def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, replay, offset):
@@ -133,6 +136,7 @@ def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, rep
     corrupt = grade("corrupt", inputs, wrong)
     assert not corrupt["passed"]
     assert corrupt["actual_memory_sha256"] == exact["expected_memory_sha256"]
+    return image, signature
 
 
 def test_vector_image_checks_signature_and_live_input(tmp_path):
@@ -182,3 +186,28 @@ def test_vector_image_checks_signature_and_live_input(tmp_path):
     data = torch.ones((32, 32), dtype=torch.bfloat16).view(torch.uint8).numpy().tobytes()
     runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
     check_pair(tmp_path, source, compiled, design, runner, (data,), replay(data), replay, 1)
+
+
+def check_early_pop(tmp_path, image, design, signature, runner, inputs, expected):
+    from dataclasses import replace
+    import struct
+
+    from atlas_mlir.penguin import verify_runner
+    from merlin.contracts import isa
+    from tools.check_delay_floors import check_floors
+    from tools.check_penguin_image import check
+
+    modes = design.isa["instructions"]
+    words = [isa.decode(modes, w) for w, in struct.iter_unpack("<I", image.code)]
+    pop = next(i for i, (name, _) in enumerate(words) if name == "VMATPOP_BF16_MXU0")
+    delay = max(i for i, (name, _) in enumerate(words[:pop]) if name == "DELAY")
+    code = bytearray(image.code)
+    cycles = words[delay][1]["cycles"]
+    struct.pack_into("<I", code, 4 * delay, isa.encode(modes, "DELAY", {"cycles": cycles - 1}))
+    violation, = check_floors(design, code)
+    assert violation["producer"] == "VMATMUL_MXU0" and violation["reader_word"] == pop
+    assert violation["distance"] == violation["floor"] - 1
+    result = check(replace(image, code=bytes(code)), inputs, expected, tmp_path / "early", runner=runner,
+                   runner_sha256=verify_runner(runner), interlocked=False, design=design, signature=signature)
+    assert not result["passed"] and not result["completed"]
+    assert f"#{pop} vmatpop" in result["model"]["error"] and "RAW" in result["model"]["error"]

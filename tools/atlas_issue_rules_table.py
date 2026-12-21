@@ -408,6 +408,61 @@ def render(ir, t, digest, revision):
     return "\n".join(lines) + "\n"
 
 
+def read_table(path=OUTPUT):
+    """Read only the generator's canonical syntax and fixed C++ record shapes."""
+    import ast
+    from types import SimpleNamespace
+
+    text = Path(path).read_text()
+    revision = re.search(r"revision ([0-9a-f]{40})\b", text)
+    digest = re.search(r"sha256 ([0-9a-f]{64})\.", text)
+    geometry = re.search(r"kLineBytes == (\d+) && kVmemBankBytes == (\d+)", text)
+    if not (revision and digest and geometry):
+        raise ValueError("missing issue table provenance or geometry")
+    line, bank = map(int, geometry.groups())
+    t = {"geometry": {"line_bytes": line, "bank_bytes": bank},
+         "revision": revision[1], "digest": digest[1]}
+    window, stream = (int, int), (int, int, int)
+    mxu = (window, int, int, int, int, (window, window, window, window))
+    shapes = {"ScalarTiming": (int, window), "ScalarLsuTiming": (int, int, window, int, window, window),
+              "VloadTiming": (int, int, int, window, window), "VstoreTiming": (int, int, int, window, window),
+              "MxuTiming": (mxu, mxu), "VpuTiming": (stream, stream, int, int),
+              "XluTiming": (int, int, int, int, window)}
+
+    def matches(value, shape):
+        if isinstance(shape, tuple):
+            return (isinstance(value, tuple) and len(value) == len(shape)
+                    and all(matches(v, s) for v, s in zip(value, shape)))
+        return type(value) is shape and (shape != int or value >= 0)
+
+    for kind, body in re.findall(r"constexpr (.+?) (\*?k[^;]+);", re.sub(r"//.*", "", text)):
+        if kind in ("int", "unsigned"):
+            for name, value in re.findall(r"(k\w+) = (\d+)", body):
+                t[name] = int(value)
+            continue
+        name, data = body.split(" = ")
+        name = name.strip("*[]")
+        try:
+            values = ast.literal_eval(data.replace("{", "(").replace("}", ")"))
+        except (SyntaxError, ValueError) as error:
+            raise ValueError(f"invalid initializer for {name}") from error
+        if kind in shapes:
+            valid = matches(values, shapes[kind])
+        else:
+            shape = (str, int) if name == "kVpuLogicGroups" else str
+            valid = isinstance(values, tuple) and values and all(matches(v, shape) for v in values)
+        if not valid:
+            raise ValueError(f"wrong fields for {name}")
+        t[name] = values
+    try:
+        rendered = render(SimpleNamespace(LINE_BYTES=line, VMEM_BANK_BYTES=bank), t, t["digest"], t["revision"])
+    except KeyError as error:
+        raise ValueError(f"missing issue table field {error}") from error
+    if rendered != text:
+        raise ValueError("issue table differs from canonical rendering")
+    return t
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--npu-model", type=Path, required=True)

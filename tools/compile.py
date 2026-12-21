@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 
+from check_delay_floors import require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
@@ -302,6 +303,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
+        require_floors(design, image)
         identity = ({"mapping": image_mappings[0]} if len(image_mappings) == 1
                     else {"mappings": list(image_mappings)})
         publication = publish_image(work, text.encode(), context, design.name, code=image, abi=abi,

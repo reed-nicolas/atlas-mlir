@@ -66,6 +66,7 @@ export ATEN_CPU_CAPABILITY=default
 export MERLIN_OOT_DESIGN="$MERLIN/examples/designs/atlas/spec"
 python tools/build_oot.py
 python tests/test_merlin_oot_compiler.py
+python -m pytest tests/test_delay_floors.py tests/test_mixed_matrix_image.py
 ```
 
 `ATLAS_OOT_BIN_DIR` selects an already built pair of tools. They must contain the
