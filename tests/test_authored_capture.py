@@ -200,3 +200,304 @@ def test_mixed_compiler_binds_both_split_results(tmp_path):
         with pytest.raises(ValueError, match="authenticated producer result"):
             compile_mixed(root, tmp_path / f"rebound_{i}", **options)
         use["result_index"] = original
+
+
+@pytest.fixture(scope="module")
+def two_mlp(tmp_path_factory):
+    from atlas_mlir.torchao import activate
+    from atlas_mlir_native.export_loader import load_export
+
+    activate()
+    if path := os.environ.get("ATLAS_TWO_MLP"):
+        return load_export(path)
+
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class TwoMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc1 = torch.nn.Linear(32, 32)
+            self.fc2 = torch.nn.Linear(32, 32)
+
+        def forward(self, x):
+            return torch.relu(self.fc2(torch.relu(self.fc1(x))))
+
+    path = tmp_path_factory.mktemp("two_mlp") / "source"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        samples = [(torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),)
+                   for seed in (41, 42)]
+        assert export_module(lambda: TwoMLP().bfloat16(), samples, samples,
+                             algo="atlas_v1_awq_tile_static", out_dir=path)["ok"]
+        make_bundle_manifest(path)
+    return load_export(path)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def frozen(two_mlp, tmp_path_factory):
+    from atlas_mlir_native.export_capture import capture
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    root = tmp_path_factory.mktemp("capture")
+    assert len(two_mlp.fixtures) == 2
+    for case in two_mlp.fixtures:
+        capture(ROOT, design, two_mlp.root, root / str(case.index), fixture=case.index)
+    return design, root
+
+
+def test_frozen_rejects_changed_output(two_mlp, frozen, tmp_path, monkeypatch):
+    from atlas_mlir_native import export_capture
+
+    design, _ = frozen
+    run = export_capture._Reference.run
+
+    def corrupt(self, *inputs):
+        outputs = run(self, *inputs)
+        value, = torch.utils._pytree.tree_leaves(outputs)
+        value.view(torch.uint8)[0, 0] ^= 1
+        return outputs
+
+    monkeypatch.setattr(export_capture._Reference, "run", corrupt)
+    with pytest.raises(ValueError, match="fixture 1: authored output differs from sealed reference"):
+        export_capture.capture(ROOT, design, two_mlp.root, tmp_path / "changed", fixture=1)
+
+
+def test_pack_all_bf16_words(two_mlp):
+    from atlas_mlir_native.pack_lane import pack_bf16_lane
+    from reference.ref_numerics import e4m3_vpack
+
+    words = torch.arange(65536).short().view(torch.bfloat16)
+    for exp in {site["activation"]["exp"] for site in two_mlp.metadata["policy"]["sites"].values()}:
+        expected = e4m3_vpack(words, exp)
+        assert bytes(pack_bf16_lane(i, exp + 127) for i in range(65536)) == expected.numpy().tobytes()
+
+
+def _join_placed(program, receipt, weights, original):
+    from merlin.compiler.frontend import ir
+
+    entry = ir.entry_function(program.module)
+    block = entry.body.block
+    rows = receipt["occurrences"]
+    keys = {arg: attr.data["prov.arg_name"].data for arg, attr in zip(block.args, entry.arg_attrs, strict=True)}
+    joined = {}
+    remaining = set(rows)
+
+    def match(target, operands):
+        matches = [key for key in remaining if rows[key]["target"] == target and rows[key]["operands"] == operands]
+        assert len(matches) == 1, "missing or ambiguous occurrence"
+        name, = matches
+        remaining.remove(name)
+        return name
+
+    dispatches = {d.call: d for d in program.dispatches}
+    targets = {"pack_fp8": "atlas_contract.pack_fp8.default", "relu": "atlas_contract.relu_bf16.default",
+               "mxu1_matmul": "merlin_contract.tile.default"}
+    for op in block.ops:
+        if op in dispatches:
+            dispatch = dispatches[op]
+            operands = [keys[v] for v in op.operands]
+            key = match(targets[dispatch.mapping], operands)
+            joined[key] = dict(rows[key], function=dispatch.function.sym_name.data, mapping=dispatch.mapping)
+            if dispatch.is_tile:
+                assert dispatch.sites == ()
+                binding = receipt["bindings"][rows[key]["site"]]
+                assert binding["unit"] + "_matmul" == dispatch.mapping
+                assert torch.equal(weights[operands[1]].view(torch.uint8), original[binding["codes"]])
+            elif dispatch.mapping == "pack_fp8":
+                assert dispatch.elementwise().scale_code == 120
+            keys[op.results[0]] = key
+        elif op.name == "linalg.generic":
+            # The host fuses the direct multiply with its bias add.
+            tile, scale, bias = op.inputs
+            mul = match("aten.mul.Tensor", [keys[tile]])
+            add = match("aten.add.Tensor", [mul, keys[bias]])
+            binding = receipt["bindings"][rows[add]["site"]]
+            assert float(scale.owner.input.owner.value.value.data) == 2.0 ** binding["shifts"][0]
+            assert torch.equal(weights[keys[bias]].view(torch.uint8), original[binding["bias"]].view(torch.uint8))
+            keys[op.results[0]] = add
+        else:
+            assert op.name in {"arith.constant", "tensor.splat", "tensor.empty", "func.return"}
+    assert not remaining
+    assert keys[block.last_op.operands[0]] == receipt["outputs"][0]
+    return joined
+
+
+@pytest.mark.parametrize("fixture", [0, 1])
+def test_frozen_placement(two_mlp, frozen, fixture):
+    from collections import Counter
+    from merlin.compiler.discovery.elementwise import computation
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.elementwise import recognize
+    from merlin.oot.placement import PlacedProgram
+    from merlin.oot.repository import hooks
+    from safetensors.torch import load_file
+
+    design, directory = frozen
+    root = directory / str(fixture)
+    bundle, output = root / "bundle", root / "lowered"
+    receipt = json.loads((root / "source.json").read_text())
+    assert receipt["fixture"] == fixture and len(receipt["lineage"]) == 6
+    assert len(receipt["occurrences"]) == 10
+    manifest, = json.loads((bundle / "bundle.json").read_text())["programs"]
+    weights = load_file(bundle / "forward/weights.safetensors")
+    original = load_file(two_mlp.export_dir / "model.safetensors")
+    assert len(manifest["arguments"]) == 5
+    for row in manifest["arguments"]:
+        if row["kind"] == "input":
+            value = load_file(bundle / "forward" / row["source"])[row["key"]]
+            assert value.view(torch.uint8).numpy().tobytes() == two_mlp.fixtures[fixture].inputs[0].read_bytes()
+    module = ir.parse((bundle / "forward/model.mlir").read_text())
+    positions = {op: i for i, op in enumerate(ir.entry_function(module).body.block.ops)}
+    restores = [recognize(computation(op, positions)[2].block) for op in positions
+                if op.attributes.get("prov.aten") == StringAttr("aten.mul.Tensor") and op.name == "linalg.generic"]
+    assert [(s.operation, s.immediate_bits) for s in restores] == [("multiply", (127 - 18) << 7)] * 2
+
+    report = hooks.lower(ROOT, bundle, [design], output, check_level="final",
+                         elements=frozenset({"bf16", "f8E4M3FN"}))
+    assert report["ok"] and report["quantization"]["admitted"] and report["programs"]["forward"]["check"]
+    program = PlacedProgram((output / "forward/interface.mlir").read_text(), design)
+    assert all(d.unit == design.name for d in program.dispatches)
+    assert Counter(d.mapping for d in program.dispatches) == {"mxu1_matmul": 2, "relu": 2, "pack_fp8": 2}
+    joined = _join_placed(program, receipt, weights, original)
+    (root / "placed.json").write_text(json.dumps(joined, indent=2))
+    left, right = (d.call for d in program.dispatches if d.is_tile)
+    left.operands[1], right.operands[1] = right.operands[1], left.operands[1]
+    with pytest.raises(AssertionError, match="ambiguous occurrence"):
+        _join_placed(program, receipt, weights, original)
+
+
+@pytest.mark.parametrize("fault", ["pack", "relu", "tile", "all_linears", "restore", "unlabeled",
+                                   "missing", "refused", "duplicate",
+                                   "activation_edge", "bias_edge", "codes", "exponent", "unit", "output"])
+def test_frozen_lineage_rejects_corruption(two_mlp, frozen, fault):
+    from atlas_mlir.export_intake import load_saved_program
+    from atlas_mlir_native import export_capture as capture, mxu1_capture
+
+    design, directory = frozen
+    root = directory / "0"
+    original, _ = load_saved_program(two_mlp)
+    deployed = torch.export.load(root / "deployed.pt2")
+    receipt = json.loads((root / "source.json").read_text())
+    reports, bindings = receipt["reports"], receipt["bindings"]
+    calls = [n for n in deployed.graph.nodes if n.op == "call_function"]
+    targets = {"pack": torch.ops.atlas_contract.pack_fp8.default, "relu": torch.ops.atlas_contract.relu_bf16.default,
+               "tile": torch.ops.merlin_contract.tile.default}
+    if fault == "all_linears":
+        first, second = bindings
+        for node in calls:
+            label, = node.meta["custom"]["m2m_lineage"]
+            if label in bindings:
+                node.meta["custom"]["m2m_lineage"] = [second if label == first else first]
+    elif fault == "restore":
+        next(n for n in calls if n.target == torch.ops.aten.mul.Tensor).update_arg(1, 2.0 ** -17)
+    elif fault in targets:
+        a, b = (n.meta["custom"] for n in calls if n.target == targets[fault])
+        a["m2m_lineage"], b["m2m_lineage"] = b["m2m_lineage"], a["m2m_lineage"]
+    elif fault == "unlabeled":
+        next(n for n in calls if n.target == torch.ops.aten.full.default).meta.pop("custom")
+    elif fault == "missing":
+        reports.pop()
+    elif fault == "refused":
+        reports[0]["status"] = "refused"
+    elif fault == "duplicate":
+        reports.append(reports[0])
+    elif fault in ("activation_edge", "bias_edge"):
+        target, slot = (targets["tile"], 0) if fault == "activation_edge" else (torch.ops.aten.add.Tensor, 1)
+        a, b = (n for n in calls if n.target == target)
+        b.update_arg(slot, a.args[slot])
+    elif fault == "codes":
+        first = next(n for n in calls if n.target == targets["tile"])
+        key = deployed.graph_signature.inputs_to_buffers[first.args[1].name]
+        deployed.state_dict[key].view(torch.uint8)[0, 0] ^= 1
+    elif fault == "unit":
+        next(iter(bindings.values()))["unit"] = "mxu0"
+    elif fault == "exponent":
+        key = next(iter(bindings.values()))["exponent"]
+        original.state_dict[key].view(torch.uint8)[0, 0] ^= 1
+    else:
+        earlier = next(n for n in calls if n.target == targets["relu"])
+        next(n for n in deployed.graph.nodes if n.op == "output").args = ((earlier,),)
+    with pytest.raises(ValueError, match="lineage|authored site|changed|output edge"):
+        capture.lineage(original, deployed, reports, bindings, mxu1_capture.register_tile(design))
+
+
+@pytest.mark.parametrize("fault", ["missing", "stale", "unadmitted", "other_mapping"])
+def test_frozen_requires_matching_recipe(frozen, fault):
+    from atlas_mlir_native.export_capture import check_recipe
+    from merlin.compiler.interface.tiles import reference_recipe
+
+    design, _ = frozen
+    recipe = reference_recipe(design, "mxu1_matmul")
+    changes = {"missing": None, "stale": dict(recipe, contract_sha256="0" * 64),
+               "unadmitted": dict(recipe, granularity="tensor"),
+               "other_mapping": reference_recipe(design, "mxu0_matmul")}
+    with pytest.raises(ValueError, match="recipe"):
+        check_recipe(ROOT, design, changes[fault])
+
+
+@pytest.mark.parametrize("field", ["codes", "scale_exp", "bias", "activation", "calibration",
+                                   "granularity", "permission", "policy"])
+def test_frozen_rule_checks_each_site(two_mlp, frozen, field):
+    from copy import deepcopy
+    from atlas_mlir.export_intake import load_saved_program
+    from atlas_mlir_native.export_capture import quantizer
+    from m2m.quantize.authored import rewrite
+
+    design, _ = frozen
+    source, _ = load_saved_program(two_mlp)
+    bundle = replace(two_mlp, metadata=deepcopy(two_mlp.metadata))
+    policy = bundle.metadata["policy"]
+    second = policy["sites"]["fc2"]
+    if field in ("codes", "scale_exp", "bias"):
+        key = second["bias"]["tensor"] if field == "bias" else second["weight"][field]
+        source.state_dict[key].view(torch.uint8).reshape(-1)[0] ^= 1
+    elif field == "activation":
+        second["activation"]["exp"] += 1
+    elif field == "calibration":
+        for p in (policy, bundle.metadata["fx_policy"]):
+            p["sites"]["fc2"]["activation"]["tensor"] = "fc1.input_scale_exp"
+    elif field == "permission":
+        for p in (policy, bundle.metadata["fx_policy"]):
+            p["accumulate"]["allowed_mxu"] = ["mxu0", "mxu1"]
+            p["sites"]["fc2"]["allowed_mxu"] = ["mxu0"]
+    elif field == "granularity":
+        for p in (policy, bundle.metadata["fx_policy"]):
+            p["sites"]["fc2"]["weight"]["granularity"] = "tensor"
+    else:
+        del policy["sites"]["fc2"]
+    with pytest.raises(ValueError, match="fc2"):
+        rewrite(source, quantizer(design, source, bundle, {}))
+
+
+def test_frozen_unit_is_local_to_site():
+    from atlas_mlir_native.export_capture import resolve_unit
+
+    policy = {"accumulate": {"mxu": "sa"}, "sites": {"a": {}, "b": {}}}
+    assert resolve_unit(policy, "a") == "mxu1"
+    policy["sites"]["b"]["allowed_mxu"] = ["mxu0"]
+    with pytest.raises(ValueError, match="authorized"):
+        resolve_unit(policy, "b")
+    policy["accumulate"]["allowed_mxu"] = ["mxu0", "mxu1"]
+    assert resolve_unit(policy, "a") == "mxu1"
+    with pytest.raises(ValueError, match="authorized"):
+        resolve_unit(policy, "b")
+    with pytest.raises(ValueError, match="missing policy"):
+        resolve_unit(None, "a")
+
+
+@pytest.mark.parametrize("word", [1, 0x7f80, 0x0080])
+def test_frozen_restore_checks_raw_and_scaled_domain(word):
+    from atlas_mlir_native.export_capture import _Reference
+
+    class Restore(torch.nn.Module):
+        def forward(self, x):
+            return x * (2.0 ** -18)
+
+    value = torch.tensor([word], dtype=torch.uint16).view(torch.bfloat16)
+    model = torch.export.export(Restore(), (value,)).module()
+    with pytest.raises(ValueError, match="finite normal"):
+        _Reference(model).run(value)
