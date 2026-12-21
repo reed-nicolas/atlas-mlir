@@ -60,10 +60,10 @@ def _tile_identity(design, unit):
     return pins
 
 
-def _check_bf16(node, *, whole=True):
+def _check_bf16(node, *, whole=True, batch=False):
     value = node.args[0].meta["val"]
-    if (value.dtype != BF16 or value.device.type != "cpu" or value.ndim != 2
-            or any(n <= 0 or (whole and n % 32) for n in value.shape)):
+    if (value.dtype != BF16 or value.device.type != "cpu" or value.ndim not in ((2, 3) if batch else (2,))
+            or any(n != 1 for n in value.shape[:-2]) or any(n <= 0 or (whole and n % 32) for n in value.shape[-2:])):
         return "requires a CPU BF16 matrix of the supported shape"
 
 
@@ -80,7 +80,7 @@ def pack_rule(scale):
                 or not scale["exponent"][0] <= node.args[4] <= scale["exponent"][1]
                 or node.args[5] not in ("uint8", "float8_e4m3fn")):
             return "requires a static E8M0 exponent and E4M3 codes"
-        return _check_bf16(node, whole=False)
+        return _check_bf16(node, whole=False, batch=True)
 
     return AuthoredRule(torch.ops.atlas.quantize_act.default, _pack, check, "atlas.pack_fp8", (FP8, torch.int32))
 
@@ -102,10 +102,15 @@ class FrozenLinear(torch.nn.Module):
                 self.register_buffer(f"w_{n}_{k}", weight[n:n + 32, k:k + 32].contiguous().view(FP8))
 
     def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt):
-        rows = []
-        height = 32 if isinstance(codes, tuple) else codes.shape[0]
+        if not isinstance(codes, tuple) and codes.ndim > 2:
+            # Rewrite traces a batched input before live panels replace it. Lineage refuses a kept reshape.
+            result = self.forward(codes.reshape(codes.shape[-2:]), exp, weight, weight_exp, bias, dtype, fmt)
+            return result.reshape(*codes.shape[:-1], -1)
+        rows, outputs, depth = [], [], self.depth // 32
+        height = 32 * len(codes) // depth if isinstance(codes, tuple) else codes.shape[0]
         for m in range(0, height, 32):
-            row = codes if height == 32 else codes[m:m + 32]
+            row = (codes[m // 32 * depth:(m // 32 + 1) * depth] if isinstance(codes, tuple)
+                   else codes if height == 32 else codes[m:m + 32])
             if isinstance(row, tuple):
                 panels = dict(zip(range(0, self.depth, 32), row, strict=True))
             else:
@@ -124,9 +129,10 @@ class FrozenLinear(torch.nn.Module):
                 if (panel := getattr(self, f"bias_{32 * j}", None)) is not None:
                     restored = vector_capture.bias_bf16(restored, panel)
                 columns.append(restored)
-            if self.output_panels:
-                return tuple(columns)
+            outputs.extend(columns)
             rows.append(_join(columns, 1))
+        if self.output_panels:
+            return tuple(outputs)
         result = _join(rows, 0)
         return result if bias is None else vector_capture.bias_bf16(result, bias)
 
@@ -192,7 +198,8 @@ def quantizer(design, source, bundle, bindings, selected=None):
              and policy["accumulate"]["readout"] == "bf16", "inconsistent numerical policy")
 
     def check(node):
-        if any(size % 32 for size in node.args[0].meta["val"].shape):
+        shape = node.args[0].meta["val"].shape
+        if any(n != 1 for n in shape[:-2]) or any(size % 32 for size in shape[-2:]):
             return "requires complete activation panels"
         if node.args[5:] != ("bfloat16", "atlas_e4m3") or node.kwargs:
             return "requires an E4M3 linear with BF16 readout"
@@ -234,7 +241,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
                      and _bytes(value) == _bytes(frozen[key]), f"{name}: changed frozen operand {key}")
             return value
 
-        _require(n > 0 and (conv or n % 32 == 0) and codes.meta["val"].shape[1] == k, "expected complete panels")
+        _require(n > 0 and (conv or n % 32 == 0) and codes.meta["val"].shape[-1] == k, "expected complete panels")
         if conv:
             _require(sum((s.get("weight") or {}).get("codes") == weight_policy["codes"]
                          for s in policy["sites"].values()) == 1, f"{name}: ambiguous weight policy")
@@ -320,11 +327,12 @@ def lineage(source, deployed, reports, bindings, design):
         return node.args
 
     def parts(node, count, dim):
+        if isinstance(node, tuple):
+            size, rest = divmod(len(node), count)
+            _require(not rest and (dim == 0 or size == 1), "changed output panels")
+            return [node[i:i + size] for i in range(0, len(node), size)] if dim == 0 else list(node)
         if count == 1:
             return [node]
-        if isinstance(node, tuple):
-            _require(dim == 1 and len(node) == count, "changed output panels")
-            return node
         tensors, *axis = claim(node, torch.ops.aten.cat.default)
         _require(len(tensors) == count and (axis or [0]) == [dim], "changed panel assembly")
         return tensors
@@ -342,7 +350,7 @@ def lineage(source, deployed, reports, bindings, design):
         _require([codes, exponent, bias] == [binding[k] for k in ("codes", "exponent", "bias")],
                  "changed native operand")
         weight = source.state_dict[codes]
-        rows, depth = site.args[0].meta["val"].shape
+        *_, rows, depth = site.args[0].meta["val"].shape
         channels = weight.shape[0]
         conv = site.target is torch.ops.atlas.qconv2d.default
         if conv:
@@ -387,9 +395,10 @@ def lineage(source, deployed, reports, bindings, design):
                     _require(key == f"_m2m_authored_{site.name}.w_{32 * j}_{k}"
                              and _bytes(deployed.state_dict[key]) == _bytes(panel), "changed tile codes")
                     panel = x if panel_input else unslice(unslice(x, depth, 1, k), rows, 0, 32 * i)
-                    _require(packs.setdefault(k if panel_input else 0, panel) is panel, "changed activation panel producer")
+                    _require(packs.setdefault((i, k) if panel_input else 0, panel) is panel,
+                             "changed activation panel producer")
         if panel_input:
-            return producer, tuple(packs[k] for k in range(0, depth, 32))
+            return producer, tuple(packs[key] for key in sorted(packs))
         pack = packs[0]
         if rows % 32 or depth % 32:
             pack, padding = claim(pack, torch.ops.aten.pad.default)
@@ -541,15 +550,19 @@ def _hardware_outputs(bundle, case, target, units):
 
 
 def _input_panels(model, inputs):
-    """Expose complete K panels at a direct live PACK edge, preserving the original column order."""
-    if (len(inputs) != 1 or inputs[0].ndim != 2 or inputs[0].shape[0] != 32
-            or inputs[0].shape[1] <= 32 or inputs[0].shape[1] % 32):
+    """Expose complete row and K panels at a direct live PACK edge, in row-major order."""
+    if len(inputs) != 1:
+        return inputs
+    x, = inputs
+    if (x.ndim not in (2, 3) or any(n != 1 for n in x.shape[:-2]) or any(n % 32 for n in x.shape[-2:])
+            or x.shape[-2:] == (32, 32)):
         return inputs
     arg, = (n for n in model.graph.nodes if n.op == "placeholder")
     targets = {n.target for n in arg.users}
     if _pack not in targets or targets - {_pack, "_guards_fn"}:
         return inputs
-    parts = tuple(t.contiguous() for t in inputs[0].split(32, 1))
+    width = x.shape[-1] // 32
+    parts = tuple(t.contiguous() for row in x.reshape(x.shape[-2:]).split(32, 0) for t in row.split(32, 1))
     with model.graph.inserting_before(arg):
         ports = tuple(model.graph.placeholder(f"{arg.name}_k{i}") for i in range(len(parts)))
     for user in list(arg.users):
@@ -557,7 +570,10 @@ def _input_panels(model, inputs):
             user.update_arg(0, ports)
         else:
             with model.graph.inserting_before(user):
-                user.replace_input_with(arg, model.graph.call_function(torch.cat, (ports, 1)))
+                rows = [model.graph.call_function(torch.cat, (ports[i:i + width], 1))
+                        for i in range(0, len(ports), width)]
+                whole = model.graph.call_function(torch.cat, (rows, 0)) if len(rows) > 1 else rows[0]
+                user.replace_input_with(arg, model.graph.call_function(torch.reshape, (whole, tuple(x.shape))))
     model.graph.erase_node(arg)
     model.graph.set_codegen(torch.fx.graph.CodeGen())
     return parts
@@ -571,14 +587,19 @@ def _save(model, inputs, saved):
             node.update_arg(2, None)
             node.update_arg(3, None)
             layer = model.get_submodule(node.target)
-            # Expose the terminal column panels to Merlin before it verifies the ABI.
-            if (type(layer) is FrozenLinear and len(layer.shifts) > 1 and node.meta["val"].shape[0] == 32
+            # Expose the terminal output panels to Merlin before it verifies the ABI.
+            if (type(layer) is FrozenLinear and len(layer.shifts) * node.meta["val"].shape[-2] > 32
                     and any(user.op == "output" and user.args[0] == (node,) for user in node.users)):
                 layer.output_panels = True
             if hasattr(layer, "bias_0"):
                 node.update_arg(4, None)
     model.graph.eliminate_dead_code()
     program = torch.export.export(torch.fx.GraphModule(model, model.graph), inputs)
+    # Issue each pack beside its first consumer, so an image cut keeps an activation panel with its chain.
+    order = {node: n for n, node in enumerate(program.graph.nodes)}
+    for node in list(program.graph.nodes):
+        if node.target is torch.ops.atlas_contract.pack_fp8.default and node.users:
+            min(node.users, key=order.__getitem__).prepend(node)
     # Discharge the fixture's readout guards before placement. Keep the unused pack exponents for lineage.
     with torch.no_grad():
         program.module()(*inputs)
@@ -637,7 +658,11 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
     with torch.no_grad():
         outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
     expected = _hardware_outputs(bundle, case, output / "goldens", units)
-    logical = [_join(outputs, 1)] if len(expected) == 1 else outputs
+    logical = outputs
+    if len(expected) == 1 and len(outputs) > 1:
+        terminal, = next(n for n in original.graph.nodes if n.op == "output").args[0]
+        width = len(bindings[terminal.name]["shifts"])
+        logical = [_join([_join(outputs[i:i + width], 1) for i in range(0, len(outputs), width)], 0)]
     _require([_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference")
     evidence = {}
