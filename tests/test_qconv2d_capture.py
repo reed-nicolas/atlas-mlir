@@ -1,0 +1,240 @@
+"""Check frozen convolution sites through reload, window gathering, and MXU1 placement."""
+
+from collections import Counter
+from copy import deepcopy
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors.torch import load_file
+
+from atlas_mlir.export_intake import load_saved_program
+from atlas_mlir.torchao import activate
+from atlas_mlir_native import export_capture as capture, mxu1_capture
+from m2m.quantize.authored import rewrite
+from merlin.contracts import load_design
+from merlin.compiler.frontend import ir
+from merlin.compiler.placement import outlined
+from merlin.oot.repository import hooks
+from xdsl.dialects.builtin import StringAttr
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def design():
+    return load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+
+
+@pytest.fixture(scope="module")
+def conv(tmp_path_factory):
+    activate()
+    if path := os.environ.get("ATLAS_QCONV2D"):
+        return capture.load_export(path)
+
+    from scripts.tile_flow import hw_fixtures
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class Window(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(5, 35, 3, stride=2, padding=1)
+            with torch.no_grad():
+                self.conv.weight[32:].mul_(4)  # Distinct calibration for the partial output panel.
+
+        def forward(self, x):
+            return self.conv(x)
+
+    path = tmp_path_factory.mktemp("windows") / "source"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        cases = [(torch.randn(2, 5, 8, 9, dtype=torch.bfloat16),) for _ in range(2)]
+        assert export_module(lambda: Window().bfloat16(), cases, cases,
+                             algo="atlas_v1_awq_tile_static", out_dir=path)["ok"]
+        make_bundle_manifest(path)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CUDA_VISIBLE_DEVICES", "")
+        hw_fixtures.main(["--bundle", str(path), "--out", str(path / "hw"), "--units", "mxu1",
+                          "--threads", "1", "--no-compile"])
+    return capture.load_export(path)
+
+
+@pytest.fixture(scope="module")
+def captured(conv, design, tmp_path_factory):
+    root = tmp_path_factory.mktemp("conv")
+    assert len(conv.fixtures) == 2
+    for case in conv.fixtures:
+        capture.capture(ROOT, design, conv.root, root / str(case.index), fixture=case.index)
+    return root
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_conv_capture(conv, captured, design, index):
+    path = captured / str(index)
+    receipt = json.loads((path / "source.json").read_text())
+    assert receipt["fixture"] == index and len(receipt["lineage"]) == 5
+    assert {r["overload"] for r in receipt["reports"]} == {"atlas.quantize_act.default", "atlas.qconv2d.default"}
+    binding, = receipt["bindings"].values()
+    original = load_file(conv.export_dir / "model.safetensors")
+    channels, depth = original[binding["codes"]].shape
+    actual = load_file(path / "bundle/forward/outputs.safetensors")["out0"]
+    golden = load_file(conv.root / "hw/fixtures_hw_mxu1.safetensors")[f"case_{index}.output_0"]
+    assert torch.equal(actual.view(torch.int16), golden.view(torch.int16))
+    panels = ((actual.numel() // channels + 31) // 32) * ((channels + 31) // 32)
+    tiles = panels * ((depth + 31) // 32)
+    calls = receipt["occurrences"].values()
+    counts = Counter(r["target"] for r in calls)
+    assert counts["aten.im2col.default"] == counts["atlas_contract.pack_fp8.default"] == 1
+    assert counts["merlin_contract.tile.default"] == tiles
+    assert counts["aten.mul.Tensor"] == panels
+    assert sum(len(r["operands"]) == 3 for r in calls if r["target"] == "merlin_contract.tile.default") == tiles - panels
+    report = hooks.lower(ROOT, path / "bundle", [design], path / "lowered", check_level="final",
+                         elements=frozenset({"bf16", "f8E4M3FN"}))
+    assert report["ok"] and report["quantization"]["admitted"] and report["programs"]["forward"]["check"]
+    module = ir.parse((path / "lowered/forward/interface.mlir").read_text())
+    entry = ir.entry_function(module)
+    assert any(op.name == "linalg.generic" and op.attributes.get("prov.aten") == StringAttr("aten.im2col.default")
+               for op in entry.body.block.ops)
+    # Outlined tiles have no site labels. Match the live activation, weight, and optional seed.
+    keys = {arg: attr.data["prov.arg_name"].data for arg, attr in zip(entry.args, entry.arg_attrs, strict=True)}
+    pending = {tuple(row["operands"]): name for name, row in receipt["occurrences"].items()
+               if row["target"] == "merlin_contract.tile.default"}
+    assert len(pending) == tiles
+    for dispatch in outlined.dispatches(module):
+        if dispatch.is_tile:
+            assert dispatch.mapping == "mxu1_matmul"
+            x, w, *seed = dispatch.call.operands
+            activation, = x.owner.attributes["prov.original_sites"]
+            keys[dispatch.call.results[0]] = pending.pop((activation.data, keys[w], *(keys[v] for v in seed)))
+    assert not pending
+
+
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "unit", "activation", "granularity", "stride",
+                                   "scale_operand", "bias_operand", "codes", "scale_exp", "bias"])
+def test_conv_policy(conv, design, fault):
+    source, _ = load_saved_program(conv)
+    bundle = replace(conv, metadata=deepcopy(conv.metadata))
+    for key in ("policy", "fx_policy"):
+        sites = bundle.metadata[key]["sites"]
+        name, = sites
+        site = sites[name]
+        if fault == "missing":
+            sites.clear()
+        elif fault == "duplicate":
+            sites["another"] = site
+        elif fault == "unit":
+            site["allowed_mxu"] = ["mxu0"]
+        elif fault == "activation":
+            site["activation"]["exp"] += 1
+        elif fault == "granularity":
+            site["weight"]["granularity"] = "tensor"
+        elif fault == "stride":
+            site["conv"]["stride"][0] += 1
+        elif fault == "scale_operand":
+            site["weight"]["scale_exp"] = "other.scale_exp"
+        elif fault == "bias_operand":
+            site["bias"]["tensor"] = "other.bias"
+    if fault in ("codes", "scale_exp", "bias"):
+        tensor = site["bias"]["tensor"] if fault == "bias" else site["weight"][fault]
+        source.state_dict[source._atlas_export_prefix + tensor].view(torch.uint8).flatten()[0] ^= 1
+    with pytest.raises(ValueError, match=name):
+        rewrite(source, capture.quantizer(design, source, bundle, {}))
+
+
+@pytest.mark.parametrize("fault", ["panel", "seed", "restore", "window", "lineage"])
+def test_conv_reload(conv, captured, design, fault):
+    source, _ = load_saved_program(conv)
+    receipt = json.loads((captured / "0/source.json").read_text())
+    program = torch.export.load(captured / "0/deployed.pt2")
+    nodes = list(program.graph.nodes)
+    first, second, *_ = [n for n in nodes if n.target == torch.ops.merlin_contract.tile.default]
+    if fault == "panel":
+        name = program.graph_signature.inputs_to_buffers[first.args[1].name]
+        program.state_dict[name].view(torch.uint8)[0, 0] ^= 1
+    elif fault == "seed":
+        second.args = second.args[:6]
+    elif fault == "restore":
+        next(n for n in nodes if n.target == torch.ops.aten.mul.Tensor).update_arg(1, 1.0)
+    elif fault == "window":
+        next(n for n in nodes if n.target == torch.ops.aten.im2col.default).update_arg(4, [1, 1])
+    else:
+        first.meta.pop("custom")
+    with pytest.raises(ValueError, match="changed|lineage"):
+        capture.lineage(source, program, receipt["reports"], receipt["bindings"], mxu1_capture.register_tile(design))
+
+
+def test_conv_site_swap(conv, design, tmp_path):
+    # Reuse the same module twice. Neither a contract check nor weight bytes distinguish the two calls.
+    source, inputs = load_saved_program(conv)
+
+    class Pair(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = source.module()
+
+        def forward(self, x, y):
+            return self.layer(x), self.layer(y)
+
+    args = inputs + load_saved_program(replace(conv, fixtures=conv.fixtures[1:]))[1]
+    pair = torch.export.export(Pair(), args)
+    pair._atlas_export_prefix = "layer." + source._atlas_export_prefix
+    bindings = {}
+    model, reports = rewrite(pair, capture.quantizer(design, pair, conv, bindings))
+    path = tmp_path / "pair.pt2"
+    capture._save(model, args, path)
+    saved = torch.export.load(path)
+    identity = mxu1_capture.register_tile(design)
+    capture.lineage(pair, saved, reports, bindings, identity)
+    left, right = bindings
+    a, b = [next(n for n in saved.graph.nodes if n.target == torch.ops.merlin_contract.tile.default
+                 and n.meta["custom"]["m2m_lineage"] == [site]) for site in (left, right)]
+    original = a.args
+    a.update_arg(1, b.args[1])
+    with pytest.raises(ValueError, match="changed tile codes"):
+        capture.lineage(pair, saved, reports, bindings, identity)
+    a.args = original
+    swap = {left: right, right: left}
+    for node in saved.graph.nodes:
+        if node.op == "call_function":
+            label, = node.meta["custom"]["m2m_lineage"]
+            if label in swap:
+                node.meta["custom"]["m2m_lineage"] = [swap[label]]
+    with pytest.raises(ValueError, match="inconsistent lineage"):
+        capture.lineage(pair, saved, reports, bindings, identity)
+
+
+def test_conv_output_byte(conv, design, monkeypatch, tmp_path):
+    run = capture._Reference.run
+
+    def changed(self, *inputs):
+        outputs = run(self, *inputs)
+        value, = torch.utils._pytree.tree_leaves(outputs)
+        value.view(torch.int16)[0, 0, 0, 0] ^= 1
+        return outputs
+
+    monkeypatch.setattr(capture._Reference, "run", changed)
+    with pytest.raises(ValueError, match="authored output differs from sealed reference"):
+        capture.capture(ROOT, design, conv.root, tmp_path / "corrupt", fixture=1)
+
+
+@pytest.mark.parametrize("word, reason", [(1, "readout"), (0x7f80, "readout"), (0x0080, "restoration")])
+def test_conv_forward_guards(monkeypatch, word, reason):
+    raw = torch.full((32, 32), word, dtype=torch.int16).view(torch.bfloat16)
+    monkeypatch.setattr(capture, "tile", lambda *args: raw)
+    layer = capture.FrozenConv2d((), torch.zeros((32, 32), dtype=torch.uint8), [-17])
+    with pytest.raises(RuntimeError, match=reason):
+        layer(torch.zeros((32, 32), dtype=capture.FP8), None, None, None, None,
+              "bfloat16", "atlas_e4m3", 1, 4, 8)
+
+
+def test_conv_bias_truncation(conv):
+    words = torch.arange(65536).short().view(-1, 1).view(torch.bfloat16)
+    bits = [0, 32768, 0x7fff, 0xff80, 0x7f80, 0x3f80, 0xbf80, 0x7f7f, 0x3b80]
+    bias = torch.tensor(bits).short().view(torch.bfloat16)
+    total = words.float() + bias.float()
+    expected = torch.where(total.isnan(), 0x7fc0, total.view(torch.int32) >> 16).short()
+    assert torch.equal(capture.vector_capture.bias_bf16(words, bias).view(torch.int16), expected)
