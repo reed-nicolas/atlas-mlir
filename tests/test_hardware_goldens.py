@@ -43,29 +43,20 @@ def test_native_fixtures_and_short_cancellation(tmp_path):
                 x, self.exponent[0], self.weight, self.exponent, self.bias, 'bfloat16', 'atlas_e4m3')
             return torch.relu(result)
 
-    model = Linear()
-    torch.export.save(torch.export.export(model, (a,)), tmp_path / 'model.pt2')
+    model = torch.nn.Sequential(Linear())
     second = a.clone()
     second[:, 1:] = 0
-    cases, tensors = [], {}
-    for index, x in enumerate((a, second)):
-        src, dst = f'case_{index}.input_0', f'case_{index}.output_0'
-        cases.append({'inputs': [src], 'outputs': [dst]})
-        tensors[src], tensors[dst] = x, model(x)
-    (tmp_path / 'parity.json').write_text(json.dumps({'cases': cases}))
+    tensors = export(tmp_path, model, (a, second), {'0': {}})
 
     def save():
         save_file(tensors, tmp_path / 'fixtures.safetensors')
-        files = {k: {'sha256': goldens.digest(tmp_path / k)}
-                 for k in ('model.pt2', 'parity.json', 'fixtures.safetensors')}
-        (tmp_path / 'fx_manifest.json').write_text(json.dumps({'native_fp8': True, 'files': files}))
+        seal_files(tmp_path)
 
-    save()
     out = tmp_path / 'results'
     seal = goldens.produce(tmp_path, out)
     assert seal == json.loads((out / 'seal.json').read_text())
     assert seal['goldens_sha256'] == goldens.digest(out / 'goldens.safetensors')
-    assert seal['ipt_variant'] == 'numba' and seal['baseline_exact']
+    assert seal['ipt_variant'] == 'numba' and seal['baseline_exact'] and seal['units'] == {'0': 'mxu1'}
     assert [row['relu_clamps'] for row in seal['cases']] == [1, 1]
     result = load_file(out / 'goldens.safetensors')
     assert result['case_0.output_0'].view(torch.int16)[0, 0] == 0x3680
@@ -79,3 +70,102 @@ def test_native_fixtures_and_short_cancellation(tmp_path):
     (tmp_path / 'parity.json').write_text('{}')
     with pytest.raises(ValueError, match='parity.json differs'):
         goldens.produce(tmp_path, tmp_path / 'bad')
+
+
+def seal_files(fx):
+    files = {k: {'sha256': goldens.digest(fx / k)}
+             for k in ('model.pt2', 'parity.json', 'fixtures.safetensors', 'policy.json')}
+    (fx / 'fx_manifest.json').write_text(json.dumps({'native_fp8': True, 'files': files}))
+
+
+def export(fx, model, inputs, sites, allowed=None):
+    """Save a native FX bundle whose policy authorizes the given units."""
+    fx.mkdir(exist_ok=True)
+    torch.export.save(torch.export.export(model, inputs[:1]), fx / 'model.pt2')
+    cases, tensors = [], {}
+    for index, x in enumerate(inputs):
+        src, dst = f'case_{index}.input_0', f'case_{index}.output_0'
+        cases.append({'inputs': [src], 'outputs': [dst]})
+        tensors[src], tensors[dst] = x, model(x)
+    accumulate = {'mxu': 'ipt'} | ({} if allowed is None else {'allowed_mxu': allowed})
+    (fx / 'parity.json').write_text(json.dumps({'cases': cases}))
+    (fx / 'policy.json').write_text(json.dumps({'accumulate': accumulate, 'sites': sites}))
+    save_file(tensors, fx / 'fixtures.safetensors')
+    seal_files(fx)
+    return tensors
+
+
+def test_each_site_replays_on_its_authorized_unit(tmp_path):
+    hw = goldens.hardware()
+    rng = torch.Generator().manual_seed(64)
+    codes = torch.tensor([0x50, 0xd0, 0x09, 0x88, 0x38, 0xb9, 0x41, 0x22, 0x7e, 0xc6], dtype=torch.uint8)
+    x = codes[torch.randint(len(codes), (4, 64), generator=rng)]
+
+    class Site(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('weight_codes', codes[torch.randint(len(codes), (8, 64), generator=rng)])
+            self.register_buffer('weight_scale_exp', torch.zeros((8, 1), dtype=torch.int32))
+            self.register_buffer('input_scale_exp', torch.zeros(1, dtype=torch.int32))
+
+        def forward(self, x):
+            return torch.ops.atlas.qlinear.default(x, self.input_scale_exp, self.weight_codes,
+                                                   self.weight_scale_exp, None, 'bfloat16', 'atlas_e4m3')
+
+    class Pair(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a, self.b = Site(), Site()
+
+        def forward(self, x):
+            return self.a(x) + self.b(x)
+
+    model = Pair()
+    graph = torch.export.export(model, (x,)).module()
+    words = {unit: goldens.replay(hw, graph, {n.name: (None, unit) for n in graph.graph.nodes}).run(x)
+             for unit in goldens.UNITS}
+    alone = {(site, unit): hw.Replay(torch.export.export(getattr(model, site), (x,)).module(),
+                                     unit=unit, compile=False).run(x)
+             for site in 'ab' for unit in goldens.UNITS}
+    mixed = (alone['a', 'mxu0'].float() + alone['b', 'mxu1'].float()).bfloat16()
+    assert len({value.view(torch.int16).numpy().tobytes() for value in (*words.values(), mixed)}) == 3
+    sites = {name: {'weight': {'codes': f'{name}.weight_codes'}} for name in 'ab'}
+
+    def produce(name, allowed, narrowed=None, selected=None):
+        fx = tmp_path / name
+        export(fx, model, (x,), {k: v | (narrowed or {}).get(k, {}) for k, v in sites.items()}, allowed)
+        seal = goldens.produce(fx, fx / 'out', selected)
+        return seal['units'], load_file(fx / 'out/goldens.safetensors')['case_0.output_0']
+
+    def same(actual, expected):
+        return torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+    # Without allowed_mxu the export assumes MXU1. The ipt label alone never selects a unit.
+    units, value = produce('absent', None)
+    assert units == {'a': 'mxu1', 'b': 'mxu1'} and same(value, words['mxu1'])
+    units, value = produce('ipt-mxu0', ['mxu0'])
+    assert units == {'a': 'mxu0', 'b': 'mxu0'} and same(value, words['mxu0'])
+    narrowed = {k: {'allowed_mxu': ['mxu0']} for k in 'ab'}
+    units, value = produce('narrower', ['mxu1', 'mxu0'], narrowed)
+    assert units == {'a': 'mxu0', 'b': 'mxu0'} and same(value, words['mxu0'])
+    narrowed = {'a': {'allowed_mxu': ['mxu0']}, 'b': {'allowed_mxu': ['mxu1']}}
+    units, value = produce('mixed', ['mxu0', 'mxu1'], narrowed)
+    assert units == {'a': 'mxu0', 'b': 'mxu1'} and same(value, mixed)
+
+    with pytest.raises(ValueError, match='a: mxu1 is not authorized'):
+        produce('reassigned', ['mxu0'], selected={'a': 'mxu1'})
+    with pytest.raises(ValueError, match='b: mxu0 is not authorized'):
+        produce('reassigned-site', ['mxu0', 'mxu1'], narrowed, {'b': 'mxu0'})
+    with pytest.raises(ValueError, match='a: allowed_mxu widens the export'):
+        produce('widened', ['mxu0'], {'a': {'allowed_mxu': ['mxu0', 'mxu1']}})
+
+    # Both units are allowed, so the selection is frozen into the seal and changes output words.
+    with pytest.raises(ValueError, match=r"a: select one of \['mxu0', 'mxu1'\]"):
+        produce('ambiguous', ['mxu0', 'mxu1'])
+    first = produce('first', ['mxu0', 'mxu1'], selected={'a': 'mxu0', 'b': 'mxu0'})
+    second = produce('second', ['mxu0', 'mxu1'], selected={'a': 'mxu1', 'b': 'mxu1'})
+    assert first[0] == {'a': 'mxu0', 'b': 'mxu0'} and second[0] == {'a': 'mxu1', 'b': 'mxu1'}
+    assert same(first[1], words['mxu0']) and same(second[1], words['mxu1']) and not same(first[1], second[1])
+
+    with pytest.raises(ValueError, match='does not read the weight codes of site a'):
+        produce('wrong-site', ['mxu0'], {'a': {'weight': {'codes': 'b.weight_codes'}}})

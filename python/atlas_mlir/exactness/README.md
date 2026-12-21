@@ -18,13 +18,16 @@ python python/atlas_mlir/exactness/goldens.py BUNDLE/fx NEW_DIRECTORY
 ```
 
 For each native FP8 fixture it checks the saved file hashes and replays the unchanged graph against the saved outputs.
-It then uses atlas-torchao's `hw_fixtures` MXU1 replay with `numba` short-sum normalization, RNE scale restoration, and truncating bias.
+It binds each contraction to its export site by module path and replays it on that site's unit with atlas-torchao's `hw_fixtures`, RNE scale restoration, and truncating bias.
+MXU0 rounds after every product (`sa_linear_bits`), and MXU1 uses `numba` short-sum normalization.
+The policy's `allowed_mxu` authorizes units, MXU1 alone when absent, and a site's own list may only narrow it.
+A site with more than one authorized unit needs `--unit SITE=UNIT` with the unit the compiler selected, and any other choice is refused.
 BF16 ReLU clears every sign-set word to zero and preserves all other bits.
 Other operations retain their captured semantics.
 Use these goldens only when the selected units and arithmetic agree with that scope.
 
 The producer uses `safetensors.torch` and the pinned exporter sources.
-It writes `goldens.safetensors` with the original output keys and `seal.json` with the input, output, source, and file digests.
+It writes `goldens.safetensors` with the original output keys and `seal.json` with each site's unit and the input, output, source, and file digests.
 Keep the seal with the export before compiling or comparing an image.
 
 ## Reference model
