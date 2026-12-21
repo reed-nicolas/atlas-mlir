@@ -32,6 +32,7 @@ from .export_loader import _fixtures, _json, _member, _tensors, load_export
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
+_WINDOWS = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -289,11 +290,19 @@ class _Reference(torch.fx.Interpreter):
         return result
 
 
+def _host_operations(source):
+    """Name each exported operation without an authored rule. Capture keeps it on the host unchanged."""
+    authored = {torch.ops.atlas.quantize_act.default, torch.ops.atlas.qlinear.default,
+                torch.ops.atlas.qconv2d.default, torch.ops.aten.relu.default}
+    return [{"site": n.name, "target": str(n.target)} for n in source.graph.nodes
+            if n.op == "call_function" and n.target is not operator.getitem and n.target not in authored]
+
+
 def lineage(source, deployed, reports, bindings, design):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
-    windows = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
-    expected = Counter((n.name, str(n.target), "replaced") for n in native if n.target not in windows)
+    hosts = {row["site"] for row in _host_operations(source)}
+    expected = Counter((n.name, str(n.target), "replaced") for n in native if n.name not in hosts)
     _require(Counter((r["site"], r["overload"], r["status"]) for r in reports) == expected,
              "missing, refused or duplicate authored site")
     live = deployed.graph_signature.user_inputs
@@ -304,8 +313,8 @@ def lineage(source, deployed, reports, bindings, design):
     owners, seen = {}, {}
 
     # The current native site owns every step consumed along its reloaded operand path.
-    def claim(node, target):
-        _require(node.target == target and not node.kwargs and owners.get(node, site) is site,
+    def claim(node, target, kwargs=None):
+        _require(node.target == target and node.kwargs == (kwargs or {}) and owners.get(node, site) is site,
                  f"{site.name}: changed operand edge for {target}")
         owners[node] = site
         return node.args
@@ -406,12 +415,21 @@ def lineage(source, deployed, reports, bindings, design):
             elif site.target is torch.ops.aten.relu.default:
                 node, = claim(node, torch.ops.atlas_contract.relu_bf16.default)
                 site = site.args[0]
-            elif site.target in windows:
+            elif site.target in _WINDOWS:
                 node, *args = claim(node, site.target)
                 _require(tuple(args) == site.args[1:], "changed window arguments")
                 site = site.args[0]
-            else:
+            elif site.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default):
                 site, node = contraction(node, bindings[site.name])
+            else:
+                # A host operation stays as exported, with one tensor operand and the same literals.
+                args = claim(node, site.target, site.kwargs)
+                tensors = [i for i, arg in enumerate(site.args) if isinstance(arg, torch.fx.Node)]
+                _require(len(tensors) == 1 and len(args) == len(site.args) and not any(
+                    isinstance(value, torch.fx.Node) for value in site.kwargs.values()) and all(
+                    a == b for i, (a, b) in enumerate(zip(args, site.args)) if i not in tensors),
+                    f"{site.name}: changed host operation")
+                site, node = site.args[tensors[0]], args[tensors[0]]
         if site in seen:
             _require(node == seen[site], "changed shared operand")
         else:
@@ -627,7 +645,10 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
         reference, evidence = _mxu1_outputs(bundle, case)
         _require(expected == [t.read_bytes() for t in reference], "inconsistent MXU1 fixture replay")
     rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
-    converted, occurrences = convert_checked(deployed, inputs, origins, design, rules, recipe=recipe)
+    # Unchanged host spans are verified separately from authored and window operations.
+    checked = {r["site"] for r in reports} | {n.name for n in original.graph.nodes if n.target in _WINDOWS}
+    device = {site: calls for site, calls in origins.items() if site in checked}
+    converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
                           outputs=outputs)
@@ -644,5 +665,6 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
         "golden_seal_sha256": sha256_file(output / "goldens/seal.json"),
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
+        "host_operations": _host_operations(original),
     })
     return root
