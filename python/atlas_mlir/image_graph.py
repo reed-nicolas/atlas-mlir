@@ -51,9 +51,36 @@ def select_groups(program):
     return {indices: f"atlas_image_{n}" for n, indices in enumerate(sorted(rows))}
 
 
+def sink_allocations(text):
+    """Move each operand-free tensor.empty in the entry block to just before its first user.
+
+    CSE can share one empty between a device restore and a host operation. Left in
+    place it becomes a host region of its own, so its consumer's region gains an
+    extra argument. Next to its user it joins that user's region.
+    """
+    module = ir.parse(text)
+    block = ir.entry_function(module).body.block
+    order = {op: n for n, op in enumerate(block.ops)}
+
+    def top(op):
+        while op.parent_block() is not block:
+            op = op.parent_op()
+        return op
+
+    moved = False
+    for op in list(block.ops):
+        if ir.op_name(op) == "tensor.empty" and not op.operands and op.results[0].uses:
+            first = min((top(use.operation) for use in op.results[0].uses), key=order.__getitem__)
+            if order[first] > order[op] + 1:
+                op.detach()
+                block.insert_op_before(op, first)
+                moved = True
+    return ir.print_generic(module) if moved else text
+
+
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
-    text, out = Path(source).read_text(), Path(out).resolve()
+    text, out = sink_allocations(Path(source).read_text()), Path(out).resolve()
     program = PlacedProgram(text, design)
     if selection is None:
         selection = select_groups(program)
@@ -74,7 +101,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         path.write_text(region)
         deployed, _, temporary = compile_static_host(path, path.parent / "rv64", profile, timeout)
         verifier = native.compile_program(region, path.parent / "native", name=symbol)
-        sites = sorted({site.data for op in ir.parse(region).walk()
+        # An allocation computes nothing; after CSE its provenance may name another site.
+        sites = sorted({site.data for op in ir.parse(region).walk() if ir.op_name(op) != "tensor.empty"
                         for site in op.attributes.get("prov.original_sites", ())})
         regions[symbol] = {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
                            "target_triple": profile.target_triple, "temporary_bytes": temporary, "sites": sites,
