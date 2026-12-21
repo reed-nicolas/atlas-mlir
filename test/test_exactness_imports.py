@@ -6,7 +6,8 @@ import unittest
 from atlas_mlir.deployment_gate import CHECKER
 
 # The interfaces python/atlas_mlir/exactness/README.md declares, besides the standard library and its siblings.
-DECLARED = ('numpy', 'merlin.runtime.host_math_supplier', 'tools.check_program_decode', 'tools.model_instructions')
+DECLARED = ('numpy', 'torch', 'safetensors.torch', 'merlin.runtime.host_math_supplier',
+            'tools.check_program_decode', 'tools.model_instructions')
 
 
 def imported(path):
