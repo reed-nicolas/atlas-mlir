@@ -177,6 +177,42 @@ def test_fp32_softmax_casts_around_its_bf16_rows(tmp_path):
         "aten.to.dtype", "aten._assert_tensor_metadata.default"}
 
 
+class _EntryCastRMSNorm(torch.nn.Module):
+    """The Llama RMSNorm body: FP32 statistics entered and left by casts."""
+
+    def forward(self, x):
+        h = x.to(torch.float32)
+        return (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-5)).to(torch.bfloat16)
+
+
+def test_difference_counts_changed_words_across_zero():
+    from atlas_mlir.exactness.goldens import difference
+
+    got, want = (torch.tensor(w, dtype=torch.int16).view(torch.bfloat16) for w in (
+        [0x3f80, 0x3f82, -0x7fff, -0x8000, 0x7f80, 0x3f80], [0x3f80, 0x3f80, 1, 0, 0x3f80, 0x7fc0]))
+    measured = difference(got, want)
+    assert (measured["words"], measured["words_changed"]) == (6, 5)
+    assert (measured["largest_bf16_steps"], measured["finiteness_changed"]) == (2, 2)
+
+
+def test_entry_cast_rms_chain_places_the_row_program(tmp_path):
+    source = _export(tmp_path / "source", shape=(1, 5, 40), row=_EntryCastRMSNorm())
+    out = tmp_path / "placed"
+    golden, counts = _place(source, out, {"0": "mxu1"})
+    record = json.loads((out / "source.json").read_text())
+    assert not record["host_operations"]
+    assert set(record["lineage"]) == {r["site"] for r in record["reports"]}  # deploy requires every site covered
+    report, = (r for r in record["reports"] if r["overload"] == "aten.rms_norm.default")
+    for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
+        entry = case["bf16_vpu_rows"][report["site"]]
+        assert entry["target"] == "fp32_rms_chain" and entry["program"] == "rms_norm"
+        assert not entry["approved_departure"] and "applied to this chain" in entry["departure"]
+        assert entry["words"] == 250 and 0 < entry["words_changed"] < 250 and 0 < entry["largest_bf16_steps"] <= 8
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    stages = spelled("rms_norm", 50, design.sha256)["stages"]
+    assert len(golden) == 2 and counts["VREDSUM_ROW_BF16"] == sum(s[1] == "VREDSUM_ROW_BF16" for s in stages)
+
+
 class _HostSigmoid(torch.nn.Module):
     def __init__(self):
         super().__init__()
