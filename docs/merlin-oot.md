@@ -1,7 +1,6 @@
 # Compile a placed program on Atlas
 
-Merlin passes a single straight-line entry function containing
-`merlin_iface.tile` operations. The Atlas compiler consumes its input, output
+Merlin passes a `merlin.placed` entry with outlined dispatches. The Atlas compiler consumes its input, output
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles and rounds the partial to BF16 after each
 reduction step. The model47 MXU1 contract accepts an optional BF16 partial
@@ -10,40 +9,42 @@ restoration, bias and other surrounding work.
 
 ## Python environments
 
-The mixed graph runtime uses the `refactor/incremental-migration` checkouts of Merlin
-and the model2MLIR revision pinned by Merlin. The current OOT integration uses
-Python 3.12, PyTorch 2.10.0, TorchAO 0.16.0, and xDSL 0.75.0. Point
-`MERLIN`, `MODEL2MLIR`, and `ATLAS_OOT` to the source trees.
+Use Python 3.12 and install the compiler and test dependencies from the checkout.
+The OOT extra pins Merlin `6c076ccb9`, model2MLIR `1a5a7b6`, xDSL 0.75.0,
+PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
+gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
+at every E8M0 scale code. The pin follows the atlascc compiler environment.
 
 ```sh
-python -m pip install -e "$MERLIN[float-reference]" -e "$MODEL2MLIR[quant]"
-export PYTHONPATH="$ATLAS_OOT/python${PYTHONPATH:+:$PYTHONPATH}"
-python -c 'from merlin.runtime import link_calls, link_regions; from atlas_mlir_native.mixed import compile_mixed'
-```
-
-The OOT modules run from the source checkout so they can resolve the design hooks,
-native tools, and compile driver named by the manifest. The [complete workload
-examples](../examples/merlin_models/README.md) list their model, exporter, and
-numerical checker dependencies. The NPU model runs in its own subprocess environment.
-
-The pinned authored deployment stack also has its own Python 3.12 environment.
-Install `atlas-mlir[oot]` there with PyTorch 2.10.
-
-```sh
-python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-  'torch==2.10.0+cpu' 'atlas-mlir[oot]'
+python -m pip install 'torch==2.10.0+cpu' --index-url https://download.pytorch.org/whl/cpu
+python -m pip install '.[oot,test]'
 python -m pip check
+python -c 'from atlas_mlir.torchao import setup; setup()'
 ```
 
-That extra pins the deployment revisions of Merlin and model2MLIR with xDSL 0.72.0. Keep the Torch 2.11 exporter
-and the Python 3.14 numerical checker in their own environments. The standalone capture API uses
-`atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
-the native OOT tools.
+Set `MERLIN` to the matching Merlin checkout for the Atlas design.
+The exporter and the numerical checker use separate environments.
+Build Penguin in a clean checkout from the Atlas compiler root.
+
+```sh
+export ATLAS_PENGUIN_ROOT="$PWD/out/package-penguin"
+git clone https://github.com/ucb-ee194-tapeout/penguin-perfmodel "$ATLAS_PENGUIN_ROOT"
+git -C "$ATLAS_PENGUIN_ROOT" checkout 6184baa9c659e76b5cc6c053dfd2dac0b04f77b9
+python -m atlas_mlir.penguin "$ATLAS_PENGUIN_ROOT"
+export MERLIN_PENGUIN_PERFMODEL="$ATLAS_PENGUIN_ROOT/target/release/npu-model-rs"
+```
+
+The builder checks the revision, runs Cargo with `--locked --release --features rtl-numerics`,
+and probes the Atlas configuration. Keep the local `npu-model-rs.build.json`
+beside the executable. The checker verifies its revision, command, and SHA-256
+before use. Rebuild with the same command after changing toolchains.
 
 ## Build the native tools
 
 ```sh
 export MLIR_DIR="$LLVM_INSTALL/lib/cmake/mlir"
+export PYTHONPATH="$MERLIN/src:$MERLIN${PYTHONPATH:+:$PYTHONPATH}"
+export ATEN_CPU_CAPABILITY=default
 export MERLIN_OOT_DESIGN="$MERLIN/examples/designs/atlas/spec"
 python tools/build_oot.py
 python tests/test_merlin_oot_compiler.py

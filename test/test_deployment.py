@@ -28,7 +28,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(set(urls), {"merlin", "m2m"})
         self.assertIn("xdsl==0.75.0", requirements)
         self.assertIn(provenance.PINS["merlin"], urls["merlin"])
-        self.assertTrue(urls["m2m"].endswith(provenance.PINS["m2m"]))
+        self.assertIn(provenance.PINS["m2m"], urls["m2m"])
 
     def test_install_pins_parse_wheel_requirements(self):
         merlin = "https://example.invalid/merlin/archive/" + "a" * 40 + ".zip"
@@ -86,7 +86,7 @@ def test_retired_per_call_reference_api_is_absent():
 
 
 def test_capture_provenance_records_the_selected_exporter_pin():
-    versions = {"xdsl": "0.75.0", "torch": "2.10.0+cpu"}
+    versions = {"xdsl": "0.75.0", "torch": "2.10.0+cpu", "torchao": "0.17.0"}
     with patch.object(provenance, "unique_plugins"), patch.object(provenance, "build_record", return_value={}), \
          patch.object(provenance, "dependency_record",
                       side_effect=lambda name: {"version": versions.get(name, "pinned")}):
@@ -94,3 +94,23 @@ def test_capture_provenance_records_the_selected_exporter_pin():
         versions["xdsl"] = "0.68.0"
         with pytest.raises(toolchain.ToolchainError, match="pinned xDSL"):
             provenance.environment_record(capture=True)
+
+
+def test_penguin_requires_a_matching_build_receipt(tmp_path):
+    from atlas_mlir import penguin
+
+    runner = tmp_path / penguin.RUNNER
+    runner.parent.mkdir(parents=True)
+    runner.write_bytes(b"original")
+    with pytest.raises(ValueError, match="Missing recorded"):
+        penguin.verify_runner(runner)
+    runner.with_suffix(".build.json").write_text("{}")
+    with patch.object(penguin, "_check_source"), pytest.raises(ValueError, match="differs from the recorded"):
+        penguin.verify_runner(runner)
+
+
+def test_provenance_refuses_another_merlin():
+    with patch.object(provenance.metadata, "distribution") as distribution:
+        distribution.return_value.read_text.return_value = '{"vcs_info": {"commit_id": "other"}}'
+        with pytest.raises(toolchain.ToolchainError, match="merlin must be installed from commit"):
+            provenance.dependency_record("merlin")

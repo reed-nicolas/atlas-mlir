@@ -16,7 +16,7 @@ from .pack_lane import pack_bf16_lane
 from .tile_abi import MAPPING
 
 POLICY = "mxu1-model47-e4m3-cap448-anchor-bf16-seeded-ordered-v1"
-EXPORTER_REVISION = "6400f1258dadc7c14ce623320062adda42cd826f"
+EXPORTER_REVISION = "eea3faeedf42bf48673a353e86424443fd7990f4"
 EXPORTER_FILE = "src/reference/ref_numerics.py"
 EXPORTER_SHA256 = "3d9c8c4284121c6f8b71b75643619b61669796597112cd1969173223eedea470"
 IPT_FILE = "src/mxu/accum_torch.py"
