@@ -17,7 +17,8 @@ from m2m.api import convert
 from m2m.bundle import write_manifest, write_program
 from m2m.contract_tile import tile
 from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
-from m2m.quantize.authored import AuthoredQuantizer, AuthoredRule, rewrite
+from m2m.quantize.authored import AuthoredRule, rewrite
+from merlin.compiler.quantization.rows import RowQuantizer
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.compiler.interface.tiles import RECIPE_SET, reference_recipe, source_tiles
 from merlin.oot.repository import hooks
@@ -248,13 +249,53 @@ class CaptureRefusal(ValueError):
     """An authored rule declined the export before binding any parameters."""
 
 
-class _ExportQuantizer(AuthoredQuantizer):
+def _panel_paths(model):
+    """Find whole input and output grids carried through private chains of pointwise calls."""
+    from .row_capture import ACTIVATIONS
+
+    def rule(node):
+        return node.meta.get("m2m_authored_annotation", {}).get("rule")
+
+    def path(node):
+        chain = []
+        while rule(node) in ACTIVATIONS.values() and len(node.users) == 1:
+            chain.append(node)
+            node, = node.users
+        return node, chain
+
+    tiled = set()
+    inputs = [n for n in model.graph.nodes if n.op == "placeholder"]
+    if len(inputs) == 1:
+        arg, = inputs
+        paths = [path(n) for n in arg.users if n.target != "_guards_fn"]
+        if paths and all(rule(end) == "atlas.pack_fp8" for end, _ in paths):
+            tiled.add(arg)
+            for _, chain in paths:
+                tiled.update(chain)
+    for node in model.graph.nodes:
+        if rule(node) == "atlas.qlinear" and len(node.users) == 1:
+            end, chain = path(next(iter(node.users)))
+            if end.op == "output" and len(end.args[0]) == 1:
+                tiled.add(node)
+                tiled.update(chain)
+    return tiled
+
+
+class _ExportQuantizer(RowQuantizer):
     def validate(self, model):
+        from .row_capture import ACTIVATIONS
+
         super().validate(model)
+        tiled = _panel_paths(model)
         for node in model.graph.nodes:
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
+            if report and (node.target in ACTIVATIONS or report["rule"] in ("layer_norm", "rms_norm", "softmax")):
+                x = node.args[0].meta["val"]
+                if x.dtype != BF16 or x.ndim < 2 or (tuple(x.shape) != (32, 32) and node not in tiled):
+                    raise CaptureRefusal(f"{node.name} ({report['rule']}): requires complete BF16 tiles "
+                                         "or a panelled pointwise input or output")
 
 
 def quantizer(design, source, bundle, bindings, selected=None):
@@ -343,7 +384,10 @@ def quantizer(design, source, bundle, bindings, selected=None):
         module.site = node.name
         return module
 
-    return _ExportQuantizer([
+    from examples.designs.atlas.spec import rows
+    from . import row_capture
+
+    return row_capture.quantizer(design, rows, quantizer_type=_ExportQuantizer, extra_rules=[
         pack_rule(scale),
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),
@@ -386,6 +430,8 @@ def _host_operations(source, reports):
 
 def lineage(source, deployed, reports, bindings, design, *, ports=False, panelled=()):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
+    from .row_capture import ACTIVATIONS, claim_row
+
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
     hosts = {row["site"] for row in _host_operations(source, reports)}
     expected = Counter((n.name, str(n.target), "replaced") for n in native if n.name not in hosts)
@@ -453,7 +499,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 node, *window = claim(node, torch.ops.aten.slice.Tensor)
                 _require(window == [dim, 0, size], "changed output crop")
         weight = torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32))
-        panel_input = ports and producer.args[0].name in inputs
+        origin = producer.args[0]
+        while origin.target in ACTIVATIONS:
+            origin = origin.args[0]
+        panel_input = ports and origin.name in inputs
         packs = {}
         height, width = -(-rows // 32), len(shifts)
         if terminal:
@@ -499,7 +548,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
 
     original, results = outputs(source), outputs(deployed)
     if len(original) == 1 and len(results) > 1:
-        _require(original[0].target is torch.ops.atlas.qlinear.default, "unexpected split output")
+        _require(panelled, "unexpected split output")
         results = (results,)
     pending = list(zip(original, results, strict=True))
     while pending:
@@ -545,6 +594,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append((site.args[0], node))
         elif site.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default):
             pending.append(contraction(node, bindings[site.name]))
+        elif site.name not in hosts:
+            pending.append(claim_row(site, node, design.sha256, claim))
         else:
             # A host operation stays as exported, with the same literals. Each tensor operand is followed.
             args = claim(node, site.target, site.kwargs)
@@ -661,20 +712,19 @@ def _hardware_outputs(bundle, case, target, units):
     return [_bytes(tensors[t.name]) for t in case.outputs]
 
 
-def _input_panels(model, inputs):
-    """Expose zero-padded 32 by 32 panels, row-major, at a direct live PACK edge."""
+def _input_panels(model, inputs, tiled):
+    """Expose zero-padded live panels in row-major order up to PACK."""
     if len(inputs) != 1 or inputs[0].ndim < 2 or tuple(inputs[0].shape) == (32, 32):
         return inputs, None
     arg, = (n for n in model.graph.nodes if n.op == "placeholder")
-    targets = {n.target for n in arg.users}
-    if _pack not in targets or targets - {_pack, "_guards_fn"}:
+    if arg not in tiled:
         return inputs, None
     shape = tuple(inputs[0].shape)
     parts = panels(inputs[0])
     with model.graph.inserting_before(arg):
         ports = tuple(model.graph.placeholder(f"{arg.name}_k{i}") for i in range(len(parts)))
     for user in list(arg.users):
-        if user.target is _pack:
+        if user.target != "_guards_fn":
             user.update_arg(0, ports)
         else:
             with model.graph.inserting_before(user):
@@ -684,7 +734,7 @@ def _input_panels(model, inputs):
     return parts, shape
 
 
-def _save(model, inputs, saved):
+def _save(model, inputs, saved, tiled=()):
     # The bound panels and restore literals replace both frozen weight operands.
     # Leaving the old get_attrs live exports duplicate, unused inputs to the ABI.
     panelled = set()
@@ -694,8 +744,7 @@ def _save(model, inputs, saved):
             node.update_arg(3, None)
             layer = model.get_submodule(node.target)
             # Expose the terminal output panels to Merlin before it verifies the ABI.
-            if (type(layer) is FrozenLinear and tuple(node.meta["val"].shape) != (32, 32)
-                    and any(user.op == "output" and user.args[0] == (node,) for user in node.users)):
+            if node in tiled and tuple(node.meta["val"].shape) != (32, 32):
                 layer.output_panels = True
                 panelled.add(layer.site)
             if hasattr(layer, "bias_0"):
@@ -754,8 +803,9 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     saved = output / "deployed.pt2"
-    inputs, layout = _input_panels(model, inputs)
-    panelled = _save(model, inputs, saved)
+    tiled = _panel_paths(model)
+    inputs, layout = _input_panels(model, inputs, tiled)
+    panelled = _save(model, inputs, saved, tiled)
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled)
     with torch.no_grad():
@@ -769,11 +819,14 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
     if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
         reference, evidence = _mxu1_outputs(bundle, case)
         _require(expected == [t.read_bytes() for t in reference], "inconsistent MXU1 fixture replay")
-    rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
+    from . import row_capture
+
+    rules = {**row_capture.decompositions(design), **vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
     # Unchanged host spans are verified separately from authored and window operations.
     checked = {r["site"] for r in reports} | {n.name for n in original.graph.nodes if n.target in _WINDOWS}
     device = {site: calls for site, calls in origins.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
+    row_capture.expand_rows(converted, design)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
                           outputs=outputs)

@@ -22,7 +22,7 @@ from merlin.verification.numerical import load_program
 from test_mixed_matrix_image import ROOT, check_pair
 
 
-def _export(path, *, width=32, allowed=None, sites=None, shape=None):
+def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False):
     activate()
     from exporter import quant_export
     from scripts.tile_flow.export_module import export_module
@@ -32,7 +32,12 @@ def _export(path, *, width=32, allowed=None, sites=None, shape=None):
             layer = torch.nn.Linear(shape[-1], 50)
             with torch.no_grad():
                 layer.weight[32:] *= 16  # a distinct exponent for the tail panel
-            return torch.nn.Sequential(layer).bfloat16()
+            layers = [layer]
+            if row is not None:
+                layers.insert(0 if before else 1, row)
+            return torch.nn.Sequential(*layers).bfloat16()
+        if row is not None:
+            return torch.nn.Sequential(torch.nn.Linear(32, 32, bias=False), row).bfloat16()
         if width == 64:
             return torch.nn.Sequential(torch.nn.Linear(64, 32, bias=False)).bfloat16()
         return torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.ReLU(),
@@ -109,6 +114,13 @@ def test_leading_dimension_and_tails_reach_placed_tiles(tmp_path):
         assert counts["VMATMUL_MXU1"] == counts["VMATMUL_ACC_MXU1"] == 2
 
 
+@pytest.mark.parametrize("before", [False, True])
+def test_activation_on_padded_panels(tmp_path, before):
+    source = _export(tmp_path / "source", shape=(1, 5, 40), row=torch.nn.SiLU(), before=before)
+    golden, counts = _place(source, tmp_path / "placed", {"1" if before else "0": "mxu1"})
+    assert len(golden) == counts["VEXP"] == counts["VRECIP_BF16"] == 2
+
+
 def test_site_permissions_reach_placed_tiles(tmp_path):
     both = ["mxu0", "mxu1"]
     mixed = {"0": "mxu0", "2": "mxu1"}
@@ -142,3 +154,30 @@ def test_seed_and_restore_match_the_selected_hardware_golden(tmp_path):
     (source.export_dir / "policy.json").unlink()
     with pytest.raises(ValueError, match="missing inventory member"):
         load_export(source.root)
+
+
+@pytest.mark.parametrize("row,program", [
+    (torch.nn.GELU(), "gelu_tanh"),
+    (torch.nn.GELU(approximate="tanh"), "gelu_tanh"),
+    (torch.nn.Sigmoid(), "sigmoid"),
+    (torch.nn.SiLU(), "silu"),
+    (torch.nn.Softmax(dim=-1), "softmax"),
+    (torch.nn.RMSNorm(32, elementwise_affine=False), "rms_norm"),
+    (torch.nn.LayerNorm(32, elementwise_affine=False), "layer_norm"),
+])
+def test_export_places_declared_rows(tmp_path, row, program):
+    from collections import Counter
+
+    source = _export(tmp_path / "source", row=row)
+    out = tmp_path / "placed"
+    _, counts = _place(source, out, {"0": "mxu1"})
+    assert not json.loads((out / "source.json").read_text())["host_operations"]
+    for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
+        entry, = case["bf16_vpu_rows"].values()
+        assert entry["approved_departure"] and entry["program"] == program
+        if isinstance(row, torch.nn.GELU):
+            assert entry["approximate"] == row.approximate
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    stages = design.software["row_programs"][program]["stages"]
+    expected = Counter(["VFP8PACK", "VMATMUL_MXU1", "VMUL_BF16", *(s[1] for s in stages)])
+    assert {op: counts[op] for op in expected} == expected

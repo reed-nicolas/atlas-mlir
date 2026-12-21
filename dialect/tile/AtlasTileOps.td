@@ -42,6 +42,27 @@ def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
 
+def AtlasTile_SplatOp : AtlasTile_Op<"splat", [Pure]> {
+  let arguments = (ins ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<65535>]>:$bits);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_BinaryOp : AtlasTile_Op<"binary", [Pure]> {
+  let arguments = (ins AtlasTileTensor<BF16>:$lhs, AtlasTileTensor<BF16>:$rhs, StrAttr:$kind);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_UnaryOp : AtlasTile_Op<"unary", [Pure]> {
+  let arguments = (ins AtlasTileTensor<BF16>:$input, StrAttr:$kind);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
+def AtlasTile_ReduceOp : AtlasTile_Op<"reduce", [Pure]> {
+  let summary = "Fill each row with its BF16 reduction";
+  let arguments = (ins AtlasTileTensor<BF16>:$input, StrAttr:$kind);
+  let results = (outs AtlasTileTensor<BF16>:$result);
+}
+
 def AtlasTile_ScaleOp : AtlasTile_Op<"scale", [Pure]> {
   let summary = "Multiply each BF16 lane by a BF16 immediate";
   let arguments = (ins AtlasTileTensor<BF16>:$input,

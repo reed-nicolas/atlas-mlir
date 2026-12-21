@@ -138,10 +138,14 @@ class AtlasTileTests(unittest.TestCase):
         check = compiler["check_image"]
         scales = {"left": 127, "right": 128}
         immediates = {"a1": 16128, "a2": 16000}
-        options = dict(mappings=(), residency=(), pack_scales=scales, immediates=immediates, sites=sites)
+        binary_sites = {k: ("VMUL_BF16", 1, v) for k, v in immediates.items()}
+        options = dict(mappings=(), residency=(), pack_scales=scales, binary_sites=binary_sites, sites=sites)
         _, _, packs, factors = check(design, image, {"VFP8PACK": 2, "VLI_ALL": 2, "VMUL_BF16": 2}, **options)
         self.assertEqual({key: row["immediate_bits"] for key, row in factors.items()}, immediates)
         self.assertEqual({key: row["scale_code"] for key, row in packs.items()}, scales)
+        wrong = {**binary_sites, "a1": ("VMUL_BF16", 0, immediates["a1"])}
+        with self.assertRaisesRegex(ValueError, "no matching immediate"):
+            check(design, image, {}, **{**options, "binary_sites": wrong})
 
         words = [word for (word,) in struct.iter_unpack("<I", image)]
         instructions = design.isa["instructions"]

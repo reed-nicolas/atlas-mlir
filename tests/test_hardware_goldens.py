@@ -24,6 +24,18 @@ def test_relu_clamps_only_bf16_sign_bits():
     assert not torch.equal(torch.relu(x).view(torch.int16), actual)
 
 
+def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
+    x = torch.full((32, 32), -88.5, dtype=torch.bfloat16)
+    aten = torch.ops.aten
+    for target, bits in [(aten.sigmoid.default, 0x7f80), (aten.silu.default, 0xff80)]:
+        actual = goldens._row(target, (x,), {})
+        assert (actual.view(torch.uint16) == bits).all()
+    with pytest.raises(ValueError, match="last-axis softmax"):
+        goldens._row(aten.softmax.int, (x, 0), {})
+    with pytest.raises(ValueError, match="unweighted"):
+        goldens._row(aten.layer_norm.default, (x, [32], x[0]), {})
+
+
 def test_native_fixtures_and_short_cancellation(tmp_path):
     hw = goldens.hardware()
     # The reset panel from test_quantized_sections. The old variant misses by one word.

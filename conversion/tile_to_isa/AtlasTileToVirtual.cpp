@@ -111,7 +111,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     }
     SmallVector<Operation *> tiles, contractions;
     for (Operation &operation : source.front().without_terminator()) {
-      if (!isa<MXU0MatmulOp, MXU1MatmulOp, ReluOp, PackFP8Op, ScaleOp, BiasOp>(operation)) {
+      if (!isa<MXU0MatmulOp, MXU1MatmulOp, ReluOp, PackFP8Op, ScaleOp, BiasOp,
+               SplatOp, BinaryOp, UnaryOp, ReduceOp>(operation)) {
         operation.emitError("unexpected operation in physical tile graph");
         return signalPassFailure();
       }
@@ -201,6 +202,26 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         auto lowered = VirtualPackFP8Op::create(b, loc, fp8, valueOf(pack.getInput()),
                                                  pack.getScaleCodeAttr());
         results[pack.getResult()] = lowered.getResult();
+        continue;
+      }
+      if (auto splat = dyn_cast<SplatOp>(tile)) {
+        results[splat.getResult()] = VirtualVPUSplatOp::create(b, loc, bf16, splat.getBitsAttr()).getDst();
+        continue;
+      }
+      if (auto binary = dyn_cast<BinaryOp>(tile)) {
+        Value lhs = valueOf(binary.getLhs());
+        Value rhs = binary.getLhs() == binary.getRhs() ? lhs : valueOf(binary.getRhs());
+        results[binary.getResult()] = VirtualVPUBinaryOp::create(b, loc, bf16, lhs, rhs, binary.getKind()).getDst();
+        continue;
+      }
+      if (auto unary = dyn_cast<UnaryOp>(tile)) {
+        results[unary.getResult()] = VirtualVPUUnaryOp::create(
+            b, loc, bf16, valueOf(unary.getInput()), unary.getKind()).getDst();
+        continue;
+      }
+      if (auto reduce = dyn_cast<ReduceOp>(tile)) {
+        results[reduce.getResult()] = VirtualVPUReduceOp::create(
+            b, loc, bf16, valueOf(reduce.getInput()), reduce.getKind()).getDst();
         continue;
       }
       if (auto scale = dyn_cast<ScaleOp>(tile)) {

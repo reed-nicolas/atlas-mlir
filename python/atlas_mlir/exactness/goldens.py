@@ -96,14 +96,89 @@ def select_units(hw, graph, policy, selected=None):
     return units
 
 
+def _row(target, args, kwargs):
+    """Independent chip sequences using the pinned Penguin RTL arithmetic."""
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    _, rtl = penguin()
+    aten = torch.ops.aten
+    binary, unary = rtl.binary, rtl.unary
+    value = args[0]
+    if value.dtype != torch.bfloat16 or value.ndim < 2:
+        raise ValueError("row replay requires BF16 rows")
+    if kwargs and (target != aten.gelu.default or set(kwargs) != {"approximate"}
+                   or kwargs["approximate"] not in ("none", "tanh")):
+        raise ValueError("unexpected row parameters")
+    x = value.view(torch.uint16).numpy()
+    if target == aten.gelu.default:
+        cube = binary("mul", binary("mul", x, x), x)
+        inner = binary("add", x, binary("mul", cube, 0x3d37))
+        gate = unary("tanh", binary("mul", inner, 0x3f4c))
+        result = binary("mul", x, binary("mul", binary("add", gate, 0x3f80), 0x3f00))
+    elif target in (aten.silu.default, aten.sigmoid.default):
+        negative = binary("max", binary("sub", 0, x), 0xc300)
+        gate = unary("rcp", binary("add", 0x3f80, unary("exp", negative)))
+        result = binary("mul", x, gate) if target == aten.silu.default else gate
+    else:
+        if x.ndim != 2 or x.shape[1] != 32:
+            raise ValueError("row reduction replay requires complete 32-column rows")
+
+        def total(data):
+            return rtl.row_sum(data)[:, None]
+
+        def word(number):
+            return torch.tensor(number, dtype=torch.bfloat16).view(torch.uint16).item()
+
+        if target in (aten.softmax.int, aten._softmax.default):
+            if args[1] not in (-1, 1) or (len(args) > 2 and args[2] not in (None, False, value.dtype)):
+                raise ValueError("expected last-axis softmax without a dtype change")
+            peak = x[:, :1]
+            for column in range(1, x.shape[1]):
+                peak = binary("max", peak, x[:, column:column + 1])
+            x = unary("exp", binary("max", binary("sub", x, peak), 0xc300))
+            scale = unary("rcp", total(x))
+        else:
+            layer = target == aten.layer_norm.default
+            index = 4 if layer else 3
+            if list(args[1]) != [x.shape[1]] or any(v is not None for v in args[2:index]):
+                raise ValueError("expected unweighted last-axis normalization")
+            eps = args[index] if len(args) > index else None
+            if eps is None:
+                eps = 1e-5 if layer else torch.finfo(torch.float32).eps
+            inv = word(1 / x.shape[1])
+            if layer:
+                x = binary("sub", x, binary("mul", total(x), inv))
+            square = binary("mul", x, x) if layer else unary("square", x)
+            variance = binary("mul", total(square), inv)
+            scale = unary("rcp", unary("sqrt", binary("add", variance, word(eps))))
+        result = binary("mul", x, scale)
+    return torch.from_numpy(result).view(torch.bfloat16)
+
+
 def replay(hw, graph, units=None):
-    """Keep the captured graph except for hardware contractions and BF16 sign clamp."""
+    """Replay the captured graph with the authorized matrix and vector arithmetic."""
     class Hardware(hw.Replay):
         clamps = 0
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.rows = {}
 
         def run_node(self, n):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
+            aten = torch.ops.aten
+            if n.op == "call_function" and n.target in (
+                    aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
+                    aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
+                from atlas_mlir_native.reference_eval.device import MODEL_REVISION
+
+                row = {"target": str(n.target), "penguin_rtl": MODEL_REVISION, "approved_departure": True,
+                       "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
+                if n.target == aten.gelu.default:
+                    row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
+                self.rows[n.name] = row
+                return _row(n.target, *self.fetch_args_kwargs_from_env(n))
             return super().run_node(n)
 
         def call_function(self, target, args, kwargs):
@@ -162,6 +237,7 @@ def produce(fx, out, selected=None):
                 raise ValueError(f'{name} changed shape or dtype')
             goldens[name] = value.contiguous()
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
+                        'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
                         'outputs': {k: tensor_digest(goldens[k]) for k in outputs}})
     out.mkdir(parents=True, exist_ok=False)

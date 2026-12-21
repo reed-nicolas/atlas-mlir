@@ -181,6 +181,8 @@ class _Unary(torch.nn.Module):
         self.program, self.digest = program, digest
 
     def forward(self, x, *, approximate="none"):
+        if isinstance(x, tuple):
+            return tuple(unary(panel, self.program, self.digest) for panel in x)
         return unary(x, self.program, self.digest)
 
 
@@ -239,16 +241,76 @@ def timestep_rules(design):
             AuthoredRule(aten.cos.default, _Unary("cos", digest), _trig, "cos")]
 
 
-def quantizer(design, reference, *, extra_rules=()):
+ACTIVATIONS = {torch.ops.aten.silu.default: "silu", torch.ops.aten.sigmoid.default: "sigmoid",
+               torch.ops.aten.gelu.default: "gelu_tanh"}
+
+
+def quantizer(design, reference, *, extra_rules=(), quantizer_type=RowQuantizer):
     digest = register_rows(design, reference)
-    aten = torch.ops.aten
-    activations = [AuthoredRule(target, _Unary(name, digest), _activation, name) for target, name in
-                   [(aten.silu.default, "silu"), (aten.sigmoid.default, "sigmoid"), (aten.gelu.default, "gelu_tanh")]]
-    return RowQuantizer(
+    activations = [AuthoredRule(target, _Unary(name, digest), _activation, name)
+                   for target, name in ACTIVATIONS.items()]
+    return quantizer_type(
         lambda x, eps: rms_norm(x, eps, digest),
         lambda x, eps: layer_norm(x, eps, digest),
         extra_rules=[*softmax_rules(lambda x: softmax(x, digest)), *activations, *extra_rules],
     )
+
+
+def claim_row(site, node, digest, claim):
+    """Check the saved row call against the original overload and scalar arguments."""
+    aten, contract = torch.ops.aten, torch.ops.atlas_contract
+    if site.op == "call_module":  # The row-only replay starts at the rewritten graph.
+        rule = site.meta["m2m_authored_annotation"]["rule"]
+    elif site.target in ACTIVATIONS:
+        rule = ACTIVATIONS[site.target]
+    elif site.target in (aten.softmax.int, aten._softmax.default):
+        rule = "softmax"
+    else:
+        _require(site.target in (aten.rms_norm.default, aten.layer_norm.default), "unknown authored row")
+        rule = "rms_norm" if site.target == aten.rms_norm.default else "layer_norm"
+    if rule in ("rms_norm", "layer_norm"):
+        value, eps, pin = claim(node, getattr(contract, rule).default)
+        _require(eps == _epsilon(site, rule == "rms_norm"), "changed normalization epsilon")
+    elif rule == "softmax":
+        value, pin = claim(node, contract.softmax.default)
+    else:
+        if isinstance(node, tuple):
+            return site.args[0], tuple(claim_row(site, part, digest, claim)[1] for part in node)
+        value, program, pin = claim(node, contract.unary.default)
+        _require(program == rule, "changed activation")
+    _require(pin == digest, "changed row design")
+    return site.args[0], value
+
+
+def _epsilon(site, rms):
+    index = 3 if rms else 4
+    eps = site.args[index] if len(site.args) > index else None
+    if eps is None:
+        return torch.finfo(torch.float32).eps if rms else 1e-5
+    return eps
+
+
+def expand_rows(converted, design):
+    """Expand verified row calls before Merlin's ordinary elementwise discovery."""
+    from m2m.ir.text import module_to_text
+    from merlin.compiler.interface.rows import emit_rows
+    from xdsl.rewriter import Rewriter
+
+    rows = [op for op in converted.module.walk() if isinstance(op, RowOp)]
+    for op in rows:
+        _require(op.design_sha256.data == design.sha256, "row design mismatch")
+        inputs = list(op.operands)
+        if op.epsilon is not None:
+            width = op.input.type.get_shape()[-1]
+            inputs.extend(torch.tensor([1 / width, op.epsilon.value.data], dtype=torch.bfloat16)
+                          .view(torch.uint16).tolist())
+        stages = emit_rows(design, op.program.data, *inputs)
+        for stage in stages[1::2]:
+            stage.attributes.update({k: v for k, v in op.attributes.items() if k.startswith("prov.")})
+        Rewriter.replace_op(op, stages)
+    if rows:
+        converted.module.verify()
+        converted.mlir_text = module_to_text(converted.module)
 
 
 def lineage(model, deployed, reports, digest):
@@ -267,33 +329,30 @@ def lineage(model, deployed, reports, digest):
         _require(report["site"] in label, f"{site.name}: inconsistent source lineage")
         calls = []
 
-        def claim(call, target, *pins, operands=1):
-            _require(_call(call, target, operands + len(pins)) and call.args[operands:] == pins,
-                     f"{site.name}: changed call or literal for {rule}")
+        def claim(call, target):
+            _require(call.op == "call_function" and call.target == target and not call.kwargs,
+                     f"{site.name}: changed call for {rule}")
             _require((call.meta.get("custom") or {}).get("m2m_lineage") == label,
                      f"{site.name}: inconsistent lineage")
             calls.append(call.name)
-            return call.args[0]
+            return call.args
+
+        def literal(call, target, value):
+            arg, pin = claim(call, target)
+            _require(pin == value, "changed integral exp2 literal")
+            return arg
 
         if rule == "integral_exp2":
-            arg = claim(node, aten.view.dtype, torch.float32)
-            arg = claim(arg, aten.mul.Tensor, 1 << 23)
-            arg = claim(arg, aten.add.Tensor, 127)
-            arg = claim(arg, aten.to.dtype, torch.int32)
+            arg = literal(node, aten.view.dtype, torch.float32)
+            arg = literal(arg, aten.mul.Tensor, 1 << 23)
+            arg = literal(arg, aten.add.Tensor, 127)
+            arg = literal(arg, aten.to.dtype, torch.int32)
         elif rule in ("phase", "residual_add"):
-            arg = claim(node, getattr(contract, rule).default, digest, operands=2)
-            match(site.args[1], node.args[1])
-        elif rule in ("rms_norm", "layer_norm"):
-            rms = rule == "rms_norm"
-            index = 3 if rms else 4
-            eps = site.args[index] if len(site.args) > index else None
-            if eps is None:
-                eps = torch.finfo(torch.float32).eps if rms else 1e-5
-            arg = claim(node, getattr(contract, rule).default, eps, digest)
-        elif rule == "softmax":
-            arg = claim(node, contract.softmax.default, digest)
+            arg, rhs, pin = claim(node, getattr(contract, rule).default)
+            _require(pin == digest, "changed row design")
+            match(site.args[1], rhs)
         else:
-            arg = claim(node, contract.unary.default, rule, digest)
+            _, arg = claim_row(site, node, digest, claim)
         match(site.args[0], arg)
         receipt[report["site"]] = calls[::-1]
 
