@@ -15,7 +15,7 @@ import numpy as np
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.compiler.frontend import ir
 from merlin.oot.grading.probe import compile as compile_oot
-from merlin.oot.placement import PlacedProgram, image_ports
+from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
 from merlin.runtime.device_image import link_runtime_calls
 from merlin.runtime.host_phase import HostProfile
@@ -38,8 +38,8 @@ def _slots(types, capacity):
                for t in types)
 
 
-def _fits(rows, capacity):
-    inputs, outputs = image_ports(rows, independent=True)
+def _fits(program, rows, capacity):
+    inputs, outputs = program.image_ports(rows)
     incoming = _slots((v.type for v in inputs), capacity)
     outgoing = _slots((v.type for v in outputs), capacity)
     frame = (incoming + outgoing) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
@@ -47,15 +47,15 @@ def _fits(rows, capacity):
             and frame <= capacity["frame_bytes"])
 
 
-def _cuts(rows, capacity):
-    """Prefer complete chains and balance equal slices to reduce register pressure."""
+def _cuts(program, rows, capacity):
+    """Prefer complete chains and equal slices for binary reuse."""
     calls = {row.call for row in rows}
     sinks = {i + 1 for i, row in enumerate(rows)
              if not any(use.operation in calls for v in row.call.results for use in v.uses)}
     cuts = [0]
     while (first := cuts[-1]) < len(rows):
         end = complete = first
-        while end < len(rows) and _fits(rows[first:end + 1], capacity):
+        while end < len(rows) and _fits(program, rows[first:end + 1], capacity):
             end += 1
             if end in sinks:
                 complete = end
@@ -68,7 +68,7 @@ def _cuts(rows, capacity):
     width, tail = divmod(len(rows), len(cuts) - 1)
     if not tail and len(cuts) > 2:
         equal = range(0, len(rows) + 1, width)
-        if all(b in sinks and _fits(rows[a:b], capacity) for a, b in zip(equal, equal[1:])):
+        if all(b in sinks and _fits(program, rows[a:b], capacity) for a, b in zip(equal, equal[1:])):
             return equal
     return cuts
 
@@ -80,7 +80,7 @@ def plan_images(program, capacity):
     for end, row in enumerate(rows, 1):
         if end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call:
             continue
-        cuts = _cuts(rows[first:end], capacity)
+        cuts = _cuts(program, rows[first:end], capacity)
         for a, b in zip(cuts, cuts[1:]):
             selection[tuple(range(first + a, first + b))] = f"atlas_image_{len(selection)}"
         first = end
@@ -96,9 +96,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         selection = plan_images(program, capacity)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
-    graph, slices, hosts = program.image_graph(selection, independent=True)
+    graph, slices, hosts = program.image_graph(selection)
     for indices in selection:
-        if not _fits([program.dispatches[i] for i in indices], capacity):
+        if not _fits(program, [program.dispatches[i] for i in indices], capacity):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
     images, regions = {}, {}
     for symbol, sliced in slices.items():
@@ -122,7 +122,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
                            "native_sha256": sha256_file(verifier["library"]),
                            "arguments": verifier["arguments"], "results": verifier["results"]}
     link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
-    record = verify_image_graph(text, selection, out / "linked.mlir", design=design, independent=True)
+    record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
     record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
                   host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)

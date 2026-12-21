@@ -54,8 +54,9 @@ def check_frozen_image(design, export, root, case, joined):
     record = _compile(source, source.with_name("context.json"), root)
     assert record["connected_image"]["dispatches"] == list(range(len(joined)))
     counts = record["device_image"]["instruction_counts"]
-    for name in ("VMATMUL_MXU1", "VFP8PACK", "VLI_ALL", "VMUL_BF16", "VADD_BF16", "VRELU"):
+    for name in ("VMATMUL_MXU1", "VFP8PACK", "VMUL_BF16", "VADD_BF16", "VRELU"):
         assert counts[name] == 2
+    assert counts["VLI_ALL"] == len({r["immediate_bits"] for r in joined.values() if r["mapping"] == "scale"})
     assert {k: v["immediate_bits"] for k, v in record["physical_scale_immediates"].items()} == {
         r["function"]: r["immediate_bits"] for r in joined.values() if r["mapping"] == "scale"}
     runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])

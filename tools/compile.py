@@ -103,9 +103,9 @@ def checked_input(source: Path, context: dict):
         operation = vector.elementwise()
         if vector.mapping == "scale":
             immediates[vector.function.sym_name.data] = operation.immediate_bits
-            expected["VLI_ALL"] += 1
         elif vector.mapping == "pack_fp8":
             pack_scales[vector.function.sym_name.data] = operation.scale_code
+    expected["VLI_ALL"] = len(set(immediates.values()))
     for mapping_id, dispatched in by_mapping.items():
         mapping = design.software["mappings"][mapping_id]
         roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
@@ -256,7 +256,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             source = (sites or {}).get(pc)
             if name == "VMUL_BF16":
                 factor = loaded.get(operands["rhs"])
-                if source not in immediates or source in multiplied or not factor or factor[0] != source:
+                if source not in immediates or source in multiplied or not factor or factor[0] != immediates[source]:
                     raise ValueError(f"word {pc}: VMUL_BF16 has no matching immediate for {source}")
                 multiplied[source] = {"word": pc, "load_word": factor[1], "immediate_bits": immediates[source]}
             if "destination" in operands:
@@ -264,7 +264,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             if name == "VLI_ALL":
                 if source not in immediates or operands["immediate"] != immediates[source]:
                     raise ValueError(f"word {pc}: VLI_ALL immediate differs from verified source {source}")
-                loaded[operands["destination"]] = source, pc
+                loaded[operands["destination"]] = operands["immediate"], pc
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
