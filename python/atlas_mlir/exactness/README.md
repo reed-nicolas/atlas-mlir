@@ -23,6 +23,8 @@ MXU0 rounds after every product (`sa_linear_bits`), and MXU1 uses `numba` short-
 The policy's `allowed_mxu` authorizes units, MXU1 alone when absent, and a site's own list may only narrow it.
 A site with more than one authorized unit needs `--unit SITE=UNIT` with the unit the compiler selected, and any other choice is refused.
 BF16 ReLU clears every sign-set word to zero and preserves all other bits.
+A BF16 bias or residual add on a linear or convolution readout truncates like VADD_BF16, and `truncating_adds` is the one rule that names those sites.
+The seal lists each one under `bf16_vpu_rows` as an approved departure, beside a digest of the outputs with the exported rounding.
 Other operations retain their captured semantics.
 Use these goldens only when the selected units and arithmetic agree with that scope.
 
