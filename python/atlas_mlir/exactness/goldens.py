@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 
+import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
 from torch.utils._pytree import tree_leaves
@@ -104,9 +105,15 @@ def _row(target, args, kwargs):
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
     value = args[0]
-    if target in (aten.softmax.int, aten._softmax.default):
-        import numpy as np
 
+    def total(data):
+        # Each hardware row sum rounds to BF16 before the next level.
+        while data.shape[1] > 1:
+            padded = np.pad(data, ((0, 0), (0, -data.shape[1] % 32)))
+            data = rtl.row_sum(padded.reshape(-1, 32)).reshape(len(data), -1)
+        return data
+
+    if target in (aten.softmax.int, aten._softmax.default):
         if (value.ndim < 2 or not value.numel() or value.dtype not in (torch.bfloat16, torch.float32)
                 or kwargs or len(args) not in (2, 3) or args[1] not in (-1, value.ndim - 1)
                 or (args[2:] != (False,) if target == aten._softmax.default
@@ -120,12 +127,7 @@ def _row(target, args, kwargs):
         for column in range(1, x.shape[1]):
             peak = binary("max", peak, x[:, column:column + 1])
         exp = unary("exp", binary("max", binary("sub", x, peak), 0xc300))
-        # Each hardware row sum rounds to BF16 before the next level.
-        total = exp
-        while total.shape[1] > 1:
-            padded = np.pad(total, ((0, 0), (0, -total.shape[1] % 32)))
-            total = rtl.row_sum(padded.reshape(-1, 32)).reshape(len(x), -1)
-        result = binary("mul", exp, unary("rcp", total))
+        result = binary("mul", exp, unary("rcp", total(exp)))
         return torch.from_numpy(result).view(torch.bfloat16).reshape(value.shape).to(value.dtype)
     if value.dtype != torch.bfloat16 or value.ndim < 2:
         raise ValueError("row replay requires BF16 rows")
@@ -143,11 +145,7 @@ def _row(target, args, kwargs):
         gate = unary("rcp", binary("add", 0x3f80, unary("exp", negative)))
         result = binary("mul", x, gate) if target == aten.silu.default else gate
     else:
-        if x.ndim != 2 or x.shape[1] != 32:
-            raise ValueError("row reduction replay requires complete 32-column rows")
-
-        def total(data):
-            return rtl.row_sum(data)[:, None]
+        x = x.reshape(-1, x.shape[-1])
 
         def word(number):
             return torch.tensor(number, dtype=torch.bfloat16).view(torch.uint16).item()
@@ -165,7 +163,7 @@ def _row(target, args, kwargs):
         square = binary("mul", x, x) if layer else unary("square", x)
         variance = binary("mul", total(square), inv)
         scale = unary("rcp", unary("sqrt", binary("add", variance, word(eps))))
-        result = binary("mul", x, scale)
+        result = binary("mul", x, scale).reshape(value.shape)
     return torch.from_numpy(result).view(torch.bfloat16)
 
 
