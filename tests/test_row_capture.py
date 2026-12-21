@@ -197,7 +197,7 @@ def test_fp32_silu_preserves_the_exported_dtype():
 
 
 @pytest.mark.parametrize("op,shape,dtype", [
-    (torch.nn.SiLU(), (32,), torch.float32),
+    (torch.nn.SiLU(), (32, 32), torch.float32),
     (torch.nn.GELU(), (1, 24, 64), torch.bfloat16),
     (torch.nn.Softmax(-1), (32, 63), torch.bfloat16),
 ])
@@ -416,7 +416,7 @@ def test_expanded_softmax_reduces_across_panels_within_each_head():
 
 
 @pytest.mark.parametrize("model", [torch.nn.SiLU(), torch.nn.Sigmoid(), torch.nn.GELU()])
-def test_fp32_activation_panels_keep_the_exported_dtype(model):
+def test_deployment_refuses_fp32_activation_panels(model):
     from atlas_mlir.exactness.goldens import _row
     from atlas_mlir_native import export_capture as capture
 
@@ -424,13 +424,8 @@ def test_fp32_activation_panels_keep_the_exported_dtype(model):
     x = torch.randn((1, 35, 48), generator=torch.Generator().manual_seed(9))
     source = torch.export.export(model, (x,))
     q = quantizer(design, rows, quantizer_type=capture._ExportQuantizer)
-    rewritten, reports = rewrite(source, q)
-    capture._host_panels(rewritten, set())
+    with pytest.raises(capture.CaptureRefusal, match="requires BF16"):
+        rewrite(source, q)
     target, = (n.target for n in source.graph.nodes if n.op == "call_function")
-    expected = _row(target, (x,), {})
-    assert expected.dtype == torch.float32
-    assert capture._bytes(rewritten(x)) == capture._bytes(expected)
-    panel = x[0, :32, :32]
-    actual = _expanded(design, reports[0]["rule"], panel)
-    assert actual.tobytes() == capture._bytes(expected[0, :32, :32])
-    assert actual.tobytes() != capture._bytes(model(panel))
+    with pytest.raises(ValueError, match="requires BF16"):
+        _row(target, (x,), {})

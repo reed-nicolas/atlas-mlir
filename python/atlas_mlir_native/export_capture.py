@@ -393,9 +393,7 @@ class _ExportQuantizer(RowQuantizer):
                 if (report["rule"] == "softmax" and x.ndim >= 2 and x.shape[-1] % 32 == 0
                         and math.prod(x.shape[:-1]) % 32 == 0):
                     continue
-                if node.target in ACTIVATIONS and x.ndim >= 2:
-                    continue
-                if x.dtype != BF16 or tuple(x.shape) != (32, 32):
+                if x.dtype != BF16 or x.ndim < 2 or (tuple(x.shape) != (32, 32) and node.target not in ACTIVATIONS):
                     raise CaptureRefusal(f"{node.name} ({report['rule']}): requires BF16 of rank two or more "
                                          "and a complete tile for a row reduction")
 

@@ -298,9 +298,14 @@ def _row_panels(design, program, source):
     from xdsl.dialects import arith, tensor
     from xdsl.dialects.builtin import TensorType
 
+    from merlin.contracts.numerics.elementwise import BROADCAST
+
+    side = design.software["configuration"]["tile"]
+    reductions = {mapping["instruction"]["id"] for mapping in design.software["elementwise_mappings"].values()
+                  if set(design.numerics["elementwise"][mapping["semantics"]]["operations"]) & BROADCAST.keys()}
     shape = source.type.get_shape()
     height, width = math.prod(shape[:-1]), shape[-1]
-    _require(height % 32 == width % 32 == 0, "row program needs complete panels")
+    _require(height % side == width % side == 0, "row program needs complete panels")
     ops, matrix = _emit_reshape(source, [height, width], source.type.element_type)
 
     def cast(value, dtype):
@@ -320,18 +325,18 @@ def _row_panels(design, program, source):
         return concat.result
 
     def extract(value, row, col, size):
-        part = tensor.ExtractSliceOp.from_static_parameters(value, [row, col], [32, size])
+        part = tensor.ExtractSliceOp.from_static_parameters(value, [row, col], [side, size])
         ops.append(part)
         return part.results[0]
 
     def reduce_level(stage, partials, pad):
         lanes = [extract(part, 0, 0, 1) for part in partials]
-        if len(lanes) < 32:
-            count = 32 - len(lanes)
+        if len(lanes) < side:
+            count = side - len(lanes)
             # Keep the raw BF16 word through text serialization, including negative infinity.
             bits = arith.ConstantOp.from_int_and_width(pad, 16)
             word = arith.BitcastOp(bits.result, bf16)
-            fill = tensor.SplatOp(word.result, [], TensorType(bf16, [32, count]))
+            fill = tensor.SplatOp(word.result, [], TensorType(bf16, [side, count]))
             ops.extend([bits, word, fill])
             lanes.append(fill.result)
         empty = tensor.EmptyOp([], stage.results[0].type)
@@ -342,8 +347,8 @@ def _row_panels(design, program, source):
     matrix = cast(matrix, bf16)
     rows = []
     spec = design.software["row_programs"][program]
-    for row in range(0, height, 32):
-        tiles = [emit_rows(design, program, extract(matrix, row, col, 32)) for col in range(0, width, 32)]
+    for row in range(0, height, side):
+        tiles = [emit_rows(design, program, extract(matrix, row, col, side)) for col in range(0, width, side)]
         shared = {}
         for index, declaration in enumerate(spec["stages"]):
             partials = []
@@ -352,11 +357,11 @@ def _row_panels(design, program, source):
                 stage.operands = [shared.get(arg, arg) for arg in stage.operands]
                 ops.extend([empty, stage])
                 partials.append(stage.results[0])
-            if len(stage.inputs) == 32 and len(set(stage.inputs)) == 1:
+            if declaration[1] in reductions:
                 level = partials
                 while len(level) > 1:
-                    level = [reduce_level(stage, level[i:i + 32], declaration[-1])
-                             for i in range(0, len(level), 32)]
+                    level = [reduce_level(stage, level[i:i + side], declaration[-1])
+                             for i in range(0, len(level), side)]
                 shared.update(dict.fromkeys(partials, level[0]))
         rows.append(join(partials, 1))
     result = cast(join(rows, 0), source.type.element_type)
@@ -373,7 +378,7 @@ def expand_rows(converted, design):
     rows = [op for op in converted.module.walk() if isinstance(op, RowOp)]
     for op in rows:
         _require(op.design_sha256.data == design.sha256, "row design mismatch")
-        if (op.program.data == "softmax" or op.program.data in ACTIVATIONS.values()) and (
+        if op.program.data == "softmax" and (
                 op.input.type.get_shape() != (32, 32) or op.input.type.element_type != bf16):
             stages, result = _row_panels(design, op.program.data, op.input)
             for stage in stages:
