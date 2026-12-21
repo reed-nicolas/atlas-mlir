@@ -6,9 +6,11 @@ Python only; the installed command always uses the fail-closed adapters below.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import sys
@@ -185,8 +187,17 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             status['provider'] = getattr(type(stages), 'provider', 'injected')
         return stages.admit(context['export'], out)
 
+    pool, others = None, []
     try:
         arguments = step('admit', admit)
+        if status['provider'] == 'placed' and stages.fixture == 0 and len(stages.source.fixtures) > 1:
+            from .deployment_link import step_workers
+
+            # Every fixture is a complete deploy in its own folder. Processes, because most of the work holds the GIL.
+            pool = ProcessPoolExecutor(step_workers(), mp_context=get_context('spawn'))
+            others = [pool.submit(deploy, export, out=out / 'fixtures' / str(case.index), jtag=jtag,
+                                  allow_host_vector=allow_host_vector, runner_tools=runner_tools,
+                                  stages=stages.for_fixture(case.index)) for case in stages.source.fixtures[1:]]
         step('compile Atlas OOT application', lambda: stages.build(arguments))
         bound = step('measure', lambda: stages.measure(context, arguments))
         if bound is not None:
@@ -227,10 +238,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             verify_placed_kit(out / 'kit', status)
             if stages.fixture == 0:
                 status['fixtures'] = len(stages.source.fixtures)
-                for case in stages.source.fixtures[1:]:
-                    deploy(export, out=out / 'fixtures' / str(case.index), jtag=jtag,
-                           allow_host_vector=allow_host_vector, runner_tools=runner_tools,
-                           stages=stages.for_fixture(case.index))
+                for other in others:
+                    other.result()
             gate.verify()
         status['status'] = 'PACKAGED'
         if context.get('blocked'):
@@ -241,4 +250,6 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         raise
     finally:
         (out / 'deploy-status.json').write_text(json.dumps(status, indent=2) + '\n')
+        if pool is not None:
+            pool.shutdown()  # Let every started fixture finish, so a failed deploy keeps all statuses.
     return out
