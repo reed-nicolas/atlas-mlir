@@ -13,7 +13,7 @@ from safetensors.torch import load_file
 
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import export_capture as capture, mxu1_capture
+from atlas_mlir_native import export_capture as capture
 from m2m.quantize.authored import rewrite
 from merlin.contracts import load_design
 from merlin.compiler.frontend import ir
@@ -164,7 +164,7 @@ def test_conv_reload(conv, captured, design, fault):
     else:
         first.meta.pop("custom")
     with pytest.raises(ValueError, match="changed|lineage"):
-        capture.lineage(source, program, receipt["reports"], receipt["bindings"], mxu1_capture.register_tile(design))
+        capture.lineage(source, program, receipt["reports"], receipt["bindings"], design)
 
 
 def test_conv_site_swap(conv, design, tmp_path):
@@ -187,15 +187,14 @@ def test_conv_site_swap(conv, design, tmp_path):
     path = tmp_path / "pair.pt2"
     capture._save(model, args, path)
     saved = torch.export.load(path)
-    identity = mxu1_capture.register_tile(design)
-    capture.lineage(pair, saved, reports, bindings, identity)
+    capture.lineage(pair, saved, reports, bindings, design)
     left, right = bindings
     a, b = [next(n for n in saved.graph.nodes if n.target == torch.ops.merlin_contract.tile.default
                  and n.meta["custom"]["m2m_lineage"] == [site]) for site in (left, right)]
     original = a.args
     a.update_arg(1, b.args[1])
     with pytest.raises(ValueError, match="changed tile codes"):
-        capture.lineage(pair, saved, reports, bindings, identity)
+        capture.lineage(pair, saved, reports, bindings, design)
     a.args = original
     swap = {left: right, right: left}
     for node in saved.graph.nodes:
@@ -204,7 +203,7 @@ def test_conv_site_swap(conv, design, tmp_path):
             if label in swap:
                 node.meta["custom"]["m2m_lineage"] = [swap[label]]
     with pytest.raises(ValueError, match="inconsistent lineage"):
-        capture.lineage(pair, saved, reports, bindings, identity)
+        capture.lineage(pair, saved, reports, bindings, design)
 
 
 def test_conv_output_byte(conv, design, monkeypatch, tmp_path):

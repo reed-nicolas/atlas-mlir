@@ -19,11 +19,12 @@ from m2m.contract_tile import tile
 from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
 from m2m.quantize.authored import AuthoredQuantizer, AuthoredRule, rewrite
 from merlin.common.digest import sha256_file, write_pretty_json
-from merlin.compiler.interface.tiles import reference_recipe, source_tiles
+from merlin.compiler.interface.tiles import RECIPE_SET, reference_recipe, source_tiles
 from merlin.oot.repository import hooks
 from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
+from atlas_mlir.exactness.goldens import resolve_unit
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -31,8 +32,8 @@ from .export_loader import _fixtures, _json, _member, _tensors, load_export
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
-_READOUT = "Atlas MXU1 readout requires finite normal BF16 or zero"
-_RESTORE = "Atlas MXU1 restoration requires finite normal BF16 or zero"
+_READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
+_RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
 
 def _require(condition, reason):
@@ -44,14 +45,18 @@ def _bytes(value):
     return value.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
 
-def resolve_unit(policy, name):
-    """Only an explicit site restriction can narrow the export's placement permissions."""
-    _require(policy and name in policy.get("sites", {}) and isinstance(policy.get("accumulate"), dict),
-             f"{name}: missing policy")
-    allowed = policy["accumulate"].get("allowed_mxu", ["mxu1"])
-    units = set(policy["sites"][name].get("allowed_mxu", allowed))
-    _require(units <= set(allowed) and "mxu1" in units, f"{name}: no authorized MXU1 binding")
-    return "mxu1"
+def _tile_identity(design, unit):
+    if unit == "mxu1":
+        return mxu1_capture.register_tile(design)
+    _require(unit == "mxu0", "unknown matrix unit")
+    from m2m.contract_tile import register_implementation
+    from merlin.testgen.workload.tile_references import tile_result
+    from .tile_reference import ordered_fp8_tile
+
+    recipe = reference_recipe(design, "mxu0_matmul")
+    pins = (design.name, recipe["mapping"], design.sha256, recipe["contract_sha256"])
+    register_implementation(*pins, ordered_fp8_tile, fake=tile_result((32, 32), BF16))
+    return pins
 
 
 def _check_bf16(node, *, whole=True):
@@ -159,7 +164,7 @@ def _check_window(node, matrix, name, site):
              f"{name}: inconsistent convolution geometry")
 
 
-def quantizer(design, source, bundle, bindings):
+def quantizer(design, source, bundle, bindings, selected=None):
     scale = design.reduction_policy(mxu1_capture.MAPPING)["scale"]
     policy, fx = (bundle.metadata[k] for k in ("policy", "fx_policy"))
     prefix = source._atlas_export_prefix
@@ -190,7 +195,7 @@ def quantizer(design, source, bundle, bindings):
         pack = _producer(codes, exp)
         _require(pack.target is _pack, "missing admitted static quantizer")
         name = w.target.removeprefix(prefix).rsplit(".", 1)[0]
-        unit = resolve_unit(policy, name)
+        unit = resolve_unit(policy, name, (selected or {}).get(name))
         site, other = policy["sites"][name], fx["sites"].get(name, {})
         # The exporter enriches the advisory pack plan after inspecting the FX producers.
         _require({k: v for k, v in site.items() if k != "pack_plan"} ==
@@ -238,7 +243,7 @@ def quantizer(design, source, bundle, bindings):
         bindings[node.name] = dict(site=name, unit=unit, codes=w.target, exponent=e.target,
                                    bias=bias.target if bias is not None else None, activation=shift, shifts=shifts)
         layer = FrozenConv2d if conv else FrozenLinear
-        return layer(mxu1_capture.register_tile(design), weight, shifts)
+        return layer(_tile_identity(design, unit), weight, shifts)
 
     return AuthoredQuantizer([
         pack_rule(scale),
@@ -270,7 +275,7 @@ class _Reference(torch.fx.Interpreter):
         return result
 
 
-def lineage(source, deployed, reports, bindings, identity):
+def lineage(source, deployed, reports, bindings, design):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
     windows = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
@@ -304,9 +309,10 @@ def lineage(source, deployed, reports, bindings, identity):
         return parent
 
     def contraction(node, binding):
+        identity = _tile_identity(design, binding["unit"])
         codes, exponent, bias = (frozen[n.name] if n is not None else None for n in site.args[2:5])
-        _require([codes, exponent, bias] == [binding[k] for k in ("codes", "exponent", "bias")]
-                 and binding["unit"] + "_matmul" == identity[1], "changed native operand or unit")
+        _require([codes, exponent, bias] == [binding[k] for k in ("codes", "exponent", "bias")],
+                 "changed native operand")
         weight = source.state_dict[codes]
         rows, depth = site.args[0].meta["val"].shape
         channels = weight.shape[0]
@@ -397,11 +403,16 @@ def lineage(source, deployed, reports, bindings, identity):
     return receipt
 
 
-def check_recipe(oot, design, recipe):
+def _recipe(design, units):
+    members = [reference_recipe(design, unit + "_matmul") for unit in sorted(set(units))]
+    return members[0] if len(members) == 1 else {"schema": RECIPE_SET, "contracts": members}
+
+
+def check_recipe(oot, design, recipe, units=("mxu1",)):
     _require(recipe is not None, "missing tile recipe")
     if problems := hooks.admit_recipe(schemes_for(oot, design), recipe):
         raise ValueError("; ".join(problems))
-    _require(recipe == reference_recipe(design, mxu1_capture.MAPPING), "stale tile recipe")
+    _require(recipe == _recipe(design, units), "stale tile recipe")
 
 
 def convert_checked(deployed, inputs, origins, design, rules, *, recipe=None):
@@ -421,7 +432,12 @@ def _occurrences(deployed, origins, converted, design, recipe):
     prepared = {s["site"]: set(s["decomposed_nodes"]) - arguments for s in converted.original_aten_sites}
 
     def resolve(name):
-        values = {converted.fx_values[n] for n in prepared.get(name, [name]) if n in converted.fx_values}
+        if nodes[name].target in (torch.ops.aten.reshape.default, torch.ops.aten.pad.default):
+            # A reshape or pad may prepare multiple nodes. Only its result carries the original site.
+            values = {v for v in converted.fx_values.values()
+                      if [s.data for s in getattr(v.owner, "attributes", {}).get("prov.original_sites", ())] == [name]}
+        else:
+            values = {converted.fx_values[n] for n in prepared.get(name, [name]) if n in converted.fx_values}
         _require(len(values) == 1, f"{name}: missing or ambiguous MLIR value")
         return values.pop()
 
@@ -453,17 +469,19 @@ def _occurrences(deployed, origins, converted, design, recipe):
     return occurrences
 
 
-def _hardware_outputs(bundle, case, target):
+def _hardware_outputs(bundle, case, target, units):
     # Replay the unchanged FX first. Its saved outputs precede the approved
     # truncating bias and sign clamp, so compare the authored graph to the
     # independent hardware replay of the same sealed inputs.
     producer = Path(__file__).parents[1] / "atlas_mlir/exactness/goldens.py"
-    subprocess.run([sys.executable, producer, bundle.fx_dir, target], check=True,
+    choices = [arg for site, unit in units.items() for arg in ("--unit", f"{site}={unit}")]
+    subprocess.run([sys.executable, producer, bundle.fx_dir, target, *choices], check=True,
                    env={**os.environ, "ATLAS_TORCHAO_ROOT": str(source_root())})
     seal = json.loads((target / "seal.json").read_text())
     path = target / "goldens.safetensors"
     _require(seal["producer_sha256"] == sha256_file(producer) and seal["goldens_sha256"] == sha256_file(path),
              "hardware golden seal differs")
+    _require(seal["units"] == units, "hardware fixture units differ")
     record = seal["cases"][case.index]
     _require(record["inputs"] == {t.name: t.sha256() for t in case.inputs}, "hardware fixture inputs differ")
     tensors = load_file(path)
@@ -514,30 +532,32 @@ def _mxu1_outputs(bundle, case):
     }
 
 
-def capture(oot, design, source, output, *, fixture=0):
+def capture(oot, design, source, output, *, fixture=0, selected=None):
     """Capture one authenticated fixture and record operand identities before placement."""
     bundle = load_export(source)
     case = bundle.fixtures[fixture]
     original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
-    recipe = reference_recipe(design, mxu1_capture.MAPPING)
-    check_recipe(oot, design, recipe)
+    _require(set(selected or {}) <= set(bundle.metadata["quantized_sites"]), "unknown unit selection site")
     bindings = {}
-    model, reports = rewrite(original, quantizer(design, original, bundle, bindings))
+    model, reports = rewrite(original, quantizer(design, original, bundle, bindings, selected))
     _require(bindings and Counter(b["site"] for b in bindings.values()) == Counter(bundle.metadata["quantized_sites"]),
              "missing or duplicated contraction policy site")
+    units = {b["site"]: b["unit"] for b in bindings.values()}
+    recipe = _recipe(design, units.values())
+    check_recipe(oot, design, recipe, units.values())
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     saved = output / "deployed.pt2"
     _save(model, inputs, saved)
     deployed = torch.export.load(saved)
-    origins = lineage(original, deployed, reports, bindings, mxu1_capture.register_tile(design))
+    origins = lineage(original, deployed, reports, bindings, design)
     with torch.no_grad():
         outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
-    expected = _hardware_outputs(bundle, case, output / "goldens")
+    expected = _hardware_outputs(bundle, case, output / "goldens", units)
     _require([_bytes(value) for value in outputs] == expected,
              f"fixture {fixture}: authored output differs from sealed reference")
     evidence = {}
-    if any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
+    if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
         reference, evidence = _mxu1_outputs(bundle, case)
         _require(expected == [t.read_bytes() for t in reference], "inconsistent MXU1 fixture replay")
     rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
@@ -552,7 +572,7 @@ def capture(oot, design, source, output, *, fixture=0):
         "programs": [{"name": "forward", "dir": "forward", "census": {"integer_contractions": 0}, **entry}],
         "quantization": {"recipe": {"path": path.name, "schema": recipe["schema"], "sha256": sha256_file(path)}},
     })
-    check_recipe(oot, design, (hooks.recipe_of(root) or {}).get("recipe"))
+    check_recipe(oot, design, (hooks.recipe_of(root) or {}).get("recipe"), units.values())
     write_pretty_json(output / "source.json", {
         "fixture": fixture, "source_files": bundle.inventory | evidence, "deployed_sha256": sha256_file(saved),
         "golden_seal_sha256": sha256_file(output / "goldens/seal.json"),

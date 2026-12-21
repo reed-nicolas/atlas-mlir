@@ -397,7 +397,7 @@ def test_frozen_placement(two_mlp, placed, fixture):
                                    "activation_edge", "bias_edge", "codes", "exponent", "unit", "output"])
 def test_frozen_lineage_rejects_corruption(two_mlp, frozen, fault):
     from atlas_mlir.export_intake import load_saved_program
-    from atlas_mlir_native import export_capture as capture, mxu1_capture
+    from atlas_mlir_native import export_capture as capture
 
     design, directory = frozen
     root = directory / "0"
@@ -444,7 +444,7 @@ def test_frozen_lineage_rejects_corruption(two_mlp, frozen, fault):
         earlier = next(n for n in calls if n.target == targets["relu"])
         next(n for n in deployed.graph.nodes if n.op == "output").args = ((earlier,),)
     with pytest.raises(ValueError, match="lineage|authored site|changed|output edge"):
-        capture.lineage(original, deployed, reports, bindings, mxu1_capture.register_tile(design))
+        capture.lineage(original, deployed, reports, bindings, design)
 
 
 @pytest.mark.parametrize("fault", ["missing", "stale", "unadmitted", "other_mapping"])
@@ -484,7 +484,7 @@ def test_frozen_rule_checks_each_site(two_mlp, frozen, field):
             p["sites"]["fc2"]["activation"]["tensor"] = "fc1.input_scale_exp"
     elif field == "permission":
         for p in (policy, bundle.metadata["fx_policy"]):
-            p["accumulate"]["allowed_mxu"] = ["mxu0", "mxu1"]
+            p["accumulate"]["allowed_mxu"] = ["mxu1"]
             p["sites"]["fc2"]["allowed_mxu"] = ["mxu0"]
     elif field == "granularity":
         for p in (policy, bundle.metadata["fx_policy"]):
@@ -501,12 +501,15 @@ def test_frozen_unit_is_local_to_site():
     policy = {"accumulate": {"mxu": "sa"}, "sites": {"a": {}, "b": {}}}
     assert resolve_unit(policy, "a") == "mxu1"
     policy["sites"]["b"]["allowed_mxu"] = ["mxu0"]
-    with pytest.raises(ValueError, match="authorized"):
+    with pytest.raises(ValueError, match="widens"):
         resolve_unit(policy, "b")
     policy["accumulate"]["allowed_mxu"] = ["mxu0", "mxu1"]
-    assert resolve_unit(policy, "a") == "mxu1"
+    with pytest.raises(ValueError, match="select one"):
+        resolve_unit(policy, "a")
+    assert resolve_unit(policy, "a", "mxu1") == "mxu1"
+    assert resolve_unit(policy, "a", "mxu0") == resolve_unit(policy, "b") == "mxu0"
     with pytest.raises(ValueError, match="authorized"):
-        resolve_unit(policy, "b")
+        resolve_unit(policy, "b", "mxu1")
     with pytest.raises(ValueError, match="missing policy"):
         resolve_unit(None, "a")
 
@@ -523,3 +526,17 @@ def test_frozen_restore_checks_raw_and_scaled_domain(word):
     model = torch.export.export(Restore(), (value,)).module()
     with pytest.raises(ValueError, match="finite normal"):
         _Reference(model).run(value)
+
+
+def test_frozen_mxu0_preserves_the_previous_k_panel():
+    from atlas_mlir_native.export_capture import FrozenLinear, _tile_identity
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    identity = _tile_identity(design, "mxu0")
+    x = torch.ones((32, 64)).to(torch.float8_e4m3fn)
+    layer = FrozenLinear(identity, x.view(torch.uint8), [0])
+    args = (x, None, None, None, None, "bfloat16", "atlas_e4m3")
+    program = torch.export.export(layer, args)
+    first, second = [node for node in program.graph.nodes if node.target == torch.ops.merlin_contract.tile.default]
+    assert first.args[3] == second.args[3] == "mxu0_matmul" and second.args[-1] is first
+    assert torch.all(program.module()(*args) == 64)

@@ -61,6 +61,18 @@ def authorized(policy, site):
     return units
 
 
+def resolve_unit(policy, site, selected=None):
+    if not policy or site not in policy.get('sites', {}) or not isinstance(policy.get('accumulate'), dict):
+        raise ValueError(f'{site}: missing policy')
+    choices = authorized(policy, site)
+    unit = selected if selected is not None else choices[0] if len(choices) == 1 else None
+    if unit is None:
+        raise ValueError(f'{site}: select one of {choices}')
+    if unit not in choices:
+        raise ValueError(f'{site}: {unit} is not authorized')
+    return unit
+
+
 def select_units(hw, graph, policy, selected=None):
     """Bind each contraction to its export site and the unit selected for that site."""
     selected = dict(selected or {})
@@ -77,12 +89,7 @@ def select_units(hw, graph, policy, selected=None):
         codes = (policy['sites'][site].get('weight') or {}).get('codes')
         if codes is not None and (node.args[2].op, node.args[2].target) != ('get_attr', codes):
             raise ValueError(f'{node.name} does not read the weight codes of site {site}')
-        choices = authorized(policy, site)
-        unit = selected.get(site, choices[0] if len(choices) == 1 else None)
-        if unit is None:
-            raise ValueError(f'{site}: select one of {choices}')
-        if unit not in choices:
-            raise ValueError(f'{site}: {unit} is not authorized')
+        unit = resolve_unit(policy, site, selected.get(site))
         units[node.name] = (site, unit)
     if not units:
         raise ValueError('no hardware contractions to replay')
