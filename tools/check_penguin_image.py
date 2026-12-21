@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_compiled_tile import _check_operands, _frame, _mappings, validate_image
-from atlas_mlir.exactness.penguin_model import bus_target, verify_runner
+from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, bus_target, verify_runner
 from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
 from merlin.oot.grading.image_panel import load_panel, result_record
 from merlin.runtime.device_image import DeviceImage
@@ -56,7 +56,7 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
     memory.write_bytes(initial)
     kind, offset = bus_target(base, len(initial))
     argv = [str(runner), str(code), f"--{kind}", f"{memory}@{offset}", f"--dump-{kind}", f"{dump}@{offset}:{len(initial)}",
-            "--json", str(report), "--max-cycles", "50000000"]
+            "--json", str(report), "--max-cycles", str(IMAGE_MAX_CYCLES)]
     if interlocked:
         argv.append("--interlocked")
     with (destination / "penguin.log").open("w") as log:

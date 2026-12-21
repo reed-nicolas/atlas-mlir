@@ -88,7 +88,7 @@ class PlacedStages:
         from atlas_mlir_native.export_capture import capture
 
         self.source.verify_unchanged()
-        capture(data_root(), self.design, export, out / 'capture', fixture=self.fixture)
+        capture(data_root(), self.design, export, out / 'capture', fixture=self.fixture, panels=True)
         return out
 
     def _compile(self, interface, compiled):
@@ -131,11 +131,10 @@ class PlacedStages:
         """Trace the actual bound calls so the frame grader sees each image's live ports."""
         from merlin.runtime.device_image import image_binder, link_image_calls
         from . import image_graph
-        from .exactness.penguin_model import penguin_binary
+        from .exactness.penguin_model import IMAGE_MAX_CYCLES, penguin_binary
 
         self.runner = penguin_binary()
-        # Linked groups need the same cycle bound as the whole-frame Penguin check.
-        binder = image_binder(data_root(), design=self.design, penguin=self.runner, max_cycles=50_000_000)
+        binder = image_binder(data_root(), design=self.design, penguin=self.runner, max_cycles=IMAGE_MAX_CYCLES)
 
         def bind(image, kind):
             invoke = binder(image, kind)
@@ -163,6 +162,7 @@ class PlacedStages:
 
     def build(self, out):
         from atlas_mlir_native.authored_application import publish_placed
+        from atlas_mlir_native.window_panels import window_layout_sites
         from merlin.oot.repository import hooks
         from merlin.runtime.abi import signature
         from merlin.verification.numerical import load_program
@@ -174,6 +174,8 @@ class PlacedStages:
                              elements=frozenset({'bf16', 'f8E4M3FN'}))
         if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
             raise Refusal('authored placement did not pass final verification')
+        source = _read(out / 'capture/source.json')
+        self.window_sites = window_layout_sites(source, report['programs']['forward']['forms'])
         interface = lowered / 'forward/interface.mlir'
         linked, regions = self._compile(interface, compiled)
         self.invoke = self._bind(linked, regions)
@@ -209,7 +211,9 @@ class PlacedStages:
             raise Refusal('placed capture differs from the selected source')
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
         self.host_ops = source['host_operations']
-        if self.host_sites != {name for op in self.host_ops for name in source['lineage'][op['site']]}:
+        expected_host = {name for op in self.host_ops for name in source['lineage'][op['site']]}
+        expected_host.update(self.window_sites or ())
+        if self.host_sites != expected_host:
             raise Refusal('outlined host operations differ from capture')
         accounted = sites + [op['site'] for op in self.host_ops]
         if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
@@ -327,7 +331,11 @@ class PlacedStages:
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
             sites = {op['site'] for op in self.host_ops}
-            if sites:
+            if self.window_sites is not None:
+                from atlas_mlir_native.window_panels import check_boundaries
+                if not check_boundaries(engine, hosts, raw):
+                    raise Refusal('linked window boundaries differ from independent replay')
+            elif sites:
                 boundaries = [raw(engine.env[n]) for n in graph.graph.nodes
                               if n.name not in sites and any(user.name in sites for user in n.users)]
                 exits = [raw(engine.env[n]) for n in graph.graph.nodes
