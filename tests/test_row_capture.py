@@ -197,7 +197,7 @@ def test_fp32_silu_preserves_the_exported_dtype():
 
 
 @pytest.mark.parametrize("op,shape,dtype", [
-    (torch.nn.SiLU(), (32, 32), torch.float32),
+    (torch.nn.SiLU(), (32,), torch.float32),
     (torch.nn.GELU(), (1, 24, 64), torch.bfloat16),
     (torch.nn.Softmax(-1), (32, 63), torch.bfloat16),
 ])
@@ -379,28 +379,55 @@ def test_capture_checks_converted_rows(tmp_path, monkeypatch, fault):
                 extra_rules=[residual_rule(design, lambda node: True)])
 
 
-def test_expanded_softmax_reduces_across_panels_within_each_head():
-    from atlas_mlir.exactness.goldens import _row
-    from atlas_mlir_native.row_capture import _softmax_panels
+def _expanded(design, name, x):
+    from atlas_mlir_native.row_capture import _row_panels
     from merlin.verification import reference
     from xdsl.dialects import func
     from xdsl.dialects.builtin import ModuleOp, TensorType, f32
     from xdsl.ir import Block, Region
 
-    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
-    x = torch.randn((1, 2, 32, 96), generator=torch.Generator().manual_seed(7))
-    x[:, 0, :, :32] += 4
-    x[:, 1, :, -32:] += 6
     typ = TensorType(f32, x.shape)
     block = Block(arg_types=[typ])
-    ops, result = _softmax_panels(design, block.args[0])
+    ops, result = _row_panels(design, name, block.args[0])
     block.add_ops([*ops, func.ReturnOp(result)])
     module = ModuleOp([func.FuncOp("forward", ([typ], [typ]), Region(block))])
     module.verify()
     actual, = reference.evaluate(module, [x.numpy()])
+    return actual
+
+
+def test_expanded_softmax_reduces_across_panels_within_each_head():
+    from atlas_mlir.exactness.goldens import _row
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    x = torch.randn((1, 2, 32, 96), generator=torch.Generator().manual_seed(7))
+    x[:, 0, :, :32] += 4
+    x[:, 1, :, -32:] += 6
+    actual = _expanded(design, "softmax", x)
     expected = _row(torch.ops.aten.softmax.int, (x, -1), {})
     assert actual.tobytes() == expected.numpy().tobytes()
     x[0, 0, 0, -1] = 100
-    changed, = reference.evaluate(module, [x.numpy()])
+    changed = _expanded(design, "softmax", x)
     assert changed[0, 0, 0, 0] != actual[0, 0, 0, 0]
     assert changed[0, 1].tobytes() == actual[0, 1].tobytes()
+
+
+@pytest.mark.parametrize("model", [torch.nn.SiLU(), torch.nn.Sigmoid(), torch.nn.GELU()])
+def test_fp32_activation_panels_keep_the_exported_dtype(model):
+    from atlas_mlir.exactness.goldens import _row
+    from atlas_mlir_native import export_capture as capture
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    x = torch.randn((1, 35, 48), generator=torch.Generator().manual_seed(9))
+    source = torch.export.export(model, (x,))
+    q = quantizer(design, rows, quantizer_type=capture._ExportQuantizer)
+    rewritten, reports = rewrite(source, q)
+    capture._host_panels(rewritten, set())
+    target, = (n.target for n in source.graph.nodes if n.op == "call_function")
+    expected = _row(target, (x,), {})
+    assert expected.dtype == torch.float32
+    assert capture._bytes(rewritten(x)) == capture._bytes(expected)
+    panel = x[0, :32, :32]
+    actual = _expanded(design, reports[0]["rule"], panel)
+    assert actual.tobytes() == capture._bytes(expected[0, :32, :32])
+    assert actual.tobytes() != capture._bytes(model(panel))

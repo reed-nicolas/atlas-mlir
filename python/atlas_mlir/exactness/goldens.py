@@ -98,7 +98,7 @@ def select_units(hw, graph, policy, selected=None):
 
 def _row(target, args, kwargs):
     """Independent chip sequences using the pinned Penguin RTL arithmetic."""
-    from atlas_mlir_native.reference_eval.device import penguin
+    from atlas_mlir_native.reference_eval.device import bf16_bits, penguin
 
     _, rtl = penguin()
     aten = torch.ops.aten
@@ -106,8 +106,6 @@ def _row(target, args, kwargs):
     value = args[0]
     if target in (aten.softmax.int, aten._softmax.default):
         import numpy as np
-
-        from atlas_mlir_native.reference_eval.device import bf16_bits
 
         if (value.ndim < 2 or not value.numel() or value.dtype not in (torch.bfloat16, torch.float32)
                 or kwargs or len(args) not in (2, 3) or args[1] not in (-1, value.ndim - 1)
@@ -127,12 +125,13 @@ def _row(target, args, kwargs):
             total = rtl.row_sum(padded.reshape(-1, 32)).reshape(len(x), -1)
         result = binary("mul", exp, unary("rcp", total))
         return torch.from_numpy(result).view(torch.bfloat16).reshape(value.shape).to(value.dtype)
-    if value.dtype != torch.bfloat16 or value.ndim < 2:
+    pointwise = target in (aten.gelu.default, aten.silu.default, aten.sigmoid.default)
+    if value.ndim < 2 or (value.dtype != torch.bfloat16 and not (pointwise and value.dtype == torch.float32)):
         raise ValueError("row replay requires BF16 rows")
     if kwargs and (target != aten.gelu.default or set(kwargs) != {"approximate"}
                    or kwargs["approximate"] not in ("none", "tanh")):
         raise ValueError("unexpected row parameters")
-    x = value.view(torch.uint16).numpy()
+    x = value.view(torch.uint16).numpy() if value.dtype == torch.bfloat16 else bf16_bits(value.numpy())
     if target == aten.gelu.default:
         cube = binary("mul", binary("mul", x, x), x)
         inner = binary("add", x, binary("mul", cube, 0x3d37))
@@ -166,7 +165,7 @@ def _row(target, args, kwargs):
         variance = binary("mul", total(square), inv)
         scale = unary("rcp", unary("sqrt", binary("add", variance, word(eps))))
         result = binary("mul", x, scale)
-    return torch.from_numpy(result).view(torch.bfloat16)
+    return torch.from_numpy(result).view(torch.bfloat16).to(value.dtype)
 
 
 def replay(hw, graph, units=None):

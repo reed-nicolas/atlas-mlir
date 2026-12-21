@@ -291,7 +291,7 @@ def _epsilon(site, rms):
     return eps
 
 
-def _softmax_panels(design, source):
+def _row_panels(design, program, source):
     """Reapply each declared broadcast reduction to one lane per partial tile."""
     from m2m.ir.decompositions import _cast_scalar_build, _elementwise, _emit_reshape
     from merlin.compiler.interface.rows import emit_rows
@@ -300,7 +300,7 @@ def _softmax_panels(design, source):
 
     shape = source.type.get_shape()
     height, width = math.prod(shape[:-1]), shape[-1]
-    _require(height % 32 == width % 32 == 0, "softmax needs complete panels")
+    _require(height % 32 == width % 32 == 0, "row program needs complete panels")
     ops, matrix = _emit_reshape(source, [height, width], source.type.element_type)
 
     def cast(value, dtype):
@@ -340,9 +340,9 @@ def _softmax_panels(design, source):
 
     matrix = cast(matrix, bf16)
     rows = []
-    spec = design.software["row_programs"]["softmax"]
+    spec = design.software["row_programs"][program]
     for row in range(0, height, 32):
-        tiles = [emit_rows(design, "softmax", extract(matrix, row, col, 32)) for col in range(0, width, 32)]
+        tiles = [emit_rows(design, program, extract(matrix, row, col, 32)) for col in range(0, width, 32)]
         shared = {}
         for index, declaration in enumerate(spec["stages"]):
             partials = []
@@ -372,9 +372,9 @@ def expand_rows(converted, design):
     rows = [op for op in converted.module.walk() if isinstance(op, RowOp)]
     for op in rows:
         _require(op.design_sha256.data == design.sha256, "row design mismatch")
-        if (op.program.data == "softmax" and (op.input.type.get_shape() != (32, 32)
-                                              or op.input.type.element_type != bf16)):
-            stages, result = _softmax_panels(design, op.input)
+        if (op.program.data == "softmax" or op.program.data in ACTIVATIONS.values()) and (
+                op.input.type.get_shape() != (32, 32) or op.input.type.element_type != bf16):
+            stages, result = _row_panels(design, op.program.data, op.input)
             for stage in stages:
                 if stage.name == "linalg.generic":
                     stage.attributes.update({k: v for k, v in op.attributes.items() if k.startswith("prov.")})
