@@ -236,6 +236,8 @@ class FrozenLinear(torch.nn.Module):
             result = _join([_join(columns, 1) for columns in rows], 0)
         else:
             result = _crop([panel for columns in rows for panel in columns], (*self.shape[:-1], self.channels))
+        if dtype == "float32":
+            return torch.ops.aten._to_copy.default(result, dtype=torch.float32)
         return result if bias is None else vector_capture.bias_bf16(result, bias)
 
 
@@ -318,7 +320,7 @@ def _panel_paths(model):
                 tiled.update(chain)
     window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
-        if _rule(node) == "atlas.qlinear" and len(node.users) == 1:
+        if _rule(node) == "atlas.qlinear" and node.args[5] == "bfloat16" and len(node.users) == 1:
             end, chain = path(next(iter(node.users)))
             if end.op == "output" and len(end.args[0]) == 1:
                 # Window replay checks the logical result inside the last host region.
@@ -413,6 +415,8 @@ def quantizer(design, source, bundle, bindings, selected=None):
     def check(node):
         if node.args[0].meta["val"].ndim < 2:
             return "requires an activation matrix"
+        if node.args[5:] == ("float32", "atlas_e4m3") and node.args[4] is None and not node.kwargs:
+            return None
         if node.args[5:] != ("bfloat16", "atlas_e4m3") or node.kwargs:
             return "requires an E4M3 linear with BF16 readout"
 
@@ -429,6 +433,10 @@ def quantizer(design, source, bundle, bindings, selected=None):
         _require(pack.target is _pack and pack.args[1] == "static", "missing admitted static quantizer")
         name = w.target.removeprefix(prefix).rsplit(".", 1)[0]
         unit = resolve_unit(policy, name, (selected or {}).get(name))
+        if node.args[5] == "float32":
+            result = design.software["mappings"][unit + "_matmul"]["result"]
+            _require(result["conversion"] == "widen_bf16" and result["application"]["dtype"] == "fp32.raw",
+                     "missing BF16 readout widening")
         site, other = policy["sites"][name], fx["sites"].get(name, {})
         # The exporter enriches the advisory pack plan after inspecting the FX producers.
         _require({k: v for k, v in site.items() if k != "pack_plan"} ==
@@ -607,6 +615,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             node, order = claim(node, torch.ops.aten.permute.default)
             node, shape = claim(node, torch.ops.aten.reshape.default)
             _require(order == [0, 3, 1, 2] and shape == [*site.args[7:], channels], "changed output layout")
+        if site.args[5] == "float32":
+            node, = claim(node, torch.ops.aten._to_copy.default, {"dtype": torch.float32})
         if bias and single:
             node, arg = claim(node, torch.ops.atlas_contract.bias_bf16.default)
             _require(bound[arg.name] == bias and _bytes(deployed.state_dict[bias]) == _bytes(source.state_dict[bias]),

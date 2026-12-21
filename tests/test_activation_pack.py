@@ -115,3 +115,22 @@ def test_live_head_pack_on_atlas(tmp_path):
             assert scales != original
         else:
             original = scales
+
+
+def test_linear_widens_restored_bf16_after_cropping():
+    from atlas_mlir.exactness.goldens import hardware
+    from merlin.contracts import load_design
+
+    hw = hardware()
+    identity = capture.mxu1_capture.register_tile(load_design(os.environ["MERLIN_OOT_DESIGN"]))
+    x = torch.randint(8, 112, (1, 33, 32), generator=torch.Generator().manual_seed(51), dtype=torch.uint8)
+    w = torch.randint(8, 112, (48, 32), generator=torch.Generator().manual_seed(31), dtype=torch.uint8)
+    sx = torch.tensor(-6, dtype=torch.int32)
+    sw = torch.full((48, 1), -4, dtype=torch.int32)
+    sw[32:] = -5
+    expected, _, _ = hw.hw_node(hw.QLINEAR, (x, sx, w, sw, None, "float32", "atlas_e4m3"), {},
+                                "mxu1", compile=False, ipt_variant="numba")
+    layer = capture.FrozenLinear(identity, w, [-10, -11], shape=x.shape)
+    actual = layer(x.view(capture.FP8), sx, None, None, None, "float32", "atlas_e4m3")
+    assert actual.dtype == torch.float32
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
