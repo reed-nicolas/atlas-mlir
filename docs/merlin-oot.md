@@ -11,6 +11,11 @@ A row occupies the first 64 bytes of an input slot. Atlas loads it once per use
 and copies its raw words into both register halves in VMEM before VLOAD.
 The buffer verifier checks each word against its original DMA offset.
 
+Alongside `dispatch_tile` and `dispatch_elementwise`, Atlas accepts `dispatch_authored` for the design's `pack_head` mapping.
+An isolated `atlas.quantize_act` call lowers through `atlas_tile.pack_head` to `HeadPack`.
+It reduces the last two dimensions of the live BF16 operand and stores E4M3FN codes of the same shape and signed i32 exponents with both reduced dimensions retained at size one.
+The compiled-tile check verifies the ABI, and placed execution compares both outputs with the captured operation on the live input.
+
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
