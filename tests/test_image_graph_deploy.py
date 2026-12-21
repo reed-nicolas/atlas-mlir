@@ -1,5 +1,6 @@
 """Deploy two MLP images around a host cumsum and grade the linked program on Penguin."""
 
+from collections import OrderedDict
 from hashlib import sha256
 import json
 import os
@@ -407,6 +408,74 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     record = link(chain, tmp_path / "chain", selection=selection, **options)
     assert [g["indices"] for g in record["groups"]] == [list(range(5)), list(range(5, 10))]
     assert [image["symbol"] for image in record["images"]] == ["first", "second"] and record["hosts"] == []
+
+
+def test_linear_over_one_image_is_cut_inside_k(tmp_path):
+    from atlas_mlir.image_graph import CapacityError, image_capacity, link
+    from atlas_mlir_native.export_capture import capture, panels
+    from merlin.oot.repository import hooks
+    from merlin.runtime.device_image import image_binder, link_image_calls, load_image
+    from test_frozen_units import _export
+
+    design = load_design(SPEC)
+    capacity = image_capacity(design)
+    # One column reads 65 activation and 65 weight tiles, so no image holds its whole chain.
+    source = _export(tmp_path / "source", shapes=[(32, 2080)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(2080, 32))))
+    bundle = capture(ROOT, design, source.root, tmp_path / "placed")
+    report = hooks.lower(ROOT, bundle, [design], tmp_path / "lowered", check_level="final",
+                         elements=frozenset({"bf16", "f8E4M3FN"}))
+    assert report["ok"] and report["programs"]["forward"]["check"]
+    interface = tmp_path / "lowered/forward/interface.mlir"
+    options = dict(design=design, design_path=SPEC, context=interface.with_name("context.json"))
+
+    program = PlacedProgram(interface.read_text(), design)
+    whole = tuple(range(len(program.dispatches)))
+    entry = ir.entry_function(program.module).body.block.args
+    assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["input_slots"]
+    with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
+        link(interface, tmp_path / "whole", selection={whole: "whole"}, **options)
+
+    out = tmp_path / "linked"
+    record = link(interface, out, **options)
+    assert [i for group in record["groups"] for i in group["indices"]] == list(whole) and not record["hosts"]
+    image = {}
+    for n, group in enumerate(record["groups"]):
+        rows = [program.dispatches[i] for i in group["indices"]]
+        image.update((row.call, n) for row in rows)
+        abi = load_image(out / group["symbol"] / "compiled/compile.json", design).abi
+        assert all(len(abi[f"{side}s"]) <= capacity[f"{side}_slots"] for side in ("input", "output"))
+        if any(row.mapping == "pack_fp8" for row in rows):
+            assert all(port["index"] < capacity["pack_input_slots"]
+                       for port in abi["inputs"] if port["layout"] == "bf16_row")
+    calls = [op for op in ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops
+             if isinstance(op, CallOp)]
+    # Each matmul after the first is seeded by the partial of the one before it, and a cut hands it to a later image.
+    tiles = [row.call for row in program.dispatches if row.is_tile]
+    seeds = [(image[v.owner], image[call]) for call in tiles for v in call.arguments if v.owner in tiles]
+    cuts = [(a, b) for a, b in seeds if a != b]
+    assert len(seeds) == len(tiles) - 1 == 64 and cuts and all(a < b for a, b in cuts)
+    assert all("bf16" in [v.type.element_type.name for v in calls[b].arguments if v.owner is calls[a]] for a, b in cuts)
+
+    invoke = link_image_calls(out / "linked.mlir", design=design, bind=image_binder(
+        ROOT, design=design, penguin=Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]), max_cycles=2_000_000))
+    arguments = [a.tobytes() for a in load_program(bundle, "forward", io_only=True).arguments]
+    manifest, = json.loads((bundle / "bundle.json").read_text())["programs"]
+    live = [a["index"] for a in manifest["arguments"] if a["kind"] == "input"]
+    replay = goldens.replay(goldens.hardware(), torch.export.load(source.graph_path).module())
+    outputs = []
+    for case in source.fixtures:
+        for data in (case.inputs[0].read_bytes(), flipped(case.inputs[0].read_bytes())):
+            x = torch.frombuffer(bytearray(data), dtype=torch.bfloat16).reshape(32, 2080)
+            for i, panel in zip(live, panels(x), strict=True):
+                arguments[i] = _bytes(panel)
+            timings = []
+            actual, = invoke(list(arguments), timings.append)
+            assert actual == _bytes(replay.run(x))
+            assert len(timings) == len(calls)
+            assert all(t["halt"] == "ecall" and t["numerics"] == "rtl" for t in timings)
+            outputs.append(actual)
+    assert len(set(outputs)) == 4  # Each flipped sign changes its fixture's result.
 
 
 def test_native_host_binder_checks_the_recorded_build(deployed):
