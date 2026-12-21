@@ -290,10 +290,15 @@ def _panel_paths(model):
             tiled.add(arg)
             for _, chain in paths:
                 tiled.update(chain)
+    window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
         if _rule(node) == "atlas.qlinear" and len(node.users) == 1:
             end, chain = path(next(iter(node.users)))
             if end.op == "output" and len(end.args[0]) == 1:
+                # Window replay checks the logical result inside the last host region.
+                shape = node.meta["val"].shape
+                if window and math.prod(shape[:-1]) <= 32 and shape[-1] <= 32:
+                    continue
                 tiled.add(node)
                 tiled.update(chain)
     return tiled

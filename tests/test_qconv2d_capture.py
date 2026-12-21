@@ -225,6 +225,20 @@ def test_window_replay_refuses_unsupported_boundaries(conv):
         check_boundaries(engine, [], bytes)
 
 
+def test_window_linear_keeps_single_panel_crop():
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    conv = graph.call_module("conv", (x,))
+    conv.meta["m2m_authored_annotation"] = {"rule": "atlas.qconv2d"}
+    linear = graph.call_module("linear", (conv,))
+    linear.meta.update(m2m_authored_annotation={"rule": "atlas.qlinear"}, val=torch.empty(1, 2))
+    graph.output((linear,))
+    model = torch.fx.GraphModule({"conv": torch.nn.Identity(), "linear": torch.nn.Identity()}, graph)
+    assert linear not in capture._panel_paths(model)
+    conv.meta.clear()
+    assert linear in capture._panel_paths(model)
+
+
 def test_relu_follows_each_private_bias_panel(captured):
     from atlas_mlir_native.window_panels import panelize
 
