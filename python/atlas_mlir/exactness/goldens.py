@@ -97,6 +97,24 @@ def select_units(hw, graph, policy, selected=None):
     return units
 
 
+def difference(value, exported):
+    """Measure BF16 words against FX. Steps and the relative RMS error cover words finite on both sides.
+
+    A word that crosses zero counts every step between, so read the steps beside the relative error.
+    """
+    words = [v.contiguous().view(torch.int16).int() for v in (value, exported)]
+    finite = value.isfinite() & exported.isfinite()
+    new, old = (torch.where(w < 0, -(w & 0x7fff), w)[finite] for w in words)
+    steps = (new - old).abs()
+    new, old = (v[finite].double() for v in (value, exported))
+    size = float(old.square().sum())
+    return {'words': value.numel(), 'words_changed': int((words[0] != words[1]).sum()),
+            'largest_bf16_steps': int(steps.max()) if len(steps) else 0,
+            'finiteness_changed': int((value.isfinite() != exported.isfinite()).sum()),
+            'mean_bf16_steps': float(steps.double().mean()) if len(steps) else 0.,
+            'relative_rms_error': (float((new - old).square().sum()) / size) ** .5 if size else None}
+
+
 def _row(target, args, kwargs):
     """Independent chip sequences using the pinned Penguin RTL arithmetic."""
     from atlas_mlir_native.reference_eval.device import penguin
@@ -159,6 +177,41 @@ def _row(target, args, kwargs):
     return torch.from_numpy(result).view(torch.bfloat16)
 
 
+def _rms_chains(graph):
+    """Map the exit cast of each FP32 RMS chain on a BF16 value to its entry cast, epsilon, and calls.
+
+    The chain is x = b.to(float32), x * rsqrt(mean(x ** 2, -1, keepdim=True) + eps), then .to(bfloat16).
+    Its golden is the BF16 rms_norm sequence, and the seal records how far that departs from the FP32 chain.
+    """
+    aten = torch.ops.aten
+
+    def call(node, target):
+        return isinstance(node, torch.fx.Node) and node.op == "call_function" and node.target == target
+
+    chains = {}
+    for node in graph.nodes:
+        mul = node.args[0] if call(node, aten.to.dtype) and node.args[1:] == (torch.bfloat16,) else None
+        if not call(mul, aten.mul.Tensor):
+            continue
+        x, inv = mul.args
+        if not (call(x, aten.to.dtype) and x.args[1:] == (torch.float32,) and call(inv, aten.rsqrt.default)
+                and x.args[0].meta["val"].dtype == torch.bfloat16):
+            continue
+        add = inv.args[0]
+        mean = (add.args[0] if call(add, aten.add.Tensor) and isinstance(add.args[1], float)
+                and 0 <= add.args[1] < float("inf") else None)
+        if not (call(mean, aten.mean.dim) and mean.args[2:] == (True,) and len(mean.args[1]) == 1
+                and mean.args[1][0] in (-1, x.meta["val"].ndim - 1)):
+            continue
+        square = mean.args[0]
+        if not (call(square, aten.pow.Tensor_Scalar) and square.args == (x, 2)) or node.kwargs or mul.kwargs:
+            continue
+        inside = {x, square, mean, add, inv, mul, node}
+        if all(u in inside or call(u, aten._assert_tensor_metadata.default) for n in inside - {node} for u in n.users):
+            chains[node.name] = (x.name, add.args[1], sorted(n.name for n in inside))
+    return chains
+
+
 def replay(hw, graph, units=None):
     """Replay the captured graph with the authorized matrix and vector arithmetic."""
     class Hardware(hw.Replay):
@@ -167,8 +220,13 @@ def replay(hw, graph, units=None):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.rows = {}
+            self.chains = _rms_chains(self.module.graph)
+            self.entries = {entry: exit for exit, (entry, _, _) in self.chains.items()}
+            self.held = {}
 
         def run_node(self, n):
+            if n.name in self.entries:  # the interpreter frees the BF16 value after its cast
+                self.held[self.entries[n.name]] = self.env[n.args[0]]
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             aten = torch.ops.aten
@@ -183,6 +241,18 @@ def replay(hw, graph, units=None):
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 self.rows[n.name] = row
                 return _row(n.target, *self.fetch_args_kwargs_from_env(n))
+            if n.name in self.chains:
+                from atlas_mlir_native.reference_eval.device import MODEL_REVISION
+
+                _, eps, calls = self.chains[n.name]
+                x = self.held.pop(n.name)
+                self.rows[n.name] = {"target": "fp32_rms_chain", "calls": calls, "penguin_rtl": MODEL_REVISION,
+                                     "approved_departure": False, "program": "rms_norm",
+                                     "departure": "BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14 for "
+                                                  "aten.rms_norm and applied to this chain 2026-12-21"}
+                value = _row(aten.rms_norm.default, (x, [x.shape[-1]], None, eps), {})
+                self.rows[n.name] |= difference(value, super().run_node(n))
+                return value
             return super().run_node(n)
 
         def call_function(self, target, args, kwargs):

@@ -156,6 +156,31 @@ def test_rms_norm_recognizes_the_whole_chain_and_the_direct_call(tmp_path):
         assert not torch.equal(actual, model(x))
 
 
+class _EntryCast(torch.nn.Module):
+    def __init__(self, entry=True, leave=True, shared=False, eps=1e-5):
+        super().__init__()
+        self.entry, self.leave, self.shared, self.eps = entry, leave, shared, eps
+
+    def forward(self, x):
+        h = x.to(torch.float32) if self.entry else x
+        mean = h.pow(2).mean(-1, keepdim=True)
+        y = h * torch.rsqrt(mean + self.eps)
+        y = y.to(torch.bfloat16) if self.leave else y
+        return (y, mean) if self.shared else y
+
+
+@pytest.mark.parametrize("model,dtype,count", [
+    (_EntryCast(), torch.bfloat16, 1), (_EntryCast(shared=True), torch.bfloat16, 0),
+    (_EntryCast(leave=False), torch.bfloat16, 0), (_EntryCast(entry=False), torch.float32, 0),
+    (_EntryCast(), torch.float16, 0), (_EntryCast(eps=-1e-5), torch.bfloat16, 0)])
+def test_entry_cast_rms_chain_is_matched_by_structure(model, dtype, count):
+    from atlas_mlir.exactness.goldens import _rms_chains as sealed
+    from atlas_mlir_native.export_capture import _rms_chains
+
+    program = torch.export.export(model, (torch.ones((32, 40), dtype=dtype),))
+    assert len(_rms_chains(program.graph)) == len(sealed(program.graph)) == count
+
+
 @pytest.mark.parametrize("model", [_Decomposed(axis=0), _Decomposed(power=3), _Decomposed(shared=True),
                                   torch.nn.LayerNorm(512), torch.nn.RMSNorm(512)])
 def test_other_reductions_and_affine_parameters_are_not_absorbed(model):

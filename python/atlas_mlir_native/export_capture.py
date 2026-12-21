@@ -19,7 +19,7 @@ from m2m.bundle import write_manifest, write_program
 from m2m.contract_tile import tile
 from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
 from m2m.quantize.authored import AuthoredRule, rewrite
-from merlin.compiler.quantization.rows import RowQuantizer
+from merlin.compiler.quantization.rows import RowQuantizer, _rms_chain
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.compiler.interface.tiles import RECIPE_SET, reference_recipe, source_tiles
 from merlin.oot.repository import hooks
@@ -314,7 +314,43 @@ def _panel_paths(model):
     return tiled
 
 
+def _rms_chains(graph):
+    """Find each FP32 RMS chain that Merlin recovers between a cast from BF16 and a cast back to BF16.
+
+    The BF16 rms_norm program replaces it, casts included. Return each exit cast with its BF16
+    source, epsilon, the calls it absorbs, and their metadata checks.
+    """
+    aten, chains = torch.ops.aten, {}
+
+    def cast(node, dtype):
+        return node.target is aten.to.dtype and node.args[1:] == (dtype,)
+
+    for exit in graph.nodes:
+        match = _rms_chain(exit.args[0]) if exit.op == "call_function" and cast(exit, BF16) else None
+        if match is None or not cast(entry := match[0][0], torch.float32) or entry.args[0].meta["val"].dtype != BF16:
+            continue
+        source, calls = entry.args[0], [entry, *reversed(match[1]), exit.args[0]]
+        # Each cast checks its input's metadata first. Those checks belong to the chain's casts.
+        checks = list(dict.fromkeys(u for node in (source, *calls) for u in node.users
+                                    if u.target is aten._assert_tensor_metadata.default))
+        if all(set(node.users) <= {*calls, *checks, exit} for node in calls):
+            chains[exit] = (source, match[0][-1], calls, checks)
+    return chains
+
+
 class _ExportQuantizer(RowQuantizer):
+    def annotate(self, model):
+        from m2m.coverage import carry_lineage
+
+        # Run before Merlin's own FP32 chain recovery, which would keep the FP32 entry.
+        for exit, (source, eps, calls, checks) in _rms_chains(model.graph).items():
+            width = source.meta["val"].shape[-1]
+            exit.target, exit.args = torch.ops.aten.rms_norm.default, (source, [width], None, eps)
+            carry_lineage(exit, *calls)
+            for node in [*checks, *reversed(calls)]:
+                model.graph.erase_node(node)
+        return super().annotate(model)
+
     def validate(self, model):
         from .row_capture import ACTIVATIONS
 
@@ -518,8 +554,19 @@ class _Reference(torch.fx.Interpreter):
 def _host_operations(source, reports):
     """Name each exported operation that no authored rule annotated. Capture keeps it on the host unchanged."""
     authored = {r["overload"] for r in reports}
+    chains = _rms_chains(source.graph)
+    absorbed = {*chains, *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
     return [{"site": n.name, "target": str(n.target)} for n in source.graph.nodes
-            if n.op == "call_function" and n.target is not operator.getitem and str(n.target) not in authored]
+            if n.op == "call_function" and n.target is not operator.getitem and str(n.target) not in authored
+            and n not in absorbed]
+
+
+class _ChainSite:
+    """An FP32 RMS chain seen as the rms_norm call that replaces it."""
+    op, target, meta = "call_function", torch.ops.aten.rms_norm.default, {}
+
+    def __init__(self, name, args):
+        self.name, self.args = name, args
 
 
 def lineage(source, deployed, reports, bindings, design, *, ports=False, panelled=(), split=(), kept=(),
@@ -529,7 +576,12 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
 
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
     hosts = {row["site"] for row in _host_operations(source, reports)}
-    expected = Counter((n.name, str(n.target), "replaced") for n in native if n.name not in hosts)
+    # An FP32 RMS chain is one rms_norm site named by its exit cast, which absorbs the chain's calls.
+    chains = _rms_chains(source.graph)
+    absorbed = {n for _, _, calls, checks in chains.values() for n in calls + checks}
+    labels = {exit.name: sorted({exit.name, *(n.name for n in calls)}) for exit, (_, _, calls, _) in chains.items()}
+    expected = Counter((n.name, "aten.rms_norm.default" if n in chains else str(n.target), "replaced")
+                       for n in native if n.name not in hosts and n not in absorbed)
     _require(Counter((r["site"], r["overload"], r["status"]) for r in reports) == expected,
              "missing, refused or duplicate authored site")
     live = deployed.graph_signature.user_inputs
@@ -705,6 +757,9 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             _require(node == seen[site], "changed shared operand")
             continue
         seen[site] = node
+        if site in chains:
+            source_node, eps, _, _ = chains[site]
+            site = _ChainSite(site.name, (source_node, [source_node.meta["val"].shape[-1]], None, eps))
         if site.name in inputs:
             names = tuple(v.name for v in node) if isinstance(node, tuple) else node.name
             _require(names == inputs[site.name], "changed input edge")
@@ -769,11 +824,11 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 isinstance(b, torch.fx.Node) if isinstance(a, torch.fx.Node) else a == b for a, b in pairs),
                 f"{site.name}: changed host operation")
             pending.extend((a, b) for a, b in pairs if isinstance(a, torch.fx.Node))
-    _require(set(seen) >= set(native), "missing site on output edge")
+    _require(set(seen) | absorbed >= set(native), "missing site on output edge")
 
     # The unused second result has no live edges. Require one exact int32 constant per pack.
     constants = {n.name: n for n in native if n.target is torch.ops.atlas.quantize_act.default}
-    receipt = {n.name: [] for n in native}
+    receipt = {n.name: [] for n in native if n not in absorbed}
     for node in deployed.graph.nodes:
         if node.op != "call_function":
             continue
@@ -783,7 +838,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             owner = constants.pop(label[0], None)
             _require(owner and not node.users and node.args == ([], owner.args[4])
                      and node.kwargs.get("dtype") == torch.int32, "changed exponent constant")
-        _require(owner and label == [owner.name], f"{node.name}: missing or inconsistent lineage")
+        _require(owner and label == labels.get(owner.name, [owner.name]),
+                 f"{node.name}: missing or inconsistent lineage")
         receipt[owner.name].append(node.name)
     _require(not constants, "missing exponent constant")
     return receipt
