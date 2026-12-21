@@ -264,12 +264,15 @@ def test_window_linear_keeps_single_panel_crop():
     assert linear in capture._panel_paths(model)
 
 
-def test_window_relu_and_pack_stay_together_for_panelize():
+@pytest.mark.parametrize("host", [False, True])
+def test_window_relu_and_pack_stay_together_for_panelize(host):
     graph = torch.fx.Graph()
     conv = graph.call_module("conv", (graph.placeholder("x"),))
     conv.meta["m2m_authored_annotation"] = {"rule": "atlas.qconv2d"}
-    relu = graph.call_function(capture._relu, (conv,))
-    relu.meta["val"] = torch.empty(1, 64)
+    value = graph.call_function(torch.add, (conv, conv)) if host else conv
+    value.meta["val"] = torch.empty(1, 64)
+    relu = graph.call_function(capture._relu, (value,))
+    relu.meta.update(val=torch.empty(1, 64), m2m_authored_annotation={"rule": "atlas.relu_bf16", "site": "relu"})
     pack = graph.call_function(capture._pack, (relu, "static", "tensor", "ref", -5, "uint8"))
     pack.meta.update(custom={}, m2m_authored_annotation={"rule": "atlas.pack_fp8", "site": "pack"})
     codes = graph.call_method("__getitem__", (pack, 0))
@@ -278,7 +281,7 @@ def test_window_relu_and_pack_stay_together_for_panelize():
     graph.output((linear,))
     model = torch.fx.GraphModule({"conv": torch.nn.Identity(), "linear": torch.nn.Identity()}, graph)
     capture._host_panels(model, set())
-    assert pack.args[0] is relu
+    assert pack.args[0] is relu and relu.target is capture._relu
 
 
 def test_relu_follows_each_private_bias_panel(captured):

@@ -185,8 +185,14 @@ class _AddLinear(torch.nn.Module):
         return self.linear(x + y)
 
 
-def test_pack_of_a_host_value_takes_padded_panels(tmp_path):
-    source = _export(tmp_path / "source", module=_AddLinear, shapes=[(1, 5, 40), (1, 5, 40)])
+class _AddReluLinear(_AddLinear):
+    def forward(self, x, y):
+        return self.linear(torch.relu(x + y))
+
+
+@pytest.mark.parametrize("module", [_AddLinear, _AddReluLinear])
+def test_pack_of_a_host_value_takes_padded_panels(tmp_path, module):
+    source = _export(tmp_path / "source", module=module, shapes=[(1, 5, 40), (1, 5, 40)])
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
@@ -194,6 +200,8 @@ def test_pack_of_a_host_value_takes_padded_panels(tmp_path):
     program = torch.export.load(out / "deployed.pt2")
     packs = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.pack_fp8.default]
     assert [tuple(n.args[0].meta["val"].shape) for n in packs] == [(32, 32)] * 2
+    if module is _AddReluLinear:  # The ReLU keeps its panels into PACK.
+        assert all(n.args[0].target is torch.ops.atlas_contract.relu_bf16.default for n in packs)
 
 def test_site_permissions_reach_placed_tiles(tmp_path):
     both = ["mxu0", "mxu1"]

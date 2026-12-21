@@ -110,8 +110,9 @@ def _relu(x):
         x.reshape(-1, x.shape[-1])).reshape(x.shape)
 
 
-def _panel_relu(x):
-    return _crop([vector_capture.relu_bf16(panel) for panel in _split(x)], x.shape)
+def _panel_relu(x, keep):
+    parts = tuple(vector_capture.relu_bf16(panel) for panel in _split(x))
+    return parts if keep else _crop(parts, x.shape)
 
 
 def pack_rule(scale):
@@ -338,13 +339,8 @@ def _host_panels(model, tiled):
     kept, split = {}, set()
     window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
-        if window and node.target is _relu and _rule(node.args[0]) is None:
-            # A following PACK already distributes the clamp onto its own panels.
-            if len(node.users) != 1 or _rule(next(iter(node.users))) != "atlas.pack_fp8":
-                node.target = _panel_relu
-                split.add(node.meta["m2m_authored_annotation"]["site"])
-            continue
-        if node.op != "call_module" or _rule(node) not in ACTIVATIONS.values() or node in tiled:
+        relu = node.target is _relu and _rule(node.args[0]) is None
+        if not relu and (node.op != "call_module" or _rule(node) not in ACTIVATIONS.values() or node in tiled):
             continue
         shape = tuple(node.args[0].meta["val"].shape)
         if shape == (32, 32):
@@ -352,10 +348,16 @@ def _host_panels(model, tiled):
         site = node.meta["m2m_authored_annotation"]["site"]
         user = next(iter(node.users)) if len(node.users) == 1 else None
         keep = user is not None and _rule(user) in (*ACTIVATIONS.values(), "atlas.pack_fp8")
+        # Splitting a window graph's ReLU and PACK here, before panelize interleaves them, takes more launches.
+        if relu and window and keep and _rule(user) == "atlas.pack_fp8":
+            continue
         if node.args[0] not in kept:
             split.add(site)
         if keep:
             kept[node] = site
+        if relu:
+            node.target, node.args = _panel_relu, (node.args[0], keep)
+            continue
         setattr(model, node.target, _HostPanels(model.get_submodule(node.target), shape, site in split, not keep))
     for node in list(model.graph.nodes):
         x = node.args[0] if node.target is _pack else None
@@ -688,7 +690,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         elif site.target is torch.ops.aten.relu.default:
             shape = list(site.args[0].meta["val"].shape)
             if site.name in split:
-                tiles = uncrop(node, shape)
+                tiles = node if isinstance(node, tuple) else uncrop(node, shape)
                 values = [claim(t, torch.ops.atlas_contract.relu_bf16.default)[0] for t in tiles]
                 pending.append((site.args[0], unsplit(values, shape)))
                 continue
