@@ -254,7 +254,8 @@ def test_conv_bias_truncation(conv):
     assert torch.equal(capture.vector_capture.bias_bf16(words, bias).view(torch.int16), expected)
 
 
-def test_deploy_window_panels(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pool", [False, True])
+def test_deploy_window_panels(tmp_path, monkeypatch, pool):
     """Cross a row boundary with a partial K panel and check the device epilogue."""
     from atlas_mlir.deploy import deploy, verify_placed_kit
 
@@ -269,7 +270,10 @@ def test_deploy_window_panels(tmp_path, monkeypatch):
         cases = [(torch.randn(1, 1, 6, 6, dtype=torch.bfloat16),) for _ in range(2)]
 
         def build():
-            return torch.nn.Sequential(torch.nn.Conv2d(1, 32, 3, padding=1)).bfloat16()
+            layers = [torch.nn.Conv2d(1, 32, 3, padding=1)]
+            if pool:
+                layers.append(torch.nn.MaxPool2d(3, stride=2))
+            return torch.nn.Sequential(*layers).bfloat16()
 
         assert export_module(build, cases, cases, algo="atlas_v1_awq_tile_static", out_dir=source)["ok"]
         make_bundle_manifest(source)
@@ -288,6 +292,7 @@ def test_deploy_window_panels(tmp_path, monkeypatch):
     check = json.loads((kit / "qualification/check.json").read_text())
     assert check["positive"]["result"] == "EXACT" and check["negative"]["result"] == "MISMATCH"
     assert check["byte_flip"]["changed_byte_count"] == 1
+    assert any(op["target"] == "aten.max_pool2d.default" for op in check["placed"]["host_ops"]) == pool
     assert [g["indices"] for g in check["placed"]["groups"]] == [list(range(4)), list(range(4, 8))]
     for index in range(2):
         image = json.loads((kit / f"application/tiles/{index}/compile.json").read_text())
