@@ -395,10 +395,11 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     program.image_graph(split)
     with pytest.raises(ValueError, match="placement must split"):
         plan_images(program, dict(capacity, input_slots=0))
-    # Only a BF16 row at or above the PACK scratch splits an image with a PACK.
-    last = max(i for i, v in enumerate(program.image_ports(program.dispatches)[0]) if len(v.type.get_shape()) == 1)
+    # Only a BF16 row at or above the PACK scratch splits an image with a PACK. A tile above it loads through DMA.
+    first, last = [i for i, v in enumerate(program.image_ports(program.dispatches)[0]) if len(v.type.get_shape()) == 1]
     assert len(plan_images(program, dict(capacity, pack_input_slots=last + 1))) == 1
-    assert len(plan_images(program, dict(capacity, pack_input_slots=last))) == 2
+    low = plan_images(program, dict(capacity, pack_input_slots=first + 1))
+    assert len(low) == 2 and len(program.image_ports(program.dispatches[:len(next(iter(low)))])[0]) > first + 1
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
