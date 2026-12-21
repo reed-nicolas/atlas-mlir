@@ -36,6 +36,41 @@ def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
         goldens._row(aten.layer_norm.default, (x, [32], x[0]), {})
 
 
+def test_only_a_bias_or_a_residual_add_truncates():
+    hw = goldens.hardware()
+    rng = torch.Generator().manual_seed(3)
+
+    class Adds(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('weight', torch.randint(0x30, 0x48, (32, 32), dtype=torch.uint8, generator=rng))
+            self.register_buffer('exponent', torch.zeros(32, 1, dtype=torch.int32))
+            self.register_buffer('bias', torch.randn(32, generator=rng).bfloat16())
+
+        def forward(self, codes, x, y, shift):
+            def layer(bias=None):
+                return torch.ops.atlas.qlinear.default(
+                    codes, self.exponent[0], self.weight, self.exponent, bias, 'bfloat16', 'atlas_e4m3')
+
+            return (layer() + self.bias, x + layer(),
+                    x + y, x * y + y * x, layer() * (shift + 1) + shift, layer() * x + self.bias, layer() + shift,
+                    layer(self.bias) + self.bias, layer() + layer(), layer() + x * y,
+                    torch.add(layer(), x, alpha=2), layer().float() + x.float())
+
+    args = (torch.randint(0x30, 0x48, (2, 32, 32), dtype=torch.uint8, generator=rng),
+            *(torch.randn(n, 32, 32, generator=rng).bfloat16() for n in (2, 2, 1)))
+    graph = torch.export.export(Adds(), args).module()
+    adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
+    assert len(adds) == 13
+    assert goldens.truncating_adds(graph.graph) == {adds[0]: 'bias', adds[1]: 'residual_add'}
+    engine = goldens.replay(hw, graph)
+    exported = goldens.replay(hw, graph, adds={}).run(*args)
+    same = [torch.equal(a, b) for a, b in zip(engine.run(*args), exported, strict=True)]
+    assert same == [False, False] + [True] * 10
+    assert {k: (v['program'], v['approved_departure']) for k, v in engine.rows.items()} == {
+        adds[0]: ('bias', True), adds[1]: ('residual_add', True)}
+
+
 def test_native_fixtures_and_short_cancellation(tmp_path):
     hw = goldens.hardware()
     # The reset panel from test_quantized_sections. The old variant misses by one word.

@@ -97,6 +97,31 @@ def select_units(hw, graph, policy, selected=None):
     return units
 
 
+def truncating_adds(graph):
+    """Name the BF16 adds that are a linear's bias or a residual on a contraction. VADD_BF16 truncates them.
+
+    Every other add keeps its exported rounding.
+    """
+    aten, atlas = torch.ops.aten, torch.ops.atlas
+    sites = {}
+    for node in graph.nodes:
+        if node.target != aten.add.Tensor or node.kwargs or any(
+                not isinstance(arg, torch.fx.Node) or arg.meta['val'].dtype != torch.bfloat16 for arg in node.args):
+            continue
+        layers = [arg for arg in node.args if arg.target in (atlas.qlinear.default, atlas.qconv2d.default)]
+        if len(layers) != 1:
+            continue
+        layer, = layers
+        other, = (arg for arg in node.args if arg is not layer)
+        shape, operand = layer.meta['val'].shape, other.meta['val'].shape
+        if other.op == 'get_attr':
+            if layer.target == atlas.qlinear.default and layer.args[4] is None and operand == shape[-1:]:
+                sites[node.name] = 'bias'
+        elif operand == shape and other.target != aten.mul.Tensor:
+            sites[node.name] = 'residual_add'
+    return sites
+
+
 def difference(value, exported):
     """Measure BF16 words against FX. Steps and the relative RMS error cover words finite on both sides.
 
@@ -129,7 +154,9 @@ def _row(target, args, kwargs):
                    or kwargs["approximate"] not in ("none", "tanh")):
         raise ValueError("unexpected row parameters")
     x = value.view(torch.uint16).numpy()
-    if target == aten.gelu.default:
+    if target == aten.add.Tensor:
+        result = binary("add", x, args[1].view(torch.uint16).numpy())
+    elif target == aten.gelu.default:
         cube = binary("mul", binary("mul", x, x), x)
         inner = binary("add", x, binary("mul", cube, 0x3d37))
         gate = unary("tanh", binary("mul", inner, 0x3f4c))
@@ -212,8 +239,10 @@ def _rms_chains(graph):
     return chains
 
 
-def replay(hw, graph, units=None):
+def replay(hw, graph, units=None, *, adds=None):
     """Replay the captured graph with the authorized matrix and vector arithmetic."""
+    adds = truncating_adds(graph.graph) if adds is None else adds
+
     class Hardware(hw.Replay):
         clamps = 0
 
@@ -230,13 +259,13 @@ def replay(hw, graph, units=None):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             aten = torch.ops.aten
-            if n.op == "call_function" and n.target in (
+            if n.name in adds or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
                 from atlas_mlir_native.reference_eval.device import MODEL_REVISION
 
                 row = {"target": str(n.target), "penguin_rtl": MODEL_REVISION, "approved_departure": True,
-                       "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
+                       "program": adds.get(n.name) or n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 self.rows[n.name] = row
@@ -310,10 +339,14 @@ def produce(fx, out, selected=None):
             if value.shape != saved.shape or value.dtype != saved.dtype:
                 raise ValueError(f'{name} changed shape or dtype')
             goldens[name] = value.contiguous()
+        # The export's own MXU1 fixtures round these adds.
+        rounded = tree_leaves(replay(hw, graph, units, adds={}).run(*args)) if truncating_adds(graph.graph) else values
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
                         'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
-                        'outputs': {k: tensor_digest(goldens[k]) for k in outputs}})
+                        'outputs': {k: tensor_digest(goldens[k]) for k in outputs},
+                        'outputs_with_exported_adds': {
+                            k: tensor_digest(v) for k, v in zip(outputs, rounded, strict=True)}})
     out.mkdir(parents=True, exist_ok=False)
     target = out / 'goldens.safetensors'
     save_file(goldens, target)

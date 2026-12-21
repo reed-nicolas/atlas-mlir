@@ -260,7 +260,7 @@ def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
         rewrite(program, q)
 
 
-def test_products_share_their_overload_with_host_arithmetic(tmp_path):
+def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):
     from m2m.quantize.authored import AuthoredRule
     from atlas_mlir.torchao import activate
     from atlas_mlir_native import export_capture, vector_capture
@@ -278,7 +278,7 @@ def test_products_share_their_overload_with_host_arithmetic(tmp_path):
     inputs[0][0, 0, 0] = -0.
     source = torch.export.export(Scales(), inputs)
     rules = [AuthoredRule(target, export_capture._product, export_capture._check_product, "atlas.mul_bf16")
-             for target in export_capture._PRODUCTS]
+             for target in (torch.ops.aten.mul.Tensor, torch.ops.aten.neg.default)]
     model, reports = rewrite(source, export_capture._ExportQuantizer(None, None, extra_rules=rules))
     assert [r["site"] for r in reports] == ["mul", "neg", "mul_1", "mul_2"]
     path = tmp_path / "products.pt2"
