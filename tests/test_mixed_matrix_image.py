@@ -28,7 +28,6 @@ def test_mixed_matrix_capture_runs_with_two_exact_results(tmp_path):
     from merlin.contracts import load_design
     from merlin.oot.grading.probe import compile as compile_oot
     from merlin.oot.repository.hooks import lower
-    from merlin.runtime.device_image import emit_image_call, image_binder, link_image_calls
     from merlin.testgen.workload.tile_references import tile_result
 
     design_path = Path(spec).resolve()
@@ -73,15 +72,113 @@ def test_mixed_matrix_capture_runs_with_two_exact_results(tmp_path):
     counts = record["device_image"]["instruction_counts"]
     assert counts["VMATMUL_MXU0"] == counts["VMATMUL_MXU1"] == 1
 
+    def serialize(values):
+        return tuple(value.contiguous().view(torch.uint8).numpy().tobytes() for value in values)
+
+    def replay(changed):
+        activation = torch.frombuffer(bytearray(changed), dtype=torch.float8_e4m3fn).reshape(32, 32)
+        return serialize(model(activation, *inputs[1:]))
+
+    check_pair(tmp_path, source, compiled, design, runner, serialize(inputs), serialize(expected), replay, 0)
+
+
+def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, replay, offset):
+    from atlas_mlir.penguin import verify_runner
+    from merlin.runtime.device_image import emit_image_call, image_binder, link_image_calls, load_image
+    from tools.check_penguin_image import check
+
     linked = tmp_path / "linked.mlir"
-    emit_image_call(source, compiled / "compile.json", linked, design=design)
+    image = load_image(compiled / "compile.json", design)
+    signature = emit_image_call(source, compiled / "compile.json", linked, design=design)
     binder = image_binder(ROOT, design=design, penguin=runner)
     invoke = link_image_calls(linked, design=design, bind=binder)
-    def serialize(tensor):
-        return tensor.contiguous().view(torch.uint8).numpy().tobytes()
+    digest = sha256(image.code).hexdigest()
+    runner_digest = verify_runner(runner)
 
-    timings = []
-    actual = invoke([serialize(value) for value in inputs], timings.append)
-    assert actual == tuple(serialize(value) for value in expected)
-    assert timings[0]["halt"] == "ecall"
-    assert timings[0]["image_sha256"] == sha256((compiled / "program.bin").read_bytes()).hexdigest()
+    def execute(arguments):
+        timings = []
+        actual = invoke(list(arguments), timings.append)
+        timing, = timings
+        assert timing["halt"] == "ecall" and timing["image_sha256"] == digest
+        return actual
+
+    def grade(name, arguments, goldens, *, interlocked=True):
+        result = check(image, arguments, goldens, tmp_path / name, runner=runner,
+                       runner_sha256=runner_digest, interlocked=interlocked, design=design, signature=signature)
+        assert result["completed"] and result["image_sha256"] == digest
+        assert result["model"]["numerics"] == "rtl" and result["model"]["cycles"] > 0
+        assert result["passed"] == result["memory_exact"]
+        return result
+
+    actual = execute(inputs)
+    assert actual == expected
+    exact = grade("exact", inputs, expected)
+    assert exact["passed"]
+    assert grade("strict", inputs, expected, interlocked=False)["passed"]
+
+    activation = bytearray(inputs[0])
+    activation[offset] ^= 0x80
+    changed = (bytes(activation), *inputs[1:])
+    independent = replay(changed[0])
+    assert independent != expected
+    negative = execute(changed)
+    assert negative == independent and negative != expected
+    replayed = grade("replay", changed, independent)
+    mismatch = grade("mismatch", changed, expected)
+    assert replayed["passed"] and not mismatch["passed"]
+    assert mismatch["actual_memory_sha256"] == replayed["expected_memory_sha256"]
+
+    wrong = (bytes([expected[0][0] ^ 1]) + expected[0][1:], *expected[1:])
+    assert actual != wrong
+    corrupt = grade("corrupt", inputs, wrong)
+    assert not corrupt["passed"]
+    assert corrupt["actual_memory_sha256"] == exact["expected_memory_sha256"]
+
+
+def test_vector_image_checks_signature_and_live_input(tmp_path):
+    import json
+
+    import torch
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.unary import emit
+    from merlin.compiler.placement import outlined
+    from merlin.contracts import load_design
+    from merlin.oot.grading.probe import compile as compile_oot
+    from merlin.oot.repository import hooks, manifest
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Block, Region
+
+    spec = Path(os.environ["MERLIN_OOT_DESIGN"])
+    design = load_design(spec)
+    typ = builtin.TensorType(builtin.bf16, (32, 32))
+    block = Block(arg_types=[typ])
+    empty, pack = emit(block.args[0], "scaled_e4m3_rne", scale_code=127)
+    result = pack.results[0]
+    block.add_ops([empty, pack, func.ReturnOp(result)])
+    module = builtin.ModuleOp([])
+    outlined.stamp(module, {design.name: design.sha256})
+    entry = func.FuncOp("forward", ([typ], [result.type]))
+    module.body.block.add_op(entry)
+    attrs = {"unit": builtin.StringAttr(design.name), "mapping": builtin.StringAttr("pack_fp8"),
+             "kind": builtin.StringAttr("elementwise"), "sites": builtin.ArrayAttr([]),
+             "resident": builtin.DenseArrayBase.from_list(builtin.i64, []),
+             "resident_results": builtin.DenseArrayBase.from_list(builtin.i64, [])}
+    call = outlined.insert(module, list(entry.args), [result.type], Region(block), attrs)
+    entry.body.block.add_ops((call, func.ReturnOp(*call.results)))
+    outlined.verify(module, [design])
+    source = tmp_path / "input.mlir"
+    source.write_text(ir.print_generic(module))
+    context = tmp_path / "context.json"
+    config = hooks.context(hooks.load(ROOT, manifest.load(ROOT)))
+    config["designs"] = {design.name: str(spec)}
+    context.write_text(json.dumps(config))
+    compiled = tmp_path / "compiled"
+    compile_oot(ROOT, source, compiled, context=context, design=spec)
+
+    def replay(data):
+        values = torch.frombuffer(bytearray(data), dtype=torch.bfloat16)
+        return (values.to(torch.float8_e4m3fn).view(torch.uint8).numpy().tobytes(),)
+
+    data = torch.ones((32, 32), dtype=torch.bfloat16).view(torch.uint8).numpy().tobytes()
+    runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
+    check_pair(tmp_path, source, compiled, design, runner, (data,), replay(data), replay, 1)
