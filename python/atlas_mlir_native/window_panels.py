@@ -89,7 +89,19 @@ def panelize(program, origins):
             if source.target == relu and all(user in layout for user in source.users):
                 distribute(source, panels, before=True)
         elif op.target == relu and (panels := results(op.args[0])):
+            calls = owners[op.name]
+            matrix = op.args[0]
             distribute(op, panels)
+            # The rank adapter around a moved ReLU is now an identity.
+            if matrix.target == aten.reshape.default and matrix.name in calls and len(matrix.users) == 1:
+                restored, = matrix.users
+                source = matrix.args[0]
+                if (restored.target == aten.reshape.default and restored.name in calls
+                        and restored.meta["val"].shape == source.meta["val"].shape):
+                    restored.replace_all_uses_with(source)
+                    for node in (restored, matrix):
+                        calls.remove(node.name)
+                        graph.erase_node(node)
     graph.lint()
     program.graph_module.recompile()
 
