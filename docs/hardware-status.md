@@ -3,7 +3,7 @@
 This page lists which Atlas instructions have run on the RTL, what they
 actually compute there, and where the RTL disagrees with `npu_model`.
 
-All results are for the pinned RTL, `atlas-npu`
+Except for the VCS bias check below, results are for the pinned RTL, `atlas-npu`
 `0079c0541111197741a231c002e3843fa6f545b2` (its `sp26-fp-units` submodule is
 at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it was
 compared against is `npu_model` `b97b2f5a97e432141c4ef8504bec396651d77a8f`.
@@ -91,7 +91,7 @@ A BF16 register pair holds a 32x32 tile as two 32-row registers of 16 lanes
 | `VREDMIN.ROW.BF16` | Works | Full 32-lane row minimum, broadcast. Raw-bit compare as for `VMIN`. Checked on finite values with a unique winner. | [test_vpu_row_min_reference.py](../test/test_vpu_row_min_reference.py) |
 | `VREDMAX.ROW.BF16` | Works | Full 32-lane row maximum, broadcast. Raw-bit compare, checked including NaN and `±0`. | [test_vpu_row_max_reference.py](../test/test_vpu_row_max_reference.py) |
 | `VREDSUM.BF16` (column) | Limited | 64x16 layout (see below). Adds rows serially in FP32 nearest-even, then truncates to the top 16 bits. | [test_vpu_col_sum_reference.py](../test/test_vpu_col_sum_reference.py) |
-| `VREDMIN.BF16`, `VREDMAX.BF16` (column) | Limited | 64x16 layout (see below). Checked on finite normal values. | [test_vpu_col_min_reference.py](../test/test_vpu_col_min_reference.py), [test_vpu_col_max_reference.py](../test/test_vpu_col_max_reference.py) |
+| `VREDMIN.BF16`, `VREDMAX.BF16` (column) | Limited | 64x16 layout (see below). ARC checked finite normal values. For max, SoC VCS on `atlas-npu` `2ae0bef2` also matched both expected output hashes for `two_mlp` fixture 0 and its one-byte mutation with 63 rows of BF16 negative infinity padding. | [test_vpu_col_min_reference.py](../test/test_vpu_col_min_reference.py), [test_vpu_col_max_reference.py](../test/test_vpu_col_max_reference.py) |
 
 ## Formats and data movement
 
@@ -233,8 +233,8 @@ penguin-perfmodel's ISA table for `test/atlas_assembler.py`.
 
 ## Limits
 
-- Every result above is a diagnostic run on the standalone `AtlasCore` or a
-  single RTL block. Nothing has run on the full SoC or an FPGA.
+- Only the bias check above ran on the full SoC in VCS. The other checks ran
+  on the standalone `AtlasCore` or a single RTL block. No FPGA run is covered.
 - Most tests cover one register pair, one program layout and two input panels.
   Other registers, overlapping operations and in-place use are mostly untested.
 - Test programs use fixed `DELAY` padding copied from public RTL examples

@@ -630,7 +630,7 @@ def test_standalone_witness(tmp_path, mapping):
         lanes = [0x3f80, 0x7f80, 0x8000, 0, 0x0080, 0xffc1, 0x000c, 0x0014]
         inputs = (torch.tensor(lanes * 128, dtype=torch.uint16).numpy().tobytes(),)
         if mapping == "bias":
-            row = [0x3bc0, 0xff80, 0x8000, 0, *range(28)]
+            row = [0x3bc0, 0xff80, 0x8000, 0, *range(12), 0x7f80, 0x8001, 0x7f7f, 0xff7f, *range(12, 24)]
             inputs += (torch.tensor(row, dtype=torch.uint16).numpy().tobytes(),)
 
     def replay(data, alternate=False):

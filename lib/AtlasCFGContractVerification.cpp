@@ -704,7 +704,42 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
         }
         if (auto matmul = dyn_cast<MXUMatmulOp>(op))
           if (operands.empty() || !tensorRead(matmul.getSrc(),operands[0])) return error("MXU multiply read lost its source tensor origin");
-        if (auto store = dyn_cast<VStoreOp>(op)) {
+        if (name == "atlas.virtual_input_bf16_row") {
+          auto commands = contractI32Array(record, "tile_commands");
+          using Row = BF16RowCommands;
+          if (commands.size() != Row::Count || results.size() != 1) return error("invalid BF16 row expansion");
+          const auto &v = values[results[0]];
+          auto command = contractTag(op, kAtlasTagTileCommand);
+          unsigned tmp = VirtualAllocationPlan().fixed().tensorTemporary;
+          if (v.type != "bf16" || v.def != name || unsigned(v.reg) >= tmp) return error("invalid BF16 row result");
+          // Keep intermediate origins distinct from complete SSA values and unknown (-1).
+          auto partial = [&](unsigned i) { return -2 - commands[i]; };
+          if (auto fill = dyn_cast<VLIOp>(op)) {
+            if (fill.getDst() != tmp || fill.getMode() != "all" || fill.getImmediate() != Row::PadBits)
+              return error("BF16 row padding differs");
+            s.tensor[tmp] = s.tensor[tmp + 1] = partial(Row::Pad);
+          } else if (auto store = dyn_cast<VStoreOp>(op)) {
+            auto expected = command == commands[Row::Pad] ? Row::Pad : Row::SaveHigh;
+            if (before.tensor[store.getSrc()] != partial(expected))
+              return error("BF16 row store lost its source");
+          } else if (auto load = dyn_cast<VLoadOp>(op)) {
+            if (command == commands[Row::RestoreHigh]) {
+              if (contractTag(op, kAtlasTagTensorResult) != v.id) return error("missing BF16 row result");
+            } else {
+              if (load.getDst() != tmp || (command != commands[Row::HighLoad] && command != commands[Row::LowLoad]))
+                return error("BF16 half-row load differs");
+              s.tensor[tmp] = partial(command == commands[Row::HighLoad] ? Row::HighLoad : Row::LowLoad);
+            }
+          } else if (auto reduce = dyn_cast<VPUReduceOp>(op)) {
+            bool high = before.tensor[tmp] == partial(Row::HighLoad);
+            if (reduce.getKind() != "col_max" || reduce.getSrc() != tmp ||
+                reduce.getDst() != unsigned(v.reg) || before.tensor[tmp + 1] != partial(Row::Pad) ||
+                (!high && before.tensor[tmp] != partial(Row::LowLoad)))
+              return error("BF16 row broadcast fields or origins differ");
+            if (high) s.tensor[v.reg + 1] = partial(Row::SaveHigh);
+            else s.tensor[v.reg] = v.id;
+          }
+        } else if (auto store = dyn_cast<VStoreOp>(op)) {
           int32_t expected = -1;
           if (name == "atlas.virtual_pack_fp8" && !results.empty()) expected = results[0];
           else if (!operands.empty()) expected = operands[0];
@@ -810,6 +845,9 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
         if (auto source = contractTag(op,kAtlasTagCFGSource)) {
           auto results = contractI32Array(sourceOperations[*source],"results");
           if (contractString(sourceOperations[*source],"name") == "atlas.virtual_slot_copy")
+            return success();
+          if (contractString(sourceOperations[*source],"name") == "atlas.virtual_input_bf16_row" &&
+              !op->hasAttr(kAtlasTagTensorResult))
             return success();
           if (results.size() != 1) return error("tensor load has no unique source result");
           auto &v = values[results[0]];

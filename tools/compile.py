@@ -98,7 +98,7 @@ def checked_input(source: Path, context: dict):
         raise ValueError("Atlas vector images require verified materialized tile-reuse boundaries")
     expected = Counter()
     vector_bindings = design.software.get("elementwise_mappings", {})
-    pack_scales, binary_sites = {}, {}
+    pack_scales, binary_sites, biases = {}, {}, set()
     for vector in vectors:
         instruction = vector_bindings[vector.mapping]["instruction"]["id"]
         expected[instruction] += 1
@@ -108,6 +108,10 @@ def checked_input(source: Path, context: dict):
             binary_sites[vector.function.sym_name.data] = instruction, index, operation.immediate_bits
             if index is not None:
                 expected["VLI_ALL"] += 1
+        if vector.mapping == "bias" and len(vector.call.operands) == 2 and vector.call.operands[1].type.get_shape() == (32,):
+            biases.add(vector.function.sym_name.data)
+            expected["VLI_ALL"] += 1
+            expected["VREDMAX_BF16"] += 2
         elif vector.mapping == "pack_fp8":
             pack_scales[vector.function.sym_name.data] = operation.scale_code
     for mapping_id, dispatched in by_mapping.items():
@@ -124,7 +128,7 @@ def checked_input(source: Path, context: dict):
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
-    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, binary_sites, operands
+    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, binary_sites, biases, operands
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -236,7 +240,7 @@ def vector_sites(word_map, image):
     return sites
 
 
-def check_image(design, image, products, *, mappings, residency, pack_scales=None, binary_sites=None, sites=None):
+def check_image(design, image, products, *, mappings, residency, pack_scales=None, binary_sites=None, biases=(), sites=None):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
@@ -290,9 +294,11 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             if "destination" in operands:
                 loaded.pop(operands["destination"] & ~1, None)
             if name == "VLI_ALL":
-                if source not in binary_sites or operands["immediate"] != binary_sites[source][2]:
+                expected = 0xff80 if source in biases else binary_sites.get(source, (None, None, None))[2]
+                if operands["immediate"] != expected:
                     raise ValueError(f"word {pc}: VLI_ALL immediate differs from verified source {source}")
-                loaded[operands["destination"]] = source, pc
+                if source not in biases:
+                    loaded[operands["destination"]] = source, pc
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
@@ -336,7 +342,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
-     binary_sites, operands) = checked_input(source, context)
+     binary_sites, biases, operands) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -394,7 +400,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             sites = vector_sites(word_map, image)
         counts, acknowledged, packed, binary_words = check_image(
             design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales,
-            binary_sites=binary_sites, sites=sites,
+            binary_sites=binary_sites, biases=biases, sites=sites,
         )
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")

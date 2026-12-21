@@ -519,6 +519,14 @@ void spill(Value value, Operation *staged) {
     for (Operation &op : block)
       if (llvm::is_contained(op.getOperands(), value))
         consumers.push_back(&op);
+  // A single-use splat can issue at its consumer. Keep the immediate in
+  // the reaching register instead of spilling and reloading a whole tile.
+  if (auto splat = value.getDefiningOp<VirtualVPUSplatOp>();
+      splat && value.hasOneUse() && splat->getBlock() == consumers.front()->getBlock() &&
+      splat->getNextNode() != consumers.front()) {
+    splat->moveBefore(consumers.front());
+    return;
+  }
   // Proven address/size constants need no memory round trip. Recreate their
   // wrapping-i32 value at each use, retaining exact static DMA proofs.
   if (auto constant = provenI32(value)) {

@@ -198,6 +198,13 @@ unsupported; its independent arithmetic model is covered by
 `test_virtual_evaluator_attention.py`, and `test_virtual_evaluator_core.py`
 (compares with the RTL core model; setup in [hardware status](hardware-status.md)).
 
+A 64-byte `bf16_row` bias slot lowers to two 32-byte DMA loads, high half
+first. Each load replaces the first of 64 physical rows padded with BF16
+negative infinity (`0xff80`). `VREDMAX.BF16` broadcasts those 16 lanes across
+the pair. The compiler saves the high half in VMEM and restores it after
+the low reduction for `VADD.BF16`. This preserves finite and infinite bias
+values. NaN biases are outside this guarantee.
+
 ## DMA in virtual IR
 
 Virtual DMA is atomic: a load returns its tile and a store is done when it
