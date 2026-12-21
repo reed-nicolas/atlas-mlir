@@ -38,6 +38,21 @@ def select_groups(program):
             pass
         else:
             return {indices: "atlas_image_0"}
+    # Independent output tiles can each have a long chain of private producers.
+    # Cut after each sink and let Merlin check every resulting connected group.
+    calls = {row.call for row in program.dispatches}
+    cuts = [0] + [i + 1 for i, row in enumerate(program.dispatches)
+                  if not any(use.operation in calls for v in row.call.results for use in v.uses)]
+    if len(cuts) > 2:
+        chains = [tuple(range(a, b)) for a, b in zip(cuts, cuts[1:])]
+        try:
+            for chain in chains:
+                if len(chain) > 1:
+                    group(program.schedule, chain)
+        except ValueError:
+            pass
+        else:
+            return {chain: f"atlas_image_{i}" for i, chain in enumerate(chains)}
     found = group_candidates(program.schedule)
     if found["limit_reached"]:
         raise ValueError("the group search stopped at its candidate limit, so pass a selection")

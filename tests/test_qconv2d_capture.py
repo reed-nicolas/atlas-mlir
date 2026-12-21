@@ -206,6 +206,21 @@ def test_conv_site_swap(conv, design, tmp_path):
         capture.lineage(pair, saved, reports, bindings, design)
 
 
+def test_window_replay_refuses_unsupported_boundaries(conv):
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native.window_panels import check_boundaries
+
+    source, _ = load_saved_program(conv)
+    engine = torch.fx.Interpreter(source.module())
+    engine.env = dict.fromkeys(engine.module.graph.nodes)
+    op, = (n for n in engine.env if n.target == torch.ops.atlas.qconv2d.default)
+    with pytest.raises(Refusal, match="host gather"):
+        check_boundaries(engine, [], bytes)
+    engine.env[engine.module.graph.node_copy(op)] = None
+    with pytest.raises(Refusal, match="one qconv2d, found 2"):
+        check_boundaries(engine, [], bytes)
+
+
 def test_conv_output_byte(conv, design, monkeypatch, tmp_path):
     run = capture._Reference.run
 
@@ -237,3 +252,43 @@ def test_conv_bias_truncation(conv):
     total = words.float() + bias.float()
     expected = torch.where(total.isnan(), 0x7fc0, total.view(torch.int32) >> 16).short()
     assert torch.equal(capture.vector_capture.bias_bf16(words, bias).view(torch.int16), expected)
+
+
+def test_deploy_window_panels(tmp_path, monkeypatch):
+    """Cross a row boundary with a partial K panel and check the device epilogue."""
+    from atlas_mlir.deploy import deploy, verify_placed_kit
+
+    activate()
+    from scripts.tile_flow import hw_fixtures
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    source = tmp_path / "source"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        cases = [(torch.randn(1, 1, 6, 6, dtype=torch.bfloat16),) for _ in range(2)]
+
+        def build():
+            return torch.nn.Sequential(torch.nn.Conv2d(1, 32, 3, padding=1)).bfloat16()
+
+        assert export_module(build, cases, cases, algo="atlas_v1_awq_tile_static", out_dir=source)["ok"]
+        make_bundle_manifest(source)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    hw_fixtures.main(["--bundle", str(source), "--out", str(source / "hw"), "--units", "mxu1",
+                      "--threads", "1", "--no-compile"])
+    out = deploy(source, out=tmp_path / "deployment")
+    status = json.loads((out / "deploy-status.json").read_text())
+    assert status["provider"] == "placed" and status["status"] == "PACKAGED"
+    receipt = json.loads((out / "capture/source.json").read_text())
+    reloaded = torch.export.load(out / "capture/deployed.pt2")
+    assert {name for calls in receipt["lineage"].values() for name in calls} == {
+        n.name for n in reloaded.graph.nodes if n.op == "call_function"}
+    kit = out / "kit"
+    verify_placed_kit(kit, status)
+    check = json.loads((kit / "qualification/check.json").read_text())
+    assert check["positive"]["result"] == "EXACT" and check["negative"]["result"] == "MISMATCH"
+    assert check["byte_flip"]["changed_byte_count"] == 1
+    assert [g["indices"] for g in check["placed"]["groups"]] == [list(range(4)), list(range(4, 8))]
+    for index in range(2):
+        image = json.loads((kit / f"application/tiles/{index}/compile.json").read_text())
+        assert set(image["mappings"]) == {"pack_fp8", "mxu1_matmul", "scale", "bias"}

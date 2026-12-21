@@ -150,9 +150,13 @@ def test_conflicting_outer_manifest_refuses(saved):
         load_export(saved)
 
 
-def test_changed_after_intake_refuses(saved):
+@pytest.mark.parametrize("member", ["fx/model.pt2", "hw/fixtures_hw.json", "hw/fixtures_hw_mxu1.safetensors"])
+def test_changed_after_intake_refuses(saved, member):
+    if member.startswith("hw/"):
+        (saved / "hw").mkdir()
+        (saved / member).write_bytes(b"initial")
     bundle = load_export(saved)
-    (saved / "fx/model.pt2").write_bytes(b"mutated")
+    (saved / member).write_bytes(b"mutated")
     with pytest.raises(ExportLoadError, match="changed after intake"):
         bundle.verify_unchanged()
 

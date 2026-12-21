@@ -627,7 +627,7 @@ def _mxu1_outputs(bundle, case):
     }
 
 
-def capture(oot, design, source, output, *, fixture=0, selected=None):
+def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False):
     """Capture one authenticated fixture and record operand identities before placement."""
     bundle = load_export(source)
     case = bundle.fixtures[fixture]
@@ -647,6 +647,11 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
     _save(model, inputs, saved)
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design)
+    lowered = origins
+    if panels and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
+        from .window_panels import panelize
+        lowered = {site: calls.copy() for site, calls in origins.items()}
+        panelize(deployed, lowered)
     with torch.no_grad():
         outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
     expected = _hardware_outputs(bundle, case, output / "goldens", units)
@@ -660,7 +665,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
     rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
     # Unchanged host spans are verified separately from authored and window operations.
     checked = {r["site"] for r in reports} | {n.name for n in original.graph.nodes if n.target in _WINDOWS}
-    device = {site: calls for site, calls in origins.items() if site in checked}
+    device = {site: calls for site, calls in lowered.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
