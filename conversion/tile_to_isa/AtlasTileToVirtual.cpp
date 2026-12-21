@@ -170,6 +170,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     b.setInsertionPointToStart(lowered.addEntryBlock());
     Value state = VirtualStartOp::create(b, loc, token).getNext();
     llvm::DenseMap<Value, Value> results;
+    llvm::DenseMap<IntegerAttr, Value> factors;
     SmallVector<Value> weights, partials;
     // Placed images bind one immutable input per port. Other callers can
     // leave repeated weight loads to the allocation-aware reuse pass.
@@ -236,7 +237,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       if (auto scale = dyn_cast<ScaleOp>(tile)) {
         Value input = valueOf(scale.getInput());
-        Value factor = VirtualVPUSplatOp::create(b, loc, bf16, scale.getImmediateBitsAttr()).getDst();
+        auto bits = scale.getImmediateBitsAttr();
+        Value &factor = factors[bits];
+        if (!factor)
+          factor = VirtualVPUSplatOp::create(b, loc, bf16, bits).getDst();
         results[scale.getResult()] = VirtualVPUBinaryOp::create(b, loc, bf16, input, factor, "mul").getDst();
         continue;
       }

@@ -120,7 +120,7 @@ def deployed(cumsum, tmp_path_factory):
         # Before linking, check the host region natively on independently captured boundary values.
         program = PlacedProgram(source.read_text(), design)
         selection = plan_images(program, design.software["programming"]["image_capacity"])
-        _, _, hosts = program.image_graph(selection, independent=True)
+        _, _, hosts = program.image_graph(selection)
         (symbol, region), = hosts.items()
         compiled = native.compile_program(region, root / "boundary", name=symbol)
         captured = {"fixture": boundary(cumsum, arguments[live]), "flipped": boundary(cumsum, flipped(arguments[live]))}
@@ -392,7 +392,7 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     assert list(plan_images(program, capacity)) == [tuple(range(10))]
     split = plan_images(program, dict(capacity, input_slots=3))
     assert len(split) == 2 and [i for group in split for i in group] == list(range(10))
-    program.image_graph(split, independent=True)
+    program.image_graph(split)
     with pytest.raises(ValueError, match="placement must split"):
         plan_images(program, dict(capacity, input_slots=0))
     with pytest.raises(ValueError, match="covering each dispatch once"):
@@ -444,3 +444,42 @@ def test_balance_independent_chains_with_a_shared_weight():
     assert list(plan_images(program, dict(capacity, input_slots=5))) == [(0, 1, 2, 3)]
     # Three chains fit, but two equal images avoid a smaller tail.
     assert list(plan_images(program, dict(capacity, input_slots=4))) == [(0, 1), (2, 3)]
+
+
+def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
+    from atlas_mlir.image_graph import link, plan_images
+    from merlin.compiler.placement import outlined
+
+    design, cases = deployed
+    row = cases[0]
+    module = ir.parse((row["root"] / "linked/atlas_image_0/slice.mlir").read_text())
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    chain = outlined.dispatches(module)
+    ret = block.last_op
+    outputs = list(ret.operands)
+    # Give each chain a fresh activation and the same weight, bias, and scale.
+    for _ in range(20):
+        mapped = {block.args[0]: block.insert_arg(block.args[0].type, len(block.args))}
+        for step in chain:
+            args = [mapped.get(v, v) for v in step.call.operands]
+            call = outlined.insert(module, args, step.call.result_types, step.function.body.clone(), step.attributes)
+            block.insert_op_before(call, ret)
+            mapped.update(zip(step.call.results, call.results, strict=True))
+        outputs.append(mapped[ret.operands[0]])
+    ret.operands = outputs
+    entry.update_function_type()
+    source = tmp_path / "chains.mlir"
+    source.write_text(ir.print_generic(module))
+    capacity = dict(design.software["programming"]["image_capacity"], input_slots=15)
+    selection = plan_images(PlacedProgram(source.read_text(), design), capacity)
+    assert list(map(len, selection)) == [13 * len(chain), 8 * len(chain)]
+    link(source, tmp_path, design=design, design_path=SPEC, selection=selection,
+         context=row["source"].with_name("context.json"))
+    for symbol, count in zip(selection.values(), (13, 8), strict=True):
+        record = json.loads((tmp_path / symbol / "compiled/compile.json").read_text())
+        factors = record["physical_scale_immediates"]
+        assert len(factors) == count and len({v["load_word"] for v in factors.values()}) == 1
+        counts = record["device_image"]["instruction_counts"]
+        assert counts["VLI_ALL"] == 2  # One scale and one padding value for the shared bias.
+        assert counts["VREDMAX_BF16"] == 2

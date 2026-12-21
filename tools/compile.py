@@ -99,23 +99,26 @@ def checked_input(source: Path, context: dict):
     expected = Counter()
     vector_bindings = design.software.get("elementwise_mappings", {})
     pack_scales, binary_sites, biases = {}, {}, {}
+    scales, load_sites = {}, {}
     for vector in vectors:
         instruction = vector_bindings[vector.mapping]["instruction"]["id"]
         expected[instruction] += 1
         operation = vector.elementwise()
+        site = vector.function.sym_name.data
         if isinstance(operation, (Binary, Scalar)):
             index = operation.immediate_index if isinstance(operation, Binary) else 1
-            binary_sites[vector.function.sym_name.data] = instruction, index, operation.immediate_bits
+            binary_sites[site] = instruction, index, operation.immediate_bits
             if index is not None:
-                expected["VLI_ALL"] += 1
+                # ScaleOp shares equal factors. BinaryOp literals keep their own SplatOp.
+                load_sites[site] = scales.setdefault(operation.immediate_bits, site) if isinstance(operation, Scalar) else site
         if vector.mapping == "bias" and len(vector.call.operands) == 2:
             row = vector.call.operands[1]
             if row.type.get_shape() == (32,) and row not in biases:
-                biases[row] = vector.function.sym_name.data
-                expected["VLI_ALL"] += 1
+                biases[row] = site
                 expected["VREDMAX_BF16"] += 2
         elif vector.mapping == "pack_fp8":
-            pack_scales[vector.function.sym_name.data] = operation.scale_code
+            pack_scales[site] = operation.scale_code
+    expected["VLI_ALL"] = len(set(load_sites.values())) + len(biases)
     for mapping_id, dispatched in by_mapping.items():
         mapping = design.software["mappings"][mapping_id]
         roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
@@ -130,7 +133,8 @@ def checked_input(source: Path, context: dict):
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
-    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, binary_sites, set(biases.values()), operands
+    return (text, design, policy, mappings, identity, expected, residency, placed,
+            pack_scales, binary_sites, load_sites, set(biases.values()), operands)
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -242,7 +246,8 @@ def vector_sites(word_map, image):
     return sites
 
 
-def check_image(design, image, products, *, mappings, residency, pack_scales=None, binary_sites=None, biases=(), sites=None):
+def check_image(design, image, products, *, mappings, residency, pack_scales=None,
+                binary_sites=None, load_sites=None, biases=(), sites=None):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
@@ -290,7 +295,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
                 binary_words[source] = {"word": pc}
                 if index is not None:
                     factor = loaded.get(operands[("lhs", "rhs")[index]])
-                    if not factor or factor[0] != source:
+                    if not factor or factor[0] != (load_sites or {}).get(source, source):
                         raise ValueError(f"word {pc}: {name} has no matching immediate for {source}")
                     binary_words[source].update(load_word=factor[1], immediate_bits=bits)
             if "destination" in operands:
@@ -344,7 +349,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
-     binary_sites, biases, operands) = checked_input(source, context)
+     binary_sites, load_sites, biases, operands) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -404,7 +409,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             sites = vector_sites(word_map, image)
         counts, acknowledged, packed, binary_words = check_image(
             design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales,
-            binary_sites=binary_sites, biases=biases, sites=sites,
+            binary_sites=binary_sites, load_sites=load_sites, biases=biases, sites=sites,
         )
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")

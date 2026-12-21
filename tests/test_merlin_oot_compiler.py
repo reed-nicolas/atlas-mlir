@@ -167,6 +167,14 @@ class AtlasTileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "VLI_ALL immediate differs from verified source"):
             check(design, struct.pack(f"<{len(altered)}I", *altered), {}, **options)
 
+        altered = words.copy()
+        index = factors["a1"]["word"]
+        name, args = isa.decode(instructions, words[index])
+        _, other = isa.decode(instructions, words[factors["a2"]["word"]])
+        altered[index] = isa.encode(instructions, name, {**args, "rhs": other["rhs"]})
+        with self.assertRaisesRegex(ValueError, "VMUL_BF16 has no matching immediate"):
+            check(design, struct.pack(f"<{len(altered)}I", *altered), {}, **options)
+
         reaching_scale = {}
         setters = {}
         for index, word in enumerate(words):
