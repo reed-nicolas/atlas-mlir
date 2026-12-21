@@ -104,6 +104,29 @@ def _row(target, args, kwargs):
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
     value = args[0]
+    if target in (aten.softmax.int, aten._softmax.default):
+        import numpy as np
+
+        from atlas_mlir_native.reference_eval.device import bf16_bits
+
+        if (value.ndim < 2 or not value.numel() or value.dtype not in (torch.bfloat16, torch.float32)
+                or kwargs or len(args) not in (2, 3) or args[1] not in (-1, value.ndim - 1)
+                or (args[2:] != (False,) if target == aten._softmax.default
+                    else args[2:] not in ((), (None,), (value.dtype,)))):
+            raise ValueError("expected last-axis softmax without a dtype change")
+        x = (value.view(torch.uint16).numpy() if value.dtype == torch.bfloat16 else bf16_bits(value.numpy()))
+        x = x.reshape(-1, x.shape[-1])
+        peak = x[:, :1]
+        for column in range(1, x.shape[1]):
+            peak = binary("max", peak, x[:, column:column + 1])
+        exp = unary("exp", binary("max", binary("sub", x, peak), 0xc300))
+        # Each hardware row sum rounds to BF16 before the next level.
+        total = exp
+        while total.shape[1] > 1:
+            padded = np.pad(total, ((0, 0), (0, -total.shape[1] % 32)))
+            total = rtl.row_sum(padded.reshape(-1, 32)).reshape(len(x), -1)
+        result = binary("mul", exp, unary("rcp", total))
+        return torch.from_numpy(result).view(torch.bfloat16).reshape(value.shape).to(value.dtype)
     if value.dtype != torch.bfloat16 or value.ndim < 2:
         raise ValueError("row replay requires BF16 rows")
     if kwargs and (target != aten.gelu.default or set(kwargs) != {"approximate"}
@@ -129,28 +152,19 @@ def _row(target, args, kwargs):
         def word(number):
             return torch.tensor(number, dtype=torch.bfloat16).view(torch.uint16).item()
 
-        if target in (aten.softmax.int, aten._softmax.default):
-            if args[1] not in (-1, 1) or (len(args) > 2 and args[2] not in (None, False, value.dtype)):
-                raise ValueError("expected last-axis softmax without a dtype change")
-            peak = x[:, :1]
-            for column in range(1, x.shape[1]):
-                peak = binary("max", peak, x[:, column:column + 1])
-            x = unary("exp", binary("max", binary("sub", x, peak), 0xc300))
-            scale = unary("rcp", total(x))
-        else:
-            layer = target == aten.layer_norm.default
-            index = 4 if layer else 3
-            if list(args[1]) != [x.shape[1]] or any(v is not None for v in args[2:index]):
-                raise ValueError("expected unweighted last-axis normalization")
-            eps = args[index] if len(args) > index else None
-            if eps is None:
-                eps = 1e-5 if layer else torch.finfo(torch.float32).eps
-            inv = word(1 / x.shape[1])
-            if layer:
-                x = binary("sub", x, binary("mul", total(x), inv))
-            square = binary("mul", x, x) if layer else unary("square", x)
-            variance = binary("mul", total(square), inv)
-            scale = unary("rcp", unary("sqrt", binary("add", variance, word(eps))))
+        layer = target == aten.layer_norm.default
+        index = 4 if layer else 3
+        if list(args[1]) != [x.shape[1]] or any(v is not None for v in args[2:index]):
+            raise ValueError("expected unweighted last-axis normalization")
+        eps = args[index] if len(args) > index else None
+        if eps is None:
+            eps = 1e-5 if layer else torch.finfo(torch.float32).eps
+        inv = word(1 / x.shape[1])
+        if layer:
+            x = binary("sub", x, binary("mul", total(x), inv))
+        square = binary("mul", x, x) if layer else unary("square", x)
+        variance = binary("mul", total(square), inv)
+        scale = unary("rcp", unary("sqrt", binary("add", variance, word(eps))))
         result = binary("mul", x, scale)
     return torch.from_numpy(result).view(torch.bfloat16)
 
