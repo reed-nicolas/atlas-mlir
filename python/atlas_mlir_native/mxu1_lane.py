@@ -59,16 +59,19 @@ def mxu1_cap448_lane(lhs: tuple[int, ...], rhs: tuple[int, ...], seed: int = 0) 
 
 
 def mxu1_cap448_tile(lhs, rhs, seeds):
-    """Every lane of one tile, equal bit for bit to ``mxu1_cap448_lane(lhs[m], rhs[n], seeds[m][n])``."""
+    """Every lane of one tile, equal bit for bit to ``mxu1_cap448_lane(lhs[m], rhs[n], seeds[m][n])``.
+
+    Captures compute their golden words with this form. The tests hold it to the scalar lane, which nothing else calls.
+    """
     lhs, rhs, seeds = (np.asarray(value).astype(np.int64) for value in (lhs, rhs, seeds))
     if lhs.ndim != 2 or rhs.ndim != 2 or lhs.shape[1] != 32 or rhs.shape[1] != 32:
         raise ValueError("MXU1 cap448 lane needs 32 FP8 pairs")
     pe, pm = seeds >> 7 & 255, seeds & 127
-    if seeds.shape != (len(lhs), len(rhs)) or np.any((seeds != 0) & ((pe < 1) | (pe > 254))):
+    if seeds.shape != (len(lhs), len(rhs)) or np.any((seeds != 0) & ((pe < 1) | (pe > 254) | (seeds >> 16 != 0))):
         raise ValueError("MXU1 seed requires finite normal BF16 or positive zero")
     for codes in (lhs, rhs):
         field = codes >> 3 & 15
-        if np.any((codes != 0) & ((field == 0) | (field == 15) & (codes & 7 == 7))):
+        if np.any((codes != 0) & ((field == 0) | (field == 15) & (codes & 7 == 7) | (codes >> 8 != 0))):
             raise ValueError("MXU1 cap448 input is outside positive-zero/finite-normal domain")
     a, b = lhs[:, None, :], rhs[None, :, :]
     live = (a != 0) & (b != 0)

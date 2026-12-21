@@ -94,3 +94,15 @@ def test_a_shared_constant_names_no_site_of_another_region():
 '''
     # The pad names itself, a constant of one site is that site's work, and pad_1 belongs elsewhere.
     assert host_sites(region) == ["full", "pad"]
+
+
+def test_both_rewrites_on_one_parse_equal_two_separate_passes():
+    text = SHARED.replace("@NEXT", "@device").replace(
+        '    %1 = "tensor.empty"', '    %pad = "arith.constant"() <{value = 0.0 : f32}> : () -> f32\n    %1 = "tensor.empty"').replace(
+        '    %4 = "func.call"(%3, %1)', '    %fill = "tensor.splat"(%pad) : (f32) -> tensor<2xf32>\n'
+        '    %5 = "func.call"(%3, %fill) <{callee = @host}> : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>\n'
+        '    %4 = "func.call"(%5, %1)')
+    first = rewrite(text, sink_allocations)
+    second = rewrite(first, localize_splats)
+    assert len({text, first, second, rewrite(text, localize_splats)}) == 4  # each pass changes this program
+    assert rewrite(text, sink_allocations, localize_splats) == second
