@@ -793,6 +793,12 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 node, layout = claim(node, torch.ops.aten.reshape.default)
                 _require(layout == [-1, shape[-1]], "changed ReLU layout")
             pending.append((site.args[0], node))
+        elif site.target is operator.getitem:
+            producer, index = site.args
+            site = producer  # a projection belongs to the operation with several results
+            value, result = claim(node, operator.getitem)
+            _require(result == index, "changed result projection")
+            pending.append((producer, value))
         elif site.target in _WINDOWS:
             node, *args = claim(node, site.target)
             _require(tuple(args) == site.args[1:], "changed window arguments")
@@ -1010,9 +1016,11 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     bindings = {}
     model, reports = rewrite(original, quantizer(design, original, bundle, bindings, selected))
     # An export of part of a model keeps the whole model's policy. Bind each weight that its graph carries.
+    # A quantized embedding is a host lookup, so it binds no contraction.
     carried = {name.removeprefix(original._atlas_export_prefix) for name in bundle.metadata["buffer_inventory"]}
+    sites = bundle.metadata["policy"]["sites"]
     expected = Counter(name for name in bundle.metadata["quantized_sites"]
-                       if bundle.metadata["policy"]["sites"][name]["weight"]["codes"] in carried)
+                       if sites[name]["kind"] != "embedding" and sites[name]["weight"]["codes"] in carried)
     calls = sum(n.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default)
                 for n in original.graph.nodes)
     _require(len(bindings) == calls > 0 and Counter(b["site"] for b in bindings.values()) == expected,
