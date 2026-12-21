@@ -20,7 +20,10 @@ python -m pip install 'torch==2.10.0+cpu' --index-url https://download.pytorch.o
 python -m pip install '.[oot,test]'
 python -m pip check
 python -c 'from atlas_mlir.torchao import setup; setup()'
+export ATLAS_TORCHAO_ROOT="$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')"
 ```
+
+CTest replays hardware goldens from this pinned exporter checkout, so keep `ATLAS_TORCHAO_ROOT` exported.
 
 Set `MERLIN` to the matching Merlin checkout for the Atlas design.
 The exporter and the numerical checker use separate environments.
