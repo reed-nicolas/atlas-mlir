@@ -63,6 +63,19 @@ def _frame(abi, inputs, output_buffers):
             or len(inputs) > abi["geometry"]["input_slots"]
             or len(output_buffers) > abi["geometry"]["output_slots"]):
         raise ValueError("buffer counts differ from the compiled Atlas tile ABI")
+    if "group_elements" in abi:
+        source, = abi["inputs"]
+        codes, scale = abi["outputs"]
+        data, = inputs
+        packed, exponent = output_buffers
+        if (len(data) != source["bytes"] or len(packed) != codes["bytes"]
+                or len(exponent) != scale["logical_bytes"] or len(exponent) > scale["bytes"]):
+            raise ValueError("head pack buffers differ from the compiled byte extent")
+        end = scale["address"] + scale["bytes"]
+        if source["address"] // (1 << 20) != (end + 31) // (1 << 20):
+            raise ValueError("head pack crosses the device aperture")
+        outputs = [(codes["address"], packed), (scale["address"], exponent.ljust(scale["bytes"], b"\0"))]
+        return [(source["address"], data)], outputs, [(end, bytes([0x5a]) * 32)]
     preloads, outputs, slots = [], [], []
     for group, buffers in (("inputs", inputs), ("outputs", output_buffers)):
         for index, (slot, data) in enumerate(zip(abi[group], buffers, strict=True)):
@@ -149,6 +162,8 @@ def _mappings(record):
 
 
 def _logical_output(slot, data):
+    if "logical_bytes" in slot:
+        return data[:slot["logical_bytes"]]
     return unpack_bf16_pair_halves(data) if slot["dtype"] == "bf16" else data
 
 
@@ -242,7 +257,7 @@ def bind_image(
     if max_cycles < 1:
         raise ValueError("select a positive cycle bound")
     mappings = validate_image(image, signature, design, native_bin)
-    outputs = [bytes([0xa5]) * slot["bytes"] for slot in image.abi["outputs"]]
+    outputs = [bytes([0xa5]) * slot.get("logical_bytes", slot["bytes"]) for slot in image.abi["outputs"]]
 
     def logical(values):
         return [_logical_output(slot, value)
@@ -289,14 +304,29 @@ def validate_image(image, signature, design, native_bin=None):
     for name in fields:
         if image.abi["geometry"][name] != getattr(geometry, name):
             raise ValueError(f"Atlas ABI geometry differs from the spec: {name}")
-    check_signature(image.abi, signature, geometry, mappings)
+    check_signature(image.abi, signature, geometry, mappings, design=design)
     return mappings
 
 
-def check_signature(abi, signature, geometry, mappings):
+def check_signature(abi, signature, geometry, mappings, *, design=None):
     """Compare the declared MLIR tensor boundaries with the physical Atlas ABI."""
     from xdsl.dialects.builtin import NoneAttr, TensorType
 
+    if mappings == ("pack_head",):
+        from xdsl.dialects.builtin import Float8E4M3FNType, bf16, i32
+        from atlas_mlir_native.virtual_quantizer import HeadPack
+
+        source, = signature.inputs
+        shape = source.get_shape()
+        plan = HeadPack.for_shape(shape, abi["geometry"]["input_base"])
+        if (source != TensorType(bf16, shape)
+                or tuple(signature.outputs) != (TensorType(Float8E4M3FNType(), shape),
+                                                 TensorType(i32, (*shape[:-2], 1, 1)))
+                or abi != dict(plan.abi(abi["entry"]), geometry=abi["geometry"])):
+            raise ValueError("head pack signature and compiled ABI disagree")
+        return
+    if "group_elements" in abi:
+        raise ValueError("unexpected head pack ABI")
     for group, types in (("inputs", signature.inputs), ("outputs", signature.outputs)):
         for slot, tensor in zip(abi[group], types, strict=True):
             if not isinstance(tensor, TensorType) or not isinstance(tensor.encoding, NoneAttr):
@@ -308,6 +338,7 @@ def check_signature(abi, signature, geometry, mappings):
             else:
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
                 if (slot["dtype"] != "bf16" or group == "inputs"
+                        and not (design and set(mappings).intersection(design.software.get("elementwise_mappings", {})))
                         and not set(mappings).intersection(("mxu0_matmul", "mxu1_matmul", "relu", "pack_fp8", "scale", "bias"))):
                     raise ValueError(f"unsupported Atlas buffer type for {mappings}: {slot['dtype']}")
             actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])

@@ -53,18 +53,21 @@ def checked_input(source: Path, context: dict):
     from merlin.compiler.placement import outlined
 
     placed = outlined.UNITS in module.attributes
-    vectors = []
+    vectors, authored = [], []
     if placed:
         outlined.verify(module, [design])
         dispatches = outlined.dispatches(module)
-        if any(not (row.is_tile or row.is_elementwise) for row in dispatches):
+        authored = [row for row in dispatches if row.is_authored]
+        if authored and (len(dispatches) != 1 or authored[0].mapping != "pack_head"):
+            raise ValueError("expected an isolated head pack")
+        if any(not (row.is_tile or row.is_elementwise or row.is_authored) for row in dispatches):
             raise ValueError("Atlas native images require verified tile or elementwise calls")
         tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
         vectors = [row for row in dispatches if row.is_elementwise]
     else:
         verify(module, [design])
         tiles = [(op, op.attributes) for op in module.walk() if op_name(op) == "merlin_iface.tile"]
-    if not tiles and not vectors:
+    if not tiles and not vectors and not authored:
         raise ValueError("input has no placed tile computations")
     policy = hooks.load(ROOT, manifest.load(ROOT))
     if policy.problems:
@@ -132,6 +135,13 @@ def checked_input(source: Path, context: dict):
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
+    if authored:
+        identity = (authored[0].mapping,)
+        expected = Counter(dict.fromkeys(design.software["authored_mappings"][identity[0]]["instructions"], 1))
+        # One zero fill initializes the aligned exponent buffer before the live pack.
+        expected["VFP8PACK"] += 1
+        expected["SELD"] += 1
+        pack_scales = binary_sites = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
     return (text, design, policy, mappings, identity, expected, residency, placed,
             pack_scales, binary_sites, load_sites, set(biases.values()), operands)
@@ -364,6 +374,20 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
     return dict(sorted(counts.items())), acknowledged, packed, binary_words
 
 
+def lower_head_pack(text, base):
+    from merlin.compiler.frontend.ir import entry_function
+    from atlas_mlir_native.virtual_quantizer import HeadPack, program
+
+    function = entry_function(parse(text))
+    entry = function.body.block
+    pack, result = entry.ops
+    if (op_name(pack) != "atlas_tile.pack_head" or tuple(pack.operands) != entry.args
+            or tuple(result.operands) != tuple(pack.results)):
+        raise ValueError("head pack requires the original operand and both ordered results")
+    plan = HeadPack.for_shape(pack.operands[0].type.get_shape(), base)
+    return program(plan), plan.abi(function.sym_name.data)
+
+
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
@@ -403,9 +427,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if placed:
             options += " share-inputs=true"
-        lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
-        abi_path = work / "abi.json"
-        abi = json.loads(abi_path.read_text())
+        if image_mappings == ("pack_head",):
+            virtual, abi = lower_head_pack(tile_ir, geometry.input_base)
+            (work / "virtual.mlir").write_text(virtual)
+            passes.append("lower-atlas-tile-to-virtual")
+        else:
+            lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
+            abi = json.loads((work / "abi.json").read_text())
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)

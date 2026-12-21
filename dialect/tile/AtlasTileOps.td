@@ -42,6 +42,12 @@ def AtlasTile_MXU1MatmulOp : AtlasTile_Op<"mxu1_matmul", [Pure]> {
   let results = (outs AtlasTileTensor<BF16>:$result);
 }
 
+def AtlasTile_PackHeadOp : AtlasTile_Op<"pack_head", [Pure]> {
+  let summary = "Pack each matrix with its finite absolute maximum and retain the signed scale";
+  let arguments = (ins RankedTensorOf<[BF16]>:$input);
+  let results = (outs RankedTensorOf<[F8E4M3FN]>:$codes, RankedTensorOf<[I32]>:$exponent);
+}
+
 def AtlasTile_SplatOp : AtlasTile_Op<"splat", [Pure]> {
   let arguments = (ins ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<65535>]>:$bits);
   let results = (outs AtlasTileTensor<BF16>:$result);

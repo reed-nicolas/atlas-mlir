@@ -35,6 +35,18 @@ class QuantizeActOp(IRDLOperation):
     exponent = result_def(TensorType)
     traits = traits_def(Pure())
 
+    def evaluate_contract(self, value):
+        """Run the captured operation on the actual operand during Merlin's equivalence check."""
+        import numpy as np
+        import torch
+        from merlin.verification.reference import storage_dtype
+
+        from .mixed_authored import _literals
+
+        x = torch.from_numpy(value.view(np.uint16).copy()).view(torch.bfloat16)
+        codes, exponent = torch.ops.atlas.quantize_act.default(x, **_literals(self))
+        return [codes.view(torch.uint8).numpy().view(storage_dtype("f8E4M3FN")), exponent.numpy()]
+
     def verify_(self):
         codes = self.codes.type
         if isinstance(codes.element_type, Float8E4M3FNType):

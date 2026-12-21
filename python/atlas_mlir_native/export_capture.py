@@ -107,10 +107,10 @@ def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32):
 
     if isinstance(x, tuple):
         codes = tuple(pack(panel) for panel in x)
-    elif x.ndim == 2:
+    elif x.shape == (32, 32):
         codes = pack(x)
-    else:  # the pack lanes see a matrix, and the codes keep the exported shape
-        codes = pack(x.reshape(-1, x.shape[-1])).reshape(x.shape)
+    else:
+        codes = _crop([pack(part) for part in _split(x)], x.shape)
     return codes, torch.full((), static_exp, dtype=torch.int32)
 
 
@@ -221,7 +221,8 @@ class HeadProduct(torch.nn.Module):
         exponent = sl + sr
         torch._assert_async(((exponent >= -126) & (exponent <= 127)).all(), _HEAD_SCALE)
         factor = torch.ops.aten.view.dtype((exponent + 127) * (1 << 23), torch.float32)
-        restored = raw * torch.ops.aten._to_copy.default(factor, dtype=BF16)
+        scales = _split(torch.ops.aten._to_copy.default(factor, dtype=BF16).expand(*batch, m, n))
+        restored = _crop([panel * scale for panel, scale in zip(out, scales, strict=True)], (*batch, m, n))
         normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(BF16).smallest_normal)
         torch._assert_async(torch.where(raw == 0, restored == 0, normal).all(), _RESTORE)
         return torch.ops.aten._to_copy.default(restored, dtype=torch.float32)
@@ -581,8 +582,13 @@ def quantizer(design, source, bundle, bindings, selected=None):
 def _multiply(operands, meta, name):
     # Stock scalar mul widens to f32. Only a verified tile restore has an exact BF16 literal.
     args = meta["_fx_args"]
-    if len(operands) != 1 or getattr(args[0], "target", None) != torch.ops.merlin_contract.tile.default:
+    if getattr(args[0], "target", None) != torch.ops.merlin_contract.tile.default:
         return decompose_mul_tensor(operands, meta, name)
+    if len(operands) == 2:
+        from merlin.compiler.interface.elementwise import emit_binary
+
+        init, body = emit_binary("multiply", *operands)
+        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="mul")
     x, = operands
     setup, scale = _splat_scalar(args[1], x.type)
     ops, result = _elementwise([x, scale], x.type, _bin_build(MulfOp))
@@ -683,14 +689,16 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         identity = _tile_identity(design, binding["unit"])
         aten = torch.ops.aten
         value, = claim(node, aten._to_copy.default, {"dtype": torch.float32})
-        raw, factor = claim(value, aten.mul.Tensor)
+        shape = (*batch, m, n)
+        outputs, scales = zip(*(claim(part, aten.mul.Tensor) for part in uncrop(value, shape)), strict=True)
+        factor, expanded = claim(unsplit(scales, shape), aten.expand.default)
+        _require(expanded == list(shape), "changed live scale broadcast")
         factor, = claim(factor, aten._to_copy.default, {"dtype": BF16})
         bits, dtype = claim(factor, aten.view.dtype)
         biased, stride = claim(bits, aten.mul.Tensor)
         exponent, bias = claim(biased, aten.add.Tensor)
         _require((dtype, stride, bias) == (torch.float32, 1 << 23, 127), "changed live scale construction")
         lhs_exp, rhs_exp = claim(exponent, aten.add.Tensor)
-        outputs = uncrop(raw, (*batch, m, n))
         a, b = {}, {}
         for index, output in enumerate(outputs):
             h, pos = divmod(index, (m // 32) * (n // 32))
@@ -846,9 +854,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                      "missing live pack result")
             pending.append((site.args[0], value))
         elif site.target is torch.ops.atlas.quantize_act.default:
-            if not isinstance(node, tuple) and site.args[0].meta["val"].ndim != 2:
-                node, shape = claim(node, torch.ops.aten.reshape.default)
-                _require(shape == list(site.args[0].meta["val"].shape), "changed code layout")
+            shape = tuple(site.args[0].meta["val"].shape)
+            logical = not isinstance(node, tuple) and shape != (32, 32)
+            if logical:
+                node = uncrop(node, shape)
             panels = node if isinstance(node, tuple) else (node,)
             args = [claim(panel, torch.ops.atlas_contract.pack_fp8.default) for panel in panels]
             _require(all(code == site.args[4] + 127 for _, code in args), "changed pack exponent")
@@ -856,12 +865,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             if site.args[0].meta["val"].dtype == torch.float32:
                 sources = tuple(claim(v, torch.ops.aten._to_copy.default, {"dtype": BF16})[0] for v in sources)
             node = sources if isinstance(node, tuple) else sources[0]
-            *leading, depth = site.args[0].meta["val"].shape
-            if not isinstance(node, tuple) and len(leading) != 1:
-                node, shape = claim(node, torch.ops.aten.reshape.default)
-                _require(shape == [-1, depth], "changed activation layout")
-            if site.name in split:
-                node = unsplit(node, tuple(site.args[0].meta["val"].shape))
+            if logical or site.name in split:
+                node = unsplit(node, shape)
             pending.append((site.args[0], node))
         elif site.target is torch.ops.aten.relu.default:
             shape = list(site.args[0].meta["val"].shape)
@@ -914,7 +919,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         owner = owners.get(node)
         if node.target is torch.ops.aten.full.default and len(label) == 1:
             owner = constants.pop(label[0], None)
-            _require(owner and all(owners.get(u) in seen and owners[u].target == torch.ops.atlas.pv_matmul.default
+            _require(owner and all(owners.get(u) in seen and owners[u].target in (
+                                 torch.ops.atlas.qk_matmul.default, torch.ops.atlas.pv_matmul.default)
                                    for u in node.users) and node.args == ([], owner.args[4])
                      and node.kwargs.get("dtype") == torch.int32, "changed exponent constant")
         _require(owner and label == [owner.name], f"{node.name}: missing or inconsistent lineage")

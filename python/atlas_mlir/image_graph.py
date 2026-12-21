@@ -93,7 +93,8 @@ def plan_images(program, capacity):
     rows = program.dispatches
     selection, first = {}, 0
     for end, row in enumerate(rows, 1):
-        if end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call:
+        if (end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call
+                and not (row.is_authored or rows[end].is_authored)):
             continue
         cuts = _cuts(program, rows[first:end], capacity)
         for a, b in zip(cuts, cuts[1:]):
@@ -207,6 +208,20 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
                   host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)
     return record
+
+
+def verify_host_execution(out, calls):
+    """Check every host region including layout inside a multi-panel row program."""
+    from merlin.verification import reference
+
+    for symbol, args, results in calls:
+        module = reference.parse((out / symbol / "host.mlir").read_text())
+        params = ir.entry_function(module).function_type.inputs
+        arrays = [np.frombuffer(value, dtype=storage_dtype(str(typ.element_type))).reshape(typ.get_shape())
+                  for value, typ in zip(args, params, strict=True)]
+        expected = reference.evaluate(module, arrays)
+        if [v.tobytes() for v in expected] != list(results):
+            raise ValueError(f"native host region @{symbol} differs from its tensor program")
 
 
 def native_host_binder(out, record):

@@ -869,6 +869,9 @@ Dependence mlir::atlas::timing::dependence(const Instr &a, const Footprint &fa,
       int d = dataDistance(x, y, element);
       if (d == INT_MIN)
         continue;
+      // A short DMA read of a prefix must still wait for the entire VSTORE.
+      if (x.res == Res::Vmem && A.opClass == OpClass::VStore && B.opClass == OpClass::DmaStore)
+        d = std::max(d, kVstoreTiming.bank.to + 1);
       EdgeKind kind = x.write && y.write ? EdgeKind::WAW
                       : x.write          ? EdgeKind::RAW
                                          : EdgeKind::WAR;

@@ -30,7 +30,6 @@ class HeadPack:
     def lower(cls, op, base):
         from xdsl.dialects.builtin import Float8E4M3FNType, bf16
 
-        from .memory_windows import dma_span_in_window
         from .mixed_authored import _literals
         from .source_ops import QuantizeActOp
 
@@ -41,14 +40,33 @@ class HeadPack:
         shape = op.input.type.get_shape()
         if (op.input.type.element_type != bf16 or not isinstance(op.codes.type.element_type, Float8E4M3FNType)
                 or attrs != dict(cls.attrs, static_exp=None, code_dtype="float8_e4m3fn", tag="", rows=32)
-                or len(shape) < 2 or any(n <= 0 for n in shape) or prod(shape[-2:]) % 32
-                or op.exponent.type.get_shape() != (*shape[:-2], 1, 1) or prod(shape[:-2]) > 256):
+                or op.exponent.type.get_shape() != (*shape[:-2], 1, 1)):
+            raise ValueError("expected aligned BF16 heads with one live reference exponent each")
+        return cls.for_shape(shape, base)
+
+    @classmethod
+    def for_shape(cls, shape, base):
+        from .memory_windows import dma_span_in_window
+
+        if (len(shape) < 2 or any(n <= 0 for n in shape) or prod(shape[-2:]) % 32
+                or prod(shape[:-2]) > 256):
             raise ValueError("expected aligned BF16 heads with one live reference exponent each")
         count = prod(shape)
         size = 32 * ((prod(shape[:-2]) + 7) // 8)
         if not dma_span_in_window(base, 3 * count + size) or base % 32:
             raise ValueError("head pack requires an aligned DMA window")
         return cls(base, count, prod(shape[-2:]), size)
+
+    def abi(self, entry):
+        return {
+            "schema": "atlas.oot.tile-abi.v1", "entry": entry, "group_elements": self.group_elements,
+            "inputs": [dict(index=0, address=self.io_memory_base, bytes=self.input_bytes,
+                            dtype="bf16", layout="row_major")],
+            "outputs": [dict(index=0, address=self.code_address, bytes=self.count,
+                             dtype="fp8_e4m3fn", layout="row_major"),
+                        dict(index=1, address=self.exponent_address, bytes=self.exponent_bytes,
+                             logical_bytes=4 * (self.count // self.group_elements), dtype="i32", layout="row_major")],
+        }
 
     @property
     def input_bytes(self):

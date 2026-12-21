@@ -35,9 +35,11 @@ def test_fp32_rounds_to_bf16_before_pack(tmp_path):
     expected, scale = Pack()(x)
     assert torch.equal(codes.view(torch.uint8), expected)
     assert torch.equal(exponent, scale)
-    pack, = (n for n in deployed.graph.nodes if n.target == torch.ops.atlas_contract.pack_fp8.default)
-    assert pack.args[0].target == torch.ops.aten._to_copy.default
-    assert pack.args[0].kwargs == {"dtype": torch.bfloat16}
+    packs = [n for n in deployed.graph.nodes if n.target == torch.ops.atlas_contract.pack_fp8.default]
+    assert len(packs) == 2
+    for pack in packs:
+        assert pack.args[0].target == torch.ops.aten._to_copy.default
+        assert pack.args[0].kwargs == {"dtype": torch.bfloat16}
     with pytest.raises(ValueError, match="CPU BF16 or FP32"):
         rewrite(torch.export.export(Pack(), (x.half(),)), AuthoredQuantizer([rule]))
 
@@ -47,10 +49,42 @@ class LivePack(torch.nn.Module):
         return torch.ops.atlas.quantize_act.default(x, "dynamic", "head", "ref", None, "uint8")
 
 
+def _compile_live(op, design, tmp_path, plan):
+    from pathlib import Path
+    import sys
+
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.authored import materialize
+    from merlin.compiler.placement import outlined
+    from merlin.contracts import write_design
+    from merlin.oot.repository import hooks, manifest
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Block, Region
+
+    block = Block(arg_types=op.operand_types)
+    pack = op.clone({op.input: block.args[0]})
+    block.add_ops([pack, func.ReturnOp(*pack.results)])
+    module = builtin.ModuleOp([func.FuncOp("forward", (op.operand_types, op.result_types), Region(block))])
+    outlined.stamp(module, materialize(module, [design]))
+    outlined.verify(module, [design])
+    (tmp_path / "slice.mlir").write_text(ir.print_generic(module))
+    root = Path(__file__).resolve().parents[1]
+    spec = tmp_path / "spec"
+    write_design(design, spec)
+    policy = hooks.load(root, manifest.load(root))
+    context = hooks.context(policy, designs={design.name: str(spec)})
+    (tmp_path / "context.json").write_text(json.dumps(context))
+    subprocess.run([sys.executable, root / "tools/compile.py", "slice.mlir",
+                    "--context", "context.json", "--out", "compiled"], cwd=tmp_path, check=True)
+    abi = json.loads((tmp_path / "compiled/abi.json").read_text())
+    assert plan.abi("forward").items() <= abi.items()
+    (tmp_path / "program.bin").write_bytes((tmp_path / "compiled/program.bin").read_bytes())
+
+
 def _live(x, tmp_path):
     from merlin.contracts import load_design
     from atlas_mlir_native import model_import
-    from atlas_mlir_native.virtual_quantizer import HeadPack, program
+    from atlas_mlir_native.virtual_quantizer import HeadPack
 
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
     source = torch.export.export(LivePack(), (x,))
@@ -63,7 +97,7 @@ def _live(x, tmp_path):
     assert sorted(row["index"] for row in sites.values() if "index" in row) == [0, 1]
     op, = (op for op in converted.module.walk() if op.name == "atlas.quantize_act")
     plan = HeadPack.lower(op, 0x90000000)
-    (tmp_path / "pack.mlir").write_text(program(plan))
+    _compile_live(op, design, tmp_path, plan)
     with pytest.raises(ValueError, match="DMA window"):
         HeadPack.lower(op, plan.io_memory_base + 1)
     op.attributes["m2m.literal.rule"] = StringAttr('"nc"')
@@ -78,7 +112,6 @@ def _live(x, tmp_path):
 
 def test_live_head_pack_on_atlas(tmp_path):
     from atlas_mlir.exactness.penguin_model import penguin_binary
-    from atlas_mlir.toolchain import bin_dir
 
     activate()
     import exporter.atlas_fx_ops  # noqa: F401
@@ -92,11 +125,6 @@ def test_live_head_pack_on_atlas(tmp_path):
     x[0, 2, -1, -1] = -3
     x[0, 3] = torch.arange(4096).reshape(64, 64)
     plan = _live(x, tmp_path)
-    tools = bin_dir()
-    subprocess.run([tools / "atlas-opt", "pack.mlir", "--atlas-compile", "-o", "machine.mlir"],
-                   cwd=tmp_path, check=True)
-    binary = subprocess.check_output([tools / "atlas-emit", "--raw-le32", "machine.mlir"], cwd=tmp_path)
-    (tmp_path / "program.bin").write_bytes(binary)
     for change in (False, True):
         if change:
             x.view(torch.uint8)[0, 0, 0, 0] ^= 128

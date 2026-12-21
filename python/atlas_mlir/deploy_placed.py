@@ -110,7 +110,9 @@ class PlacedStages:
         regions = graph['host_regions']
         self.identity = digest(compiled / 'image-graph.json')
         self.hashes = {str(compiled / 'image-graph.json'): self.identity}
-        for region in regions.values():
+        for symbol, region in regions.items():
+            host = compiled / symbol / 'host.mlir'
+            self.hashes[str(host)] = digest(host)
             self.hashes[str(compiled / region['rv64_object'])] = region['rv64_sha256']
             self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
@@ -167,6 +169,8 @@ class PlacedStages:
 
     def build(self, out):
         from atlas_mlir_native.authored_application import publish_placed
+        from atlas_mlir_native.source_ops import QuantizeActOp
+        from xdsl.ir import Dialect
         from atlas_mlir_native.window_panels import window_layout_sites
         from merlin.oot.repository import hooks
         from merlin.runtime.abi import signature
@@ -176,6 +180,7 @@ class PlacedStages:
         root, bundle = data_root(), out / 'capture/bundle'
         lowered, compiled = out / 'lowered', out / 'compiled'
         report = hooks.lower(root, bundle, [self.design], lowered, check_level='final',
+                             dialects=(Dialect('atlas', [QuantizeActOp], []),),
                              elements=frozenset({'bf16', 'f8E4M3FN'}))
         if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
             raise Refusal('authored placement did not pass final verification')
@@ -205,6 +210,56 @@ class PlacedStages:
         for name, entry in manifest['files'].items():
             self.hashes[str(bundle / 'forward' / name)] = entry['sha256']
 
+    def _panel_boundaries(self, source, out):
+        """Check the materialized panels and the surviving host sites after layout folding."""
+        from merlin.compiler.frontend import ir
+        from merlin.compiler.placement import outlined
+
+        calls = source['occurrences']
+        dispatches = _read(out / 'lowered/forward/context.json')['dispatches']
+        counts = Counter(d['mapping'] for d in dispatches)
+        tiles = {k for k, call in calls.items() if call['target'] == 'merlin_contract.tile.default'}
+        if len(tiles) != sum(d['bound_tile'] for d in dispatches):
+            raise Refusal('incomplete placed contraction coverage')
+        packs = {k for k, call in calls.items() if call['target'] == 'atlas.quantize_act.default'}
+        self.live_packs = {}
+        covered = {}
+        for i, group in enumerate(self.groups):
+            _, receipt = self.images[group['symbol']]
+            module = ir.parse(receipt.with_name('input.mlir').read_text())
+            for dispatch in outlined.dispatches(module):
+                covered.setdefault(dispatch.mapping, set()).update(
+                    site.data for op in dispatch.block.ops if ir.op_name(op) != "tensor.empty"
+                    for site in op.attributes.get("prov.original_sites", ()))
+            for index in group['indices']:
+                row = dispatches[index]
+                if row['mapping'] == 'pack_head':
+                    name, = row['sites']
+                    self.live_packs[i] = name
+        if set(self.live_packs.values()) != packs or len(self.live_packs) != counts['pack_head']:
+            raise Refusal('incomplete placed live packs')
+        restores = {k for k, call in calls.items() if call['target'] == 'aten.mul.Tensor'
+                    and call['operands'][0] in tiles}
+        fixed = {k for k, call in calls.items() if call['target'] == 'atlas_contract.pack_fp8.default'}
+        rows = {k for k, call in calls.items() if call['target'] == 'atlas_contract.softmax.default'}
+        for mapping, sites in (('pack_fp8', fixed), ('scale', restores), ('peak', rows), ('exp', rows),
+                               ('sum', rows), ('reciprocal', rows), ('scale', rows)):
+            if not sites <= covered.get(mapping, set()):
+                raise Refusal(f'missing placed {mapping} computation')
+        # A row expands into both device stages and host casts, concatenations and slices.
+        layout = {k for k, call in calls.items() if call['target'] in (
+            *_LAYOUT, 'aten._to_copy.default', 'aten.expand.default', 'aten.view.dtype',
+            'aten.add.Tensor', 'aten.mul.Tensor', 'atlas_contract.softmax.default')} - restores
+        for row in source['reports']:
+            if row['overload'] == 'atlas.quantize_act.default':
+                layout.update(k for k in source['lineage'][row['site']] if k not in calls)
+        required = {k for op in self.host_ops if op['target'] not in (
+            'aten.select.int', 'aten.unsqueeze.default', 'aten._assert_tensor_metadata.default',
+            'aten.to.dtype', 'aten.contiguous.default') for k in source['lineage'][op['site']]}
+        if not required <= self.host_sites:
+            raise Refusal('missing exported host computation')
+        return layout
+
     def measure(self, context, out):
         source = _read(out / 'capture/source.json')
         seal = out / 'capture/goldens/seal.json'
@@ -219,7 +274,12 @@ class PlacedStages:
         self.host_ops = source['host_operations']
         expected_host = {name for op in self.host_ops for name in source['lineage'][op['site']]}
         actual_host = self.host_sites
-        if self.window_sites is not None:
+        self.live_packs = {}
+        if any(call['target'] == 'atlas.quantize_act.default' for call in source['occurrences'].values()):
+            layout = self._panel_boundaries(source, out)
+            expected_host = expected_host & actual_host
+            actual_host = actual_host - (layout - expected_host)
+        elif self.window_sites is not None:
             expected_host.update(self.window_sites)
         else:
             # The host may also run the panel layout of an authored site.
@@ -354,7 +414,18 @@ class PlacedStages:
                 engine = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
                 captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
                                         for i, v in zip(self.live, live, strict=True)))
-                for symbol, args, results in hosts:
+                if self.live_packs:
+                    from .image_graph import verify_host_execution
+
+                    verify_host_execution(context['out'] / 'compiled', hosts)
+                    by_name = {n.name: n for n in engine.env}
+                    for index, name in self.live_packs.items():
+                        node = by_name[name]
+                        _, _, args, results, _ = trace[index]
+                        if (list(args) != [raw(engine.env[node.args[0]])]
+                                or tuple(map(raw, engine.env[node])) != results):
+                            raise Refusal('placed live pack differs from the captured operand, codes, or exponent')
+                for symbol, args, results in ([] if self.live_packs else hosts):
                     names = self.regions[symbol]
                     inside = [n for n in engine.module.graph.nodes if n.name in names]
                     reads = dict.fromkeys(a for n in inside for a in n.all_input_nodes if a.name not in names)
@@ -380,6 +451,14 @@ class PlacedStages:
                 expected_dma = Counter()
                 for op, role in [('load', 'inputs'), ('store', 'outputs')]:
                     for port in image.abi[role]:
+                        if 'group_elements' in image.abi and port['dtype'] != 'i32':
+                            from math import gcd
+                            lanes = gcd(1024, image.abi['group_elements'])
+                            size = lanes * (2 if op == 'load' else 1)
+                            passes = 2 if op == 'load' and lanes < image.abi['group_elements'] else 1
+                            for offset in range(0, port['bytes'], size):
+                                expected_dma[op, port['address'] + offset, size] += passes
+                            continue
                         size = BF16_HALF_ROW_BYTES if port['layout'] == 'bf16_row' else port['bytes']
                         for offset in range(0, port['bytes'], size):
                             expected_dma[op, port['address'] + offset, size] += 1
