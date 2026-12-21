@@ -178,6 +178,19 @@ def _check_window(node, matrix, name, site):
              f"{name}: inconsistent convolution geometry")
 
 
+class CaptureRefusal(ValueError):
+    """An authored rule declined the export before binding any parameters."""
+
+
+class _ExportQuantizer(AuthoredQuantizer):
+    def validate(self, model):
+        super().validate(model)
+        for node in model.graph.nodes:
+            report = node.meta.get("m2m_authored_annotation")
+            if report and report["status"] == "refused":
+                raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
+
+
 def quantizer(design, source, bundle, bindings, selected=None):
     scale = design.reduction_policy(mxu1_capture.MAPPING)["scale"]
     policy, fx = (bundle.metadata[k] for k in ("policy", "fx_policy"))
@@ -260,7 +273,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
             return FrozenConv2d(identity, weight, shifts)
         return FrozenLinear(identity, weight, shifts, bias_value if n > 32 else None)
 
-    return AuthoredQuantizer([
+    return _ExportQuantizer([
         pack_rule(scale),
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),

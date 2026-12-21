@@ -227,6 +227,32 @@ def test_cumsum_graph_is_exact_and_fails_wrong_results(deployed, case):
     assert corrupt[1]["actual_memory_sha256"] == exact[1]["expected_memory_sha256"]
 
 
+def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
+    from atlas_mlir.deploy import deploy, digest, Refusal, verify_placed_kit
+
+    out = deploy(cumsum.root, out=tmp_path / "deployment")
+    for fixture, root in enumerate((out, out / "fixtures/1")):
+        status = json.loads((root / "deploy-status.json").read_text())
+        assert status["status"] == "PACKAGED" and status["provider"] == "placed"
+        kit = root / "kit"
+        record = json.loads((kit / "qualification/check.json").read_text())
+        placed = record["placed"]
+        graph = kit / "application/image-graph.json"
+        assert digest(graph) == status["placed_compile_sha256"] == placed["compile_sha256"]
+        assert placed["fixture"] == fixture and placed["launch_ceiling"] == 2
+        assert placed["host_ops"] == [{"site": "cumsum", "target": "aten.cumsum.default"}]
+        assert len(placed["sites_on_atlas"]) == 6 and len(json.loads(graph.read_text())["hosts"]) == 1
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        assert record["byte_flip"]["changed_byte_count"] == 1
+        for label in ("positive", "negative"):
+            assert record[label]["launch_count"] == len(placed["checks"][label]) == 2
+        verify_placed_kit(kit, status)
+        second = kit / "application/tiles/1/compile.json"
+        second.write_bytes(second.read_bytes() + b" ")
+        with pytest.raises(Refusal, match="image changed"):
+            verify_placed_kit(kit, status)
+
+
 def _rewrite(path, old, new):
     text = path.read_text()
     assert text.count(old) == 1
@@ -361,8 +387,7 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     chain = tmp_path / "chain.mlir"
     chain.write_text(_chain(row))
     assert len(PlacedProgram(chain.read_text(), design).dispatches) == 10
-    with pytest.raises(ValueError, match="longer than the 8-member group search"):
-        select_groups(PlacedProgram(chain.read_text(), design))
+    assert list(select_groups(PlacedProgram(chain.read_text(), design))) == [tuple(range(10))]
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     selection = {tuple(range(5)): "first", tuple(range(5, 10)): "second"}

@@ -42,9 +42,13 @@ def compile_region(directory, entry, reads, writes, operations, profile):
     directory.mkdir(parents=True)
     source = directory / "source.mlir"
     text = outline_host(reads, writes, operations)
-    params = signature(text)
     source.write_text(text)
+    return compile_static_host(source, directory, profile)
+
+
+def compile_static_host(source, directory, profile, timeout=120):
+    params = signature(source.read_text())
     profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
     buffered, temporary_bytes = static_host_ir(source)
-    artifact = compile_host(buffered, directory, len(params) + bool(temporary_bytes), 120, profile=profile)
+    artifact = compile_host(buffered, directory, len(params) + bool(temporary_bytes), timeout, profile=profile)
     return artifact, params, temporary_bytes

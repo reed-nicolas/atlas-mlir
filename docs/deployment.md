@@ -16,13 +16,21 @@ live SPI DDR runs currently refuse. Omit `-o` to use `EXPORT-deployment`.
 `--simulate` runs the packaged positive and negative in Spike. Single-ELF
 simulation uses the packaged inputs.
 
-Static linear chains with one 32-row BF16 input, complete K32 panels, optional ReLU, and complete output panels use one placed Merlin image.
+Authored exports use placed capture by default.
+A connected device entry runs as one image. Merlin links separate images and compiled host regions when the graph crosses a host operation.
+For example, the two MLPs around cumsum run as two images and one host region.
 The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
 The required two-MLP test compares both packaged images with independent OOT builds. It uses the workflow's `ATLAS_BAREMETAL_IDE` checkout and RISC-V GCC on `PATH`.
 Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
-Each kit includes the compile record in `kit/application/tiles/0/compile.json` and the placed checks in `kit/qualification/check.json`.
+Each placed kit includes a compile record per image in `kit/application/tiles/<index>/compile.json` and the placed checks in `kit/qualification/check.json`.
+Every placed kit includes `kit/application/image-graph.json` with the ordered groups and host builds.
 Use `atlascc run OUT --simulate` for fixture zero and `atlascc run OUT/fixtures/1 --simulate` for the second fixture.
 A failed placement or check stops deployment.
+
+If an authored rule refuses capture, `atlascc deploy EXPORT -o OUT --allow-retained` permits the retained provider for fixture zero.
+Without permission, `deploy-status.json` records `REFUSED`, the attempted provider, and the rule's reason.
+A successful deploy and each run's `provider.json` record the selected provider.
+A retained EXACT compares against that provider's reference and does not qualify a placed image.
 
 Use the refactor Merlin and model2MLIR source environment with xDSL 0.75,
 Torch 2.10, and `ml-dtypes`. Set `MERLIN_OOT_DESIGN` to Merlin's

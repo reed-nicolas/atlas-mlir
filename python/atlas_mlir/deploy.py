@@ -92,14 +92,42 @@ class Gate:
 
 
 def verify_placed(receipt, compile_sha256, fixture):
-    placed = json.loads(safe_path(receipt).read_bytes()).get('placed', {})
-    if (placed.get('compile_sha256') != compile_sha256 or placed.get('fixture') != fixture
-            or set(placed.get('checks', {})) != {'positive', 'strict', 'negative', 'mismatch', 'corrupt'}):
+    record = json.loads(safe_path(receipt).read_bytes())
+    placed = record.get('placed', {})
+    images = record.get('instruction_images', [])
+    checks = placed.get('checks', {})
+    if (not compile_sha256 or type(fixture) is not int or not images or not placed
+            or placed.get('compile_sha256') != compile_sha256 or placed.get('fixture') != fixture
+            or placed.get('launch_ceiling') != len(images)
+            or any(record.get(label, {}).get('launch_count') != len(images) for label in ('positive', 'negative'))
+            or set(checks) != {'positive', 'strict', 'negative', 'mismatch', 'corrupt'}
+            or any(not isinstance(rows, list) or not rows or not all(rows)
+                   or (label != 'mismatch' and len(rows) != len(images)) for label, rows in checks.items())):
         raise Refusal('missing or inconsistent placed verification')
+    return images
+
+
+def verify_placed_kit(kit, status):
+    check = kit / 'qualification/check.json'
+    application = kit / 'application'
+    graph = application / 'image-graph.json'
+    identity = status.get('placed_compile_sha256')
+    if (not identity or not status.get('placed_check_sha256') or not check.is_file() or not graph.is_file()
+            or digest(check) != status['placed_check_sha256'] or digest(graph) != identity):
+        raise Refusal('placed deployment changed since qualification')
+    programs = verify_placed(check, identity, status.get('fixture'))
+    images = json.loads(graph.read_bytes())['images']
+    if len(images) != len(programs):
+        raise Refusal('placed image inventory differs from qualification')
+    for i, (image, program) in enumerate(zip(images, programs, strict=True)):
+        tile = application / 'tiles' / str(i)
+        if (digest(tile / 'compile.json') != image['compile_sha256']
+                or digest(tile / 'program.bin') != program['sha256']):
+            raise Refusal('placed image changed since qualification')
 
 
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
-           runner_tools: Mapping[str, Path] | None = None) -> Path:
+           runner_tools: Mapping[str, Path] | None = None, allow_retained=False) -> Path:
     from .deployment_pmu import export_profile
 
     export = safe_path(export)
@@ -124,7 +152,7 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     out.mkdir(parents=True)
     context = dict(export=export, out=out, settings=settings,
                    transport='jtag' if jtag else 'spi', board='sophialake', f2_pmu=f2_pmu, profile=profile)
-    status = dict(status='INCOMPLETE', completed=[], settings=settings, transport=context['transport'])
+    status = dict(status='INCOMPLETE', provider='unselected', completed=[], settings=settings, transport=context['transport'])
     if allow_host_vector:
         settings['allow_host_vector'] = True
         status['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
@@ -149,8 +177,12 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
                     raise Refusal('composed sessions require a staged FireSim DDR platform')
                 stages = SessionStages(profile, authored.design, hashes)
                 context['export'] = root
+                status['provider'] = 'session'
             else:
-                stages = authored.select(export)
+                stages, arguments = authored.select(export, out, status, allow_retained=allow_retained)
+                return arguments
+        else:
+            status['provider'] = getattr(type(stages), 'provider', 'injected')
         return stages.admit(context['export'], out)
 
     try:
@@ -167,6 +199,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         if not isinstance(gate, Gate):
             raise Refusal('missing bound EXACT evidence')
         gate.verify()
+        if (status['provider'] == 'placed') != bool(context.get('placed')):
+            raise Refusal('provider disagrees with placed verification')
         if context.get('placed'):
             verify_placed(gate.receipt, context['placed'], context['fixture'])
         context['gate'] = gate
@@ -190,6 +224,7 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             status['placed_check_sha256'] = digest(packaged)
             status['placed_compile_sha256'] = context['placed']
             status['fixture'] = stages.fixture
+            verify_placed_kit(out / 'kit', status)
             if stages.fixture == 0:
                 status['fixtures'] = len(stages.source.fixtures)
                 for case in stages.source.fixtures[1:]:

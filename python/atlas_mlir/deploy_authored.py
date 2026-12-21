@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 import os
+import sys
 
 from .deploy import Refusal, check_hashes, digest, safe_path
 from . import deployment_gate, deployment_link, deployment_kit, deployment_stages
@@ -39,15 +40,25 @@ class AuthoredStages:
         self.profile = profile
         self.design = deployment_design(profile)
 
-    def select(self, export):
+    def select(self, export, out, status, *, allow_retained):
+        from atlas_mlir_native.export_capture import CaptureRefusal
         from atlas_mlir_native.export_loader import load_export
-
-        from .deploy_placed import PlacedStages, supports
+        from .deploy_placed import PlacedStages
 
         self.source = load_export(export)
-        if not self.f2_pmu and supports(self.source):
-            return PlacedStages(self.design, self.source, self.jtag)
-        return self
+        if not self.f2_pmu:
+            placed = PlacedStages(self.design, self.source, self.jtag)
+            status['provider'] = placed.provider
+            try:
+                return placed, placed.admit(export, out)
+            except CaptureRefusal as error:
+                status['placed_refusal'] = str(error)
+                if not allow_retained:
+                    status.update(status='REFUSED', provider='refused', attempted_provider=placed.provider)
+                    raise Refusal(f'placed capture refused: {error}') from error
+                print(f'placed capture refused: {error}. Using retained provider.', file=sys.stderr)
+        status['provider'] = 'retained'
+        return self, self.admit(export, out)
 
     def admit(self, export, out):
         source = self.source

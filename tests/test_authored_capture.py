@@ -340,25 +340,75 @@ def placed(frozen):
     return frozen
 
 
+def test_deploy_reports_rule_refusal_and_requires_explicit_alternative(two_mlp, tmp_path, monkeypatch):
+    from atlas_mlir.deploy import deploy, Refusal
+    from atlas_mlir.deploy_authored import AuthoredStages
+    from atlas_mlir_native import export_capture
+
+    monkeypatch.setattr(export_capture, "_check_bf16", lambda *a, **kw: "test rule refusal")
+
+    def retained(*args):
+        raise Refusal("reached retained capture")
+
+    monkeypatch.setattr(AuthoredStages, "admit", retained)
+    for allow, message in [(False, "test rule refusal"), (True, "reached retained capture")]:
+        out = tmp_path / str(allow)
+        with pytest.raises(Refusal, match=message):
+            deploy(two_mlp.root, out=out, allow_retained=allow)
+        status = json.loads((out / "deploy-status.json").read_text())
+        if allow:
+            assert status["provider"] == "retained"
+        else:
+            assert status["status"] == "REFUSED" and status["provider"] == "refused"
+            assert status["attempted_provider"] == "placed"
+        assert "test rule refusal" in status["placed_refusal"]
+
+    def drift(*args, **kwargs):
+        raise ValueError("source drift")
+
+    monkeypatch.setattr(export_capture, "capture", drift)
+    with pytest.raises(ValueError, match="source drift"):
+        deploy(two_mlp.root, out=tmp_path / "drift", allow_retained=True)
+
+
 def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
     from atlas_mlir.deploy import deploy, digest
     from frozen_image import _compile
+    from merlin.oot.placement import PlacedProgram
 
-    _, captures = placed
+    design, captures = placed
     out = deploy(two_mlp.root, out=tmp_path / "deployment")
     for fixture, root in enumerate((out, out / "fixtures/1")):
         source = captures / str(fixture) / "lowered/forward/interface.mlir"
-        gate = _compile(source, source.with_name("context.json"), tmp_path / str(fixture))
+        program = PlacedProgram(source.read_text(), design)
+        indices = tuple(range(len(program.dispatches)))
+        _, slices, hosts = program.image_graph({indices: "gate"})
+        assert not hosts
+        sliced = tmp_path / f"gate-{fixture}.mlir"
+        sliced.write_text(slices["gate"])
+        gate = _compile(sliced, source.with_name("context.json"), tmp_path / str(fixture))
         status = json.loads((root / "deploy-status.json").read_text())
         check = root / "kit/qualification/check.json"
         tile = root / "kit/application/tiles/0"
         record = json.loads(check.read_text())
         evidence = record["placed"]
+        assert status["provider"] == "placed"
         assert status["status"] == "PACKAGED" and status["placed_check_sha256"] == digest(check)
         assert status["fixture"] == evidence["fixture"] == fixture
-        assert status["placed_compile_sha256"] == evidence["compile_sha256"] == digest(tile / "compile.json")
-        assert digest(tile / "input.mlir") == digest(root / "lowered/forward/interface.mlir") == gate["input_sha256"]
-        assert digest(tile / "program.bin") == evidence["image_sha256"] == gate["device_image"]["sha256"]
+        graph = root / "kit/application/image-graph.json"
+        assert status["placed_compile_sha256"] == evidence["compile_sha256"] == digest(graph)
+        linked = json.loads(graph.read_text())
+        assert linked["source_sha256"] == digest(root / "lowered/forward/interface.mlir") == digest(source)
+        image, = linked["images"]
+        assert digest(tile / "compile.json") == image["compile_sha256"]
+        assert digest(tile / "input.mlir") == image["input_sha256"] == gate["input_sha256"]
+        binary, = record["instruction_images"]
+        assert digest(tile / "program.bin") == binary["sha256"] == gate["device_image"]["sha256"]
+        for label, checks in evidence["checks"].items():
+            assert checks == [digest(root / "placed" / label / "0/verification.json")]
+        for label in ("positive", "negative"):
+            timing, = json.loads((root / f"placed/{label}.json").read_text())
+            assert timing["cycles"] == evidence["runs"][label]["cycles"]
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         assert record["byte_flip"]["changed_byte_count"] == 1
 

@@ -12,20 +12,32 @@ from pathlib import Path
 import numpy as np
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.compiler.frontend import ir
-from merlin.compiler.schedule.program import group_candidates
+from merlin.compiler.schedule.program import group, group_candidates
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
 from merlin.runtime.device_image import link_runtime_calls
-from merlin.runtime.host_phase import HostProfile, compile_host
+from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
 
-ROOT = Path(__file__).resolve().parents[2]
+from atlas_mlir_native.authored_host import compile_static_host
+from .toolchain import data_root
+
+ROOT = data_root()
 
 
 def select_groups(program):
     """Map each maximal admitted group, and each ungrouped dispatch, to one image symbol."""
+    # Check a complete chain directly before the bounded subgroup search.
+    indices = tuple(range(len(program.dispatches)))
+    if len(indices) > 1:
+        try:
+            group(program.schedule, indices)
+        except ValueError:
+            pass
+        else:
+            return {indices: "atlas_image_0"}
     found = group_candidates(program.schedule)
     if found["limit_reached"]:
         raise ValueError("the group search stopped at its candidate limit, so pass a selection")
@@ -42,11 +54,12 @@ def select_groups(program):
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
     text, out = Path(source).read_text(), Path(out).resolve()
+    program = PlacedProgram(text, design)
     if selection is None:
-        selection = select_groups(PlacedProgram(text, design))
+        selection = select_groups(program)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
-    graph, slices, hosts = PlacedProgram(text, design).image_graph(selection)
+    graph, slices, hosts = program.image_graph(selection)
     images, regions = {}, {}
     for symbol, sliced in slices.items():
         path = out / symbol / "slice.mlir"
@@ -59,18 +72,18 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         path = out / symbol / "host.mlir"
         (path.parent / "rv64").mkdir(parents=True)
         path.write_text(region)
-        kind = ir.entry_function(ir.parse(region)).function_type
-        deployed = compile_host(path, path.parent / "rv64", len(kind.inputs) + len(kind.outputs), timeout,
-                                profile=profile)
+        deployed, _, temporary = compile_static_host(path, path.parent / "rv64", profile, timeout)
         verifier = native.compile_program(region, path.parent / "native", name=symbol)
+        sites = sorted({site.data for op in ir.parse(region).walk()
+                        for site in op.attributes.get("prov.original_sites", ())})
         regions[symbol] = {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
-                           "target_triple": profile.target_triple,
+                           "target_triple": profile.target_triple, "temporary_bytes": temporary, "sites": sites,
                            "native_library": verifier["library"].relative_to(out).as_posix(),
                            "native_sha256": sha256_file(verifier["library"]),
                            "arguments": verifier["arguments"], "results": verifier["results"]}
     link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
     record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
-    record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in selection.items()],
+    record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
                   host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)
     return record

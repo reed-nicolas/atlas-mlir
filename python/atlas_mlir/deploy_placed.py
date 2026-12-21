@@ -1,9 +1,9 @@
-"""Deploy a frozen, completely outlined device entry through the authored kit stages."""
+"""Deploy a frozen, placed image graph through the authored kit stages."""
 from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
-import operator
+from math import prod
 import runpy
 
 from . import deployment_gate, deployment_kit, deployment_link
@@ -11,38 +11,24 @@ from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
 
-def supports(source):
-    """Select before compilation. Failures after selection never fall back to another provider."""
-    from .export_intake import load_saved_program
-    import torch
+def _panels(buffers, tensors, ports):
+    """Map logical fixture bytes to the ordered arguments or returns of the checked entry."""
+    import numpy as np
 
-    sites = source.metadata['policy']['sites']
-    if not sites:
-        return False
-    for site in sites.values():
-        if site['kind'] != 'linear' or site['activation']['mode'] != 'static':
-            return False
-        n, k = site['weight']['codes_shape']
-        if k % 32 or n % 32:
-            return False
-    for case in source.fixtures:
-        if any(len(rows) != 1 or rows[0].dtype != 'BF16' for rows in (case.inputs, case.outputs)):
-            return False
-        if any(len(t.shape) != 2 or t.shape[0] != 32 or t.shape[1] % 32
-               for t in (case.inputs[0], case.outputs[0])):
-            return False
-    program, _ = load_saved_program(source)
-    allowed = {operator.getitem, torch.ops.atlas.quantize_act.default, torch.ops.atlas.qlinear.default,
-               torch.ops.aten.relu.default}
-    return all(node.op in ('placeholder', 'output') or node.op == 'call_function' and node.target in allowed
-               for node in program.graph.nodes)
-
-
-def _panels(data):
-    import torch
-
-    matrix = torch.frombuffer(bytearray(data), dtype=torch.uint16).reshape(32, -1)
-    return tuple(part.contiguous().numpy().tobytes() for part in matrix.split(32, dim=1))
+    if len(ports) == len(tensors):
+        for tensor, port in zip(tensors, ports, strict=True):
+            if (tensor.dtype.lower(), tensor.shape, tensor.nbytes) != (port.element, port.shape, port.nbytes):
+                raise Refusal('fixture and placed interface disagree')
+        return buffers
+    tensor, = tensors
+    data, = buffers
+    rows = prod(tensor.shape[:-1])
+    if (not ports or any(p.element != tensor.dtype.lower() or p.shape[:-1] != tensor.shape[:-1] for p in ports)
+            or sum(p.shape[-1] for p in ports) != tensor.shape[-1]):
+        raise Refusal('placed panels do not cover the fixture')
+    matrix = np.frombuffer(data, dtype=np.uint8).reshape(rows, -1)
+    cuts = np.cumsum([p.nbytes // rows for p in ports[:-1]])
+    return tuple(part.tobytes() for part in np.split(matrix, cuts, axis=1))
 
 
 def _read(path):
@@ -55,10 +41,12 @@ def _write(path, record):
 
 @dataclass
 class PlacedStages:
+    provider = 'placed'
     design: object
     source: object
     jtag: bool
     fixture: int = 0
+    selection: dict | None = None
 
     objects = staticmethod(deployment_link.with_simulation_objects)
     bind = staticmethod(deployment_gate.bind)
@@ -75,15 +63,81 @@ class PlacedStages:
         capture(data_root(), self.design, export, out / 'capture', fixture=self.fixture)
         return out
 
+    def _compile(self, interface, compiled):
+        from pathlib import Path
+        from merlin.runtime.device_image import load_image
+        from . import image_graph
+
+        context = interface.with_name('context.json')
+        if self.jtag:
+            _write(context, dict(_read(context), atlas_placement='onchip'))
+        linked = compiled / 'linked.mlir'
+        graph = image_graph.link(interface, compiled, design=self.design, selection=self.selection,
+                                 context=context, design_path=Path(_read(context)['designs']['atlas']))
+        self.groups = graph['groups']
+        regions = graph['host_regions']
+        self.identity = digest(compiled / 'image-graph.json')
+        self.hashes = {str(compiled / 'image-graph.json'): self.identity}
+        for region in regions.values():
+            self.hashes[str(compiled / region['rv64_object'])] = region['rv64_sha256']
+            self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
+        self.host_sites = {site for region in regions.values() for site in region['sites']}
+        self.images = {}
+        for group in self.groups:
+            symbol = group['symbol']
+            receipt = compiled / symbol / 'compiled/compile.json'
+            image = load_image(receipt, self.design)
+            dispatches = image.record.get('connected_image', {}).get('dispatches')
+            if dispatches is not None and dispatches != list(range(len(group['indices']))):
+                raise Refusal('expected a connected placed image covering its dispatches')
+            self.images[symbol] = image, receipt
+            self.hashes[str(receipt)] = image.compile_sha256
+            self.hashes[str(receipt.with_name('input.mlir'))] = image.record['input_sha256']
+            device = image.record['device_image']
+            for key in ('path', 'abi'):
+                self.hashes[str(receipt.parent / device[key])] = device['sha256' if key == 'path' else 'abi_sha256']
+        self.hashes.update({str(path): digest(path) for path in (interface, context, linked)})
+        return linked, regions
+
+    def _bind(self, linked, regions):
+        """Trace the actual bound calls so the frame grader sees each image's live ports."""
+        from merlin.runtime.device_image import image_binder, link_image_calls
+        from . import image_graph
+        from .exactness.penguin_model import penguin_binary
+
+        self.runner = penguin_binary()
+        binder = image_binder(data_root(), design=self.design, penguin=self.runner)
+
+        def bind(image, kind):
+            invoke = binder(image, kind)
+
+            def run(args, trace):
+                timing = []
+                results = invoke(args, timing.append)
+                launch, = timing
+                trace[0].append((image, kind, args, tuple(results), launch))
+                return results
+            return run
+
+        native = image_graph.native_host_binder(linked.parent, {'host_regions': regions})
+
+        def bind_host(symbol, kind):
+            invoke = native(symbol, kind)
+
+            def run(args, trace):
+                results = invoke(args)
+                trace[1].append((args, results))
+                return results
+            return run
+
+        return link_image_calls(linked, design=self.design, bind=bind, bind_host=bind_host)
+
     def build(self, out):
         from atlas_mlir_native.authored_application import publish_placed
-        from merlin.oot.grading.probe import compile as compile_oot
-        from merlin.oot.placement import PlacedProgram
         from merlin.oot.repository import hooks
-        from merlin.runtime.device_image import emit_image_call, image_binder, link_image_calls, load_image
+        from merlin.runtime.abi import signature
         from merlin.verification.numerical import load_program
         from .deploy import board_settings
-        from .exactness.penguin_model import penguin_binary
 
         root, bundle = data_root(), out / 'capture/bundle'
         lowered, compiled = out / 'lowered', out / 'compiled'
@@ -92,42 +146,28 @@ class PlacedStages:
         if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
             raise Refusal('authored placement did not pass final verification')
         interface = lowered / 'forward/interface.mlir'
-        placed = PlacedProgram(interface.read_text(), self.design)
-        context = lowered / 'forward/context.json'
-        if self.jtag:
-            _write(context, dict(_read(context), atlas_placement='onchip'))
-        compile_oot(root, interface, compiled / 'image', context=context)
-        receipt = compiled / 'image/compile.json'
-        linked = compiled / 'linked.mlir'
-        image = load_image(receipt, self.design)
-        group = image.record.get('connected_image', {})
-        if not placed.dispatches or group.get('dispatches') != list(range(len(placed.dispatches))):
-            raise Refusal('expected one connected placed image covering every dispatch')
-        self.signature = emit_image_call(interface, receipt, linked, design=self.design)
-        self.runner = penguin_binary()
-        binder = image_binder(root, design=self.design, penguin=self.runner)
-        self.invoke = link_image_calls(linked, design=self.design, bind=binder)
-        self.image = image
+        linked, regions = self._compile(interface, compiled)
+        self.invoke = self._bind(linked, regions)
         manifest, = _read(bundle / 'bundle.json')['programs']
         rows = manifest['arguments']
         values = load_program(bundle, 'forward', io_only=True).arguments
         self.arguments = tuple(value.tobytes() for value in values)
         self.live = [row['index'] for row in rows if row['kind'] == 'input']
-        self.input_bytes = self.source.fixtures[self.fixture].inputs[0].read_bytes()
-        if tuple(self.arguments[i] for i in self.live) != _panels(self.input_bytes):
+        params = signature(linked.read_text())
+        self.inputs = [params[i] for i in self.live]
+        self.outputs = [p for p in params if p.output]
+        case = self.source.fixtures[self.fixture]
+        live = _panels(tuple(t.read_bytes() for t in case.inputs), case.inputs, self.inputs)
+        if tuple(self.arguments[i] for i in self.live) != live:
             raise Refusal('placed live input differs from the selected fixture')
         settings = board_settings('onchip' if self.jtag else 'ddr')
-        publish_placed(compiled / 'application', image, receipt, interface, rows, values, self.invoke,
-                       clock=settings['clock_hz'], onchip=self.jtag)
-        self.hashes = {str(path): digest(path) for path in (
-            interface, context, linked, out / 'capture/source.json', bundle / 'bundle.json',
-            compiled / 'application/manifest.json', self.runner)}
-        self.hashes[str(receipt)] = image.compile_sha256
+        publish_placed(compiled / 'application', linked, self.images, regions, rows, values, case,
+                       self.identity, clock=settings['clock_hz'], onchip=self.jtag)
+        self.hashes.update({str(path): digest(path) for path in (
+            out / 'capture/source.json', bundle / 'bundle.json',
+            compiled / 'application/manifest.json', self.runner)})
         for name, entry in manifest['files'].items():
             self.hashes[str(bundle / 'forward' / name)] = entry['sha256']
-        for key in ('path', 'abi'):
-            device = image.record['device_image']
-            self.hashes[str(receipt.parent / device[key])] = device['sha256' if key == 'path' else 'abi_sha256']
 
     def measure(self, context, out):
         source = _read(out / 'capture/source.json')
@@ -139,11 +179,15 @@ class PlacedStages:
                 or source['bundle_sha256'] != digest(out / 'capture/bundle/bundle.json')):
             raise Refusal('placed capture differs from the selected source')
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
-        if set(sites) != set(source['lineage']) or len(sites) != len(source['reports']):
+        self.host_ops = source['host_operations']
+        if self.host_sites != {name for op in self.host_ops for name in source['lineage'][op['site']]}:
+            raise Refusal('outlined host operations differ from capture')
+        accounted = sites + [op['site'] for op in self.host_ops]
+        if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
             raise Refusal('placed image must cover every authored site')
         self.sites = sites
         context.update(authored_export=self.source, fixture=self.fixture, authored_hashes=self.hashes,
-                       placed=self.image.compile_sha256)
+                       placed=self.identity)
         deployment_link.objects(context)
 
     def reference(self, context):
@@ -156,15 +200,23 @@ class PlacedStages:
         directory = out / 'capture/goldens'
         seal = _read(directory / 'seal.json')
         case = self.source.fixtures[self.fixture]
-        output, = case.outputs
-        value = load_file(directory / 'goldens.safetensors')[output.name].view(torch.uint16).numpy()
+        tensors = load_file(directory / 'goldens.safetensors')
+        values = {}
+        for i, output in enumerate(case.outputs):
+            value = tensors[output.name]
+            if value.dtype == torch.bfloat16:
+                value = value.view(torch.uint16)
+            elif value.dtype == torch.float32:
+                value = value.view(torch.uint32)
+            values[f'output_{i}'] = value.numpy()
         expected = seal['cases'][self.fixture]
         if (expected['inputs'] != {t.name: t.sha256() for t in case.inputs}
-                or expected['outputs'] != {output.name: sha256(value.tobytes()).hexdigest()}):
+                or expected['outputs'] != {t.name: sha256(v.tobytes()).hexdigest()
+                                           for t, v in zip(case.outputs, values.values(), strict=True)}):
             raise Refusal('hardware golden does not match the fixture seal')
         root = out / 'reference'
         root.mkdir()
-        np.savez(root / 'expected.npz', output_0=value)
+        np.savez(root / 'expected.npz', **values)
         rules = out / 'target-rules.json'
         _write(rules, dict(units=seal['units'], ipt_variant=seal['ipt_variant'], numerics='rtl',
                            hardware_sources=seal['hardware_sources']))
@@ -173,9 +225,9 @@ class PlacedStages:
             placed_compile_sha256=context['placed'], compiler_arithmetic_or_emitted_program_inputs=False,
             implementation_sha256={'goldens.py': seal['producer_sha256']},
             target_rules_sha256=digest(rules), expected_sha256=digest(root / 'expected.npz'),
-            outputs={'output_0': dict(shape=list(value.shape), dtype=str(value.dtype))}))
+            outputs={k: dict(shape=list(v.shape), dtype=str(v.dtype)) for k, v in values.items()}))
         context['reference'] = root
-        self.expected = value.tobytes()
+        self.expected = tuple(v.tobytes() for v in values.values())
 
     def exact(self, context):
         gate = deployment_gate.exact(context)
@@ -185,80 +237,114 @@ class PlacedStages:
         import torch
         from .exactness.goldens import hardware, replay, select_units
         from .exactness.penguin_model import verify_runner
+        from .export_intake import load_saved_program
 
         gate.verify()
         record = _read(gate.receipt)
-        image = self.image
-        image_sha = sha256(image.code).hexdigest()
-        if [item['sha256'] for item in record['instruction_images']] != [image_sha]:
-            raise Refusal('application did not execute the placed image')
+        images = [image for image, _ in self.images.values()]
+        programs = [image.record['device_image']['sha256'] for image in images]
+        if [item['sha256'] for item in record['instruction_images']] != programs:
+            raise Refusal('application did not execute the placed images')
+        loads = sum(a != b for a, b in zip([None, *programs], programs))
         hashes = dict(gate.hashes)
         flip = record['byte_flip']
-        changed = bytearray(self.input_bytes)
-        changed[flip['input_byte_offset']] ^= 128
-        mutated = list(self.arguments)
-        for port, panel in zip(self.live, _panels(changed), strict=True):
-            mutated[port] = panel
-        if sha256(changed).hexdigest() != flip['input_after_sha256']:
-            raise Refusal('model checker and placed invocation mutated different inputs')
-        graph = torch.export.load(self.source.graph_path).module()
-        x = torch.frombuffer(changed, dtype=torch.bfloat16).reshape(self.source.fixtures[self.fixture].inputs[0].shape)
+        fixture = self.source.fixtures[self.fixture]
+        program, inputs = load_saved_program(replace(self.source, fixtures=(fixture,)))
+        graph = program.module()
         hw = hardware()
         selections = _read(context['out'] / 'target-rules.json')['units']
         units = select_units(hw, graph, self.source.metadata['fx_policy'], selections)
-        output = replay(hw, graph, units).run(x)
-        independent = output.contiguous().view(torch.uint8).numpy().tobytes()
-        if independent == self.expected:
-            raise Refusal('placed input mutation did not change the hardware reference')
         runner_sha = verify_runner(self.runner)
         grade = runpy.run_path(str(data_root() / 'tools/check_penguin_image.py'))['check']
         root = context['out'] / 'placed'
         root.mkdir()
         checks = {}
 
-        def check(label, arguments, expected, *, strict=False, mismatch=None):
-            summary = grade(image, arguments, _panels(expected), root / label, runner=self.runner, runner_sha256=runner_sha,
-                            interlocked=not strict, design=self.design, signature=self.signature)
+        def check(label, i, call, expected, *, mismatch=None):
+            image, kind, args, _, _ = call
+            directory = root / label / str(i)
+            summary = grade(image, args, expected, directory, runner=self.runner, runner_sha256=runner_sha,
+                            interlocked=label != 'strict', design=self.design, signature=kind)
             if (not summary['completed'] or summary['model']['numerics'] != 'rtl'
                     or summary['model']['hardware'] != 'atlas' or summary['model']['cycles'] <= 0
                     or summary['passed'] != (mismatch is None) or summary['memory_exact'] != summary['passed']
-                    or mismatch and summary['actual_memory_sha256'] != checks[mismatch]['expected_memory_sha256']):
+                    or mismatch and summary['actual_memory_sha256'] != mismatch['expected_memory_sha256']):
                 raise Refusal(f'placed {label} failed frame verification')
-            path = root / label / 'verification.json'
+            path = directory / 'verification.json'
             hashes[str(path)] = digest(path)
-            checks[label] = summary
+            checks.setdefault(label, []).append(hashes[str(path)])
+            return summary
 
-        expected_dma = Counter((op, port['address'], port['bytes'])
-                               for op, role in [('load', 'inputs'), ('store', 'outputs')]
-                               for port in image.abi[role])
+        def raw(t):
+            return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
         runs = {}
-        for label, arguments, expected in [('positive', self.arguments, self.expected), ('negative', mutated, independent)]:
-            timing = []
-            actual = self.invoke(arguments, timing.append)
-            run, = timing
+        original = []
+        arguments = list(self.arguments)
+        for label in ('positive', 'negative'):
+            if label == 'negative':
+                index = flip['input_index']
+                inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
+                changed = tuple(map(raw, inputs))
+                if sha256(changed[index]).hexdigest() != flip['input_after_sha256']:
+                    raise Refusal('model checker and placed invocation mutated different inputs')
+                for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
+                    arguments[port] = panel
+            engine = replay(hw, graph, units)
+            engine.garbage_collect_values = not self.host_ops
+            expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
+            if (expected == self.expected) != (label == 'positive'):
+                raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
+            trace, hosts = [], []
+            actual = self.invoke(arguments, (trace, hosts))
+            sites = {op['site'] for op in self.host_ops}
+            if sites:
+                boundaries = [raw(engine.env[n]) for n in graph.graph.nodes
+                              if n.name not in sites and any(user.name in sites for user in n.users)]
+                exits = [raw(engine.env[n]) for n in graph.graph.nodes
+                         if n.name in sites and any(user.name not in sites for user in n.users)]
+                if ([v for args, _ in hosts for v in args] != boundaries
+                        or [v for _, results in hosts for v in results] != exits):
+                    raise Refusal('linked host boundaries differ from independent replay')
             case = record[label]
-            output, = case['outputs']
-            if (actual != _panels(expected) or sha256(expected).hexdigest() != output['sha256']
-                    or run['image_sha256'] != image_sha or run['executable_sha256'] != runner_sha
-                    or case['launch_count'] != 1 or case['host_counters']['image_loads'] != 1):
+            runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
+            if (actual != _panels(expected, fixture.outputs, self.outputs)
+                    or [sha256(x).hexdigest() for x in expected] != [o['sha256'] for o in case['outputs']]
+                    or [r['image_sha256'] for r in runtime['launches']] != programs
+                    or case['launch_count'] != len(images) or case['host_counters']['image_loads'] != loads):
                 raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
-            if Counter((d['op'], d['addr'], d['bytes']) for d in run['dma']) != expected_dma:
-                raise Refusal('placed DMA traffic differs from the bound ports')
-            runs[label] = dict(result=case['result'], cycles=run['cycles'], launches=case['launch_count'],
-                               image_loads=case['host_counters']['image_loads'], dma=run['dma'])
+            timings = []
+            for i, (image, call) in enumerate(zip(images, trace, strict=True)):
+                bound, _, _, results, run = call
+                if (bound.compile_sha256 != image.compile_sha256 or run['image_sha256'] != programs[i]
+                        or run['executable_sha256'] != runner_sha or run['cycles'] != runtime['launches'][i]['cycles']):
+                    raise Refusal(f'placed {label} launch differs from the deployed image')
+                expected_dma = Counter((op, port['address'], port['bytes'])
+                                       for op, role in [('load', 'inputs'), ('store', 'outputs')]
+                                       for port in image.abi[role])
+                if Counter((d['op'], d['addr'], d['bytes']) for d in run['dma']) != expected_dma:
+                    raise Refusal('placed DMA traffic differs from the bound ports')
+                timings.append(run)
+                frame = check(label, i, call, results)
+                if label == 'positive':
+                    original.append(results)
+                    check('strict', i, call, results)
+                    wrong = (bytes([results[0][0] ^ 1]) + results[0][1:], *results[1:])
+                    check('corrupt', i, call, wrong, mismatch=frame)
+                elif results != original[i]:
+                    check('mismatch', i, call, original[i], mismatch=frame)
+            runs[label] = dict(result=case['result'], cycles=sum(t['cycles'] for t in timings),
+                               launches=case['launch_count'], image_loads=case['host_counters']['image_loads'],
+                               dma=[event for t in timings for event in t['dma']])
             path = root / f'{label}.json'
-            _write(path, run)
+            _write(path, timings)
             hashes[str(path)] = digest(path)
-            check(label, arguments, expected)
-        check('strict', self.arguments, self.expected, strict=True)
-        check('mismatch', mutated, self.expected, mismatch='negative')
-        check('corrupt', self.arguments, bytes([self.expected[0] ^ 1]) + self.expected[1:], mismatch='positive')
         gate.verify()
-        record['placed'] = dict(fixture=self.fixture, compile_sha256=image.compile_sha256,
-                                sites_on_atlas=self.sites, host_ops=[], launch_ceiling=1, runs=runs,
-                                units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
-                                image_sha256=image_sha, runner_sha256=runner_sha, connected_image=image.record['connected_image'],
-                                checks={name: hashes[str(root / name / 'verification.json')] for name in checks})
+        placed = dict(fixture=self.fixture, compile_sha256=self.identity, groups=self.groups,
+                      sites_on_atlas=self.sites, host_ops=self.host_ops, launch_ceiling=len(images), runs=runs,
+                      units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
+                      runner_sha256=runner_sha, checks=checks)
+        record['placed'] = placed
         _write(gate.receipt, record)
         hashes[str(gate.receipt)] = digest(gate.receipt)
         return replace(gate, hashes=hashes)
