@@ -199,7 +199,7 @@ def test_fp32_silu_preserves_the_exported_dtype():
 @pytest.mark.parametrize("op,shape,dtype", [
     (torch.nn.SiLU(), (32, 32), torch.float32),
     (torch.nn.GELU(), (1, 24, 64), torch.bfloat16),
-    (torch.nn.Softmax(-1), (32, 63), torch.bfloat16),
+    (torch.nn.Softmax(-1), (32, 1), torch.bfloat16),
 ])
 def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
     from atlas_mlir_native.export_capture import CaptureRefusal, _ExportQuantizer
@@ -379,40 +379,31 @@ def test_capture_checks_converted_rows(tmp_path, monkeypatch, fault):
                 extra_rules=[residual_rule(design, lambda node: True)])
 
 
-def _expanded(design, name, x):
-    from m2m.ir.text import module_to_text, parse_module
-    from atlas_mlir_native.row_capture import _row_panels
-    from merlin.verification import reference
-    from xdsl.dialects import func
-    from xdsl.dialects.builtin import ModuleOp, TensorType, f32
-    from xdsl.ir import Block, Region
+def _spelled(design, x):
+    """Run a spelled softmax over the padded panels of FP32 rows."""
+    from atlas_mlir_native.export_capture import _HostPanels
+    from atlas_mlir_native.row_capture import Spell, register_rows
 
-    typ = TensorType(f32, x.shape)
-    block = Block(arg_types=[typ])
-    ops, result = _row_panels(design, name, block.args[0])
-    block.add_ops([*ops, func.ReturnOp(result)])
-    module = ModuleOp([func.FuncOp("forward", ([typ], [typ]), Region(block))])
-    module.verify()
-    saved = parse_module(module_to_text(module))
-    saved.verify()
-    actual, = reference.evaluate(saved, [x.numpy()])
-    return actual
+    digest = register_rows(design, rows)
+    return _HostPanels(Spell("softmax", digest, x.shape[-1]), tuple(x.shape), True, True, cast=True)(x)
 
 
-def test_expanded_softmax_reduces_across_panels_within_each_head():
+@pytest.mark.parametrize("width", [2, 24, 32, 50, 96, 1056])
+def test_spelled_softmax_reduces_only_its_logical_row(width):
     from atlas_mlir.exactness.goldens import _row
 
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
-    x = torch.randn((1, 2, 32, 96), generator=torch.Generator().manual_seed(7))
-    x[:, 0, :, :32] += 4
-    x[:, 1, :, -32:] += 6
-    actual = _expanded(design, "softmax", x)
+    x = torch.randn((1, 2, 24, width), generator=torch.Generator().manual_seed(7))
+    x[:, 0, :, 0] += 4
+    x[:, 1, :, -1] += 6
+    x[0, 0, 1] = -100  # below the zero padding
+    actual = _spelled(design, x)
     expected = _row(torch.ops.aten.softmax.int, (x, -1), {})
-    assert actual.tobytes() == expected.numpy().tobytes()
+    assert actual.numpy().tobytes() == expected.numpy().tobytes()
     x[0, 0, 0, -1] = 100
-    changed = _expanded(design, "softmax", x)
+    changed = _spelled(design, x)
     assert changed[0, 0, 0, 0] != actual[0, 0, 0, 0]
-    assert changed[0, 1].tobytes() == actual[0, 1].tobytes()
+    assert torch.equal(changed[0, 1], actual[0, 1])
 
 
 @pytest.mark.parametrize("model", [torch.nn.SiLU(), torch.nn.Sigmoid(), torch.nn.GELU()])

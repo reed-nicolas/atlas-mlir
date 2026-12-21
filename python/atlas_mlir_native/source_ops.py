@@ -167,7 +167,7 @@ class RowOp(IRDLOperation):
 
 @irdl_op_definition
 class SpanOp(IRDLOperation):
-    """One output tile of a normalization spelled over the BF16 tiles of a logical row."""
+    """One output tile of a row reduction spelled over the BF16 tiles of a logical row."""
     name = "atlas.row_span"
     tiles = var_operand_def(TensorType)
     result = result_def(TensorType)
@@ -175,15 +175,16 @@ class SpanOp(IRDLOperation):
     design_sha256 = attr_def(StringAttr)
     width = attr_def(IntegerAttr)
     index = attr_def(IntegerAttr)
-    epsilon = attr_def(FloatAttr)
+    epsilon = opt_attr_def(FloatAttr)
     traits = traits_def(Pure())
 
     def verify_(self):
         tile = TensorType(bf16, (32, 32))
-        if (self.program.data not in ("rms_norm", "layer_norm") or self.result.type != tile
+        if (self.program.data not in ("rms_norm", "layer_norm", "softmax") or self.result.type != tile
+                or (self.epsilon is None) != (self.program.data == "softmax")
                 or any(v.type != tile for v in self.tiles)
                 or not 0 <= self.index.value.data < -(-self.width.value.data // 32)):
-            raise VerifyException("spelled row needs BF16 tiles of a normalized row")
+            raise VerifyException("spelled row needs BF16 tiles of one reduced row")
 
 
 Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, RowOp, SpanOp], [])

@@ -241,15 +241,17 @@ class PlacedStages:
         restores = {k for k, call in calls.items() if call['target'] == 'aten.mul.Tensor'
                     and call['operands'][0] in tiles}
         fixed = {k for k, call in calls.items() if call['target'] == 'atlas_contract.pack_fp8.default'}
-        rows = {k for k, call in calls.items() if call['target'] == 'atlas_contract.softmax.default'}
-        for mapping, sites in (('pack_fp8', fixed), ('scale', restores), ('peak', rows), ('exp', rows),
+        rows = {k for k, call in calls.items() if call['target'] in (
+            'atlas_contract.softmax.default', 'atlas_contract.row_span.default')}
+        overloads = {row['site']: row['overload'] for row in source['reports']}
+        peaks = {k for k in rows if 'softmax' in overloads[calls[k]['site']]}
+        for mapping, sites in (('pack_fp8', fixed), ('scale', restores), ('peak', peaks), ('exp', peaks),
                                ('sum', rows), ('reciprocal', rows), ('scale', rows)):
             if not sites <= covered.get(mapping, set()):
                 raise Refusal(f'missing placed {mapping} computation')
-        # A row expands into both device stages and host casts, concatenations and slices.
         layout = {k for k, call in calls.items() if call['target'] in (
             *_LAYOUT, 'aten._to_copy.default', 'aten.expand.default', 'aten.view.dtype',
-            'aten.add.Tensor', 'aten.mul.Tensor', 'atlas_contract.softmax.default')} - restores
+            'aten.add.Tensor', 'aten.mul.Tensor')} - restores
         for row in source['reports']:
             if row['overload'] == 'atlas.quantize_act.default':
                 layout.update(k for k in source['lineage'][row['site']] if k not in calls)

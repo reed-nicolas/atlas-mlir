@@ -98,7 +98,11 @@ def _place(source, out, expected, *, selected=None, fixture=0):
     def replay(changed):
         value = (torch.frombuffer(bytearray(changed), dtype=torch.bfloat16).reshape(32, 32), *ports[1:])
         result = goldens.replay(hw, graph, units).run(assemble(value, tuple(x.shape)))
-        return tuple(_bytes(p) for p in (output_ports(result, authored) if record["panels"]["output"] else (result,)))
+        if not record["panels"]["output"]:
+            return (_bytes(result),)
+        # Padded output lanes are layout, and can depend on the input.
+        padding = torch.utils._pytree.tree_leaves(torch.export.load(out / "deployed.pt2").module()(*value))
+        return tuple(_bytes(p) for p in output_ports(result, padding))
 
     runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]).resolve()
     image, _, _, grade = check_pair(out, interface, compiled, design, runner, arguments, golden, replay, 0, live=live[0])
@@ -140,17 +144,36 @@ def test_terminal_activation_on_one_padded_panel(tmp_path):
     (torch.nn.RMSNorm(50, elementwise_affine=False), (1, 5, 40), False),
     (torch.nn.LayerNorm(40, elementwise_affine=False), (1, 5, 40), True),
     (torch.nn.RMSNorm(20, elementwise_affine=False), (1, 5, 20), True),
+    (torch.nn.Softmax(-1), (1, 5, 40), False),
 ])
-def test_norm_over_a_partial_or_wide_row(tmp_path, row, shape, before):
+def test_row_reduction_over_a_partial_or_wide_row(tmp_path, row, shape, before):
     source = _export(tmp_path / "source", shape=shape, row=row, before=before)
     out = tmp_path / "placed"
     golden, counts = _place(source, out, {"1" if before else "0": "mxu1"})
     assert not json.loads((out / "source.json").read_text())["host_operations"]
     design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
-    program = "rms_norm" if isinstance(row, torch.nn.RMSNorm) else "layer_norm"
-    stages = spelled(program, row.normalized_shape[0], design.sha256)["stages"]
+    program = {torch.nn.RMSNorm: "rms_norm", torch.nn.LayerNorm: "layer_norm"}.get(type(row), "softmax")
+    stages = spelled(program, 50 if program == "softmax" else row.normalized_shape[0], design.sha256)["stages"]
     # Five rows are one row group, so each spelled stage runs once.
     assert len(golden) == 2 and counts["VREDSUM_ROW_BF16"] == sum(s[1] == "VREDSUM_ROW_BF16" for s in stages)
+
+
+class _WideSoftmax(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+
+    def forward(self, x):
+        return torch.softmax(self.linear(x).to(torch.float32), -1).to(torch.bfloat16)
+
+
+def test_fp32_softmax_casts_around_its_bf16_rows(tmp_path):
+    source = _export(tmp_path / "source", module=_WideSoftmax, shapes=[(1, 5, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert {op["target"] for op in record["host_operations"]} == {
+        "aten.to.dtype", "aten._assert_tensor_metadata.default"}
 
 
 class _HostSigmoid(torch.nn.Module):
@@ -230,6 +253,13 @@ def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
     assert [op["site"] for op in record["host_operations"]] == ["mul"]
+
+
+def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
+    norms = torch.nn.Sequential(torch.nn.LayerNorm(20, elementwise_affine=False),
+                                torch.nn.RMSNorm(20, elementwise_affine=False))
+    out = tmp_path / "placed"
+    _place(_export(tmp_path / "source", shape=(1, 5, 20), row=norms, before=True), out, {"1": "mxu1"})
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):
