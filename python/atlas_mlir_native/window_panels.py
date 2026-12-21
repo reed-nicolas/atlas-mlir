@@ -153,6 +153,12 @@ def check_boundaries(engine, hosts, raw):
             if activation.target == torch.ops.aten.relu.default:
                 activation = activation.args[0]
             expected.append((inputs + list(operands.values()), panels(engine.env[activation])))
+        elif (node.target == torch.ops.aten.relu.default
+              and node.args[0].target not in (torch.ops.atlas.qconv2d.default, torch.ops.atlas.qlinear.default)
+              and not (len(node.users) == 1 and next(iter(node.users)).target == torch.ops.atlas.quantize_act.default)):
+            expected.append((inputs + list(operands.values()), panels(engine.env[node.args[0]])))
+            inputs = panels(engine.env[node])
+            operands.clear()
         elif node.op == "output":
             values = [raw(t) for t in torch.utils._pytree.tree_leaves(engine.env[node])]
             expected.append((inputs + list(operands.values()), values))
