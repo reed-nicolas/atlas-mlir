@@ -201,13 +201,17 @@ def test_fp32_silu_preserves_the_exported_dtype():
     (torch.nn.GELU(), (1, 24, 64), torch.bfloat16),
     (torch.nn.Softmax(-1), (32, 64), torch.bfloat16),
 ])
-def test_deployment_refuses_rows_without_complete_panels(op, shape, dtype):
+def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
     from atlas_mlir_native.export_capture import CaptureRefusal, _ExportQuantizer
 
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
     program = torch.export.export(op, (torch.ones(shape, dtype=dtype),))
-    with pytest.raises(CaptureRefusal, match="requires complete BF16 tiles"):
-        rewrite(program, quantizer(design, rows, quantizer_type=_ExportQuantizer))
+    q = quantizer(design, rows, quantizer_type=_ExportQuantizer)
+    if isinstance(op, torch.nn.GELU):  # a pointwise activation takes padded panels
+        rewrite(program, q)
+        return
+    with pytest.raises(CaptureRefusal, match="requires BF16 of rank two or more"):
+        rewrite(program, q)
 
 
 def test_only_selected_equal_shape_adds_can_truncate(tmp_path):

@@ -59,6 +59,9 @@ def _join(buffers, tensors, ports):
     return (matrix[:rows, :width].tobytes(),)
 
 
+_LAYOUT = ('aten.cat.default', 'aten.pad.default', 'aten.reshape.default', 'aten.slice.Tensor')
+
+
 def _read(path):
     return json.loads(path.read_bytes())
 
@@ -109,7 +112,8 @@ class PlacedStages:
         for region in regions.values():
             self.hashes[str(compiled / region['rv64_object'])] = region['rv64_sha256']
             self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
-        self.host_sites = {site for region in regions.values() for site in region['sites']}
+        self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
+        self.host_sites = set().union(*self.regions.values())
         self.images = {}
         for group in self.groups:
             symbol = group['symbol']
@@ -154,7 +158,7 @@ class PlacedStages:
 
             def run(args, trace):
                 results = invoke(args)
-                trace[1].append((args, results))
+                trace[1].append((symbol, args, results))
                 return results
             return run
 
@@ -204,6 +208,7 @@ class PlacedStages:
         source = _read(out / 'capture/source.json')
         seal = out / 'capture/goldens/seal.json'
         self.hashes[str(seal)] = source['golden_seal_sha256']
+        self.hashes[str(out / 'capture/deployed.pt2')] = source['deployed_sha256']
         self.hashes[str(seal.with_name('goldens.safetensors'))] = _read(seal)['goldens_sha256']
         check_hashes(self.hashes)
         if (source['fixture'] != self.fixture or source['source_files'] != self.source.inventory
@@ -212,8 +217,14 @@ class PlacedStages:
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
         self.host_ops = source['host_operations']
         expected_host = {name for op in self.host_ops for name in source['lineage'][op['site']]}
-        expected_host.update(self.window_sites or ())
-        if self.host_sites != expected_host:
+        actual_host = self.host_sites
+        if self.window_sites is not None:
+            expected_host.update(self.window_sites)
+        else:
+            # The host may also run the panel layout of an authored site.
+            actual_host = actual_host - {name for name, call in source['occurrences'].items()
+                                         if call['target'] in _LAYOUT}
+        if actual_host != expected_host:
             raise Refusal('outlined host operations differ from capture')
         accounted = sites + [op['site'] for op in self.host_ops]
         if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
@@ -324,25 +335,34 @@ class PlacedStages:
                 for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
                     arguments[port] = panel
             engine = replay(hw, graph, units)
-            engine.garbage_collect_values = not self.host_ops
+            engine.garbage_collect_values = self.window_sites is None
             expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
             if (expected == self.expected) != (label == 'positive'):
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
-            sites = {op['site'] for op in self.host_ops}
             if self.window_sites is not None:
                 from atlas_mlir_native.window_panels import check_boundaries
-                if not check_boundaries(engine, hosts, raw):
+                if not check_boundaries(engine, [(args, results) for _, args, results in hosts], raw):
                     raise Refusal('linked window boundaries differ from independent replay')
-            elif sites:
-                boundaries = [raw(engine.env[n]) for n in graph.graph.nodes
-                              if n.name not in sites and any(user.name in sites for user in n.users)]
-                exits = [raw(engine.env[n]) for n in graph.graph.nodes
-                         if n.name in sites and any(user.name not in sites for user in n.users)]
-                if ([v for args, _ in hosts for v in args] != boundaries
-                        or [v for _, results in hosts for v in results] != exits):
-                    raise Refusal('linked host boundaries differ from independent replay')
+            elif hosts:
+                # A region reads the values it first uses and returns those used outside it, as
+                # captured. The captured program must itself reproduce the independent replay.
+                program = torch.export.load(context['out'] / 'capture/deployed.pt2')
+                live = [n.meta['val'] for n in program.graph.nodes if n.name in program.graph_signature.user_inputs]
+                engine = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+                captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
+                                        for i, v in zip(self.live, live, strict=True)))
+                for symbol, args, results in hosts:
+                    names = self.regions[symbol]
+                    inside = [n for n in engine.module.graph.nodes if n.name in names]
+                    reads = dict.fromkeys(a for n in inside for a in n.all_input_nodes if a.name not in names)
+                    if ([raw(engine.env[n]) for n in reads] != list(args) or list(results) != [
+                            raw(engine.env[n]) for n in inside if any(u.name not in names for u in n.users)]):
+                        raise Refusal('linked host boundaries differ from the captured program')
+                if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
+                         self.outputs) != expected:
+                    raise Refusal('captured program differs from independent replay')
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
             if (_join(actual, fixture.outputs, self.outputs) != expected

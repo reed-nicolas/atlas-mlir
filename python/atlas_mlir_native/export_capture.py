@@ -126,6 +126,48 @@ def _join(parts, dim):
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim)
 
 
+def _split(x):
+    """The traced form of panels, for a value computed inside the program."""
+    if x.ndim != 2:
+        x = x.reshape(-1, x.shape[-1])
+    height, depth = x.shape
+    if height % 32 or depth % 32:
+        x = torch.nn.functional.pad(x, (0, -depth % 32, 0, -height % 32))
+    height, depth = x.shape
+    return tuple(row if depth == 32 else torch.ops.aten.slice.Tensor(row, 1, k, k + 32)
+                 for row in (x if height == 32 else x[m:m + 32] for m in range(0, height, 32))
+                 for k in range(0, depth, 32))
+
+
+def _crop(parts, shape):
+    """The traced form of assemble."""
+    *leading, width = shape
+    height, count = math.prod(leading), -(-width // 32)
+    result = _join([_join(parts[i:i + count], 1) for i in range(0, len(parts), count)], 0)
+    if result.shape[0] != height:
+        result = torch.ops.aten.slice.Tensor(result, 0, 0, height)
+    if result.shape[1] != width:
+        result = torch.ops.aten.slice.Tensor(result, 1, 0, width)
+    return result if len(leading) == 1 else result.reshape(*leading, width)
+
+
+class _HostPanels(torch.nn.Module):
+    """Run a pointwise row program on the padded panels of a logical host value.
+
+    Padded lanes are layout, and sigmoid makes them nonzero. They never reach a
+    logical lane. A crop drops them, and a contraction meets padded columns with
+    zero weight columns and crops its padded rows.
+    """
+
+    def __init__(self, rows, shape, split, join):
+        super().__init__()
+        self.rows, self.shape, self.split, self.join = rows, shape, split, join
+
+    def forward(self, x, **kwargs):
+        y = self.rows(_split(x) if self.split else x, **kwargs)
+        return _crop(y, self.shape) if self.join else y
+
+
 class FrozenLinear(torch.nn.Module):
     def __init__(self, identity, weight, shifts, panel_bias=None, shape=None):
         super().__init__()
@@ -143,23 +185,11 @@ class FrozenLinear(torch.nn.Module):
 
     def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt):
         rows = []
-        if isinstance(codes, tuple):  # row-major live panels
-            count = self.depth // 32
-            grid = [codes[i:i + count] for i in range(0, len(codes), count)]
-        else:
-            if codes.ndim != 2:
-                codes = codes.reshape(-1, codes.shape[-1])
-            height, depth = codes.shape
-            if height % 32 or depth % 32:
-                codes = torch.nn.functional.pad(codes, (0, -depth % 32, 0, -height % 32))
-            height = codes.shape[0]
-            grid = [codes if height == 32 else codes[m:m + 32] for m in range(0, height, 32)]
-        for row in grid:
-            if isinstance(row, tuple):
-                panels = dict(zip(range(0, self.depth, 32), row, strict=True))
-            else:
-                panels = {k: row if self.depth == 32 else torch.ops.aten.slice.Tensor(row, 1, k, k + 32)
-                          for k in range(0, self.depth, 32)}
+        count = self.depth // 32
+        if not isinstance(codes, tuple):
+            codes = _split(codes)
+        for row in (codes[i:i + count] for i in range(0, len(codes), count)):
+            panels = dict(zip(range(0, self.depth, 32), row, strict=True))
             columns = []
             for j, shift in enumerate(self.shifts):
                 partial = None
@@ -176,16 +206,10 @@ class FrozenLinear(torch.nn.Module):
             rows.append(columns)
         if self.output_panels:
             return tuple(panel for columns in rows for panel in columns)
-        result = _join([_join(columns, 1) for columns in rows], 0)
-        if self.shape is not None:
-            *leading, _ = self.shape
-            height = math.prod(leading)
-            if result.shape[0] != height:
-                result = torch.ops.aten.slice.Tensor(result, 0, 0, height)
-            if result.shape[1] != self.channels:
-                result = torch.ops.aten.slice.Tensor(result, 1, 0, self.channels)
-            if len(leading) != 1:
-                result = result.reshape(*leading, self.channels)
+        if self.shape is None:
+            result = _join([_join(columns, 1) for columns in rows], 0)
+        else:
+            result = _crop([panel for columns in rows for panel in columns], (*self.shape[:-1], self.channels))
         return result if bias is None else vector_capture.bias_bf16(result, bias)
 
 
@@ -249,16 +273,17 @@ class CaptureRefusal(ValueError):
     """An authored rule declined the export before binding any parameters."""
 
 
+def _rule(node):
+    return node.meta.get("m2m_authored_annotation", {}).get("rule")
+
+
 def _panel_paths(model):
     """Find whole input and output grids carried through private chains of pointwise calls."""
     from .row_capture import ACTIVATIONS
 
-    def rule(node):
-        return node.meta.get("m2m_authored_annotation", {}).get("rule")
-
     def path(node):
         chain = []
-        while rule(node) in ACTIVATIONS.values() and len(node.users) == 1:
+        while _rule(node) in ACTIVATIONS.values() and len(node.users) == 1:
             chain.append(node)
             node, = node.users
         return node, chain
@@ -268,12 +293,12 @@ def _panel_paths(model):
     if len(inputs) == 1:
         arg, = inputs
         paths = [path(n) for n in arg.users if n.target != "_guards_fn"]
-        if paths and all(rule(end) == "atlas.pack_fp8" for end, _ in paths):
+        if paths and all(_rule(end) == "atlas.pack_fp8" for end, _ in paths):
             tiled.add(arg)
             for _, chain in paths:
                 tiled.update(chain)
     for node in model.graph.nodes:
-        if rule(node) == "atlas.qlinear" and len(node.users) == 1:
+        if _rule(node) == "atlas.qlinear" and len(node.users) == 1:
             end, chain = path(next(iter(node.users)))
             if end.op == "output" and len(end.args[0]) == 1:
                 tiled.add(node)
@@ -286,16 +311,43 @@ class _ExportQuantizer(RowQuantizer):
         from .row_capture import ACTIVATIONS
 
         super().validate(model)
-        tiled = _panel_paths(model)
         for node in model.graph.nodes:
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
             if report and (node.target in ACTIVATIONS or report["rule"] in ("layer_norm", "rms_norm", "softmax")):
+                # Pointwise activations take any panels. A row reduction needs its whole row in one tile.
                 x = node.args[0].meta["val"]
-                if x.dtype != BF16 or x.ndim < 2 or (tuple(x.shape) != (32, 32) and node not in tiled):
-                    raise CaptureRefusal(f"{node.name} ({report['rule']}): requires complete BF16 tiles "
-                                         "or a panelled pointwise input or output")
+                if x.dtype != BF16 or x.ndim < 2 or (tuple(x.shape) != (32, 32) and node.target not in ACTIVATIONS):
+                    raise CaptureRefusal(f"{node.name} ({report['rule']}): requires BF16 of rank two or more "
+                                         "and a complete tile for a row reduction")
+
+
+def _host_panels(model, tiled):
+    """Place each other pointwise activation on the padded panels of its logical host value.
+
+    A chain keeps its panels into the next activation or a PACK, and otherwise
+    crops them back. Return the source sites that split a logical input and
+    the source sites that keep their panels.
+    """
+    from .row_capture import ACTIVATIONS
+
+    kept, split = {}, set()
+    for node in model.graph.nodes:
+        if node.op != "call_module" or _rule(node) not in ACTIVATIONS.values() or node in tiled:
+            continue
+        shape = tuple(node.args[0].meta["val"].shape)
+        if shape == (32, 32):
+            continue
+        site = node.meta["m2m_authored_annotation"]["site"]
+        user = next(iter(node.users)) if len(node.users) == 1 else None
+        keep = user is not None and _rule(user) in (*ACTIVATIONS.values(), "atlas.pack_fp8")
+        if node.args[0] not in kept:
+            split.add(site)
+        if keep:
+            kept[node] = site
+        setattr(model, node.target, _HostPanels(model.get_submodule(node.target), shape, site in split, not keep))
+    return split, set(kept.values())
 
 
 def quantizer(design, source, bundle, bindings, selected=None):
@@ -428,7 +480,7 @@ def _host_operations(source, reports):
             if n.op == "call_function" and n.target is not operator.getitem and str(n.target) not in authored]
 
 
-def lineage(source, deployed, reports, bindings, design, *, ports=False, panelled=()):
+def lineage(source, deployed, reports, bindings, design, *, ports=False, panelled=(), split=(), kept=()):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
     from .row_capture import ACTIVATIONS, claim_row
 
@@ -463,6 +515,34 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         parent, *window = claim(node, torch.ops.aten.slice.Tensor)
         _require(window == [dim, start, start + 32], "changed activation slice")
         return parent
+
+    def uncrop(node, shape):
+        *leading, width = shape
+        rows = math.prod(leading)
+        if len(leading) != 1:
+            node, layout = claim(node, torch.ops.aten.reshape.default)
+            _require(layout == list(shape), "changed activation layout")
+        for dim, size in ((1, width), (0, rows)):
+            if size % 32:
+                node, *window = claim(node, torch.ops.aten.slice.Tensor)
+                _require(window == [dim, 0, size], "changed activation crop")
+        return tuple(tile for row in parts(node, -(-rows // 32), 0) for tile in parts(row, -(-width // 32), 1))
+
+    def unsplit(tiles, shape):
+        *leading, width = shape
+        rows, count = math.prod(leading), -(-width // 32)
+        _require(len(tiles) == -(-rows // 32) * count, "changed activation panels")
+        sources = {unslice(unslice(tile, width, 1, 32 * (n % count)), rows, 0, 32 * (n // count))
+                   for n, tile in enumerate(tiles)}
+        _require(len(sources) == 1, "changed activation panel producer")
+        node, = sources
+        if rows % 32 or width % 32:
+            node, padding = claim(node, torch.ops.aten.pad.default)
+            _require(padding == [0, -width % 32, 0, -rows % 32], "changed activation padding")
+        if len(leading) != 1:
+            node, layout = claim(node, torch.ops.aten.reshape.default)
+            _require(layout == [-1, width], "changed activation layout")
+        return node
 
     def contraction(node, binding):
         identity = _tile_identity(design, binding["unit"])
@@ -502,7 +582,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         origin = producer.args[0]
         while origin.target in ACTIVATIONS:
             origin = origin.args[0]
-        panel_input = ports and origin.name in inputs
+        panel_input = ports and origin.name in inputs or producer.args[0].name in kept
         packs = {}
         height, width = -(-rows // 32), len(shifts)
         if terminal:
@@ -595,7 +675,11 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         elif site.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default):
             pending.append(contraction(node, bindings[site.name]))
         elif site.name not in hosts:
-            pending.append(claim_row(site, node, design.sha256, claim))
+            shape = tuple(site.args[0].meta["val"].shape)
+            if site.target in ACTIVATIONS and shape != (32, 32) and not isinstance(node, tuple):
+                node = uncrop(node, shape)  # a host consumer reads the logical value
+            x, value = claim_row(site, node, design.sha256, claim)
+            pending.append((x, unsplit(value, shape) if site.name in split else value))
         else:
             # A host operation stays as exported, with the same literals. Each tensor operand is followed.
             args = claim(node, site.target, site.kwargs)
@@ -804,10 +888,12 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     output.mkdir(parents=True, exist_ok=False)
     saved = output / "deployed.pt2"
     tiled = _panel_paths(model)
+    split, kept = _host_panels(model, tiled)
     inputs, layout = _input_panels(model, inputs, tiled)
     panelled = _save(model, inputs, saved, tiled)
     deployed = torch.export.load(saved)
-    origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled)
+    origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
+                      split=split, kept=kept)
     lowered = origins
     if panels and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
         from .window_panels import panelize

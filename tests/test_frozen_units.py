@@ -22,12 +22,18 @@ from merlin.verification.numerical import load_program
 from test_mixed_matrix_image import ROOT, check_pair
 
 
-def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False):
+def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False, module=None,
+            shapes=None):
     activate()
     from exporter import quant_export
     from scripts.tile_flow.export_module import export_module
 
     def build():
+        if module:
+            layer = module()
+            with torch.no_grad():
+                layer.linear.weight[32:] *= 16
+            return layer.bfloat16()
         if shape:
             layer = torch.nn.Linear(shape[-1], 50)
             with torch.no_grad():
@@ -43,8 +49,8 @@ def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, b
         return torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.ReLU(),
                                    torch.nn.Linear(32, 32), torch.nn.ReLU()).bfloat16()
 
-    cases = [(torch.randn(shape or (32, width), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),)
-             for seed in (41, 42)]
+    cases = [tuple(torch.randn(s, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed + 10 * i))
+                   for i, s in enumerate(shapes or [shape or (32, width)])) for seed in (41, 42)]
     # Use the exporter's actual permission arguments, which export_module does not expose.
     export = partial(quant_export.export, allowed_mxu=allowed, site_allowed_mxu=sites)
     with torch.random.fork_rng(devices=[]), patch.object(quant_export, "export", export):
@@ -119,6 +125,46 @@ def test_activation_on_padded_panels(tmp_path, before):
     source = _export(tmp_path / "source", shape=(1, 5, 40), row=torch.nn.SiLU(), before=before)
     golden, counts = _place(source, tmp_path / "placed", {"1" if before else "0": "mxu1"})
     assert len(golden) == counts["VEXP"] == counts["VRECIP_BF16"] == 2
+
+
+class _HostSigmoid(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+
+    def forward(self, x):
+        y = self.linear(x)
+        return y * torch.sigmoid(1.702 * y)
+
+
+class _CatSigmoid(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, t, c):
+        return self.linear(torch.sigmoid(torch.cat([t, c], -1)))
+
+
+@pytest.mark.parametrize("module,shapes,host", [
+    (_HostSigmoid, [(1, 5, 32)], ["mul", "mul_1"]),
+    (_CatSigmoid, [(5, 24), (5, 16)], ["cat"]),
+])
+def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, shapes, host):
+    source = _export(tmp_path / "source", module=module, shapes=shapes)
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert [op["site"] for op in record["host_operations"]] == host
+    program = torch.export.load(out / "deployed.pt2").module()
+    inputs = [torch.frombuffer(bytearray(t.read_bytes()), dtype=torch.bfloat16).reshape(t.shape)
+              for t in source.fixtures[0].inputs]
+    engine = torch.fx.Interpreter(program, garbage_collect_values=False)
+    engine.run(*(panels(inputs[0]) if record["panels"]["input"] else inputs))
+    rows = [engine.env[n] for n in program.graph.nodes if n.target is torch.ops.atlas_contract.unary.default]
+    # Sigmoid sends each zero-padded lane to 0.5. A crop or a zero weight column discards it.
+    matrix = assemble(rows, (32, 64))
+    assert len(rows) == 2 and torch.all(matrix[5:] == 0.5) and torch.all(matrix[:, 40:] == 0.5)
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):
