@@ -299,6 +299,14 @@ def test_products_share_their_overload_with_host_arithmetic(tmp_path):
         export_capture.lineage(source, deployed, reports, {}, design)
 
 
+def test_fx_multiplies_a_literal_in_fp32():
+    words = torch.arange(0x7f80).short().view(torch.bfloat16)
+    product = torch.ops.aten.mul.Tensor(words, 1.702)
+    assert torch.equal(product, (words.float() * 1.702).bfloat16())
+    # The scale lane would need the literal in BF16, so these products stay on the host.
+    assert not torch.equal(product, words * torch.tensor(1.702, dtype=torch.bfloat16))
+
+
 def test_only_selected_equal_shape_adds_can_truncate(tmp_path):
     class Add(torch.nn.Module):
         def forward(self, x, y):
