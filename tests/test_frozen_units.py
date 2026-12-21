@@ -337,3 +337,20 @@ def test_export_places_declared_rows(tmp_path, row, program):
     stages = design.software["row_programs"][program]["stages"]
     expected = Counter(["VFP8PACK", "VMATMUL_MXU1", "VMUL_BF16", *(s[1] for s in stages)])
     assert {op: counts[op] for op in expected} == expected
+
+
+def test_policy_may_cover_more_than_the_exported_part(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from atlas_mlir_native import export_capture
+
+    source = _export(tmp_path / "source")
+    bundle = export_capture.load_export(source.root)
+    data = dict(bundle.metadata)
+    other = {"kind": "linear", "status": "quantized", "weight": {"codes": "other.weight_codes"}}
+    data["quantized_sites"] = [*data["quantized_sites"], "other"]
+    data["policy"] = {**data["policy"], "sites": {**data["policy"]["sites"], "other": other}}
+    monkeypatch.setattr(export_capture, "load_export", lambda root: replace(bundle, metadata=data))
+    _place(source, tmp_path / "placed", {"0": "mxu1", "2": "mxu1"})
+    data["buffer_inventory"] = {**data["buffer_inventory"], "other.weight_codes": {}}
+    with pytest.raises(ValueError, match="missing or duplicated contraction policy site"):
+        _place(source, tmp_path / "unbound", {"0": "mxu1", "2": "mxu1"})

@@ -1169,13 +1169,21 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     _require(set(selected or {}) <= set(bundle.metadata["quantized_sites"]), "unknown unit selection site")
     bindings = {}
     model, reports = rewrite(original, quantizer(design, original, bundle, bindings, selected))
-    expected = Counter(bundle.metadata["quantized_sites"])
+    # An export of part of a model keeps the whole model's policy. Bind each weight and product its graph carries.
+    carried = {name.removeprefix(original._atlas_export_prefix) for name in bundle.metadata["buffer_inventory"]}
+    expected = Counter()
     for name in bundle.metadata["quantized_sites"]:
-        if bundle.metadata["policy"]["sites"][name]["kind"] == "attention":
-            _require(Counter(b.get("product") for b in bindings.values() if b["site"] == name)
-                     == Counter(("qk", "pv")), "incomplete attention product pair")
-            expected[name] += 1
-    _require(bindings and Counter(b["site"] for b in bindings.values()) == expected,
+        site = bundle.metadata["policy"]["sites"][name]
+        if site["kind"] == "attention":
+            products = Counter(b.get("product") for b in bindings.values() if b["site"] == name)
+            _require(not products or products == Counter(("qk", "pv")), "incomplete attention product pair")
+            expected[name] = products.total()
+        else:
+            expected[name] = int(site["weight"]["codes"] in carried)
+    calls = sum(n.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default,
+                             torch.ops.atlas.qk_matmul.default, torch.ops.atlas.pv_matmul.default)
+                for n in original.graph.nodes)
+    _require(len(bindings) == calls > 0 and Counter(b["site"] for b in bindings.values()) == expected,
              "missing or duplicated contraction policy site")
     units = {b["site"]: b["unit"] for b in bindings.values()}
     recipe = _recipe(design, units.values())
