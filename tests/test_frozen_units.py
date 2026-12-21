@@ -16,6 +16,7 @@ from atlas_mlir.torchao import activate
 from atlas_mlir_native.export_capture import assemble, capture, output_ports, panels
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.row_capture import spelled
+from examples.designs.atlas.spec import rows
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
@@ -256,10 +257,24 @@ def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
 
 
 def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
+    from atlas_mlir_native.row_capture import check_programs
+
     norms = torch.nn.Sequential(torch.nn.LayerNorm(20, elementwise_affine=False),
                                 torch.nn.RMSNorm(20, elementwise_affine=False))
     out = tmp_path / "placed"
     _place(_export(tmp_path / "source", shape=(1, 5, 20), row=norms, before=True), out, {"1": "mxu1"})
+    record = json.loads((out / "source.json").read_text())
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    assert [(r["program"], r["width"]) for r in record["row_programs"]] == [("layer_norm", 20), ("rms_norm", 20)]
+    check_programs(design, record)
+    with pytest.raises(ValueError, match="changed spelled row program"):
+        check_programs(design, {**record, "row_programs": []})
+    first, *stages = spelled("rms_norm", 20, design.sha256)["stages"]
+    changed = {**spelled("rms_norm", 20, design.sha256), "stages": [[*first[:-1], 0], *stages]}
+    span = rows.span
+    with patch.object(rows, "span", lambda program, width: changed if program == "rms_norm" else span(program, width)):
+        with pytest.raises(ValueError, match="changed spelled row program"):
+            check_programs(design, record)
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):

@@ -263,6 +263,8 @@ class PlacedStages:
         return layout
 
     def measure(self, context, out):
+        from atlas_mlir_native.row_capture import check_programs
+
         source = _read(out / 'capture/source.json')
         seal = out / 'capture/goldens/seal.json'
         self.hashes[str(seal)] = source['golden_seal_sha256']
@@ -272,6 +274,7 @@ class PlacedStages:
         if (source['fixture'] != self.fixture or source['source_files'] != self.source.inventory
                 or source['bundle_sha256'] != digest(out / 'capture/bundle/bundle.json')):
             raise Refusal('placed capture differs from the selected source')
+        check_programs(self.design, source)
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
         self.host_ops = source['host_operations']
         expected_host = {name for op in self.host_ops for name in source['lineage'][op['site']]}

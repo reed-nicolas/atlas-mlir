@@ -1,5 +1,7 @@
 """Authored Atlas row calls and the frozen embedding exponent rule for atlas-torchao."""
 
+import hashlib
+import json
 from dataclasses import replace
 from functools import lru_cache
 from operator import attrgetter
@@ -105,6 +107,23 @@ def _run(program, x, design_sha256, epsilon=None, **operands):
 def spelled(program, width, design_sha256):
     """The design's spelling of a row reduction over the tiles of one logical row."""
     return _reference(program, design_sha256).span(program, width)
+
+
+def _program_record(program, width, spec, design_sha256):
+    """Identify a generated row program by its base design, its width, and its stages and lane tile."""
+    lanes = _reference(program, design_sha256).lanes().tobytes()
+    return {"program": program, "width": width, "design_sha256": design_sha256,
+            "stages_sha256": hashlib.sha256(json.dumps(spec, sort_keys=True).encode() + lanes).hexdigest()}
+
+
+def check_programs(design, source):
+    """Refuse a saved capture whose generated row programs differ from those the design spells."""
+    records = source["row_programs"]
+    pin = design.sha256
+    current = [_program_record(p, w, _reference(p, pin).span(p, w), pin)
+               for p, w in ((r["program"], r["width"]) for r in records)]
+    spans = any(call["target"] == "atlas_contract.row_span.default" for call in source["occurrences"].values())
+    _require(records == current and spans == bool(records), "changed spelled row program")
 
 
 @torch.library.custom_op("atlas_contract::row_span", mutates_args=())
@@ -338,13 +357,16 @@ def _epsilon(site, rms):
 
 
 def expand_rows(converted, design):
-    """Expand verified row calls before Merlin's ordinary elementwise discovery."""
+    """Expand verified row calls before Merlin's ordinary elementwise discovery.
+
+    Return the record of each generated row program.
+    """
     from m2m.ir.text import module_to_text
     from merlin.compiler.interface.rows import emit_rows
     from xdsl.rewriter import Rewriter
 
     rows = [op for op in converted.module.walk() if isinstance(op, RowOp)]
-    spans = {}
+    spans, records = {}, {}
     for op in converted.module.walk():
         if isinstance(op, SpanOp):
             _require(op.design_sha256.data == design.sha256, "row design mismatch")
@@ -353,6 +375,7 @@ def expand_rows(converted, design):
             spans.setdefault((op.program.data, op.width.value.data, eps, *op.tiles), []).append(op)
     for (program, width, eps, *_), group in spans.items():
         spec = spelled(program, width, design.sha256)
+        records[program, width] = _program_record(program, width, spec, design.sha256)
         # The design checks the spelled program as it checks a declared one.
         view = replace(design, software={**design.software, "row_programs": {
             program: {part: spec[part] for part in ("inputs", "stages")}}})
@@ -380,6 +403,7 @@ def expand_rows(converted, design):
     if rows or spans:
         converted.module.verify()
         converted.mlir_text = module_to_text(converted.module)
+    return [records[key] for key in sorted(records)]
 
 
 def lineage(model, deployed, reports, digest):
