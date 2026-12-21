@@ -319,25 +319,43 @@ def check_recipe(oot, design, recipe):
     _require(recipe == reference_recipe(design, mxu1_capture.MAPPING), "stale tile recipe")
 
 
+def convert_checked(deployed, inputs, origins, design, rules, *, recipe=None):
+    """Import the reloaded program and verify its authored operand edges."""
+    converted = convert(deployed, inputs, decompositions=rules)
+    converted.module.verify()
+    _require(not converted.opaque_calls, f"opaque call in authored export: {converted.opaque_calls}")
+    return converted, _occurrences(deployed, origins, converted, design, recipe)
+
+
 def _occurrences(deployed, origins, converted, design, recipe):
     """Name each operand by its FX value after checking the actual SSA edge."""
     verified = {op for op, _, _ in source_tiles(converted.module, [design], recipe)}
     nodes = {n.name: n for n in deployed.graph.nodes}
+    # Torch preparation can rename a cast or append aliases to a view.
+    arguments = {arg.name for arg in converted.arguments}
+    prepared = {s["site"]: set(s["decomposed_nodes"]) - arguments for s in converted.original_aten_sites}
+
+    def resolve(name):
+        values = {converted.fx_values[n] for n in prepared.get(name, [name]) if n in converted.fx_values}
+        _require(len(values) == 1, f"{name}: missing or ambiguous MLIR value")
+        return values.pop()
+
     occurrences = {}
     for site, calls in origins.items():
         for name in calls:
             node = nodes[name]
             if node.target is torch.ops.aten.full.default:  # unused exponent constant
                 continue
-            value = converted.fx_values[name]
-            operands = [n.name for n in node.all_input_nodes]
+            value = resolve(name)
+            operands = [n.name for n in torch.utils._pytree.tree_leaves((node.args, node.kwargs))
+                        if isinstance(n, torch.fx.Node)]
             if node.target is torch.ops.merlin_contract.tile.default:
                 _require(value.owner in verified, "unverified tile")
                 verified.remove(value.owner)
             else:
-                _require([s.data for s in value.owner.attributes["prov.original_sites"]] == [name],
+                _require([s.data for s in value.owner.attributes.get("prov.original_sites", ())] == [name],
                          f"{name}: lost MLIR provenance")
-            _require(tuple(value.owner.operands[:len(operands)]) == tuple(converted.fx_values[n] for n in operands),
+            _require(tuple(value.owner.operands[:len(operands)]) == tuple(resolve(n) for n in operands),
                      f"{name}: changed MLIR operands")
             occurrences[name] = dict(site=site, target=str(node.target), operands=operands)
     _require(not verified, "unclaimed tile")
@@ -386,10 +404,7 @@ def capture(oot, design, source, output, *, fixture=0):
         _bytes(value) == expected.read_bytes() for value, expected in zip(outputs, case.outputs, strict=True)
     ), f"fixture {fixture}: authored output differs from sealed reference")
     rules = {**vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
-    converted = convert(deployed, inputs, decompositions=rules)
-    converted.module.verify()
-    _require(not converted.opaque_calls, "opaque call in authored export")
-    occurrences = _occurrences(deployed, origins, converted, design, recipe)
+    converted, occurrences = convert_checked(deployed, inputs, origins, design, rules, recipe=recipe)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
                           outputs=outputs)

@@ -4,9 +4,9 @@ Codes use signless i8 MLIR storage with code_dtype=uint8. Exponents use i32
 storage with exponent_dtype=int32; they are data, not integer scale attributes.
 """
 from xdsl.dialects.builtin import (BFloat16Type, Float16Type, Float32Type, Float64Type,
-                                   IntegerType, StringAttr, TensorType)
+                                   FloatAttr, IntegerType, StringAttr, TensorType, bf16, f32, i64)
 from xdsl.ir import Dialect
-from xdsl.irdl import (IRDLOperation, irdl_op_definition, operand_def,
+from xdsl.irdl import (IRDLOperation, attr_def, irdl_op_definition, operand_def, opt_attr_def,
                        opt_operand_def, result_def, traits_def)
 from xdsl.traits import Pure
 from xdsl.utils.exceptions import VerifyException
@@ -118,4 +118,35 @@ class PVMatmulOp(IRDLOperation):
     verify_ = _verify_contraction
 
 
-Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp], [])
+@irdl_op_definition
+class RowOp(IRDLOperation):
+    """A row program or named unary table from the selected Atlas design."""
+    name = "atlas.row"
+    input = operand_def(TensorType)
+    rhs = opt_operand_def(TensorType)
+    result = result_def(TensorType)
+    program = attr_def(StringAttr)
+    design_sha256 = attr_def(StringAttr)
+    epsilon = opt_attr_def(FloatAttr)
+    traits = traits_def(Pure())
+
+    def verify_(self):
+        x, out = self.input.type, self.result.type
+        y = self.rhs.type if self.rhs is not None else None
+        if (self.epsilon is not None) != (self.program.data in ("rms_norm", "layer_norm")):
+            raise VerifyException("incorrect row epsilon binding")
+        if self.program.data == "phase":
+            if (y is None or x.element_type != i64 or y.element_type != f32
+                    or x.get_shape()[1:] != (1,) or y.get_shape()[:-1] != (1,)
+                    or out != TensorType(f32, (x.get_shape()[0], y.get_shape()[1]))):
+                raise VerifyException("phase needs a timestep column and a frequency row")
+        elif x != out or x.element_type not in (bf16, f32):
+            raise VerifyException("row program must preserve BF16 or FP32 input type")
+        elif self.program.data == "residual_add":
+            if x != y or x.element_type != bf16 or len(x.get_shape()) < 2:
+                raise VerifyException("residual add requires matching BF16 tiles")
+        elif y is not None:
+            raise VerifyException("unexpected second row operand")
+
+
+Atlas = Dialect("atlas", [QuantizeActOp, QLinearOp, QConv2DOp, QKMatmulOp, PVMatmulOp, RowOp], [])
