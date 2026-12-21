@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 from merlin.common.digest import sha256_file, write_pretty_json
+from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
@@ -21,6 +22,7 @@ from merlin.runtime.device_image import link_runtime_calls
 from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
+from xdsl.dialects import func
 
 from atlas_mlir_native.authored_host import compile_static_host
 from .toolchain import data_root
@@ -88,30 +90,44 @@ def plan_images(program, capacity):
 
 
 def sink_allocations(text):
-    """Move each operand-free tensor.empty in the entry block to just before its first user.
+    """Give each host consumer of an operand-free tensor.empty an allocation in its own host span.
 
-    CSE can share one empty between a device restore and a host operation. Left in
-    place it becomes a host region of its own, so its consumer's region gains an
-    extra argument. Next to its user it joins that user's region.
+    CSE can share one empty between operations that a placed dispatch separates.
+    Left in place it becomes a host region of its own, or one region hands the
+    uninitialized buffer to another as an extra port. A consumer that a placed
+    call separates from the allocation gets a copy just before it. Contiguous
+    host spans stay as they are.
     """
     module = ir.parse(text)
     block = ir.entry_function(module).body.block
-    order = {op: n for n, op in enumerate(block.ops)}
+    ops = list(block.ops)
+    order = {op: n for n, op in enumerate(ops)}
+    placed = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
 
     def top(op):
         while op.parent_block() is not block:
             op = op.parent_op()
         return op
 
-    moved = False
-    for op in list(block.ops):
-        if ir.op_name(op) == "tensor.empty" and not op.operands and op.results[0].uses:
-            first = min((top(use.operation) for use in op.results[0].uses), key=order.__getitem__)
-            if order[first] > order[op] + 1:
-                op.detach()
-                block.insert_op_before(op, first)
-                moved = True
-    return ir.print_generic(module) if moved else text
+    def separated(start, end):
+        return any(ir.op_name(op) == "func.call" and op.callee.string_value() in placed for op in ops[start:end])
+
+    changed = False
+    for empty in ops:
+        if ir.op_name(empty) != "tensor.empty" or empty.operands or not empty.results[0].uses:
+            continue
+        current, position = empty, order[empty] + 1
+        for user in sorted({top(use.operation) for use in empty.results[0].uses}, key=order.__getitem__):
+            if separated(position, order[user]):
+                copy = empty.clone()
+                block.insert_op_before(copy, user)
+                current.results[0].replace_uses_with_if(
+                    copy.results[0], lambda use, user=user: order[top(use.operation)] >= order[user])
+                current, changed = copy, True
+            position = order[user] + 1
+        if not empty.results[0].uses:
+            block.erase_op(empty)
+    return ir.print_generic(module) if changed else text
 
 
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
