@@ -897,20 +897,19 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             value, *literals = claim(node, site.target, kwargs)
             _require(tuple(literals) == expected, "changed metadata guard arguments")
             pending.append((site.args[0], value))
-        elif site.target is operator.getitem and site.args[0].target is torch.ops.atlas.quantize_act.default:
+        elif site.target is operator.getitem:
             producer, index = site.args
-            if producer.args[1] == "static":
+            if producer.target is torch.ops.atlas.quantize_act.default and producer.args[1] == "static":
                 if index == 0:
                     pending.append((producer, node))
                 else:
                     _require(node.target == torch.ops.aten.full.default and
                              node.meta["custom"]["m2m_lineage"] == [producer.name], "changed fixed scale edge")
                 continue
-            _require(index in (0, 1), "unexpected quantizer projection")
-            site = producer
-            source_pack, result = claim(node, operator.getitem)
-            _require(result == index, "changed live pack result")
-            pending.append((producer, source_pack))
+            site = producer  # a projection belongs to the operation with several results
+            value, result = claim(node, operator.getitem)
+            _require(result == index, "changed result projection")
+            pending.append((producer, value))
         elif site.target is torch.ops.atlas.quantize_act.default and site.args[1] == "dynamic":
             value, *args = claim(node, site.target)
             _require(args == ["dynamic", "head", "ref", None, "float8_e4m3fn"], "changed live pack policy")
@@ -1189,6 +1188,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     bindings = {}
     model, reports = rewrite(original, quantizer(design, original, bundle, bindings, selected))
     # An export of part of a model keeps the whole model's policy. Bind each weight and product its graph carries.
+    # A quantized embedding is a host lookup, so it binds no contraction.
     carried = {name.removeprefix(original._atlas_export_prefix) for name in bundle.metadata["buffer_inventory"]}
     expected = Counter()
     for name in bundle.metadata["quantized_sites"]:
@@ -1197,7 +1197,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
             products = Counter(b.get("product") for b in bindings.values() if b["site"] == name)
             _require(not products or products == Counter(("qk", "pv")), "incomplete attention product pair")
             expected[name] = products.total()
-        else:
+        elif site["kind"] != "embedding":
             expected[name] = int(site["weight"]["codes"] in carried)
     calls = sum(n.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default,
                              torch.ops.atlas.qk_matmul.default, torch.ops.atlas.pv_matmul.default)

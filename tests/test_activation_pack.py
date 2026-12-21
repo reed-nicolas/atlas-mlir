@@ -105,7 +105,7 @@ def _live(x, tmp_path):
         HeadPack.lower(op, plan.io_memory_base)
     projection, = (n for n in deployed.graph.nodes if n.target is operator.getitem and n.args[1] == 1)
     projection.update_arg(1, 0)
-    with pytest.raises(ValueError, match="changed live pack result"):
+    with pytest.raises(ValueError, match="changed result projection"):
         capture.lineage(source, deployed, reports, {}, design)
     return plan
 

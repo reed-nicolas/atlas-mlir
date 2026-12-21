@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from safetensors.torch import load_file, save_file
@@ -34,6 +35,21 @@ def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
         goldens._row(aten.softmax.int, (x, 0), {})
     with pytest.raises(ValueError, match="unweighted"):
         goldens._row(aten.layer_norm.default, (x, [32], x[0]), {})
+
+
+def test_units_are_named_without_the_export_wrapper():
+    hw, graph = goldens.hardware(), torch.fx.Graph()
+    call = torch.ops.atlas.qlinear.default
+    policy = {'accumulate': {}, 'sites': {
+        name: {'weight': {'codes': f'{name}.codes'}} for name in ('fc', 'model.fc')}}
+    for name in policy['sites']:
+        node = graph.call_function(call, (graph.placeholder('x'), 0, graph.get_attr(f'wrap.{name}.codes')))
+        node.meta['nn_module_stack'] = {'': (f'wrap.{name}', '')}
+    module = SimpleNamespace(graph=graph)
+    assert [site for site, _ in goldens.select_units(hw, module, policy).values()] == ['fc', 'model.fc']
+    node.meta['nn_module_stack'] = {'': ('model.fc', '')}
+    with pytest.raises(ValueError, match='export wrapper prefix'):
+        goldens.select_units(hw, module, policy)
 
 
 def test_native_fixtures_and_short_cancellation(tmp_path):
