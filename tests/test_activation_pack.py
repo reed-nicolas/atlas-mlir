@@ -164,8 +164,9 @@ def test_linear_widens_restored_bf16_after_cropping():
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
+@pytest.mark.parametrize("rows,columns,depth", [(32, 64, 64), (24, 20, 40)])
 @pytest.mark.parametrize("product", ["QK", "PV"])
-def test_head_product_restores_after_last_depth_panel(product):
+def test_head_product_restores_after_last_depth_panel(product, rows, columns, depth):
     from atlas_mlir.exactness.goldens import hardware
     from merlin.contracts import load_design
 
@@ -173,12 +174,12 @@ def test_head_product_restores_after_last_depth_panel(product):
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
     layer = capture.HeadProduct(capture._tile_identity(design, "mxu1"))
     rng = torch.Generator().manual_seed(19)
-    a = torch.randint(8, 112, (1, 2, 32, 64), generator=rng, dtype=torch.uint8)
-    b = torch.randint(8, 112, (1, 2, 64, 64), generator=rng, dtype=torch.uint8)
+    a = torch.randint(8, 112, (1, 2, rows, depth), generator=rng, dtype=torch.uint8)
+    b = torch.randint(8, 112, (1, 2, columns, depth), generator=rng, dtype=torch.uint8)
     sl = torch.tensor([-5, -6], dtype=torch.int32).reshape(1, 2, 1, 1)
     if product == "PV":
         sl = torch.tensor(-8, dtype=torch.int32)
-        b = b.transpose(-1, -2)
+        b = b.reshape(1, 2, depth, columns).transpose(-1, -2)
     sr = torch.tensor([-7, -4], dtype=torch.int32).reshape(1, 2, 1, 1)
     expected, _, _ = hw.hw_node(getattr(hw, product), (a, sl, b, sr), {}, "mxu1",
                                 compile=False, ipt_variant="numba")

@@ -206,7 +206,12 @@ class HeadProduct(torch.nn.Module):
         self.identity = identity
 
     def forward(self, left, sl, right, sr, pop_shift=0):
-        *batch, m, k = left.shape
+        *batch, rows, depth = left.shape
+        columns = right.shape[-2]
+        # Each head takes whole tiles. A zero code adds nothing to a product.
+        left, right = (x if x.shape[-1] % 32 == x.shape[-2] % 32 == 0 else torch.nn.functional.pad(
+            x, (0, -x.shape[-1] % 32, 0, -x.shape[-2] % 32)) for x in (left, right))
+        m, k = left.shape[-2:]
         n = right.shape[-2]
         a, b = _split(left), _split(right)
         out = []
@@ -228,6 +233,9 @@ class HeadProduct(torch.nn.Module):
         restored = _crop([panel * scale for panel, scale in zip(out, scales, strict=True)], (*batch, m, n))
         normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(BF16).smallest_normal)
         torch._assert_async(torch.where(raw == 0, restored == 0, normal).all(), _RESTORE)
+        for dim, size, whole in ((len(batch), rows, m), (len(batch) + 1, columns, n)):
+            if size != whole:
+                restored = torch.ops.aten.slice.Tensor(restored, dim, 0, size)
         return torch.ops.aten._to_copy.default(restored, dtype=torch.float32)
 
 
@@ -235,10 +243,10 @@ def _head_check(node):
     left, sl, right, sr, *shift = node.args
     a, b = (v.meta["val"] for v in (left, right))
     if (a.ndim < 2 or b.ndim != a.ndim or a.shape[:-2] != b.shape[:-2] or a.shape[-1] != b.shape[-1]
-            or any(n <= 0 or n % 32 for n in (*a.shape[-2:], b.shape[-2]))
+            or any(n <= 0 for n in (*a.shape[-2:], b.shape[-2]))
             or any(v.dtype not in (torch.uint8, FP8) or v.device.type != "cpu" for v in (a, b))
             or node.kwargs or shift not in ([], [0])):
-        return "requires aligned batched E4M3 operands with no pop shift"
+        return "requires batched E4M3 operands with no pop shift"
     if any(v.meta["val"].dtype != torch.int32 or tuple(v.meta["val"].shape) not in ((), (*a.shape[:-2], 1, 1))
            for v in (sl, sr)):
         return "requires scalar or per-head int32 exponents"
@@ -705,12 +713,17 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
 
     def product(node, binding):
         left, sl, right, sr = site.args[:4]
-        *batch, m, k = left.meta["val"].shape
-        n = right.meta["val"].shape[-2]
+        *batch, rows, depth = left.meta["val"].shape
+        columns = right.meta["val"].shape[-2]
+        m, n, k = (-(-size // 32) * 32 for size in (rows, columns, depth))
         identity = _tile_identity(design, binding["unit"])
         aten = torch.ops.aten
         value, = claim(node, aten._to_copy.default, {"dtype": torch.float32})
         shape = (*batch, m, n)
+        for dim, size, whole in ((len(batch) + 1, columns, n), (len(batch), rows, m)):
+            if size != whole:
+                value, *window = claim(value, aten.slice.Tensor)
+                _require(window == [dim, 0, size], "changed product crop")
         outputs, scales = zip(*(claim(part, aten.mul.Tensor) for part in uncrop(value, shape)), strict=True)
         factor, expanded = claim(unsplit(scales, shape), aten.expand.default)
         _require(expanded == list(shape), "changed live scale broadcast")
@@ -733,6 +746,12 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                     output = pins[-1]
         lhs = unsplit([a[key] for key in sorted(a)], (*batch, m, k))
         rhs = unsplit([b[key] for key in sorted(b)], (*batch, n, k))
+        if depth != k or rows != m:
+            lhs, padding = claim(lhs, aten.pad.default)
+            _require(padding == [0, k - depth, 0, m - rows], "changed product padding")
+        if depth != k or columns != n:
+            rhs, padding = claim(rhs, aten.pad.default)
+            _require(padding == [0, k - depth, 0, n - columns], "changed product padding")
         return [(left, lhs), (sl, lhs_exp), (right, rhs), (sr, rhs_exp)]
 
     def spell(tiles, shape):
