@@ -129,7 +129,7 @@ def mxu0_operands(module, tiles, vectors, design):
 
     domain = mxu0_operand_domain(design)
     entry = entry_function(module).body.block
-    packs = {row.call: row.function.sym_name.data for row in vectors if row.elementwise().scale_code is not None}
+    packs = {row.call: row.function.sym_name.data for row in vectors if row.mapping == "pack_fp8"}
     inputs, sources = set(), set()
     for tile, attrs in tiles:
         if attrs["mapping"].data != "mxu0_matmul":

@@ -67,7 +67,9 @@ def _check_bf16(node, *, whole=True):
 
 
 def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32):
-    return vector_capture.pack_fp8(x, static_exp + 127), torch.full((), static_exp, dtype=torch.int32)
+    codes = (tuple(vector_capture.pack_fp8(panel, static_exp + 127) for panel in x)
+             if isinstance(x, tuple) else vector_capture.pack_fp8(x, static_exp + 127))
+    return codes, torch.full((), static_exp, dtype=torch.int32)
 
 
 def pack_rule(scale):
@@ -87,20 +89,27 @@ def _join(parts, dim):
 
 
 class FrozenLinear(torch.nn.Module):
-    def __init__(self, identity, weight, shifts):
+    def __init__(self, identity, weight, shifts, panel_bias=None):
         super().__init__()
         self.identity, self.shifts = identity, shifts
         self.depth = weight.shape[1]
+        self.output_panels = False
         for n in range(0, weight.shape[0], 32):
+            if panel_bias is not None:
+                self.register_buffer(f"bias_{n}", panel_bias[n:n + 32].clone())
             for k in range(0, self.depth, 32):
                 self.register_buffer(f"w_{n}_{k}", weight[n:n + 32, k:k + 32].contiguous().view(FP8))
 
     def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt):
         rows = []
-        for m in range(0, codes.shape[0], 32):
-            row = codes if codes.shape[0] == 32 else codes[m:m + 32]
-            panels = {k: row if self.depth == 32 else torch.ops.aten.slice.Tensor(row, 1, k, k + 32)
-                      for k in range(0, self.depth, 32)}
+        height = 32 if isinstance(codes, tuple) else codes.shape[0]
+        for m in range(0, height, 32):
+            row = codes if height == 32 else codes[m:m + 32]
+            if isinstance(row, tuple):
+                panels = dict(zip(range(0, self.depth, 32), row, strict=True))
+            else:
+                panels = {k: row if self.depth == 32 else torch.ops.aten.slice.Tensor(row, 1, k, k + 32)
+                          for k in range(0, self.depth, 32)}
             columns = []
             for j, shift in enumerate(self.shifts):
                 partial = None
@@ -111,7 +120,11 @@ class FrozenLinear(torch.nn.Module):
                 restored = partial * (2.0 ** shift)
                 normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(BF16).smallest_normal)
                 torch._assert_async(torch.where(partial == 0, restored == 0, normal).all(), _RESTORE)
+                if (panel := getattr(self, f"bias_{32 * j}", None)) is not None:
+                    restored = vector_capture.bias_bf16(restored, panel)
                 columns.append(restored)
+            if self.output_panels:
+                return tuple(columns)
             rows.append(_join(columns, 1))
         result = _join(rows, 0)
         return result if bias is None else vector_capture.bias_bf16(result, bias)
@@ -231,8 +244,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
             magnitude = weight & 127
             _require(torch.all((weight == 0) | ((magnitude >= 8) & (magnitude < 127))), "invalid E4M3 weight")
         _require((bias is None) == (site.get("bias") is None), f"{name}: missing bias evidence")
-        if bias is not None:
-            operand(bias, site["bias"]["tensor"], BF16, (n,))
+        bias_value = None if bias is None else operand(bias, site["bias"]["tensor"], BF16, (n,))
         shifts = [shift + x for x in scales[::32].tolist()]
         code_range = {"min": min(shifts) - shift + 127, "max": max(shifts) - shift + 127}
         low, high = scale["exponent"]
@@ -242,8 +254,10 @@ def quantizer(design, source, bundle, bindings, selected=None):
                  and all(scale["sum"][0] <= s <= scale["sum"][1] for s in shifts), f"{name}: invalid panel exponent")
         bindings[node.name] = dict(site=name, unit=unit, codes=w.target, exponent=e.target,
                                    bias=bias.target if bias is not None else None, activation=shift, shifts=shifts)
-        layer = FrozenConv2d if conv else FrozenLinear
-        return layer(_tile_identity(design, unit), weight, shifts)
+        identity = _tile_identity(design, unit)
+        if conv:
+            return FrozenConv2d(identity, weight, shifts)
+        return FrozenLinear(identity, weight, shifts, bias_value if n > 32 else None)
 
     return AuthoredQuantizer([
         pack_rule(scale),
@@ -282,7 +296,9 @@ def lineage(source, deployed, reports, bindings, design):
     expected = Counter((n.name, str(n.target), "replaced") for n in native if n.target not in windows)
     _require(Counter((r["site"], r["overload"], r["status"]) for r in reports) == expected,
              "missing, refused or duplicate authored site")
-    inputs = dict(zip(source.graph_signature.user_inputs, deployed.graph_signature.user_inputs, strict=True))
+    live = deployed.graph_signature.user_inputs
+    split = len(source.graph_signature.user_inputs) == 1 and len(live) > 1
+    inputs = dict(zip(source.graph_signature.user_inputs, (live,) if split else live, strict=True))
     frozen = {i.arg.name: i.target for i in source.graph_signature.input_specs}
     bound = {i.arg.name: i.target for i in deployed.graph_signature.input_specs}
     owners, seen = {}, {}
@@ -297,6 +313,9 @@ def lineage(source, deployed, reports, bindings, design):
     def parts(node, count, dim):
         if count == 1:
             return [node]
+        if isinstance(node, tuple):
+            _require(dim == 1 and len(node) == count, "changed output panels")
+            return node
         tensors, *axis = claim(node, torch.ops.aten.cat.default)
         _require(len(tensors) == count and (axis or [0]) == [dim], "changed panel assembly")
         return tensors
@@ -321,7 +340,7 @@ def lineage(source, deployed, reports, bindings, design):
             node, order = claim(node, torch.ops.aten.permute.default)
             node, shape = claim(node, torch.ops.aten.reshape.default)
             _require(order == [0, 3, 1, 2] and shape == [*site.args[7:], channels], "changed output layout")
-        if bias:
+        if bias and (conv or channels <= 32):
             node, arg = claim(node, torch.ops.atlas_contract.bias_bf16.default)
             _require(bound[arg.name] == bias and _bytes(deployed.state_dict[bias]) == _bytes(source.state_dict[bias]),
                      "changed bias operand")
@@ -338,9 +357,15 @@ def lineage(source, deployed, reports, bindings, design):
                 _require(window == [dim, 0, size], "changed output crop")
         if conv:
             weight = torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32))
-        packs = set()
+        panel_input = split and producer.args[0].name in inputs
+        packs = {}
         for i, row in enumerate(parts(node, (rows + 31) // 32, 0)):
             for j, output in enumerate(parts(row, len(shifts), 1)):
+                if bias and not conv and channels > 32:
+                    output, arg = claim(output, torch.ops.atlas_contract.bias_bf16.default)
+                    key = f"_m2m_authored_{site.name}.bias_{32 * j}"
+                    _require(bound[arg.name] == key and _bytes(deployed.state_dict[key]) ==
+                             _bytes(source.state_dict[bias][32 * j:32 * j + 32]), "changed bias panel")
                 partial, literal = claim(output, torch.ops.aten.mul.Tensor)
                 _require(literal == 2.0 ** shifts[j], "changed restore literal")
                 for k in reversed(range(0, depth, 32)):
@@ -352,9 +377,11 @@ def lineage(source, deployed, reports, bindings, design):
                     key = bound[w.name]
                     _require(key == f"_m2m_authored_{site.name}.w_{32 * j}_{k}"
                              and _bytes(deployed.state_dict[key]) == _bytes(panel), "changed tile codes")
-                    packs.add(unslice(unslice(x, depth, 1, k), rows, 0, 32 * i))
-        _require(len(packs) == 1, "changed activation panel producer")
-        pack = packs.pop()
+                    panel = x if panel_input else unslice(unslice(x, depth, 1, k), rows, 0, 32 * i)
+                    _require(packs.setdefault(k if panel_input else 0, panel) is panel, "changed activation panel producer")
+        if panel_input:
+            return producer, tuple(packs[k] for k in range(0, depth, 32))
+        pack = packs[0]
         if rows % 32 or depth % 32:
             pack, padding = claim(pack, torch.ops.aten.pad.default)
             _require(padding == [0, -depth % 32, 0, -rows % 32], "changed activation padding")
@@ -363,13 +390,19 @@ def lineage(source, deployed, reports, bindings, design):
     def outputs(program):
         return next(n for n in program.graph.nodes if n.op == "output").args[0]
 
-    for site, node in zip(outputs(source), outputs(deployed), strict=True):
+    original, results = outputs(source), outputs(deployed)
+    if len(original) == 1 and len(results) > 1:
+        _require(original[0].target is torch.ops.atlas.qlinear.default, "unexpected split output")
+        results = (results,)
+    for site, node in zip(original, results, strict=True):
         while site.name not in inputs and site not in seen:
             seen[site] = node
             if site.target is torch.ops.atlas.quantize_act.default:
-                node, code = claim(node, torch.ops.atlas_contract.pack_fp8.default)
-                _require(code == site.args[4] + 127, "changed pack exponent")
+                panels = node if isinstance(node, tuple) else (node,)
+                args = [claim(panel, torch.ops.atlas_contract.pack_fp8.default) for panel in panels]
+                _require(all(code == site.args[4] + 127 for _, code in args), "changed pack exponent")
                 site = site.args[0]
+                node = tuple(v for v, _ in args) if isinstance(node, tuple) else args[0][0]
             elif site.target is torch.ops.aten.relu.default:
                 node, = claim(node, torch.ops.atlas_contract.relu_bf16.default)
                 site = site.args[0]
@@ -380,9 +413,10 @@ def lineage(source, deployed, reports, bindings, design):
             else:
                 site, node = contraction(node, bindings[site.name])
         if site in seen:
-            _require(node is seen[site], "changed shared operand")
+            _require(node == seen[site], "changed shared operand")
         else:
-            _require(node.name == inputs[site.name], "changed input edge")
+            names = tuple(v.name for v in node) if isinstance(node, tuple) else node.name
+            _require(names == inputs[site.name], "changed input edge")
     _require(set(seen) == set(native), "missing site on output edge")
 
     # The unused second result has no live edges. Require one exact int32 constant per pack.
@@ -488,6 +522,29 @@ def _hardware_outputs(bundle, case, target, units):
     return [_bytes(tensors[t.name]) for t in case.outputs]
 
 
+def _input_panels(model, inputs):
+    """Expose complete K panels at a direct live PACK edge, preserving the original column order."""
+    if (len(inputs) != 1 or inputs[0].ndim != 2 or inputs[0].shape[0] != 32
+            or inputs[0].shape[1] <= 32 or inputs[0].shape[1] % 32):
+        return inputs
+    arg, = (n for n in model.graph.nodes if n.op == "placeholder")
+    targets = {n.target for n in arg.users}
+    if _pack not in targets or targets - {_pack, "_guards_fn"}:
+        return inputs
+    parts = tuple(t.contiguous() for t in inputs[0].split(32, 1))
+    with model.graph.inserting_before(arg):
+        ports = tuple(model.graph.placeholder(f"{arg.name}_k{i}") for i in range(len(parts)))
+    for user in list(arg.users):
+        if user.target is _pack:
+            user.update_arg(0, ports)
+        else:
+            with model.graph.inserting_before(user):
+                user.replace_input_with(arg, model.graph.call_function(torch.cat, (ports, 1)))
+    model.graph.erase_node(arg)
+    model.graph.set_codegen(torch.fx.graph.CodeGen())
+    return parts
+
+
 def _save(model, inputs, saved):
     # The bound panels and restore literals replace both frozen weight operands.
     # Leaving the old get_attrs live exports duplicate, unused inputs to the ABI.
@@ -495,6 +552,13 @@ def _save(model, inputs, saved):
         if node.op == "call_module" and isinstance(model.get_submodule(node.target), FrozenLinear):
             node.update_arg(2, None)
             node.update_arg(3, None)
+            layer = model.get_submodule(node.target)
+            # Expose the terminal column panels to Merlin before it verifies the ABI.
+            if (type(layer) is FrozenLinear and len(layer.shifts) > 1 and node.meta["val"].shape[0] == 32
+                    and any(user.op == "output" and user.args[0] == (node,) for user in node.users)):
+                layer.output_panels = True
+            if hasattr(layer, "bias_0"):
+                node.update_arg(4, None)
     model.graph.eliminate_dead_code()
     program = torch.export.export(torch.fx.GraphModule(model, model.graph), inputs)
     # Discharge the fixture's readout guards before placement. Keep the unused pack exponents for lineage.
@@ -548,13 +612,15 @@ def capture(oot, design, source, output, *, fixture=0, selected=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     saved = output / "deployed.pt2"
+    inputs = _input_panels(model, inputs)
     _save(model, inputs, saved)
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design)
     with torch.no_grad():
         outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
     expected = _hardware_outputs(bundle, case, output / "goldens", units)
-    _require([_bytes(value) for value in outputs] == expected,
+    logical = [_join(outputs, 1)] if len(expected) == 1 else outputs
+    _require([_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference")
     evidence = {}
     if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
