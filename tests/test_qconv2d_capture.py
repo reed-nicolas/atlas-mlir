@@ -235,11 +235,17 @@ def test_relu_follows_each_private_bias_panel(captured):
     output = next(node for node in graph.nodes if node.op == "output")
     value, = output.args[0]
     with graph.inserting_before(output):
-        relu = graph.call_function(torch.ops.atlas_contract.relu_bf16.default, (value,))
-        relu.meta = value.meta.copy()
-    output.update_arg(0, (relu,))
-    origins["relu"] = [relu.name]
+        shape = list(value.meta["val"].shape)
+        matrix = graph.call_function(torch.ops.aten.reshape.default, (value, [-1, shape[-1]]))
+        matrix.meta["val"] = value.meta["val"].reshape(-1, shape[-1])
+        relu = graph.call_function(torch.ops.atlas_contract.relu_bf16.default, (matrix,))
+        relu.meta = matrix.meta.copy()
+        restored = graph.call_function(torch.ops.aten.reshape.default, (relu, shape))
+        restored.meta = value.meta.copy()
+    output.update_arg(0, (restored,))
+    origins["relu"] = [matrix.name, relu.name, restored.name]
     panelize(program, origins)
+    assert output.args == ((value,),)
     biases = [node for node in graph.nodes if node.target == torch.ops.atlas_contract.bias_bf16.default]
     assert len(biases) > 1
     assert {node.next.name for node in biases} == set(origins["relu"])
