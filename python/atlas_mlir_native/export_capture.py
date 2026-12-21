@@ -35,6 +35,7 @@ from .export_loader import _fixtures, _json, _member, _tensors, load_export
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
 _WINDOWS = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
+_PRODUCTS = (torch.ops.aten.mul.Tensor, torch.ops.aten.neg.default)
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -154,6 +155,19 @@ def _crop(parts, shape):
     if result.shape[1] != width:
         result = torch.ops.aten.slice.Tensor(result, 1, 0, width)
     return result if len(leading) == 1 else result.reshape(*leading, width)
+
+
+def _check_product(node):
+    result = node.meta["val"]
+    if (node.kwargs or result.ndim < 2 or not result.numel() or result.device.type != "cpu"
+            or any(not isinstance(arg, torch.fx.Node) or arg.meta["val"].dtype != BF16 for arg in node.args)):
+        return "requires nonempty CPU BF16 tensors and a result of rank two or more"
+
+
+def _product(x, y=None):
+    shape = x.shape if y is None else torch.broadcast_shapes(x.shape, y.shape)
+    lhs, rhs = (v if v is None else _split(v if v.shape == shape else v.expand(shape)) for v in (x, y))
+    return _crop([vector_capture.mul_bf16(*tiles) for tiles in zip(lhs, rhs or [None] * len(lhs), strict=True)], shape)
 
 
 class _HostPanels(torch.nn.Module):
@@ -353,6 +367,10 @@ class _ExportQuantizer(RowQuantizer):
         for node in model.graph.nodes:
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
+                if report["rule"] == "atlas.mul_bf16":
+                    # The overload also covers literals and wider types, which stay on the host as exported.
+                    del node.meta["m2m_authored_annotation"]
+                    continue
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
             if report and (node.target in ACTIVATIONS or report["rule"] in _REDUCTIONS):
                 # Pointwise activations take any panels, and row reductions spell their rows over panels.
@@ -517,6 +535,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),
         AuthoredRule(torch.ops.aten.relu.default, _relu, _check_bf16, "atlas.relu_bf16"),
+        *(AuthoredRule(target, _product, _check_product, "atlas.mul_bf16") for target in _PRODUCTS),
     ])
 
 
@@ -548,12 +567,13 @@ class _Reference(torch.fx.Interpreter):
 
 def _host_operations(source, reports):
     """Name each exported operation that no authored rule annotated. Capture keeps it on the host unchanged."""
-    authored = {r["overload"] for r in reports}
     chains = _rms_chains(source.graph)
     absorbed = {*chains, *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
+    sites, overloads = ({r[key] for r in reports} for key in ("site", "overload"))
+    overloads -= {str(target) for target in _PRODUCTS}  # only these run on both sides
     return [{"site": n.name, "target": str(n.target)} for n in source.graph.nodes
-            if n.op == "call_function" and n.target is not operator.getitem and str(n.target) not in authored
-            and n not in absorbed]
+            if n.op == "call_function" and n.target is not operator.getitem and n not in absorbed
+            and n.name not in sites and str(n.target) not in overloads]
 
 
 class _ChainSite:
@@ -799,6 +819,18 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append((site.args[0], node))
         elif site.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default):
             pending.append(contraction(node, bindings[site.name]))
+        elif site.target in _PRODUCTS and site.name not in hosts:
+            shape = tuple(site.meta["val"].shape)
+            tiles = [claim(tile, torch.ops.atlas_contract.mul_bf16.default) for tile in uncrop(node, shape)]
+            for operand, column in zip((*site.args, None), zip(*tiles, strict=True)):
+                if operand is None:
+                    _require(not any(column), "changed negation factor")
+                    continue
+                value = unsplit(column, shape)
+                if tuple(operand.meta["val"].shape) != shape:
+                    value, size = claim(value, torch.ops.aten.expand.default)
+                    _require(size == list(shape), "changed product broadcast")
+                pending.append((operand, value))
         elif site.name in spelled:
             shape = tuple(site.args[0].meta["val"].shape)
             value = spell(node if isinstance(node, tuple) else uncrop(node, shape), shape)

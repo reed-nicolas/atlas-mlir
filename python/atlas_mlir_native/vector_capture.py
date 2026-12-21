@@ -51,6 +51,19 @@ def _bias_fake(value, bias):
     return torch.empty_like(value)
 
 
+@torch.library.custom_op("atlas_contract::mul_bf16", mutates_args=())
+def mul_bf16(x: torch.Tensor, y: torch.Tensor | None) -> torch.Tensor:
+    """Multiply matching BF16 tiles, or negate one."""
+    if x.dtype != torch.bfloat16 or y is not None and (y.dtype != x.dtype or y.shape != x.shape):
+        raise ValueError("Atlas products require matching BF16 lanes")
+    return -x if y is None else x * y
+
+
+@mul_bf16.register_fake
+def _mul_fake(x, y):
+    return torch.empty_like(x)
+
+
 def decompositions():
     from m2m.ir.decompositions import DecompResult
 
@@ -71,7 +84,16 @@ def decompositions():
         init, body = emit_add(*operands, rounding="truncate")
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="bias")
 
+    def multiply(operands, metadata, name):
+        from merlin.compiler.interface.elementwise import emit_binary
+
+        # A lone operand is a negation, which multiplies by -1 to keep signed zeros.
+        x, y = operands if len(operands) == 2 else (*operands, 0xbf80)
+        init, body = emit_binary("multiply", x, y)
+        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="mul")
+
     return {
+        "atlas_contract.mul_bf16.default": multiply,
         "atlas_contract.bias_bf16.default": add,
         "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),

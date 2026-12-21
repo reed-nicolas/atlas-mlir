@@ -260,6 +260,45 @@ def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
         rewrite(program, q)
 
 
+def test_products_share_their_overload_with_host_arithmetic(tmp_path):
+    from m2m.quantize.authored import AuthoredRule
+    from atlas_mlir.torchao import activate
+    from atlas_mlir_native import export_capture, vector_capture
+
+    activate()
+    import exporter.atlas_fx_ops  # noqa: F401
+
+    class Scales(torch.nn.Module):
+        def forward(self, x, y, z):
+            return -(x * y) * x, y[0, 0] * x, x * 1.702, z * y
+
+    generator = torch.Generator().manual_seed(7)
+    z, y = (torch.randn(n, 35, 33, generator=generator) for n in (2, 1))
+    inputs = z.bfloat16(), y.bfloat16(), z
+    inputs[0][0, 0, 0] = -0.
+    source = torch.export.export(Scales(), inputs)
+    rules = [AuthoredRule(target, export_capture._product, export_capture._check_product, "atlas.mul_bf16")
+             for target in export_capture._PRODUCTS]
+    model, reports = rewrite(source, export_capture._ExportQuantizer(None, None, extra_rules=rules))
+    assert [r["site"] for r in reports] == ["mul", "neg", "mul_1", "mul_2"]
+    path = tmp_path / "products.pt2"
+    torch.export.save(torch.export.export(model, inputs), path)
+    deployed = torch.export.load(path)
+    for actual, expected in zip(deployed.module()(*inputs), Scales()(*inputs), strict=True):
+        assert export_capture._bytes(actual) == export_capture._bytes(expected)
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    origins = export_capture.lineage(source, deployed, reports, {}, design)
+    export_capture.convert_checked(deployed, inputs, {r["site"]: origins[r["site"]] for r in reports}, design,
+                                   vector_capture.decompositions())
+    with pytest.raises(ValueError, match="changed operand edge"):
+        export_capture.lineage(source, deployed, reports[:-1], {}, design)
+    tile = next(n for n in deployed.graph.nodes if n.target == torch.ops.atlas_contract.mul_bf16.default
+                and n.args[1] is None)
+    tile.update_arg(1, tile.args[0])
+    with pytest.raises(ValueError, match="changed negation factor"):
+        export_capture.lineage(source, deployed, reports, {}, design)
+
+
 def test_only_selected_equal_shape_adds_can_truncate(tmp_path):
     class Add(torch.nn.Module):
         def forward(self, x, y):

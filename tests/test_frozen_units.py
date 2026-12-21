@@ -220,7 +220,7 @@ class _CatSigmoid(torch.nn.Module):
 
 
 @pytest.mark.parametrize("module,shapes,host", [
-    (_HostSigmoid, [(1, 5, 32)], ["mul", "mul_1"]),
+    (_HostSigmoid, [(1, 5, 32)], ["mul"]),
     (_CatSigmoid, [(5, 24), (5, 16)], ["cat"]),
 ])
 def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, shapes, host):
@@ -268,7 +268,7 @@ class _HostNorm(torch.nn.Module):
 
     def forward(self, x):
         y = self.linear(x)
-        return y * self.norm(y)
+        return y - self.norm(y)
 
 
 def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
@@ -276,7 +276,7 @@ def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
-    assert [op["site"] for op in record["host_operations"]] == ["mul"]
+    assert [op["site"] for op in record["host_operations"]] == ["sub"]
 
 
 def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
