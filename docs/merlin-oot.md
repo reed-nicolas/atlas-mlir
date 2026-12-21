@@ -39,6 +39,24 @@ and probes the Atlas configuration. Keep the local `npu-model-rs.build.json`
 beside the executable. The checker verifies its revision, command, and SHA-256
 before use. Rebuild with the same command after changing toolchains.
 
+CTest runs each compiler test module with `ATLAS_COMPILER_PYTHON` (Python 3.12)
+and the model tests with `Python3_EXECUTABLE` (Python 3.14). See the package
+workflow for the two model roots, qualification, and RVV Spike setup. Set
+`MERLIN_PENGUIN_PERFMODEL` to the verified release executable and use
+`ctest --test-dir build --no-tests=error --output-on-failure`. The compiler
+suites require every test to run. Before configuring CMake, select the full CIRCT
+extraction from the matching Atlas build. To generate it from elaborated
+FIRRTL and the corresponding source tree, follow Merlin's Atlas example.
+
+```sh
+export MERLIN_ATLAS_FACTS="$PWD/out/circt/atlas"
+merlin circt extract --design "$MERLIN/examples/designs/atlas" --fir "$ATLAS_FIR" \
+  --source-root "$ATLAS_SOURCE_ROOT" --out "$MERLIN_ATLAS_FACTS"
+```
+
+For package CI, set the repository variables `ATLAS_CIRCT_FACTS_URL` and
+`ATLAS_CIRCT_FACTS_SHA256` to the clean build's full `facts.json` URL and digest.
+
 ## Build the native tools
 
 ```sh

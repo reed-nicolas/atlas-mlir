@@ -155,6 +155,7 @@ set(atlas_model_python_path
 # One test per Python test module, run from test/ as discovery would, with the
 # native binding package importable. Modules with test functions or pytest
 # fixtures use pytest; the rest are unittest suites.
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/pytest")
 file(GLOB atlas_python_tests CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/test/test_*.py)
 set(atlas_python_paths
   PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/python
@@ -171,7 +172,7 @@ foreach(test_file IN LISTS atlas_python_tests)
   if(unittest_suite AND NOT pytest_suite AND NOT pytest_fixtures)
     set(runner unittest -v ${module})
   else()
-    set(runner pytest -v -p no:cacheprovider ${module}.py)
+    set(runner pytest -v -p no:cacheprovider --basetemp "${CMAKE_BINARY_DIR}/pytest/legacy-${module}" ${module}.py)
   endif()
   add_test(NAME atlas-python-${module}
     COMMAND ${Python3_EXECUTABLE} -m ${runner}
@@ -180,4 +181,40 @@ foreach(test_file IN LISTS atlas_python_tests)
     ENVIRONMENT ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
+endforeach()
+
+# The compiler runs on Python 3.12. Only the original model needs Python 3.14.
+set(ATLAS_COMPILER_PYTHON "python3" CACHE FILEPATH "Python with the oot and test extras")
+if(NOT EXISTS "$ENV{MERLIN_ATLAS_FACTS}/facts.json")
+  message(FATAL_ERROR "Set MERLIN_ATLAS_FACTS to the Atlas CIRCT extraction directory for CTest")
+endif()
+list(APPEND atlas_python_paths
+  "MERLIN_ATLAS_FACTS=set:$ENV{MERLIN_ATLAS_FACTS}"
+  "PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/adapter"
+  "NPU_PYTHON=set:${Python3_EXECUTABLE}"
+  "NPU_MODEL_ROOT=set:${ATLAS_NPU_MODEL_ROOT}"
+  "ATEN_CPU_CAPABILITY=set:default")
+add_test(NAME atlas-python-imports COMMAND "${ATLAS_COMPILER_PYTHON}"
+  "${PROJECT_SOURCE_DIR}/test/check_python_imports.py")
+set_tests_properties(atlas-python-imports PROPERTIES ENVIRONMENT_MODIFICATION "${atlas_python_paths}")
+foreach(suite tests tests/oot adapter/tests)
+  file(GLOB modules CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/${suite}/test_*.py")
+  if(NOT modules)
+    message(FATAL_ERROR "No Python tests found in ${suite}")
+  endif()
+  foreach(module IN LISTS modules)
+    get_filename_component(name "${module}" NAME_WE)
+    set(interpreter "${ATLAS_COMPILER_PYTHON}")
+    if(name STREQUAL "test_merlin_oot_model47")
+      set(interpreter "${Python3_EXECUTABLE}")
+    endif()
+    add_test(NAME atlas-required-${name}
+      COMMAND "${interpreter}" -m pytest -v -rs -p no:cacheprovider
+        --basetemp "${CMAKE_BINARY_DIR}/pytest/${name}" "${module}"
+      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    set_tests_properties(atlas-required-${name} PROPERTIES
+      ENVIRONMENT "ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>"
+      ENVIRONMENT_MODIFICATION "${atlas_python_paths}"
+      FAIL_REGULAR_EXPRESSION "[0-9]+ skipped")
+  endforeach()
 endforeach()

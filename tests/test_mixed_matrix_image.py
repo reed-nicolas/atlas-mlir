@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_mixed_matrix_capture_runs_with_two_exact_results(tmp_path):
     spec = os.environ.get("MERLIN_OOT_DESIGN")
     runner = os.environ.get("MERLIN_PENGUIN_PERFMODEL")
-    if not spec or not runner or not (ROOT / "build/bin/atlas-opt").is_file():
+    if not spec or not runner or not (Path(os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin")) / "atlas-opt").is_file():
         pytest.skip("set the Atlas spec and Penguin executable and build the native compiler")
     torch = pytest.importorskip("torch")
     pytest.importorskip("m2m")
