@@ -34,3 +34,26 @@ def test_reindexed_k64_operand_swap_is_refused():
     inputs[2]["address"], inputs[3]["address"] = inputs[3]["address"], inputs[2]["address"]
     with pytest.raises(ValueError, match="ordered operand"):
         _tile_ports(abi, geometry, 2, False)
+
+
+def test_mixed_image_outputs_keep_the_full_bf16_tile_and_protect_fp8_padding():
+    from atlas_mlir.exactness.model_runtime import active_dram_prefix, check_immutable_memory, output_ranges
+    from atlas_mlir_native.authored_application import _layout
+
+    base = 0x90000000
+    inputs = [dict(address=base, bytes=2048)]
+    outputs = [dict(address=base + 2048, bytes=1024), dict(address=base + 4096, bytes=2048)]
+    _, (plan,), *_ = _layout([], [], {}, {}, [bytes(4)], [(inputs, outputs)],
+                             clock=1, workspace_bytes=64, calls=[], onchip=False)
+    assert active_dram_prefix(plan, base, 8192) == 6144
+    ranges = output_ranges(plan, base, 8192)
+    assert ranges == ((2048, 3072), (4096, 6144))
+    changed = bytearray(8192)
+    changed[6143] = 1
+    check_immutable_memory(bytes(8192), changed, ranges)
+    changed[3072] = 1
+    with pytest.raises(AssertionError, match="outside"):
+        check_immutable_memory(bytes(8192), changed, ranges)
+    for sizes in ([1024], [1024, 0], [1024, True], [1024, 8192]):
+        with pytest.raises(AssertionError, match="footprint"):
+            output_ranges(dict(plan, output_payload_bytes=sizes), base, 8192)

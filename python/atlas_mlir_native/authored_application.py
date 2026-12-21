@@ -186,9 +186,11 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
                                capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
                                upload_convention="counted_ensure_loaded"))
+        sizes = [p["bytes"] for p in outputs]
+        footprint = dict(output_bytes=sizes[0]) if len(set(sizes)) == 1 else dict(output_payload_bytes=sizes)
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
-                          output_addresses=[p["address"] for p in outputs], output_bytes=outputs[0]["bytes"]))
+                          output_addresses=[p["address"] for p in outputs], **footprint))
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):

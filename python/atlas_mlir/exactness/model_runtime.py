@@ -130,13 +130,19 @@ def restoration_buffers(plan, base, memory_bytes):
 def output_ranges(plan, base, memory_bytes):
     """Validate the exact publication's mutable DRAM windows."""
     if "output_addresses" in plan:
-        size = plan.get("output_bytes")
         addresses = plan["output_addresses"]
-        if type(size) is not int or size <= 0 or not isinstance(addresses, list) or not addresses:
-            raise AssertionError("invalid published device output footprint")
-        ranges = [(address-base, address-base+size) for address in addresses if type(address) is int]
-        if len(ranges) != len(addresses):
+        if not isinstance(addresses, list) or not addresses or any(type(a) is not int for a in addresses):
             raise AssertionError("invalid published device output address")
+        if "output_payload_bytes" in plan:
+            if plan.get("schema") != "atlas.oot.tile-abi.v1" or "output_bytes" in plan:
+                raise AssertionError("invalid per-port device output footprint")
+            sizes = plan["output_payload_bytes"]
+        else:
+            sizes = [plan.get("output_bytes")] * len(addresses)
+        if (not isinstance(sizes, list) or len(sizes) != len(addresses)
+                or any(type(n) is not int or n <= 0 for n in sizes)):
+            raise AssertionError("invalid published device output footprint")
+        ranges = [(a - base, a - base + n) for a, n in zip(addresses, sizes, strict=True)]
     elif plan.get("schema") in _ROW_FRAMES:
         # Version 2 records the selected batching budget. It owns exactly the
         # same output and scratch windows as version 1, regardless of batching.
