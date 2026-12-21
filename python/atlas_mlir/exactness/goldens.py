@@ -1,4 +1,4 @@
-"""Seal MXU1 hardware fixtures from a native FP8 FX export, independently of compilation."""
+"""Seal MXU hardware fixtures from a native FP8 FX export, independently of compilation."""
 import argparse
 import hashlib
 import importlib.util
@@ -21,6 +21,7 @@ SOURCES = {
     'algos.granularity': '02ba6e6a4bd85116ea16a2d441c70ea69555222a28034044efe075a04d1f2c11',
 }
 VARIANT = 'numba'
+UNITS = ('mxu0', 'mxu1')
 
 
 def digest(path):
@@ -47,10 +48,56 @@ def hardware():
     return hw
 
 
-def replay(hw, graph):
+def authorized(policy, site):
+    """A site's own allowed_mxu narrows the export's list, which defaults to MXU1 alone."""
+    allowed = policy['accumulate'].get('allowed_mxu', ['mxu1'])
+    units = policy['sites'][site].get('allowed_mxu', allowed)
+    for choices in (allowed, units):
+        if (not isinstance(choices, list) or not choices or len(set(choices)) != len(choices)
+                or not set(choices) <= set(UNITS)):
+            raise ValueError(f'{site}: invalid allowed_mxu')
+    if not set(units) <= set(allowed):
+        raise ValueError(f'{site}: allowed_mxu widens the export')
+    return units
+
+
+def select_units(hw, graph, policy, selected=None):
+    """Bind each contraction to its export site and the unit selected for that site."""
+    selected = dict(selected or {})
+    if not set(selected) <= set(policy['sites']):
+        raise ValueError('selected units name unknown sites')
+    units = {}
+    for node in graph.graph.nodes:
+        if node.op != 'call_function' or node.target not in hw.CONTRACTIONS:
+            continue
+        stack = node.meta.get('nn_module_stack')
+        site = list(stack.values())[-1][0] if stack else None
+        if site not in policy['sites']:
+            raise ValueError(f'{node.name} has no export site')
+        codes = (policy['sites'][site].get('weight') or {}).get('codes')
+        if codes is not None and (node.args[2].op, node.args[2].target) != ('get_attr', codes):
+            raise ValueError(f'{node.name} does not read the weight codes of site {site}')
+        choices = authorized(policy, site)
+        unit = selected.get(site, choices[0] if len(choices) == 1 else None)
+        if unit is None:
+            raise ValueError(f'{site}: select one of {choices}')
+        if unit not in choices:
+            raise ValueError(f'{site}: {unit} is not authorized')
+        units[node.name] = (site, unit)
+    if not units:
+        raise ValueError('no hardware contractions to replay')
+    return units
+
+
+def replay(hw, graph, units=None):
     """Keep the captured graph except for hardware contractions and BF16 sign clamp."""
     class Hardware(hw.Replay):
         clamps = 0
+
+        def run_node(self, n):
+            if units is not None and n.name in units:
+                self.unit = units[n.name][1]
+            return super().run_node(n)
 
         def call_function(self, target, args, kwargs):
             if target == torch.ops.aten.relu.default:
@@ -70,16 +117,18 @@ def tensor_digest(value):
 
 
 @torch.no_grad()
-def produce(fx, out):
+def produce(fx, out, selected=None):
     manifest = json.loads((fx / 'fx_manifest.json').read_text())
     if not manifest.get('native_fp8'):
         raise ValueError('expected a native FP8 export')
-    sources = {name: digest(fx / name) for name in ('model.pt2', 'fixtures.safetensors', 'parity.json')}
+    names = ('model.pt2', 'fixtures.safetensors', 'parity.json', 'policy.json')
+    sources = {name: digest(fx / name) for name in names}
     for name, sha in sources.items():
         if manifest['files'][name]['sha256'] != sha:
             raise ValueError(f'{name} differs from fx_manifest.json')
     hw = hardware()
     graph = torch.export.load(fx / 'model.pt2').module()
+    units = select_units(hw, graph, json.loads((fx / 'policy.json').read_text()), selected)
     fixtures = load_file(fx / 'fixtures.safetensors')
     cases = json.loads((fx / 'parity.json').read_text())['cases']
     keys = [k for case in cases for k in case['inputs'] + case['outputs']]
@@ -98,10 +147,8 @@ def produce(fx, out):
             if (base.shape != saved.shape or base.dtype != saved.dtype
                     or tensor_digest(base) != tensor_digest(saved)):
                 raise ValueError(f'unchanged graph differs from {name}')
-        engine = replay(hw, graph)
+        engine = replay(hw, graph, units)
         values = tree_leaves(engine.run(*args))
-        if not engine.calls:
-            raise ValueError('no hardware contractions replayed')
         for name, value in zip(outputs, values, strict=True):
             saved = fixtures[name]
             if value.shape != saved.shape or value.dtype != saved.dtype:
@@ -113,9 +160,9 @@ def produce(fx, out):
     out.mkdir(parents=True, exist_ok=False)
     target = out / 'goldens.safetensors'
     save_file(goldens, target)
-    seal = {'unit': 'mxu1', 'ipt_variant': VARIANT, 'hardware_sources': SOURCES, 'torch': torch.__version__,
-            'producer_sha256': digest(Path(__file__)), 'source_sha256': sources, 'baseline_exact': True,
-            'goldens_sha256': digest(target), 'cases': records}
+    seal = {'units': dict(units.values()), 'ipt_variant': VARIANT, 'hardware_sources': SOURCES,
+            'torch': torch.__version__, 'producer_sha256': digest(Path(__file__)), 'source_sha256': sources,
+            'baseline_exact': True, 'goldens_sha256': digest(target), 'cases': records}
     (out / 'seal.json').write_text(json.dumps(seal, indent=2, sort_keys=True) + '\n')
     return seal
 
@@ -124,6 +171,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fx', type=Path)
     parser.add_argument('out', type=Path)
+    parser.add_argument('--unit', action='append', default=[], metavar='SITE=UNIT',
+                        help='the unit selected for a site that authorizes more than one')
     args = parser.parse_args()
     torch.set_num_threads(1)
-    produce(args.fx, args.out)
+    produce(args.fx, args.out, dict(choice.split('=', 1) for choice in args.unit))
