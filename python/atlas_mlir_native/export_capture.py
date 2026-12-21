@@ -167,8 +167,8 @@ class _HostPanels(torch.nn.Module):
         super().__init__()
         self.rows, self.shape, self.split, self.join = rows, shape, split, join
 
-    def forward(self, x, **kwargs):
-        y = self.rows(_split(x) if self.split else x, **kwargs)
+    def forward(self, x, *args, **kwargs):
+        y = self.rows(_split(x) if self.split else x, *args, **kwargs)
         return _crop(y, self.shape) if self.join else y
 
 
@@ -274,13 +274,18 @@ def _rule(node):
     return node.meta.get("m2m_authored_annotation", {}).get("rule")
 
 
-def _panel_paths(model):
-    """Find whole input and output grids carried through private chains of pointwise calls."""
+def _panel_rows():
+    """Rules that run on any padded panels. A normalization spells its logical rows over them."""
     from .row_capture import ACTIVATIONS
 
+    return (*ACTIVATIONS.values(), *_NORMS)
+
+
+def _panel_paths(model):
+    """Find whole input and output grids carried through private chains of panel rows."""
     def path(node):
         chain = []
-        while _rule(node) in ACTIVATIONS.values() and len(node.users) == 1:
+        while _rule(node) in _panel_rows() and len(node.users) == 1:
             chain.append(node)
             node, = node.users
         return node, chain
@@ -317,25 +322,33 @@ class _ExportQuantizer(RowQuantizer):
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
-            if report and (node.target in ACTIVATIONS or report["rule"] in ("layer_norm", "rms_norm", "softmax")):
-                # Pointwise activations take any panels. A row reduction needs its whole row in one tile.
+            if report and (node.target in ACTIVATIONS or report["rule"] in _NORMS + ("softmax",)):
+                # Pointwise activations take any panels, and normalizations spell their rows over panels.
+                # A softmax needs its whole row in one tile.
                 x = node.args[0].meta["val"]
-                if x.dtype != BF16 or x.ndim < 2 or (tuple(x.shape) != (32, 32) and node.target not in ACTIVATIONS):
+                if x.dtype != BF16 or x.ndim < 2 or x.shape[-1] < 2:
                     raise CaptureRefusal(f"{node.name} ({report['rule']}): requires BF16 of rank two or more "
-                                         "and a complete tile for a row reduction")
+                                         f"and two or more lanes, not {x.dtype} {tuple(x.shape)}")
+                if tuple(x.shape) != (32, 32) and report["rule"] == "softmax":
+                    raise CaptureRefusal(f"{node.name} (softmax): requires BF16 of rank two or more "
+                                         f"on one complete tile, not {tuple(x.shape)}")
 
 
-def _host_panels(model, tiled):
-    """Place each other pointwise activation on the padded panels of its logical host value.
+_NORMS = ("rms_norm", "layer_norm")
 
-    A chain keeps its panels into the next activation or a PACK, and otherwise
-    crops them back. A PACK read only by linears packs each panel of any other
-    logical value. Return the source sites that split a logical input and the
-    source sites that keep their panels.
+
+def _host_panels(model, tiled, digest):
+    """Place each other panel row on the padded panels of its logical host value.
+
+    A chain keeps its panels into the next panel row or a PACK, and otherwise
+    crops them back. A normalization that is not on one complete tile is spelled
+    over its panels. A PACK read only by linears packs each panel of any other
+    logical value. Return the source sites that split a logical input, the
+    source sites that keep their panels, and the spelled sites.
     """
-    from .row_capture import ACTIVATIONS
+    from .row_capture import Spell
 
-    kept, split = {}, set()
+    kept, split, spelled = {}, set(), set()
     window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
         if window and node.target is _relu and _rule(node.args[0]) is None:
@@ -344,19 +357,26 @@ def _host_panels(model, tiled):
                 node.target = _panel_relu
                 split.add(node.meta["m2m_authored_annotation"]["site"])
             continue
-        if node.op != "call_module" or _rule(node) not in ACTIVATIONS.values() or node in tiled:
+        if node.op != "call_module" or _rule(node) not in _panel_rows():
             continue
         shape = tuple(node.args[0].meta["val"].shape)
         if shape == (32, 32):
             continue
         site = node.meta["m2m_authored_annotation"]["site"]
+        rows = model.get_submodule(node.target)
+        if _rule(node) in _NORMS:
+            rows = type(rows)(Spell(_rule(node), digest, shape[-1]), rows.rms)
+            setattr(model, node.target, rows)
+            spelled.add(site)
+        if node in tiled:
+            continue
         user = next(iter(node.users)) if len(node.users) == 1 else None
-        keep = user is not None and _rule(user) in (*ACTIVATIONS.values(), "atlas.pack_fp8")
+        keep = user is not None and _rule(user) in (*_panel_rows(), "atlas.pack_fp8")
         if node.args[0] not in kept:
             split.add(site)
         if keep:
             kept[node] = site
-        setattr(model, node.target, _HostPanels(model.get_submodule(node.target), shape, site in split, not keep))
+        setattr(model, node.target, _HostPanels(rows, shape, site in split, not keep))
     for node in list(model.graph.nodes):
         x = node.args[0] if node.target is _pack else None
         if (x is None or x in tiled or x in kept or tuple(x.meta["val"].shape) == (32, 32)
@@ -371,7 +391,7 @@ def _host_panels(model, tiled):
         node.update_arg(0, parts)
         site = kept[node] = node.meta["m2m_authored_annotation"]["site"]
         split.add(site)
-    return split, set(kept.values())
+    return split, set(kept.values()), spelled
 
 
 def quantizer(design, source, bundle, bindings, selected=None):
@@ -504,9 +524,10 @@ def _host_operations(source, reports):
             if n.op == "call_function" and n.target is not operator.getitem and str(n.target) not in authored]
 
 
-def lineage(source, deployed, reports, bindings, design, *, ports=False, panelled=(), split=(), kept=()):
+def lineage(source, deployed, reports, bindings, design, *, ports=False, panelled=(), split=(), kept=(),
+            spelled=()):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
-    from .row_capture import ACTIVATIONS, claim_row
+    from .row_capture import ACTIVATIONS, _epsilon, _reference, claim_row
 
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
     hosts = {row["site"] for row in _host_operations(source, reports)}
@@ -568,6 +589,28 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             _require(layout == [-1, width], "changed activation layout")
         return node
 
+    def spell(tiles, shape):
+        """Claim each output tile of a spelled normalization and return its input tiles."""
+        program = "rms_norm" if site.target is torch.ops.aten.rms_norm.default else "layer_norm"
+        width, count = shape[-1], -(-shape[-1] // 32)
+        # The norm module sits at its site, or inside the host panels that wrap it.
+        lanes = [f"_m2m_authored_{site.name}.{inner}operation.lanes" for inner in ("", "rows.")]
+        inputs = []
+        for n, tile in enumerate(tiles):
+            operands, *attributes = claim(tile, torch.ops.atlas_contract.row_span.default)
+            _require(attributes == [program, width, _epsilon(site, program == "rms_norm"), n % count, design.sha256]
+                     and operands[:count] == (inputs[-count:] if n % count else operands[:count]),
+                     f"{site.name}: changed spelled row")
+            if n % count == 0:
+                inputs.extend(operands[:count])
+                extra = operands[count:]
+                words = _reference(program, design.sha256).lanes().tobytes()
+                _require(len(extra) <= 1 and all(bound.get(v.name) in lanes for v in extra)
+                         and all(_bytes(deployed.state_dict[bound[v.name]]) == words for v in extra),
+                         f"{site.name}: changed lane tile")
+            _require(operands[count:] == extra, f"{site.name}: changed lane tile")
+        return tuple(inputs)
+
     def contraction(node, binding):
         identity = _tile_identity(design, binding["unit"])
         codes, exponent, bias = (frozen[n.name] if n is not None else None for n in site.args[2:5])
@@ -604,7 +647,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 _require(window == [dim, 0, size], "changed output crop")
         weight = torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32))
         origin = producer.args[0]
-        while origin.target in ACTIVATIONS:
+        while origin.target in ACTIVATIONS or origin.name in spelled:
             origin = origin.args[0]
         panel_input = ports and origin.name in inputs or producer.args[0].name in kept or producer.name in kept
         packs = {}
@@ -706,6 +749,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append((site.args[0], node))
         elif site.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default):
             pending.append(contraction(node, bindings[site.name]))
+        elif site.name in spelled:
+            shape = tuple(site.args[0].meta["val"].shape)
+            value = spell(node if isinstance(node, tuple) else uncrop(node, shape), shape)
+            pending.append((site.args[0], unsplit(value, shape) if site.name in split else value))
         elif site.name not in hosts:
             shape = tuple(site.args[0].meta["val"].shape)
             if site.target in ACTIVATIONS and shape != (32, 32) and not isinstance(node, tuple):
@@ -920,12 +967,12 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     output.mkdir(parents=True, exist_ok=False)
     saved = output / "deployed.pt2"
     tiled = _panel_paths(model)
-    split, kept = _host_panels(model, tiled)
+    split, kept, spelled = _host_panels(model, tiled, design.sha256)
     inputs, layout = _input_panels(model, inputs, tiled)
     panelled = _save(model, inputs, saved, tiled)
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
-                      split=split, kept=kept)
+                      split=split, kept=kept, spelled=spelled)
     lowered = origins
     if panels and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
         from .window_panels import panelize

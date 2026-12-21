@@ -15,6 +15,7 @@ from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
 from atlas_mlir_native.export_capture import assemble, capture, output_ports, panels
 from atlas_mlir_native.export_loader import load_export
+from atlas_mlir_native.row_capture import spelled
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
@@ -135,6 +136,23 @@ def test_terminal_activation_on_one_padded_panel(tmp_path):
     assert len(golden) == counts["VEXP"] == counts["VRECIP_BF16"] == 1
 
 
+@pytest.mark.parametrize("row,shape,before", [
+    (torch.nn.RMSNorm(50, elementwise_affine=False), (1, 5, 40), False),
+    (torch.nn.LayerNorm(40, elementwise_affine=False), (1, 5, 40), True),
+    (torch.nn.RMSNorm(20, elementwise_affine=False), (1, 5, 20), True),
+])
+def test_norm_over_a_partial_or_wide_row(tmp_path, row, shape, before):
+    source = _export(tmp_path / "source", shape=shape, row=row, before=before)
+    out = tmp_path / "placed"
+    golden, counts = _place(source, out, {"1" if before else "0": "mxu1"})
+    assert not json.loads((out / "source.json").read_text())["host_operations"]
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    program = "rms_norm" if isinstance(row, torch.nn.RMSNorm) else "layer_norm"
+    stages = spelled(program, row.normalized_shape[0], design.sha256)["stages"]
+    # Five rows are one row group, so each spelled stage runs once.
+    assert len(golden) == 2 and counts["VREDSUM_ROW_BF16"] == sum(s[1] == "VREDSUM_ROW_BF16" for s in stages)
+
+
 class _HostSigmoid(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -175,7 +193,6 @@ def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, sha
     assert len(rows) == 2 and torch.all(matrix[5:] == 0.5) and torch.all(matrix[:, 40:] == 0.5)
 
 
-
 class _AddLinear(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -194,6 +211,26 @@ def test_pack_of_a_host_value_takes_padded_panels(tmp_path):
     program = torch.export.load(out / "deployed.pt2")
     packs = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.pack_fp8.default]
     assert [tuple(n.args[0].meta["val"].shape) for n in packs] == [(32, 32)] * 2
+
+
+class _HostNorm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+        self.norm = torch.nn.RMSNorm(40, elementwise_affine=False)
+
+    def forward(self, x):
+        y = self.linear(x)
+        return y * self.norm(y)
+
+
+def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
+    source = _export(tmp_path / "source", module=_HostNorm, shapes=[(1, 5, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert [op["site"] for op in record["host_operations"]] == ["mul"]
+
 
 def test_site_permissions_reach_placed_tiles(tmp_path):
     both = ["mxu0", "mxu1"]

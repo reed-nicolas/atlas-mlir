@@ -226,7 +226,7 @@ def test_window_relu_after_host_arithmetic(conv, design, tmp_path):
     program._atlas_export_prefix = "layer." + source._atlas_export_prefix
     bindings = {}
     model, reports = rewrite(program, capture.quantizer(design, program, conv, bindings))
-    split, kept = capture._host_panels(model, capture._panel_paths(model))
+    split, kept, _ = capture._host_panels(model, capture._panel_paths(model), "")
     path = tmp_path / "window.pt2"
     capture._save(model, inputs, path)
     saved = torch.export.load(path)
@@ -277,7 +277,7 @@ def test_window_relu_and_pack_stay_together_for_panelize():
     linear.meta["m2m_authored_annotation"] = {"rule": "atlas.qlinear"}
     graph.output((linear,))
     model = torch.fx.GraphModule({"conv": torch.nn.Identity(), "linear": torch.nn.Identity()}, graph)
-    capture._host_panels(model, set())
+    capture._host_panels(model, set(), "")
     assert pack.args[0] is relu
 
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 
+import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
 from torch.utils._pytree import tree_leaves
@@ -120,11 +121,14 @@ def _row(target, args, kwargs):
         gate = unary("rcp", binary("add", 0x3f80, unary("exp", negative)))
         result = binary("mul", x, gate) if target == aten.silu.default else gate
     else:
-        if x.ndim != 2 or x.shape[1] != 32:
-            raise ValueError("row reduction replay requires complete 32-column rows")
+        x = x.reshape(-1, x.shape[-1])
 
         def total(data):
-            return rtl.row_sum(data)[:, None]
+            # Reduce 32-lane chunks padded with +0, then the chunk sums, until one column remains.
+            while data.shape[1] > 1:
+                padded = np.pad(data, ((0, 0), (0, -data.shape[1] % 32)))
+                data = rtl.row_sum(padded.reshape(-1, 32)).reshape(len(data), -1)
+            return data
 
         def word(number):
             return torch.tensor(number, dtype=torch.bfloat16).view(torch.uint16).item()
@@ -151,7 +155,7 @@ def _row(target, args, kwargs):
             square = binary("mul", x, x) if layer else unary("square", x)
             variance = binary("mul", total(square), inv)
             scale = unary("rcp", unary("sqrt", binary("add", variance, word(eps))))
-        result = binary("mul", x, scale)
+        result = binary("mul", x, scale).reshape(value.shape)
     return torch.from_numpy(result).view(torch.bfloat16)
 
 
