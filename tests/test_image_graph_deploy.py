@@ -94,7 +94,7 @@ def flipped(value):
 
 @pytest.fixture(scope="module")
 def deployed(cumsum, tmp_path_factory):
-    from atlas_mlir.image_graph import link, select_groups
+    from atlas_mlir.image_graph import link, plan_images
     from atlas_mlir_native.export_capture import capture
     from merlin.oot.repository import hooks
 
@@ -118,8 +118,9 @@ def deployed(cumsum, tmp_path_factory):
         seal = json.loads((root / "goldens/seal.json").read_text())
         assert sha256(expected).hexdigest() == seal["cases"][case.index]["outputs"][key]
         # Before linking, check the host region natively on independently captured boundary values.
-        selection = select_groups(PlacedProgram(source.read_text(), design))
-        _, _, hosts = PlacedProgram(source.read_text(), design).image_graph(selection)
+        program = PlacedProgram(source.read_text(), design)
+        selection = plan_images(program, design.software["programming"]["image_capacity"])
+        _, _, hosts = program.image_graph(selection)
         (symbol, region), = hosts.items()
         compiled = native.compile_program(region, root / "boundary", name=symbol)
         captured = {"fixture": boundary(cumsum, arguments[live]), "flipped": boundary(cumsum, flipped(arguments[live]))}
@@ -346,23 +347,23 @@ def _chain(row):
 
 
 def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path):
-    from atlas_mlir.image_graph import link, select_groups
+    from atlas_mlir.image_graph import link, plan_images
 
     design, cases = deployed
+    capacity = design.software["programming"]["image_capacity"]
     row = cases[0]
     options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
     host = tmp_path / "host.mlir"
     host.write_text(_host_only(row))
-    assert select_groups(PlacedProgram(host.read_text(), design)) == {}
+    assert plan_images(PlacedProgram(host.read_text(), design), capacity) == {}
     with pytest.raises(ValueError, match="at least one placed image"):
         link(host, tmp_path / "host", **options)
     assert not (tmp_path / "host").exists()
 
     chain = tmp_path / "chain.mlir"
     chain.write_text(_chain(row))
-    assert len(PlacedProgram(chain.read_text(), design).dispatches) == 10
-    with pytest.raises(ValueError, match="longer than the 8-member group search"):
-        select_groups(PlacedProgram(chain.read_text(), design))
+    # Ten connected dispatches fit one image, beyond the bounded group search.
+    assert plan_images(PlacedProgram(chain.read_text(), design), capacity) == {tuple(range(10)): "atlas_image_0"}
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     selection = {tuple(range(5)): "first", tuple(range(5, 10)): "second"}
