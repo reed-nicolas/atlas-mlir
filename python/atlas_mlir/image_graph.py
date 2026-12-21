@@ -1,20 +1,21 @@
 """Link Atlas group images with compiled host regions, as Merlin tutorial 08 does.
 
-By default each maximal group that Merlin's group search admits becomes one
-Atlas image. A caller can pass its own selection, which Merlin checks. The OOT
-compiler refuses any image that exceeds Atlas capacity. Each host
-span is compiled twice. The RV64 object from this repository's host profile is
-the deployed build. Merlin's native loader builds the verification library.
+By default the placed dispatches are cut into images that fit the
+image capacity declared in the Atlas spec. A caller can pass its own selection.
+Merlin checks either one, and the OOT compiler still refuses an emitted image
+that exceeds instruction memory. Each host span is compiled twice. The RV64
+object from this repository's host profile is the deployed build. Merlin's
+native loader builds the verification library.
 """
 
+import math
 from pathlib import Path
 
 import numpy as np
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.compiler.frontend import ir
-from merlin.compiler.schedule.program import group, group_candidates
 from merlin.oot.grading.probe import compile as compile_oot
-from merlin.oot.placement import PlacedProgram
+from merlin.oot.placement import PlacedProgram, image_ports
 from merlin.oot.repository.dispatch_checks import verify_image_graph
 from merlin.runtime.device_image import link_runtime_calls
 from merlin.runtime.host_phase import HostProfile
@@ -27,43 +28,63 @@ from .toolchain import data_root
 ROOT = data_root()
 
 
-def select_groups(program):
-    """Map each maximal admitted group, and each ungrouped dispatch, to one image symbol."""
-    # Check a complete chain directly before the bounded subgroup search.
-    indices = tuple(range(len(program.dispatches)))
-    if len(indices) > 1:
-        try:
-            group(program.schedule, indices)
-        except ValueError:
-            pass
-        else:
-            return {indices: "atlas_image_0"}
-    # Independent output tiles can each have a long chain of private producers.
-    # Cut after each sink and let Merlin check every resulting connected group.
-    calls = {row.call for row in program.dispatches}
-    cuts = [0] + [i + 1 for i, row in enumerate(program.dispatches)
-                  if not any(use.operation in calls for v in row.call.results for use in v.uses)]
-    if len(cuts) > 2:
-        chains = [tuple(range(a, b)) for a, b in zip(cuts, cuts[1:])]
-        try:
-            for chain in chains:
-                if len(chain) > 1:
-                    group(program.schedule, chain)
-        except ValueError:
-            pass
-        else:
-            return {chain: f"atlas_image_{i}" for i, chain in enumerate(chains)}
-    found = group_candidates(program.schedule)
-    if found["limit_reached"]:
-        raise ValueError("the group search stopped at its candidate limit, so pass a selection")
-    spans = [set(group.indices) for group in found["groups"]]
-    maximal = sorted({tuple(sorted(s)) for s in spans if not any(s < other for other in spans)})
-    covered = [i for indices in maximal for i in indices]
-    if len(covered) != len(set(covered)):
-        raise ValueError(f"a connected run is longer than the {found['max_members']}-member group search, "
-                         "so pass a selection")
-    rows = maximal + [(i,) for i in range(len(program.dispatches)) if i not in covered]
-    return {indices: f"atlas_image_{n}" for n, indices in enumerate(sorted(rows))}
+class CapacityError(ValueError):
+    """One placed dispatch needs more than an Atlas image holds."""
+
+
+def _slots(types, capacity):
+    # Each port takes whole slots, and an FP8 port reserves the slot of a BF16 tile.
+    return sum(-(-math.prod(t.get_shape()) * max(t.element_type.bitwidth, 16) // 8 // capacity["slot_bytes"])
+               for t in types)
+
+
+def _fits(rows, capacity):
+    inputs, outputs = image_ports(rows, independent=True)
+    incoming = _slots((v.type for v in inputs), capacity)
+    outgoing = _slots((v.type for v in outputs), capacity)
+    frame = (incoming + outgoing) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+    return (incoming <= capacity["input_slots"] and outgoing <= capacity["output_slots"]
+            and frame <= capacity["frame_bytes"])
+
+
+def _cuts(rows, capacity):
+    """Prefer complete chains and balance equal slices to reduce register pressure."""
+    calls = {row.call for row in rows}
+    sinks = {i + 1 for i, row in enumerate(rows)
+             if not any(use.operation in calls for v in row.call.results for use in v.uses)}
+    cuts = [0]
+    while (first := cuts[-1]) < len(rows):
+        end = complete = first
+        while end < len(rows) and _fits(rows[first:end + 1], capacity):
+            end += 1
+            if end in sinks:
+                complete = end
+        if end == first:
+            raise CapacityError(f"placed dispatch {rows[first].function.sym_name.data} exceeds image capacity, "
+                                "so placement must split it")
+        cuts.append(complete if complete > first else end)
+
+    # Equal slices can also reuse the same binary. Keep the greedy launch count.
+    width, tail = divmod(len(rows), len(cuts) - 1)
+    if not tail and len(cuts) > 2:
+        equal = range(0, len(rows) + 1, width)
+        if all(b in sinks and _fits(rows[a:b], capacity) for a, b in zip(equal, equal[1:])):
+            return equal
+    return cuts
+
+
+def plan_images(program, capacity):
+    """Pack adjacent dispatches up to each host or unit boundary."""
+    rows = program.dispatches
+    selection, first = {}, 0
+    for end, row in enumerate(rows, 1):
+        if end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call:
+            continue
+        cuts = _cuts(rows[first:end], capacity)
+        for a, b in zip(cuts, cuts[1:]):
+            selection[tuple(range(first + a, first + b))] = f"atlas_image_{len(selection)}"
+        first = end
+    return selection
 
 
 def sink_allocations(text):
@@ -97,11 +118,15 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     """Compile every image and host region of a placed program and check the linked graph."""
     text, out = sink_allocations(Path(source).read_text()), Path(out).resolve()
     program = PlacedProgram(text, design)
+    capacity = design.software["programming"]["image_capacity"]
     if selection is None:
-        selection = select_groups(program)
+        selection = plan_images(program, capacity)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
-    graph, slices, hosts = program.image_graph(selection)
+    graph, slices, hosts = program.image_graph(selection, independent=True)
+    for indices in selection:
+        if not _fits([program.dispatches[i] for i in indices], capacity):
+            raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
     images, regions = {}, {}
     for symbol, sliced in slices.items():
         path = out / symbol / "slice.mlir"
@@ -125,7 +150,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
                            "native_sha256": sha256_file(verifier["library"]),
                            "arguments": verifier["arguments"], "results": verifier["results"]}
     link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
-    record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
+    record = verify_image_graph(text, selection, out / "linked.mlir", design=design, independent=True)
     record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
                   host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)

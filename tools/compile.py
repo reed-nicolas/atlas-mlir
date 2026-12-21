@@ -98,7 +98,7 @@ def checked_input(source: Path, context: dict):
         raise ValueError("Atlas vector images require verified materialized tile-reuse boundaries")
     expected = Counter()
     vector_bindings = design.software.get("elementwise_mappings", {})
-    pack_scales, binary_sites, biases = {}, {}, set()
+    pack_scales, binary_sites, biases = {}, {}, {}
     for vector in vectors:
         instruction = vector_bindings[vector.mapping]["instruction"]["id"]
         expected[instruction] += 1
@@ -108,10 +108,12 @@ def checked_input(source: Path, context: dict):
             binary_sites[vector.function.sym_name.data] = instruction, index, operation.immediate_bits
             if index is not None:
                 expected["VLI_ALL"] += 1
-        if vector.mapping == "bias" and len(vector.call.operands) == 2 and vector.call.operands[1].type.get_shape() == (32,):
-            biases.add(vector.function.sym_name.data)
-            expected["VLI_ALL"] += 1
-            expected["VREDMAX_BF16"] += 2
+        if vector.mapping == "bias" and len(vector.call.operands) == 2:
+            row = vector.call.operands[1]
+            if row.type.get_shape() == (32,) and row not in biases:
+                biases[row] = vector.function.sym_name.data
+                expected["VLI_ALL"] += 1
+                expected["VREDMAX_BF16"] += 2
         elif vector.mapping == "pack_fp8":
             pack_scales[vector.function.sym_name.data] = operation.scale_code
     for mapping_id, dispatched in by_mapping.items():
@@ -128,7 +130,7 @@ def checked_input(source: Path, context: dict):
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
-    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, binary_sites, biases, operands
+    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, binary_sites, set(biases.values()), operands
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -375,8 +377,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         else:
             lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
                   ["--allow-unregistered-dialect"])
-        lower("tile.mlir", "virtual.mlir",
-              [f"lower-atlas-tile-to-virtual=abi-report=abi.json window-base={geometry.input_base}"])
+        options = f"abi-report=abi.json window-base={geometry.input_base}"
+        if placed:
+            options += " share-inputs=true"
+        lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
         abi_path = work / "abi.json"
         abi = json.loads(abi_path.read_text())
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:

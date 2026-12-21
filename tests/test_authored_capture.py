@@ -413,7 +413,7 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         assert record["byte_flip"]["changed_byte_count"] == 1
 
 
-def test_chain_reloads_shared_parameters_without_duplicating_ports(placed, tmp_path):
+def test_chain_loads_each_shared_parameter_once(placed, tmp_path):
     from frozen_image import check_shared_parameters
 
     design, directory = placed
