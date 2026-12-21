@@ -12,6 +12,8 @@ from safetensors.torch import load_file, save_file
 import torch
 from torch.utils._pytree import tree_leaves
 
+from atlas_mlir.export_intake import wrapper_prefix
+
 
 # atlas-torchao eea3fae. The replay imports the FX registrations and integer accumulator by name.
 SOURCES = {
@@ -79,16 +81,19 @@ def select_units(hw, graph, policy, selected=None):
     selected = dict(selected or {})
     if not set(selected) <= set(policy['sites']):
         raise ValueError('selected units name unknown sites')
-    units = {}
+    units, names = {}, {}
     for node in graph.graph.nodes:
-        if node.op != 'call_function' or node.target not in hw.CONTRACTIONS:
-            continue
-        stack = node.meta.get('nn_module_stack')
-        site = list(stack.values())[-1][0] if stack else None
-        if site not in policy['sites']:
-            raise ValueError(f'{node.name} has no export site')
+        if node.op == 'call_function' and node.target in hw.CONTRACTIONS:
+            stack = node.meta.get('nn_module_stack')
+            if not stack:
+                raise ValueError(f'{node.name} has no export site')
+            names[node] = list(stack.values())[-1][0]
+    # The export may wrap the model whose modules the policy names.
+    prefix = wrapper_prefix(names.values(), policy['sites']) if names else ''
+    for node, name in names.items():
+        site = name.removeprefix(prefix)
         codes = (policy['sites'][site].get('weight') or {}).get('codes')
-        if codes is not None and (node.args[2].op, node.args[2].target) != ('get_attr', codes):
+        if codes is not None and (node.args[2].op, node.args[2].target) != ('get_attr', prefix + codes):
             raise ValueError(f'{node.name} does not read the weight codes of site {site}')
         unit = resolve_unit(policy, site, selected.get(site))
         units[node.name] = (site, unit)

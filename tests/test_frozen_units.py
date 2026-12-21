@@ -307,6 +307,25 @@ def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
         check([layer, rms], replace(design, software={**design.software, "row_programs": other}))
 
 
+class _Chunk(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 64)
+
+    def forward(self, x):
+        scale, shift = self.linear(x).chunk(2, -1)
+        return x * scale + shift
+
+
+def test_projections_of_a_host_operation_keep_their_index(tmp_path):
+    source = _export(tmp_path / "source", module=_Chunk, shapes=[(32, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert [op["target"] for op in record["host_operations"]] == [
+        "aten.chunk.default", "aten.mul.Tensor", "aten.add.Tensor"]
+
+
 def test_site_permissions_reach_placed_tiles(tmp_path):
     both = ["mxu0", "mxu1"]
     mixed = {"0": "mxu0", "2": "mxu1"}
@@ -377,8 +396,10 @@ def test_policy_may_cover_more_than_the_exported_part(tmp_path, monkeypatch):
     bundle = export_capture.load_export(source.root)
     data = dict(bundle.metadata)
     other = {"kind": "linear", "status": "quantized", "weight": {"codes": "other.weight_codes"}}
-    data["quantized_sites"] = [*data["quantized_sites"], "other"]
-    data["policy"] = {**data["policy"], "sites": {**data["policy"]["sites"], "other": other}}
+    table = {**other, "kind": "embedding", "weight": {"codes": "table.weight_codes"}}
+    data["quantized_sites"] = [*data["quantized_sites"], "other", "table"]
+    data["policy"] = {**data["policy"], "sites": {**data["policy"]["sites"], "other": other, "table": table}}
+    data["buffer_inventory"] = {**data["buffer_inventory"], "table.weight_codes": {}}
     monkeypatch.setattr(export_capture, "load_export", lambda root: replace(bundle, metadata=data))
     _place(source, tmp_path / "placed", {"0": "mxu1", "2": "mxu1"})
     data["buffer_inventory"] = {**data["buffer_inventory"], "other.weight_codes": {}}
