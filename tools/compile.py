@@ -223,7 +223,8 @@ def lower_placed_tiles(text, mappings):
         operation = context.get_op(f"atlas_tile.{tile}")
         Rewriter.replace_op(op, operation.create(operands=inputs, result_types=op.result_types,
                                                   attributes=attrs, location=location))
-        Rewriter.erase_op(dispatch.function)
+    for function in dict.fromkeys(dispatch.function for dispatch in dispatches):
+        Rewriter.erase_op(function)
     if not named_vectors:
         return print_generic(module), connected
     stream = StringIO()
