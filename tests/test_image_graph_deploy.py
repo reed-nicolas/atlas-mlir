@@ -1,5 +1,6 @@
 """Deploy two MLP images around a host cumsum and grade the linked program on Penguin."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import numpy as np
 import pytest
 import torch
+from atlas_mlir.deploy_placed import PlacedStages
 from merlin.compiler.frontend import ir
 from merlin.contracts import load_design
 from merlin.oot.placement import PlacedProgram
@@ -252,6 +254,30 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
         second.write_bytes(second.read_bytes() + b" ")
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)
+
+
+@dataclass
+class OneBrokenFixture(PlacedStages):
+    broken: int = 0
+
+    def build(self, out):
+        if self.fixture == self.broken:
+            raise ValueError(f"fixture {self.fixture} is broken")
+        return super().build(out)
+
+
+@pytest.mark.parametrize("broken", (0, 1))
+def test_deploy_fails_with_either_fixture_and_keeps_both(cumsum, tmp_path, broken):
+    from atlas_mlir.deploy import deploy
+
+    out = tmp_path / "deployment"
+    with pytest.raises(ValueError, match=f"fixture {broken} is broken"):
+        deploy(cumsum.root, out=out, stages=OneBrokenFixture(load_design(SPEC), cumsum, False, broken=broken))
+    first, second = (json.loads((root / "deploy-status.json").read_text()) for root in (out, out / "fixtures/1"))
+    assert first["status"] == "INCOMPLETE" and first["error"] == f"fixture {broken} is broken"
+    assert ("package" in first["completed"]) == (broken == 1)
+    assert second["status"] == ("PACKAGED" if broken == 0 else "INCOMPLETE")
+    assert second.get("error") == (None if broken == 0 else "fixture 1 is broken")
 
 
 def _rewrite(path, old, new):
