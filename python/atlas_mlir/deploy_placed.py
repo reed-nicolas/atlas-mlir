@@ -10,6 +10,8 @@ from . import deployment_gate, deployment_kit, deployment_link
 from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
+BF16_HALF_ROW_BYTES = 64 // 2
+
 
 def _grid(tensors, ports):
     """Check that equal ports tile one logical (..., N) tensor row-major, the last row and column zero-padded."""
@@ -23,11 +25,16 @@ def _grid(tensors, ports):
     return rows, width * size, height, span * size
 
 
+def direct_panels(tensors, ports):
+    # A single panel can still contain a padded tail.
+    return len(ports) == len(tensors) and (len(ports) != 1 or ports[0].shape == tensors[0].shape)
+
+
 def _panels(buffers, tensors, ports):
     """Map logical fixture bytes to the ordered arguments or returns of the checked entry."""
     import numpy as np
 
-    if len(ports) == len(tensors):
+    if direct_panels(tensors, ports):
         for tensor, port in zip(tensors, ports, strict=True):
             if (tensor.dtype.lower(), tensor.shape, tensor.nbytes) != (port.element, port.shape, port.nbytes):
                 raise Refusal('fixture and placed interface disagree')
@@ -43,7 +50,7 @@ def _join(buffers, tensors, ports):
     """Crop the returned panels back to the logical results. Padded tails are layout, not results."""
     import numpy as np
 
-    if len(ports) == len(tensors):
+    if direct_panels(tensors, ports):
         return tuple(buffers)
     rows, width, height, span = _grid(tensors, ports)
     parts = [np.frombuffer(b, dtype=np.uint8).reshape(height, span) for b in buffers]
@@ -127,7 +134,8 @@ class PlacedStages:
         from .exactness.penguin_model import penguin_binary
 
         self.runner = penguin_binary()
-        binder = image_binder(data_root(), design=self.design, penguin=self.runner)
+        # Linked groups need the same cycle bound as the whole-frame Penguin check.
+        binder = image_binder(data_root(), design=self.design, penguin=self.runner, max_cycles=50_000_000)
 
         def bind(image, kind):
             invoke = binder(image, kind)
@@ -340,9 +348,12 @@ class PlacedStages:
                 if (bound.compile_sha256 != image.compile_sha256 or run['image_sha256'] != programs[i]
                         or run['executable_sha256'] != runner_sha or run['cycles'] != runtime['launches'][i]['cycles']):
                     raise Refusal(f'placed {label} launch differs from the deployed image')
-                expected_dma = Counter((op, port['address'], port['bytes'])
-                                       for op, role in [('load', 'inputs'), ('store', 'outputs')]
-                                       for port in image.abi[role])
+                expected_dma = Counter()
+                for op, role in [('load', 'inputs'), ('store', 'outputs')]:
+                    for port in image.abi[role]:
+                        size = BF16_HALF_ROW_BYTES if port['layout'] == 'bf16_row' else port['bytes']
+                        for offset in range(0, port['bytes'], size):
+                            expected_dma[op, port['address'] + offset, size] += 1
                 if Counter((d['op'], d['addr'], d['bytes']) for d in run['dma']) != expected_dma:
                     raise Refusal('placed DMA traffic differs from the bound ports')
                 timings.append(run)

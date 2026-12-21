@@ -216,6 +216,20 @@ def execute_copies(program, inputs, visits=None, runtime=None):
 
 
 class VirtualSpillingTest(unittest.TestCase):
+    def test_single_use_splats_sink_instead_of_spilling(self):
+        body = [f'%s0 = "atlas.virtual_start"() : () -> {STATE}']
+        for i in range(32):
+            body.append(f'%v{i} = "atlas.virtual_vpu_splat"() {{bits = {i} : i32}} : () -> {BF16}')
+        for i in range(32):
+            body.append(f'%s{i+1} = "atlas.virtual_output_bf16"(%s{i}, %v{i}) '
+                        f'{{index = {i} : i32}} : ({STATE}, {BF16}) -> {STATE}')
+        source = wrap([*body, f'return %s32 : {STATE}'])
+        self.assertNotEqual(run(source, '--lower-atlas-virtual-to-machine').returncode, 0)
+        result = run(source, '--spill-atlas-virtual', '--lower-atlas-virtual-to-machine')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('"atlas.vli"'), 32)
+        self.assertIn('stores = 0 : i32', result.stdout)
+
     def test_pressure_in_one_loop_does_not_demote_an_unrelated_loop_phi(self):
         for choose_fast in (False,True):
             with self.subTest(choose_fast=choose_fast):

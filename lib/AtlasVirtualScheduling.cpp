@@ -452,8 +452,9 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
   // Boundary tiles move one register at a time, each transfer waited for
   // before the next instruction issues.
   if (isa<VirtualInputBF16RowOp>(op))
-    return blocking(Unit::Dma, timing::dmaTransferCycles(kAtlasBF16RowBytes, false) +
-                                   kAtlasBF16TileWords + 2 * vload.latency);
+    return blocking(Unit::Dma, timingOf("vli.all").latency + 2 * vstore.latency +
+                                   2 * timing::dmaTransferCycles(kAtlasBF16RowBytes / 2, false) +
+                                   3 * vload.latency + 2 * timingOf("vredmax.bf16").latency);
   if (isa<VirtualInputBF16Op, VirtualInputFP8Op>(op))
     return blocking(Unit::Dma, registersOf(isa<VirtualInputFP8Op>(op)) *
                                    (registerLoad + vload.latency));

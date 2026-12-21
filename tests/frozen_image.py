@@ -15,6 +15,7 @@ from merlin.verification.numerical import load_program
 from safetensors.torch import load_file
 from xdsl.dialects.builtin import ArrayAttr
 
+from atlas_mlir.deploy_placed import BF16_HALF_ROW_BYTES
 from test_hardware_goldens import goldens
 from test_mixed_matrix_image import ROOT, check_pair
 
@@ -27,7 +28,11 @@ def _transfers(abi, timing):
     expected = Counter()
     for name, operation in (("inputs", "load"), ("outputs", "store")):
         for slot in abi[name]:
-            expected[operation, slot["address"], slot["bytes"]] += 1
+            if slot["layout"] == "bf16_row":
+                for offset in (0, BF16_HALF_ROW_BYTES):
+                    expected[operation, slot["address"] + offset, BF16_HALF_ROW_BYTES] += 1
+            else:
+                expected[operation, slot["address"], slot["bytes"]] += 1
     actual = Counter((t["op"], t["addr"], t["bytes"]) for t in timing["dma"])
     return actual, expected
 
@@ -54,8 +59,9 @@ def check_frozen_image(design, export, root, case, joined):
     record = _compile(source, source.with_name("context.json"), root)
     assert record["connected_image"]["dispatches"] == list(range(len(joined)))
     counts = record["device_image"]["instruction_counts"]
-    for name in ("VMATMUL_MXU1", "VFP8PACK", "VLI_ALL", "VMUL_BF16", "VADD_BF16", "VRELU"):
+    for name in ("VMATMUL_MXU1", "VFP8PACK", "VMUL_BF16", "VADD_BF16", "VRELU"):
         assert counts[name] == 2
+    assert counts["VLI_ALL"] == counts["VREDMAX_BF16"] == 4
     assert {k: v["immediate_bits"] for k, v in record["physical_scale_immediates"].items()} == {
         r["function"]: r["immediate_bits"] for r in joined.values() if r["mapping"] == "scale"}
     runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
@@ -131,5 +137,6 @@ def check_shared_parameters(design, root, out):
     assert len(image.abi["inputs"]) == 3
     for slot in image.abi["inputs"]:
         if slot["bytes"] == 64:
-            expected["load", slot["address"], 64] += 1
+            for offset in (0, BF16_HALF_ROW_BYTES):
+                expected["load", slot["address"] + offset, BF16_HALF_ROW_BYTES] += 1
     assert actual == expected

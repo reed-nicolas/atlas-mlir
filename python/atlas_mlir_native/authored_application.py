@@ -16,6 +16,7 @@ from merlin.runtime.native import rename_phase
 from merlin.runtime.static import static_driver
 from xdsl.dialects.math import FmaOp
 
+from atlas_mlir.deploy_placed import direct_panels
 from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
@@ -653,13 +654,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         return name
 
     def boundary(names, records, *, join):
-        if len(names) == len(records):
+        panels = [types[n] for n in names]
+        if direct_panels(records, panels):
             return names
         record, = records
         entry = "join_outputs" if join else "split_inputs"
         name = "out" if join else "input"
         types[name] = Param(name, record.dtype.lower(), record.shape)
-        sources.append(_panel_copy(entry, types[name], [types[n] for n in names], join=join))
+        sources.append(_panel_copy(entry, types[name], panels, join=join))
         reads, writes = (names, [name]) if join else ([name], names)
         steps.append((entry, reads, writes, None))
         entries.append((entry, None))

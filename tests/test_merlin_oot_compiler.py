@@ -93,7 +93,7 @@ class AtlasTileTests(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("scale_code", refused.stderr)
 
-    def test_bias_broadcast_requires_the_original_row_word(self):
+    def test_bias_broadcast_checks_both_halves_without_scalar_copies(self):
         source = """module {
   func.func @bias(%a: tensor<32x32xbf16>, %b: tensor<32xbf16>) -> tensor<32x32xbf16> {
     %out = "atlas_tile.bias"(%a, %b) : (tensor<32x32xbf16>, tensor<32xbf16>) -> tensor<32x32xbf16>
@@ -101,11 +101,19 @@ class AtlasTileTests(unittest.TestCase):
   }
 }"""
         machine = self.opt(source, "--lower-atlas-tile-to-virtual", "--atlas-compile").stdout
-        wrong = machine.replace('kind = "lw", offset = 32 : i32', 'kind = "lw", offset = 36 : i32', 1)
-        self.assertNotEqual(machine, wrong)
-        refused = subprocess.run([BIN / "atlas-emit", "-"], input=wrong, text=True, capture_output=True)
-        self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("VLOAD reads a word its writer did not write", refused.stderr)
+        self.assertNotIn('"atlas.scalar_store"', machine)
+        self.assertEqual(machine.count('kind = "col_max"'), 2)
+        for field, changed, reason in (
+            ('immediate = 65408', 'immediate = 65535', "BF16 row padding"),
+            ('kind = "col_max"', 'kind = "col_min"', "BF16 row broadcast"),
+            ('immediate = -2016', 'immediate = -2048', "DRAM"),
+        ):
+            with self.subTest(field=field):
+                wrong = machine.replace(field, changed, 1)
+                self.assertNotEqual(machine, wrong)
+                refused = subprocess.run([BIN / "atlas-emit", "-"], input=wrong, text=True, capture_output=True)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(reason, refused.stderr)
 
     @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
     def test_pack_scales_and_immediates_are_checked_at_their_source_sites(self):

@@ -97,13 +97,17 @@ def checked_input(source: Path, context: dict):
         raise ValueError("Atlas vector images require verified materialized tile-reuse boundaries")
     expected = Counter()
     vector_bindings = design.software.get("elementwise_mappings", {})
-    pack_scales, immediates = {}, {}
+    pack_scales, immediates, biases = {}, {}, set()
     for vector in vectors:
         expected[vector_bindings[vector.mapping]["instruction"]["id"]] += 1
         operation = vector.elementwise()
         if vector.mapping == "scale":
             immediates[vector.function.sym_name.data] = operation.immediate_bits
             expected["VLI_ALL"] += 1
+        elif vector.mapping == "bias":
+            biases.add(vector.function.sym_name.data)
+            expected["VLI_ALL"] += 1
+            expected["VREDMAX_BF16"] += 2
         elif vector.mapping == "pack_fp8":
             pack_scales[vector.function.sym_name.data] = operation.scale_code
     for mapping_id, dispatched in by_mapping.items():
@@ -120,7 +124,7 @@ def checked_input(source: Path, context: dict):
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
-    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, immediates, operands
+    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, immediates, biases, operands
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -186,6 +190,7 @@ def lower_placed_tiles(text, mappings):
         if dispatch.is_elementwise and dispatch.mapping in ("pack_fp8", "scale"):
             field = "scale_code" if dispatch.mapping == "pack_fp8" else "immediate_bits"
             attrs[field] = IntegerAttr(getattr(dispatch.elementwise(), field), i32)
+        if dispatch.is_elementwise and dispatch.mapping in ("pack_fp8", "scale", "bias"):
             location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
             named_vectors = True
         Rewriter.replace_op(op, operation.create(operands=op.operands, result_types=op.result_types,
@@ -213,7 +218,7 @@ def vector_sites(word_map, image):
     return sites
 
 
-def check_image(design, image, products, *, mappings, residency, pack_scales=None, immediates=None, sites=None):
+def check_image(design, image, products, *, mappings, residency, pack_scales=None, immediates=None, biases=(), sites=None):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
@@ -262,9 +267,11 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             if "destination" in operands:
                 loaded.pop(operands["destination"] & ~1, None)
             if name == "VLI_ALL":
-                if source not in immediates or operands["immediate"] != immediates[source]:
+                expected = 0xff80 if source in biases else immediates.get(source)
+                if operands["immediate"] != expected:
                     raise ValueError(f"word {pc}: VLI_ALL immediate differs from verified source {source}")
-                loaded[operands["destination"]] = source, pc
+                if source in immediates:
+                    loaded[operands["destination"]] = source, pc
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
@@ -308,7 +315,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
-     immediates, operands) = checked_input(source, context)
+     immediates, biases, operands) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -328,7 +335,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         passes = []
 
         def lower(src, dest, names, flags=()):
-            debug_info = ["--mlir-print-debuginfo"] if pack_scales or immediates else []
+            debug_info = ["--mlir-print-debuginfo"] if pack_scales or immediates or biases else []
             subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                             src, "-o", dest], cwd=work, check=True)
             passes.extend(name.partition("=")[0] for name in names)
@@ -361,12 +368,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if not image:
             raise ValueError("native emitter returned no instructions")
         sites = None
-        if pack_scales or immediates:
+        if pack_scales or immediates or biases:
             word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
             sites = vector_sites(word_map, image)
         counts, acknowledged, packed, multiplied = check_image(
             design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales,
-            immediates=immediates, sites=sites,
+            immediates=immediates, biases=biases, sites=sites,
         )
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")

@@ -5,6 +5,7 @@
 #include "Atlas/AtlasGeneratedArtifact.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasTarget.h"
+#include "Atlas/AtlasTileContractVerification.h"
 #include "Atlas/AtlasVirtualAllocation.h"
 #include "Atlas/AtlasPackLoop.h"
 #include "Atlas/AtlasStream.h"
@@ -353,21 +354,27 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
     if (!op) return failure();
     if (contractString(op, "name") == VirtualInputBF16RowOp::getOperationName()) {
       auto commands = contractI32Array(op, "tile_commands");
-      if (commands.size() != 4 || llvm::any_of(commands, [&](int32_t id) {
+      using Row = BF16RowCommands;
+      if (commands.size() != Row::Count || llvm::any_of(commands, [&](int32_t id) {
             return id < 0 || unsigned(id) >= tiles.size();
           })) return failure();
-      const Tile &dma = tiles[commands[0]], &wait = tiles[commands[1]];
-      if (dma.kind != "dma_load" || dma.bytes != kAtlasBF16RowBytes ||
-          wait.kind != "dma_wait" || wait.after != std::vector<int32_t>{commands[0]}) return failure();
-      constexpr unsigned stride = kAtlasBF16RowBytes / 2;
-      for (unsigned half = 0; half < 2; ++half) {
-        int32_t id = commands[2 + half];
-        const Tile &load = tiles[id];
-        if (load.kind != "vload" || load.vmem != dma.vmem + half * kAtlasRegisterBytes ||
-            load.after != std::vector<int32_t>{commands[1]}) return failure();
+      const Tile &pad = tiles[commands[Row::Pad]], &saved = tiles[commands[Row::SaveHigh]];
+      const Tile &restore = tiles[commands[Row::RestoreHigh]];
+      if (pad.kind != "vstore" || saved.kind != "vstore" || restore.kind != "vload" ||
+          saved.vmem != pad.vmem + kAtlasRegisterBytes || restore.vmem != saved.vmem ||
+          restore.after != std::vector<int32_t>{commands[Row::SaveHigh]}) return failure();
+      spillReads.insert(commands[Row::RestoreHigh]);
+      constexpr unsigned bytes = kAtlasBF16RowBytes / 2;
+      for (unsigned i : {Row::HighDMA, Row::LowDMA}) {
+        const Tile &dma = tiles[commands[i]], &wait = tiles[commands[i + 1]], &load = tiles[commands[i + 2]];
+        if (dma.kind != "dma_load" || dma.bytes != bytes || dma.vmem != pad.vmem ||
+            wait.kind != "dma_wait" || wait.after != std::vector<int32_t>{commands[i]} ||
+            load.kind != "vload" || load.vmem != pad.vmem ||
+            load.after != std::vector<int32_t>{commands[i + 1]}) return failure();
+        int32_t id = commands[i + 2];
         rowLoads.insert(id);
-        for (unsigned row = 0; row < kAtlasTileSide; ++row)
-          d.reads.push_back({id, commands[0], load.vmem + row * stride, stride, half * stride / 4, false});
+        d.reads.push_back({id, commands[i], pad.vmem, bytes, 0, false});
+        d.reads.push_back({id, commands[Row::Pad], pad.vmem + bytes, kAtlasRegisterBytes - bytes, bytes / 4, false});
       }
     }
     if (contractString(op, "name") == VirtualRawPackFP8Op::getOperationName()) {
