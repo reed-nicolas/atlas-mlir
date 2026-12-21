@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+from check_compiled_tile import mxu0_operand_domain
 from check_delay_floors import require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
@@ -21,11 +22,15 @@ from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
 from merlin.oot.repository import hooks, manifest
 from merlin.runtime.device_image import publish_image
-from xdsl.dialects.builtin import IntegerAttr, NameLoc, StringAttr, UnitAttr, UnknownLoc, i32
+from xdsl.dialects.builtin import Float8E4M3FNType, IntegerAttr, NameLoc, StringAttr, UnitAttr, UnknownLoc, i32
+from xdsl.ir import BlockArgument
 from xdsl.printer import Printer
 from xdsl.rewriter import Rewriter
 
 ROOT = Path(__file__).resolve().parents[1]
+# The RTL VFP8PACK (atlas_mlir_native.pack_lane) clamps overflow to 0x7E or 0xFE and flushes
+# underflow and NaN to +0, so an in-image pack writes exponent fields 1 to 15 and no NaN code.
+PACK_EXPONENT_FIELDS = (1, 15)
 
 
 sys.path.insert(0, str(ROOT / "python"))
@@ -111,7 +116,34 @@ def checked_input(source: Path, context: dict):
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
-    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales
+    operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
+    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, operands
+
+
+def mxu0_operands(module, tiles, vectors, design):
+    """Name the host inputs and in-image packs that each MXU0 contraction multiplies."""
+    from merlin.compiler.frontend.ir import entry_function
+
+    domain = mxu0_operand_domain(design)
+    entry = entry_function(module).body.block
+    packs = {row.call: row.function.sym_name.data for row in vectors if row.elementwise().scale_code is not None}
+    inputs, sources = set(), set()
+    for tile, attrs in tiles:
+        if attrs["mapping"].data != "mxu0_matmul":
+            continue
+        for value in tile.operands:
+            if not isinstance(value.type.element_type, Float8E4M3FNType):
+                continue
+            if isinstance(value, BlockArgument) and value.block is entry:
+                inputs.add(value.index)
+            elif value.owner in packs:
+                sources.add(packs[value.owner])
+            else:
+                raise ValueError("an MXU0 operand must be a host input or an in-image pack")
+    low, high = domain["exponent_range"]
+    if sources and not low <= PACK_EXPONENT_FIELDS[0] <= PACK_EXPONENT_FIELDS[1] <= high:
+        raise ValueError("an in-image pack can write FP8 codes outside the declared MXU0 operand domain")
+    return domain | {"inputs": sorted(inputs), "packs": sorted(sources)}
 
 
 def lower_placed_tiles(text, mappings):
@@ -244,7 +276,8 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
-    text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales = checked_input(source, context)
+    (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
+     operands) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -284,6 +317,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
+        if operands is not None:
+            abi["mxu0_operands"] = operands
         lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
