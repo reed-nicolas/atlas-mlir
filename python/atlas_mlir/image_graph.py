@@ -28,6 +28,7 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 
 from atlas_mlir_native.authored_host import compile_static_host
+from .deployment_link import _parallel
 from .toolchain import bin_dir, data_root
 
 ROOT = data_root()
@@ -103,7 +104,14 @@ def plan_images(program, capacity):
     return selection
 
 
-def sink_allocations(text):
+def rewrite(text, *edits):
+    """Apply each edit to one parse of a placed program. A program no edit changes keeps its text."""
+    module = ir.parse(text)
+    changed = [edit(module) for edit in edits]
+    return ir.print_generic(module) if any(changed) else text
+
+
+def sink_allocations(module):
     """Give each host consumer of an operand-free tensor.empty an allocation in its own host span.
 
     CSE can share one empty between operations that a placed dispatch separates.
@@ -112,7 +120,6 @@ def sink_allocations(text):
     call separates from the allocation gets a copy just before it. Contiguous
     host spans stay as they are.
     """
-    module = ir.parse(text)
     block = ir.entry_function(module).body.block
     ops = list(block.ops)
     order = {op: n for n, op in enumerate(ops)}
@@ -142,12 +149,11 @@ def sink_allocations(text):
             position = order[user] + 1
         if not empty.results[0].uses:
             block.erase_op(empty)
-    return ir.print_generic(module) if changed else text
+    return changed
 
 
-def localize_splats(text):
+def localize_splats(module):
     """Keep shared padding constants out of the tensor-only host call ABI."""
-    module = ir.parse(text)
     block = ir.entry_function(module).body.block
     region, constants, changed = 0, {}, False
     for op in list(block.ops):
@@ -163,13 +169,12 @@ def localize_splats(text):
             if not value.uses:
                 block.erase_op(value.owner)
             changed = True
-    return ir.print_generic(module) if changed else text
+    return changed
 
 
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
-    text, out = sink_allocations(Path(source).read_text()), Path(out).resolve()
-    text = localize_splats(text)
+    text, out = rewrite(Path(source).read_text(), sink_allocations, localize_splats), Path(out).resolve()
     program = PlacedProgram(text, design)
     capacity = image_capacity(design)
     if selection is None:
@@ -180,13 +185,15 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     for indices in selection:
         if not _fits(program, [program.dispatches[i] for i in indices], capacity):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
-    images, regions = {}, {}
-    for symbol, sliced in slices.items():
+
+    def compile_image(symbol):
         path = out / symbol / "slice.mlir"
         path.parent.mkdir(parents=True)
-        path.write_text(sliced)
+        path.write_text(slices[symbol])
         compile_oot(ROOT, path, path.parent / "compiled", context=context, design=design_path)
-        images[symbol] = path, path.parent / "compiled/compile.json"
+        return path, path.parent / "compiled/compile.json"
+
+    images, regions = _parallel(compile_image, list(slices)), {}
     profile = HostProfile.load(ROOT)
     for symbol, region in hosts.items():
         path = out / symbol / "host.mlir"

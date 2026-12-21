@@ -491,7 +491,7 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
 
 
 def test_padding_constant_stays_in_each_host_region():
-    from atlas_mlir.image_graph import localize_splats
+    from atlas_mlir.image_graph import localize_splats, rewrite
 
     text = """builtin.module {
       func.func private @device(tensor<32xbf16>) -> tensor<32xbf16>
@@ -503,8 +503,8 @@ def test_padding_constant_stays_in_each_host_region():
         func.return %d : tensor<32xbf16>
       }
     }"""
-    result = localize_splats(text)
+    result = rewrite(text, localize_splats)
     first, lhs, _, second, rhs, _ = ir.entry_function(ir.parse(result)).body.block.ops
     assert lhs.operands[0].owner is first and rhs.operands[0].owner is second
     assert first.properties == second.properties
-    assert localize_splats(result) == result
+    assert rewrite(result, localize_splats) == result
