@@ -107,7 +107,7 @@ def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32):
 
     if isinstance(x, tuple):
         codes = tuple(pack(panel) for panel in x)
-    elif x.shape == (32, 32):
+    elif x.ndim == 2:
         codes = pack(x)
     else:
         codes = _crop([pack(part) for part in _split(x)], x.shape)
@@ -855,7 +855,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append((site.args[0], value))
         elif site.target is torch.ops.atlas.quantize_act.default:
             shape = tuple(site.args[0].meta["val"].shape)
-            logical = not isinstance(node, tuple) and shape != (32, 32)
+            logical = not isinstance(node, tuple) and len(shape) != 2
             if logical:
                 node = uncrop(node, shape)
             panels = node if isinstance(node, tuple) else (node,)

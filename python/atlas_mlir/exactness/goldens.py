@@ -107,14 +107,14 @@ def _row(target, args, kwargs):
     if target in (aten.softmax.int, aten._softmax.default):
         import numpy as np
 
-        from atlas_mlir_native.reference_eval.device import bf16_bits
-
         if (value.ndim < 2 or not value.numel() or value.dtype not in (torch.bfloat16, torch.float32)
                 or kwargs or len(args) not in (2, 3) or args[1] not in (-1, value.ndim - 1)
                 or (args[2:] != (False,) if target == aten._softmax.default
                     else args[2:] not in ((), (None,), (value.dtype,)))):
             raise ValueError("expected last-axis softmax without a dtype change")
-        x = (value.view(torch.uint16).numpy() if value.dtype == torch.bfloat16 else bf16_bits(value.numpy()))
+        x = value.to(torch.bfloat16).view(torch.uint16).numpy()
+        if value.dtype == torch.float32:
+            x = np.where(np.isnan(value.numpy()), np.uint16(0x7fc0), x)
         x = x.reshape(-1, x.shape[-1])
         peak = x[:, :1]
         for column in range(1, x.shape[1]):
