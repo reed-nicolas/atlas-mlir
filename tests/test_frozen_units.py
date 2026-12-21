@@ -1,6 +1,7 @@
 """Check export authority through authored placement and compiled, restored hardware words."""
 from functools import partial
 import json
+import math
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -11,7 +12,7 @@ from safetensors.torch import load_file
 
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
-from atlas_mlir_native.export_capture import capture
+from atlas_mlir_native.export_capture import assemble, capture, output_ports, panels
 from atlas_mlir_native.export_loader import load_export
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
@@ -21,18 +22,23 @@ from merlin.verification.numerical import load_program
 from test_mixed_matrix_image import ROOT, check_pair
 
 
-def _export(path, *, width=32, allowed=None, sites=None):
+def _export(path, *, width=32, allowed=None, sites=None, shape=None):
     activate()
     from exporter import quant_export
     from scripts.tile_flow.export_module import export_module
 
     def build():
+        if shape:
+            layer = torch.nn.Linear(shape[-1], 50)
+            with torch.no_grad():
+                layer.weight[32:] *= 16  # a distinct exponent for the tail panel
+            return torch.nn.Sequential(layer).bfloat16()
         if width == 64:
             return torch.nn.Sequential(torch.nn.Linear(64, 32, bias=False)).bfloat16()
         return torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.ReLU(),
                                    torch.nn.Linear(32, 32), torch.nn.ReLU()).bfloat16()
 
-    cases = [(torch.randn(32, width, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),)
+    cases = [(torch.randn(shape or (32, width), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),)
              for seed in (41, 42)]
     # Use the exporter's actual permission arguments, which export_module does not expose.
     export = partial(quant_export.export, allowed_mxu=allowed, site_allowed_mxu=sites)
@@ -55,36 +61,52 @@ def _place(source, out, expected, *, selected=None, fixture=0):
     interface = lowered / "forward/interface.mlir"
     placed = PlacedProgram(interface.read_text(), design)
     mappings = [d.mapping for d in placed.dispatches if d.is_tile]
+    case = source.fixtures[fixture]
+    rows = -(-math.prod(case.inputs[0].shape[:-1]) // 32)
     assert mappings == [unit + "_matmul" for site, unit in expected.items()
-                        for _ in range(source.metadata["policy"]["sites"][site]["weight"]["codes_shape"][1] // 32)]
+                        for _ in range(rows * math.prod(-(-n // 32) for n in
+                                                        source.metadata["policy"]["sites"][site]["weight"]["codes_shape"]))]
     compiled = out / "compiled"
     compile_oot(ROOT, interface, compiled, context=interface.with_name("context.json"))
     data = load_program(bundle, "forward", io_only=True)
     arguments = tuple(v.tobytes() for v in data.arguments)
     live = [a["index"] for a in json.loads((bundle / "bundle.json").read_text())["programs"][0]["arguments"]
             if a["kind"] == "input"]
-    case = source.fixtures[fixture]
     x = torch.frombuffer(bytearray(case.inputs[0].read_bytes()), dtype=torch.bfloat16).reshape(case.inputs[0].shape)
-    assert [arguments[i] for i in live] == [p.contiguous().view(torch.uint8).numpy().tobytes() for p in x.split(32, 1)]
+    ports = panels(x) if record["panels"]["input"] else (x,)
+    assert [arguments[i] for i in live] == [_bytes(p) for p in ports]
     tensor = load_file(out / "goldens/goldens.safetensors")[case.outputs[0].name]
-    golden = tensor.view(torch.uint8).numpy().tobytes()
+    authored = [torch.from_numpy(v.view("uint16")).view(torch.bfloat16) for v in data.goldens]
+    golden = tuple(_bytes(p) for p in (output_ports(tensor, authored) if record["panels"]["output"] else (tensor,)))
     graph = torch.export.load(source.graph_path).module()
     hw = goldens.hardware()
     units = goldens.select_units(hw, graph, source.metadata["fx_policy"], expected)
 
     def replay(changed):
-        value = x.clone()
-        value[:, :32] = torch.frombuffer(bytearray(changed), dtype=torch.bfloat16).reshape(32, 32)
-        result = goldens.replay(hw, graph, units).run(value)
-        return (result.contiguous().view(torch.uint8).numpy().tobytes(),)
+        value = (torch.frombuffer(bytearray(changed), dtype=torch.bfloat16).reshape(32, 32), *ports[1:])
+        result = goldens.replay(hw, graph, units).run(assemble(value, tuple(x.shape)))
+        return tuple(_bytes(p) for p in (output_ports(result, authored) if record["panels"]["output"] else (result,)))
 
     runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]).resolve()
-    image, _, _, grade = check_pair(out, interface, compiled, design, runner, arguments, (golden,), replay, 0, live=live[0])
+    image, _, _, grade = check_pair(out, interface, compiled, design, runner, arguments, golden, replay, 0, live=live[0])
     if len(live) > 1 and set(expected.values()) == {"mxu0"}:
-        wrong = goldens.replay(hw, graph).run(x).contiguous().view(torch.uint8).numpy().tobytes()
+        wrong = (_bytes(goldens.replay(hw, graph).run(x)),)
         assert wrong != golden
-        assert not grade("wrong-unit", arguments, (wrong,))["passed"]
+        assert not grade("wrong-unit", arguments, wrong)["passed"]
     return golden, image.record["device_image"]["instruction_counts"]
+
+
+def _bytes(value):
+    return value.contiguous().view(torch.uint8).numpy().tobytes()
+
+
+def test_leading_dimension_and_tails_reach_placed_tiles(tmp_path):
+    # Five rows under one leading dimension, K 40 and N 50: every panel edge has a tail.
+    source = _export(tmp_path / "tails", shape=(1, 5, 40))
+    for case in source.fixtures:
+        golden, counts = _place(source, tmp_path / str(case.index), {"0": "mxu1"}, fixture=case.index)
+        assert len(golden) == 2 and counts["VFP8PACK"] == counts["VADD_BF16"] == 2
+        assert counts["VMATMUL_MXU1"] == counts["VMATMUL_ACC_MXU1"] == 2
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):

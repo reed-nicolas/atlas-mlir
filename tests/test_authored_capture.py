@@ -587,18 +587,32 @@ def test_frozen_unit_is_local_to_site():
         resolve_unit(None, "a")
 
 
+def _readout(lhs, rhs, seed):
+    return lhs.clone()
+
+
+def _readout_fake(lhs, rhs, seed):
+    return torch.empty_like(lhs)
+
+
 @pytest.mark.parametrize("word", [1, 0x7f80, 0x0080])
 def test_frozen_restore_checks_raw_and_scaled_domain(word):
     from atlas_mlir_native.export_capture import _Reference
+    from m2m.contract_tile import register_implementation, tile
+
+    pins = ("test", "readout", "design", "contract")
+    register_implementation(*pins, _readout, fake=_readout_fake)
 
     class Restore(torch.nn.Module):
         def forward(self, x):
-            return x * (2.0 ** -18)
+            return tile(x, x, *pins) * (2.0 ** -18), x * x
 
     value = torch.tensor([word], dtype=torch.uint16).view(torch.bfloat16)
     model = torch.export.export(Restore(), (value,)).module()
     with pytest.raises(ValueError, match="finite normal"):
         _Reference(model).run(value)
+    # A host multiply is not a tile restore and stays unchecked.
+    _Reference(torch.export.export(Restore(), (value.new_ones(1),)).module()).run(value.new_ones(1))
 
 
 def test_frozen_mxu0_preserves_the_previous_k_panel():
