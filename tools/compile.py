@@ -109,8 +109,8 @@ def checked_input(source: Path, context: dict):
             index = operation.immediate_index if isinstance(operation, Binary) else 1
             binary_sites[site] = instruction, index, operation.immediate_bits
             if index is not None:
-                # ScaleOp shares equal factors. BinaryOp literals keep their own SplatOp.
-                load_sites[site] = scales.setdefault(operation.immediate_bits, site) if isinstance(operation, Scalar) else site
+                # Equal scale factors and binary literals share the first load of their bits.
+                load_sites[site] = scales.setdefault(operation.immediate_bits, site)
         if vector.mapping == "bias" and len(vector.call.operands) == 2:
             row = vector.call.operands[1]
             if row.type.get_shape() == (32,) and row not in biases:

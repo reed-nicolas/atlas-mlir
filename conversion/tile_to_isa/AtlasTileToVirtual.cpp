@@ -216,7 +216,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         continue;
       }
       if (auto splat = dyn_cast<SplatOp>(tile)) {
-        results[splat.getResult()] = VirtualVPUSplatOp::create(b, loc, bf16, splat.getBitsAttr()).getDst();
+        // Equal literals share one load, as scale factors do.
+        Value &factor = factors[splat.getBitsAttr()];
+        if (!factor)
+          factor = VirtualVPUSplatOp::create(b, loc, bf16, splat.getBitsAttr()).getDst();
+        results[splat.getResult()] = factor;
         continue;
       }
       if (auto binary = dyn_cast<BinaryOp>(tile)) {
