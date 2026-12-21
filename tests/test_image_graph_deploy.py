@@ -1,0 +1,387 @@
+"""Deploy two MLP images around a host cumsum and grade the linked program on Penguin."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+
+import numpy as np
+import pytest
+import torch
+from merlin.compiler.frontend import ir
+from merlin.contracts import load_design
+from merlin.oot.placement import PlacedProgram
+from merlin.oot.repository.dispatch_checks import verify_image_graph
+from merlin.verification import native
+from merlin.verification.numerical import load_program
+from merlin.verification.reference import storage_dtype
+from safetensors.torch import load_file
+from xdsl.dialects.func import CallOp, FuncOp
+
+from test_hardware_goldens import goldens
+from test_mixed_matrix_image import ROOT
+
+SPEC = Path(os.environ["MERLIN_OOT_DESIGN"])
+FLIP = 1  # The sign byte of the first activation.
+
+
+def _bytes(value):
+    return value.contiguous().view(torch.uint8).numpy().tobytes()
+
+
+@pytest.fixture(scope="module")
+def cumsum(tmp_path_factory):
+    from atlas_mlir.torchao import activate
+    from atlas_mlir_native.export_loader import load_export
+
+    activate()
+    if path := os.environ.get("ATLAS_CUMSUM"):
+        return load_export(path)
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class MLPCumsumMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc1 = torch.nn.Linear(32, 32)
+            self.fc2 = torch.nn.Linear(32, 32)
+
+        def forward(self, x):
+            return torch.relu(self.fc2(torch.cumsum(torch.relu(self.fc1(x)), dim=-1)))
+
+    def build():
+        module = MLPCumsumMLP().to(torch.bfloat16)
+        generator = torch.Generator().manual_seed(17)
+        for linear in (module.fc1, module.fc2):
+            with torch.no_grad():
+                linear.weight.copy_(torch.randn(32, 32, generator=generator, dtype=torch.float64) * 32 ** -0.5)
+                linear.bias.copy_(torch.randn(32, generator=generator, dtype=torch.float64) * 32 ** -0.5)
+        return module
+
+    path = tmp_path_factory.mktemp("mlp_cumsum_mlp") / "source"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        samples = [(torch.randn(32, 32, generator=torch.Generator().manual_seed(seed), dtype=torch.float64)
+                    .to(torch.bfloat16),) for seed in (41, 42)]
+        assert export_module(build, samples, samples, algo="atlas_v1_awq_tile_static", out_dir=path)["ok"]
+        make_bundle_manifest(path)
+    return load_export(path)
+
+
+def boundary(cumsum, x):
+    """Replay the sealed FX graph on hardware numerics and keep the values around the host cumsum."""
+    graph = torch.export.load(cumsum.graph_path).module()
+    engine = goldens.replay(goldens.hardware(), graph)
+    node, = (n for n in graph.graph.nodes if n.target is torch.ops.aten.cumsum.default)
+    values, step = {}, engine.run_node
+
+    def run_node(n):
+        values[n.name] = step(n)
+        return values[n.name]
+
+    engine.run_node = run_node
+    x = torch.frombuffer(bytearray(x), dtype=torch.bfloat16).reshape(32, 32)
+    output = engine.run(x)
+    return _bytes(values[node.args[0].name]), _bytes(values[node.name]), _bytes(output)
+
+
+def flipped(value):
+    changed = bytearray(value)
+    changed[FLIP] ^= 0x80
+    return bytes(changed)
+
+
+@pytest.fixture(scope="module")
+def deployed(cumsum, tmp_path_factory):
+    from atlas_mlir.image_graph import link, select_groups
+    from atlas_mlir_native.export_capture import capture
+    from merlin.oot.repository import hooks
+
+    design = load_design(SPEC)
+    cases = {}
+    for case in cumsum.fixtures:
+        root = tmp_path_factory.mktemp(f"cumsum_{case.index}") / "case"
+        capture(ROOT, design, cumsum.root, root, fixture=case.index)
+        report = hooks.lower(ROOT, root / "bundle", [design], root / "lowered", check_level="final",
+                             elements=frozenset({"bf16", "f8E4M3FN"}))
+        assert report["ok"] and report["programs"]["forward"]["check"]
+        hosts = json.loads((root / "source.json").read_text())["host_operations"]
+        assert hosts == [{"site": "cumsum", "target": "aten.cumsum.default"}]
+        source = root / "lowered/forward/interface.mlir"
+        data = load_program(root / "bundle", "forward", io_only=True)
+        manifest, = json.loads((root / "bundle/bundle.json").read_text())["programs"]
+        live, = (r["index"] for r in manifest["arguments"] if r["kind"] == "input")
+        arguments = tuple(a.tobytes() for a in data.arguments)
+        key = f"case_{case.index}.output_0"
+        expected = load_file(root / "goldens/goldens.safetensors")[key].view(torch.uint8).numpy().tobytes()
+        seal = json.loads((root / "goldens/seal.json").read_text())
+        assert sha256(expected).hexdigest() == seal["cases"][case.index]["outputs"][key]
+        # Before linking, check the host region natively on independently captured boundary values.
+        selection = select_groups(PlacedProgram(source.read_text(), design))
+        _, _, hosts = PlacedProgram(source.read_text(), design).image_graph(selection)
+        (symbol, region), = hosts.items()
+        compiled = native.compile_program(region, root / "boundary", name=symbol)
+        captured = {"fixture": boundary(cumsum, arguments[live]), "flipped": boundary(cumsum, flipped(arguments[live]))}
+        assert captured["fixture"][2] == expected and captured["flipped"][2] != expected
+        element, = compiled["arguments"]
+        for relu, total, _ in captured.values():
+            words = np.frombuffer(relu, dtype=np.uint16).copy()
+            words[np.argmax(words & 0x7FFF)] ^= 0x8000
+            for value, agrees in ((relu, True), (words.tobytes(), False)):
+                (host,), _ = native.execute(compiled, [np.frombuffer(value, dtype=storage_dtype(element))
+                                                       .reshape(32, 32)], repeats=1)
+                assert (host.tobytes() == total) is agrees  # A wrong boundary value changes the result.
+        record = link(source, root / "linked", design=design, design_path=SPEC,
+                      context=source.with_name("context.json"))
+        cases[case.index] = dict(root=root, record=record, arguments=arguments, live=live, expected=expected,
+                                 captured=captured, selection=selection, source=source)
+    return design, cases
+
+
+@pytest.mark.parametrize("case", [0, 1])
+def test_cumsum_graph_is_exact_and_fails_wrong_results(deployed, case):
+    from atlas_mlir.exactness.penguin_model import verify_runner
+    from atlas_mlir.image_graph import native_host_binder
+    from merlin.runtime.device_image import image_binder, link_image_calls, load_image
+    from tools.check_penguin_image import check
+
+    design, cases = deployed
+    row = cases[case]
+    root, record, out = row["root"], row["record"], row["root"] / "linked"
+    assert [g["indices"] for g in record["groups"]] == [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]
+    assert len(record["images"]) == 2 and record["hosts"] == ["__merlin_host_0"]
+    host = record["host_regions"]["__merlin_host_0"]
+    assert host["target_triple"] == "riscv64-unknown-elf"
+    assert (out / host["rv64_object"]).read_bytes()[:4] == b"\x7fELF" and host["native_sha256"] != host["rv64_sha256"]
+    module = ir.parse((out / "linked.mlir").read_text())
+    calls = [op for op in ir.entry_function(module).body.block.ops if isinstance(op, CallOp)]
+    assert [c.callee.root_reference.data for c in calls] == ["atlas_image_0", "__merlin_host_0", "atlas_image_1"]
+    declarations = {op.sym_name.data: op for op in module.ops if isinstance(op, FuncOp) and not op.body.blocks}
+
+    runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
+    runner_digest = verify_runner(runner)
+    images = {s: load_image(out / f"{s}/compiled/compile.json", design) for s in ("atlas_image_0", "atlas_image_1")}
+    digests = [sha256(images[s].code).hexdigest() for s in ("atlas_image_0", "atlas_image_1")]
+    seen = []
+    bind_native = native_host_binder(out, record)
+
+    def bind_host(symbol, signature):
+        run = bind_native(symbol, signature)
+        return lambda arguments, context=None: seen.append(arguments[0]) or run(arguments, context)
+
+    invoke = link_image_calls(out / "linked.mlir", design=design, bind=image_binder(ROOT, design=design, penguin=runner),
+                              bind_host=bind_host)
+
+    def execute(name, arguments, reference):
+        timings = []
+        actual, = invoke(list(arguments), timings.append)
+        assert [t["image_sha256"] for t in timings] == digests
+        for timing in timings:
+            assert timing["halt"] == "ecall" and timing["numerics"] == "rtl"
+            assert timing["executable_sha256"] == runner_digest
+        outcome = {"launches": timings, "dma_bytes": sum(d["bytes"] for t in timings for d in t["dma"]),
+                   "golden_sha256": [sha256(reference).hexdigest()], "output_sha256": [sha256(actual).hexdigest()]}
+        (root / f"{name}.json").write_text(json.dumps(outcome, indent=2))
+        return actual
+
+    entry = list(ir.entry_function(module).body.block.args)
+    assert calls[0].arguments[0] is entry[row["live"]] and calls[2].arguments[0] is calls[1].results[0]
+    assert all(v in entry for c in (calls[0], calls[2]) for v in c.arguments[1:])
+
+    def grade(name, x, relu, total, final, *, interlocked=True):
+        """Grade each image call with the whole-frame grader on independently replayed boundary values."""
+        results = []
+        for call, first, golden in ((calls[0], x, relu), (calls[2], total, final)):
+            symbol = call.callee.root_reference.data
+            arguments = [first, *(row["arguments"][entry.index(v)] for v in call.arguments[1:])]
+            result = check(images[symbol], arguments, (golden,), root / name / symbol, runner=runner,
+                           runner_sha256=runner_digest, interlocked=interlocked, design=design,
+                           signature=declarations[symbol].function_type)
+            assert result["completed"] and result["model"]["numerics"] == "rtl" and result["model"]["cycles"] > 0
+            assert result["passed"] == result["memory_exact"]
+            results.append(result)
+        return results
+
+    arguments, expected, live = row["arguments"], row["expected"], row["live"]
+    fixture, flip = row["captured"]["fixture"], row["captured"]["flipped"]
+    assert execute("invoke", arguments, expected) == expected
+    assert seen.pop() == fixture[0]
+    exact = grade("exact", arguments[live], *fixture)
+    assert all(r["passed"] for r in exact)
+    assert all(r["passed"] for r in grade("strict", arguments[live], *fixture, interlocked=False))
+
+    changed = (*arguments[:live], flipped(arguments[live]), *arguments[live + 1:])
+    negative = execute("invoke-flip", changed, flip[2])
+    assert negative == flip[2] and negative != expected
+    assert seen.pop() == flip[0]
+    assert all(a != b for a, b in zip(flip, fixture, strict=True))
+    replayed = grade("replay", changed[live], *flip)
+    mismatch = grade("mismatch", changed[live], fixture[0], flip[1], fixture[2])
+    assert all(r["passed"] for r in replayed) and not any(r["passed"] for r in mismatch)
+    assert [r["actual_memory_sha256"] for r in mismatch] == [r["expected_memory_sha256"] for r in replayed]
+
+    wrong = bytes([expected[0] ^ 1]) + expected[1:]
+    corrupt = grade("corrupt", arguments[live], *fixture[:2], wrong)
+    assert corrupt[0]["passed"] and not corrupt[1]["passed"]
+    assert corrupt[1]["actual_memory_sha256"] == exact[1]["expected_memory_sha256"]
+
+
+def _rewrite(path, old, new):
+    text = path.read_text()
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new))
+
+
+def _misordered(out, row, design):
+    # Both images have the same type, so each binding alone is accepted.
+    text = (out / "linked.mlir").read_text().replace("func.call @atlas_image_0(", "func.call @SWAP(")
+    text = text.replace("func.call @atlas_image_1(", "func.call @atlas_image_0(").replace("@SWAP(", "@atlas_image_1(")
+    ir.parse(text).verify()
+    (out / "linked.mlir").write_text(text)
+
+
+def _stale(out, row, design):
+    # The image was rebuilt after the link recorded its receipt digest.
+    receipt = out / "atlas_image_1/compiled/compile.json"
+    receipt.write_text(receipt.read_text() + "\n")
+
+
+def _edited(out, row, design):
+    # A slice that returns the bias instead of the relu compiles and binds with the same type.
+    from atlas_mlir.image_graph import ROOT as DEPLOY
+    from merlin.oot.grading.probe import compile as compile_oot
+    from merlin.runtime.device_image import link_runtime_calls
+
+    sliced = out / "atlas_image_1/slice.mlir"
+    _rewrite(sliced, '"func.return"(%7) : (tensor<32x32xbf16>) -> ()', '"func.return"(%6) : (tensor<32x32xbf16>) -> ()')
+    shutil.rmtree(out / "atlas_image_1/compiled")
+    compile_oot(DEPLOY, sliced, out / "atlas_image_1/compiled", context=row["source"].with_name("context.json"),
+                design=SPEC)
+    module = ir.parse((out / "linked.mlir").read_text())
+    for op in module.ops:
+        if isinstance(op, FuncOp) and not op.body.blocks:
+            for key in ("merlin_runtime.device_image", "merlin_runtime.compile_receipt", "merlin_runtime.compile_sha256"):
+                op.attributes.pop(key, None)
+    link_runtime_calls(module, {s: (out / s / "slice.mlir", out / s / "compiled/compile.json")
+                                for s in ("atlas_image_0", "atlas_image_1")}, out / "linked.mlir", design=design)
+
+
+def _dropped(out, row, design):
+    # The host cumsum reads the live input, so the first image's escaping result is dropped.
+    _rewrite(out / "linked.mlir", "func.call @__merlin_host_0(%5)", "func.call @__merlin_host_0(%4)")
+
+
+@pytest.mark.parametrize("fault, error", [
+    (_misordered, "disagrees with the canonical"),
+    (_stale, "compile receipt differs"),
+    (_edited, "compiled from a different slice"),
+    (_dropped, "disagrees with the canonical"),
+], ids=["misordered", "stale", "edited", "dropped"])
+def test_cumsum_link_refuses(deployed, tmp_path, fault, error):
+    design, cases = deployed
+    row = cases[0]
+    verify = lambda out: verify_image_graph(row["source"].read_text(), row["selection"], out / "linked.mlir",
+                                            design=design)
+    assert verify(row["root"] / "linked")["graph_sha256"] == row["record"]["graph_sha256"]
+    out = tmp_path / "linked"
+    shutil.copytree(row["root"] / "linked", out)
+    fault(out, row, design)
+    with pytest.raises(ValueError, match=error):
+        verify(out)
+
+
+@pytest.mark.parametrize("fault, error", [("literal", "cumsum: changed host operation"),
+                                          ("keyword", "cumsum: changed operand edge"),
+                                          ("target", "cumsum: changed operand edge")])
+def test_capture_refuses_changed_host_operation(cumsum, deployed, fault, error):
+    from atlas_mlir.export_intake import load_saved_program
+    from atlas_mlir_native import export_capture as capture, mxu1_capture
+
+    design, cases = deployed
+    root = cases[0]["root"]
+    original, _ = load_saved_program(cumsum)
+    changed = torch.export.load(root / "deployed.pt2")
+    receipt = json.loads((root / "source.json").read_text())
+    capture.lineage(original, changed, receipt["reports"], receipt["bindings"], mxu1_capture.register_tile(design))
+    node, = (n for n in changed.graph.nodes if n.target is torch.ops.aten.cumsum.default)
+    if fault == "literal":
+        node.update_arg(1, 0)
+    elif fault == "keyword":
+        exported, = (n for n in original.graph.nodes if n.target is torch.ops.aten.cumsum.default)
+        exported.kwargs = {"dtype": torch.bfloat16}
+        with pytest.raises(ValueError, match=error):  # A dropped keyword literal.
+            capture.lineage(original, changed, receipt["reports"], receipt["bindings"],
+                            mxu1_capture.register_tile(design))
+        node.kwargs = {"dtype": torch.bfloat16}
+        capture.lineage(original, changed, receipt["reports"], receipt["bindings"], mxu1_capture.register_tile(design))
+        node.kwargs = {"dtype": torch.float32}
+    else:
+        node.target = torch.ops.aten.cumprod.default
+    with pytest.raises(ValueError, match=error):
+        capture.lineage(original, changed, receipt["reports"], receipt["bindings"], mxu1_capture.register_tile(design))
+
+
+def _host_only(row):
+    """The cumsum host region alone, placed with the source program's unit table."""
+    source = ir.parse(row["source"].read_text())
+    module = ir.parse((row["root"] / "linked/__merlin_host_0/host.mlir").read_text())
+    module.attributes.update(source.attributes)
+    return ir.print_generic(module)
+
+
+def _chain(row):
+    """The two layers with the host cumsum removed, so ten dispatches form one connected run."""
+    module = ir.parse(row["source"].read_text())
+    block = ir.entry_function(module).body.block
+    calls = [op for op in block.ops if isinstance(op, CallOp)]
+    first, second = calls[4], calls[5]
+    between, op = [], first.next_op
+    while op is not second:
+        between.append(op)
+        op = op.next_op
+    second.operands[0] = first.results[0]
+    for op in reversed(between):
+        block.erase_op(op)
+    return ir.print_generic(module)
+
+
+def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path):
+    from atlas_mlir.image_graph import link, select_groups
+
+    design, cases = deployed
+    row = cases[0]
+    options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
+    host = tmp_path / "host.mlir"
+    host.write_text(_host_only(row))
+    assert select_groups(PlacedProgram(host.read_text(), design)) == {}
+    with pytest.raises(ValueError, match="at least one placed image"):
+        link(host, tmp_path / "host", **options)
+    assert not (tmp_path / "host").exists()
+
+    chain = tmp_path / "chain.mlir"
+    chain.write_text(_chain(row))
+    assert len(PlacedProgram(chain.read_text(), design).dispatches) == 10
+    with pytest.raises(ValueError, match="longer than the 8-member group search"):
+        select_groups(PlacedProgram(chain.read_text(), design))
+    with pytest.raises(ValueError, match="covering each dispatch once"):
+        link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
+    selection = {tuple(range(5)): "first", tuple(range(5, 10)): "second"}
+    record = link(chain, tmp_path / "chain", selection=selection, **options)
+    assert [g["indices"] for g in record["groups"]] == [list(range(5)), list(range(5, 10))]
+    assert [image["symbol"] for image in record["images"]] == ["first", "second"] and record["hosts"] == []
+
+
+def test_native_host_binder_checks_the_recorded_build(deployed):
+    from atlas_mlir.image_graph import native_host_binder
+
+    _, cases = deployed
+    row = cases[0]
+    out = row["root"] / "linked"
+    module = ir.parse((out / "linked.mlir").read_text())
+    signature, = (op.function_type for op in module.ops if isinstance(op, FuncOp) and op.sym_name.data == "__merlin_host_0")
+    record = json.loads(json.dumps(row["record"]))
+    assert callable(native_host_binder(out, record)("__merlin_host_0", signature))
+    record["host_regions"]["__merlin_host_0"]["native_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="native build of @__merlin_host_0 differs"):
+        native_host_binder(out, record)("__merlin_host_0", signature)
