@@ -97,7 +97,7 @@ class FrozenLinear(torch.nn.Module):
         self.output_panels = False
         for n in range(0, weight.shape[0], 32):
             if panel_bias is not None:
-                self.register_buffer(f"bias_{n}", panel_bias[n:n + 32].clone())
+                self.register_buffer(f"bias_{n}", _bias_panel(panel_bias, n))
             for k in range(0, self.depth, 32):
                 self.register_buffer(f"w_{n}_{k}", weight[n:n + 32, k:k + 32].contiguous().view(FP8))
 
@@ -134,9 +134,10 @@ class FrozenLinear(torch.nn.Module):
 class FrozenConv2d(FrozenLinear):
     """The exporter already unfolded NCHW to a matrix of windows before PACK."""
 
-    def __init__(self, identity, weight, shifts):
+    def __init__(self, identity, weight, shifts, bias=None):
         channels, depth = weight.shape
-        super().__init__(identity, torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32)), shifts)
+        padded = torch.nn.functional.pad(weight, (0, -depth % 32, 0, -channels % 32))
+        super().__init__(identity, padded, shifts, bias)
         self.channels = channels
 
     def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt, batch, height, width):
@@ -148,9 +149,12 @@ class FrozenConv2d(FrozenLinear):
             result = result[:rows]
         if self.channels % 32:
             result = torch.ops.aten.slice.Tensor(result, 1, 0, self.channels)
-        if bias is not None:
-            result = vector_capture.bias_bf16(result, bias)
         return result.reshape(batch, height, width, self.channels).permute(0, 3, 1, 2)
+
+
+def _bias_panel(bias, n):
+    panel = bias[n:n + 32]
+    return torch.nn.functional.pad(panel, (0, 32 - len(panel)))
 
 
 def _producer(codes, exponent):
@@ -270,7 +274,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
                                    bias=bias.target if bias is not None else None, activation=shift, shifts=shifts)
         identity = _tile_identity(design, unit)
         if conv:
-            return FrozenConv2d(identity, weight, shifts)
+            return FrozenConv2d(identity, weight, shifts, bias_value)
         return FrozenLinear(identity, weight, shifts, bias_value if n > 32 else None)
 
     return _ExportQuantizer([
@@ -362,7 +366,7 @@ def lineage(source, deployed, reports, bindings, design):
             node, order = claim(node, torch.ops.aten.permute.default)
             node, shape = claim(node, torch.ops.aten.reshape.default)
             _require(order == [0, 3, 1, 2] and shape == [*site.args[7:], channels], "changed output layout")
-        if bias and (conv or channels <= 32):
+        if bias and not conv and channels <= 32:
             node, arg = claim(node, torch.ops.atlas_contract.bias_bf16.default)
             _require(bound[arg.name] == bias and _bytes(deployed.state_dict[bias]) == _bytes(source.state_dict[bias]),
                      "changed bias operand")
@@ -383,11 +387,11 @@ def lineage(source, deployed, reports, bindings, design):
         packs = {}
         for i, row in enumerate(parts(node, (rows + 31) // 32, 0)):
             for j, output in enumerate(parts(row, len(shifts), 1)):
-                if bias and not conv and channels > 32:
+                if bias and (conv or channels > 32):
                     output, arg = claim(output, torch.ops.atlas_contract.bias_bf16.default)
                     key = f"_m2m_authored_{site.name}.bias_{32 * j}"
                     _require(bound[arg.name] == key and _bytes(deployed.state_dict[key]) ==
-                             _bytes(source.state_dict[bias][32 * j:32 * j + 32]), "changed bias panel")
+                             _bytes(_bias_panel(source.state_dict[bias], 32 * j)), "changed bias panel")
                 partial, literal = claim(output, torch.ops.aten.mul.Tensor)
                 _require(literal == 2.0 ** shifts[j], "changed restore literal")
                 for k in reversed(range(0, depth, 32)):

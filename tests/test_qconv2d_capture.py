@@ -90,7 +90,7 @@ def test_conv_capture(conv, captured, design, index):
     counts = Counter(r["target"] for r in calls)
     assert counts["aten.im2col.default"] == counts["atlas_contract.pack_fp8.default"] == 1
     assert counts["merlin_contract.tile.default"] == tiles
-    assert counts["aten.mul.Tensor"] == panels
+    assert counts["aten.mul.Tensor"] == counts["atlas_contract.bias_bf16.default"] == panels
     assert sum(len(r["operands"]) == 3 for r in calls if r["target"] == "merlin_contract.tile.default") == tiles - panels
     report = hooks.lower(ROOT, path / "bundle", [design], path / "lowered", check_level="final",
                          elements=frozenset({"bf16", "f8E4M3FN"}))
@@ -145,7 +145,7 @@ def test_conv_policy(conv, design, fault):
         rewrite(source, capture.quantizer(design, source, bundle, {}))
 
 
-@pytest.mark.parametrize("fault", ["panel", "seed", "restore", "window", "lineage"])
+@pytest.mark.parametrize("fault", ["panel", "bias", "seed", "restore", "window", "lineage"])
 def test_conv_reload(conv, captured, design, fault):
     source, _ = load_saved_program(conv)
     receipt = json.loads((captured / "0/source.json").read_text())
@@ -155,6 +155,10 @@ def test_conv_reload(conv, captured, design, fault):
     if fault == "panel":
         name = program.graph_signature.inputs_to_buffers[first.args[1].name]
         program.state_dict[name].view(torch.uint8)[0, 0] ^= 1
+    elif fault == "bias":
+        last = [n for n in nodes if n.target == torch.ops.atlas_contract.bias_bf16.default][-1]
+        name = program.graph_signature.inputs_to_buffers[last.args[1].name]
+        program.state_dict[name].view(torch.uint8)[-1] ^= 1
     elif fault == "seed":
         second.args = second.args[:6]
     elif fault == "restore":
@@ -219,6 +223,27 @@ def test_window_replay_refuses_unsupported_boundaries(conv):
     engine.env[engine.module.graph.node_copy(op)] = None
     with pytest.raises(Refusal, match="one qconv2d, found 2"):
         check_boundaries(engine, [], bytes)
+
+
+def test_relu_follows_each_private_bias_panel(captured):
+    from atlas_mlir_native.window_panels import panelize
+
+    root = captured / "0"
+    program = torch.export.load(root / "deployed.pt2")
+    origins = json.loads((root / "source.json").read_text())["lineage"]
+    graph = program.graph
+    output = next(node for node in graph.nodes if node.op == "output")
+    value, = output.args[0]
+    with graph.inserting_before(output):
+        relu = graph.call_function(torch.ops.atlas_contract.relu_bf16.default, (value,))
+        relu.meta = value.meta.copy()
+    output.update_arg(0, (relu,))
+    origins["relu"] = [relu.name]
+    panelize(program, origins)
+    biases = [node for node in graph.nodes if node.target == torch.ops.atlas_contract.bias_bf16.default]
+    assert len(biases) > 1
+    assert {node.next.name for node in biases} == set(origins["relu"])
+    assert all(node.next.target == relu.target and node.next.args == (node,) for node in biases)
 
 
 def test_conv_output_byte(conv, design, monkeypatch, tmp_path):
