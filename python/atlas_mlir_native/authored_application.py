@@ -443,8 +443,8 @@ int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t pol
 }}
 int merlin_deployment_run(void) {{
   if (!driver.host || driver.host->active) return -1;
-  const void *inputs[] = {{{', '.join(_address(addr) for addr in sources)}}};
-  void *outputs[] = {{{', '.join(_address(row['address']) for row in outputs)}}};
+  static const void *const inputs[] = {{{', '.join(_address(addr) for addr in sources)}}};
+  static void *const outputs[] = {{{', '.join(_address(row['address']) for row in outputs)}}};
   return merlin_forward(&driver, inputs, outputs, {_address(workspace['address'])}, {workspace['bytes']}u);
 }}
 """
