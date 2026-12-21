@@ -68,7 +68,7 @@ bool isDMA(Operation *op) {
 // around them, and insert-atlas-dma-waits completes every transfer before one.
 // A PACK is no such barrier; transfers stay in flight across its relayout.
 bool isImplicitMemory(Operation *op) {
-  return isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op>(op);
+  return isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op>(op);
 }
 
 // An explicit table, finer than the ops' declared memory effects: a PACK
@@ -93,7 +93,7 @@ Effects effectsOf(Operation *op, bool enhancedVirtualScheduling) {
   else if (auto matmul = dyn_cast<VirtualMXUMatmulOp>(op))
     e.writes = bit(kUnit0 + matmul.getUnit());
   else if (!isDMA(op) &&
-           !isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op,
+           !isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op,
                 VirtualVPUUnaryOp, VirtualVPUBinaryOp, VirtualVPUReduceOp,
                 VirtualVPUSplatOp, VirtualXLUTransposeOp,
                 VirtualScaleConstantOp, VirtualSlotOp,
@@ -451,6 +451,9 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
   static const int registerStore = timing::dmaTransferCycles(kAtlasRegisterBytes, true);
   // Boundary tiles move one register at a time, each transfer waited for
   // before the next instruction issues.
+  if (isa<VirtualInputBF16RowOp>(op))
+    return blocking(Unit::Dma, timing::dmaTransferCycles(kAtlasBF16RowBytes, false) +
+                                   kAtlasBF16TileWords + 2 * vload.latency);
   if (isa<VirtualInputBF16Op, VirtualInputFP8Op>(op))
     return blocking(Unit::Dma, registersOf(isa<VirtualInputFP8Op>(op)) *
                                    (registerLoad + vload.latency));

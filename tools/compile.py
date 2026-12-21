@@ -57,7 +57,7 @@ def checked_input(source: Path, context: dict):
         outlined.verify(module, [design])
         dispatches = outlined.dispatches(module)
         if any(not (row.is_tile or row.is_elementwise) for row in dispatches):
-            raise ValueError("Atlas native images require verified tile or unary calls")
+            raise ValueError("Atlas native images require verified tile or elementwise calls")
         tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
         vectors = [row for row in dispatches if row.is_elementwise]
     else:
@@ -97,11 +97,14 @@ def checked_input(source: Path, context: dict):
         raise ValueError("Atlas vector images require verified materialized tile-reuse boundaries")
     expected = Counter()
     vector_bindings = design.software.get("elementwise_mappings", {})
-    pack_scales = {}
+    pack_scales, immediates = {}, {}
     for vector in vectors:
         expected[vector_bindings[vector.mapping]["instruction"]["id"]] += 1
         operation = vector.elementwise()
-        if operation.scale_code is not None:
+        if vector.mapping == "scale":
+            immediates[vector.function.sym_name.data] = operation.immediate_bits
+            expected["VLI_ALL"] += 1
+        elif vector.mapping == "pack_fp8":
             pack_scales[vector.function.sym_name.data] = operation.scale_code
     for mapping_id, dispatched in by_mapping.items():
         mapping = design.software["mappings"][mapping_id]
@@ -117,7 +120,7 @@ def checked_input(source: Path, context: dict):
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
-    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, operands
+    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales, immediates, operands
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -174,29 +177,28 @@ def lower_placed_tiles(text, mappings):
     if "mxu1_matmul" in mappings:
         module.attributes["atlas.explicit_partial_residency"] = UnitAttr()
     context = ir_context()
-    named_packs = False
+    named_vectors = False
     for dispatch in dispatches:
         op = dispatch.call
         operation = context.get_op(f"atlas_tile.{dispatch.mapping}")
         attrs = {}
         location = op.location
-        if dispatch.is_elementwise:
-            unary = dispatch.elementwise()
-            if unary.scale_code is not None:
-                attrs["scale_code"] = IntegerAttr(unary.scale_code, i32)
-                location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
-                named_packs = True
+        if dispatch.is_elementwise and dispatch.mapping in ("pack_fp8", "scale"):
+            field = "scale_code" if dispatch.mapping == "pack_fp8" else "immediate_bits"
+            attrs[field] = IntegerAttr(getattr(dispatch.elementwise(), field), i32)
+            location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
+            named_vectors = True
         Rewriter.replace_op(op, operation.create(operands=op.operands, result_types=op.result_types,
                                                   attributes=attrs, location=location))
         Rewriter.erase_op(dispatch.function)
-    if not named_packs:
+    if not named_vectors:
         return print_generic(module), connected
     stream = StringIO()
     Printer(stream=stream, print_generic_format=True, print_debuginfo=True).print_op(module)
     return stream.getvalue(), connected
 
 
-def pack_sites(word_map, image):
+def vector_sites(word_map, image):
     """Bind native word indices to the source symbols retained in MLIR locations."""
     entries = word_map.get("operations", [])
     if (word_map.get("schema") != "atlas.machine_word_map.v1"
@@ -206,12 +208,12 @@ def pack_sites(word_map, image):
     for pc, (entry, (word,)) in enumerate(zip(entries, struct.iter_unpack("<I", image), strict=True)):
         if entry["word_index"] != pc or int(entry["word_hex"], 16) != word:
             raise ValueError(f"native word map differs from emitted word {pc}")
-        if entry["operation"] == "atlas.vpu_pack":
+        if entry["operation"] in ("atlas.vpu_pack", "atlas.vli", "atlas.vpu_binary"):
             sites[pc] = entry.get("source_name")
     return sites
 
 
-def check_image(design, image, products, *, mappings, residency, pack_scales=None, sites=None):
+def check_image(design, image, products, *, mappings, residency, pack_scales=None, immediates=None, sites=None):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
@@ -219,7 +221,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
         raise ValueError("native image has a partial instruction word")
     mxu0_weights, mxu0_resets = {}, []
     scales = {}
-    packed = {}
+    packed, loaded, multiplied = {}, {}, {}
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
         name, operands = isa.decode(modes, word)
         if name in disallowed:
@@ -239,6 +241,19 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
                 if source not in pack_scales or source in packed or scale != pack_scales[source]:
                     raise ValueError(f"word {pc}: VFP8PACK scale differs from verified source {source}")
                 packed[source] = {"word": pc, "scale_code": scale}
+        if immediates is not None:
+            source = (sites or {}).get(pc)
+            if name == "VMUL_BF16":
+                factor = loaded.get(operands["rhs"])
+                if source not in immediates or source in multiplied or not factor or factor[0] != source:
+                    raise ValueError(f"word {pc}: VMUL_BF16 has no matching immediate for {source}")
+                multiplied[source] = {"word": pc, "load_word": factor[1], "immediate_bits": immediates[source]}
+            if "destination" in operands:
+                loaded.pop(operands["destination"] & ~1, None)
+            if name == "VLI_ALL":
+                if source not in immediates or operands["immediate"] != immediates[source]:
+                    raise ValueError(f"word {pc}: VLI_ALL immediate differs from verified source {source}")
+                loaded[operands["destination"]] = source, pc
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
@@ -253,6 +268,8 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
     if pack_scales is not None and pack_scales.keys() != packed.keys():
         raise ValueError("native image is missing a verified VFP8PACK source")
+    if immediates is not None and immediates.keys() != multiplied.keys():
+        raise ValueError("native image is missing a verified VMUL_BF16 source")
     acknowledged = []
     if "mxu0_matmul" in mappings:
         selected = {row["consumer"]: row for row in residency}
@@ -271,13 +288,13 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             previous_pushes.add(push)
     else:
         acknowledged = [row for row in residency if row["kind"] == "retain_rounded_partial"]
-    return dict(sorted(counts.items())), acknowledged, packed
+    return dict(sorted(counts.items())), acknowledged, packed, multiplied
 
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
-     operands) = checked_input(source, context)
+     immediates, operands) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -297,7 +314,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         passes = []
 
         def lower(src, dest, names, flags=()):
-            debug_info = ["--mlir-print-debuginfo"] if pack_scales else []
+            debug_info = ["--mlir-print-debuginfo"] if pack_scales or immediates else []
             subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                             src, "-o", dest], cwd=work, check=True)
             passes.extend(name.partition("=")[0] for name in names)
@@ -327,11 +344,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if not image:
             raise ValueError("native emitter returned no instructions")
         sites = None
-        if pack_scales:
+        if pack_scales or immediates:
             word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
-            sites = pack_sites(word_map, image)
-        counts, acknowledged, packed = check_image(
-            design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales, sites=sites,
+            sites = vector_sites(word_map, image)
+        counts, acknowledged, packed, multiplied = check_image(
+            design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales,
+            immediates=immediates, sites=sites,
         )
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
@@ -353,6 +371,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         }
         if group is not None:
             record["connected_image"] = group
+        if multiplied:
+            record["physical_scale_immediates"] = multiplied
         if packed:
             record["physical_pack_scales"] = packed
         (work / "compile.json").write_text(json.dumps(record, indent=2) + "\n")

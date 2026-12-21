@@ -354,7 +354,7 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
       for (InFlight &t : inFlight)
         if (t.loaded && t.loaded == operand)
           t.holdsChannel = t.holdsWindow = false;
-    if (isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op>(op))
       for (InFlight &t : inFlight)
         completeDMA(t);
     bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
@@ -847,7 +847,7 @@ llvm::json::Object VirtualAllocationPlan::report() const {
       used[0] = std::max(used[0], fixedResources.mxuWeightSlot + 1);
       used[1] = std::max(used[1], fixedResources.mxuAccSlot + 1);
     }
-    if (isa<VirtualInputBF16Op, VirtualInputFP8Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op>(op))
       synchronousChannels[fixedResources.loadChannel] = true;
     if (isa<VirtualOutputBF16Op>(op))
       synchronousChannels[fixedResources.storeChannel] = true;
@@ -874,10 +874,11 @@ llvm::json::Object VirtualAllocationPlan::report() const {
     if (isAtlasSpillStore(op))
       windows.push_back({uint32_t(op->getAttrOfType<IntegerAttr>("slot_word").getInt()),
                          "spill", atlasSpillWords(op)});
-    if (auto input = dyn_cast<VirtualInputBF16Op>(op))
-      windows.push_back({fixedResources.inputWord + input.getIndex() * kAtlasBF16TileWords,
-                         llvm::formatv("input {0}", input.getIndex()), kAtlasBF16TileWords});
-    else if (auto input = dyn_cast<VirtualInputFP8Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp>(op)) {
+      unsigned index = op->getAttrOfType<IntegerAttr>("index").getInt();
+      windows.push_back({fixedResources.inputWord + index * kAtlasBF16TileWords,
+                         llvm::formatv("input {0}", index), kAtlasBF16TileWords});
+    } else if (auto input = dyn_cast<VirtualInputFP8Op>(op))
       windows.push_back({fixedResources.inputWord + input.getIndex() * kAtlasBF16TileWords,
                          llvm::formatv("input {0}", input.getIndex()), kAtlasRegisterWords});
     else if (auto output = dyn_cast<VirtualOutputBF16Op>(op))

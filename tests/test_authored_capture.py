@@ -295,7 +295,8 @@ def _join_placed(program, receipt, weights, original):
 
     dispatches = {d.call: d for d in program.dispatches}
     targets = {"pack_fp8": "atlas_contract.pack_fp8.default", "relu": "atlas_contract.relu_bf16.default",
-               "mxu1_matmul": "merlin_contract.tile.default"}
+               "mxu1_matmul": "merlin_contract.tile.default", "scale": "aten.mul.Tensor",
+               "bias": "atlas_contract.bias_bf16.default"}
     for op in block.ops:
         if op in dispatches:
             dispatch = dispatches[op]
@@ -309,34 +310,54 @@ def _join_placed(program, receipt, weights, original):
                 assert torch.equal(weights[operands[1]].view(torch.uint8), original[binding["codes"]])
             elif dispatch.mapping == "pack_fp8":
                 assert dispatch.elementwise().scale_code == 120
+            elif dispatch.mapping == "scale":
+                binding = receipt["bindings"][rows[key]["site"]]
+                shift, = binding["shifts"]
+                bits = torch.tensor(2.0 ** shift, dtype=torch.bfloat16).view(torch.uint16).item()
+                assert dispatch.elementwise().immediate_bits == bits
+                joined[key]["immediate_bits"] = bits
+            elif dispatch.mapping == "bias":
+                binding = receipt["bindings"][rows[key]["site"]]
+                assert torch.equal(weights[operands[1]].view(torch.uint8), original[binding["bias"]].view(torch.uint8))
             keys[op.results[0]] = key
-        elif op.name == "linalg.generic":
-            # The host fuses the direct multiply with its bias add.
-            tile, scale, bias = op.inputs
-            mul = match("aten.mul.Tensor", [keys[tile]])
-            add = match("aten.add.Tensor", [mul, keys[bias]])
-            binding = receipt["bindings"][rows[add]["site"]]
-            assert float(scale.owner.input.owner.value.value.data) == 2.0 ** binding["shifts"][0]
-            assert torch.equal(weights[keys[bias]].view(torch.uint8), original[binding["bias"]].view(torch.uint8))
-            keys[op.results[0]] = add
         else:
-            assert op.name in {"arith.constant", "tensor.splat", "tensor.empty", "func.return"}
+            assert op.name == "func.return"
     assert not remaining
     assert keys[block.last_op.operands[0]] == receipt["outputs"][0]
     return joined
 
 
+@pytest.fixture(scope="module")
+def placed(frozen):
+    from merlin.oot.repository import hooks
+
+    design, directory = frozen
+    for root in (directory / "0", directory / "1"):
+        bundle, output = root / "bundle", root / "lowered"
+        report = hooks.lower(ROOT, bundle, [design], output, check_level="final",
+                             elements=frozenset({"bf16", "f8E4M3FN"}))
+        assert report["ok"] and report["quantization"]["admitted"] and report["programs"]["forward"]["check"]
+    return frozen
+
+
+def test_chain_reloads_shared_parameters_without_duplicating_ports(placed, tmp_path):
+    from frozen_image import check_shared_parameters
+
+    design, directory = placed
+    check_shared_parameters(design, directory / "0", tmp_path)
+
+
 @pytest.mark.parametrize("fixture", [0, 1])
-def test_frozen_placement(two_mlp, frozen, fixture):
+def test_frozen_placement(two_mlp, placed, fixture):
+    from frozen_image import check_frozen_image
     from collections import Counter
     from merlin.compiler.discovery.elementwise import computation
     from merlin.compiler.frontend import ir
     from merlin.compiler.interface.elementwise import recognize
     from merlin.oot.placement import PlacedProgram
-    from merlin.oot.repository import hooks
     from safetensors.torch import load_file
 
-    design, directory = frozen
+    design, directory = placed
     root = directory / str(fixture)
     bundle, output = root / "bundle", root / "lowered"
     receipt = json.loads((root / "source.json").read_text())
@@ -356,18 +377,19 @@ def test_frozen_placement(two_mlp, frozen, fixture):
                 if op.attributes.get("prov.aten") == StringAttr("aten.mul.Tensor") and op.name == "linalg.generic"]
     assert [(s.operation, s.immediate_bits) for s in restores] == [("multiply", (127 - 18) << 7)] * 2
 
-    report = hooks.lower(ROOT, bundle, [design], output, check_level="final",
-                         elements=frozenset({"bf16", "f8E4M3FN"}))
-    assert report["ok"] and report["quantization"]["admitted"] and report["programs"]["forward"]["check"]
     program = PlacedProgram((output / "forward/interface.mlir").read_text(), design)
     assert all(d.unit == design.name for d in program.dispatches)
-    assert Counter(d.mapping for d in program.dispatches) == {"mxu1_matmul": 2, "relu": 2, "pack_fp8": 2}
+    assert Counter(d.mapping for d in program.dispatches) == {"mxu1_matmul": 2, "relu": 2, "pack_fp8": 2,
+                                                           "scale": 2, "bias": 2}
     joined = _join_placed(program, receipt, weights, original)
+    check_frozen_image(design, two_mlp, root, fixture, joined)
     (root / "placed.json").write_text(json.dumps(joined, indent=2))
-    left, right = (d.call for d in program.dispatches if d.is_tile)
-    left.operands[1], right.operands[1] = right.operands[1], left.operands[1]
-    with pytest.raises(AssertionError, match="ambiguous occurrence"):
-        _join_placed(program, receipt, weights, original)
+    for mapping in ("mxu1_matmul", "bias"):
+        left, right = (d.call for d in program.dispatches if d.mapping == mapping)
+        left.operands[1], right.operands[1] = right.operands[1], left.operands[1]
+        with pytest.raises(AssertionError, match="ambiguous occurrence"):
+            _join_placed(program, receipt, weights, original)
+        left.operands[1], right.operands[1] = right.operands[1], left.operands[1]
 
 
 @pytest.mark.parametrize("fault", ["pack", "relu", "tile", "all_linears", "restore", "unlabeled",
@@ -406,7 +428,7 @@ def test_frozen_lineage_rejects_corruption(two_mlp, frozen, fault):
     elif fault == "duplicate":
         reports.append(reports[0])
     elif fault in ("activation_edge", "bias_edge"):
-        target, slot = (targets["tile"], 0) if fault == "activation_edge" else (torch.ops.aten.add.Tensor, 1)
+        target, slot = (targets["tile"], 0) if fault == "activation_edge" else (torch.ops.atlas_contract.bias_bf16.default, 1)
         a, b = (n for n in calls if n.target == target)
         b.update_arg(slot, a.args[slot])
     elif fault == "codes":

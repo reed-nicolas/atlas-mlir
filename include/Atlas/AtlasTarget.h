@@ -48,6 +48,7 @@ constexpr int kAtlasTensorRegisters = 64;
 constexpr int kAtlasTileSide = 32;
 constexpr int kAtlasRegisterBytes = kAtlasTileSide * kAtlasTileSide;
 constexpr int kAtlasRegisterWords = kAtlasRegisterBytes / 4;
+constexpr int kAtlasBF16RowBytes = 2 * kAtlasTileSide;
 constexpr int kAtlasBF16TileBytes = 2 * kAtlasRegisterBytes;
 constexpr int kAtlasBF16TileWords = kAtlasBF16TileBytes / 4;
 

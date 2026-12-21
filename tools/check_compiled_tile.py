@@ -74,6 +74,8 @@ def _frame(abi, inputs, output_buffers):
             layout = slot["dtype"], slot["layout"], len(data)
             if layout == ("fp8_e4m3fn", "row_major", 1024):
                 (preloads if group == "inputs" else outputs).append((address, data))
+            elif group == "inputs" and layout == ("bf16", "bf16_row", 64):
+                preloads.append((address, data))
             elif layout == ("bf16", "bf16_column_halves", 2048):
                 physical = pack_bf16_pair_halves(data)
                 if group == "outputs":
@@ -300,10 +302,12 @@ def check_signature(abi, signature, geometry, mappings):
                 raise ValueError("Atlas device ABI expects ordinary ranked tensors")
             if slot["dtype"] == "fp8_e4m3fn":
                 expected = ("f8E4M3FN", (geometry.tile_m, geometry.tile_k), geometry.register_bytes, "row_major")
+            elif slot["dtype"] == "bf16" and group == "inputs" and "bias" in mappings and slot["layout"] == "bf16_row":
+                expected = ("bf16", (geometry.tile_n,), 2 * geometry.tile_n, "bf16_row")
             else:
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
                 if (slot["dtype"] != "bf16" or group == "inputs"
-                        and not set(mappings).intersection(("mxu1_matmul", "relu", "pack_fp8"))):
+                        and not set(mappings).intersection(("mxu1_matmul", "relu", "pack_fp8", "scale", "bias"))):
                     raise ValueError(f"unsupported Atlas buffer type for {mappings}: {slot['dtype']}")
             actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])
             if actual != expected:

@@ -645,6 +645,33 @@ private:
     emit<VLoadOp>(loc, dst, /*base=*/fixed().inputBaseReg, /*offset=*/0, "raw");
   }
 
+  void inputRow(unsigned dst, unsigned index, Location loc) {
+    uint32_t word = fixed().inputWord + index * kAtlasBF16TileWords;
+    unsigned base = fixed().inputBaseReg, tmp = fixed().inputDramReg;
+    materializeScalar(base, word, loc);
+    materializeScalar(tmp, abi.inputAddress(index), loc);
+    materializeScalar(fixed().halfSizeReg, kAtlasBF16RowBytes, loc);
+    emit<DMAOp>(loc, "load", fixed().loadChannel, base, tmp, fixed().halfSizeReg);
+    emit<DMAWaitOp>(loc, fixed().loadChannel);
+    materializeScalar(fixed().halfSizeReg, kAtlasRegisterBytes, loc);
+
+    // Expand in place. Copy the upper 16 lanes before the lower half
+    // overwrites their source. Scalar word copies preserve all BF16 bits.
+    constexpr unsigned stride = kAtlasBF16RowBytes / 2;
+    materializeScalar(base, word * 4, loc);
+    for (unsigned half : {1u, 0u}) {
+      for (unsigned offset = 0; offset < stride; offset += 4) {
+        emit<ScalarLoadOp>(loc, "lw", tmp, base, half * stride + offset);
+        for (unsigned row = half ? 0 : 1; row < kAtlasTileSide; ++row)
+          emit<ScalarStoreOp>(loc, "sw", tmp, base, half * kAtlasRegisterBytes + row * stride + offset);
+      }
+    }
+    for (unsigned half = 0; half < 2; ++half) {
+      materializeScalar(base, word + half * kAtlasRegisterWords, loc);
+      emit<VLoadOp>(loc, dst + half, base, 0, "raw");
+    }
+  }
+
   void outputHalf(unsigned src, uint64_t index, unsigned half, Location loc) {
     uint32_t scratchWord = static_cast<uint32_t>(
         fixed().outputWord + index * kAtlasBF16TileWords + half * kAtlasRegisterWords);
@@ -977,6 +1004,10 @@ private:
       launchDMA(op.getResult(0), store->dram->get(), store->size->get(),
                 source + store->tileByteOffset / kAtlasRegisterBytes, loc);
       ++nextTileCommand; // its DMA.WAIT, which insert-atlas-dma-waits issues
+      return success();
+    }
+    if (auto row = dyn_cast<VirtualInputBF16RowOp>(op)) {
+      inputRow(tile(row.getValue()), row.getIndex(), loc);
       return success();
     }
     if (auto input = dyn_cast<VirtualInputBF16Op>(op)) {

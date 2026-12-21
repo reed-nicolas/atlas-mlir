@@ -253,7 +253,7 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path):
         execute((arguments[0], bytes(changed)))
 
 
-def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, replay, offset):
+def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, replay, offset, *, live=0):
     from atlas_mlir.exactness.penguin_model import verify_runner
     from merlin.runtime.device_image import emit_image_call, image_binder, link_image_calls, load_image
     from tools.check_penguin_image import check
@@ -266,11 +266,15 @@ def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, rep
     digest = sha256(image.code).hexdigest()
     runner_digest = verify_runner(runner)
 
-    def execute(arguments):
+    def execute(name, arguments, goldens):
         timings = []
         actual = invoke(list(arguments), timings.append)
         timing, = timings
         assert timing["halt"] == "ecall" and timing["image_sha256"] == digest
+        assert timing["numerics"] == "rtl" and timing["executable_sha256"] == runner_digest
+        timing["golden_sha256"] = [sha256(g).hexdigest() for g in goldens]
+        timing["output_sha256"] = [sha256(g).hexdigest() for g in actual]
+        (tmp_path / f"{name}.json").write_text(json.dumps(timing, indent=2))
         return actual
 
     def grade(name, arguments, goldens, *, interlocked=True):
@@ -278,21 +282,22 @@ def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, rep
                        runner_sha256=runner_digest, interlocked=interlocked, design=design, signature=signature)
         assert result["completed"] and result["image_sha256"] == digest
         assert result["model"]["numerics"] == "rtl" and result["model"]["cycles"] > 0
+        assert result["golden_sha256"] == [sha256(g).hexdigest() for g in goldens]
         assert result["passed"] == result["memory_exact"]
         return result
 
-    actual = execute(inputs)
+    actual = execute("invoke", inputs, expected)
     assert actual == expected
     exact = grade("exact", inputs, expected)
     assert exact["passed"]
     assert grade("strict", inputs, expected, interlocked=False)["passed"]
 
-    activation = bytearray(inputs[0])
+    activation = bytearray(inputs[live])
     activation[offset] ^= 0x80
-    changed = (bytes(activation), *inputs[1:])
-    independent = replay(changed[0])
+    changed = (*inputs[:live], bytes(activation), *inputs[live + 1:])
+    independent = replay(changed[live])
     assert independent != expected
-    negative = execute(changed)
+    negative = execute("invoke-flip", changed, expected)
     assert negative == independent and negative != expected
     replayed = grade("replay", changed, independent)
     mismatch = grade("mismatch", changed, expected)
@@ -304,7 +309,7 @@ def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, rep
     corrupt = grade("corrupt", inputs, wrong)
     assert not corrupt["passed"]
     assert corrupt["actual_memory_sha256"] == exact["expected_memory_sha256"]
-    return image, signature, execute, grade
+    return image, signature, invoke, grade
 
 
 def test_vector_image_checks_signature_and_live_input(tmp_path):
@@ -377,3 +382,76 @@ def check_early_pop(tmp_path, image, design, signature, runner, inputs, expected
                    runner_sha256=verify_runner(runner), interlocked=False, design=design, signature=signature)
     assert not result["passed"] and not result["completed"]
     assert f"#{pop} vmatpop" in result["model"]["error"] and "RAW" in result["model"]["error"]
+
+
+@pytest.mark.parametrize("mapping", ["mxu1_matmul", "bias", "scale", "relu"])
+def test_standalone_witness(tmp_path, mapping):
+    import torch
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.elementwise import witness
+    from merlin.compiler.interface.tiles import tile_program
+    from merlin.contracts import load_design
+    from merlin.oot.grading.probe import compile as compile_oot
+    from merlin.oot.repository import hooks, manifest
+    from xdsl.dialects.arith import ConstantOp
+    from xdsl.dialects.builtin import FloatAttr, bf16
+
+    from atlas_mlir.exactness.penguin_model import verify_runner
+    from test_hardware_goldens import goldens
+    from tools.check_penguin_image import check
+
+    spec = Path(os.environ["MERLIN_OOT_DESIGN"])
+    design = load_design(spec)
+    runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
+    hw = goldens.hardware()
+    if mapping == "mxu1_matmul":
+        text = tile_program(design, mapping, outlined=True)
+        inputs = tuple((bytes(prefix) + bytes(28)) * 32 for prefix in
+                       ([0x50, 0xd0, 0x09, 0x88], [0x50, 0x50, 0x09, 0x0a]))
+    else:
+        operation = {"scale": "multiply", "bias": "add", "relu": "clear_negative_bf16"}[mapping]
+        module = ir.parse(witness(design, mapping, operation, 32))
+        if mapping == "scale":
+            literal, = (op for op in module.walk() if isinstance(op, ConstantOp))
+            literal.properties["value"] = FloatAttr(2.0 ** -3, bf16)
+        text = ir.print_generic(module)
+        lanes = [0x3f80, 0x7f80, 0x8000, 0, 0x0080, 0xffc1, 0x000c, 0x0014]
+        inputs = (torch.tensor(lanes * 128, dtype=torch.uint16).numpy().tobytes(),)
+        if mapping == "bias":
+            row = [0x3bc0, 0xff80, 0x8000, 0, *range(28)]
+            inputs += (torch.tensor(row, dtype=torch.uint16).numpy().tobytes(),)
+
+    def replay(data, alternate=False):
+        if mapping == "mxu1_matmul":
+            a, b = (torch.frombuffer(bytearray(x), dtype=torch.uint8).reshape(32, 32) for x in (data, inputs[1]))
+            result = hw.accumulate(a, b, "mxu1", compile=False, ipt_variant="model47" if alternate else "numba")
+        else:
+            x = torch.frombuffer(bytearray(data), dtype=torch.uint16).reshape(32, 32)
+            if mapping == "scale":
+                result = hw.readout(x.int(), torch.tensor(-3))
+            elif mapping == "bias":
+                y = torch.tensor(row, dtype=torch.uint16)
+                result = ((x.view(torch.bfloat16) + y.view(torch.bfloat16)).view(torch.int16)
+                          if alternate else hw.vadd_trunc(x.int(), y.int()))
+            else:
+                result = (torch.relu(x.view(torch.bfloat16)).view(torch.int16)
+                          if alternate else x.view(torch.int16).clamp_min(0))
+        return (result.short().numpy().tobytes(),)
+
+    source = tmp_path / "interface.mlir"
+    source.write_text(text)
+    context = tmp_path / "context.json"
+    cfg = hooks.context(hooks.load(ROOT, manifest.load(ROOT)))
+    cfg["designs"] = {design.name: str(spec)}
+    context.write_text(json.dumps(cfg))
+    compiled = tmp_path / "compiled"
+    compile_oot(ROOT, source, compiled, context=context, design=spec)
+    expected = replay(inputs[0])
+    image, signature, _, _ = check_pair(tmp_path, source, compiled, design, runner, inputs, expected, replay,
+                                  0 if mapping == "mxu1_matmul" else 1)
+    if mapping != "scale":
+        wrong = replay(inputs[0], alternate=True)
+        assert wrong != expected
+        refused = check(image, inputs, wrong, tmp_path / "alternate", runner=runner,
+                        runner_sha256=verify_runner(runner), interlocked=True, design=design, signature=signature)
+        assert refused["completed"] and not refused["memory_exact"] and not refused["passed"]

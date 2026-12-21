@@ -346,10 +346,30 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
       spillReads.insert(id);
     }
   }
+  std::set<int32_t> rowLoads;
   for (Attribute a : operations) {
     atlasProofRecord(AtlasProofKind::Buffer);
     auto op = dyn_cast<DictionaryAttr>(a);
     if (!op) return failure();
+    if (contractString(op, "name") == VirtualInputBF16RowOp::getOperationName()) {
+      auto commands = contractI32Array(op, "tile_commands");
+      if (commands.size() != 4 || llvm::any_of(commands, [&](int32_t id) {
+            return id < 0 || unsigned(id) >= tiles.size();
+          })) return failure();
+      const Tile &dma = tiles[commands[0]], &wait = tiles[commands[1]];
+      if (dma.kind != "dma_load" || dma.bytes != kAtlasBF16RowBytes ||
+          wait.kind != "dma_wait" || wait.after != std::vector<int32_t>{commands[0]}) return failure();
+      constexpr unsigned stride = kAtlasBF16RowBytes / 2;
+      for (unsigned half = 0; half < 2; ++half) {
+        int32_t id = commands[2 + half];
+        const Tile &load = tiles[id];
+        if (load.kind != "vload" || load.vmem != dma.vmem + half * kAtlasRegisterBytes ||
+            load.after != std::vector<int32_t>{commands[1]}) return failure();
+        rowLoads.insert(id);
+        for (unsigned row = 0; row < kAtlasTileSide; ++row)
+          d.reads.push_back({id, commands[0], load.vmem + row * stride, stride, half * stride / 4, false});
+      }
+    }
     if (contractString(op, "name") == VirtualRawPackFP8Op::getOperationName()) {
       auto commands = contractI32Array(op, "tile_commands");
       if (commands.size() != 2 || commands[0] < 0 || commands[1] != commands[0] + 1 ||
@@ -392,7 +412,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
         copy(store, Tile{t.kind, first, uint32_t(end-first), {}});
       }
     } else if (t.kind == "vload" || t.kind == "mailbox_load" || t.kind == "slot_load" || t.kind == "slot_index_load" || t.kind == "slot_index_store") {
-      if (slotReads.count(id)) continue;
+      if (slotReads.count(id) || rowLoads.count(id)) continue;
       if (t.after.size() != 1) return failure();
       int32_t writer = t.after[0];
       if (tiles[writer].kind == "dma_wait" && tiles[writer].after.size() == 1) writer = tiles[writer].after[0];
