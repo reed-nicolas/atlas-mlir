@@ -625,9 +625,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         return next(n for n in program.graph.nodes if n.op == "output").args[0]
 
     original, results = outputs(source), outputs(deployed)
-    if len(original) == 1 and len(results) > 1:
-        _require(panelled, "unexpected split output")
+    if panelled:
         results = (results,)
+    elif len(original) == 1:
+        _require(len(results) == 1, "unexpected split output")
     pending = list(zip(original, results, strict=True))
     while pending:
         site, node = pending.pop()

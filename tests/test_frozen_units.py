@@ -1,4 +1,5 @@
 """Check export authority through authored placement and compiled, restored hardware words."""
+from collections import OrderedDict
 from functools import partial
 import json
 import math
@@ -125,6 +126,13 @@ def test_activation_on_padded_panels(tmp_path, before):
     source = _export(tmp_path / "source", shape=(1, 5, 40), row=torch.nn.SiLU(), before=before)
     golden, counts = _place(source, tmp_path / "placed", {"1" if before else "0": "mxu1"})
     assert len(golden) == counts["VEXP"] == counts["VRECIP_BF16"] == 2
+
+
+def test_terminal_activation_on_one_padded_panel(tmp_path):
+    source = _export(tmp_path / "source", module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(32, 16), sigmoid=torch.nn.Sigmoid())))
+    golden, counts = _place(source, tmp_path / "placed", {"linear": "mxu1"})
+    assert len(golden) == counts["VEXP"] == counts["VRECIP_BF16"] == 1
 
 
 class _HostSigmoid(torch.nn.Module):
