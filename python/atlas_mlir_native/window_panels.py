@@ -99,6 +99,7 @@ def panelize(program, origins):
                 if (restored.target == aten.reshape.default and restored.name in calls
                         and restored.meta["val"].shape == source.meta["val"].shape):
                     restored.replace_all_uses_with(source)
+                    program.graph_signature.replace_all_uses(restored.name, source.name)
                     for node in (restored, matrix):
                         calls.remove(node.name)
                         graph.erase_node(node)
