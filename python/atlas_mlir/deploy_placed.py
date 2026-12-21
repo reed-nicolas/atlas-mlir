@@ -60,7 +60,7 @@ def _join(buffers, tensors, ports):
     return (matrix[:rows, :width].tobytes(),)
 
 
-_LAYOUT = ('aten.cat.default', 'aten.pad.default', 'aten.reshape.default', 'aten.slice.Tensor')
+_LAYOUT = ('aten.cat.default', 'aten.expand.default', 'aten.pad.default', 'aten.reshape.default', 'aten.slice.Tensor')
 
 
 def _read(path):
@@ -344,7 +344,7 @@ class PlacedStages:
             actual = self.invoke(arguments, (trace, hosts))
             if self.window_sites is not None:
                 from atlas_mlir_native.window_panels import check_boundaries
-                if not check_boundaries(engine, [(args, results) for _, args, results in hosts], raw):
+                if not check_boundaries(engine, [(args, results) for _, args, results in hosts], raw, self.sites):
                     raise Refusal('linked window boundaries differ from independent replay')
             elif hosts:
                 # A region reads the values it first uses and returns those used outside it, as

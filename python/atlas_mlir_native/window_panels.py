@@ -12,8 +12,8 @@ def window_layout_sites(source, forms):
     if not any(r["overload"] == "atlas.qconv2d.default" for r in source["reports"]):
         return None
     lanes = {"atlas_contract.pack_fp8.default", "aten.mul.Tensor", "atlas_contract.bias_bf16.default",
-             "atlas_contract.relu_bf16.default"}
-    layout = {"aten.pad.default", "aten.slice.Tensor", "aten.cat.default",
+             "atlas_contract.relu_bf16.default", "atlas_contract.mul_bf16.default"}
+    layout = {"aten.expand.default", "aten.pad.default", "aten.slice.Tensor", "aten.cat.default",
               "aten.reshape.default", "aten.permute.default"}
     calls = source["occurrences"]
     required = sum(op["target"] in lanes for op in calls.values())
@@ -107,7 +107,7 @@ def panelize(program, origins):
     program.graph_module.recompile()
 
 
-def check_boundaries(engine, hosts, raw):
+def check_boundaries(engine, hosts, raw, sites=()):
     """Match the gather, uncropped tile results, and output layout to independent FX replay."""
     convs = [n for n in engine.env if n.target == torch.ops.atlas.qconv2d.default]
     if len(convs) != 1:
@@ -157,6 +157,13 @@ def check_boundaries(engine, hosts, raw):
               and node.args[0].target not in (torch.ops.atlas.qconv2d.default, torch.ops.atlas.qlinear.default)
               and not (len(node.users) == 1 and next(iter(node.users)).target == torch.ops.atlas.quantize_act.default)):
             expected.append((inputs + list(operands.values()), panels(engine.env[node.args[0]])))
+            inputs = panels(engine.env[node])
+            operands.clear()
+        elif node.name in sites and node.target in (torch.ops.aten.mul.Tensor, torch.ops.aten.neg.default):
+            shape = engine.env[node].shape
+            operands.update((arg, raw(engine.env[arg])) for arg in node.args if arg.op in ("placeholder", "get_attr"))
+            tiles = [tile for arg in node.args for tile in panels(engine.env[arg].expand(shape))]
+            expected.append((inputs + list(operands.values()), tiles))
             inputs = panels(engine.env[node])
             operands.clear()
         elif node.op == "output":
