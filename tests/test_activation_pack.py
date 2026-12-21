@@ -134,3 +134,29 @@ def test_linear_widens_restored_bf16_after_cropping():
     actual = layer(x.view(capture.FP8), sx, None, None, None, "float32", "atlas_e4m3")
     assert actual.dtype == torch.float32
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("product", ["QK", "PV"])
+def test_head_product_restores_after_last_depth_panel(product):
+    from atlas_mlir.exactness.goldens import hardware
+    from merlin.contracts import load_design
+
+    hw = hardware()
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    layer = capture.HeadProduct(capture._tile_identity(design, "mxu1"))
+    rng = torch.Generator().manual_seed(19)
+    a = torch.randint(8, 112, (1, 2, 32, 64), generator=rng, dtype=torch.uint8)
+    b = torch.randint(8, 112, (1, 2, 64, 64), generator=rng, dtype=torch.uint8)
+    sl = torch.tensor([-5, -6], dtype=torch.int32).reshape(1, 2, 1, 1)
+    if product == "PV":
+        sl = torch.tensor(-8, dtype=torch.int32)
+        b = b.transpose(-1, -2)
+    sr = torch.tensor([-7, -4], dtype=torch.int32).reshape(1, 2, 1, 1)
+    expected, _, _ = hw.hw_node(getattr(hw, product), (a, sl, b, sr), {}, "mxu1",
+                                compile=False, ipt_variant="numba")
+    args = a.view(capture.FP8), sl, b.view(capture.FP8), sr
+    assert capture._bytes(layer(*args)) == capture._bytes(expected)
+    sr[0, 1] += 1
+    assert capture._bytes(layer(*args)) != capture._bytes(expected)
+    with pytest.raises(RuntimeError, match="normal BF16 scale"):
+        layer(*args[:3], sr - 128)

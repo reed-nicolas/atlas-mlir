@@ -34,6 +34,7 @@ from .export_loader import _fixtures, _json, _member, _tensors, load_export
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
 _WINDOWS = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
+_HEAD_SCALE = "Atlas live readout requires a normal BF16 scale"
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -192,6 +193,51 @@ class _HostPanels(torch.nn.Module):
     def forward(self, x, **kwargs):
         y = self.rows(_split(x) if self.split else x, **kwargs)
         return _crop(y, self.shape) if self.join else y
+
+
+class HeadProduct(torch.nn.Module):
+    """Batched NT products with one live scale restore after the last K tile."""
+
+    def __init__(self, identity):
+        super().__init__()
+        self.identity = identity
+
+    def forward(self, left, sl, right, sr, pop_shift=0):
+        *batch, m, k = left.shape
+        n = right.shape[-2]
+        a, b = _split(left), _split(right)
+        out = []
+        depth = k // 32
+        for head in range(math.prod(batch)):
+            for i in range(m // 32):
+                for j in range(n // 32):
+                    partial = None
+                    for p in range(depth):
+                        x = a[(head * (m // 32) + i) * depth + p]
+                        y = b[(head * (n // 32) + j) * depth + p]
+                        partial = tile(x, y, *self.identity, partial)
+                    out.append(partial)
+        raw = _crop(out, (*batch, m, n))
+        exponent = sl + sr
+        torch._assert_async(((exponent >= -126) & (exponent <= 127)).all(), _HEAD_SCALE)
+        factor = torch.ops.aten.view.dtype((exponent + 127) * (1 << 23), torch.float32)
+        restored = raw * torch.ops.aten._to_copy.default(factor, dtype=BF16)
+        normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(BF16).smallest_normal)
+        torch._assert_async(torch.where(raw == 0, restored == 0, normal).all(), _RESTORE)
+        return torch.ops.aten._to_copy.default(restored, dtype=torch.float32)
+
+
+def _head_check(node):
+    left, sl, right, sr, *shift = node.args
+    a, b = (v.meta["val"] for v in (left, right))
+    if (a.ndim < 2 or b.ndim != a.ndim or a.shape[:-2] != b.shape[:-2] or a.shape[-1] != b.shape[-1]
+            or any(n <= 0 or n % 32 for n in (*a.shape[-2:], b.shape[-2]))
+            or any(v.dtype not in (torch.uint8, FP8) or v.device.type != "cpu" for v in (a, b))
+            or node.kwargs or shift not in ([], [0])):
+        return "requires aligned batched E4M3 operands with no pop shift"
+    if any(v.meta["val"].dtype != torch.int32 or tuple(v.meta["val"].shape) not in ((), (*a.shape[:-2], 1, 1))
+           for v in (sl, sr)):
+        return "requires scalar or per-head int32 exponents"
 
 
 class FrozenLinear(torch.nn.Module):
@@ -491,11 +537,38 @@ def quantizer(design, source, bundle, bindings, selected=None):
         module.site = node.name
         return module
 
+    def bind_product(node):
+        pv = node.target == torch.ops.atlas.pv_matmul.default
+        left, sl, right, sr = node.args[:4]
+        if pv:
+            _require(right.target == torch.ops.aten.transpose.int and right.args[1:] == (-1, -2),
+                     "PV requires transposed V codes")
+            right = right.args[0]
+        packs = (_producer(left, sl), _producer(right, sr))
+        stack = node.meta.get("nn_module_stack")
+        _require(stack, "missing attention site")
+        name = list(stack.values())[-1][0].removeprefix(prefix)
+        site, other = policy["sites"].get(name, {}), fx["sites"].get(name, {})
+        _require(site.get("kind") == "attention" and site["status"] == "quantized"
+                 and {k: v for k, v in site.items() if k != "pack_plans"} ==
+                 {k: v for k, v in other.items() if k != "pack_plans"}, "inconsistent attention site")
+        for pack, role in zip(packs, "pv" if pv else "qk", strict=True):
+            spec = site["operands"][role]
+            _require(pack.target is _pack and pack.args[1] == spec["mode"] and pack.args[4] == spec.get("exp")
+                     and pack.args[3] == spec.get("rule", "ref")
+                     and (len(pack.args) < 7 or pack.args[6] in ("", f"{name}:{role}")),
+                     "inconsistent attention operand")
+        unit = resolve_unit(policy, name, (selected or {}).get(name))
+        bindings[node.name] = dict(site=name, unit=unit, product="pv" if pv else "qk")
+        return HeadProduct(_tile_identity(design, unit))
+
     from examples.designs.atlas.spec import rows
     from . import row_capture
 
     return row_capture.quantizer(design, rows, quantizer_type=_ExportQuantizer, extra_rules=[
         pack_rule(scale),
+        AuthoredRule(torch.ops.atlas.qk_matmul.default, None, _head_check, "atlas.qk_matmul", bind=bind_product),
+        AuthoredRule(torch.ops.atlas.pv_matmul.default, None, _head_check, "atlas.pv_matmul", bind=bind_product),
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),
         AuthoredRule(torch.ops.aten.relu.default, _relu, _check_bf16, "atlas.relu_bf16"),
@@ -517,7 +590,8 @@ class _Reference(torch.fx.Interpreter):
     def run_node(self, n):
         result = super().run_node(n)
         # Only a tile readout's restore is authored. Host multiplies stay as exported.
-        if n.target is torch.ops.aten.mul.Tensor and n.args[0].target is torch.ops.merlin_contract.tile.default:
+        if (n.target is torch.ops.aten.mul.Tensor and n.args[0].target is torch.ops.merlin_contract.tile.default
+                and not isinstance(n.args[1], torch.fx.Node)):
             expected = mxu1_capture._restore(self.env[n.args[0]], int(math.log2(n.args[1])))
             _require(_bytes(result) == expected.tobytes(), "restore differs from the checked BF16 readout")
         return result
@@ -598,6 +672,36 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             node, layout = claim(node, torch.ops.aten.reshape.default)
             _require(layout == [-1, width], "changed activation layout")
         return node
+
+    def product(node, binding):
+        left, sl, right, sr = site.args[:4]
+        *batch, m, k = left.meta["val"].shape
+        n = right.meta["val"].shape[-2]
+        identity = _tile_identity(design, binding["unit"])
+        aten = torch.ops.aten
+        value, = claim(node, aten._to_copy.default, {"dtype": torch.float32})
+        raw, factor = claim(value, aten.mul.Tensor)
+        factor, = claim(factor, aten._to_copy.default, {"dtype": BF16})
+        bits, dtype = claim(factor, aten.view.dtype)
+        biased, stride = claim(bits, aten.mul.Tensor)
+        exponent, bias = claim(biased, aten.add.Tensor)
+        _require((dtype, stride, bias) == (torch.float32, 1 << 23, 127), "changed live scale construction")
+        lhs_exp, rhs_exp = claim(exponent, aten.add.Tensor)
+        outputs = uncrop(raw, (*batch, m, n))
+        a, b = {}, {}
+        for index, output in enumerate(outputs):
+            h, pos = divmod(index, (m // 32) * (n // 32))
+            row, col = divmod(pos, n // 32)
+            for p in reversed(range(k // 32)):
+                x, y, *pins = claim(output, torch.ops.merlin_contract.tile.default)
+                _require(tuple(pins[:4]) == identity and len(pins) == 4 + (p != 0), "changed product seed or tile")
+                _require(a.setdefault((h, row, p), x) is x and b.setdefault((h, col, p), y) is y,
+                         "changed shared product panel")
+                if p:
+                    output = pins[-1]
+        lhs = unsplit([a[key] for key in sorted(a)], (*batch, m, k))
+        rhs = unsplit([b[key] for key in sorted(b)], (*batch, n, k))
+        return [(left, lhs), (sl, lhs_exp), (right, rhs), (sr, rhs_exp)]
 
     def contraction(node, binding):
         identity = _tile_identity(design, binding["unit"])
@@ -689,6 +793,12 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
     elif len(original) == 1:
         _require(len(results) == 1, "unexpected split output")
     pending = list(zip(original, results, strict=True))
+    for original_node in native:
+        if original_node.target == torch.ops.aten._assert_tensor_metadata.default:
+            matches = [n for n in deployed.graph.nodes if n.target == original_node.target
+                       and (n.meta.get("custom") or {}).get("m2m_lineage") == [original_node.name]]
+            _require(len(matches) == 1, "changed metadata guard")
+            pending.append((original_node, matches[0]))
     while pending:
         site, node = pending.pop()
         if site in seen:
@@ -703,9 +813,25 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             key = frozen[site.name]
             _require(bound.get(node.name) == key and _bytes(deployed.state_dict.get(key, deployed.constants.get(key)))
                      == _bytes(source.state_dict.get(key, source.constants.get(key))), "changed frozen operand")
+        elif site.target is torch.ops.aten._assert_tensor_metadata.default:
+            kwargs = dict(site.kwargs)
+            # PT2 reload can move dtype from the keyword to the fourth argument.
+            expected = site.args[1:]
+            if len(node.args) == 4 and len(site.args) == 1 and "dtype" in kwargs:
+                expected = (None, None, kwargs.pop("dtype"))
+            value, *literals = claim(node, site.target, kwargs)
+            _require(tuple(literals) == expected, "changed metadata guard arguments")
+            pending.append((site.args[0], value))
         elif site.target is operator.getitem and site.args[0].target is torch.ops.atlas.quantize_act.default:
             producer, index = site.args
-            _require(producer.args[1] == "dynamic" and index in (0, 1), "unexpected quantizer projection")
+            if producer.args[1] == "static":
+                if index == 0:
+                    pending.append((producer, node))
+                else:
+                    _require(node.target == torch.ops.aten.full.default and
+                             node.meta["custom"]["m2m_lineage"] == [producer.name], "changed fixed scale edge")
+                continue
+            _require(index in (0, 1), "unexpected quantizer projection")
             site = producer
             source_pack, result = claim(node, operator.getitem)
             _require(result == index, "changed live pack result")
@@ -753,6 +879,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             node, *args = claim(node, site.target)
             _require(tuple(args) == site.args[1:], "changed window arguments")
             pending.append((site.args[0], node))
+        elif site.target in (torch.ops.atlas.qk_matmul.default, torch.ops.atlas.pv_matmul.default):
+            pending.extend(product(node, bindings[site.name]))
         elif site.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default):
             pending.append(contraction(node, bindings[site.name]))
         elif site.name not in hosts:
@@ -783,7 +911,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         owner = owners.get(node)
         if node.target is torch.ops.aten.full.default and len(label) == 1:
             owner = constants.pop(label[0], None)
-            _require(owner and not node.users and node.args == ([], owner.args[4])
+            _require(owner and all(owners.get(u) in seen and owners[u].target == torch.ops.atlas.pv_matmul.default
+                                   for u in node.users) and node.args == ([], owner.args[4])
                      and node.kwargs.get("dtype") == torch.int32, "changed exponent constant")
         _require(owner and label == [owner.name], f"{node.name}: missing or inconsistent lineage")
         receipt[owner.name].append(node.name)
@@ -820,6 +949,10 @@ def _occurrences(deployed, origins, converted, design, recipe):
     prepared = {s["site"]: set(s["decomposed_nodes"]) - arguments for s in converted.original_aten_sites}
 
     def resolve(name):
+        node = nodes[name]
+        if (node.target is torch.ops.aten.to.dtype and prepared.get(name) == set()
+                and len(node.args) == 2 and not node.kwargs and node.args[0].meta["val"].dtype == node.args[1]):
+            return resolve(node.args[0].name)
         if nodes[name].target is torch.ops.atlas.quantize_act.default:
             packs = [op for op in converted.module.walk() if op.name == "atlas.quantize_act"
                      and [s.data for s in op.attributes.get("prov.original_sites", ())] == [name]]
@@ -933,7 +1066,7 @@ def _save(model, inputs, saved, tiled=()):
         program.module()(*inputs)
 
     def keep(node):
-        if node.target is torch.ops.aten._assert_async.msg and node.args[1] in (_READOUT, _RESTORE):
+        if node.target is torch.ops.aten._assert_async.msg and node.args[1] in (_READOUT, _RESTORE, _HEAD_SCALE):
             return False
         return node.is_impure() or node.target is torch.ops.aten.full.default
 
@@ -972,7 +1105,13 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     _require(set(selected or {}) <= set(bundle.metadata["quantized_sites"]), "unknown unit selection site")
     bindings = {}
     model, reports = rewrite(original, quantizer(design, original, bundle, bindings, selected))
-    _require(bindings and Counter(b["site"] for b in bindings.values()) == Counter(bundle.metadata["quantized_sites"]),
+    expected = Counter(bundle.metadata["quantized_sites"])
+    for name in bundle.metadata["quantized_sites"]:
+        if bundle.metadata["policy"]["sites"][name]["kind"] == "attention":
+            _require(Counter(b.get("product") for b in bindings.values() if b["site"] == name)
+                     == Counter(("qk", "pv")), "incomplete attention product pair")
+            expected[name] += 1
+    _require(bindings and Counter(b["site"] for b in bindings.values()) == expected,
              "missing or duplicated contraction policy site")
     units = {b["site"]: b["unit"] for b in bindings.values()}
     recipe = _recipe(design, units.values())
