@@ -307,7 +307,7 @@ def check_signature(abi, signature, geometry, mappings):
             else:
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
                 if (slot["dtype"] != "bf16" or group == "inputs"
-                        and not set(mappings).intersection(("mxu1_matmul", "relu", "pack_fp8", "scale", "bias"))):
+                        and not set(mappings).intersection(("mxu0_matmul", "mxu1_matmul", "relu", "pack_fp8", "scale", "bias"))):
                     raise ValueError(f"unsupported Atlas buffer type for {mappings}: {slot['dtype']}")
             actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])
             if actual != expected:

@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   ATEN_CPU_CAPABILITY: default
-  MERLIN_REVISION: a8827afa1496f8fd8d504c9bafc2fdd424772a28
+  MERLIN_REVISION: 0010e9a5c143b5928eccff24b95e064d7e7b622e
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -116,7 +116,7 @@ jobs:
           "$COMPILER_PYTHON" -m pip install "torch==2.10.0+cpu" --index-url https://download.pytorch.org/whl/cpu
           "$COMPILER_PYTHON" -m pip install "$(echo dist/*.whl)[oot,test]" tabulate
           "$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import setup; setup()'
-          export ATLAS_TORCHAO_ROOT=$("$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import source_root; print(source_root())')
+          export ATLAS_TORCHAO_ROOT="$("$COMPILER_PYTHON" -c 'from atlas_mlir.torchao import source_root; print(source_root())')"
           export MERLIN_NATIVE_ROOT="$GITHUB_WORKSPACE/out/package-merlin"
           export MERLIN_OOT_DESIGN="$MERLIN_NATIVE_ROOT/examples/designs/atlas/spec"
           export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"

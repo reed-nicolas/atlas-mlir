@@ -3,8 +3,8 @@
 Merlin passes a `merlin.placed` entry with outlined dispatches. The Atlas compiler consumes its input, output
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles in the spec's declared operand domain and rounds the partial to BF16 after each
-reduction step. The model47 MXU1 contract accepts an optional BF16 partial
-for an ordered K32 continuation. For placed BF16 tiles, VFP8PACK encodes the input.
+reduction step. Both MXU0 and the model47 MXU1 contract accept an optional BF16 partial
+for an ordered K32 continuation, which the image stores and reloads. For placed BF16 tiles, VFP8PACK encodes the input.
 Each scale call restores its own BF16 literal with VLI_ALL and VMUL_BF16.
 VADD_BF16 then adds a tile or a 32-element row with truncation.
 A row occupies the first 64 bytes of an input slot. Atlas loads it once per use
@@ -14,7 +14,7 @@ The buffer verifier checks each word against its original DMA offset.
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `a8827afa1`, model2MLIR `21050bf`, xDSL 0.75.0,
+The OOT extra pins Merlin `0010e9a5c`, model2MLIR `21050bf`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
@@ -24,7 +24,10 @@ python -m pip install 'torch==2.10.0+cpu' --index-url https://download.pytorch.o
 python -m pip install '.[oot,test]'
 python -m pip check
 python -c 'from atlas_mlir.torchao import setup; setup()'
+export ATLAS_TORCHAO_ROOT="$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')"
 ```
+
+CTest replays hardware goldens from this pinned exporter checkout, so keep `ATLAS_TORCHAO_ROOT` exported.
 
 Set `MERLIN` to the matching Merlin checkout for the Atlas design.
 The exporter and the numerical checker use separate environments.

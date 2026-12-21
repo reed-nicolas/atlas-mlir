@@ -114,7 +114,7 @@ def checked_input(source: Path, context: dict):
                         for tile, _ in dispatched)
         if mapping_id == "mxu0_matmul":
             expected[roles["load_weights"]] = len(dispatched) - len(residency)
-        elif dispatched[0][1]["contract_sha256"].data == contract_digest(design, mapping_id):
+        if dispatched[0][1]["contract_sha256"].data == contract_digest(design, mapping_id):
             selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
@@ -174,7 +174,7 @@ def lower_placed_tiles(text, mappings):
     module.attributes.pop(outlined.UNITS)
     if (requests := module.attributes.pop(outlined.REUSE, None)) is not None:
         module.attributes["atlas.tile_reuse"] = requests
-    if "mxu1_matmul" in mappings:
+    if mappings:
         module.attributes["atlas.explicit_partial_residency"] = UnitAttr()
     context = ir_context()
     named_vectors = False
@@ -219,9 +219,11 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
     counts = Counter()
     if len(image) % 4:
         raise ValueError("native image has a partial instruction word")
-    mxu0_weights, mxu0_resets = {}, []
+    mxu0_weights, mxu0_products = {}, []
     scales = {}
     packed, loaded, multiplied = {}, {}, {}
+    # A pack converts through a free accumulator: one BF16 push read back by an FP8 pop on that accumulator.
+    pushed, conversions = set(), Counter()
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
         name, operands = isa.decode(modes, word)
         if name in disallowed:
@@ -234,6 +236,13 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             scales.pop(operands["scale_register"], None)
         elif name.startswith("CSR"):
             scales.clear()
+        elif name.startswith("VMATPUSH_ABF16_MXU"):
+            pushed.add((name[-1], operands["accumulator"]))
+        elif name.startswith("VMATPOP_FP8_MXU"):
+            if (name[-1], operands["accumulator"]) not in pushed:
+                raise ValueError(f"word {pc}: FP8 readout without a converted BF16 tile")
+            pushed.discard((name[-1], operands["accumulator"]))
+            conversions[f"VMATPUSH_ABF16_MXU{name[-1]}"] += 1
         elif name == "VFP8PACK":
             source = (sites or {}).get(pc)
             scale = scales.get(operands["scale_register"])
@@ -257,15 +266,16 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
-            elif name == "VMATMUL_MXU0":
+            elif name in ("VMATMUL_MXU0", "VMATMUL_ACC_MXU0"):
                 slot = operands["weight_slot"]
                 if slot not in mxu0_weights:
                     raise ValueError(f"word {pc}: MXU0 product has no established physical weight slot")
-                mxu0_resets.append((pc, slot, mxu0_weights[slot]))
+                mxu0_products.append((pc, slot, mxu0_weights[slot]))
         counts[name] += 1
     for name, required in products.items():
-        if counts[name] != required:
-            raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
+        if counts[name] - conversions[name] != required:
+            raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted "
+                             f"{counts[name] - conversions[name]}")
     if pack_scales is not None and pack_scales.keys() != packed.keys():
         raise ValueError("native image is missing a verified VFP8PACK source")
     if immediates is not None and immediates.keys() != multiplied.keys():
@@ -274,18 +284,20 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
     if "mxu0_matmul" in mappings:
         selected = {row["consumer"]: row for row in residency}
         previous_pushes = set()
-        for index, (pc, slot, push) in enumerate(mxu0_resets):
+        for index, (pc, slot, push) in enumerate(mxu0_products):
             request = selected.get(index)
             if request is None:
                 if push in previous_pushes:
                     raise ValueError(f"word {pc}: physical image retains an unselected MXU0 weight")
             else:
-                producer_pc, producer_slot, producer_push = mxu0_resets[request["producer"]]
+                producer_pc, producer_slot, producer_push = mxu0_products[request["producer"]]
                 if (slot, push) != (producer_slot, producer_push):
                     raise ValueError(f"word {pc}: selected residency {request['id']} lost its original physical weight")
                 acknowledged.append({**request, "unit": 0, "weight_slot": slot, "push_word": push,
                                      "producer_word": producer_pc, "consumer_word": pc})
             previous_pushes.add(push)
+        if len(acknowledged) != len(residency):
+            raise ValueError("physical image does not acknowledge every selected MXU0 weight residency")
     else:
         acknowledged = [row for row in residency if row["kind"] == "retain_rounded_partial"]
     return dict(sorted(counts.items())), acknowledged, packed, multiplied
