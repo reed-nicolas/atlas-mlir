@@ -898,17 +898,21 @@ def _occurrences(deployed, origins, converted, design, recipe):
     # Torch preparation can rename a cast or append aliases to a view.
     arguments = {arg.name for arg in converted.arguments}
     prepared = {s["site"]: set(s["decomposed_nodes"]) - arguments for s in converted.original_aten_sites}
+    # A reshape, flatten, or pad may prepare multiple nodes. Only its result carries the original site.
+    carriers = {}
+    for value in set(converted.fx_values.values()):
+        sites = [s.data for s in getattr(value.owner, "attributes", {}).get("prov.original_sites", ())]
+        if len(sites) == 1:
+            carriers.setdefault(sites[0], []).append(value)
 
     def resolve(name):
         if nodes[name].target in (torch.ops.aten.reshape.default, torch.ops.aten.flatten.using_ints,
                                   torch.ops.aten.pad.default):
-            # A reshape, flatten, or pad may prepare multiple nodes. Only its result carries the original site.
-            values = {v for v in converted.fx_values.values()
-                      if [s.data for s in getattr(v.owner, "attributes", {}).get("prov.original_sites", ())] == [name]}
+            values = carriers.get(name, [])
         else:
-            values = {converted.fx_values[n] for n in prepared.get(name, [name]) if n in converted.fx_values}
+            values = list({converted.fx_values[n] for n in prepared.get(name, [name]) if n in converted.fx_values})
         _require(len(values) == 1, f"{name}: missing or ambiguous MLIR value")
-        return values.pop()
+        return values[0]
 
     occurrences = {}
     for site, calls in origins.items():
