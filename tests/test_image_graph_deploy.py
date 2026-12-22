@@ -469,7 +469,7 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
 def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, monkeypatch, planted):
     from atlas_mlir import image_graph
     from merlin.compiler.placement import outlined
-    from xdsl.dialects.builtin import ArrayAttr, FloatAttr, StringAttr
+    from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, StringAttr
 
     design, cases = deployed
     row = cases[0]
@@ -481,8 +481,9 @@ def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, mo
         for op in body.walk():
             if sites := op.attributes.get("prov.original_sites"):
                 op.attributes["prov.original_sites"] = ArrayAttr(StringAttr(f"{site.data}_again") for site in sites)
-            if planted and first.mapping == "scale" and op.name == "arith.constant":
-                op.value = FloatAttr(2 * op.value.value.data, op.value.type)
+        if planted and first.mapping == "scale":
+            factor = next(op for op in body.walk() if op.name == "arith.constant")
+            factor.value = IntegerAttr(factor.value.value.data + 0x80, factor.value.type)  # twice the BF16 factor
         second.function.detach_region(second.function.body)
         second.function.add_region(body)
     source = tmp_path / "chain.mlir"
