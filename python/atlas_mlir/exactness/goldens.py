@@ -423,6 +423,18 @@ def replay(hw, graph, units=None, *, depart=True):
             self.steps = {}
 
         def run_node(self, n):
+            if not self.compile or n.target not in hw.CONTRACTIONS:
+                return self.replay_node(n)
+            try:
+                return self.replay_node(n)
+            except Exception as error:  # A host without a working C++ compiler. Any other error returns below.
+                self.compile = False
+                self.calls[hw.CONTRACTIONS[n.target]] -= 1
+                value = self.replay_node(n)
+                print(f'torch.compile failed ({type(error).__name__}), so the hardware replay runs eagerly', file=sys.stderr)
+                return value
+
+        def replay_node(self, n):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             if not depart:
