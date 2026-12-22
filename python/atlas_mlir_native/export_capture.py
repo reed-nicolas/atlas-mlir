@@ -61,9 +61,14 @@ def _tile_identity(design, unit):
     return pins
 
 
-def _check_bf16(node):
+def _cast(x, dtype):
+    """Convert a value whose type differs. This overload exports without the metadata guard that Tensor.to adds."""
+    return x if x.dtype == dtype else torch.ops.aten._to_copy.default(x, dtype=dtype)
+
+
+def _check_bf16(node, dtypes=(BF16,)):
     value = node.args[0].meta["val"]
-    if value.dtype != BF16 or value.device.type != "cpu" or value.ndim < 2 or any(n <= 0 for n in value.shape):
+    if value.dtype not in dtypes or value.device.type != "cpu" or value.ndim < 2 or any(n <= 0 for n in value.shape):
         return "requires a nonempty CPU BF16 tensor of rank two or more"
 
 
@@ -98,9 +103,9 @@ def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32):
     if isinstance(x, tuple):
         codes = tuple(vector_capture.pack_fp8(panel, static_exp + 127) for panel in x)
     elif x.ndim == 2:
-        codes = vector_capture.pack_fp8(x, static_exp + 127)
+        codes = vector_capture.pack_fp8(_cast(x, BF16), static_exp + 127)
     else:  # the pack lanes see a matrix, and the codes keep the exported shape
-        codes = vector_capture.pack_fp8(x.reshape(-1, x.shape[-1]), static_exp + 127).reshape(x.shape)
+        codes = vector_capture.pack_fp8(_cast(x, BF16).reshape(-1, x.shape[-1]), static_exp + 127).reshape(x.shape)
     return codes, torch.full((), static_exp, dtype=torch.int32)
 
 
@@ -121,7 +126,7 @@ def pack_rule(scale):
                 or not scale["exponent"][0] <= node.args[4] <= scale["exponent"][1]
                 or node.args[5] not in ("uint8", "float8_e4m3fn")):
             return "requires a static E8M0 exponent and E4M3 codes"
-        return _check_bf16(node)
+        return _check_bf16(node, (BF16, torch.float32))
 
     return AuthoredRule(torch.ops.atlas.quantize_act.default, _pack, check, "atlas.pack_fp8", (FP8, torch.int32))
 
@@ -131,7 +136,9 @@ def _join(parts, dim):
 
 
 def _split(x):
-    """The traced form of panels, for a value computed inside the program."""
+    """The traced form of panels, for a value computed inside the program. A device panel holds no FP32."""
+    if x.dtype == torch.float32:
+        x = _cast(x, BF16)
     if x.ndim != 2:
         x = x.reshape(-1, x.shape[-1])
     height, depth = x.shape
@@ -214,7 +221,8 @@ class FrozenLinear(torch.nn.Module):
             result = _join([_join(columns, 1) for columns in rows], 0)
         else:
             result = _crop([panel for columns in rows for panel in columns], (*self.shape[:-1], self.channels))
-        return result if bias is None else vector_capture.bias_bf16(result, bias)
+        result = result if bias is None else vector_capture.bias_bf16(result, bias)
+        return _cast(result, getattr(torch, dtype))
 
 
 class FrozenConv2d(FrozenLinear):
@@ -290,13 +298,13 @@ def _panel_paths(model):
     if len(inputs) == 1:
         arg, = inputs
         paths = [path(n) for n in arg.users if n.target != "_guards_fn"]
-        if paths and all(_rule(end) == "atlas.pack_fp8" for end, _ in paths):
+        if paths and all(_rule(end) == "atlas.pack_fp8" for end, _ in paths) and arg.meta["val"].dtype == BF16:
             tiled.add(arg)
             for _, chain in paths:
                 tiled.update(chain)
     window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
-        if _rule(node) == "atlas.qlinear" and len(node.users) == 1:
+        if _rule(node) == "atlas.qlinear" and node.meta["val"].dtype == BF16 and len(node.users) == 1:
             end, chain = path(next(iter(node.users)))
             if end.op == "output" and len(end.args[0]) == 1:
                 # Window replay checks the logical result inside the last host region.
@@ -390,7 +398,9 @@ def quantizer(design, source, bundle, bindings, selected=None):
     def check(node):
         if node.args[0].meta["val"].ndim < 2:
             return "requires an activation matrix"
-        if node.args[5:] != ("bfloat16", "atlas_e4m3") or node.kwargs:
+        # An FP32 linear widens the BF16 readout. Its FP32 bias is a separate host add.
+        if (node.args[5:] != ("bfloat16", "atlas_e4m3") and node.args[4:] != (None, "float32", "atlas_e4m3")
+                or node.kwargs):
             return "requires an E4M3 linear with BF16 readout"
 
     def check_conv(node):
@@ -526,6 +536,9 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         owners[node] = site
         return node.args
 
+    def uncast(node, dtype):
+        return claim(node, torch.ops.aten._to_copy.default, {"dtype": dtype})[0]
+
     def parts(node, count, dim):
         if count == 1:
             return [node]
@@ -566,7 +579,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         if len(leading) != 1:
             node, layout = claim(node, torch.ops.aten.reshape.default)
             _require(layout == [-1, width], "changed activation layout")
-        return node
+        return uncast(node, BF16) if site.args[0].meta["val"].dtype == torch.float32 else node
 
     def contraction(node, binding):
         identity = _tile_identity(design, binding["unit"])
@@ -588,6 +601,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             node, arg = claim(node, torch.ops.atlas_contract.bias_bf16.default)
             _require(bound[arg.name] == bias and _bytes(deployed.state_dict[bias]) == _bytes(source.state_dict[bias]),
                      "changed bias operand")
+        if site.args[5] == "float32":
+            node = uncast(node, torch.float32)
         producer = _producer(*site.args[:2])
         activation = producer.args[4]
         shifts = binding["shifts"]
@@ -684,6 +699,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 _require(shape == [-1, depth], "changed activation layout")
             if site.name in split:
                 node = unsplit(node, tuple(site.args[0].meta["val"].shape))
+            elif site.args[0].meta["val"].dtype != BF16:
+                node = uncast(node, BF16)
             pending.append((site.args[0], node))
         elif site.target is torch.ops.aten.relu.default:
             shape = list(site.args[0].meta["val"].shape)

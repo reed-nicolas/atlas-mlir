@@ -60,7 +60,7 @@ def _join(buffers, tensors, ports):
     return (matrix[:rows, :width].tobytes(),)
 
 
-_LAYOUT = ('aten.cat.default', 'aten.pad.default', 'aten.reshape.default', 'aten.slice.Tensor')
+_LAYOUT = ('aten._to_copy.default', 'aten.cat.default', 'aten.pad.default', 'aten.reshape.default', 'aten.slice.Tensor')
 
 
 def _read(path):
@@ -222,7 +222,7 @@ class PlacedStages:
         if self.window_sites is not None:
             expected_host.update(self.window_sites)
         else:
-            # The host may also run the panel layout of an authored site.
+            # The host may also run the panel layout of an authored site, and its FP32 casts.
             actual_host = actual_host - {name for name, call in source['occurrences'].items()
                                          if call['target'] in _LAYOUT}
         if actual_host != expected_host:
