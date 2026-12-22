@@ -523,10 +523,9 @@ def _panelize(graph, signature, origins, cut, shape):
                     panels.append(node)
                 else:
                     pending.extend(node.users)
-            for node in list(graph.nodes):
-                if node in layout:
-                    node.meta["val"] = node.meta["val"].to(torch.bfloat16)
-                    op.prepend(node)
+            for node in sorted(layout):  # in program order
+                node.meta["val"] = node.meta["val"].to(torch.bfloat16)
+                op.prepend(node)
             distribute(op, panels, before=True)
             while source.target == aten.reshape.default and all(user in layout for user in source.users):
                 layout, source = {source}, source.args[0]
