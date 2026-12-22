@@ -35,7 +35,12 @@ A retained EXACT compares against that provider's reference and does not qualify
 Use the refactor Merlin and model2MLIR source environment with xDSL 0.75,
 Torch 2.10, and `ml-dtypes`. Set `MERLIN_OOT_DESIGN` to Merlin's
 `examples/designs/atlas/spec` and `ATLAS_OOT_BIN_DIR` to the Atlas native
-build's `bin` directory. The authored K32 and K64 path binds the device tile
+build's `bin` directory. A program with a host region also needs `mlir-opt`,
+`mlir-translate`, and `clang` on `PATH`, with `libmlir_c_runner_utils.so` in the
+`lib` directory beside `mlir-opt`. Set `MERLIN_MLIR_INSTALL` to that installation.
+Leave `ATEN_CPU_CAPABILITY` unset. Deploy replays the export's floating-point
+operations and refuses other words, which the `default` kernels give for GELU.
+The atlascc setup does all of this. The authored K32 and K64 path binds the device tile
 images and uses the original authenticated archive for the independent
 reference.
 
