@@ -390,6 +390,109 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+def _live_attention(out, first, samples):
+    """Export a Llama attention whose only input goes through FIRST, with other exponents for the second fixture."""
+    from atlas_mlir.torchao import activate
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from transformers import LlamaConfig
+    from transformers.models.llama.modeling_llama import LlamaAttention
+
+    activate()
+    from scripts.tile_flow.export_module import export_module
+
+    class Attention(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            config = LlamaConfig(hidden_size=64, num_attention_heads=2, num_key_value_heads=1, head_dim=32)
+            config._attn_implementation = "eager"
+            self.first, self.attn = first(), LlamaAttention(config, layer_idx=0)
+            angle = torch.outer(torch.arange(32.), 10000. ** (-torch.arange(16.) / 16)).repeat(1, 2)[None]
+            self.register_buffer("cos", angle.cos())
+            self.register_buffer("sin", angle.sin())
+            self.register_buffer("mask", torch.full((1, 1, 32, 32), torch.finfo(torch.bfloat16).min).triu(1))
+            with torch.no_grad():
+                for linear in (self.attn.q_proj, self.attn.k_proj, self.attn.v_proj):
+                    linear.weight[:, 0] *= 64  # only the second fixture has a value in column 0
+                for linear in (self.attn.q_proj, self.attn.o_proj):
+                    linear.weight[32:] *= 16  # a distinct exponent for the second panel
+
+        def forward(self, x):
+            return self.attn(self.first(x), (self.cos, self.sin), self.mask)[0]
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        assert export_module(lambda: Attention().bfloat16(), samples, samples, algo="atlas_v1_awq_tile_static",
+                             out_dir=out)["ok"]
+    make_bundle_manifest(out)
+    return out
+
+
+def _tokens(out):
+    class Table(torch.nn.Embedding):
+        def __init__(self):
+            super().__init__(256, 64)  # the changed byte adds 128 to a token
+            with torch.no_grad():
+                self.weight[:16, 0] = 0
+
+    order = torch.randperm(16, generator=torch.Generator().manual_seed(41)).repeat(2)[None]
+    return _live_attention(out, Table, [(order,), (order + 16,)])
+
+
+def _normed(out):
+    rows = torch.randn((1, 32, 64), generator=torch.Generator().manual_seed(41)).bfloat16()
+    rows[..., 0] = 0
+    other = rows.clone()
+    other[..., 0] = 4
+    return _live_attention(out, lambda: torch.nn.RMSNorm(64, elementwise_affine=False), [(rows,), (other,)])
+
+
+@pytest.mark.parametrize("source", (_tokens, _normed))
+def test_the_other_fixture_moves_exponents_that_a_scale_cannot(tmp_path, source):
+    """Token ids have no scale, and a norm undoes one."""
+    from atlas_mlir.deploy import deploy
+
+    out = deploy(source(tmp_path / "source"), out=tmp_path / "deployment")
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())["placed"]
+        assert record["scaled_input"]["result"] == "EXACT" and record["scaled_input"]["moved"]
+
+
+@pytest.mark.parametrize("fault, error", [
+    ("frozen", "lane launches differ"), ("equal", r"moved no exponent .* so quantize_act.* could hold a fixed one")])
+def test_deploy_refuses_a_live_exponent_that_does_not_move(tmp_path, monkeypatch, fault, error):
+    """An exponent keeps its first value, or no fixture moves one."""
+    from atlas_mlir.deploy import Refusal, deploy
+
+    check, bind = PlacedStages._check_placed, PlacedStages._bind
+
+    def frozen(self, *args):
+        invoke, first = bind(self, *args), []
+
+        def run(arguments, events):
+            results = invoke(arguments, events)
+            trace = events[0]
+            first.append(list(trace))
+            for i, ports in self.lane_ports.items():
+                image, kind, inputs, outputs, timing = trace[i]
+                live = {result for _, result, live in ports if live}
+                outputs = tuple(first[0][i][3][n] if n in live else v for n, v in enumerate(outputs))
+                trace[i] = image, kind, inputs, outputs, timing
+            return results
+
+        return run
+
+    def equal(self, context, gate):
+        self.source = replace(self.source, fixtures=self.source.fixtures[self.fixture:self.fixture + 1] * 2)
+        return check(self, context, gate)
+
+    if fault == "frozen":
+        monkeypatch.setattr(PlacedStages, "_bind", frozen)
+    else:
+        monkeypatch.setattr(PlacedStages, "_check_placed", equal)
+    with pytest.raises(Refusal, match=error):
+        deploy(_tokens(tmp_path / "source"), out=tmp_path / "deployment")
+
+
 @dataclass
 class OneBrokenFixture(PlacedStages):
     broken: int = 0
