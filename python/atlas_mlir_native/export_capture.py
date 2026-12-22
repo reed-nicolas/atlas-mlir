@@ -951,6 +951,9 @@ def _hardware_outputs(bundle, case, target, units):
     _require(seal["producer_sha256"] == sha256_file(producer) and seal["goldens_sha256"] == sha256_file(path),
              "hardware golden seal differs")
     _require(seal["units"] == units, "hardware fixture units differ")
+    if not seal["baseline_exact"]:
+        print("saved FX outputs did not reproduce on this host:",
+              json.dumps(seal["saved_outputs_not_reproduced"]["outputs"]), file=sys.stderr)
     record = seal["cases"][case.index]
     _require(record["inputs"] == {t.name: t.sha256() for t in case.inputs}, "hardware fixture inputs differ")
     tensors = load_file(path)

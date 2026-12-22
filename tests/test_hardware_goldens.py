@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from safetensors.torch import load_file, save_file
@@ -94,6 +95,22 @@ def test_native_fixtures_and_short_cancellation(tmp_path):
     tensors['case_1.output_0'].view(torch.uint8)[0, 0] ^= 1
     save()
     with pytest.raises(ValueError, match='unchanged graph differs from case_1'):
+        goldens.produce(tmp_path, tmp_path / 'bad')
+    # Saved outputs from other kernels pass only with goldens that the kernels do not change.
+    ours = goldens.produce(tmp_path, None)
+    other = {'unchanged': dict.fromkeys(ours['unchanged'], ''), 'goldens': ours['goldens']}
+    with patch.object(goldens, '_generic_replay', lambda fx, selected: other):
+        other_seal = goldens.produce(tmp_path, tmp_path / 'other')
+        assert not other_seal['baseline_exact'] and other_seal['goldens_sha256'] == seal['goldens_sha256']
+        assert other_seal['saved_outputs_not_reproduced']['outputs'] == {'case_1.output_0': {
+            'words': 2, 'differing_words': 1, 'largest_difference': 0.5, 'rows': 1, 'rows_with_equal_maximum': 1}}
+        other['goldens'] = dict.fromkeys(ours['goldens'], '')
+        with pytest.raises(ValueError, match='depend on the host kernels'):
+            goldens.produce(tmp_path, tmp_path / 'bad')
+    run = hw.Replay.run
+    with patch.object(hw.Replay, 'run', lambda self, *args: run(self, *args) + 1), \
+            patch.object(goldens, 'hardware', lambda: hw), \
+            pytest.raises(ValueError, match='replay differs from the exported module'):
         goldens.produce(tmp_path, tmp_path / 'bad')
     (tmp_path / 'parity.json').write_text('{}')
     with pytest.raises(ValueError, match='parity.json differs'):

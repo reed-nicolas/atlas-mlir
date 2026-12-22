@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import numpy as np
@@ -25,6 +26,8 @@ SOURCES = {
 }
 VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
+# The second replay of a bundle whose saved outputs do not reproduce runs on the generic host kernels.
+GENERIC_KERNELS = {'ONEDNN_MAX_CPU_ISA': 'SSE41', 'ATEN_CPU_CAPABILITY': 'default', 'MKL_ENABLE_INSTRUCTIONS': 'SSE4_2'}
 
 
 def digest(path):
@@ -277,8 +280,34 @@ def tensor_digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _departure(value, saved):
+    """How far the unchanged replay is from the saved output."""
+    words = value.numel()
+    changed = (value.contiguous().view(torch.uint8).reshape(words, -1)
+               != saved.contiguous().view(torch.uint8).reshape(words, -1)).any(1)
+    a, b = value.double(), saved.double()
+    return {'words': words, 'differing_words': int(changed.sum()), 'largest_difference': float((a - b).abs().max()),
+            'rows': a[..., 0].numel(), 'rows_with_equal_maximum': int((a.argmax(-1) == b.argmax(-1)).sum())}
+
+
+def _generic_replay(fx, selected):
+    """Digests of the unchanged outputs and the goldens from a process held to the generic kernels."""
+    choices = [arg for site, unit in (selected or {}).items() for arg in ('--unit', f'{site}={unit}')]
+    run = subprocess.run([sys.executable, __file__, fx, '--digests', *choices], check=True, text=True,
+                         stdout=subprocess.PIPE, env={**os.environ, **GENERIC_KERNELS})
+    return json.loads(run.stdout.splitlines()[-1])
+
+
 @torch.no_grad()
 def produce(fx, out, selected=None):
+    """Seal the hardware goldens in ``out``, or return the output digests alone when ``out`` is None.
+
+    The unchanged graph must reproduce the saved outputs. The exported reference leaves the accumulation of its
+    matrix products to the host's kernels, so a bundle sealed under other kernels may not reproduce. It is then
+    accepted only if the replay equals the exported module and the generic kernels change the unchanged outputs
+    but not one golden byte, which shows that the goldens do not depend on the host. The seal records the
+    difference.
+    """
     manifest = json.loads((fx / 'fx_manifest.json').read_text())
     if not manifest.get('native_fp8'):
         raise ValueError('expected a native FP8 export')
@@ -295,7 +324,7 @@ def produce(fx, out, selected=None):
     keys = [k for case in cases for k in case['inputs'] + case['outputs']]
     if not cases or sorted(keys) != sorted(fixtures):
         raise ValueError('parity cases must cover every fixture exactly once')
-    goldens, records = {}, []
+    goldens, records, unchanged, departures = {}, [], {}, {}
     for index, case in enumerate(cases):
         inputs, outputs = case['inputs'], case['outputs']
         for role, names in (('input', inputs), ('output', outputs)):
@@ -305,9 +334,14 @@ def produce(fx, out, selected=None):
         baseline = tree_leaves(hw.Replay(graph).run(*args))
         for name, base in zip(outputs, baseline, strict=True):
             saved = fixtures[name]
-            if (base.shape != saved.shape or base.dtype != saved.dtype
-                    or tensor_digest(base) != tensor_digest(saved)):
+            if base.shape != saved.shape or base.dtype != saved.dtype:
                 raise ValueError(f'unchanged graph differs from {name}')
+            unchanged[name] = tensor_digest(base)
+            if unchanged[name] != tensor_digest(saved):
+                departures[name] = _departure(base, saved)
+        if departures.keys() & set(outputs) and [tensor_digest(v) for v in tree_leaves(graph(*args))] != [
+                unchanged[name] for name in outputs]:
+            raise ValueError(f'case {index}: replay differs from the exported module')
         engine = replay(hw, graph, units)
         values = tree_leaves(engine.run(*args))
         for name, value in zip(outputs, values, strict=True):
@@ -319,12 +353,24 @@ def produce(fx, out, selected=None):
                         'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
                         'outputs': {k: tensor_digest(goldens[k]) for k in outputs}})
+    digests = {'unchanged': unchanged, 'goldens': {k: tensor_digest(v) for k, v in goldens.items()}}
+    if out is None:
+        return digests
+    if departures:
+        generic = _generic_replay(fx, selected)
+        for name in departures:
+            if generic['unchanged'][name] == unchanged[name]:
+                raise ValueError(f'unchanged graph differs from {name}')
+        if generic['goldens'] != digests['goldens']:
+            raise ValueError('hardware goldens depend on the host kernels')
     out.mkdir(parents=True, exist_ok=False)
     target = out / 'goldens.safetensors'
     save_file(goldens, target)
     seal = {'units': dict(units.values()), 'ipt_variant': VARIANT, 'hardware_sources': SOURCES,
             'torch': torch.__version__, 'producer_sha256': digest(Path(__file__)), 'source_sha256': sources,
-            'baseline_exact': True, 'goldens_sha256': digest(target), 'cases': records}
+            'baseline_exact': not departures, 'goldens_sha256': digest(target), 'cases': records}
+    if departures:
+        seal['saved_outputs_not_reproduced'] = {'outputs': departures, 'generic_kernels': GENERIC_KERNELS}
     (out / 'seal.json').write_text(json.dumps(seal, indent=2, sort_keys=True) + '\n')
     return seal
 
@@ -332,9 +378,14 @@ def produce(fx, out, selected=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fx', type=Path)
-    parser.add_argument('out', type=Path)
+    parser.add_argument('out', type=Path, nargs='?')
+    parser.add_argument('--digests', action='store_true', help='print the output digests and seal nothing')
     parser.add_argument('--unit', action='append', default=[], metavar='SITE=UNIT',
                         help='the unit selected for a site that authorizes more than one')
     args = parser.parse_args()
     torch.set_num_threads(1)
-    produce(args.fx, args.out, dict(choice.split('=', 1) for choice in args.unit))
+    if args.digests == (args.out is not None):
+        parser.error('give an output folder or --digests')
+    result = produce(args.fx, args.out, dict(choice.split('=', 1) for choice in args.unit))
+    if args.digests:
+        print(json.dumps(result))
