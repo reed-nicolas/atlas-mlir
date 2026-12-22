@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -47,9 +48,11 @@ from .toolchain import bin_dir, data_root
 ROOT = data_root()
 # The words with which the OOT compiler refuses an image for its size. Any other failure ends a deploy.
 TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reached|spill work limit exceeded"
-                       "|entry control buffer limit exceeded|emitted image exceeds selected instruction memory")
+                       "|entry control buffer limit exceeded|emitted image exceeds selected instruction memory"
+                       "|insufficient non-spillable working registers")
 # The most held lines that a loop is planned with. A held line keeps a partial and a bias in the VMEM slots that hold
-# its tiles. This and the bound of `_held` are fitted to what the native compiler took.
+# its tiles. This and the bound of `_held` are fitted to what the native compiler took, and they only save compiles:
+# an image that it refuses is cut again.
 HELD_LINES = 8
 
 
@@ -439,13 +442,18 @@ def order_by_plan(module, plan):
 
 
 def _recut(program, selection, refused, capacity):
-    """Cut each refused image in two at the chain end nearest its middle."""
+    """Cut each refused image in two at the chain end nearest its middle. A loop that holds more than straight-line
+    code takes becomes straight-line images."""
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
             groups.append(indices)
             continue
         rows = [program.dispatches[i] for i in indices]
+        if not _fits(program, rows, capacity):
+            cuts = _cuts(program, rows, capacity)
+            groups += [indices[a:b] for a, b in zip(cuts, cuts[1:])]
+            continue
         middle = min(_sinks(rows)[:-1] or range(1, len(rows)), key=lambda end: abs(2 * end - len(rows)))
         for first, half in (0, rows[:middle]), (middle, rows[middle:]):
             # A cut can add ports, so each half is planned again.
@@ -637,6 +645,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
             for indices, symbol in selection.items():
                 if symbol in refused and len(indices) == 1:
                     raise refused[symbol]
+            for symbol, refusal in refused.items():
+                reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
+                print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
             selection = _recut(program, selection, refused, capacity)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
