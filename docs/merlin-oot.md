@@ -30,7 +30,7 @@ That scaled input runs the linked host code and the device images on Penguin, no
 Deploy refuses when the scaled input moves no exponent, which is also the case for a graph whose inputs are all integers.
 A product of two packed operands restores its tiles with the sum of the two operand exponents. The host builds the scale as the reference rounds it, for every sum two packs can return (-282 to 238): two normal FP32 powers of two whose product is 2 to the sum, exact, subnormal, zero, or infinite, cast once to BF16. One Atlas product then restores each tile, and it writes every NaN as `0x7fc0`.
 A host operation of the export may leave no operation after lowering. Placed execution accepts that only for a view or a cast to the same type, and only when, on every input it runs, the call's captured output has the type and bytes of its input. A host region boundary looks through such a call.
-Each port owns one 2,048-byte slot, and an i32 travels in one 32-byte DMA unit. In an image that runs as a loop, the operand tiles that are FP8 ports lie 1,024 bytes apart.
+Each port owns one 2,048-byte slot, and an i32 travels in one 32-byte DMA unit. In an image that runs as a loop, the operand tiles that are FP8 ports lie 1,024 bytes apart, and the results lie 4,096 bytes apart.
 
 The `transpose` lane transposes the E4M3FN codes of one tile on the transpose unit and changes no code.
 A transpose of a quantizer's codes over their last two dimensions becomes one such step for each tile, and whole tiles only change place.
