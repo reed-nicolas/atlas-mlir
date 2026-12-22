@@ -242,35 +242,33 @@ bool overlap(const Slot &a, const Slot &b) {
 }
 
 // Earliest aligned placement in the compiler-owned frame. Unlike textual
-// register reuse, a slot remains occupied through its last reload.
+// register reuse, a slot remains occupied through its last reload. The placed
+// slots stay sorted by address, so one sweep finds the lowest free address.
 LogicalResult placeSlots(func::FuncOp function, unsigned limit) {
   AtlasWorkBudget work(function, "spill-slot-placement");
   auto fixed = VirtualAllocationPlan().fixed();
   auto slots = slotsOf(function);
   llvm::stable_sort(slots, [](const Slot &a, const Slot &b) { return a.pinned > b.pinned; });
   Builder builder(function.getContext());
-  for (unsigned i = 0; i < slots.size(); ++i) {
-    Slot &slot = slots[i];
+  SmallVector<const Slot *> placed;
+  for (Slot &slot : slots) {
     uint64_t word = slot.pinned ? slot.word : fixed.spillWord;
-    while (word + slot.words <= uint64_t(fixed.spillWord) + limit) {
-      slot.word = word;
-      bool occupied = false;
-      for (unsigned j = 0; j < i; ++j) {
-        if (failed(work.charge())) return failure();
-        if (!liveTogether(slot, slots[j]) || !overlap(slot, slots[j]))
-          continue;
-        if (slot.pinned)
-          return slot.store->emitOpError("pinned VMEM allocations overlap");
-        word = (uint64_t(slots[j].word) + slots[j].words + slot.alignment - 1) /
-               slot.alignment * slot.alignment;
-        occupied = true;
+    for (const Slot *other : placed) {
+      if (failed(work.charge())) return failure();
+      if (other->word >= word + slot.words)
         break;
-      }
-      if (!occupied)
-        break;
+      uint64_t end = uint64_t(other->word) + other->words;
+      if (end <= word || !liveTogether(slot, *other))
+        continue;
+      if (slot.pinned)
+        return slot.store->emitOpError("pinned VMEM allocations overlap");
+      word = llvm::alignTo(end, slot.alignment);
     }
     if (word + slot.words > uint64_t(fixed.spillWord) + limit)
       return slot.store->emitOpError("VMEM spill frame exhausted (shared temporary pool)");
+    slot.word = word;
+    placed.insert(llvm::upper_bound(placed, &slot, [](const Slot *a, const Slot *b) { return a->word < b->word; }),
+                  &slot);
     slot.store->setAttr("slot_word", builder.getI32IntegerAttr(word));
   }
   return success();
