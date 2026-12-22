@@ -399,6 +399,21 @@ def test_host_layout_exemption_follows_the_authored_site(target):
     assert unplanned_host_calls(source, {"kept", "added"}) == {"kept"}
 
 
+def test_site_check_refuses_a_value_of_another_shape():
+    from types import SimpleNamespace
+
+    from atlas_mlir_native.window_panels import check_sites
+
+    def run(name, value):
+        graph = torch.fx.Graph()
+        node = graph.create_node("call_function", torch.ops.aten.reshape.default, (graph.placeholder("x"),), name=name)
+        return SimpleNamespace(env={node: value})
+
+    export, lineage = run("site", torch.zeros(5, 50, dtype=torch.bfloat16)), {"site": ["call"]}
+    for shape, wrong in (((1, 5, 50), []), ((5, 49), ["site"]), ((32, 32), [])):
+        assert check_sites(export, run("call", torch.zeros(shape, dtype=torch.bfloat16)), lineage) == wrong
+
+
 def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):
     from atlas_mlir_native import window_panels
 
