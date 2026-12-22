@@ -284,12 +284,15 @@ static inline uint16_t atlas_bf16(float value) {{
         parts.append(f"""
 static int atlas_tile_{index}(atlas_authored_context *ctx, const uint8_t *activation, const uint8_t *weight,
                              size_t stride, size_t offset, size_t activation_rows, size_t weight_rows) {{
+  uint64_t begin = atlas_host_now(ctx->host);
 {chr(10).join(calls)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, tile_buffers_{index}, {len(inputs)+1}u);
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
-  return ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)ctx->result, {output['bytes']}u) ? -2 : 0;
+  if (ctx->io.read(ctx->io.context, {output['address']}u, (uint8_t *)ctx->result, {output['bytes']}u)) return -2;
+  ctx->host->timings.call_ticks += atlas_host_now(ctx->host) - begin;
+  return 0;
 }}
 """)
     return "\n".join(parts)
@@ -597,12 +600,14 @@ def _placed_source(entry, image):
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   static const atlas_host_buffer ports[] = {{{', '.join(access)}}};
   atlas_authored_context *ctx = context;
+  uint64_t begin = atlas_host_now(ctx->host);
 {chr(10).join(writes)}
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, ports, sizeof(ports) / sizeof(ports[0]));
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
 {chr(10).join(reads)}
+  ctx->host->timings.call_ticks += atlas_host_now(ctx->host) - begin;
   return 0;
 }}
 """
