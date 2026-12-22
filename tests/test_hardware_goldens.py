@@ -519,3 +519,24 @@ def test_softmax_preserves_head_boundaries_and_reduction_order(width, dtype):
         goldens._row(aten.softmax.int, (x, 1), {})
     with pytest.raises(ValueError, match="last-axis softmax"):
         goldens._row(aten._softmax.default, (x, -1, True), {})
+
+
+@pytest.mark.parametrize('unit', goldens.UNITS)
+def test_compiled_tiles_give_the_words_of_the_eager_reference(unit):
+    hw = goldens.hardware()
+    a, b = (torch.randint(0, 256, (rows, 70), dtype=torch.uint8, generator=torch.Generator().manual_seed(rows))
+            for rows in (33, 47))
+    eager, compiled = (hw.accumulate(a, b, unit, compile=form, ipt_variant=goldens.VARIANT) for form in (False, True))
+    assert torch.equal(eager, compiled) and len(eager.unique()) > 100
+
+
+@pytest.mark.parametrize(('rows', 'compiled'), [(1 << 11, False), ((1 << 11) + 32, True)])
+def test_only_a_large_graph_compiles_its_tiles(rows, compiled):
+    class Site(torch.nn.Module):
+        def forward(self, x, scale, weight, exponent):
+            return torch.ops.atlas.qlinear.default(x, scale, weight, exponent, None, 'bfloat16', 'atlas_e4m3')
+
+    codes = [torch.zeros(size, dtype=torch.uint8).view(torch.float8_e4m3fn) for size in ((rows, 512), (256, 512))]
+    exponents = [torch.zeros((), dtype=torch.int32)] * 2
+    graph = torch.export.export(Site(), (codes[0], exponents[0], codes[1], exponents[1])).module()
+    assert goldens.replay(goldens.hardware(), graph).compile is compiled
