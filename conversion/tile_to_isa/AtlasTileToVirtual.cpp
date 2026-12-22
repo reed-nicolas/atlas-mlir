@@ -451,20 +451,58 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   // loads, so each port is loaded once. Every chain keeps its own BF16 partial, read out and seeded again at
   // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
   // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results.
-  LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
-                          const llvm::DenseMap<Value, unsigned> &ends, unsigned rows, unsigned columns) {
-    auto ret = cast<func::ReturnOp>(source.front().getTerminator());
-    unsigned steps = chains.front().activations.size();
-    bool holdRows = rows <= columns;
-    unsigned held = holdRows ? rows : columns, streamed = holdRows ? columns : rows;
-    SmallVector<Value> heldTiles(held * steps), streamedTiles(streamed * steps);
-    SmallVector<const Chain *> grid(held * streamed);
+  // Where a product rectangle lies in the frame, and what each round of its loop reads.
+  struct LoopLayout {
+    unsigned steps = 0, held = 0, streamed = 0;
+    bool holdRows = false, fixed = true;  // the epilogue is fixed when no immediate or bias changes along the stream
+    SmallVector<Value> heldTiles, streamedTiles;
+    SmallVector<const Chain *> grid;  // the chain of held line h and streamed line s, at h * streamed + s
+    uint64_t heldBytes = 0, streamedBytes = 0, heldBase = 0, streamedBase = 0, biasBase = 0, outputBase = 0;
+    llvm::DenseMap<Value, unsigned> rowSlot, tileSlot;  // a bias is a row in an indexed slot, or a whole tile
+    SmallVector<uint64_t> address;                      // of each port, by argument
+  };
+
+  // The builder of a looped image, with the state token that its operations thread.
+  struct LoopCode {
+    OpBuilder b;
+    Location loc;
+    Type token, fp8, bf16;
+    Value state, biasAt;
+    Value constant(uint64_t value) { return arith::ConstantIntOp::create(b, loc, int64_t(value), 32); }
+    Value offset(Value base, uint64_t bytes) {
+      return bytes ? Value(arith::AddIOp::create(b, loc, base, constant(bytes))) : base;
+    }
+    // Load one operand tile from its port, through its pack when the pack is in the image.
+    Value loadTile(Value tile, Value at) {
+      if (auto pack = tile.getDefiningOp<PackFP8Op>()) {
+        auto load =
+            VirtualDMALoadBF16Op::create(b, pack.getLoc(), token, bf16, state, at, constant(kAtlasBF16TileBytes));
+        state = load.getNext();
+        return VirtualPackFP8Op::create(b, pack.getLoc(), fp8, load.getValue(), pack.getScaleCodeAttr()).getResult();
+      }
+      auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state, at, constant(kAtlasRegisterBytes));
+      state = load.getNext();
+      return load.getValue();
+    }
+  };
+
+  // Lay out a looped image: the smaller operand is held, and the ranges follow each other in the frame as bias
+  // rows, held tiles, streamed tiles, bias tiles, and results.
+  LogicalResult layoutLoop(func::FuncOp source, ArrayRef<Chain> chains, unsigned rows, unsigned columns,
+                           LoopLayout &at) {
+    at.steps = chains.front().activations.size();
+    at.holdRows = rows <= columns;
+    at.held = at.holdRows ? rows : columns;
+    at.streamed = at.holdRows ? columns : rows;
+    at.heldTiles.resize(at.held * at.steps);
+    at.streamedTiles.resize(at.streamed * at.steps);
+    at.grid.resize(at.held * at.streamed);
     for (const Chain &chain : chains) {
-      unsigned h = holdRows ? chain.row : chain.column, s = holdRows ? chain.column : chain.row;
-      grid[h * streamed + s] = &chain;
-      for (unsigned k = 0; k < steps; ++k) {
-        heldTiles[h * steps + k] = (holdRows ? chain.activations : chain.weights)[k];
-        streamedTiles[s * steps + k] = (holdRows ? chain.weights : chain.activations)[k];
+      unsigned h = at.holdRows ? chain.row : chain.column, s = at.holdRows ? chain.column : chain.row;
+      at.grid[h * at.streamed + s] = &chain;
+      for (unsigned k = 0; k < at.steps; ++k) {
+        at.heldTiles[h * at.steps + k] = (at.holdRows ? chain.activations : chain.weights)[k];
+        at.streamedTiles[s * at.steps + k] = (at.holdRows ? chain.weights : chain.activations)[k];
       }
     }
     // One stride for each range: a packed range reads BF16 tiles, a plain one FP8 tiles.
@@ -472,10 +510,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       bytes = portOf(tiles.front()) == tiles.front() ? kAtlasRegisterBytes : kAtlasBF16TileBytes;
       return llvm::all_of(tiles, [&](Value tile) { return (portOf(tile) == tile) == (bytes == kAtlasRegisterBytes); });
     };
-    uint64_t heldBytes, streamedBytes;
-    if (!stride(heldTiles, heldBytes) || !stride(streamedTiles, streamedBytes))
+    if (!stride(at.heldTiles, at.heldBytes) || !stride(at.streamedTiles, at.streamedBytes))
       return source.emitError("a looped operand mixes packed and plain tiles");
-    // The epilogue is fixed when no chain's immediate or bias row changes along the stream.
     auto sameTail = [](const Chain *a, const Chain *b) {
       return llvm::equal(a->tail, b->tail, [](Operation *x, Operation *y) {
         auto one = dyn_cast<BiasOp>(x), other = dyn_cast<BiasOp>(y);
@@ -484,62 +520,140 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                          (addendOf(one) == one.getInput()) == (addendOf(other) == other.getInput())));
       });
     };
-    bool fixed = true;
-    for (unsigned h = 0; h < held; ++h)
-      for (unsigned s = 1; s < streamed; ++s)
-        fixed &= sameTail(grid[h * streamed], grid[h * streamed + s]);
-    llvm::DenseMap<Value, unsigned> rowSlot, tileSlot;  // a bias is a row in an indexed slot, or a whole tile
-    SmallVector<uint64_t> address(source.getNumArguments(), 0);
+    for (unsigned h = 0; h < at.held; ++h)
+      for (unsigned s = 1; s < at.streamed; ++s)
+        at.fixed &= sameTail(at.grid[h * at.streamed], at.grid[h * at.streamed + s]);
+    at.address.assign(source.getNumArguments(), 0);
     for (const Chain &chain : chains)
       for (Operation *op : chain.tail)
         if (auto bias = dyn_cast<BiasOp>(op)) {
           if (!isRow(addendOf(bias).getType()))
-            tileSlot.try_emplace(addendOf(bias), tileSlot.size());
-          else if (rowSlot.try_emplace(addendOf(bias), rowSlot.size()).second)
-            address[cast<BlockArgument>(addendOf(bias)).getArgNumber()] =
-                windowBase + (rowSlot.size() - 1) * kAtlasBF16TileBytes;
+            at.tileSlot.try_emplace(addendOf(bias), at.tileSlot.size());
+          else if (at.rowSlot.try_emplace(addendOf(bias), at.rowSlot.size()).second)
+            at.address[cast<BlockArgument>(addendOf(bias)).getArgNumber()] =
+                windowBase + (at.rowSlot.size() - 1) * kAtlasBF16TileBytes;
         }
-    uint64_t heldBase = windowBase + rowSlot.size() * kAtlasBF16TileBytes;
-    uint64_t streamedBase = llvm::alignTo(heldBase + heldTiles.size() * heldBytes, streamedBytes);
-    uint64_t biasBase = llvm::alignTo(streamedBase + streamedTiles.size() * streamedBytes, kAtlasBF16TileBytes);
-    uint64_t outputBase = biasBase + tileSlot.size() * uint64_t(kAtlasBF16TileBytes);
-    for (auto [tile, slot] : tileSlot)
-      address[cast<BlockArgument>(tile).getArgNumber()] = biasBase + slot * uint64_t(kAtlasBF16TileBytes);
-    uint64_t outputBytes = chains.size() * uint64_t(kAtlasBF16TileBytes);
-    for (auto [i, tile] : llvm::enumerate(heldTiles))
-      address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = heldBase + i * heldBytes;
-    for (auto [i, tile] : llvm::enumerate(streamedTiles))
-      address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = streamedBase + i * streamedBytes;
+    at.heldBase = windowBase + at.rowSlot.size() * kAtlasBF16TileBytes;
+    at.streamedBase = llvm::alignTo(at.heldBase + at.heldTiles.size() * at.heldBytes, at.streamedBytes);
+    at.biasBase =
+        llvm::alignTo(at.streamedBase + at.streamedTiles.size() * at.streamedBytes, kAtlasBF16TileBytes);
+    at.outputBase = at.biasBase + at.tileSlot.size() * uint64_t(kAtlasBF16TileBytes);
+    for (auto [tile, slot] : at.tileSlot)
+      at.address[cast<BlockArgument>(tile).getArgNumber()] = at.biasBase + slot * uint64_t(kAtlasBF16TileBytes);
+    for (auto [i, tile] : llvm::enumerate(at.heldTiles))
+      at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.heldBase + i * at.heldBytes;
+    for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
+      at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.streamedBase + i * at.streamedBytes;
     VirtualAllocationPlan plan;
-    bool packed = heldBytes != kAtlasRegisterBytes || streamedBytes != kAtlasRegisterBytes;
+    bool packed = at.heldBytes != kAtlasRegisterBytes || at.streamedBytes != kAtlasRegisterBytes;
     uint64_t rowWindow = (packed ? plan.fixed().packWord - plan.fixed().inputWord : plan.fixed().inputWindowWords) *
                          uint64_t(kAtlasRegisterBytes / kAtlasRegisterWords) / kAtlasBF16TileBytes;
-    if (llvm::is_contained(address, 0) || rowSlot.size() > rowWindow || windowBase % kAtlasBF16TileBytes ||
-        outputBase + outputBytes > (uint64_t(1) << 32))
+    if (llvm::is_contained(at.address, 0) || at.rowSlot.size() > rowWindow || windowBase % kAtlasBF16TileBytes ||
+        at.outputBase + chains.size() * uint64_t(kAtlasBF16TileBytes) > (uint64_t(1) << 32))
       return source.emitError("a looped image requires each port as one operand, bias rows inside the input "
                               "window, and an aligned, backed device window");
+    return success();
+  }
+
+  // One round: each K step loads its streamed tile once and advances the partial of every held line.
+  SmallVector<Value> emitRound(LoopCode &c, const LoopLayout &at, ArrayRef<Value> slots, Value streamedAt) {
+    auto wType = VirtualMXUWeightType::get(c.b.getContext(), 1);
+    auto aType = VirtualMXUAccType::get(c.b.getContext(), 1);
+    SmallVector<Value> partials(at.held);
+    for (unsigned k = 0; k < at.steps; ++k) {
+      Value tile = c.loadTile(at.streamedTiles[k], c.offset(streamedAt, k * at.streamedBytes));
+      for (unsigned h = 0; h < at.held; ++h) {
+        auto restore = VirtualRestoreOp::create(c.b, c.loc, c.token, c.fp8, c.state, slots[h * at.steps + k]);
+        c.state = restore.getNext();
+        Value activation = at.holdRows ? restore.getValue() : tile, weight = at.holdRows ? tile : restore.getValue();
+        auto load = VirtualMXULoadWeightOp::create(c.b, c.loc, c.token, wType, c.state, weight, 1);
+        c.state = load.getNext();
+        Value acc;
+        if (k) {
+          auto seed = VirtualMXULoadAccBF16Op::create(c.b, c.loc, c.token, aType, c.state, partials[h], 1);
+          auto step = VirtualMXUAccumulateOp::create(c.b, c.loc, c.token, aType, seed.getNext(), activation,
+                                                     load.getWeight(), seed.getAcc());
+          c.state = step.getNext();
+          acc = step.getNextAcc();
+        } else {
+          auto reset = VirtualMXUResetOp::create(c.b, c.loc, c.token, aType, c.state, activation, load.getWeight());
+          c.state = reset.getNext();
+          acc = reset.getAcc();
+        }
+        auto read = VirtualMXUReadoutBF16Op::create(c.b, c.loc, c.token, c.bf16, c.state, acc);
+        c.state = read.getNext();
+        partials[h] = read.getValue();
+      }
+    }
+    return partials;
+  }
+
+  // A bias row comes from its indexed slot, and a bias tile from its port.
+  Value loadBias(LoopCode &c, const LoopLayout &at, BiasOp bias) {
+    if (isRow(addendOf(bias).getType())) {
+      auto load = VirtualInputBF16RowOp::create(c.b, bias.getLoc(), c.token, c.bf16, c.state,
+                                                at.rowSlot.lookup(addendOf(bias)));
+      c.state = load.getNext();
+      return load.getValue();
+    }
+    Value from = c.offset(c.biasAt, at.tileSlot.lookup(addendOf(bias)) * uint64_t(kAtlasBF16TileBytes));
+    auto load = VirtualDMALoadBF16Op::create(c.b, bias.getLoc(), c.token, c.bf16, c.state, from,
+                                             c.constant(kAtlasBF16TileBytes));
+    c.state = load.getNext();
+    return load.getValue();
+  }
+
+  // The epilogue of one chain. Equal immediates and biases are loaded once, in `factors` and `biases`.
+  Value emitEpilogue(LoopCode &c, const LoopLayout &at, const Chain *chain, Value value,
+                     llvm::DenseMap<Attribute, Value> &factors, llvm::DenseMap<Value, Value> &biases) {
+    for (Operation *op : chain->tail) {
+      if (auto scale = dyn_cast<ScaleOp>(op)) {
+        Value &factor = factors[scale.getImmediateBitsAttr()];
+        if (!factor)
+          factor = VirtualVPUSplatOp::create(c.b, op->getLoc(), c.bf16, scale.getImmediateBitsAttr()).getDst();
+        value = VirtualVPUBinaryOp::create(c.b, op->getLoc(), c.bf16, value, factor, "mul").getDst();
+      } else if (auto bias = dyn_cast<BiasOp>(op)) {
+        Value &row = biases[addendOf(bias)];
+        if (!row)
+          row = loadBias(c, at, bias);
+        // The sum keeps the order of its operands.
+        bool first = addendOf(bias) == bias.getInput();
+        value = VirtualVPUBinaryOp::create(c.b, op->getLoc(), c.bf16, first ? row : value, first ? value : row, "add")
+                    .getDst();
+      } else {
+        value = VirtualVPUUnaryOp::create(c.b, op->getLoc(), c.bf16, value, c.b.getStringAttr("relu")).getDst();
+      }
+    }
+    return value;
+  }
+
+  LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
+                          const llvm::DenseMap<Value, unsigned> &ends, unsigned rows, unsigned columns) {
+    LoopLayout at;
+    if (failed(layoutLoop(source, chains, rows, columns, at)))
+      return failure();
+    auto ret = cast<func::ReturnOp>(source.front().getTerminator());
+    uint64_t outputBytes = chains.size() * uint64_t(kAtlasBF16TileBytes);
     llvm::json::Array inputs, outputs;
     for (auto [i, arg] : llvm::enumerate(source.getArguments()))
-      inputs.push_back(abiSlot(i, address[i], arg.getType()));
-    auto resultAddress = [&](const Chain *chain) {
-      unsigned h = holdRows ? chain->row : chain->column, s = holdRows ? chain->column : chain->row;
-      return outputBase + (uint64_t(h) * streamed + s) * kAtlasBF16TileBytes;
-    };
-    for (auto [i, operand] : llvm::enumerate(ret.getOperands()))
-      outputs.push_back(abiSlot(i, resultAddress(&chains[ends.lookup(operand)]), operand.getType()));
+      inputs.push_back(abiSlot(i, at.address[i], arg.getType()));
+    for (auto [i, operand] : llvm::enumerate(ret.getOperands())) {
+      const Chain &chain = chains[ends.lookup(operand)];
+      unsigned h = at.holdRows ? chain.row : chain.column, s = at.holdRows ? chain.column : chain.row;
+      outputs.push_back(abiSlot(i, at.outputBase + (uint64_t(h) * at.streamed + s) * kAtlasBF16TileBytes,
+                                operand.getType()));
+    }
 
     std::string name = source.getName().str();
     Location loc = source.getLoc();
-    OpBuilder b(source);
-    auto token = VirtualStateType::get(b.getContext());
-    auto fp8 = VirtualFP8Type::get(b.getContext());
-    auto bf16 = VirtualBF16Type::get(b.getContext());
-    auto wType = VirtualMXUWeightType::get(b.getContext(), 1);
-    auto aType = VirtualMXUAccType::get(b.getContext(), 1);
-    Type i32 = b.getI32Type();
+    OpBuilder builder(source);
+    LoopCode c{builder, loc, VirtualStateType::get(builder.getContext()), VirtualFP8Type::get(builder.getContext()),
+               VirtualBF16Type::get(builder.getContext()), Value(), Value()};
+    OpBuilder &b = c.b;
+    Type token = c.token, i32 = b.getI32Type();
     auto lowered = func::FuncOp::create(b, loc, name, b.getFunctionType({}, {token}));
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(windowBase));
-    lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(outputBase));
+    lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(at.outputBase));
     lowered->setAttr("atlas.output_dram_bytes", b.getI64IntegerAttr(outputBytes));
     auto block = [&](ArrayRef<Type> types) {
       Block *added = lowered.addBlock();
@@ -550,154 +664,78 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     Block *entry = lowered.addEntryBlock();
     Block *header = block({token, i32, i32, i32}), *body = block({token});
     SmallVector<Block *> cases;  // one epilogue block for each streamed line, and the test after each but the last
-    for (unsigned s = 0; !fixed && s + 1 < streamed; ++s)
+    for (unsigned s = 0; !at.fixed && s + 1 < at.streamed; ++s)
       cases.append({block({token}), block({token})});
     Block *next = block({token}), *done = block({token});
 
+    // Entry: the held tiles go to their VMEM slots, and what every round reads is loaded once.
     b.setInsertionPointToStart(entry);
-    auto constant = [&](uint64_t value) -> Value {
-      return arith::ConstantIntOp::create(b, loc, int64_t(value), 32);
-    };
-    auto offset = [&](Value base, uint64_t bytes) -> Value {
-      return bytes ? Value(arith::AddIOp::create(b, loc, base, constant(bytes))) : base;
-    };
-    Value state = VirtualStartOp::create(b, loc, token).getNext();
-    // Load one operand tile from its port, through its pack when the pack is in the image.
-    auto loadTile = [&](Value tile, Value at) -> Value {
-      if (auto pack = tile.getDefiningOp<PackFP8Op>()) {
-        auto load =
-            VirtualDMALoadBF16Op::create(b, pack.getLoc(), token, bf16, state, at, constant(kAtlasBF16TileBytes));
-        state = load.getNext();
-        return VirtualPackFP8Op::create(b, pack.getLoc(), fp8, load.getValue(), pack.getScaleCodeAttr()).getResult();
-      }
-      auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state, at, constant(kAtlasRegisterBytes));
-      state = load.getNext();
-      return load.getValue();
-    };
+    c.state = VirtualStartOp::create(b, loc, token).getNext();
     SmallVector<Value> slots;
-    for (unsigned i = 0; i < heldTiles.size(); ++i)
+    for (unsigned i = 0; i < at.heldTiles.size(); ++i)
       slots.push_back(VirtualSlotOp::create(b, loc, VirtualSpillType::get(b.getContext()), "fp8",
                                             kAtlasRegisterWords, uint32_t(-1), "scratch").getSlot());
     // Each held tile has its own constant, so it can move as a port of its own. The other ranges have one base each.
-    Value biasAt = tileSlot.empty() ? Value() : constant(biasBase);
-    for (auto [i, tile] : llvm::enumerate(heldTiles))
-      state = VirtualSaveOp::create(b, loc, token, state, slots[i], loadTile(tile, constant(heldBase + i * heldBytes)))
-                  .getNext();
-    // A bias row comes from its indexed slot, and a bias tile from its port.
-    auto loadBias = [&](BiasOp bias) -> Value {
-      if (isRow(addendOf(bias).getType())) {
-        auto load =
-            VirtualInputBF16RowOp::create(b, bias.getLoc(), token, bf16, state, rowSlot.lookup(addendOf(bias)));
-        state = load.getNext();
-        return load.getValue();
-      }
-      Value at = offset(biasAt, tileSlot.lookup(addendOf(bias)) * uint64_t(kAtlasBF16TileBytes));
-      auto load = VirtualDMALoadBF16Op::create(b, bias.getLoc(), token, bf16, state, at, constant(kAtlasBF16TileBytes));
-      state = load.getNext();
-      return load.getValue();
-    };
-    // The tail of one chain. Equal immediates and biases are loaded once in `known`.
-    auto finish = [&](const Chain *chain, Value value, llvm::DenseMap<Attribute, Value> &factors,
-                      llvm::DenseMap<Value, Value> &biasRows) -> Value {
-      for (Operation *op : chain->tail) {
-        if (auto scale = dyn_cast<ScaleOp>(op)) {
-          Value &factor = factors[scale.getImmediateBitsAttr()];
-          if (!factor)
-            factor = VirtualVPUSplatOp::create(b, op->getLoc(), bf16, scale.getImmediateBitsAttr()).getDst();
-          value = VirtualVPUBinaryOp::create(b, op->getLoc(), bf16, value, factor, "mul").getDst();
-        } else if (auto bias = dyn_cast<BiasOp>(op)) {
-          Value &row = biasRows[addendOf(bias)];
-          if (!row)
-            row = loadBias(bias);
-          // The sum keeps the order of its operands.
-          bool first = addendOf(bias) == bias.getInput();
-          value = VirtualVPUBinaryOp::create(b, op->getLoc(), bf16, first ? row : value, first ? value : row, "add")
-                      .getDst();
-        } else {
-          value = VirtualVPUUnaryOp::create(b, op->getLoc(), bf16, value, b.getStringAttr("relu")).getDst();
-        }
-      }
-      return value;
-    };
-    llvm::DenseMap<Value, Value> fixedRows;
-    if (fixed) {  // a bias row that every round reads is loaded before the loop
-      llvm::DenseMap<Attribute, Value> unused;
-      for (unsigned h = 0; h < held; ++h)
-        for (Operation *op : grid[h * streamed]->tail)
-          if (auto bias = dyn_cast<BiasOp>(op); bias && !fixedRows.count(addendOf(bias)))
-            fixedRows[addendOf(bias)] = loadBias(bias);
+    c.biasAt = at.tileSlot.empty() ? Value() : c.constant(at.biasBase);
+    for (auto [i, tile] : llvm::enumerate(at.heldTiles)) {
+      Value held = c.loadTile(tile, c.constant(at.heldBase + i * at.heldBytes));
+      c.state = VirtualSaveOp::create(b, loc, token, c.state, slots[i], held).getNext();
     }
-    cf::BranchOp::create(b, loc, header, ValueRange{state, constant(0), constant(streamedBase), constant(outputBase)});
+    llvm::DenseMap<Value, Value> fixedRows;
+    if (at.fixed)
+      for (unsigned h = 0; h < at.held; ++h)
+        for (Operation *op : at.grid[h * at.streamed]->tail)
+          if (auto bias = dyn_cast<BiasOp>(op); bias && !fixedRows.count(addendOf(bias)))
+            fixedRows[addendOf(bias)] = loadBias(c, at, bias);
+    cf::BranchOp::create(b, loc, header,
+                         ValueRange{c.state, c.constant(0), c.constant(at.streamedBase), c.constant(at.outputBase)});
 
     Value round = header->getArgument(1), streamedAt = header->getArgument(2), resultAt = header->getArgument(3);
     b.setInsertionPointToStart(header);
-    Value more = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, round, constant(streamed));
+    Value more = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, round, c.constant(at.streamed));
     cf::CondBranchOp::create(b, loc, more, body, ValueRange{header->getArgument(0)}, done,
                              ValueRange{header->getArgument(0)});
 
     b.setInsertionPointToStart(body);
-    state = body->getArgument(0);
-    SmallVector<Value> partials(held);
-    for (unsigned k = 0; k < steps; ++k) {
-      Value tile = loadTile(streamedTiles[k], offset(streamedAt, k * streamedBytes));
-      for (unsigned h = 0; h < held; ++h) {
-        auto restore = VirtualRestoreOp::create(b, loc, token, fp8, state, slots[h * steps + k]);
-        state = restore.getNext();
-        Value activation = holdRows ? restore.getValue() : tile, weight = holdRows ? tile : restore.getValue();
-        auto load = VirtualMXULoadWeightOp::create(b, loc, token, wType, state, weight, 1);
-        state = load.getNext();
-        Value acc;
-        if (k) {
-          auto seed = VirtualMXULoadAccBF16Op::create(b, loc, token, aType, state, partials[h], 1);
-          auto step = VirtualMXUAccumulateOp::create(b, loc, token, aType, seed.getNext(), activation,
-                                                     load.getWeight(), seed.getAcc());
-          state = step.getNext();
-          acc = step.getNextAcc();
-        } else {
-          auto reset = VirtualMXUResetOp::create(b, loc, token, aType, state, activation, load.getWeight());
-          state = reset.getNext();
-          acc = reset.getAcc();
-        }
-        auto read = VirtualMXUReadoutBF16Op::create(b, loc, token, bf16, state, acc);
-        state = read.getNext();
-        partials[h] = read.getValue();
-      }
-    }
+    c.state = body->getArgument(0);
+    SmallVector<Value> partials = emitRound(c, at, slots, streamedAt);
     // Finish and store every held line of one streamed line, then go on to the next round.
     auto store = [&](unsigned s) {
       llvm::DenseMap<Attribute, Value> factors;
-      llvm::DenseMap<Value, Value> biasRows = fixedRows;
-      for (unsigned h = 0; h < held; ++h) {
-        Value value = finish(grid[h * streamed + s], partials[h], factors, biasRows);
-        Value at = offset(resultAt, uint64_t(h) * streamed * kAtlasBF16TileBytes);
-        state = VirtualDMAStoreBF16Op::create(b, loc, token, state, value, at, constant(kAtlasBF16TileBytes)).getNext();
+      llvm::DenseMap<Value, Value> biases = fixedRows;
+      for (unsigned h = 0; h < at.held; ++h) {
+        Value value = emitEpilogue(c, at, at.grid[h * at.streamed + s], partials[h], factors, biases);
+        Value to = c.offset(resultAt, uint64_t(h) * at.streamed * kAtlasBF16TileBytes);
+        c.state = VirtualDMAStoreBF16Op::create(b, loc, token, c.state, value, to, c.constant(kAtlasBF16TileBytes))
+                      .getNext();
       }
-      cf::BranchOp::create(b, loc, next, ValueRange{state});
+      cf::BranchOp::create(b, loc, next, ValueRange{c.state});
     };
-    for (unsigned s = 0; !fixed && s + 1 < streamed; ++s) {
-      Value is = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, round, constant(s));
-      cf::CondBranchOp::create(b, loc, is, cases[2 * s], ValueRange{state}, cases[2 * s + 1], ValueRange{state});
+    for (unsigned s = 0; !at.fixed && s + 1 < at.streamed; ++s) {
+      Value is = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, round, c.constant(s));
+      cf::CondBranchOp::create(b, loc, is, cases[2 * s], ValueRange{c.state}, cases[2 * s + 1], ValueRange{c.state});
       b.setInsertionPointToStart(cases[2 * s]);
-      state = cases[2 * s]->getArgument(0);
+      c.state = cases[2 * s]->getArgument(0);
       store(s);
       b.setInsertionPointToStart(cases[2 * s + 1]);
-      state = cases[2 * s + 1]->getArgument(0);
+      c.state = cases[2 * s + 1]->getArgument(0);
     }
-    store(fixed ? 0 : streamed - 1);
+    store(at.fixed ? 0 : at.streamed - 1);
 
     b.setInsertionPointToStart(next);
-    Value one = arith::AddIOp::create(b, loc, round, constant(1));
+    Value one = arith::AddIOp::create(b, loc, round, c.constant(1));
     cf::BranchOp::create(b, loc, header,
-                         ValueRange{next->getArgument(0), one, offset(streamedAt, steps * streamedBytes),
-                                    offset(resultAt, kAtlasBF16TileBytes)});
+                         ValueRange{next->getArgument(0), one, c.offset(streamedAt, at.steps * at.streamedBytes),
+                                    c.offset(resultAt, kAtlasBF16TileBytes)});
     b.setInsertionPointToStart(done);
     func::ReturnOp::create(b, loc, ValueRange(done->getArgument(0)));
     source.erase();
     // The loop walks these ranges from one base each, so a linker that moves the ports moves each range as one.
-    llvm::json::Object loop{{"rounds", streamed}, {"held_lines", held}, {"steps", steps},
-                            {"streamed_base", streamedBase}, {"streamed_bytes", streamedTiles.size() * streamedBytes},
-                            {"bias_base", biasBase}, {"bias_bytes", outputBase - biasBase},
-                            {"output_base", outputBase}, {"output_bytes", outputBytes}};
+    llvm::json::Object loop{{"rounds", at.streamed}, {"held_lines", at.held}, {"steps", at.steps},
+                            {"streamed_base", at.streamedBase},
+                            {"streamed_bytes", at.streamedTiles.size() * at.streamedBytes},
+                            {"bias_base", at.biasBase}, {"bias_bytes", at.outputBase - at.biasBase},
+                            {"output_base", at.outputBase}, {"output_bytes", outputBytes}};
     return report(module, name, std::move(inputs), std::move(outputs), std::move(loop));
   }
 };
