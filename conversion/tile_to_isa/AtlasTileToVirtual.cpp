@@ -572,7 +572,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                          uint64_t(kAtlasRegisterBytes / kAtlasRegisterWords) / kAtlasBF16TileBytes;
     return !llvm::is_contained(at.address, 0) && at.rowSlot.size() <= rowWindow &&
            windowBase % kAtlasBF16TileBytes == 0 &&
-           at.outputBase + chains.size() * uint64_t(kAtlasBF16TileBytes) <= (uint64_t(1) << 32);
+           at.outputBase + chains.size() * uint64_t(kAtlasBF16TileBytes) + kAtlasFrameGuardBytes <= (uint64_t(1) << 32);
   }
 
   // One round: each K step loads its streamed tile once and advances the partial of every held line.
@@ -685,6 +685,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     lowered->setAttr("atlas.input_dram_base", b.getI64IntegerAttr(windowBase));
     lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(at.outputBase));
     lowered->setAttr("atlas.output_dram_bytes", b.getI64IntegerAttr(outputBytes));
+    lowered->setAttr(kAtlasProductLoop, b.getUnitAttr());
     auto block = [&](ArrayRef<Type> types) {
       Block *added = lowered.addBlock();
       for (Type type : types)

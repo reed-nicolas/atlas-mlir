@@ -41,6 +41,7 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
     _, outputs, _ = _frame(image.abi, arguments, goldens)
     base = min(address for address, _ in [*preloads, *poisoned, *guards])
     end = max(address + len(data) for address, data in [*preloads, *poisoned, *guards])
+    kind, offset = bus_target(base, end - base)
     initial = bytearray([0x5A]) * (end - base)
     for address, data in [*preloads, *poisoned, *guards]:
         initial[address - base:address - base + len(data)] = data
@@ -54,7 +55,6 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
     report = destination / "penguin.json"
     code.write_bytes(image.code)
     memory.write_bytes(initial)
-    kind, offset = bus_target(base, len(initial))
     argv = [str(runner), str(code), f"--{kind}", f"{memory}@{offset}", f"--dump-{kind}", f"{dump}@{offset}:{len(initial)}",
             "--json", str(report), "--max-cycles", str(IMAGE_MAX_CYCLES)]
     if interlocked:

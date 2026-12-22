@@ -56,7 +56,7 @@ def _sha(data):
     return sha256(data).hexdigest()
 
 
-def _frame(abi, inputs, output_buffers):
+def _frame(abi, inputs, output_buffers, arc=False):
     if abi.get("schema") != "atlas.oot.tile-abi.v1" or not inputs or not output_buffers:
         raise ValueError("expected a compiled Atlas tile ABI and explicit input and output buffers")
     if len(abi["inputs"]) != len(inputs) or len(abi["outputs"]) != len(output_buffers):
@@ -87,8 +87,9 @@ def _frame(abi, inputs, output_buffers):
                 raise ValueError(f"unsupported {group}[{index}] Atlas tile layout {layout}")
     spans.sort()
     base, end = spans[0][0], -(-spans[-1][1] // 2048) * 2048
-    # Arc models a 1 MiB wrapping DRAM aperture. Keep a single, unaliased frame.
-    if any(a[1] > b[0] for a, b in zip(spans, spans[1:])) or base // (1 << 20) != (end + 31) // (1 << 20):
+    # Arc models a 1 MiB wrapping DRAM aperture, and straight code keeps to one such frame. A loop is not run on Arc.
+    crosses = base // (1 << 20) != (end + 31) // (1 << 20) and (arc or "loop" not in abi)
+    if any(a[1] > b[0] for a, b in zip(spans, spans[1:])) or crosses:
         raise ValueError("compiled slots overlap or cross the Arc DRAM aperture")
     # A guard fills the rest of a port's slot, up to the next port.
     gaps = [(stop, min(-(-stop // 2048) * 2048, following))
@@ -137,7 +138,7 @@ def _execute(mappings, raw, abi, inputs, output_buffers, *, modelir, model, stat
     if not raw or len(raw) % 4 or len(raw) > abi["geometry"]["imem_bytes"]:
         raise ValueError("invalid instruction stream length for the compiled instruction memory")
     _check_operands(mappings, abi, inputs, design)
-    init, outputs, guards = _frame(abi, inputs, output_buffers)
+    init, outputs, guards = _frame(abi, inputs, output_buffers, arc=True)
     words = struct.unpack(f"<{len(raw) // 4}I", raw)
     # The Arc harness temporarily changes the process working directory and CosimCore class.
     with _ARC_LOCK:
@@ -198,6 +199,7 @@ def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout
     initial, written, guards = _frame(abi, inputs, outputs)
     base = min(address for address, _ in (*initial, *written, *guards))
     end = max(address + len(data) for address, data in (*initial, *written, *guards))
+    kind, offset = bus_target(base, end - base)
     frame = bytearray(end - base)
     for address, data in (*initial, *written, *guards):
         frame[address - base:address - base + len(data)] = data
@@ -205,7 +207,6 @@ def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout
         root = Path(directory)
         (root / "program.bin").write_bytes(code)
         (root / "input.bin").write_bytes(frame)
-        kind, offset = bus_target(base, len(frame))
         command = [str(executable), "program.bin", "--interlocked", "--max-cycles", str(max_cycles),
                    f"--{kind}", f"input.bin@{offset}", f"--dump-{kind}", f"output.bin@{offset}:{len(frame)}",
                    "--json", "timing.json"]

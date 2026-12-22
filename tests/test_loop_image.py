@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tracemalloc
 
 import pytest
 from atlas_mlir.toolchain import bin_dir
@@ -80,10 +81,11 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
         f'    "func.return"({", ".join(results)}) : ({returned}) -> ()', "  }) : () -> ()", "}) : () -> ()", ""])
 
 
-def lower(directory, tile_ir):
+def lower(directory, tile_ir, options=""):
     (directory / "tile.mlir").write_text(tile_ir)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
-                    "--lower-atlas-tile-to-virtual=abi-report=abi.json share-inputs=true"], cwd=directory, check=True)
+                    f"--lower-atlas-tile-to-virtual=abi-report=abi.json share-inputs=true{options}"], cwd=directory,
+                   check=True)
     return (directory / "virtual.mlir").read_text(), json.loads((directory / "abi.json").read_text())
 
 
@@ -152,6 +154,57 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     steps = abi["spill_window_bytes"] // abi["register_bytes"] // held - 5
     virtual, abi = lower(tmp_path, rectangle(held + 1, held, steps, bias=bias, relu=True))
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
+
+
+def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_path):
+    # 4 held lines of 80 tiles are more than bank 2 has, and the ports are more than 1 MiB.
+    tile_ir = rectangle(9, 4, 80, bias=True)
+    limits = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
+    assert limits["spill_window_bytes"] < 4 * 80 * 1024 < limits["loop_spill_window_bytes"]
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert max(slot["address"] for slot in abi["outputs"]) - min(slot["address"] for slot in abi["inputs"]) > 1 << 20
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    ports = [bytes(slot["bytes"]) for slot in abi["inputs"]], [bytes(slot["bytes"]) for slot in abi["outputs"]]
+    # Arc wraps at 1 MiB, and straight code keeps to one frame.
+    with pytest.raises(ValueError, match="aperture"):
+        check_compiled_tile._frame(abi, *ports, arc=True)
+    with pytest.raises(ValueError, match="aperture"):
+        check_compiled_tile._frame({k: v for k, v in abi.items() if k != "loop"}, *ports)
+    # Only a product loop has the wide frame. On chip the ports of a program lie in banks 3 to 5, so its loops hold no
+    # tile there.
+    mark, onchip = ", atlas.product_loop", lower(tmp_path, rectangle(5, 4, 70, bias=True), f" window-base={0x200C0000}")[0]
+    assert virtual.count(mark) == onchip.count(mark) == 1
+    for program in (virtual.replace(mark, ""), onchip):
+        (tmp_path / "loop.mlir").write_text(program)
+        refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile"], cwd=tmp_path,
+                                 capture_output=True, text=True)
+        assert refused.returncode and "VMEM spill frame exhausted" in refused.stderr
+
+
+def test_the_ports_and_the_guard_of_a_loop_end_below_4_gib(tmp_path):
+    tile_ir = rectangle(2, 2, 70)
+    _, abi = lower(tmp_path, tile_ir)
+    ports = [*abi["inputs"], *abi["outputs"]]
+    size = max(slot["address"] + slot["bytes"] for slot in ports) - min(slot["address"] for slot in ports)
+    _, highest = lower(tmp_path, tile_ir, f" window-base={(1 << 32) - size - 2048}")
+    assert "loop" in highest and max(slot["address"] for slot in highest["outputs"]) == (1 << 32) - 4096
+    # The guard behind the last output does not fit there.
+    refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
+                              f"--lower-atlas-tile-to-virtual=share-inputs=true window-base={(1 << 32) - size}"],
+                             cwd=tmp_path, capture_output=True, text=True)
+    assert refused.returncode
+
+
+def test_the_bus_range_of_an_image_is_checked_before_its_frame_is_made(tmp_path):
+    _, abi = lower(tmp_path, rectangle(2, 2, 70))
+    abi["outputs"][-1]["address"] = 0x10000000  # below DRAM, so the ports span more than 1 GiB
+    ports = [bytes(slot["bytes"]) for slot in abi["inputs"]], [bytes(slot["bytes"]) for slot in abi["outputs"]]
+    tracemalloc.start()
+    with pytest.raises(ValueError, match="outside penguin-perfmodel's DRAM and VMEM windows"):
+        check_compiled_tile._execute_penguin("", b"", abi, *ports, 1, 1)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 1 << 24
 
 
 @pytest.mark.parametrize("tile_ir", [
