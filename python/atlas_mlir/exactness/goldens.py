@@ -25,6 +25,7 @@ VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
 NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
 RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
+EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
 
 def digest(path):
@@ -100,35 +101,47 @@ def select_units(hw, graph, policy, selected=None):
 
 
 def named_adds(graph):
-    """Name the adds the 2026-12-12 decision covers, a linear's bias or a residual on a contraction."""
+    """Name the adds the 2026-12-12 decision covers.
+
+    One adds a linear's bias. The other is a residual, which adds a contraction to a value that the
+    contraction was computed from, so that value skips the operations between.
+    """
     aten, atlas = torch.ops.aten, torch.ops.atlas
     sites = {}
     for node in graph.nodes:
         if node.target != aten.add.Tensor or node.kwargs or any(
                 not isinstance(arg, torch.fx.Node) or arg.meta['val'].dtype != torch.bfloat16 for arg in node.args):
             continue
-        layers = [arg for arg in node.args if arg.target in (atlas.qlinear.default, atlas.qconv2d.default)]
-        if len(layers) != 1:
-            continue
-        layer, = layers
-        other, = (arg for arg in node.args if arg is not layer)
-        shape, operand = layer.meta['val'].shape, other.meta['val'].shape
-        if other.op == 'get_attr':
-            if layer.target == atlas.qlinear.default and layer.args[4] is None and operand == shape[-1:]:
-                sites[node.name] = 'bias'
-        elif operand == shape and other.target != aten.mul.Tensor:
-            sites[node.name] = 'residual_add'
+        for layer, other in (node.args, node.args[::-1]):
+            if layer.target not in (atlas.qlinear.default, atlas.qconv2d.default):
+                continue
+            shape, operand = layer.meta['val'].shape, other.meta['val'].shape
+            above, pending = set(), [layer]
+            while pending:
+                pending += (new := set(pending.pop().all_input_nodes) - above)
+                above |= new
+            if other.op == 'get_attr':
+                if layer.target == atlas.qlinear.default and layer.args[4] is None and operand == shape[-1:]:
+                    sites[node.name] = 'bias'
+            elif operand == shape and other in above:
+                sites[node.name] = 'residual_add'
     return sites
 
 
-def _departs(node):
-    """VADD_BF16 truncates each BF16 sum, and a constant is rounded to BF16 before a sum or a product."""
+def _lane(node):
+    """Return a BF16 sum's or product's Penguin operation and whether it can depart from FX, or None.
+
+    VADD_BF16 truncates each sum, and a constant is rounded to BF16 first. A negation multiplies by -1.
+    """
     aten = torch.ops.aten
-    if node.target not in (aten.add.Tensor, aten.mul.Tensor) or node.kwargs or node.meta['val'].ndim < 2:
-        return False
+    if (node.target not in (aten.add.Tensor, aten.mul.Tensor, aten.neg.default) or node.kwargs
+            or node.meta['val'].ndim < 2):
+        return None
     tensors = [arg for arg in node.args if isinstance(arg, torch.fx.Node)]
-    return (all(arg.meta['val'].dtype == torch.bfloat16 for arg in tensors)
-            and (node.target == aten.add.Tensor or len(tensors) == 1))
+    if any(arg.meta['val'].dtype != torch.bfloat16 for arg in tensors):
+        return None
+    add = node.target == aten.add.Tensor
+    return 'add' if add else 'mul', add or len(tensors) < len(node.args)
 
 
 def difference(value, exported):
@@ -156,9 +169,10 @@ def _row(target, args, kwargs):
     _, rtl = penguin()
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
-    if target in (aten.add.Tensor, aten.mul.Tensor):
-        x, y = (v if isinstance(v, torch.Tensor) else torch.tensor(v, dtype=torch.float32).bfloat16() for v in args)
-        words = binary(target._schema.name.removeprefix("aten::"), *(v.view(torch.uint16).numpy() for v in (x, y)))
+    if target in (aten.add.Tensor, aten.mul.Tensor, aten.neg.default):
+        x, y = (v if isinstance(v, torch.Tensor) else torch.tensor(v, dtype=torch.float32).bfloat16()
+                for v in (*args, -1)[:2])
+        words = binary("add" if target == aten.add.Tensor else "mul", *(v.view(torch.uint16).numpy() for v in (x, y)))
         return torch.from_numpy(words).view(torch.bfloat16)
     value = args[0]
     if value.dtype != torch.bfloat16 or value.ndim < 2:
@@ -270,7 +284,7 @@ def replay(hw, graph, units=None, *, depart=True):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             aten = torch.ops.aten
-            lane = depart and _departs(n)
+            lane = _lane(n) if depart else None
             if lane or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
@@ -279,7 +293,9 @@ def replay(hw, graph, units=None, *, depart=True):
                 row = {"target": str(n.target), "penguin_rtl": MODEL_REVISION, "approved_departure": True,
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if lane:
-                    row.update(approved_departure=n.name in named, departure=NAMED if n.name in named else RULED)
+                    program, departs = lane
+                    row.update(program=program, approved_departure=n.name in named,
+                               departure=NAMED if n.name in named else RULED if departs else EQUAL)
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 value = _row(n.target, *self.fetch_args_kwargs_from_env(n))

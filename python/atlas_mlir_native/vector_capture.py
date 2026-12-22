@@ -71,7 +71,8 @@ def mul_bf16(x: torch.Tensor, y: torch.Tensor | None, literal: int | None = None
     factor = _operand(y, literal)
     if x.dtype != torch.bfloat16 or factor.dtype != x.dtype or y is not None and y.shape != x.shape:
         raise ValueError("Atlas products require matching BF16 lanes")
-    return x * factor
+    product = x * factor
+    return product.masked_fill(product.isnan(), torch.nan)  # Atlas gives every NaN as 0x7fc0
 
 
 @mul_bf16.register_fake
