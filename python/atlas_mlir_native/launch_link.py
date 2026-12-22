@@ -190,6 +190,26 @@ def port_moves(old, new):
         (port for role in ("inputs", "outputs") for port in old[role]), _addresses(new), strict=True)]
 
 
+def launch_tensors(launch, runs):
+    """Return the tensors before a launch and the stored ones as {address: bytes}, and its DMAs.
+
+    RUNS holds (ABI, inputs, outputs, DMAs) of each image run alone. Only the inputs of the launch are loaded, so a tensor
+    between two images has to come from the slot that the earlier one stored.
+    """
+    loaded, before, stored, moved = {port["address"] for _, port in launch.inputs}, {}, {}, []
+    for name, new, (abi, inputs, outputs, transfers) in zip(launch.symbols, launch.ports, runs, strict=True):
+        moves = port_moves(abi, new)
+        place = {old: address for old, _, address in moves}
+        for old, data in inputs:
+            address = place[old]
+            if (before.setdefault(address, data) if address in loaded else stored.get(address)) != data:
+                raise ValueError(f"image {name} reads {address:#x}, which does not hold its input")
+        for old, data in outputs:
+            stored[place[old]], before[place[old]] = data, bytes(byte ^ 255 for byte in data)
+        moved += moved_transfers(transfers, moves)
+    return before, stored, moved
+
+
 def join_images(images, addresses, design):
     """Join IMAGES, (name, code, ABI) in order, with their ports at ADDRESSES. One image keeps its words."""
     from merlin.contracts import isa

@@ -1,4 +1,5 @@
 """Join images made of a few real instruction words, and refuse the joins that would run wrong."""
+from dataclasses import replace
 import os
 from pathlib import Path
 import struct
@@ -9,7 +10,7 @@ from merlin.compiler.frontend import ir
 from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
-from atlas_mlir_native.launch_link import SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers
+from atlas_mlir_native.launch_link import SLOT_BYTES, join_images, launch_groups, launch_tensors, link_launch, moved_transfers
 
 BASE = 0x90000000
 GRAPH = """
@@ -101,6 +102,23 @@ def test_adjacent_images_share_one_launch_and_a_stored_tensor(design, linked):
     assert [port["address"] for port in launch.stored] == slot[1:]
     names = [name for name, _ in decoded(design, launch.code)]
     assert names.count("ECALL") == names.count("CSRRW") == 1 and names[-1] == "ECALL"
+
+
+def test_a_tensor_between_two_images_comes_from_the_store(design, linked):
+    calls, images, _ = linked
+    launch = link_launch(calls[:2], images, design)
+    x, y, z = b"\1" * 2048, b"\2" * 2048, b"\3" * 2048
+    runs = [(images["a"][0].abi, [(BASE, x)], [(BASE + 2048, y)], []),
+            (images["b"][0].abi, [(BASE, x), (BASE + 2048, y)], [(BASE + 4096, z)], [])]
+    slot = [BASE + SLOT_BYTES * i for i in range(4)]
+    assert launch_tensors(launch, runs) == ({slot[0]: x, slot[1]: b"\xfd" * 2048, slot[2]: b"\xfc" * 2048},
+                                            {slot[1]: y, slot[2]: z}, [])
+    # The slot of the host's tensor, one that is stored later, and one that nothing writes.
+    for wrong in (slot[0], *slot[2:]):
+        ports = launch.ports[1]["inputs"]
+        moved = dict(launch.ports[1], inputs=[ports[0], dict(ports[1], address=wrong)])
+        with pytest.raises(ValueError, match=f"image b reads {wrong:#x}, which does not hold its input"):
+            launch_tensors(replace(launch, ports=(launch.ports[0], moved)), runs)
 
 
 def test_a_launch_of_one_image_keeps_its_words(design, linked):

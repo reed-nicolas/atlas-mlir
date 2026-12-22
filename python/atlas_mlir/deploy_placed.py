@@ -473,21 +473,12 @@ class PlacedStages:
         def joined(label, launch, calls):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone."""
             from atlas_mlir_native.authored_application import MAX_POLLS
-            from atlas_mlir_native.launch_link import moved_transfers, port_moves
+            from atlas_mlir_native.launch_link import launch_tensors
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, run_at
 
-            initial, expected, moved = {}, {}, []
-            for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
-                preloads, stores, _ = grader['_frame'](image.abi, args, results)
-                moves = port_moves(image.abi, abi)
-                place = {old: new for old, _, new in moves}
-                for address, data in preloads:
-                    if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
-                        raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
-                for address, data in stores:
-                    expected[place[address]] = data
-                    initial[place[address]] = bytes(byte ^ 255 for byte in data)
-                moved += moved_transfers(run['dma'], moves)
+            initial, expected, moved = launch_tensors(launch, [
+                (image.abi, *grader['_frame'](image.abi, args, results)[:2], run['dma'])
+                for image, _, args, results, run in calls])
             base = min(initial)
             before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
             after = bytearray(before)
