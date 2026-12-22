@@ -482,16 +482,15 @@ def _panelize(graph, signature, origins, cut, shape):
                 joined[id(site)] = ([panel.name for panel in panels], number(node))
             site.remove(node.name)
             graph.erase_node(node)
-    layouts, (_, number) = {}, _numbers(values)
+    layouts, repeated, (_, number) = {}, {}, _numbers(values)
 
     for node in list(graph.nodes):
         if (node.target == aten.slice.Tensor and len(node.args) == 4 and node.args[1] == 0
-                and 0 < node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[0]):
-            # One row repeated over all rows gives each row of panels the same tiles.
+                and 0 <= node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[0]):
+            # Equal rows give the same tiles, for example one row for all rows, or a key that heads share.
             source, _, first, stop = node.args
-            value = number(source)
-            if torch.equal(value[first:stop], value[:stop - first]):
-                node.args = (source, 0, 0, stop - first)
+            same = repeated.setdefault((source, number(source)[first:stop].numpy().tobytes()), first)
+            node.args = (source, 0, same, same + stop - first)
         # Lowering shares equal layout calls, for example when two lanes split one operand.
         if node.target in (aten.reshape.default, aten.expand.default, aten.pad.default, aten.slice.Tensor):
             shared = layouts.setdefault((node.target, str(node.args), str(node.kwargs)), node)

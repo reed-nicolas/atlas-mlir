@@ -464,7 +464,7 @@ class SmolVLMWithExpertModel(torch.nn.Module):
 
     def eager_attention_forward(self, mask, batch, width, *states):
         q, k, v = (state.transpose(1, 2) for state in states)
-        return (torch.softmax(q @ k.mT * width ** -.5, -1) @ v).transpose(1, 2).reshape(batch, -1, width)
+        return (torch.softmax(q @ k.mT * width ** -.5, -1) @ v).transpose(1, 2).reshape(batch, q.shape[2], -1)
 
 
 class _SharedAttention(torch.nn.Module):
@@ -486,6 +486,30 @@ def test_an_attention_site_that_two_layers_call_is_named_by_its_packs(tmp_path):
     reports = json.loads((tmp_path / "capture/source.json").read_text())["reports"]
     assert [r["overload"] for r in reports].count("atlas.qk_matmul.default") == 2
     assert [r["overload"] for r in reports].count("atlas.pv_matmul.default") == 2
+
+
+class _SharedKey(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn = SmolVLMWithExpertModel()
+        self.attn.num_attention_heads = 2
+        self.linear = torch.nn.Linear(32, 64, bias=False)
+        self.key, self.value = torch.nn.Linear(32, 32, bias=False), torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, past):
+        q, k, v = (layer(x).view(1, 64, -1, 32) for layer in (self.linear, self.key, self.value))
+        k, v = (torch.cat((rows[:, :, None], live), dim=1) for rows, live in zip(past.unbind(1), (k, v)))
+        return self.attn.eager_attention_forward(None, 1, 32, q, k, v)
+
+
+def test_heads_that_share_a_key_share_all_its_tiles(tmp_path):
+    """Heads that share only the first tile would split one exponent chain, and an image runs each chain straight."""
+    source = _export(tmp_path / "source", module=_SharedKey, shapes=[(1, 64, 32), (1, 2, 17, 32)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    graph = torch.export.load(tmp_path / "capture/deployed.pt2").graph
+    tiles = [n.args[0] for n in graph.nodes if n.target is torch.ops.atlas_contract.peak_exponent.default]
+    # Two heads of two query tiles, and of three tiles of one key and one value, whose cached rows end inside a tile.
+    assert len(tiles) == 16 and len(set(tiles)) == 10
 
 
 class _InPlace(torch.nn.Module):
