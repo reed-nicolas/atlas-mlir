@@ -59,9 +59,7 @@ def _sha(data):
 def _frame(abi, inputs, output_buffers):
     if abi.get("schema") != "atlas.oot.tile-abi.v1" or not inputs or not output_buffers:
         raise ValueError("expected a compiled Atlas tile ABI and explicit input and output buffers")
-    if (len(abi["inputs"]) != len(inputs) or len(abi["outputs"]) != len(output_buffers)
-            or len(inputs) > abi["geometry"]["input_slots"]
-            or len(output_buffers) > abi["geometry"]["output_slots"]):
+    if len(abi["inputs"]) != len(inputs) or len(abi["outputs"]) != len(output_buffers):
         raise ValueError("buffer counts differ from the compiled Atlas tile ABI")
     preloads, outputs, slots = [], [], []
     for group, buffers in (("inputs", inputs), ("outputs", output_buffers)):
