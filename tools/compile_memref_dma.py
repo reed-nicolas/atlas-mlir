@@ -22,6 +22,7 @@ from xdsl.utils.exceptions import ParseError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.memref_dma import lower
 
 
@@ -166,13 +167,13 @@ def main():
     parser.add_argument("--bind", type=_binding,
                         nargs="+", required=True, metavar="ORDINAL=DRAM_BASE")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--native-bin", type=Path, default=ROOT / "build/bin")
+    parser.add_argument("--native-bin", type=Path)
     args = parser.parse_args()
     try:
         bindings = dict(args.bind)
         if len(bindings) != len(args.bind):
             raise ValueError("multiple bindings for one caller buffer")
-        compile_image(args.input, bindings, load_design(args.design), args.out, args.native_bin,
+        compile_image(args.input, bindings, load_design(args.design), args.out, args.native_bin or bin_dir(ROOT),
                       facts=args.facts, commands=args.commands)
     except (OSError, ValueError, ParseError, subprocess.CalledProcessError) as error:
         sys.exit(f"Atlas MemRef DMA: {error}")

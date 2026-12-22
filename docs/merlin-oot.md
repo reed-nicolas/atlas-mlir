@@ -25,7 +25,26 @@ python -c 'from atlas_mlir.torchao import setup; setup()'
 Set `MERLIN` to the matching Merlin checkout for the Atlas design. The OOT modules run from the source checkout so
 they can resolve the design hooks, native tools, and compile driver named by the manifest. The [complete workload
 examples](../examples/merlin_models/README.md) list their model, exporter, and numerical checker dependencies. The
-exporter and the Python 3.14 numerical checker use separate environments.
+exporter uses a separate environment.
+
+Build Penguin in a clean checkout from the Atlas compiler root.
+
+```sh
+export ATLAS_PENGUIN_ROOT="$PWD/out/package-penguin"
+git clone https://github.com/ucb-ee194-tapeout/penguin-perfmodel "$ATLAS_PENGUIN_ROOT"
+git -C "$ATLAS_PENGUIN_ROOT" checkout 6184baa9c659e76b5cc6c053dfd2dac0b04f77b9
+python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"
+export MERLIN_PENGUIN_PERFMODEL="$ATLAS_PENGUIN_ROOT/target/release/npu-model-rs"
+```
+
+The builder checks the revision, runs Cargo with `--locked --release --features rtl-numerics`,
+and probes the Atlas configuration. Keep the local `npu-model-rs.build.json`
+beside the executable. The checker verifies its revision, command, and SHA-256
+before use. Rebuild with the same command after changing toolchains.
+
+Set `Python3_EXECUTABLE` to the Python 3.12 compiler environment and
+`ATLAS_PENGUIN_ROOT` to the clean Penguin checkout when configuring CMake.
+CTest selects its `target/release/npu-model-rs` for the compiler suites.
 
 ## Build the native tools
 
@@ -107,8 +126,8 @@ and re-encodes every emitted word against the selected design’s `isa.py`,
 checks forbidden instructions and compares the reset and continuation counts
 to the input tile graph. The device record includes the ISA digest and a mode
 histogram. The optional `tests/test_merlin_oot_model47.py` executes both the
-retained-accumulator and published-intermediate variants in the pinned
-instruction-model environment selected by `ATLAS_NPU_MODEL_ROOT` and compares
+retained-accumulator and published-intermediate variants on the pinned
+penguin-perfmodel selected by `ATLAS_PENGUIN_ROOT` and compares
 every output BF16 word and surrounding byte.
 
 ## Run the MXU0 image on the Atlas Arc core
@@ -149,17 +168,13 @@ Operand and accumulator reuse derive from the native resource and alias checks.
 The timed stream is checked against the integrated issue-rule table.
 [Issue-rule integration](https://github.com/ucb-bar/atlas-mlir/pull/48)
 
-## Authored host math
+## Authored host phases
 
-Authored deployments that call host math require an x86-64-v3 CPU. Merlin
-builds its native and RV64 suppliers from the pinned CORE-MATH sources and
-checks the required functions against committed IEEE result bits. The RV64
-probe runs on the deployment's Spike simulator, selected through `SPIKE`
-or `PATH`, using Spike's bare-metal exit protocol without a proxy kernel.
-The deployment records the actual archive digests for subsequent link and
-manifest checks.
+Atlas checks the RV64 object before linking a host phase. A call outside the
+admitted Newlib functions stops deployment and identifies the unsupported
+symbol.
 
-### Checked SCF and MemRef DMA
+## Checked SCF and MemRef DMA
 
 The static transfer entry consumes stock `--lower-affine` output. Merlin
 verifies source and destination ranges, aliasing, order and tag ownership.

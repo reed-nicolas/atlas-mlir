@@ -96,6 +96,19 @@ def test_capture_provenance_records_the_selected_exporter_pin():
             provenance.environment_record(capture=True)
 
 
+def test_penguin_requires_a_matching_build_receipt(tmp_path):
+    from atlas_mlir.exactness import penguin_model as penguin
+
+    runner = tmp_path / penguin.RUNNER
+    runner.parent.mkdir(parents=True)
+    runner.write_bytes(b"original")
+    with pytest.raises(ValueError, match="Missing recorded"):
+        penguin.verify_runner(runner)
+    runner.with_suffix(".build.json").write_text("{}")
+    with patch.object(penguin, "_check_source"), pytest.raises(ValueError, match="differs from the recorded"):
+        penguin.verify_runner(runner)
+
+
 def test_provenance_refuses_another_merlin():
     with patch.object(provenance.metadata, "distribution") as distribution:
         distribution.return_value.read_text.return_value = '{"vcs_info": {"commit_id": "other"}}'
