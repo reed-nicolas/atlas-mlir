@@ -240,21 +240,21 @@ def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, sha
     assert len(rows) == 2 and torch.all(matrix[5:] == 0.5) and torch.all(matrix[:, 40:] == 0.5)
 
 
-class _AddLinear(torch.nn.Module):
+class _SubLinear(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.linear = torch.nn.Linear(40, 50)
 
     def forward(self, x, y):
-        return self.linear(x + y)
+        return self.linear(x - y)
 
 
 def test_pack_of_a_host_value_takes_padded_panels(tmp_path):
-    source = _export(tmp_path / "source", module=_AddLinear, shapes=[(1, 5, 40), (1, 5, 40)])
+    source = _export(tmp_path / "source", module=_SubLinear, shapes=[(1, 5, 40), (1, 5, 40)])
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
-    assert [op["site"] for op in record["host_operations"]] == ["add"]
+    assert [op["site"] for op in record["host_operations"]] == ["sub"]
     program = torch.export.load(out / "deployed.pt2")
     packs = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.pack_fp8.default]
     assert [tuple(n.args[0].meta["val"].shape) for n in packs] == [(32, 32)] * 2

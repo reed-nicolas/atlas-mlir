@@ -26,7 +26,7 @@ from merlin.oot.repository import hooks
 from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
-from atlas_mlir.exactness.goldens import hardware, replay, resolve_unit, select_units, truncating_adds
+from atlas_mlir.exactness.goldens import hardware, replay, resolve_unit, select_units
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -159,7 +159,7 @@ def _crop(parts, shape):
     return result if len(leading) == 1 else result.reshape(*leading, width)
 
 
-def _check_product(node):
+def _check_lanes(node):
     result = node.meta["val"]
     if (node.kwargs or result.ndim < 2 or not result.numel() or result.device.type != "cpu"
             or any(not isinstance(arg, torch.fx.Node) or arg.meta["val"].dtype != BF16 for arg in node.args)):
@@ -379,7 +379,7 @@ class _ExportQuantizer(RowQuantizer):
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
                 if node.target in _LANES:
-                    # Literals, wider types, and unselected adds stay on the host as exported.
+                    # Literals and wider types stay on the host as exported.
                     del node.meta["m2m_authored_annotation"]
                     continue
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
@@ -541,16 +541,14 @@ def quantizer(design, source, bundle, bindings, selected=None):
 
     from . import row_capture
 
-    adds = truncating_adds(source.module().graph)
     return row_capture.quantizer(design, row_capture.design_rows(), quantizer_type=_ExportQuantizer, extra_rules=[
         pack_rule(scale),
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),
         AuthoredRule(torch.ops.aten.relu.default, _relu, _check_bf16, "atlas.relu_bf16"),
-        AuthoredRule(torch.ops.aten.mul.Tensor, _product, _check_product, "atlas.mul_bf16"),
-        AuthoredRule(torch.ops.aten.neg.default, _product, _check_product, "atlas.mul_bf16"),
-        AuthoredRule(torch.ops.aten.add.Tensor, _sum,
-                     lambda node: None if node.name in adds else "requires a bias or residual add", "atlas.add_bf16"),
+        AuthoredRule(torch.ops.aten.mul.Tensor, _product, _check_lanes, "atlas.mul_bf16"),
+        AuthoredRule(torch.ops.aten.neg.default, _product, _check_lanes, "atlas.mul_bf16"),
+        AuthoredRule(torch.ops.aten.add.Tensor, _sum, _check_lanes, "atlas.add_bf16"),
     ])
 
 
