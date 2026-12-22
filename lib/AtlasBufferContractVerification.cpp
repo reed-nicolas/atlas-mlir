@@ -5,6 +5,7 @@
 #include "Atlas/AtlasGeneratedArtifact.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasTarget.h"
+#include "Atlas/AtlasTileContractVerification.h"
 #include "Atlas/AtlasVirtualAllocation.h"
 #include "Atlas/AtlasPackLoop.h"
 #include "Atlas/AtlasStream.h"
@@ -346,10 +347,36 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
       spillReads.insert(id);
     }
   }
+  std::set<int32_t> rowLoads;
   for (Attribute a : operations) {
     atlasProofRecord(AtlasProofKind::Buffer);
     auto op = dyn_cast<DictionaryAttr>(a);
     if (!op) return failure();
+    if (contractString(op, "name") == VirtualInputBF16RowOp::getOperationName()) {
+      auto commands = contractI32Array(op, "tile_commands");
+      using Row = BF16RowCommands;
+      if (commands.size() != Row::Count || llvm::any_of(commands, [&](int32_t id) {
+            return id < 0 || unsigned(id) >= tiles.size();
+          })) return failure();
+      const Tile &pad = tiles[commands[Row::Pad]], &saved = tiles[commands[Row::SaveHigh]];
+      const Tile &restore = tiles[commands[Row::RestoreHigh]];
+      if (pad.kind != "vstore" || saved.kind != "vstore" || restore.kind != "vload" ||
+          saved.vmem != pad.vmem + kAtlasRegisterBytes || restore.vmem != saved.vmem ||
+          restore.after != std::vector<int32_t>{commands[Row::SaveHigh]}) return failure();
+      spillReads.insert(commands[Row::RestoreHigh]);
+      constexpr unsigned bytes = kAtlasBF16RowBytes / 2;
+      for (unsigned i : {Row::HighDMA, Row::LowDMA}) {
+        const Tile &dma = tiles[commands[i]], &wait = tiles[commands[i + 1]], &load = tiles[commands[i + 2]];
+        if (dma.kind != "dma_load" || dma.bytes != bytes || dma.vmem != pad.vmem ||
+            wait.kind != "dma_wait" || wait.after != std::vector<int32_t>{commands[i]} ||
+            load.kind != "vload" || load.vmem != pad.vmem ||
+            load.after != std::vector<int32_t>{commands[i + 1]}) return failure();
+        int32_t id = commands[i + 2];
+        rowLoads.insert(id);
+        d.reads.push_back({id, commands[i], pad.vmem, bytes, 0, false});
+        d.reads.push_back({id, commands[Row::Pad], pad.vmem + bytes, kAtlasRegisterBytes - bytes, bytes / 4, false});
+      }
+    }
     if (contractString(op, "name") == VirtualRawPackFP8Op::getOperationName()) {
       auto commands = contractI32Array(op, "tile_commands");
       if (commands.size() != 2 || commands[0] < 0 || commands[1] != commands[0] + 1 ||
@@ -392,7 +419,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
         copy(store, Tile{t.kind, first, uint32_t(end-first), {}});
       }
     } else if (t.kind == "vload" || t.kind == "mailbox_load" || t.kind == "slot_load" || t.kind == "slot_index_load" || t.kind == "slot_index_store") {
-      if (slotReads.count(id)) continue;
+      if (slotReads.count(id) || rowLoads.count(id)) continue;
       if (t.after.size() != 1) return failure();
       int32_t writer = t.after[0];
       if (tiles[writer].kind == "dma_wait" && tiles[writer].after.size() == 1) writer = tiles[writer].after[0];

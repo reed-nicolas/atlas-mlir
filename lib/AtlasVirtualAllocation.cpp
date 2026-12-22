@@ -23,8 +23,8 @@ using namespace mlir::atlas;
 
 namespace {
 constexpr unsigned kTensorPairTemporary = 62;
-// A function with FP8 values keeps m0..m31 for them and puts BF16 pairs above.
-constexpr unsigned kFP8Registers = 32;
+// BF16 pairs this far apart share both of their banks. A bank reads one register per cycle.
+constexpr unsigned kTensorBankPairs = 16;
 // Each DMA transfer in flight holds a channel and a staging window the size of
 // a BF16 tile.
 constexpr uint32_t kStagingWindowWords = kAtlasBF16TileWords;
@@ -354,7 +354,7 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
       for (InFlight &t : inFlight)
         if (t.loaded && t.loaded == operand)
           t.holdsChannel = t.holdsWindow = false;
-    if (isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op>(op))
       for (InFlight &t : inFlight)
         completeDMA(t);
     bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
@@ -654,6 +654,17 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   }
   demand.peakValues.assign(peakValues.begin(), peakValues.end());
 
+  // A binary VPU operation reads both operands in the same cycle, so two values cannot come from one bank.
+  llvm::DenseMap<Value, SmallVector<Value>> readTogether;
+  if (kind == RegisterKind::BF16)
+    function.walk([&](VirtualVPUBinaryOp op) {
+      Value lhs = op->getOperand(0), rhs = op->getOperand(1);
+      if (lhs != rhs) {
+        readTogether[lhs].push_back(rhs);
+        readTogether[rhs].push_back(lhs);
+      }
+    });
+
   // Stable degree-first coloring reduces pressure without depending on
   // textual SSA names. Any coloring is checked against the graph below.
   std::stable_sort(values.begin(), values.end(), [&](Value a, Value b) {
@@ -664,13 +675,18 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
   unsigned count = demand.capacity;
   unsigned used = 0;
   for (Value value : values) {
-    bool assigned = false;
+    bool assigned = false, banked = false;
     for (unsigned color = 0; color < count; ++color) {
       if (failed(work.charge(neighbors[value].size() + 1))) return failure();
       bool conflict = llvm::any_of(neighbors[value], [&](Value other) {
         auto found = colors.find(other);
         return found != colors.end() && found->second == color;
       });
+      if (!conflict)
+        banked |= conflict = llvm::any_of(readTogether[value], [&](Value other) {
+          auto found = colors.find(other);
+          return found != colors.end() && found->second % kTensorBankPairs == color % kTensorBankPairs;
+        });
       if (!conflict) {
         colors[value] = color;
         used = std::max(used, color + 1);
@@ -682,7 +698,8 @@ LogicalResult VirtualAllocationPlan::colorValues(RegisterKind kind) {
       InFlightDiagnostic diag = function.emitOpError();
       if (kind == RegisterKind::BF16)
         diag << (mixedFp8 ? "mixed " : "") << "virtual BF16 interference exceeds "
-             << count << " physical pairs";
+             << count << " physical pairs"
+             << (banked ? ", because operands read in the same cycle cannot share a bank" : "");
       else if (kind == RegisterKind::FP8)
         diag << "virtual FP8 interference exceeds " << count << " physical registers";
       else
@@ -847,7 +864,7 @@ llvm::json::Object VirtualAllocationPlan::report() const {
       used[0] = std::max(used[0], fixedResources.mxuWeightSlot + 1);
       used[1] = std::max(used[1], fixedResources.mxuAccSlot + 1);
     }
-    if (isa<VirtualInputBF16Op, VirtualInputFP8Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op>(op))
       synchronousChannels[fixedResources.loadChannel] = true;
     if (isa<VirtualOutputBF16Op>(op))
       synchronousChannels[fixedResources.storeChannel] = true;
@@ -874,10 +891,11 @@ llvm::json::Object VirtualAllocationPlan::report() const {
     if (isAtlasSpillStore(op))
       windows.push_back({uint32_t(op->getAttrOfType<IntegerAttr>("slot_word").getInt()),
                          "spill", atlasSpillWords(op)});
-    if (auto input = dyn_cast<VirtualInputBF16Op>(op))
-      windows.push_back({fixedResources.inputWord + input.getIndex() * kAtlasBF16TileWords,
-                         llvm::formatv("input {0}", input.getIndex()), kAtlasBF16TileWords});
-    else if (auto input = dyn_cast<VirtualInputFP8Op>(op))
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp>(op)) {
+      unsigned index = op->getAttrOfType<IntegerAttr>("index").getInt();
+      windows.push_back({fixedResources.inputWord + index * kAtlasBF16TileWords,
+                         llvm::formatv("input {0}", index), kAtlasBF16TileWords});
+    } else if (auto input = dyn_cast<VirtualInputFP8Op>(op))
       windows.push_back({fixedResources.inputWord + input.getIndex() * kAtlasBF16TileWords,
                          llvm::formatv("input {0}", input.getIndex()), kAtlasRegisterWords});
     else if (auto output = dyn_cast<VirtualOutputBF16Op>(op))
