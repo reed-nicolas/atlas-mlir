@@ -62,6 +62,10 @@ def test_mixed_image_outputs_keep_the_full_bf16_tile_and_protect_fp8_padding():
     placement, *_ = _layout([], [], {}, {}, [bytes(4)], [(behind, outputs[1:])],
                             clock=1, workspace_bytes=64, calls=[], onchip=False)
     assert placement["window"]["address"] == base
+    # In a later image of the run it can also be an output.
+    placement, *_ = _layout([], [], {}, {}, [bytes(4), bytes(4)], [(behind[:1], outputs[1:]), (behind[:1], inputs)],
+                            clock=1, workspace_bytes=64, calls=[], onchip=False)
+    assert placement["window"]["address"] == base
 
 
 def test_fused_host_operations_round_each_bf16_result(tmp_path):
