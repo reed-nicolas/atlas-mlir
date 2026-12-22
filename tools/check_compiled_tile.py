@@ -127,10 +127,10 @@ def _run_arc(modelir, model, state, words, memory, max_cycles):
         sys.path.remove(str(modelir))
 
 
-def _execute(mappings, raw, abi, inputs, output_buffers, *, modelir, model, state, max_cycles):
+def _execute(mappings, raw, abi, inputs, output_buffers, *, modelir, model, state, max_cycles, design=None):
     if not raw or len(raw) % 4 or len(raw) > abi["geometry"]["imem_bytes"]:
         raise ValueError("invalid instruction stream length for the compiled instruction memory")
-    _check_operands(mappings, abi, inputs)
+    _check_operands(mappings, abi, inputs, design)
     init, outputs, guards = _frame(abi, inputs, output_buffers)
     words = struct.unpack(f"<{len(raw) // 4}I", raw)
     # The Arc harness temporarily changes the process working directory and CosimCore class.
@@ -150,12 +150,37 @@ def _logical_output(slot, data):
     return unpack_bf16_pair_halves(data) if slot["dtype"] == "bf16" else data
 
 
-def _check_operands(mappings, abi, inputs):
-    if "mxu0_matmul" in mappings and any(
-        (code & 0x78) == 0x78 for slot, operand in zip(abi["inputs"], inputs, strict=True)
-        if slot["dtype"] == "fp8_e4m3fn" for code in operand
-    ):
-        raise ValueError("FP8 exponent 15 is outside the pinned MXU0 operand domain")
+def mxu0_operand_domain(design):
+    """Read MXU0's declared operand exponent range, signed zeros and subnormal flush."""
+    policy = design.reduction_policy("mxu0_matmul")
+    declared = policy["internal_arithmetic"]["operand_domain"]
+    return {"exponent_range": list(declared["exponent_range"]), "signed_zero": declared["signed_zero"],
+            "subnormal_flush": policy["subnormal_operand_flush"]}
+
+
+def _check_operands(mappings, abi, inputs, design=None):
+    """Keep each host operand of an MXU0 contraction inside the declared domain."""
+    if "mxu0_matmul" not in mappings:
+        return
+    selected = abi.get("mxu0_operands")
+    if not isinstance(selected, dict):
+        raise ValueError("an MXU0 image must name its contraction operands")
+    domain = {key: selected[key] for key in ("exponent_range", "signed_zero", "subnormal_flush")}
+    if design is not None and domain != mxu0_operand_domain(design):
+        raise ValueError("the MXU0 image was compiled for another operand domain")
+    low, high = domain["exponent_range"]
+    for index in selected["inputs"]:
+        if abi["inputs"][index]["dtype"] != "fp8_e4m3fn":
+            raise ValueError(f"MXU0 operand input {index} is not FP8")
+        for code in set(inputs[index]):
+            exponent = (code >> 3) & 15
+            if code & 127 == 127:
+                raise ValueError(f"input {index}: FP8 NaN is outside the declared MXU0 operand domain")
+            if exponent > high or 0 < exponent < low:
+                raise ValueError(f"input {index}: FP8 exponent {exponent} is outside the declared MXU0 operand domain")
+            if not exponent and (code & 7 and not domain["subnormal_flush"]
+                                 or code == 128 and not domain["signed_zero"]):
+                raise ValueError(f"input {index}: FP8 code {code:#04x} is outside the declared MXU0 operand domain")
 
 
 def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout):
@@ -222,7 +247,7 @@ def bind_image(
 
     def invoke(arguments, context):
         if penguin is not None:
-            _check_operands(mappings, image.abi, arguments)
+            _check_operands(mappings, image.abi, arguments, design)
             values, timing = _execute_penguin(penguin, image.code, image.abi, arguments, outputs, max_cycles, timeout)
             if callable(context):
                 context(timing | {"engine": "penguin", "executable_sha256": penguin_sha256,
@@ -230,7 +255,7 @@ def bind_image(
             return logical(values)
         _, values, preserved, completed = _execute(
             mappings, image.code, image.abi, arguments, outputs,
-            modelir=modelir, model=model, state=state, max_cycles=max_cycles,
+            modelir=modelir, model=model, state=state, max_cycles=max_cycles, design=design,
         )
         if not preserved or not completed:
             raise ValueError("Atlas image failed to complete or changed an input or guard")
