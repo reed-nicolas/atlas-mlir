@@ -66,6 +66,8 @@ def image_capacity(design, onchip=False):
     programming = design.software["programming"]
     capacity = programming["image_capacity"]
     abi = json.loads(subprocess.check_output([bin_dir() / "atlas-emit", "--tile-abi"], text=True))
+    if any(capacity[key] != abi[key] for key in ("frame_bytes", "frame_guard_bytes")):
+        raise ValueError("the design and the native compiler disagree on the frame of an image or on its guard")
     if onchip:  # No frame may cross a multiple of its largest size, and the data window can start inside such a span.
         span = capacity["frame_bytes"]
         capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span, "imem_bytes": 0}

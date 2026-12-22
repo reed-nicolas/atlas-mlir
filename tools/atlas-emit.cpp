@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
         {"register_count", kAtlasTensorRegisters}, {"slot_bytes", kAtlasBF16TileBytes},
         {"word_bytes", wordBytes}, {"vmem_bytes", kAtlasVmemBytes},
         {"imem_bytes", kAtlasIMEMCapacityBytes},
+        {"frame_bytes", kAtlasFrameBytes}, {"frame_guard_bytes", kAtlasFrameGuardBytes},
         {"input_window_bytes", placement.inputWindowWords * wordBytes},
         {"pack_input_window_bytes",
          (placement.packWord - placement.inputWord) * wordBytes},

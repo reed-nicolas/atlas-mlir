@@ -999,6 +999,18 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
     assert [len(group["indices"]) for group in record["groups"]] == sizes
 
 
+@pytest.mark.parametrize("key", ["frame_bytes", "frame_guard_bytes"])
+def test_a_design_with_another_frame_than_the_native_compiler_is_refused(key):
+    import copy
+
+    from atlas_mlir.image_graph import image_capacity
+
+    design = copy.deepcopy(load_design(SPEC))
+    design.software["programming"]["image_capacity"][key] *= 2
+    with pytest.raises(ValueError, match="disagree on the frame"):
+        image_capacity(design)
+
+
 def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypatch, straight):
     from atlas_mlir import image_graph
     from atlas_mlir.image_graph import CapacityError, _launches, image_capacity, link
