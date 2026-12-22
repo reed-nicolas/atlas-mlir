@@ -682,10 +682,9 @@ def test_standalone_witness(tmp_path, mapping):
         assert refused["completed"] and not refused["memory_exact"] and not refused["passed"]
 
 
-# Capture places a phase from an integer column, and the native compiler has no 32 by 1 row result.
-# A phase is one VMUL_BF16, which the scale and silu lanes sweep, and test_row_capture checks its capture.
+# Capture runs a timestep's product as the scale lane, and the native compiler has no 32 by 1 row result.
 # The row sum and row maximum run below as stages of rms_norm, layer_norm, and softmax.
-UNPLACED = {"phase": "phase needs a timestep column", "row_sum": "atlas_tile.row_sum", "row_max": "atlas_tile.row_max"}
+UNPLACED = {"phase": "unexpected second row operand", "row_sum": "atlas_tile.row_sum", "row_max": "atlas_tile.row_max"}
 # The two live pack lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py
 # runs their operators on every BF16 word and their images on heads of four tiles.
 SEPARATE = {"peak_exponent", "pack_scaled"}

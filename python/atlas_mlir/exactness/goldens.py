@@ -37,6 +37,7 @@ SUBTRACTED = ('BF16 differences truncate as the sums do, under the rule of 2026-
               'and its difference is measured')
 WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, under the rule of 2026-12-21 that work '
         'goes on Atlas and its difference is measured, here and in outputs_against_export')
+STEP = 'DiT timestep on VMUL, VSIN, and VCOS with BF16 angles, decided 2026-12-20 for steps 0 to 99'
 EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
 
@@ -170,15 +171,50 @@ def named_adds(graph):
     return sites
 
 
+def timestep(node, fixed=()):
+    """Whether a product scales live integer steps by frequencies that no input reaches, for sines and cosines alone.
+
+    fixed names the placeholders that hold weights and buffers.
+    """
+    aten = torch.ops.aten
+    if (node.target != aten.mul.Tensor or node.meta['val'].ndim < 2 or node.meta['val'].shape[-1] < 2 or any(
+            user.target not in (aten.sin.default, aten.cos.default) for user in node.users)):
+        return False
+    operands = {arg.meta['val'].dtype: arg for arg in node.args if isinstance(arg, torch.fx.Node)}
+    if operands.keys() != {torch.int64, torch.float32}:
+        return False
+
+    def live(value):
+        above, pending = {value}, [value]
+        while pending:
+            pending += (new := set(pending.pop().all_input_nodes) - above)
+            above |= new
+        return any(n.op == 'placeholder' and n.name not in fixed for n in above)
+
+    return live(operands[torch.int64]) and not live(operands[torch.float32])
+
+
+def _step_row(steps):
+    """Give the seal's basis for these live steps. The decision covers steps 0 to 99 alone."""
+    for last, most in ((99, 0.371), (399, 1.854), (999, 1.997)):
+        if 0 <= steps.min() and steps.max() <= last:
+            reach = f'over steps 0 to {last} and 128 frequencies, a sine or cosine differs from FX by up to {most}'
+            return {'approved_departure': last == 99, 'departure': f'{STEP}, measured {reach}'}
+    return {'approved_departure': False,
+            'departure': f'{STEP}, not measured outside steps 0 to 999, where a sine or cosine can be off by up to 2'}
+
+
 def _lane(node):
     """Return a sum's, difference's, or product's Penguin operation and the basis for its departure from FX, or None.
 
-    VADD_BF16 and VSUB_BF16 truncate, and a constant or an FP32 operand is rounded to BF16 first. A negation
-    multiplies by -1.
+    VADD_BF16 and VSUB_BF16 truncate, and a constant, an FP32 operand, or a timestep is rounded to BF16 first. A
+    negation multiplies by -1.
     """
     program = LANES.get(node.target)
     if program is None or node.kwargs or node.meta['val'].ndim < 2:
         return None
+    if timestep(node):
+        return 'mul', STEP
     tensors = [arg for arg in node.args if isinstance(arg, torch.fx.Node)]
     if any(arg.meta['val'].dtype not in (torch.bfloat16, torch.float32) for arg in tensors):
         return None
@@ -246,7 +282,9 @@ def _row(target, args, kwargs):
                    or kwargs["approximate"] not in ("none", "tanh")):
         raise ValueError("unexpected row parameters")
     x = value.view(torch.uint16).numpy()
-    if target == aten.gelu.default:
+    if target in (aten.sin.default, aten.cos.default):
+        result = unary("sin" if target == aten.sin.default else "cos", x)
+    elif target == aten.gelu.default:
         cube = binary("mul", binary("mul", x, x), x)
         inner = binary("add", x, binary("mul", cube, 0x3d37))
         gate = unary("tanh", binary("mul", inner, 0x3f4c))
@@ -377,6 +415,7 @@ def replay(hw, graph, units=None, *, depart=True):
             self.entries = {entry: exit for exit, (entry, _, _) in self.chains.items()}
             self.inside = {name for _, _, calls in self.chains.values() for name in calls}
             self.held = {}
+            self.steps = {}
 
         def run_node(self, n):
             if n.name in self.entries:  # the interpreter frees the BF16 value after its cast
@@ -386,7 +425,10 @@ def replay(hw, graph, units=None, *, depart=True):
             aten = torch.ops.aten
             # A chain runs as one rms_norm, so its own sums and products stay as exported.
             lane = _lane(n) if depart and n.name not in self.inside else None
-            if lane or n.op == "call_function" and n.target in (
+            if timestep(n):
+                self.steps[n] = _step_row(next(self.env[v] for v in n.args if v.meta["val"].dtype == torch.int64))
+            angle = n.target in (aten.sin.default, aten.cos.default) and n.args[0] in self.steps
+            if lane or angle or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
                 row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN, "approved_departure": True,
@@ -395,12 +437,16 @@ def replay(hw, graph, units=None, *, depart=True):
                     program, basis = lane
                     row.update(program=program, approved_departure=n.name in named,
                                departure=NAMED if n.name in named else basis)
+                row |= self.steps.get(n.args[0] if angle else n, {})
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 args, kwargs = self.fetch_args_kwargs_from_env(n)
                 dtype = n.meta["val"].dtype if lane else args[0].dtype
-                if lane and basis == WIDE:
+                if lane and basis in (WIDE, STEP):
                     args = [v.to(torch.bfloat16) if isinstance(v, torch.Tensor) else v for v in args]
+                    row["input_cast"] = "bfloat16"
+                elif angle:
+                    args = args[0].to(torch.bfloat16),
                     row["input_cast"] = "bfloat16"
                 elif dtype == torch.float32 and n.target in (
                         aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.rms_norm.default):

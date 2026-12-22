@@ -10,7 +10,7 @@ import torch
 from m2m.quantize.authored import AuthoredQuantizer, rewrite
 
 from atlas_mlir_native.row_capture import (
-    capture, design_rows, integral_exp2_rule, lineage, quantizer, residual_rule, timestep_rules,
+    capture, design_rows, integral_exp2_rule, lineage, quantizer, residual_rule,
 )
 from merlin.contracts import load_design
 from merlin.oot import designs
@@ -380,45 +380,6 @@ def test_only_selected_equal_shape_adds_can_truncate(tmp_path):
         rewrite(torch.export.export(Add(), (x, y[0])), q)
     with pytest.raises(ValueError, match="selected residual"):
         rewrite(source, quantizer(design, rows, extra_rules=[residual_rule(design, lambda node: False)]))
-
-
-def test_phase_is_shared_and_steps_stay_live(tmp_path):
-    class Embed(torch.nn.Module):
-        def __init__(self, shared=False):
-            super().__init__()
-            self.shared = shared
-            self.register_buffer("freq", torch.tensor([[0.7481966614723206, 0.8649836182594299, 0.6471778154373169]]))
-
-        def forward(self, steps):
-            angle = steps.unsqueeze(1) * self.freq
-            pair = torch.cat((angle.sin(), angle.cos()), -1).bfloat16()
-            return (pair, angle) if self.shared else pair
-
-    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
-    q = quantizer(design, rows, extra_rules=timestep_rules(design))
-    steps = torch.tensor([97])
-    graph, sites = rewrite(torch.export.export(Embed(), (steps,)), q)
-    assert [s["rule"] for s in sites if s["status"] == "replaced"] == ["phase", "sin", "cos"]
-    expected = _bf16([[0xbf2f, 0x3f77, 0x3e35, 0xbf3a, 0xbe83, 0x3f7b]])
-    ep = _checked(tmp_path, Embed(), (steps,), expected, extra_rules=timestep_rules(design))
-    phase, = (n for n in ep.graph.nodes if n.target == torch.ops.atlas_contract.phase.default)
-    assert len(phase.users) == 2
-    words = ep.module()(steps).view(torch.uint16)[0]
-    assert words[0] == 0xbf2f and words[4] == 0xbe83
-    assert ep.module()(torch.tensor([80])).view(torch.uint16)[0, 5] == 0xbe2f
-    ep.state_dict["freq"].view(torch.uint8)[0, 0] ^= 1
-    with pytest.raises(ValueError, match="changed frozen bytes"):
-        lineage(graph, ep, sites, design.sha256)
-    with pytest.raises(ValueError, match="no candidate"):
-        rewrite(torch.export.export(Embed(shared=True), (steps,)), q)
-
-    class LiveFrequency(torch.nn.Module):
-        def forward(self, t, f):
-            angle = t.unsqueeze(1) * f.unsqueeze(0)
-            return angle.sin(), angle.cos()
-
-    with pytest.raises(ValueError, match="live input"):
-        rewrite(torch.export.export(LiveFrequency(), (steps, torch.ones(3))), q)
 
 
 @pytest.mark.parametrize("fault", ["labels", "inputs", "outputs", "program", "digest", "duplicate", "refused"])

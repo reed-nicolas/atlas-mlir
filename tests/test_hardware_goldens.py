@@ -159,6 +159,53 @@ def test_bf16_sums_and_constants_use_penguin_arithmetic():
         assert torch.equal(a, b)
 
 
+@pytest.mark.parametrize('steps,reach', [
+    ([0, 1, 50, 97, 99], 'steps 0 to 99 and 128 frequencies, a sine or cosine differs from FX by up to 0.371'),
+    ([0, 1, 50, 97, 100], 'steps 0 to 399 and 128 frequencies, a sine or cosine differs from FX by up to 1.854'),
+    ([0, 1, 50, 400, 999], 'steps 0 to 999 and 128 frequencies, a sine or cosine differs from FX by up to 1.997'),
+    ([0, 1, 50, 97, 1000], 'not measured outside steps 0 to 999'),
+    ([0, 1, 50, 97, -1], 'not measured outside steps 0 to 999')])
+def test_a_timestep_is_a_live_integer_step_times_fixed_frequencies(steps, reach):
+    class Forms(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('fixed', torch.rand(1, 40))
+
+        def forward(self, steps, live):
+            column, fixed = steps[:, None], self.fixed.exp()
+            angles = [column * fixed, fixed * column, column * live, column.float() * fixed, column * fixed,
+                      torch.arange(5)[:, None] * fixed, column * fixed[:, :1], column * 2,
+                      steps * fixed[0, :5]]
+            return *(a.sin() for a in angles), angles[1].cos(), angles[4] + 1
+
+    args = torch.tensor(steps), torch.rand(1, 40)
+    graph = torch.export.export(Forms(), args).module()
+    products = [n for n in graph.graph.nodes if n.target == torch.ops.aten.mul.Tensor]
+    assert len(products) == 9
+    assert [goldens.timestep(n) for n in products] == [True, True] + [False] * 7
+    engine = goldens.replay(goldens.hardware(), graph)
+    engine.run(*args)
+    taken = {name: row for name, row in engine.rows.items() if row['departure'].startswith(goldens.STEP)}
+    assert taken.keys() == {'mul', 'mul_1', 'sin', 'sin_1', 'cos'}
+    # The decision covers steps 0 to 99, so only a fixture within them is approved.
+    assert {row['approved_departure'] for row in taken.values()} == {steps[-1] == 99}
+    assert all(reach in row['departure'] for row in taken.values())
+    assert not any(row['approved_departure'] for name, row in engine.rows.items() if name not in taken)
+    assert not engine.rows.keys() & {f'sin_{n}' for n in range(2, 9)}
+
+
+def test_sine_and_cosine_goldens_are_the_words_of_penguin():
+    from examples.designs.atlas.spec import rows
+
+    words = torch.arange(1 << 16).to(torch.uint16).view(torch.bfloat16).reshape(-1, 32)
+    for name in ('sin', 'cos'):
+        golden = goldens._row(getattr(torch.ops.aten, name).default, (words,), {}).view(torch.uint16)
+        assert golden.numpy().tobytes() == rows.evaluate(name, words.view(torch.uint16).numpy()).tobytes()
+        # Penguin's tables fail from an angle of 512 on. From 65536 on, atlas-torchao's Python differs from them too.
+        assert not torch.allclose(golden[0x4780 // 32].view(torch.bfloat16).float(),
+                                  getattr(words[0x4780 // 32].float(), name)(), atol=0.1)
+
+
 def test_an_additive_mask_equals_the_reference_on_every_score():
     from atlas_mlir_native.vector_capture import bias_bf16
 

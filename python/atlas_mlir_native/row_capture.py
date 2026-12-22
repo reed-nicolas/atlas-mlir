@@ -20,7 +20,7 @@ from merlin.oot import designs
 from xdsl.dialects.builtin import ArrayAttr, FloatAttr, IntegerAttr, StringAttr, f64, i64
 
 from . import model_import
-from .export_capture import _bytes, _require, convert_checked
+from .export_capture import _ANGLES, _bytes, _check_angle, _require, convert_checked
 from .source_ops import RowOp, SpanOp
 from .tile_abi import MAPPING
 
@@ -183,19 +183,6 @@ def residual_add(x: torch.Tensor, y: torch.Tensor, design_sha256: str) -> torch.
     return _run("residual_add", x, design_sha256, residual=y)
 
 
-@torch.library.custom_op("atlas_contract::phase", mutates_args=())
-def phase(steps: torch.Tensor, frequencies: torch.Tensor, design_sha256: str) -> torch.Tensor:
-    _require(steps.dtype == torch.int64 and frequencies.dtype == torch.float32
-             and steps.ndim == frequencies.ndim == 2 and steps.shape[1] == frequencies.shape[0] == 1,
-             "expected a timestep column and frequency row")
-    return _run("phase", steps.float(), design_sha256, frequencies=frequencies)
-
-
-@phase.register_fake
-def _fake_phase(steps, frequencies, design_sha256):
-    return frequencies.new_empty((steps.shape[0], frequencies.shape[1]))
-
-
 @torch.library.custom_op("atlas_contract::unary", mutates_args=())
 def unary(x: torch.Tensor, program: str, design_sha256: str) -> torch.Tensor:
     return _run(program, x, design_sha256)
@@ -263,51 +250,6 @@ def _activation(node):
         return "unexpected activation arguments"
 
 
-def _phase(node):
-    aten = torch.ops.aten
-    reason = "expected a live timestep column times a frequency row feeding only sine and cosine"
-    if not _call(node, aten.mul.Tensor, 2) or len(node.users) != 2:
-        return reason
-    steps, freq = node.args
-    t, f = _tensor(steps, torch.int64), _tensor(freq, torch.float32)
-    if t is None or f is None or t.ndim != 2 or f.ndim != 2 or t.shape[1] != 1 or f.shape[0] != 1:
-        return reason
-    if (not _call(steps, aten.unsqueeze.default, 2) or steps.args[0].op != "placeholder"
-            or steps.args[1] not in (1, -1)):
-        return reason
-    if {user.target for user in node.users} != {aten.sin.default, aten.cos.default}:
-        return reason
-    if any(user.kwargs or len(user.args) != 1 for user in node.users):
-        return reason
-    # The second check sees the two annotations made by this quantizer.
-    if any("quantization_annotation" in user.meta and
-           user.meta.get("m2m_authored_annotation", {}).get("status") != "admitted" for user in node.users):
-        return reason
-    pending, seen = [freq], set()
-    while pending:
-        value = pending.pop()
-        if value.op == "placeholder":
-            return "frequency row depends on a live input"
-        if value.op != "get_attr" and (value.op != "call_function" or value.is_impure()):
-            return "frequency row must be a closed, deterministic expression"
-        seen.add(value)
-        pending.extend(arg for arg in value.all_input_nodes if arg not in seen)
-
-
-def _trig(node):
-    source = node.args[0].meta.get("m2m_authored_annotation", {})
-    if source.get("rule") != "phase" or source.get("status") not in ("admitted", "replaced"):
-        return "expected an authored phase product"
-
-
-def timestep_rules(design):
-    aten = torch.ops.aten
-    digest = design.sha256
-    return [AuthoredRule(aten.mul.Tensor, _Binary(phase, digest), _phase, "phase"),
-            AuthoredRule(aten.sin.default, _Unary("sin", digest), _trig, "sin"),
-            AuthoredRule(aten.cos.default, _Unary("cos", digest), _trig, "cos")]
-
-
 class Spell(torch.nn.Module):
     """Spell a row reduction over the row-major padded panels of rows of one logical width."""
 
@@ -324,12 +266,13 @@ class Spell(torch.nn.Module):
 
 
 ACTIVATIONS = {torch.ops.aten.silu.default: "silu", torch.ops.aten.sigmoid.default: "sigmoid",
-               torch.ops.aten.gelu.default: "gelu_tanh"}
+               torch.ops.aten.gelu.default: "gelu_tanh",
+               torch.ops.aten.sin.default: "sin", torch.ops.aten.cos.default: "cos"}
 
 
 def quantizer(design, reference, *, extra_rules=(), quantizer_type=RowQuantizer):
     digest = register_rows(design, reference)
-    activations = [AuthoredRule(target, _Unary(name, digest), _activation, name)
+    activations = [AuthoredRule(target, _Unary(name, digest), _check_angle if target in _ANGLES else _activation, name)
                    for target, name in ACTIVATIONS.items()]
     return quantizer_type(
         lambda x, eps: rms_norm(x, eps, digest),
@@ -412,7 +355,12 @@ def expand_rows(converted, design):
             width = op.input.type.get_shape()[-1]
             inputs.extend(torch.tensor([1 / width, op.epsilon.value.data], dtype=torch.bfloat16)
                           .view(torch.uint16).tolist())
-        stages = emit_rows(design, op.program.data, *inputs)
+        program, view = op.program.data, design
+        if program not in design.software["row_programs"]:  # a table lane is one instruction
+            instruction = design.software["elementwise_mappings"][program]["instruction"]["id"]
+            view = replace(design, software={**design.software, "row_programs": {
+                program: {"inputs": ["x"], "stages": [["out", instruction, "x"]]}}})
+        stages = emit_rows(view, program, *inputs)
         for stage in stages[1::2]:
             stage.attributes.update({k: v for k, v in op.attributes.items() if k.startswith("prov.")})
         Rewriter.replace_op(op, stages)
@@ -456,7 +404,7 @@ def lineage(model, deployed, reports, digest):
             arg = literal(arg, aten.mul.Tensor, 1 << 23)
             arg = literal(arg, aten.add.Tensor, 127)
             arg = literal(arg, aten.to.dtype, torch.int32)
-        elif rule in ("phase", "residual_add"):
+        elif rule == "residual_add":
             arg, rhs, pin = claim(node, getattr(contract, rule).default)
             _require(pin == digest, "changed row design")
             match(site.args[1], rhs)
@@ -503,8 +451,8 @@ def lineage(model, deployed, reports, digest):
         if report["status"] == "replaced":
             selected.append(report["site"])
         else:
-            # The phase and residual policies share overloads with ordinary arithmetic.
-            _require(report["rule"] == "phase" or report["reason"] == _UNSELECTED,
+            # The residual policy shares its overload with ordinary arithmetic.
+            _require(report["reason"] == _UNSELECTED,
                      f'{report["site"]}: refused authored site ({report["reason"]})')
     _require(len(selected) == len(receipt) and set(selected) == receipt.keys(), "missing or duplicate authored site")
     _require(all(n in claimed for n in deployed.graph.nodes if str(n.target).startswith("atlas_contract.")),
@@ -536,7 +484,7 @@ def decompositions(design):
         op = SpanOp.create(operands=operands, result_types=meta["_fx_result_types"], attributes=attrs)
         return DecompResult(ops=[op], result=op.result, pattern_hint="row")
 
-    targets = ("unary", "softmax", "rms_norm", "layer_norm", "phase", "residual_add")
+    targets = ("unary", "softmax", "rms_norm", "layer_norm", "residual_add")
     return {**model_import.decompositions(), **{f"atlas_contract.{op}.default": lower for op in targets},
             "atlas_contract.row_span.default": span}
 
