@@ -524,8 +524,8 @@ def order_by_dependency(module):
 
     Calls that wait for the same step become neighbours, so they can share images. An operation that is first read in
     a later step waits for its reader when that holds no more bytes, which compares the values that only it still reads
-    with its results and with what the later step loads too. So a product stays in one step, and no two steps load its
-    weights. What the host makes from arguments and constants alone costs it nothing to put off.
+    with its results and with what the later step loads too. So the calls of a product tend to share a step, which loads
+    its weights once. What the host makes from arguments and constants alone costs it nothing to put off.
 
     Every value stays the same, because a placed call or a pure operation depends only on the SSA values it reads, and
     each still runs after what it reads. A program with any other operation in its entry block keeps its order.
