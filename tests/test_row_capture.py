@@ -435,3 +435,24 @@ def test_spelled_softmax_reduces_only_its_logical_row(width):
     changed = _spelled(design, x)
     assert changed[0, 0, 0, 0] != actual[0, 0, 0, 0]
     assert torch.equal(changed[0, 1], actual[0, 1])
+
+
+@pytest.mark.parametrize("width", [1, 2, 24, 31, 32])
+def test_spelled_cumsum_matches_the_golden_on_special_words(width):
+    from atlas_mlir.exactness.goldens import _row
+    from atlas_mlir_native.export_capture import _HostPanels
+    from atlas_mlir_native.row_capture import Spell, register_rows
+
+    digest = register_rows(load_design(os.environ["MERLIN_OOT_DESIGN"]), rows)
+    rng = torch.Generator().manual_seed(7)
+    words = torch.tensor([0, 0x8000, 1, 0x8001, 0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x3f80, 0xbf80, 0x7fc0, 0xffc0],
+                         dtype=torch.uint16)
+    special = [words[torch.randint(n, (3, 40, width), generator=rng)].view(torch.bfloat16) for n in (2, 6, 10, 12)]
+    late = torch.randn((3, 40, width), generator=rng).bfloat16()
+    late[..., -1] = torch.inf
+    for x in (torch.randn((3, 40, width), generator=rng).bfloat16(), late, *special):
+        actual = _HostPanels(Spell("cumsum", digest, width), x, True, True)(x)
+        expected = _row(torch.ops.aten.cumsum.default, (x, -1), {})
+        assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))
+    # An infinity in the last lane reaches no sum before it.
+    assert _HostPanels(Spell("cumsum", digest, width), late, True, True)(late)[..., :-1].isfinite().all()

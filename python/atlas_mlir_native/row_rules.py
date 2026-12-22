@@ -31,7 +31,9 @@ def _softmax(node):
         return "softmax cannot change the output dtype"
 
 
-class _Softmax(torch.nn.Module):
+class LastAxis(torch.nn.Module):
+    """Run an operation along the last axis, which its check has made sure of."""
+
     def __init__(self, operation):
         super().__init__()
         self.operation = operation
@@ -42,7 +44,7 @@ class _Softmax(torch.nn.Module):
 
 def softmax_rules(operation):
     """Keep an authored last-axis softmax intact across re-export."""
-    return [AuthoredRule(target, _Softmax(operation), _softmax, "softmax")
+    return [AuthoredRule(target, LastAxis(operation), _softmax, "softmax")
             for target in (torch.ops.aten.softmax.int, torch.ops.aten._softmax.default)]
 
 
