@@ -565,8 +565,13 @@ def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
 
     same, turned, sub = (aten.reshape.default, ([2, 2],)), (aten.transpose.int, (0, 1)), aten.sub.Tensor
     assert differences(*same, sub, ([x, y], [-x - y])) == []
-    # Swapped operands, a wrong port, a view that moves elements or changes the type, and a call that is no view are refused.
-    assert differences(*same, sub, ([y, x], [-x - y])) == ["host"]
+    # The host function may take its reads in another order than the captured calls name them.
+    assert differences(*same, sub, ([y, x], [-x - y])) == []
+    # A missing read, a repeated read, a read of another value, a wrong port, a view that moves elements or changes
+    # the type, and a call that is no view are refused.
+    assert differences(*same, sub, ([x], [-x - y])) == ["host"]
+    assert differences(*same, sub, ([x, y, y], [-x - y])) == ["host"]
+    assert differences(*same, sub, ([x, -x], [-x - y])) == ["host"]
     assert differences(*same, sub, ([x, x], [-x - y])) == ["host"]
     assert differences(*turned, sub, ([x, y], [-x - y])) == ["host"]
     ints = (-x).view(torch.int32)
@@ -575,6 +580,23 @@ def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
     # So is a read in another element order that does not show in the result.
     assert differences(*same, aten.mul.Scalar, ([-x], [-x * 0])) == []
     assert differences(*turned, aten.mul.Scalar, ([-x], [-x * 0])) == ["host"]
+
+
+def test_a_host_region_that_reads_the_value_of_another_region_is_refused():
+    from atlas_mlir.deploy_placed import region_differences
+
+    graph = torch.fx.Graph()
+    inputs = graph.placeholder("x"), graph.placeholder("y")
+    calls = [graph.call_function(torch.ops.aten.neg.default, (value,)) for value in inputs]
+    graph.output(calls)
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(torch.ones(2), torch.zeros(2))
+    x, y = (engine.env[value].numpy().tobytes() for value in inputs)
+    first, second = (engine.env[call].numpy().tobytes() for call in calls)
+    regions = {"first": {calls[0].name}, "second": {calls[1].name}}
+    hosts = [("first", [y], [first]), ("second", [x], [second])]
+    nodes = list(graph.nodes)
+    assert region_differences(nodes, engine.env, regions, hosts, lambda t: t.numpy().tobytes()) == ["first", "second"]
 
 
 def test_equal_calls_of_a_host_region_return_one_value():
@@ -624,10 +646,10 @@ def test_a_host_region_reads_equal_device_calls_once():
                                   lambda value: value.contiguous().numpy().tobytes())
 
     one, eight = peak_exponent(tile), peak_exponent(tile * 8)
-    assert differ(tile * 8, one, eight) == []
+    assert differ(tile * 8, one, eight) == [] and differ(tile * 8, eight, one) == []
     # A stale exponent, one read for each equal call, and a missing exponent of another tile are refused, also when
     # that tile holds the same words.
-    for reads in ((one + 1, eight), (one, one), (one, one, eight), (one,), (eight, one)):
+    for reads in ((one + 1, eight), (one, one), (one, one, eight), (one,)):
         assert differ(tile * 8, *reads) == ["host"]
     assert differ(tile, one, one) == [] and differ(tile, one) == ["host"]
 
