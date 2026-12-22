@@ -812,18 +812,22 @@ def test_a_cast_that_can_change_a_word_is_not_folded_with_its_inverse(wide, narr
     assert [n.name for n in program.graph.nodes if n.op == "call_function"] == calls
 
 
-def test_a_cast_pair_after_a_lane_with_one_nan_word_is_folded():
-    """bias_bf16 and mul_bf16 give every NaN as 0x7fc0, the word of the reference rounding, so no reader needs the pair."""
+@pytest.mark.parametrize("model", [lambda x: x, lambda x: x.to(torch.bfloat16).to(torch.float32)], ids=["pair", "model"])
+def test_a_cast_pair_after_a_lane_with_one_nan_word_is_folded(model):
+    """bias_bf16 and mul_bf16 give every NaN as 0x7fc0, the word of the reference rounding, so no reader needs the pair.
+    Casts of the model between the two change nothing else."""
     from atlas_mlir_native import window_panels
 
     class Casts(torch.nn.Module):
         def forward(self, x):
             wide = torch.ops.aten._to_copy.default(torch.ops.atlas_contract.mul_bf16.default(x, x), dtype=torch.float32)
-            rounded = torch.ops.aten._to_copy.default(wide, dtype=torch.bfloat16)
+            rounded = torch.ops.aten._to_copy.default(model(wide), dtype=torch.bfloat16)
             return torch.ops.aten.neg.default(wide), torch.ops.aten.neg.default(rounded)
 
     program = torch.export.export(Casts(), (torch.ones(2, 2, dtype=torch.bfloat16),))
-    mul, widen, rounded, first, second = (n.name for n in program.graph.nodes if n.op == "call_function")
-    window_panels.panelize(program, {"first": [mul, widen, first], "second": [rounded, second]})
+    mul, widen, *between, rounded, first, second = (n.name for n in program.graph.nodes if n.op == "call_function")
+    window_panels.panelize(program, {
+        "first": [mul, widen, first], "second": [rounded, second], **{name: [name] for name in between}})
     # Only the rounding goes. The widening keeps its own FP32 reader.
-    assert [n.name for n in program.graph.nodes if n.op == "call_function"] == [mul, widen, first, second]
+    calls = {n.name: n for n in program.graph.nodes if n.op == "call_function"}
+    assert [*calls] == [mul, widen, *between, first, second] and calls[second].args[0].name == mul

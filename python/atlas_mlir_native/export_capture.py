@@ -350,7 +350,10 @@ class HeadProduct(torch.nn.Module):
         exponent = (sl + sr).clamp(-252, 254)
         half = exponent >> 1
         low, high = (torch.ops.aten.view.dtype((e + 127) * (1 << 23), torch.float32) for e in (half, exponent - half))
-        scales = _split(torch.ops.aten._to_copy.default(low * high, dtype=BF16).expand(*batch, m, n))
+        scales = torch.ops.aten._to_copy.default(low * high, dtype=BF16).expand(*batch, rows, columns)
+        # Zero beside the product, so that an infinite scale leaves no NaN there.
+        scales = _split(scales if (rows, columns) == (m, n) else torch.nn.functional.pad(
+            scales, (0, n - columns, 0, m - rows)))
         # The lane product writes every NaN as 0x7fc0, as the reference does for a zero readout and an infinite scale.
         restored = _crop([vector_capture.mul_bf16(panel, scale) for panel, scale in zip(out, scales, strict=True)],
                          (*batch, m, n))
@@ -868,14 +871,14 @@ def _multiply(operands, meta, name):
 class _Reference(torch.fx.Interpreter):
     def run_node(self, n):
         result = super().run_node(n)
-        # No value holds the rows below these, and Atlas defines both calls for every word there.
-        rows = slice(n.meta.get("real_rows"))
+        # No value holds the lanes outside these, and Atlas defines both calls for every word there.
+        real = tuple(map(slice, n.meta.get("real", ())))
         if n.target == torch.ops.atlas_contract.pack_fp8.default:
-            _require(torch.isfinite(self.env[n.args[0]][rows]).all(), "pack requires finite BF16 source operands")
+            _require(torch.isfinite(self.env[n.args[0]][real]).all(), "pack requires finite BF16 source operands")
         # Only a tile readout's restore is authored. Host multiplies stay as exported.
         if n.target is torch.ops.aten.mul.Tensor and n.args[0].target is torch.ops.merlin_contract.tile.default:
-            expected = mxu1_capture._restore(self.env[n.args[0]][rows], int(math.log2(n.args[1])))
-            _require(_bytes(result[rows]) == expected.tobytes(), "restore differs from the checked BF16 readout")
+            expected = mxu1_capture._restore(self.env[n.args[0]][real], int(math.log2(n.args[1])))
+            _require(_bytes(result[real]) == expected.tobytes(), "restore differs from the checked BF16 readout")
         return result
 
 
@@ -990,8 +993,12 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 _require(window == [dim, 0, size], "changed product crop")
         outputs, scales = zip(*(claim(part, torch.ops.atlas_contract.mul_bf16.default)
                                 for part in uncrop(value, shape)), strict=True)
-        factor, expanded = claim(unsplit(scales, shape), aten.expand.default)
-        _require(expanded == list(shape), "changed live scale broadcast")
+        scale = unsplit(scales, shape)
+        if (rows, columns) != (m, n):
+            scale, padding = claim(scale, aten.pad.default)
+            _require(padding == [0, n - columns, 0, m - rows], "changed live scale padding")
+        factor, expanded = claim(scale, aten.expand.default)
+        _require(expanded == [*batch, rows, columns], "changed live scale broadcast")
         factor, = claim(factor, aten._to_copy.default, {"dtype": BF16})
         halves = []
         for power in claim(factor, aten.mul.Tensor):
