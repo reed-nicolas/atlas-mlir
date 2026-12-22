@@ -110,7 +110,7 @@ and branch relaxation; see [instruction memory](instruction-memory.md). Other in
 
 Build as in the [README](../README.md#build). Tests need
 [`requirements-virtual-evaluator.txt`](../tools/requirements-virtual-evaluator.txt)
-and `npu_model` on `PYTHONPATH`; driver tests are in
+and, for the tile arithmetic, `ATLAS_PENGUIN_ROOT` as that file says; driver tests are in
 [`test_lower_atlas_program.py`](../test/test_lower_atlas_program.py).
 
 ## Virtual IR and the SSA interpreter
@@ -192,6 +192,13 @@ unsupported; its independent arithmetic model is covered by
 `test/power2_restoration_model.py`. Tests: `test_virtual_evaluator_arithmetic.py`,
 `test_virtual_evaluator_attention.py`, and `test_virtual_evaluator_core.py`
 (compares with the RTL core model; setup in [hardware status](hardware-status.md)).
+
+A 64-byte `bf16_row` bias slot lowers to two 32-byte DMA loads, high half
+first. Each load replaces the first of 64 physical rows padded with BF16
+negative infinity (`0xff80`). `VREDMAX.BF16` broadcasts those 16 lanes across
+the pair. The compiler saves the high half in VMEM and restores it after
+the low reduction for `VADD.BF16`. This preserves finite and infinite bias
+values. NaN biases are outside this guarantee.
 
 ## DMA in virtual IR
 
@@ -334,8 +341,8 @@ Editing words inside the final inline-assembly string skips every check.
   two accumulators per unit within a block.
 - Outside analyzed scalar loops, a DMA transfer is always completed before a
   branch, a branch target, or the halt, even when overlap would be safe.
-- Delays come from npu-model's `rtl-match` timing rules, not RTL
-  measurements; a delay alone does not prove an MXU result or DMA is ready.
+- The default timing provider, `atlas-static-timing`, supplies modeled
+  delays. A delay alone does not prove an MXU result or DMA is ready.
   The hand-written machine examples (`handoff_*_tile.mlir`) use hand-picked
   delays instead.
 - The evaluator runs a subset of VPU kinds and is tested on finite,
