@@ -431,3 +431,39 @@ def test_decomposition_builds_the_signature_tables_once(monkeypatch):
     assert len(builds) - each < 64 <= each
     assert str(once.graph) == str(plain.graph) and once.graph_signature == plain.graph_signature
     assert [(n.name, sorted(n.meta)) for n in once.graph.nodes] == [(n.name, sorted(n.meta)) for n in plain.graph.nodes]
+
+
+def test_reshape_sites_are_indexed_once(monkeypatch):
+    from atlas_mlir_native import export_capture
+
+    class Fake:
+        def __init__(self, **fields):
+            self.__dict__.update(fields)
+
+    class Values(dict):
+        scans = 0
+
+        def values(self):
+            self.scans += 1
+            return super().values()
+
+    graph, names = torch.fx.Graph(), [f"r{i}" for i in range(8)]
+    node = graph.placeholder("x")
+    values = Values(x=Fake(owner=Fake(attributes={}, operands=())))
+    for name, before in zip(names, ["x", *names]):
+        node = graph.create_node("call_function", torch.ops.aten.reshape.default, (node, [-1]), name=name)
+        values[name] = Fake(owner=Fake(attributes={"prov.original_sites": [Fake(data=name)]}, operands=(values[before],)))
+    converted = Fake(module=None, arguments=[], original_aten_sites=[], fx_values=values,
+                     fx_operations={value.owner: name for name, value in values.items()})
+    monkeypatch.setattr(export_capture, "source_tiles", lambda *args: [])
+
+    found = export_capture._occurrences(Fake(graph=graph), {"site": names}, converted, None, None)
+    assert values.scans == 1
+    assert found == {name: dict(site="site", target=str(torch.ops.aten.reshape.default), operands=[before])
+                     for name, before in zip(names, ["x", *names])}
+    values["copy"] = Fake(owner=Fake(attributes={"prov.original_sites": [Fake(data="r3")]}, operands=()))
+    with pytest.raises(ValueError, match="r3: missing or ambiguous MLIR value"):
+        export_capture._occurrences(Fake(graph=graph), {"site": names}, converted, None, None)
+    del values["copy"], values["r5"]
+    with pytest.raises(ValueError, match="r5: missing or ambiguous MLIR value"):
+        export_capture._occurrences(Fake(graph=graph), {"site": names}, converted, None, None)
