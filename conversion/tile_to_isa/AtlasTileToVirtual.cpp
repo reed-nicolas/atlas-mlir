@@ -219,8 +219,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     for (const auto &entry : partialProducer)
       retainedPartials.insert(entry.second);
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
-    // An image with more ports than the indexed windows hold is one product rectangle, lowered as a loop. So is a
-    // rectangle with a bias row in the slots that the PACK scratch takes, since a loop puts its bias rows first.
+    // A product rectangle with more ports than the indexed windows hold is lowered as a loop where its layout
+    // allows one. So is a rectangle with a bias row in the slots that the PACK scratch takes, since a loop puts its
+    // bias rows first. Every other image is straight code.
     VirtualAllocationPlan plan;
     uint64_t slotWords = kAtlasBF16TileBytes / (kAtlasRegisterBytes / kAtlasRegisterWords);
     size_t packSlots = (plan.fixed().packWord - plan.fixed().inputWord) / slotWords;
@@ -233,14 +234,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       SmallVector<Chain> chains;
       llvm::DenseMap<Value, unsigned> ends;
       unsigned rows = 0, columns = 0;
-      if (productRectangle(tiles, ret, chains, ends, rows, columns)) {
-        if (failed(lowerLoop(module, source, chains, ends, rows, columns)))
+      LoopLayout at;
+      if (productRectangle(tiles, ret, chains, ends, rows, columns) && layoutLoop(source, chains, rows, columns, at)) {
+        if (failed(lowerLoop(module, source, chains, ends, at)))
           signalPassFailure();
         return;
-      }
-      if (beyond) {
-        source.emitError("an image beyond the indexed port windows must be one rectangle of MXU1 chains");
-        return signalPassFailure();
       }
     }
     AtlasBoundaryABI abi;
@@ -481,9 +479,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     }
   };
 
-  // Lay out a looped image: the smaller operand is held, and the ranges follow each other in the frame as bias
-  // rows, held tiles, streamed tiles, bias tiles, and results.
-  LogicalResult layoutLoop(func::FuncOp source, ArrayRef<Chain> chains, unsigned rows, unsigned columns,
+  // Lay out a looped image, or return false: the smaller operand is held, and the ranges follow each other in the
+  // frame as bias rows, held tiles, streamed tiles, bias tiles, and results. Each operand is all packed or all plain,
+  // each port is one operand, and the bias rows fit the indexed input window.
+  bool layoutLoop(func::FuncOp source, ArrayRef<Chain> chains, unsigned rows, unsigned columns,
                            LoopLayout &at) {
     at.steps = chains.front().activations.size();
     at.holdRows = rows <= columns;
@@ -506,7 +505,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       return llvm::all_of(tiles, [&](Value tile) { return (portOf(tile) == tile) == (bytes == kAtlasRegisterBytes); });
     };
     if (!stride(at.heldTiles, at.heldBytes) || !stride(at.streamedTiles, at.streamedBytes))
-      return source.emitError("a looped operand mixes packed and plain tiles");
+      return false;
     auto sameTail = [](const Chain *a, const Chain *b) {
       return llvm::equal(a->tail, b->tail, [](Operation *x, Operation *y) {
         auto one = dyn_cast<BiasOp>(x), other = dyn_cast<BiasOp>(y);
@@ -543,11 +542,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     bool packed = at.heldBytes != kAtlasRegisterBytes || at.streamedBytes != kAtlasRegisterBytes;
     uint64_t rowWindow = (packed ? plan.fixed().packWord - plan.fixed().inputWord : plan.fixed().inputWindowWords) *
                          uint64_t(kAtlasRegisterBytes / kAtlasRegisterWords) / kAtlasBF16TileBytes;
-    if (llvm::is_contained(at.address, 0) || at.rowSlot.size() > rowWindow || windowBase % kAtlasBF16TileBytes ||
-        at.outputBase + chains.size() * uint64_t(kAtlasBF16TileBytes) > (uint64_t(1) << 32))
-      return source.emitError("a looped image requires each port as one operand, bias rows inside the input "
-                              "window, and an aligned, backed device window");
-    return success();
+    return !llvm::is_contained(at.address, 0) && at.rowSlot.size() <= rowWindow &&
+           windowBase % kAtlasBF16TileBytes == 0 &&
+           at.outputBase + chains.size() * uint64_t(kAtlasBF16TileBytes) <= (uint64_t(1) << 32);
   }
 
   // One round: each K step loads its streamed tile once and advances the partial of every held line.
@@ -623,10 +620,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   }
 
   LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
-                          const llvm::DenseMap<Value, unsigned> &ends, unsigned rows, unsigned columns) {
-    LoopLayout at;
-    if (failed(layoutLoop(source, chains, rows, columns, at)))
-      return failure();
+                          const llvm::DenseMap<Value, unsigned> &ends, const LoopLayout &at) {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     uint64_t outputBytes = chains.size() * uint64_t(kAtlasBF16TileBytes);
     llvm::json::Array inputs, outputs;
