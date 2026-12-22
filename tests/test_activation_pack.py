@@ -785,3 +785,40 @@ def test_lane_launches_must_equal_the_captured_calls():
     for wrong in ([chain, tile], [tile, tile], [chain, chain, tile, tile], [(chain[0], raw(both - 1)), tile, tile],
                   [chain, tile, (tile[0], raw(both))]):
         assert not lanes_match(wrong, engine, raw, {})
+
+
+@pytest.mark.parametrize("wide,narrow", [(torch.float32, torch.bfloat16), (torch.float64, torch.float32)])
+def test_a_cast_that_can_change_a_word_is_not_folded_with_its_inverse(wide, narrow):
+    """Widening a BF16 NaN and rounding it again, or rounding FP64 and widening it again, can change the word."""
+    from atlas_mlir_native import window_panels
+
+    source = wide if wide == torch.float64 else narrow
+    other = narrow if wide == torch.float64 else wide
+
+    class Casts(torch.nn.Module):
+        def forward(self, x):
+            there = torch.ops.aten._to_copy.default(x, dtype=other)
+            back = torch.ops.aten._to_copy.default(there, dtype=source)
+            return torch.ops.aten.neg.default(there), torch.ops.aten.neg.default(back)
+
+    program = torch.export.export(Casts(), (torch.ones(2, 2, dtype=source),))
+    calls = [n.name for n in program.graph.nodes if n.op == "call_function"]
+    window_panels.panelize(program, {"widen": calls[::2], "round": calls[1::2]})
+    assert [n.name for n in program.graph.nodes if n.op == "call_function"] == calls
+
+
+def test_a_cast_pair_after_a_lane_with_one_nan_word_is_folded():
+    """bias_bf16 and mul_bf16 give every NaN as 0x7fc0, the word of the reference rounding, so no reader needs the pair."""
+    from atlas_mlir_native import window_panels
+
+    class Casts(torch.nn.Module):
+        def forward(self, x):
+            wide = torch.ops.aten._to_copy.default(torch.ops.atlas_contract.mul_bf16.default(x, x), dtype=torch.float32)
+            rounded = torch.ops.aten._to_copy.default(wide, dtype=torch.bfloat16)
+            return torch.ops.aten.neg.default(wide), torch.ops.aten.neg.default(rounded)
+
+    program = torch.export.export(Casts(), (torch.ones(2, 2, dtype=torch.bfloat16),))
+    mul, widen, rounded, first, second = (n.name for n in program.graph.nodes if n.op == "call_function")
+    window_panels.panelize(program, {"first": [mul, widen, first], "second": [rounded, second]})
+    # Only the rounding goes. The widening keeps its own FP32 reader.
+    assert [n.name for n in program.graph.nodes if n.op == "call_function"] == [mul, widen, first, second]

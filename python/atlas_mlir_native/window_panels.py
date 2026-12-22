@@ -29,12 +29,21 @@ _ANY_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract
             torch.ops.atlas_contract.pack_scaled.default, _PEAK)
 
 
+# These give every NaN as 0x7fc0, whatever NaN goes in.
+_ONE_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default)
+
+
 def _casts(node):
     """Whether a call keeps the type of its operand, widens BF16 to FP32, or rounds FP32 to BF16."""
     if node.target not in (torch.ops.aten.to.dtype, torch.ops.aten._to_copy.default):
         return False
     types = {node.meta["val"].dtype, node.args[0].meta["val"].dtype}
     return len(types) == 1 or types == {torch.bfloat16, torch.float32}
+
+
+def _rounds(node):
+    """Whether a call rounds FP32 to BF16, which rewrites a NaN word."""
+    return _casts(node) and node.meta["val"].dtype == torch.bfloat16 != node.args[0].meta["val"].dtype
 
 
 def _moves(node):
@@ -44,9 +53,14 @@ def _moves(node):
 
 def _same_nans(tiles, readers):
     """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel."""
-    return all(reader.target in _ANY_NAN for reader in readers) or not any(
-        _casts(node) and node.meta["val"].dtype == torch.bfloat16 != node.args[0].meta["val"].dtype
-        for node in _layout(tiles))
+    return all(reader.target in _ANY_NAN for reader in readers) or not any(map(_rounds, _layout(tiles)))
+
+
+def _one_nan(value):
+    """Whether lanes that give every NaN as 0x7fc0 made all the words of a value, which no rounding rewrote since."""
+    layout = _layout([value])
+    made = [v for node in layout for v in node.all_input_nodes if v not in layout] if layout else [value]
+    return all(v.target in _ONE_NAN for v in made) and not any(map(_rounds, layout))
 
 
 def _alone(reader, tile, panel):
@@ -409,8 +423,11 @@ def _panelize(graph, signature, origins, cut, shape):
                 graph.erase_node(dead)
 
     for node in list(graph.nodes):
-        # A BF16 value that one site widens to FP32 and the next rounds again needs neither cast.
-        if node.target == aten._to_copy.default and node.args[0].meta["val"].dtype == torch.float32:
+        # A BF16 value that one site widens to FP32 and the next rounds again needs neither cast when its words hold
+        # no NaN but 0x7fc0, the word that the reference rounding writes. A torch cast alone can write 0xffff.
+        if (node.target == aten._to_copy.default and node.meta["val"].dtype == torch.bfloat16
+                and (inner := node.args[0]).target == node.target and inner.meta["val"].dtype == torch.float32
+                and _one_nan(inner.args[0])):
             cancel(node)
     for op in list(graph.nodes):
         if op.target == pack:
