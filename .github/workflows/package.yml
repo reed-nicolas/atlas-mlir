@@ -10,7 +10,7 @@ concurrency:
   group: package-${{ github.ref }}
   cancel-in-progress: true
 env:
-  MERLIN_REVISION: 1f0e21cce02b7cae5c92492b6c474e6bf00957b2
+  MERLIN_REVISION: 0d09109787aa8018e0d38f03e4637deb27cf739b
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -40,7 +40,7 @@ jobs:
           PYCODE
       - uses: actions/checkout@v4
         with:
-          repository: ucb-bar/merlin
+          repository: reed-nicolas/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - uses: actions/setup-python@v5
@@ -98,7 +98,7 @@ jobs:
           "$RUNNER_TEMP/capture-env/bin/python" -c 'from atlas_mlir.torchao import setup; setup()'
       - uses: actions/checkout@v4
         with:
-          repository: ucb-bar/merlin
+          repository: reed-nicolas/merlin
           ref: ${{ env.MERLIN_REVISION }}
           path: out/package-merlin
       - name: Admit an authored FX export outside the checkout
