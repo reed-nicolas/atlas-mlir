@@ -92,7 +92,7 @@ def exponent(b, maximum):
 
 
 def peaks(entry, base, count):
-    """One counted loop over `count` BF16 tiles, each storing its exponent in the matching result cell."""
+    """Store the exponent of each of `count` BF16 tiles in the matching result cell, one tile after another."""
     abi = _abi(entry, base, ["bf16"] * count, ["i32"] * count)
     b = Builder()
     c, add = b.constant, lambda lhs, rhs: b.binary('add', lhs, rhs)
@@ -101,42 +101,37 @@ def peaks(entry, base, count):
     zeros = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), c(127)],
                  [BF16, 'i32'], [FP8])
     state = b.save(state, cell, zeros, FP8)
-    b.emit(f'cf.br ^tile({state}, {c(0)}, {c(base)}, {c(abi["outputs"][0]["address"])} : {STATE}, i32, i32, i32)')
-    b.emit(f'^tile(%ts: {STATE}, %ti: i32, %tip: i32, %top: i32):')
-    more = b.cmp('ult', '%ti', c(count))
-    b.emit(f'cf.cond_br {more}, ^body(%ts : {STATE}), ^finish(%ts : {STATE})')
-    b.emit(f'^body(%bs: {STATE}):')
-    ds, tile = b.op('virtual_dma_load_bf16', ['%bs', '%tip', c(PORT)], [STATE, 'i32', 'i32'], [STATE, BF16])
-    extrema = []
-    for kind in ('max', 'min'):
-        row = b.op('virtual_vpu_reduce', [tile], [BF16], [BF16], f'kind = "row_{kind}"')
-        ds = b.save(ds, scratch, b.op('virtual_vpu_reduce', [row], [BF16], [BF16], f'kind = "col_{kind}"'), BF16)
-        ds, value = b.load(ds, scratch, 'lhu')
-        extrema.append(b.binary('and', value, c(0x7fff)))
-    vmax, vmin = extrema
-    absmax = b.select(vmin, vmax, b.compare('ult', vmax, vmin))
-    exceptional = b.cmp('uge', absmax, c(0x7f80))
-    b.emit(f'cf.cond_br {exceptional}, ^exception({ds} : {STATE}), ^join({ds}, {absmax} : {STATE}, i32)')
-    b.emit(f'^exception(%es: {STATE}):')
-    es = b.save('%es', scratch, tile, BF16)
-    b.emit(f'cf.br ^lane({es}, {c(0)}, {c(0)} : {STATE}, i32, i32)')
-    b.emit(f'^lane(%ls: {STATE}, %li: i32, %lm: i32):')
-    more = b.cmp('ult', '%li', c(1024))
-    b.emit(f'cf.cond_br {more}, ^lane_body(%ls : {STATE}), ^join(%ls, %lm : {STATE}, i32)')
-    b.emit(f'^lane_body(%lbs: {STATE}):')
-    ls, val = b.load('%lbs', scratch, 'lhu', '%li')
-    val = b.binary('and', val, c(0x7fff))
-    update = b.binary('and', b.compare('ult', '%lm', val), b.compare('ult', val, c(0x7f80)))
-    b.emit(f'cf.br ^lane({ls}, {add("%li", c(1))}, {b.select(val, "%lm", update)} : {STATE}, i32, i32)')
-    b.emit(f'^join(%js: {STATE}, %jm: i32):')
-    state = b.op('virtual_slot_store', ['%js', cell, exponent(b, '%jm'), c(0)], [STATE, SLOT, 'i32', 'i32'], [STATE],
-                 'kind = "sw", byte_offset = 0 : i32')
-    state, word = b.op('virtual_restore', [state, cell], [STATE, SLOT], [STATE, FP8])
-    state = b.op('virtual_dma_store_fp8', [state, word, '%top', c(CELL)], [STATE, FP8, 'i32', 'i32'], [STATE])
-    b.emit(f'cf.br ^tile({state}, {add("%ti", c(1))}, {add("%tip", c(PORT))}, {add("%top", c(PORT))} : '
-           f'{STATE}, i32, i32, i32)')
-    b.emit(f'^finish(%final: {STATE}):')
-    return b.module('%final', abi), abi
+    for n, (source, result) in enumerate(zip(abi["inputs"], abi["outputs"], strict=True)):
+        ds, tile = b.op('virtual_dma_load_bf16', [state, c(source["address"]), c(PORT)], [STATE, 'i32', 'i32'],
+                        [STATE, BF16])
+        extrema = []
+        for kind in ('max', 'min'):
+            row = b.op('virtual_vpu_reduce', [tile], [BF16], [BF16], f'kind = "row_{kind}"')
+            ds = b.save(ds, scratch, b.op('virtual_vpu_reduce', [row], [BF16], [BF16], f'kind = "col_{kind}"'), BF16)
+            ds, value = b.load(ds, scratch, 'lhu')
+            extrema.append(b.binary('and', value, c(0x7fff)))
+        vmax, vmin = extrema
+        absmax = b.select(vmin, vmax, b.compare('ult', vmax, vmin))
+        finite = b.cmp('ult', absmax, c(0x7f80))
+        b.emit(f'cf.cond_br {finite}, ^join{n}({ds}, {absmax} : {STATE}, i32), ^exception{n}({ds} : {STATE})')
+        b.emit(f'^exception{n}(%es{n}: {STATE}):')
+        es = b.save(f'%es{n}', scratch, tile, BF16)
+        b.emit(f'cf.br ^lane{n}({es}, {c(0)}, {c(0)} : {STATE}, i32, i32)')
+        b.emit(f'^lane{n}(%ls{n}: {STATE}, %li{n}: i32, %lm{n}: i32):')
+        more = b.cmp('ult', f'%li{n}', c(1024))
+        b.emit(f'cf.cond_br {more}, ^lane_body{n}(%ls{n} : {STATE}), ^join{n}(%ls{n}, %lm{n} : {STATE}, i32)')
+        b.emit(f'^lane_body{n}(%lbs{n}: {STATE}):')
+        ls, val = b.load(f'%lbs{n}', scratch, 'lhu', f'%li{n}')
+        val = b.binary('and', val, c(0x7fff))
+        update = b.binary('and', b.compare('ult', f'%lm{n}', val), b.compare('ult', val, c(0x7f80)))
+        b.emit(f'cf.br ^lane{n}({ls}, {add(f"%li{n}", c(1))}, {b.select(val, f"%lm{n}", update)} : {STATE}, i32, i32)')
+        b.emit(f'^join{n}(%js{n}: {STATE}, %jm{n}: i32):')
+        state = b.op('virtual_slot_store', [f'%js{n}', cell, exponent(b, f'%jm{n}'), c(0)],
+                     [STATE, SLOT, 'i32', 'i32'], [STATE], 'kind = "sw", byte_offset = 0 : i32')
+        state, word = b.op('virtual_restore', [state, cell], [STATE, SLOT], [STATE, FP8])
+        state = b.op('virtual_dma_store_fp8', [state, word, c(result["address"]), c(CELL)],
+                     [STATE, FP8, 'i32', 'i32'], [STATE])
+    return b.module(state, abi), abi
 
 
 def packs(entry, base, inputs, calls):
