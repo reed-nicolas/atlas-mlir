@@ -740,6 +740,12 @@ def compile_lanes(root, design, spec, names, *, fault=None):
             ops = [SpanOp.create(operands=row, result_types=[tile], attributes=attrs)]
             result = ops[0].results[0]
             ports.extend(zip(("head", "tail", "lanes")[:len(block.args) - first], [(32, 32)] * 3))
+        elif name == "residual_add":  # capture runs a sum as the lane of vector_capture
+            from atlas_mlir_native.vector_capture import decompositions
+
+            operands = [block.insert_arg(tile, len(block.args)) for _ in program["inputs"]]
+            lowered = decompositions(design)["atlas_contract.bias_bf16.default"](operands, {"_fx_args": operands}, name)
+            ops, result = lowered.ops, lowered.result
         elif program:
             attrs = {"program": StringAttr(name), "design_sha256": StringAttr(design.sha256)}
             if "epsilon" in program["inputs"]:

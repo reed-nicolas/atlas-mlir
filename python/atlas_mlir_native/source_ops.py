@@ -123,7 +123,6 @@ class RowOp(IRDLOperation):
     """A row program or named unary table from the selected Atlas design."""
     name = "atlas.row"
     input = operand_def(TensorType)
-    rhs = opt_operand_def(TensorType)
     result = result_def(TensorType)
     program = attr_def(StringAttr)
     design_sha256 = attr_def(StringAttr)
@@ -132,16 +131,10 @@ class RowOp(IRDLOperation):
 
     def verify_(self):
         x, out = self.input.type, self.result.type
-        y = self.rhs.type if self.rhs is not None else None
         if (self.epsilon is not None) != (self.program.data in ("rms_norm", "layer_norm")):
             raise VerifyException("incorrect row epsilon binding")
         if x != out or x.element_type not in (bf16, f32):
             raise VerifyException("row program must preserve BF16 or FP32 input type")
-        elif self.program.data == "residual_add":
-            if x != y or x.element_type != bf16 or len(x.get_shape()) < 2:
-                raise VerifyException("residual add requires matching BF16 tiles")
-        elif y is not None:
-            raise VerifyException("unexpected second row operand")
 
 
 @irdl_op_definition
