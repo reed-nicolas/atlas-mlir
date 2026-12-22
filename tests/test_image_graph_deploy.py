@@ -250,6 +250,9 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
         assert record["byte_flip"]["changed_byte_count"] == 1
         for label in ("positive", "negative"):
             assert record[label]["launch_count"] == len(placed["checks"][label]) == 2
+        assert list(placed["checks"]) == ["positive", "strict", "corrupt", "negative", "mismatch"]
+        for label, frames in placed["checks"].items():
+            assert frames == [digest(root / "placed" / label / str(i) / "verification.json") for i in range(2)]
         verify_placed_kit(kit, status)
         second = kit / "application/tiles/1/compile.json"
         second.write_bytes(second.read_bytes() + b" ")
