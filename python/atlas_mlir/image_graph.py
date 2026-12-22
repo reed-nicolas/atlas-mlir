@@ -404,8 +404,13 @@ def plan_images(program, capacity):
     The program stays as it is. A split along K can give an image dispatches that are not adjacent yet, and the images
     then list them in the order in which order_by_plan has to place their calls.
     """
+    return _plan(program, capacity)[1]
+
+
+def _plan(program, capacity):
+    """The launches and bytes of plan_images, and its images."""
     rows = program.dispatches
-    selection, first = {}, 0
+    selection, first, launches, size = {}, 0, 0, 0
     for end, row in enumerate(rows, 1):
         if (end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call
                 and (row.mapping == rows[end].mapping
@@ -420,14 +425,19 @@ def plan_images(program, capacity):
         images = _split(program, images, capacity)
         # Loops are cut in the given order of the calls. They are taken where they need fewer launches than the
         # straight-line images, or as many and fewer bytes.
-        moved = [sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image]))
-                 for plan in (images, loops)]
-        if (_launches(program, loops, capacity), moved[1]) < (_launches(program, images, capacity), moved[0]):
-            images = loops
+        cost, _, images = min((_cost(program, plan, capacity), looped, plan)
+                              for looped, plan in enumerate((images, loops)))
+        launches, size = launches + cost[0], size + cost[1]
         for image in images:
             selection[tuple(image)] = f"atlas_image_{len(selection)}"
         first = end
-    return selection
+    return (launches, size), selection
+
+
+def _cost(program, images, capacity):
+    """The launches of the images of one device run, and then the bytes that they move."""
+    return _launches(program, images, capacity), sum(
+        _bytes(ports) for image in images for ports in program.image_ports([program.dispatches[i] for i in image]))
 
 
 def order_by_plan(module, plan):
@@ -601,12 +611,22 @@ def host_sites(region):
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
-    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_splats)
+    written = Path(source).read_text()
+    text = rewrite(written, order_by_dependency, sink_allocations, localize_splats)
     program = PlacedProgram(text, design)
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
-        plan = plan_images(program, capacity)
+        cost, plan = _plan(program, capacity)
+        # The dependency order joins device steps, but it can also run some chains of a product a step before the
+        # others. Then no loop holds the product, and both steps load its weights. The lowering wrote those chains
+        # together, so its order is planned too, and it is taken for fewer launches, or as many and fewer bytes.
+        given = rewrite(written, sink_allocations, localize_splats)
+        if given != text:
+            other = PlacedProgram(given, design)
+            less, images = _plan(other, capacity)
+            if less < cost:
+                text, program, plan = given, other, images
         if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
             text = rewrite(text, lambda module: order_by_plan(module, plan))
             program = PlacedProgram(text, design)
