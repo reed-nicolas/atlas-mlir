@@ -540,6 +540,38 @@ def test_absent_host_call_must_hand_on_its_input():
     assert region_differences(order, engine.env, regions, [wrong], raw) == ["host"]
 
 
+def test_only_a_constant_or_a_view_may_leave_no_operation():
+    from atlas_mlir.deploy_placed import changed_calls, region_differences
+
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    buffers = [graph.call_function(aten.zeros.default, ([4],), {"dtype": torch.int32}) for _ in range(2)]
+    view = graph.call_function(aten.view.default, (x, [4]))
+    lost = graph.call_function(aten.neg.default, (view,))
+    adds = [graph.call_function(aten.add.Tensor, (value, buffer)) for value, buffer in zip((x, view), buffers)]
+    graph.output((*adds, lost))
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(torch.arange(4, dtype=torch.int32))
+    nodes, regions = list(graph.nodes), {"host": {n.name for n in adds}}
+
+    # Lowering merges the two equal buffers, so that no region names one. A call that computes is not a constant.
+    folded = {n.name for n in (*buffers, view, lost)}
+    assert changed_calls(nodes, engine.env, regions, folded) == [lost.name]
+    # A buffer that a region names has its operation there. It cannot also have left none.
+    named = {"host": regions["host"] | {buffers[0].name}}
+    assert changed_calls(nodes, engine.env, named, folded) == [buffers[0].name, lost.name]
+
+    def raw(value):
+        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    # A wrong value in the merged buffer is refused by the results of the region that reads it.
+    value = engine.env[x]
+    for wrong, differ in ((0, []), (1, ["host"])):
+        hosts = [("host", [raw(value)], [raw(value + wrong)])]
+        assert region_differences(nodes, engine.env, regions, hosts, raw) == differ
+
+
 def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
     from atlas_mlir.deploy_placed import region_differences
 

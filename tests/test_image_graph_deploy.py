@@ -301,6 +301,36 @@ def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+class _Buffers(torch.nn.Module):
+    """Two buffers of one shape, each filled slice by slice."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 40, bias=False)
+
+    def forward(self, x):
+        x = self.linear(x)
+        for _ in range(2):
+            whole = torch.empty_like(x)
+            whole[..., :8] = x[..., 32:]
+            whole[..., 8:] = x[..., :32]
+            x = x + whole
+        return x
+
+
+def test_buffers_of_one_shape_are_one_constant(tmp_path):
+    from atlas_mlir.deploy import deploy
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    source = _export(tmp_path / "source", module=_Buffers, shapes=[(1, 5, 40)])
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 def test_two_query_heads_share_one_key_and_value_head(tmp_path):
     """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale."""
     from atlas_mlir.deploy import deploy
