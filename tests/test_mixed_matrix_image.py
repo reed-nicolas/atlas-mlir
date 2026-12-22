@@ -46,7 +46,7 @@ def capture(tmp_path, design_path, model, inputs, recipes):
     from atlas_mlir_native.vector_capture import decompositions
 
     exported = torch.export.export(model, inputs)
-    result = convert(exported, inputs, decompositions=decompositions())
+    result = convert(exported, inputs, decompositions=decompositions(load(design_path)))
     assert not result.opaque_calls
     expected = model(*inputs)
     expected = expected if isinstance(expected, tuple) else (expected,)
@@ -619,7 +619,7 @@ def test_standalone_witness(tmp_path, mapping):
     from merlin.oot.grading.probe import compile as compile_oot
     from merlin.oot.repository import hooks, manifest
     from xdsl.dialects.arith import ConstantOp
-    from xdsl.dialects.builtin import FloatAttr, bf16
+    from xdsl.dialects.builtin import IntegerAttr, i16
 
     from atlas_mlir.exactness.penguin_model import verify_runner
     from test_hardware_goldens import goldens
@@ -637,8 +637,8 @@ def test_standalone_witness(tmp_path, mapping):
         operation = {"scale": "multiply", "bias": "add", "relu": "clear_negative_bf16"}[mapping]
         module = ir.parse(witness(design, mapping, operation, 32))
         if mapping == "scale":
-            literal, = (op for op in module.walk() if isinstance(op, ConstantOp))
-            literal.properties["value"] = FloatAttr(2.0 ** -3, bf16)
+            literal = next(op for op in module.walk() if isinstance(op, ConstantOp))
+            literal.properties["value"] = IntegerAttr(0x3e00, i16)  # 2^-3
         text = ir.print_generic(module)
         lanes = [0x3f80, 0x7f80, 0x8000, 0, 0x0080, 0xffc1, 0x000c, 0x0014]
         inputs = (torch.tensor(lanes * 128, dtype=torch.uint16).numpy().tobytes(),)
@@ -682,10 +682,10 @@ def test_standalone_witness(tmp_path, mapping):
         assert refused["completed"] and not refused["memory_exact"] and not refused["passed"]
 
 
-# Capture places a phase from an integer column, and the native compiler has no 32 by 1 row result.
+# Capture places a phase from an integer column.
 # A phase is one VMUL_BF16, which the scale and silu lanes sweep, and test_row_capture checks its capture.
 # The row sum and row maximum run below as stages of rms_norm, layer_norm, and softmax.
-UNPLACED = {"phase": "phase needs a timestep column", "row_sum": "atlas_tile.row_sum", "row_max": "atlas_tile.row_max"}
+UNPLACED = {"phase": "phase needs a timestep column"}
 # The two live pack lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py
 # runs their operators on every BF16 word and their images on heads of four tiles.
 SEPARATE = {"peak_exponent", "pack_scaled"}
@@ -710,10 +710,11 @@ def compile_lanes(root, design, spec, names, *, fault=None):
     from merlin.oot.repository import hooks, manifest
     from xdsl.dialects import builtin, func
     from xdsl.dialects.arith import ConstantOp
-    from xdsl.dialects.builtin import FloatAttr, IntegerAttr, StringAttr, bf16, f64, i64
+    from xdsl.dialects.builtin import FloatAttr, IntegerAttr, StringAttr, bf16, f64, i16, i64
 
     from atlas_mlir_native.row_capture import design_rows, expand_rows, register_rows
     from atlas_mlir_native.source_ops import RowOp, SpanOp
+    from atlas_mlir_native.vector_capture import bf16_word
 
     tile = builtin.TensorType(bf16, (32, 32))
     entry = func.FuncOp("forward", ([], []))
@@ -742,9 +743,9 @@ def compile_lanes(root, design, spec, names, *, fault=None):
             body = outlined.dispatches(ir.parse(witness(design, name, operation, mapping["max_rows"])))[0].block
             values = {arg: block.insert_arg(arg.type, len(block.args)) for arg in body.args}
             ops = [op.clone(values) for op in tuple(body.ops)[:-1]]
-            for op in ops:  # only the scale witness holds a scalar immediate
-                if isinstance(op, ConstantOp) and isinstance(op.value, FloatAttr):
-                    op.properties["value"] = FloatAttr(SCALE, bf16)
+            if name == "scale":
+                literal = next(op for op in ops[-1].walk() if isinstance(op, ConstantOp))
+                literal.properties["value"] = IntegerAttr(bf16_word(SCALE), i16)
             result = values[body.last_op.operands[0]]
         block.add_ops(ops)
         results.append(result)
