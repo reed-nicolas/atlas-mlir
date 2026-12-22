@@ -13,6 +13,7 @@ native loader builds the verification library.
 """
 
 from collections import Counter, defaultdict
+from functools import cache
 from itertools import accumulate, chain, count, islice, zip_longest
 import json
 import math
@@ -447,8 +448,9 @@ def plan_images(program, capacity):
     def images(start, cuts):
         return [range(start + a, start + b) for a, b in zip(cuts, cuts[1:])]
 
+    @cache
     def straight(start, end):
-        return _split(program, images(start, _cuts(program, rows[start:end], capacity)), capacity)
+        return _split(program, images(start, _cuts(program, rows[start:end], capacity)), capacity) if start < end else []
 
     def cost(plan):
         return (_launches(program, plan, capacity),
@@ -459,16 +461,25 @@ def plan_images(program, capacity):
                 and (row.mapping == rows[end].mapping
                      or not (_separate(row, capacity) or _separate(rows[end], capacity)))):
             continue
-        # Each product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
-        # bytes. Loops are cut in the given order of the calls. The products do not show which launches they share, so
-        # the straight-line images of the whole run are compared too.
-        plan = []
+        # A product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
+        # bytes. Loops are cut in the given order of the calls. What stands between them shares tiles, so it is cut as one
+        # stretch. A product does not show which launches it shares, so the run is also compared as straight-line images
+        # and with every loop.
+        plan, every, start, after = [], [], first, first
         for a, b, chains in _products(rows[first:end]):
             a, b = first + a, first + b
-            cuts = chains and _loop_cuts(program, rows[a:b], chains, capacity)
-            plan += min([straight(a, b), *([images(a, cuts)] if cuts else [])], key=cost)
-        plan = min(straight(first, end), plan, key=cost)
-        for image in plan:
+            if chains and (cuts := _loop_cuts(program, rows[a:b], chains, capacity)):
+                loops = images(a, cuts)
+                every += straight(after, a) + loops
+                after = b
+                if cost(loops) < cost(straight(a, b)):
+                    plan += straight(start, a) + loops
+                    start = b
+        plans = [straight(first, end)]
+        if every:
+            plans += [plan + straight(start, end), every + straight(after, end)]
+        best = min(plans, key=cost)
+        for image in best:
             selection[tuple(image)] = f"atlas_image_{len(selection)}"
         first = end
     return selection
