@@ -1,7 +1,7 @@
 """Check that a shared allocation stays inside each consumer's host region."""
 from merlin.compiler.frontend import ir
 
-from atlas_mlir.image_graph import localize_splats, sink_allocations
+from atlas_mlir.image_graph import host_sites, localize_splats, sink_allocations
 
 TEXT = '''"builtin.module"() ({
   "func.func"() <{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
@@ -76,3 +76,21 @@ def test_each_separated_host_consumer_gets_its_own_fill():
     assert _entry(localize_splats(sink_allocations(text))) == [
         ("arith.constant", None), ("tensor.splat", None), ("func.call", "host"), ("func.call", "device"),
         ("arith.constant", None), ("tensor.splat", None), ("func.call", "host"), ("func.return", None)]
+
+
+def test_a_shared_constant_names_no_site_of_another_region():
+    region = '''"builtin.module"() ({
+  "func.func"() <{sym_name = "forward", function_type = (tensor<1xf32>) -> (tensor<2xf32>, tensor<2xf32>)}> ({
+  ^bb0(%0: tensor<1xf32>):
+    %c = "arith.constant"() <{value = 0.0 : f32}> {prov.original_sites = ["pad", "pad_1"]} : () -> f32
+    %1 = "tensor.splat"(%c) {prov.original_sites = ["pad", "pad_1"]} : (f32) -> tensor<2xf32>
+    %2 = "tensor.insert_slice"(%0, %1) <{static_offsets = array<i64: 0>, static_sizes = array<i64: 1>, static_strides = array<i64: 1>, operandSegmentSizes = array<i32: 1, 1, 0, 0, 0>}> {prov.original_sites = ["pad"]} : (tensor<1xf32>, tensor<2xf32>) -> tensor<2xf32>
+    %3 = "tensor.empty"() {prov.original_sites = ["mul"]} : () -> tensor<2xf32>
+    %d = "arith.constant"() <{value = 1.0 : f32}> {prov.original_sites = ["full"]} : () -> f32
+    %4 = "tensor.splat"(%d) {prov.original_sites = ["full"]} : (f32) -> tensor<2xf32>
+    "func.return"(%2, %4) : (tensor<2xf32>, tensor<2xf32>) -> ()
+  }) : () -> ()
+}) : () -> ()
+'''
+    # The pad names itself, a constant of one site is that site's work, and pad_1 belongs elsewhere.
+    assert host_sites(region) == ["full", "pad"]
