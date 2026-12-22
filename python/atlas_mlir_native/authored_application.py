@@ -695,7 +695,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         parameter(name, v)
     public = boundary(live, case.inputs, join=False)
     capacity = 0 if onchip else SOC.memory_region("atlas_imem").capacity_bytes
-    for index, group in enumerate(launch_groups(list(block.ops)[:-1], images, capacity)):
+    for index, group in enumerate(launch_groups(list(block.ops)[:-1], images, capacity, design)):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"

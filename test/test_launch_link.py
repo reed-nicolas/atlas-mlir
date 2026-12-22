@@ -88,7 +88,7 @@ def linked(design):
 
 def test_adjacent_images_share_one_launch_and_a_stored_tensor(design, linked):
     calls, images, _ = linked
-    groups = launch_groups(calls, images, 1 << 17)
+    groups = launch_groups(calls, images, 1 << 17, design)
     assert groups == [calls[:2], calls[2:3], calls[3:]]
     launch = link_launch(groups[0], images, design)
     slot = [BASE + SLOT_BYTES * i for i in range(3)]
@@ -113,9 +113,9 @@ def test_a_launch_of_one_image_keeps_its_words(design, linked):
 def test_instruction_memory_ends_a_launch(design, linked):
     calls, images, _ = linked
     size = len(images["a"][0].code) + len(images["b"][0].code)
-    assert launch_groups(calls, images, size)[0] == calls[:2]
-    assert launch_groups(calls, images, size - 4)[:2] == [calls[:1], calls[1:2]]
-    assert launch_groups(calls, images, 0) == [[call] for call in calls]
+    assert launch_groups(calls, images, size, design)[0] == calls[:2]
+    assert launch_groups(calls, images, size - 4, design)[:2] == [calls[:1], calls[1:2]]
+    assert launch_groups(calls, images, 0, design) == [[call] for call in calls]
 
 
 def test_a_transfer_in_flight_at_a_seam_is_refused(design, linked):
@@ -189,7 +189,7 @@ def test_a_word_that_did_not_move_is_found_in_the_joined_program(design, linked,
 def test_a_layout_change_between_images_ends_the_launch(design, linked):
     calls, images, _ = linked
     images["b"][0].abi["inputs"][1]["layout"] = "row_major"
-    assert launch_groups(calls, images, 1 << 17) == [[call] for call in calls]
+    assert launch_groups(calls, images, 1 << 17, design) == [[call] for call in calls]
 
 
 def test_an_image_that_reads_one_tensor_twice_gets_both_ports(design):
@@ -250,7 +250,7 @@ def test_an_image_that_reads_one_tensor_in_two_layouts_runs_alone(design):
     calls = list(ir.entry_function(module).body.block.ops)[:-1]
     images = {"a": (program(design, 1), None), "b": (program(design, 2), None)}
     images["b"][0].abi["inputs"][1]["layout"] = "row_major"
-    assert launch_groups([calls[1], calls[3]], images, 1 << 17) == [[calls[1]], [calls[3]]]
+    assert launch_groups([calls[1], calls[3]], images, 1 << 17, design) == [[calls[1]], [calls[3]]]
 
 
 def test_a_transfer_longer_than_its_port_is_refused():
@@ -259,3 +259,44 @@ def test_a_transfer_longer_than_its_port_is_refused():
     assert moved_transfers([row], moves) == [("load", BASE + SLOT_BYTES + 1024, 64, 1024)]
     with pytest.raises(ValueError, match="a DMA of 2048 bytes at 0x90000400 leaves its port"):
         moved_transfers([dict(row, bytes=2048)], moves)
+
+
+def jump(words, rd=0):
+    offset = words & 0xFFFFF
+    return "JAL", dict(rd=rd, immediate_10_1=offset & 0x3FF, immediate_11=offset >> 10 & 1,
+                       immediate_19_12=offset >> 11 & 0xFF, immediate_20=offset >> 19)
+
+
+STEP = "ADDI", dict(rd=7, rs1=7, immediate=1024)
+
+
+@pytest.mark.parametrize("late", [
+    [STEP, branch(-3), NOP],  # A loop that steps the address of its store.
+    [STEP, jump(-3), NOP],
+    [jump(2, rd=5), NOP],
+    [("ECALL", {}), NOP],
+])
+def test_an_image_whose_addresses_cannot_be_followed_runs_alone(design, linked, late):
+    calls, images, _ = linked
+    images["b"] = program(design, 2, late=late), None
+    calls = [calls[0], calls[1], calls[3], calls[3]]
+    groups = launch_groups(calls, images, 1 << 17, design)
+    assert groups == [[calls[0]], [calls[1]], calls[2:]]
+    alone = link_launch(groups[1], images, design)
+    assert alone.code == images["b"][0].code and [port["address"] for _, port in alone.inputs] == [BASE, BASE + 2048]
+    with pytest.raises(ValueError, match="image b, word"):
+        link_launch(calls[:2], images, design)
+
+
+def test_a_jump_forward_joins(design, linked):
+    calls, images, _ = linked
+    images["a"] = program(design, 1, late=[jump(2), NOP]), None
+    assert launch_groups(calls, images, 1 << 17, design)[0] == calls[:2]
+    assert transfers(design, link_launch(calls[:2], images, design).code)[1] == ("DMA_STORE_ANY", BASE + SLOT_BYTES)
+
+
+def test_a_jump_over_an_address_is_refused(design, linked):
+    calls, images, _ = linked
+    images["a"] = program(design, 1, early=[jump(3), NOP, ("LUI", dict(rd=7, upper_immediate=0x90001))]), None
+    with pytest.raises(ValueError, match="address is not a constant"):
+        link_launch(calls[:2], images, design)
