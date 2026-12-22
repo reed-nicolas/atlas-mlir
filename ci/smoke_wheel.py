@@ -19,7 +19,18 @@ def main():
     assert 'site-packages' in str(toolchain.data_root())
     with tempfile.TemporaryDirectory() as tmp:
         check_compilation(Path(tmp))
+        check_pipeline()
         check_quantized(Path(tmp))
+
+
+def check_pipeline():
+    from merlin.oot.repository import hooks, manifest
+    from runpy import run_path
+
+    root = toolchain.data_root()
+    policy = hooks.load(root, manifest.load(root))
+    assert not policy.problems, policy.problems
+    run_path(str(root / "tools/atlas_issue_rules_table.py"))["read_table"]()
 
 
 def check_compilation(root):
