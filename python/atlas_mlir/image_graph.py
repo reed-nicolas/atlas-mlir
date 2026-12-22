@@ -27,7 +27,6 @@ import numpy as np
 from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
-from merlin.compiler.interface.elementwise import Binary
 from merlin.compiler.normalize.canonical import PURE_DIALECTS
 from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
@@ -166,15 +165,12 @@ def _chains(rows):
             chain = {"first": index, "row": (), "column": (), "tail": (), "biases": ()}
             chains.append(chain)
         else:
-            lane = row.elementwise() if row.is_elementwise and row.mapping in ("scale", "bias", "relu") else None
-            # A scale by an immediate and a bias row or tile are the binary lanes that the loop takes.
-            literal = isinstance(lane, Binary) and lane.immediate_bits is not None and len(operands) == 1
-            binary = isinstance(lane, Binary) and not (literal and lane.operation == "multiply") and not (
-                row.mapping == "bias" and lane.immediate_bits is None and len(operands) == 2)
+            takes = row.mapping == "relu" or row.mapping == "bias" and len(operands) == 2 or (
+                row.mapping == "scale" and len(operands) == 1 and row.elementwise().immediate_bits is not None)
             # A bias adds to its chain as either operand of the sum.
             second = row.mapping == "bias" and len(operands) == 2 and operands[0] not in ends
             value = operands[2 if row.mapping == "mxu1_matmul" else second]
-            follows = (row.mapping == "mxu1_matmul" or lane is not None and not binary) and value.has_one_use()
+            follows = (row.mapping == "mxu1_matmul" or takes) and value.has_one_use()
             chain = ends.pop(value, None) if follows else None
             if chain is None or chain is not chains[-1]:
                 break
