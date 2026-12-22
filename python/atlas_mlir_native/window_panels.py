@@ -16,6 +16,7 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
            torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default,
            torch.ops.aten.unsqueeze.default, torch.ops.aten.select.int)
 _TURN = torch.ops.atlas_contract.transpose_fp8.default
+_PEAK = torch.ops.atlas_contract.peak_exponent.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
 # Beside the lanes, the calls that work on each row of a tile alone, and that Atlas defines for every word. A live
 # exponent reads the whole tile, and a transpose turns rows into columns, so neither is here.
@@ -25,7 +26,7 @@ _PRODUCT = "merlin_contract.tile.default"
 # Every NaN word gives these readers one result.
 _ANY_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
             torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.pack_fp8.default,
-            torch.ops.atlas_contract.pack_scaled.default, torch.ops.atlas_contract.peak_exponent.default)
+            torch.ops.atlas_contract.pack_scaled.default, _PEAK)
 
 
 def _casts(node):
@@ -482,16 +483,25 @@ def _panelize(graph, signature, origins, cut, shape):
                 joined[id(site)] = ([panel.name for panel in panels], number(node))
             site.remove(node.name)
             graph.erase_node(node)
-    layouts, (_, number) = {}, _numbers(values)
-
+    layouts, repeated, chains, signs, whole, (_, number) = {}, {}, {}, {}, {}, _numbers(values)
+    for node in graph.nodes:
+        if node.target == _PEAK:  # The calls of one chain share one list.
+            chains[node] = chains[node.args[1]] if len(node.args) > 1 else []
+            chains[node].append(node.args[0])
+    for chain in {id(chain): chain for chain in chains.values()}.values():
+        content = b"".join(number(tile).contiguous().numpy().tobytes() for tile in chain)
+        sign = signs.setdefault(content, len(signs))
+        whole.update((node, sign) for tile in chain for node in (tile, *tile.all_input_nodes))
     for node in list(graph.nodes):
         if (node.target == aten.slice.Tensor and len(node.args) == 4 and node.args[1] == 0
-                and 0 < node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[0]):
-            # One row repeated over all rows gives each row of panels the same tiles.
+                and 0 <= node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[0]):
+            # Rows of tiles that hold the same lanes of one source and the same padding are taken once, for example one
+            # row for all rows, or a key that heads share. Lowering merges equal exponent calls, and an image runs a
+            # chain straight, so rows that an exponent reads are taken once only when their whole chains are equal.
             source, _, first, stop = node.args
-            value = number(source)
-            if torch.equal(value[first:stop], value[:stop - first]):
-                node.args = (source, 0, 0, stop - first)
+            rows = number(source)[first:stop].numpy().tobytes()
+            same = repeated.setdefault((source, rows, whole.get(node)), first)
+            node.args = (source, 0, same, same + stop - first)
         # Lowering shares equal layout calls, for example when two lanes split one operand.
         if node.target in (aten.reshape.default, aten.expand.default, aten.pad.default, aten.slice.Tensor):
             shared = layouts.setdefault((node.target, str(node.args), str(node.kwargs)), node)
