@@ -251,7 +251,13 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
         for label in ("positive", "negative"):
             assert record[label]["launch_count"] == len(placed["checks"][label]) == 2
         verify_placed_kit(kit, status)
-        second = kit / "application/tiles/1/compile.json"
+        program = kit / "application/tiles/1/program.bin"
+        words = program.read_bytes()
+        program.write_bytes(words[:-4])
+        with pytest.raises(Refusal, match="launch differs from its images"):
+            verify_placed_kit(kit, status)
+        program.write_bytes(words)
+        second = kit / "application/tiles/1/0/compile.json"
         second.write_bytes(second.read_bytes() + b" ")
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)

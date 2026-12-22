@@ -288,8 +288,8 @@ class PlacedStages:
         if tuple(self.arguments[i] for i in self.live) != live:
             raise Refusal('placed live input differs from the selected fixture')
         settings = board_settings('onchip' if self.jtag else 'ddr')
-        publish_placed(compiled / 'application', linked, self.images, regions, rows, values, case,
-                       self.identity, clock=settings['clock_hz'], onchip=self.jtag)
+        self.launches = publish_placed(compiled / 'application', linked, self.images, regions, rows, values, case,
+                                       self.identity, design=self.design, clock=settings['clock_hz'], onchip=self.jtag)
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
             compiled / 'application/manifest.json', self.runner)})
@@ -410,8 +410,8 @@ class PlacedStages:
 
         gate.verify()
         record = _read(gate.receipt)
-        images = [image for image, _ in self.images.values()]
-        programs = [image.record['device_image']['sha256'] for image in images]
+        images = [self.images[symbol][0] for launch in self.launches for symbol in launch.symbols]
+        programs = [sha256(launch.code).hexdigest() for launch in self.launches]
         if [item['sha256'] for item in record['instruction_images']] != programs:
             raise Refusal('application did not execute the placed images')
         loads = sum(a != b for a, b in zip([None, *programs], programs))
@@ -424,10 +424,11 @@ class PlacedStages:
         selections = _read(context['out'] / 'target-rules.json')['units']
         units = select_units(hw, graph, self.source.metadata['fx_policy'], selections)
         runner_sha = verify_runner(self.runner)
-        grade = runpy.run_path(str(data_root() / 'tools/check_penguin_image.py'))['check']
+        grader = runpy.run_path(str(data_root() / 'tools/check_penguin_image.py'))
+        grade = grader['check']
         root = context['out'] / 'placed'
         root.mkdir()
-        checks = {}
+        checks, strict = {}, {}
 
         def check(label, i, call, expected, *, mismatch=None):
             image, kind, args, _, _ = call
@@ -443,6 +444,37 @@ class PlacedStages:
             hashes[str(path)] = digest(path)
             checks.setdefault(label, []).append(hashes[str(path)])
             return summary
+
+        def joined(label, launch, calls):
+            """Run one launch without interlocks and compare every tensor and transfer with its images run alone."""
+            from atlas_mlir_native.authored_application import MAX_POLLS
+            from atlas_mlir_native.launch_link import moved_transfers, port_moves
+            from .exactness.penguin_model import IMAGE_MAX_CYCLES, run_at
+
+            initial, expected, moved = {}, {}, []
+            for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
+                preloads, stores, _ = grader['_frame'](image.abi, args, results)
+                moves = port_moves(image.abi, abi)
+                place = {old: new for old, _, new in moves}
+                for address, data in preloads:
+                    if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
+                        raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
+                for address, data in stores:
+                    expected[place[address]] = data
+                    initial[place[address]] = bytes(byte ^ 255 for byte in data)
+                moved += moved_transfers(run['dma'], moves)
+            base = min(initial)
+            before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
+            after = bytearray(before)
+            for memory, tensors in ((before, initial), (after, initial | expected)):
+                for at, data in tensors.items():
+                    memory[at - base:at - base + len(data)] = data
+            run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner, scratch=root)
+            if (not run.halted or run.halt != 'ecall' or run.cycles >= MAX_POLLS or actual != after
+                    or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
+                raise Refusal(f'placed {label} launch differs from its images run alone')
+            return (run.cycles, sha256(actual).hexdigest(),
+                    [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
 
         def raw(t):
             return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
@@ -509,13 +541,13 @@ class PlacedStages:
             if (_join(actual, fixture.outputs, self.outputs) != expected
                     or [sha256(x).hexdigest() for x in expected] != [o['sha256'] for o in case['outputs']]
                     or [r['image_sha256'] for r in runtime['launches']] != programs
-                    or case['launch_count'] != len(images) or case['host_counters']['image_loads'] != loads):
+                    or case['launch_count'] != len(programs) or case['host_counters']['image_loads'] != loads):
                 raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
-            timings = []
+            timings, sequence = [], sha256()
             for i, (image, call) in enumerate(zip(images, trace, strict=True)):
                 bound, _, _, results, run = call
-                if (bound.compile_sha256 != image.compile_sha256 or run['image_sha256'] != programs[i]
-                        or run['executable_sha256'] != runner_sha or run['cycles'] != runtime['launches'][i]['cycles']):
+                if (bound.compile_sha256 != image.compile_sha256 or run['executable_sha256'] != runner_sha
+                        or run['image_sha256'] != image.record['device_image']['sha256']):
                     raise Refusal(f'placed {label} launch differs from the deployed image')
                 expected_dma = Counter()
                 for op, role in [('load', 'inputs'), ('store', 'outputs')]:
@@ -534,15 +566,26 @@ class PlacedStages:
                     check('corrupt', i, call, wrong, mismatch=frame)
                 elif results != original[i]:
                     check('mismatch', i, call, original[i], mismatch=frame)
-            runs[label] = dict(result=case['result'], cycles=sum(t['cycles'] for t in timings),
-                               launches=case['launch_count'], image_loads=case['host_counters']['image_loads'],
-                               dma=[event for t in timings for event in t['dma']])
+            calls, events = iter(trace), []
+            for i, launch in enumerate(self.launches):
+                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols])
+                if cycles != runtime['launches'][i]['cycles']:
+                    raise Refusal(f'placed {label} launch took other cycles than in the application')
+                strict.setdefault(i, []).append(memory)
+                events += transfers
+            for event in events:
+                sequence.update(json.dumps((event['op'], event['addr'], event['bytes']), separators=(',', ':')).encode() + b'\n')
+            if case['dma']['ordered_events_sha256'] != sequence.hexdigest():
+                raise Refusal(f'placed {label} launches moved other data than their images')
+            runs[label] = dict(result=case['result'], cycles=case['total_cycles'], launches=case['launch_count'],
+                               image_loads=case['host_counters']['image_loads'], dma=events)
             path = root / f'{label}.json'
             _write(path, timings)
             hashes[str(path)] = digest(path)
         gate.verify()
         placed = dict(fixture=self.fixture, compile_sha256=self.identity, groups=self.groups,
-                      sites_on_atlas=self.sites, host_ops=self.host_ops, launch_ceiling=len(images), runs=runs,
+                      sites_on_atlas=self.sites, host_ops=self.host_ops, launch_ceiling=len(programs), runs=runs,
+                      launches=[dict(launch.record, strict_memory_sha256=strict[i]) for i, launch in enumerate(self.launches)],
                       units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
                       runner_sha256=runner_sha, checks=checks)
         if scaled:

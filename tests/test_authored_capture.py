@@ -389,7 +389,7 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         gate = _compile(sliced, source.with_name("context.json"), tmp_path / str(fixture))
         status = json.loads((root / "deploy-status.json").read_text())
         check = root / "kit/qualification/check.json"
-        tile = root / "kit/application/tiles/0"
+        tile = root / "kit/application/tiles/0/0"
         record = json.loads(check.read_text())
         evidence = record["placed"]
         assert status["provider"] == "placed"
