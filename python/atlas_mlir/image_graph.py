@@ -96,7 +96,7 @@ def _cuts(program, rows, capacity):
                                 "so placement must split it")
         cuts.append(complete if complete > first else end)
 
-    # Equal slices can also reuse the same binary. Keep the greedy launch count.
+    # Equal slices can also reuse the same binary. Keep the greedy image count.
     width, tail = divmod(len(rows), len(cuts) - 1)
     if not tail and len(cuts) > 2:
         equal = range(0, len(rows) + 1, width)
