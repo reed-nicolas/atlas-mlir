@@ -13,7 +13,7 @@ native loader builds the verification library.
 """
 
 from collections import Counter, defaultdict
-from itertools import accumulate, chain, zip_longest
+from itertools import accumulate, chain, count, islice, zip_longest
 import json
 import math
 from pathlib import Path
@@ -245,10 +245,10 @@ def _split(program, images, capacity):
 
 
 def plan_images(program, capacity):
-    """Pack adjacent dispatches up to each host or unit boundary, and put their calls in the order of the images.
+    """Pack adjacent dispatches up to each host or unit boundary.
 
-    This moves calls inside the given program, so the selection holds only for that program or its printed text. The
-    dispatches of the program follow the new order, and its schedule, which nothing here reads, keeps the old one.
+    The program stays as it is. A split along K can give an image dispatches that are not adjacent yet, and the images
+    then list them in the order in which order_by_plan has to place their calls.
     """
     rows = program.dispatches
     selection, first = {}, 0
@@ -259,15 +259,22 @@ def plan_images(program, capacity):
             continue
         cuts = _cuts(program, rows[first:end], capacity)
         images = [range(first + a, first + b) for a, b in zip(cuts, cuts[1:])]
-        after = row.call.next_op
         for image in _split(program, images, capacity):
-            for i in image:
-                rows[i].call.detach()
-                after.parent.insert_op_before(rows[i].call, after)
-            selection[tuple(range(first, first + len(image)))] = f"atlas_image_{len(selection)}"
-            first += len(image)
-    program.dispatches = tuple(dispatches(program.module))
+            selection[tuple(image)] = f"atlas_image_{len(selection)}"
+        first = end
     return selection
+
+
+def order_by_plan(module, plan):
+    """Put the placed calls in the order of a plan. Each run of adjacent calls keeps its place between host operations."""
+    calls = [row.call for row in dispatches(module)]
+    order = [calls[i] for i in chain.from_iterable(plan)]
+    after = [call.next_op for call in calls]
+    for n in reversed(range(len(calls))):
+        before = order[n + 1] if after[n] in calls[n + 1:n + 2] else after[n]
+        order[n].detach()
+        before.parent.insert_op_before(order[n], before)
+    return order != calls
 
 
 def _recut(program, selection, refused, capacity):
@@ -429,10 +436,12 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
-        rows = program.dispatches
-        selection = plan_images(program, capacity)
-        if program.dispatches != rows:
-            text = ir.print_generic(program.module)
+        plan = plan_images(program, capacity)
+        if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
+            text = rewrite(text, lambda module: order_by_plan(module, plan))
+            program = PlacedProgram(text, design)
+        place = count()
+        selection = {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
