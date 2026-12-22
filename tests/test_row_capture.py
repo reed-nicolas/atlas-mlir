@@ -288,31 +288,35 @@ def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):
     import exporter.atlas_fx_ops  # noqa: F401
 
     class Scales(torch.nn.Module):
-        def forward(self, x, y, z):
-            return -(x * y) * x, y[0, 0] * x, x * 1.702, x + 3, z * y
+        def forward(self, x, y, z, scale):
+            return -(x * y) * x, y[0, 0] * x, x * 1.702, x + 3, z * y, y + z, (z > 0) * y, scale * x
 
     generator = torch.Generator().manual_seed(7)
     z, y = (torch.randn(n, 35, 33, generator=generator) for n in (2, 1))
-    inputs = z.bfloat16(), y.bfloat16(), z
+    inputs = z.bfloat16(), y.bfloat16(), z, torch.tensor(1.702)
     inputs[0][0, 0, 0] = -0.
     source = torch.export.export(Scales(), inputs)
     rules = [AuthoredRule(target, body, export_capture._check_lanes, "atlas.lanes") for target, body in (
         (torch.ops.aten.mul.Tensor, export_capture._product), (torch.ops.aten.neg.default, export_capture._product),
         (torch.ops.aten.add.Tensor, export_capture._sum))]
     model, reports = rewrite(source, export_capture._ExportQuantizer(None, None, extra_rules=rules))
-    assert [r["site"] for r in reports] == ["mul", "neg", "mul_1", "mul_2", "mul_3", "add"]
+    assert [r["site"] for r in reports] == ["mul", "neg", "mul_1", "mul_2", "mul_3", "add", "mul_4", "add_1", "mul_6"]
     path = tmp_path / "products.pt2"
     torch.export.save(torch.export.export(model, inputs), path)
     deployed = torch.export.load(path)
-    # A constant is rounded to BF16 first, and the sum truncates.
+    # A constant or an FP32 operand is rounded to BF16 first, and the sum truncates.
     expected = list(Scales()(*inputs))
     expected[2] = inputs[0] * torch.tensor(1.702).bfloat16()
     expected[3] = vector_capture.bias_bf16(inputs[0], torch.tensor(3.).bfloat16())
+    rounded = z.bfloat16()
+    expected[4] = (rounded * inputs[1]).float()
+    expected[5] = vector_capture.bias_bf16(rounded, inputs[1].expand_as(z)).float()
+    expected[7] = inputs[3].bfloat16() * inputs[0]  # a 0-d FP32 operand leaves a BF16 result
     for actual, expected in zip(deployed.module()(*inputs), expected, strict=True):
         assert export_capture._bytes(actual) == export_capture._bytes(expected)
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
     reasons = {h["site"]: h["reason"] for h in export_capture._host_operations(source, reports) if "reason" in h}
-    assert list(reasons) == ["mul_4"] and "requires nonempty CPU BF16" in reasons["mul_4"]
+    assert list(reasons) == ["mul_5"] and "requires nonempty CPU BF16 or FP32" in reasons["mul_5"]
     origins = export_capture.lineage(source, deployed, reports, {}, design)
     export_capture.convert_checked(deployed, inputs, {r["site"]: origins[r["site"]] for r in reports}, design,
                                    vector_capture.decompositions())

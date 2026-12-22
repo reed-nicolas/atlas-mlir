@@ -30,6 +30,8 @@ ENTRY = {True: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
                 'and its difference is measured'}
 NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
 RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
+WIDE = ('FP32 operands of a sum or product rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
+        'and its difference is measured, here and in outputs_against_export')
 EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
 
@@ -143,27 +145,30 @@ def named_adds(graph):
 
 
 def _lane(node):
-    """Return a BF16 sum's or product's Penguin operation and whether it can depart from FX, or None.
+    """Return a sum's or product's Penguin operation and the basis for its difference from FX, or None.
 
-    VADD_BF16 truncates each sum, and a constant is rounded to BF16 first. A negation multiplies by -1.
+    VADD_BF16 truncates each sum, and a constant or an FP32 operand is rounded to BF16 first. A negation
+    multiplies by -1.
     """
     aten = torch.ops.aten
     if (node.target not in (aten.add.Tensor, aten.mul.Tensor, aten.neg.default) or node.kwargs
             or node.meta['val'].ndim < 2):
         return None
     tensors = [arg for arg in node.args if isinstance(arg, torch.fx.Node)]
-    if any(arg.meta['val'].dtype != torch.bfloat16 for arg in tensors):
+    if any(arg.meta['val'].dtype not in (torch.bfloat16, torch.float32) for arg in tensors):
         return None
     add = node.target == aten.add.Tensor
-    return 'add' if add else 'mul', add or len(tensors) < len(node.args)
+    wide = any(arg.meta['val'].dtype == torch.float32 for arg in tensors)
+    return 'add' if add else 'mul', WIDE if wide else RULED if add or len(tensors) < len(node.args) else EQUAL
 
 
 def difference(value, exported):
     """Measure BF16 words against FX. Steps and the relative RMS error cover words finite on both sides.
 
     A word that crosses zero counts every step between, so read the steps beside the relative error.
-    An FP32 value is rounded to BF16 first.
+    An FP32 value is rounded to BF16 first. A word that is finite on one side only, before that rounding, is changed.
     """
+    lost = value.isfinite() != exported.isfinite()
     value, exported = (v.to(torch.bfloat16) for v in (value, exported))
     words = [v.contiguous().view(torch.int16).int() for v in (value, exported)]
     finite = value.isfinite() & exported.isfinite()
@@ -171,9 +176,9 @@ def difference(value, exported):
     steps = (new - old).abs()
     new, old = (v[finite].double() for v in (value, exported))
     size = float(old.square().sum())
-    return {'words': value.numel(), 'words_changed': int((words[0] != words[1]).sum()),
+    return {'words': value.numel(), 'words_changed': int((lost | (words[0] != words[1])).sum()),
             'largest_bf16_steps': int(steps.max()) if len(steps) else 0,
-            'finiteness_changed': int((value.isfinite() != exported.isfinite()).sum()),
+            'finiteness_changed': int(lost.sum()),
             'mean_bf16_steps': float(steps.double().mean()) if len(steps) else 0.,
             'relative_rms_error': (float((new - old).square().sum()) / size) ** .5 if size else None}
 
@@ -311,6 +316,7 @@ def replay(hw, graph, units=None, *, depart=True):
             self.rows = {}
             self.chains = _rms_chains(self.module.graph)
             self.entries = {entry: exit for exit, (entry, _, _) in self.chains.items()}
+            self.inside = {name for _, _, calls in self.chains.values() for name in calls}
             self.held = {}
 
         def run_node(self, n):
@@ -319,21 +325,25 @@ def replay(hw, graph, units=None, *, depart=True):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             aten = torch.ops.aten
-            lane = _lane(n) if depart else None
+            # A chain runs as one rms_norm, so its own sums and products stay as exported.
+            lane = _lane(n) if depart and n.name not in self.inside else None
             if lane or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
                 row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN, "approved_departure": True,
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if lane:
-                    program, departs = lane
+                    program, basis = lane
                     row.update(program=program, approved_departure=n.name in named,
-                               departure=NAMED if n.name in named else RULED if departs else EQUAL)
+                               departure=NAMED if n.name in named else basis)
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 args, kwargs = self.fetch_args_kwargs_from_env(n)
-                dtype = args[0].dtype
-                if dtype == torch.float32 and n.target in (
+                dtype = n.meta["val"].dtype if lane else args[0].dtype
+                if lane and basis == WIDE:
+                    args = [v.to(torch.bfloat16) if isinstance(v, torch.Tensor) else v for v in args]
+                    row["input_cast"] = "bfloat16"
+                elif dtype == torch.float32 and n.target in (
                         aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.rms_norm.default):
                     # A row program takes the FP32 input rounded to BF16.
                     args = args[0].to(torch.bfloat16), *args[1:]

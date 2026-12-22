@@ -62,6 +62,25 @@ def panelize(program, origins):
             return [value]
         return []
 
+    def cancel(node):
+        """Read past a call and the next one that undoes it, while each site keeps a call."""
+        inner = node.args[0]
+        if inner.target != node.target or min(len(owners[n.name]) for n in (inner, node)) == 1:
+            return
+        source = inner.args[0]
+        if any(getattr(node.meta["val"], key) != getattr(source.meta["val"], key) for key in ("shape", "dtype")):
+            return
+        node.replace_all_uses_with(source)
+        program.graph_signature.replace_all_uses(node.name, source.name)
+        for dead in (node, inner):
+            if not dead.users:
+                owners[dead.name].remove(dead.name)
+                graph.erase_node(dead)
+
+    for node in list(graph.nodes):
+        # A BF16 value that one site widens to FP32 and the next rounds again needs neither cast.
+        if node.target == aten._to_copy.default and node.args[0].meta["val"].dtype == torch.float32:
+            cancel(node)
     for op in list(graph.nodes):
         if op.target == pack:
             # One static exponent means every slice uses the same scale. Zero packs to zero.
@@ -121,15 +140,8 @@ def panelize(program, origins):
                 graph.erase_node(node)
     for node in list(graph.nodes):
         # Lowering cancels a reshape that the next one undoes, so no host region can return it.
-        inner = node.args[0] if node.target == aten.reshape.default else node
-        if (inner is not node and inner.target == node.target and min(len(owners[n.name]) for n in (inner, node)) > 1
-                and node.meta["val"].shape == inner.args[0].meta["val"].shape):
-            node.replace_all_uses_with(inner.args[0])
-            program.graph_signature.replace_all_uses(node.name, inner.args[0].name)
-            for dead in (node, inner):
-                if not dead.users:
-                    owners[dead.name].remove(dead.name)
-                    graph.erase_node(dead)
+        if node.target == aten.reshape.default:
+            cancel(node)
     graph.lint()
     program.graph_module.recompile()
     calls = [n.name for n in graph.nodes if n.op == "call_function"]
@@ -226,11 +238,15 @@ def check_sites(replay, captured, lineage, joined):
         dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
         return value.numel(), value.shape[-1:], dtype
 
+    def wide(value):
+        # A site whose cast is gone holds the BF16 value that its export widens.
+        return value.float() if value.dtype == torch.bfloat16 else value
+
     owners = {name: site for site, calls in lineage.items() for name in calls}
     held, clamped, moved = {}, {}, set()
     for node, value in captured.env.items():
         if isinstance(value, torch.Tensor) and node.name in owners:
-            site = owners[node.name]
+            site, value = owners[node.name], wide(value)
             values = held.setdefault(site, {})
             if not str(node.target).startswith("aten."):
                 values.clear()  # Only layout after the last contract call holds the result.
@@ -240,10 +256,10 @@ def check_sites(replay, captured, lineage, joined):
                 clamped[owners.get(node.args[0].name)] = site
     panels = {node.name: value for node, value in captured.env.items()}
     for site, (names, number) in joined.items():
-        value = torch.cat([panels[name].reshape(-1) for name in names])[number - 1]
+        value = wide(torch.cat([panels[name].reshape(-1) for name in names])[number - 1])
         held[site][key(value)] = value
         moved.update((site, owners[name]) for name in names)  # The panels are clamped when a ReLU holds them.
-    sites = {n: v for n, v in replay.env.items() if n.name in lineage and isinstance(v, torch.Tensor)}
+    sites = {n: wide(v) for n, v in replay.env.items() if n.name in lineage and isinstance(v, torch.Tensor)}
     find = {n: held.get(n.name, {}).get(key(v)) for n, v in sites.items()}
     for node, value in sites.items():
         for operand in node.all_input_nodes:

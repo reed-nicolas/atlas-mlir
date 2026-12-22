@@ -148,7 +148,54 @@ def test_fp32_linear_casts_once_around_its_bf16_tiles(tmp_path):
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
     record = json.loads((tmp_path / "capture/source.json").read_text())
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
-    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0}
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3}  # both operands and the sum
+    assert not record["host_operations"]
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["add"]
+        assert row["departure"] == goldens.WIDE and not row["approved_departure"] and row["input_cast"] == "bfloat16"
+        assert row["words"] == 2500 and 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
+
+
+class _Scores(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 40, bias=False)
+        self.register_buffer("mask", torch.full((40, 40), -math.inf).triu(1))
+
+    def forward(self, x):
+        return torch.softmax(self.linear(x) * 0.3 + self.mask, -1).to(torch.bfloat16)
+
+
+def test_a_score_chain_stays_in_bf16_between_atlas_sites(tmp_path):
+    source = _export(tmp_path / "source", module=_Scores, shapes=[(1, 40, 40)], dtype=torch.float32)
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    for panels, expected in ((False, {"qlinear": 1, "mul": 2, "add": 3, "softmax": 2}),
+                             (True, {"qlinear": 0, "mul": 0, "add": 1, "softmax": 1})):
+        out = tmp_path / str(panels)
+        capture(ROOT, design, source.root, out, panels=panels)  # EXACT or raises
+        record = json.loads((out / "source.json").read_text())
+        assert {op["target"] for op in record["host_operations"]} == {"aten.to.dtype"}
+        casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+        assert {site: casts[site] for site in expected} == expected  # the mask and the FP32 result keep theirs
+
+
+class _MixedInPlace(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 40, bias=False)
+
+    def forward(self, x):
+        y = self.linear(x)
+        y += x.float() * 0.3
+        return y
+
+
+def test_an_fp32_value_added_in_place_keeps_the_bf16_result(tmp_path):
+    source = _export(tmp_path / "source", module=_MixedInPlace, shapes=[(1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        output, = case["outputs_against_export"].values()
+        assert output["words"] == 200 and output["relative_rms_error"] < 0.02
 
 
 class _Fp32Silu(torch.nn.Module):
@@ -168,7 +215,7 @@ def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
     record = json.loads((tmp_path / "capture/source.json").read_text())
     # The table output is BF16, so the pack that follows it needs no cast.
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
-    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0, "silu": 1, "quantize_act_default_1": 0,
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3, "silu": 1, "quantize_act_default_1": 0,
                      "qlinear_1": 1}
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["silu"]
@@ -182,7 +229,7 @@ def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
 class _Fp32SiluSum(_Fp32Silu):
     def forward(self, x):
         y = torch.nn.functional.silu(self.linear(x) + self.bias)
-        return self.out(y), y + self.bias
+        return self.out(y), y.abs()
 
 
 def test_fp32_activation_with_a_host_consumer_returns_its_exported_type(tmp_path):
@@ -190,9 +237,9 @@ def test_fp32_activation_with_a_host_consumer_returns_its_exported_type(tmp_path
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
     record = json.loads((tmp_path / "capture/source.json").read_text())
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
-    assert [op["site"] for op in record["host_operations"]] == ["add", "add_1"]
-    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0, "silu": 2, "quantize_act_default_1": 1,
-                     "qlinear_1": 1, "add_1": 0}
+    assert [op["site"] for op in record["host_operations"]] == ["abs_1"]
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3, "silu": 2, "quantize_act_default_1": 1,
+                     "qlinear_1": 1, "abs_1": 0}
 
 
 class _Fp32Norm(torch.nn.Module):
@@ -208,13 +255,13 @@ class _Fp32Norm(torch.nn.Module):
 class _Fp32NormSum(_Fp32Norm):
     def forward(self, x):
         y = self.norm(x)
-        return self.linear(y), y + 1
+        return self.linear(y), y.abs()
 
 
 @pytest.mark.parametrize("module,expected", [
     (_Fp32Norm, {"rms_norm": 1, "quantize_act_default": 0, "qlinear": 1}),
     # A host reader takes the result in the exported type.
-    (_Fp32NormSum, {"rms_norm": 2, "quantize_act_default": 1, "qlinear": 1, "add": 0})])
+    (_Fp32NormSum, {"rms_norm": 2, "quantize_act_default": 1, "qlinear": 1, "abs_1": 0})])
 def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path, module, expected):
     source = _export(tmp_path / "source", module=module, shapes=[(1, 5, 40)], dtype=torch.float32)
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
@@ -327,7 +374,8 @@ def test_entry_cast_rms_chain_places_the_row_program(tmp_path):
     assert set(record["lineage"]) == {r["site"] for r in record["reports"]}  # deploy requires every site covered
     report, = (r for r in record["reports"] if r["overload"] == "aten.rms_norm.default")
     for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
-        entry = case["bf16_vpu_rows"][report["site"]]
+        entry, = case["bf16_vpu_rows"].values()  # the chain's own FP32 sum and product have no row
+        assert entry == case["bf16_vpu_rows"][report["site"]]
         assert entry["target"] == "fp32_rms_chain" and entry["program"] == "rms_norm"
         assert not entry["approved_departure"] and "applied to this chain" in entry["departure"]
         assert entry["words"] == 250 and 0 < entry["words_changed"] < 250 and 0 < entry["largest_bf16_steps"] <= 8

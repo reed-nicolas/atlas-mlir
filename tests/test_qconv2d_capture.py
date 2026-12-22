@@ -500,6 +500,10 @@ def test_site_check_refuses_a_value_of_another_shape():
     export, lineage = run("site", torch.zeros(5, 50, dtype=torch.bfloat16)), {"site": ["call"]}
     for shape, wrong in (((1, 5, 50), []), ((5, 49), ["site"]), ((32, 32), [])):
         assert check_sites(export, run("call", torch.zeros(shape, dtype=torch.bfloat16)), lineage, {}) == wrong
+    # A site whose cast is gone holds the BF16 value that the export widens.
+    export = run("site", torch.full((5, 50), 1.5))
+    for number, wrong in ((1.5, []), (1.25, ["site"])):
+        assert check_sites(export, run("call", torch.full((5, 50), number, dtype=torch.bfloat16)), lineage, {}) == wrong
     # Layout of codes compares by bytes, whichever way the codes are spelled.
     export = run("site", torch.full((2, 64, 64), 0x38, dtype=torch.uint8))
     for code, wrong in ((0x38, []), (0x39, ["site"])):
