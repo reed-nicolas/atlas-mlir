@@ -953,7 +953,7 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
     most = 0
     with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
         image_graph.link(chain, tmp_path / "single", **options)
-    assert compiled[-1] == 1
+    assert min(compiled) == 1  # Images of one round compile at the same time, so the last one is not fixed.
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
                 "Atlas work budget exhausted: register-allocation", "step budget 100 exhausted at block 0")
     for n, reason in enumerate(failures):
