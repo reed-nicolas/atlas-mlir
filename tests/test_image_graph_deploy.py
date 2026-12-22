@@ -1061,6 +1061,35 @@ def test_fixtures_must_compile_to_one_program(tmp_path):
         same_program(tmp_path / "first", kit("baked host", "image", "other"), 1)
 
 
+def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    capacity, compile_oot = image_graph.image_capacity(design), image_graph.compile_oot
+    # Two rows are held over sixteen columns. Straight code walks K outermost, so its images list the calls in another
+    # order, and it moves fewer bytes than cuts between the chains.
+    source = tmp_path / "loop.mlir"
+    source.write_text(_grid(design, 2, 16, 32))
+    program = PlacedProgram(source.read_text(), design)
+    loop, = image_graph.plan_images(program, capacity)
+    with monkeypatch.context() as patch:
+        patch.setattr(image_graph, "HELD_LINES", 0)
+        straight = list(image_graph.plan_images(program, capacity))
+    assert len(straight) > 1 and [i for image in straight for i in image] != list(loop)
+    assert list(image_graph._recut(program, {loop: "refused"}, {"refused"}, capacity)) == straight
+
+    def compiler(root, path, *args, **kwargs):
+        if len(PlacedProgram(path.read_text(), design).dispatches) == len(loop):
+            raise RuntimeError("insufficient non-spillable working registers")
+        return compile_oot(root, path, *args, **kwargs)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    record = image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                              context=cases[0]["source"].with_name("context.json"))
+    assert [len(group["indices"]) for group in record["groups"]] == list(map(len, straight))
+    assert [i for group in record["groups"] for i in group["indices"]] == list(loop)
+
+
 def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deployed, tmp_path, capsys):
     from atlas_mlir.image_graph import image_capacity, link, plan_images
     from merlin.runtime.device_image import load_image
