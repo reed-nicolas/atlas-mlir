@@ -627,3 +627,22 @@ def test_frozen_mxu0_preserves_the_previous_k_panel():
     first, second = [node for node in program.graph.nodes if node.target == torch.ops.merlin_contract.tile.default]
     assert first.args[3] == second.args[3] == "mxu0_matmul" and second.args[-1] is first
     assert torch.all(program.module()(*args) == 64)
+
+
+@pytest.mark.parametrize("rows, columns", [(2, 3), (3, 2)])
+def test_frozen_linear_chains_the_shorter_side_first(rows, columns):
+    from atlas_mlir_native.export_capture import FrozenLinear, _tile_identity
+
+    identity = _tile_identity(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), "mxu0")
+    weight = torch.arange(1, columns + 1).repeat_interleave(32)[:, None].expand(-1, 32).to(torch.float8_e4m3fn)
+    layer = FrozenLinear(identity, weight.contiguous().view(torch.uint8), [0] * columns)
+    args = (torch.ones((32 * rows, 32)).to(torch.float8_e4m3fn), None, None, None, None, "bfloat16", "atlas_e4m3")
+    program = torch.export.export(layer, args)
+    buffers = program.graph_signature.inputs_to_buffers
+    order = [buffers[node.args[1].name] for node in program.graph.nodes
+             if node.target == torch.ops.merlin_contract.tile.default]
+    # Neighbouring chains share the weights of a column, or follow the rows when there are more of them.
+    one, many = (range(rows), range(columns)) if columns > rows else (range(columns), range(rows))
+    assert order == [f"w_{32 * (b if columns > rows else a)}_0" for b in many for a in one]
+    expected = torch.arange(1, columns + 1).repeat_interleave(32).expand(32 * rows, -1) * 32
+    assert torch.equal(program.module()(*args), expected.to(torch.bfloat16))

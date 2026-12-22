@@ -2,6 +2,7 @@
 
 from collections import Counter
 from dataclasses import replace
+import itertools
 import json
 import math
 import operator
@@ -188,26 +189,26 @@ class FrozenLinear(torch.nn.Module):
                 self.register_buffer(f"w_{n}_{k}", weight[n:n + 32, k:k + 32].contiguous().view(FP8))
 
     def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt):
-        rows = []
         count = self.depth // 32
         if not isinstance(codes, tuple):
             codes = _split(codes)
-        for row in (codes[i:i + count] for i in range(0, len(codes), count)):
-            panels = dict(zip(range(0, self.depth, 32), row, strict=True))
-            columns = []
-            for j, shift in enumerate(self.shifts):
-                partial = None
-                for k, panel in panels.items():
-                    partial = tile(panel, getattr(self, f"w_{32 * j}_{k}"), *self.identity, partial)
-                raw_normal = torch.isfinite(partial) & (partial.abs() >= torch.finfo(BF16).smallest_normal)
-                torch._assert_async(torch.where(partial == 0, True, raw_normal).all(), _READOUT)
-                restored = partial * (2.0 ** shift)
-                normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(BF16).smallest_normal)
-                torch._assert_async(torch.where(partial == 0, restored == 0, normal).all(), _RESTORE)
-                if (panel := getattr(self, f"bias_{32 * j}", None)) is not None:
-                    restored = vector_capture.bias_bf16(restored, panel)
-                columns.append(restored)
-            rows.append(columns)
+        panels = [dict(zip(range(0, self.depth, 32), codes[i:i + count], strict=True))
+                  for i in range(0, len(codes), count)]
+        rows = [[None] * len(self.shifts) for _ in panels]
+        # Walk the shorter side inside the longer one, so neighbouring chains share its panels or weights.
+        chains = itertools.product(range(len(panels)), range(len(self.shifts)))
+        for i, j in sorted(chains, key=lambda c: c[::-1] if len(self.shifts) > len(panels) else c):
+            partial = None
+            for k, panel in panels[i].items():
+                partial = tile(panel, getattr(self, f"w_{32 * j}_{k}"), *self.identity, partial)
+            raw_normal = torch.isfinite(partial) & (partial.abs() >= torch.finfo(BF16).smallest_normal)
+            torch._assert_async(torch.where(partial == 0, True, raw_normal).all(), _READOUT)
+            restored = partial * (2.0 ** self.shifts[j])
+            normal = torch.isfinite(restored) & (restored.abs() >= torch.finfo(BF16).smallest_normal)
+            torch._assert_async(torch.where(partial == 0, restored == 0, normal).all(), _RESTORE)
+            if (panel := getattr(self, f"bias_{32 * j}", None)) is not None:
+                restored = vector_capture.bias_bf16(restored, panel)
+            rows[i][j] = restored
         if self.output_panels:
             return tuple(panel for columns in rows for panel in columns)
         if self.shape is None:
