@@ -17,7 +17,7 @@ from atlas_mlir.deploy import Refusal
 from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
-from atlas_mlir_native.export_capture import assemble, capture, output_ports, panels
+from atlas_mlir_native.export_capture import _metadata_checks, assemble, capture, output_ports, panels
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.row_capture import design_rows, spelled
 from merlin.contracts import load_design
@@ -225,6 +225,39 @@ def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path, module, exp
         assert row["input_cast"] == "bfloat16" and row["words"] == 200
         assert row["departure"] == goldens.ENTRY[True] and row["approved_departure"]
         assert 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
+
+
+class _CastNorm(_Fp32Norm):
+    def forward(self, x):
+        return self.linear(self.norm(x.float()).to(torch.bfloat16))
+
+
+class _CastResult(_Fp32Norm):
+    def forward(self, x):
+        y = self.linear(x)
+        return y, y.float()
+
+
+@pytest.mark.parametrize("module,hosts", [(_CastNorm, ["to", "to_1"]), (_CastResult, ["to"])])
+def test_exported_casts_stay_on_the_host_beside_atlas_sites(tmp_path, module, hosts):
+    """Export checks the metadata of each cast input. The check returns nothing, so no output edge reaches it."""
+    source = _export(tmp_path / "source", module=module, shapes=[(1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert record["host_operations"] == [{"site": site, "target": "aten.to.dtype"} for site in hosts]
+    assert not any("_assert_tensor_metadata" in name for name in record["lineage"])
+
+
+def test_a_metadata_check_that_does_not_hold_stays_a_site():
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.empty(2, 2, dtype=torch.bfloat16)
+    check = torch.ops.aten._assert_tensor_metadata.default
+    held = {graph.call_function(check, (x,), {"dtype": torch.bfloat16}),
+            graph.call_function(check, (x, None, None, torch.bfloat16))}
+    graph.call_function(check, (x,), {"dtype": torch.float32})
+    graph.call_function(check, (x, [2, 2]))
+    assert _metadata_checks(graph) == held
 
 
 @pytest.mark.parametrize("before", [False, True])

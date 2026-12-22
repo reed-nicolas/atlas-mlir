@@ -558,11 +558,23 @@ class _Reference(torch.fx.Interpreter):
         return super().call_function(target, args, kwargs)
 
 
+def _metadata_checks(graph):
+    """Find the check that export adds beside each cast, where the input's recorded metadata already satisfies it."""
+    def holds(node):
+        value, *declared = node.args
+        declared = dict(zip(("size", "stride", "dtype"), declared)) | node.kwargs
+        return all(v is None or getattr(value.meta["val"], key) == v for key, v in declared.items())
+
+    return {n for n in graph.nodes
+            if n.target is torch.ops.aten._assert_tensor_metadata.default and not n.users and holds(n)}
+
+
 def _host_operations(source, reports):
     """Name each exported operation that no authored rule annotated. Capture keeps it on the host unchanged."""
     authored = {r["overload"] for r in reports}
     chains = _rms_chains(source.graph)
-    absorbed = {*chains, *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
+    absorbed = {*chains, *_metadata_checks(source.graph),
+                *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
     return [{"site": n.name, "target": str(n.target)} for n in source.graph.nodes
             if n.op == "call_function" and n.target is not operator.getitem and str(n.target) not in authored
             and n not in absorbed]
@@ -585,7 +597,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
     hosts = {row["site"] for row in _host_operations(source, reports)}
     # An FP32 RMS chain is one rms_norm site named by its exit cast, which absorbs the chain's calls.
     chains = _rms_chains(source.graph)
-    absorbed = {n for _, _, calls, checks in chains.values() for n in calls + checks}
+    absorbed = {*_metadata_checks(source.graph), *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
     labels = {exit.name: sorted({exit.name, *(n.name for n in calls)}) for exit, (_, _, calls, _) in chains.items()}
     expected = Counter((n.name, "aten.rms_norm.default" if n in chains else str(n.target), "replaced")
                        for n in native if n.name not in hosts and n not in absorbed)
@@ -847,8 +859,9 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
     # The unused second result has no live edges. Require one exact int32 constant per pack.
     constants = {n.name: n for n in native if n.target is torch.ops.atlas.quantize_act.default}
     receipt = {n.name: [] for n in native if n not in absorbed}
+    held = _metadata_checks(deployed.graph)
     for node in deployed.graph.nodes:
-        if node.op != "call_function":
+        if node.op != "call_function" or node in held:
             continue
         label = (node.meta.get("custom") or {}).get("m2m_lineage", [])
         owner = owners.get(node)
