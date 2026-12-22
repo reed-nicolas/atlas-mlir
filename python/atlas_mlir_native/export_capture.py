@@ -1089,8 +1089,15 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
     # That replay has no vector rows, so a golden with rows is left to the row checks. The source record says which.
     conv = any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes)
-    evidence, compared = {}, ("other unit" if set(units.values()) != {"mxu1"} else "vector rows" if rows and not conv
-                              else "no file" if not conv and "hw/fixtures_hw.json" not in bundle.inventory else "equal")
+    if set(units.values()) != {"mxu1"}:
+        compared = "other unit"
+    elif not conv and "hw/fixtures_hw.json" not in bundle.inventory:
+        compared = "no file"
+    elif rows and not conv:
+        compared = "vector rows"
+    else:
+        compared = "equal"
+    evidence = {}
     if compared == "equal":
         reference, evidence = _mxu1_outputs(bundle, case)
         _require(expected == [t.read_bytes() for t in reference], "inconsistent MXU1 fixture replay")
