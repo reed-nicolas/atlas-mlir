@@ -146,7 +146,8 @@ def region_differences(nodes, env, regions, hosts, raw):
 
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
     take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
-    region names is not read, because lowering writes it inside each region that uses it. The results show its value.
+    region names is not read, because lowering writes it inside each region that uses it. A wrong one shows only where
+    it changes a result on the inputs that are run.
     """
     folded, source = _lowered_values(nodes, env, regions)
     named = set().union(*regions.values())
@@ -496,11 +497,14 @@ class PlacedStages:
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, run_at
 
             initial, expected, moved = {}, {}, []
+            host = {port['address'] for _, port in launch.inputs}
             for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, abi)
                 place = {old: new for old, _, new in moves}
                 for address, data in preloads:
+                    if place[address] not in host | expected.keys():
+                        raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
                 for address, data in stores:
