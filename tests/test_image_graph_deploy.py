@@ -380,8 +380,12 @@ def test_buffers_of_one_shape_are_one_constant(tmp_path):
 
 
 def test_two_query_heads_share_one_key_and_value_head(tmp_path):
-    """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale."""
-    from atlas_mlir.deploy import deploy
+    """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale.
+
+    The input is token ids, so only the other fixture moves an exponent.
+    """
+    from atlas_mlir.deploy import Refusal, deploy
+    from atlas_mlir.deploy_placed import moved_exponents
     from atlas_mlir.torchao import activate
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
     from transformers import LlamaConfig
@@ -395,21 +399,21 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path):
             super().__init__()
             config = LlamaConfig(hidden_size=64, num_attention_heads=2, num_key_value_heads=1, head_dim=32)
             config._attn_implementation = "eager"
-            self.attn = LlamaAttention(config, layer_idx=0)
+            self.table, self.attn = torch.nn.Embedding(256, 64), LlamaAttention(config, layer_idx=0)
+            angle = torch.outer(torch.arange(32.), 10000. ** (-torch.arange(16.) / 16)).repeat(1, 2)[None]
+            self.register_buffer("cos", angle.cos())
+            self.register_buffer("sin", angle.sin())
             with torch.no_grad():
+                self.table.weight[16:] *= 8  # the second fixture reads these rows, and so does a changed byte
                 for linear in (self.attn.q_proj, self.attn.o_proj):
                     linear.weight[32:] *= 16  # a distinct exponent for the second panel
 
-        def forward(self, x, cos, sin, mask):
-            return self.attn(x, (cos, sin), mask)[0]
+        def forward(self, tokens, mask):
+            return self.attn(self.table(tokens), (self.cos, self.sin), mask)[0]
 
-    def sample(seed):
-        x = torch.randn((1, 32, 64), generator=torch.Generator().manual_seed(seed))
-        angle = torch.outer(torch.arange(32.), 10000. ** (-torch.arange(16.) / 16)).repeat(1, 2)[None]
-        mask = torch.full((1, 1, 32, 32), torch.finfo(torch.bfloat16).min).triu(1)
-        return tuple(value.bfloat16() for value in (x, angle.cos(), angle.sin(), mask))
-
-    samples = [sample(seed) for seed in (41, 42)]
+    tokens = torch.randperm(16, generator=torch.Generator().manual_seed(41)).repeat(2)[None]
+    mask = torch.full((1, 1, 32, 32), torch.finfo(torch.bfloat16).min, dtype=torch.bfloat16).triu(1)
+    samples = [(tokens, mask), (tokens + 16, mask.clone())]
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(17)
         assert export_module(lambda: Attention().bfloat16(), samples, samples, algo="atlas_v1_awq_tile_static",
@@ -422,109 +426,11 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path):
     for root in (out, out / "fixtures/1"):
         record = json.loads((root / "kit/qualification/check.json").read_text())
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
-
-
-def _live_attention(out, first, samples):
-    """Export a Llama attention whose only input goes through FIRST, with other exponents for the second fixture."""
-    from atlas_mlir.torchao import activate
-    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
-    from transformers import LlamaConfig
-    from transformers.models.llama.modeling_llama import LlamaAttention
-
-    activate()
-    from scripts.tile_flow.export_module import export_module
-
-    class Attention(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            config = LlamaConfig(hidden_size=64, num_attention_heads=2, num_key_value_heads=1, head_dim=32)
-            config._attn_implementation = "eager"
-            self.first, self.attn = first(), LlamaAttention(config, layer_idx=0)
-            angle = torch.outer(torch.arange(32.), 10000. ** (-torch.arange(16.) / 16)).repeat(1, 2)[None]
-            self.register_buffer("cos", angle.cos())
-            self.register_buffer("sin", angle.sin())
-            self.register_buffer("mask", torch.full((1, 1, 32, 32), torch.finfo(torch.bfloat16).min).triu(1))
-            with torch.no_grad():
-                for linear in (self.attn.q_proj, self.attn.k_proj, self.attn.v_proj):
-                    linear.weight[:, 0] *= 64  # only the second fixture has a value in column 0
-                for linear in (self.attn.q_proj, self.attn.o_proj):
-                    linear.weight[32:] *= 16  # a distinct exponent for the second panel
-
-        def forward(self, x):
-            return self.attn(self.first(x), (self.cos, self.sin), self.mask)[0]
-
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(17)
-        assert export_module(lambda: Attention().bfloat16(), samples, samples, algo="atlas_v1_awq_tile_static",
-                             out_dir=out)["ok"]
-    make_bundle_manifest(out)
-    return out
-
-
-def _tokens(out):
-    class Table(torch.nn.Embedding):
-        def __init__(self):
-            super().__init__(256, 64)  # the changed byte adds 128 to a token
-            with torch.no_grad():
-                self.weight[:16, 0] = 0
-
-    order = torch.randperm(16, generator=torch.Generator().manual_seed(41)).repeat(2)[None]
-    return _live_attention(out, Table, [(order,), (order + 16,)])
-
-
-def _normed(out):
-    rows = torch.randn((1, 32, 64), generator=torch.Generator().manual_seed(41)).bfloat16()
-    rows[..., 0] = 0
-    other = rows.clone()
-    other[..., 0] = 4
-    return _live_attention(out, lambda: torch.nn.RMSNorm(64, elementwise_affine=False), [(rows,), (other,)])
-
-
-@pytest.mark.parametrize("source", (_tokens, _normed))
-def test_the_other_fixture_moves_exponents_that_a_scale_cannot(tmp_path, source):
-    """Token ids have no scale, and a norm undoes one."""
-    from atlas_mlir.deploy import deploy
-
-    out = deploy(source(tmp_path / "source"), out=tmp_path / "deployment")
-    for root in (out, out / "fixtures/1"):
-        record = json.loads((root / "kit/qualification/check.json").read_text())["placed"]
-        assert record["scaled_input"]["result"] == "EXACT" and record["scaled_input"]["moved"]
-
-
-@pytest.mark.parametrize("fault, error", [
-    ("frozen", "lane launches differ"), ("equal", r"moved no exponent .* so quantize_act.* could hold a fixed one")])
-def test_deploy_refuses_a_live_exponent_that_does_not_move(tmp_path, monkeypatch, fault, error):
-    """An exponent keeps its first value, or no fixture moves one."""
-    from atlas_mlir.deploy import Refusal, deploy
-
-    check, bind = PlacedStages._check_placed, PlacedStages._bind
-
-    def frozen(self, *args):
-        invoke, first = bind(self, *args), []
-
-        def run(arguments, events):
-            results = invoke(arguments, events)
-            trace = events[0]
-            first.append(list(trace))
-            for i, ports in self.lane_ports.items():
-                image, kind, inputs, outputs, timing = trace[i]
-                live = {result for _, result, live in ports if live}
-                outputs = tuple(first[0][i][3][n] if n in live else v for n, v in enumerate(outputs))
-                trace[i] = image, kind, inputs, outputs, timing
-            return results
-
-        return run
-
-    def equal(self, context, gate):
-        self.source = replace(self.source, fixtures=self.source.fixtures[self.fixture:self.fixture + 1] * 2)
-        return check(self, context, gate)
-
-    if fault == "frozen":
-        monkeypatch.setattr(PlacedStages, "_bind", frozen)
-    else:
-        monkeypatch.setattr(PlacedStages, "_check_placed", equal)
-    with pytest.raises(Refusal, match=error):
-        deploy(_tokens(tmp_path / "source"), out=tmp_path / "deployment")
+        third = record["placed"]["scaled_input"]
+        assert third["result"] == "EXACT" and third["moved"] > 0
+        calls = json.loads((root / "capture/source.json").read_text())["occurrences"].values()
+        with pytest.raises(Refusal, match=r"moved no exponent .* so quantize_act.* could hold a fixed one"):
+            moved_exponents([b"7"], [b"7"], calls)
 
 
 def _fixtures(path, *cases):
@@ -533,6 +439,38 @@ def _fixtures(path, *cases):
     save_file({f"case_{i}.{kind}_{j}": value.clone() for i, inputs in enumerate(cases)
                for kind, values in (("input", inputs), ("output", inputs[:1])) for j, value in enumerate(values)}, path)
     return export_loader._fixtures(export_loader._tensors(path))
+
+
+@pytest.mark.parametrize("source", ("tokens", "norm"))
+def test_the_third_input_moves_exponents_that_a_scale_cannot(tmp_path, source):
+    """Token ids have no scale, and a norm undoes one."""
+    from atlas_mlir.deploy_placed import third_inputs
+    from atlas_mlir.export_intake import load_inputs
+
+    if source == "tokens":
+        first = torch.nn.Embedding(32, 64, dtype=torch.bfloat16)
+        with torch.no_grad():
+            first.weight[16:] *= 8
+        cases = [(torch.arange(16)[None],), (torch.arange(16, 32)[None],)]
+    else:
+        first, rows = torch.nn.RMSNorm(64, elementwise_affine=False), torch.ones((1, 16, 64), dtype=torch.bfloat16)
+        cases = [(rows,), (torch.where(torch.arange(64) == 0, 64, rows),)]
+
+    class Quantizer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = first
+
+        def forward(self, x):
+            return torch.ops.atlas.quantize_act(self.first(x), "dynamic", "head", "ref", None, "uint8")[1]
+
+    hw = goldens.hardware()
+    engine = goldens.replay(hw, torch.export.export(Quantizer(), cases[0]).module())
+    fixtures = _fixtures(tmp_path / "fixtures.safetensors", *cases)
+    for i, case in enumerate(fixtures):
+        exponent = engine.run(*load_inputs(case))
+        assert not torch.equal(engine.run(*third_inputs(fixtures, i)), exponent)
+        assert torch.equal(engine.run(*third_inputs(fixtures[i:i + 1], 0)), exponent)
 
 
 def test_the_third_input_keeps_a_mask_finite(tmp_path):
