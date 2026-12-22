@@ -80,3 +80,45 @@ def test_fused_host_operations_round_each_bf16_result(tmp_path):
     buffered, _ = static_host_ir(source)
     run([llvm_tool("mlir-opt"), buffered, "--canonicalize", "-o", output], timeout=60, log=tmp_path / "opt.log")
     assert output.read_text().count("arith.truncf") == 2
+
+
+def test_bf16_tile_moves_in_one_copy_as_column_halves(tmp_path):
+    import ctypes
+    import subprocess
+
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _TRANSFER
+
+    source, library = tmp_path / "transfer.c", tmp_path / "transfer.so"
+    source.write_text("""#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef struct atlas_host atlas_host;
+typedef struct {
+  void *context;
+  int (*write)(void *, uintptr_t, const uint8_t *, size_t);
+  int (*read)(void *, uintptr_t, uint8_t *, size_t);
+} atlas_tile_memory_io;
+""" + _TRANSFER % 2048 + """
+static uint8_t window[2048];
+static int calls;
+static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy(window + at, from, n); return ++calls, 0; }
+static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, window + at, n); return ++calls, 0; }
+int move(uint8_t *tile, uint8_t *device, uint8_t *back) {
+  atlas_authored_context ctx = {0, {0, put, get}, 1};
+  if (transfer(&ctx, 0, tile, 1, 32, 32)) return -1;
+  memcpy(device, window, sizeof window);
+  return transfer(&ctx, 0, back, 0, 32, 32) ? -1 : calls;
+}
+""")
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    move = ctypes.CDLL(str(library)).move
+    pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+    for calls, offset in ((2, 0), (4, 1)):  # word aligned, then not
+        tile = np.zeros(2048 + offset, np.uint8)[offset:].reshape(32, 2, 32)
+        tile[:] = np.random.default_rng(offset).integers(0, 256, tile.shape)
+        device, back = np.zeros_like(tile), np.zeros(2048 + offset, np.uint8)[offset:].reshape(tile.shape)
+        assert move(pointer(tile), pointer(device), pointer(back)) == calls
+        assert np.array_equal(device.reshape(2, 32, 32), tile.transpose(1, 0, 2))
+        assert np.array_equal(back, tile)

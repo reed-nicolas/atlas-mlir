@@ -567,17 +567,28 @@ def _publish(out, runtime, public, returns, constants, types, inputs, driver, im
 
 _TRANSFER = """
 typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
+typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
 static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, int write,
                     unsigned rows, unsigned half_bytes) {
+  static _Alignas(atlas_tile_word) uint8_t staged[%d];
+  size_t bytes = 2u * rows * half_bytes;
+  int words = half_bytes == 4 * sizeof(atlas_tile_word) && !((uintptr_t)tile & (sizeof(atlas_tile_word) - 1));
+  if (!write && ctx->io.read(ctx->io.context, base, staged, bytes)) return -2;
   for (unsigned half = 0; half < 2; ++half) {
     for (unsigned row = 0; row < rows; ++row) {
-      uintptr_t at = base + (half * rows + row) * half_bytes;
-      uint8_t *part = tile + (row * 2 + half) * half_bytes;
-      if (write ? ctx->io.write(ctx->io.context, at, part, half_bytes)
-                : ctx->io.read(ctx->io.context, at, part, half_bytes)) return -2;
+      uint8_t *device = staged + (half * rows + row) * half_bytes;
+      uint8_t *host = tile + (row * 2 + half) * half_bytes;
+      uint8_t *to = write ? device : host, *from = write ? host : device;
+      if (words) {
+        const atlas_tile_word *in = (const atlas_tile_word *)from;
+        atlas_tile_word *out = (atlas_tile_word *)to, a = in[0], b = in[1], c = in[2], d = in[3];
+        out[0] = a; out[1] = b; out[2] = c; out[3] = d;
+      } else {
+        memcpy(to, from, half_bytes);
+      }
     }
   }
-  return 0;
+  return write && ctx->io.write(ctx->io.context, base, staged, bytes) ? -2 : 0;
 }
 """
 
@@ -650,7 +661,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     live = [arg["name"] for arg in arguments if arg["kind"] == "input"]
     types = {}
     steps, entries, calls, phases, members = [], [], [], [], {}
-    binaries, ports, sources = [], [], [_TRANSFER]
+    staged = max((g["register_bytes"] * g["result_registers"] for g in (image.abi["geometry"] for image, _ in images.values())),
+                 default=1)
+    binaries, ports, sources = [], [], [_TRANSFER % staged]
     temporaries = {}
     members["image-graph.json"] = linked.with_name("image-graph.json").read_bytes()
 
