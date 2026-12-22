@@ -68,11 +68,12 @@ def _frame(abi, inputs, output_buffers):
         for index, (slot, data) in enumerate(zip(abi[group], buffers, strict=True)):
             address = slot["address"]
             if (type(address) is not int or address % 2048 or not 0 <= address <= 2**32 - 2048
-                    or slot["index"] != index or slot["bytes"] != len(data)):
+                    or slot["index"] != index or slot.get("logical_bytes", slot["bytes"]) != len(data)):
                 raise ValueError(f"{group}[{index}] differs from its compiled byte extent or device slot")
             slots.append(address)
-            layout = slot["dtype"], slot["layout"], len(data)
-            if layout == ("fp8_e4m3fn", "row_major", 1024):
+            layout = slot["dtype"], slot["layout"], slot["bytes"]
+            data = data.ljust(slot["bytes"], b"\0")  # an i32 travels in one 32-byte DMA unit
+            if layout in (("fp8_e4m3fn", "row_major", 1024), ("bf16", "row_major", 2048), ("i32", "row_major", 32)):
                 (preloads if group == "inputs" else outputs).append((address, data))
             elif group == "inputs" and layout == ("bf16", "bf16_row", 64):
                 preloads.append((address, data))
@@ -149,7 +150,9 @@ def _mappings(record):
 
 
 def _logical_output(slot, data):
-    return unpack_bf16_pair_halves(data) if slot["dtype"] == "bf16" else data
+    if "logical_bytes" in slot:
+        return data[:slot["logical_bytes"]]
+    return unpack_bf16_pair_halves(data) if slot["layout"] == "bf16_column_halves" else data
 
 
 def mxu0_operand_domain(design):
@@ -242,7 +245,7 @@ def bind_image(
     if max_cycles < 1:
         raise ValueError("select a positive cycle bound")
     mappings = validate_image(image, signature, design, native_bin)
-    outputs = [bytes([0xa5]) * slot["bytes"] for slot in image.abi["outputs"]]
+    outputs = [bytes([0xa5]) * slot.get("logical_bytes", slot["bytes"]) for slot in image.abi["outputs"]]
 
     def logical(values):
         return [_logical_output(slot, value)
@@ -289,25 +292,33 @@ def validate_image(image, signature, design, native_bin=None):
     for name in fields:
         if image.abi["geometry"][name] != getattr(geometry, name):
             raise ValueError(f"Atlas ABI geometry differs from the spec: {name}")
-    check_signature(image.abi, signature, geometry, mappings)
+    check_signature(image.abi, signature, geometry, mappings, design=design)
     return mappings
 
 
-def check_signature(abi, signature, geometry, mappings):
+def check_signature(abi, signature, geometry, mappings, *, design=None):
     """Compare the declared MLIR tensor boundaries with the physical Atlas ABI."""
     from xdsl.dialects.builtin import NoneAttr, TensorType
 
+    # The design names the port types whose lanes run as generated programs over dense rows.
+    separate = design.software["programming"]["separate_port_types"] if design else ()
+    live = any(str(t.element_type) in separate for t in (*signature.inputs, *signature.outputs))
     for group, types in (("inputs", signature.inputs), ("outputs", signature.outputs)):
         for slot, tensor in zip(abi[group], types, strict=True):
             if not isinstance(tensor, TensorType) or not isinstance(tensor.encoding, NoneAttr):
                 raise ValueError("Atlas device ABI expects ordinary ranked tensors")
             if slot["dtype"] == "fp8_e4m3fn":
                 expected = ("f8E4M3FN", (geometry.tile_m, geometry.tile_k), geometry.register_bytes, "row_major")
+            elif live and slot["dtype"] == "i32":
+                expected = ("i32", (1, 1), 32, "row_major")
+            elif live:  # the generated lane programs read dense BF16 rows
+                expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "row_major")
             elif slot["dtype"] == "bf16" and group == "inputs" and "bias" in mappings and slot["layout"] == "bf16_row":
                 expected = ("bf16", (geometry.tile_n,), 2 * geometry.tile_n, "bf16_row")
             else:
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "bf16_column_halves")
                 if (slot["dtype"] != "bf16" or group == "inputs"
+                        and not (design and set(mappings).intersection(design.software.get("elementwise_mappings", {})))
                         and not set(mappings).intersection(("mxu0_matmul", "mxu1_matmul", "relu", "pack_fp8", "scale", "bias"))):
                     raise ValueError(f"unsupported Atlas buffer type for {mappings}: {slot['dtype']}")
             actual = (str(tensor.element_type), tensor.get_shape(), slot["bytes"], slot["layout"])

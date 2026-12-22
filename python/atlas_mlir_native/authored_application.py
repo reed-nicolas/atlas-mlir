@@ -601,6 +601,7 @@ def _placed_source(entry, image):
         for i, port in enumerate(image.abi[role]):
             address, size = port["address"], port["bytes"]
             access.append(f"{{{address}u, {size}u, ATLAS_HOST_DEVICE_{direction}}}")
+            size = port.get("logical_bytes", size)
             if port["layout"] == "bf16_column_halves":
                 lines.append(f"  if (transfer(ctx, {address}u, (uint8_t *){role}[{i}], "
                              f"{int(method == 'write')}, {rows}, {size // (2 * rows)})) return -2;")

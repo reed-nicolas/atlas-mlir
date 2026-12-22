@@ -397,7 +397,7 @@ def test_deploy_places_each_window_by_its_own_edges(design, tmp_path, monkeypatc
 def test_host_layout_exemption_follows_the_authored_site(target):
     from atlas_mlir.deploy_placed import unplanned_host_calls
 
-    source = {"reports": [{"site": "linear", "status": "replaced"}],
+    source = {"reports": [{"site": "linear", "status": "replaced", "overload": "atlas.qlinear.default"}],
               "lineage": {"linear": ["tile", "added"], "user": ["kept"]},
               "host_operations": [{"site": "user", "target": target}],
               "occurrences": {"tile": {"site": "linear", "target": "merlin_contract.tile.default"},
@@ -409,6 +409,82 @@ def test_host_layout_exemption_follows_the_authored_site(target):
     assert unplanned_host_calls(source, {"kept", "unknown"}) == {"unknown"}
     source["host_operations"] = []
     assert unplanned_host_calls(source, {"kept", "added"}) == {"kept"}
+
+
+def test_scale_arithmetic_stays_on_the_host_only_for_its_own_site():
+    from atlas_mlir.deploy_placed import unplanned_host_calls
+
+    def call(site, target, *operands):
+        return {"site": site, "target": target, "operands": list(operands)}
+
+    overloads = {"live": "atlas.quantize_act.default", "fixed": "atlas.quantize_act.default",
+                 "product": "atlas.qk_matmul.default", "linear": "atlas.qlinear.default"}
+    source = {"reports": [{"site": site, "status": "replaced", "overload": o} for site, o in overloads.items()],
+              "host_operations": [{"site": "select", "target": "aten.select.int"},
+                                  {"site": "user", "target": "aten.add.Tensor"}],
+              "lineage": {"live": ["peak", "amax", "sub", "pack"], "fixed": ["full", "code", "shift"],
+                          "product": ["tile", "restore", "sum", "bits"], "linear": ["weights", "extra"],
+                          "select": ["select"], "user": ["user"]},
+              "occurrences": {
+                  "peak": call("live", "atlas_contract.peak_exponent.default", "x"),
+                  "amax": call("live", "aten.amax.default", "peak"), "sub": call("live", "aten.sub.Tensor", "amax"),
+                  "pack": call("live", "atlas_contract.pack_scaled.default", "x", "sub"),
+                  "code": call("fixed", "atlas_contract.pack_fp8.default", "x"),
+                  "shift": call("fixed", "aten.sub.Tensor", "full"),
+                  "tile": call("product", "merlin_contract.tile.default", "pack", "code"),
+                  "restore": call("product", "atlas_contract.mul_bf16.default", "tile", "bits"),
+                  "sum": call("product", "aten.add.Tensor", "sub", "full"),
+                  "bits": call("product", "aten.view.dtype", "sum"),
+                  "weights": call("linear", "merlin_contract.tile.default", "code", "w"),
+                  "extra": call("linear", "aten.add.Tensor", "weights", "b"),
+                  "select": call("select", "aten.select.int", "x"), "user": call("user", "aten.add.Tensor", "x", "y")}}
+    host = {"amax", "sub", "sum", "bits", "full", "user"}
+    # An absent planned call is reported. Placed execution decides whether it hands on its input.
+    assert not unplanned_host_calls(source, host | {"select"}) and unplanned_host_calls(source, host) == {"select"}
+    assert unplanned_host_calls(source, host - {"user"}) == {"select", "user"}
+    host.add("select")
+    # An add of a site with no scale, a product's restore, a lane, and a fixed pack's arithmetic are refused.
+    for name in ("extra", "restore", "pack", "peak", "code", "shift", "unknown"):
+        assert unplanned_host_calls(source, host | {name}) == {name}
+
+
+def test_absent_host_call_must_hand_on_its_input():
+    from atlas_mlir.deploy_placed import passes_through, region_differences
+
+    aten = torch.ops.aten
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    wide = graph.call_function(aten.to.dtype, (x, torch.float32))
+    same = graph.call_function(aten.to.dtype, (wide, torch.float32))
+    lead = graph.call_function(aten.unsqueeze.default, (same, 0))
+    one = graph.call_function(aten.select.int, (lead, 0, 0))
+    row = graph.call_function(aten.select.int, (one, 0, 1))
+    flat = graph.call_function(aten.reshape.default, (row, [1, 2]))
+    dense = graph.call_function(aten.contiguous.default, (flat,))
+    idle = graph.call_function(aten.relu.default, (dense,))
+    graph.output(graph.call_function(aten.add.Tensor, (idle, 1)))
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(torch.arange(4, dtype=torch.bfloat16).reshape(2, 2))
+    # A cast to another type and a select of one row of two change the value. A relu computes, and no value here is
+    # negative, so its bytes pass and its kind does not.
+    assert torch.equal(engine.env[idle], engine.env[dense])
+    for node, kept in ((wide, False), (same, True), (lead, True), (one, True), (row, False), (dense, True),
+                       (idle, False)):
+        assert passes_through(node, engine.env) == kept, node
+
+    def raw(value):
+        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    # The region holds the cast, the row select, and the reshape. The calls between and after them left no operation.
+    regions = {"host": {wide.name, row.name, flat.name}}
+    folded = {node.name for node in (same, lead, one, dense)}
+    call = ("host", [raw(engine.env[x])], [raw(engine.env[flat])])
+    order = list(graph.nodes)
+    assert region_differences(order, engine.env, regions, folded, [call], raw) == []
+    assert region_differences(order, engine.env, regions, set(), [call], raw) == ["host"]
+    wrong = ("host", call[1], [raw(engine.env[one])])
+    assert region_differences(order, engine.env, regions, folded, [wrong], raw) == ["host"]
 
 
 def test_site_check_refuses_a_value_of_another_shape():
@@ -424,6 +500,11 @@ def test_site_check_refuses_a_value_of_another_shape():
     export, lineage = run("site", torch.zeros(5, 50, dtype=torch.bfloat16)), {"site": ["call"]}
     for shape, wrong in (((1, 5, 50), []), ((5, 49), ["site"]), ((32, 32), [])):
         assert check_sites(export, run("call", torch.zeros(shape, dtype=torch.bfloat16)), lineage, {}) == wrong
+    # Layout of codes compares by bytes, whichever way the codes are spelled.
+    export = run("site", torch.full((2, 64, 64), 0x38, dtype=torch.uint8))
+    for code, wrong in ((0x38, []), (0x39, ["site"])):
+        codes = torch.full((2, 64, 64), code, dtype=torch.uint8).view(torch.float8_e4m3fn)
+        assert check_sites(export, run("call", codes), lineage, {}) == wrong
 
 
 def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):

@@ -686,6 +686,9 @@ def test_standalone_witness(tmp_path, mapping):
 # A phase is one VMUL_BF16, which the scale and silu lanes sweep, and test_row_capture checks its capture.
 # The row sum and row maximum run below as stages of rms_norm, layer_norm, and softmax.
 UNPLACED = {"phase": "phase needs a timestep column", "row_sum": "atlas_tile.row_sum", "row_max": "atlas_tile.row_max"}
+# The two live pack lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py
+# runs their operators on every BF16 word and their images on heads of four tiles.
+SEPARATE = {"peak_exponent", "pack_scaled"}
 EPSILON, SCALE = 1e-5, 1.125
 # One softmax row of 50 lanes, a whole tile and 18 lanes of a second, goes through capture's spelled branch.
 SPELLED, WIDTH = ("softmax over 50 lanes, tile 0", "softmax over 50 lanes, tile 1"), 50
@@ -893,7 +896,7 @@ def test_placed_lanes_on_every_bf16_word(tmp_path):
     design = load(design_path)
     references = lane_references(design)
     declared = design.software["row_programs"].keys() | design.software["elementwise_mappings"].keys()
-    assert references.keys() - set(SPELLED) | UNPLACED.keys() == declared
+    assert references.keys() - set(SPELLED) | UNPLACED.keys() | SEPARATE == declared
     assert not references.keys() & UNPLACED.keys()
     for name, reason in UNPLACED.items():
         with pytest.raises((VerifyException, RuntimeError), match=reason):
