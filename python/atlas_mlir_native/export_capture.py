@@ -26,7 +26,7 @@ from merlin.oot.repository import hooks
 from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
-from atlas_mlir.exactness.goldens import hardware, replay, resolve_unit, select_units
+from atlas_mlir.exactness.goldens import hardware, named_adds, replay, resolve_unit, select_units
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -180,7 +180,7 @@ def _lanes(operation, x, y):
         return _crop([operation(tile, None, vector_capture.bf16_word(y)) for tile in _split(x)], x.shape)
     shape = torch.broadcast_shapes(x.shape, y.shape)
     lhs, rhs = (_split(v if v.shape == shape else v.expand(shape)) for v in (x, y))
-    return _crop([operation(*tiles) for tiles in zip(lhs, rhs, strict=True)], shape)
+    return _cast(_crop([operation(*tiles) for tiles in zip(lhs, rhs, strict=True)], shape), x.dtype)
 
 
 def _product(x, y=-1):  # A negation multiplies by -1, which keeps signed zeros.
@@ -483,10 +483,16 @@ def quantizer(design, source, bundle, bindings, selected=None):
     def check(node):
         if node.args[0].meta["val"].ndim < 2:
             return "requires an activation matrix"
-        # An FP32 linear widens the BF16 readout. Its FP32 bias is a separate host add.
+        # An FP32 linear widens the BF16 readout. Its FP32 bias is a separate add.
         if (node.args[5:] != ("bfloat16", "atlas_e4m3") and node.args[4:] != (None, "float32", "atlas_e4m3")
                 or node.kwargs):
             return "requires an E4M3 linear with BF16 readout"
+
+    # The adder takes an FP32 linear and its own FP32 bias rounded to BF16. Other FP32 sums stay on the host.
+    wide = {name for name, basis in named_adds(source.module().graph).items() if basis == "fp32_bias"}
+
+    def check_sum(node):
+        return None if node.name in wide else _check_lanes(node)
 
     def check_conv(node):
         if node.args[5:7] != ("bfloat16", "atlas_e4m3") or node.kwargs or len(node.args) != 10:
@@ -564,7 +570,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
         AuthoredRule(torch.ops.aten.relu.default, _relu, _check_bf16, "atlas.relu_bf16"),
         AuthoredRule(torch.ops.aten.mul.Tensor, _product, _check_lanes, "atlas.mul_bf16"),
         AuthoredRule(torch.ops.aten.neg.default, _product, _check_lanes, "atlas.mul_bf16"),
-        AuthoredRule(torch.ops.aten.add.Tensor, _sum, _check_lanes, "atlas.add_bf16"),
+        AuthoredRule(torch.ops.aten.add.Tensor, _sum, check_sum, "atlas.add_bf16"),
     ])
 
 
@@ -857,6 +863,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append(contraction(node, bindings[site.name]))
         elif site.target in _LANES and site.name not in hosts:
             shape = tuple(site.meta["val"].shape)
+            node = uncast(node, torch.float32) if site.meta["val"].dtype == torch.float32 else node
             tiles = [claim(tile, _LANES[site.target]) for tile in uncrop(node, shape)]
             operands = [arg for arg in site.args if isinstance(arg, torch.fx.Node)]
             constant = () if len(operands) == 2 else (None, vector_capture.bf16_word((*site.args, -1)[1]))

@@ -25,6 +25,8 @@ VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
 NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
 RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
+WIDE = ('FP32 bias add with both operands rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
+        'and its difference is measured')
 
 
 def digest(path):
@@ -100,12 +102,18 @@ def select_units(hw, graph, policy, selected=None):
 
 
 def named_adds(graph):
-    """Name the adds the 2026-12-12 decision covers, a linear's bias or a residual on a contraction."""
+    """Name the adds the 2026-12-12 decision covers, a linear's bias or a residual on a contraction.
+
+    An FP32 linear plus its own FP32 bias is named apart. The adder takes both rounded to BF16.
+    """
     aten, atlas = torch.ops.aten, torch.ops.atlas
     sites = {}
     for node in graph.nodes:
-        if node.target != aten.add.Tensor or node.kwargs or any(
-                not isinstance(arg, torch.fx.Node) or arg.meta['val'].dtype != torch.bfloat16 for arg in node.args):
+        if node.target != aten.add.Tensor or node.kwargs or any(not isinstance(arg, torch.fx.Node) for arg in node.args):
+            continue
+        dtypes = {arg.meta['val'].dtype for arg in node.args}
+        wide = dtypes == {torch.float32}
+        if not wide and dtypes != {torch.bfloat16}:
             continue
         layers = [arg for arg in node.args if arg.target in (atlas.qlinear.default, atlas.qconv2d.default)]
         if len(layers) != 1:
@@ -115,8 +123,8 @@ def named_adds(graph):
         shape, operand = layer.meta['val'].shape, other.meta['val'].shape
         if other.op == 'get_attr':
             if layer.target == atlas.qlinear.default and layer.args[4] is None and operand == shape[-1:]:
-                sites[node.name] = 'bias'
-        elif operand == shape and other.target != aten.mul.Tensor:
+                sites[node.name] = 'fp32_bias' if wide else 'bias'
+        elif not wide and operand == shape and other.target != aten.mul.Tensor:
             sites[node.name] = 'residual_add'
     return sites
 
@@ -272,7 +280,7 @@ def replay(hw, graph, units=None, *, depart=True):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             aten = torch.ops.aten
-            lane = depart and _departs(n)
+            lane = depart and (n.name in named or _departs(n))
             if lane or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
@@ -281,15 +289,17 @@ def replay(hw, graph, units=None, *, depart=True):
                 row = {"target": str(n.target), "penguin_rtl": MODEL_REVISION, "approved_departure": True,
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if lane:
-                    row.update(approved_departure=n.name in named, departure=NAMED if n.name in named else RULED)
+                    site = named.get(n.name)
+                    row.update(approved_departure=site in ("bias", "residual_add"),
+                               departure={None: RULED, "fp32_bias": WIDE}.get(site, NAMED))
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 args, kwargs = self.fetch_args_kwargs_from_env(n)
                 dtype = args[0].dtype
-                if dtype == torch.float32 and n.target in (
-                        aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.rms_norm.default):
-                    # A row program takes the FP32 input rounded to BF16.
-                    args = args[0].to(torch.bfloat16), *args[1:]
+                if dtype == torch.float32 and (lane or n.target in (
+                        aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.rms_norm.default)):
+                    # Atlas takes each FP32 operand rounded to BF16.
+                    args = [v.to(torch.bfloat16) if isinstance(v, torch.Tensor) else v for v in args]
                     row["input_cast"] = "bfloat16"
                 value = _row(n.target, args, kwargs).to(dtype)
                 self.rows[n.name] = row | difference(value, super().run_node(n))

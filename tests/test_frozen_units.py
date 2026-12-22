@@ -147,7 +147,12 @@ def test_fp32_linear_casts_once_around_its_bf16_tiles(tmp_path):
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
     record = json.loads((tmp_path / "capture/source.json").read_text())
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
-    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0}
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3}  # both operands and the sum
+    assert "add" not in [op["site"] for op in record["host_operations"]]
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["add"]
+        assert row["departure"] == goldens.WIDE and not row["approved_departure"] and row["input_cast"] == "bfloat16"
+        assert row["words"] == 2500 and 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
 
 
 class _Fp32Silu(torch.nn.Module):
@@ -167,7 +172,7 @@ def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
     record = json.loads((tmp_path / "capture/source.json").read_text())
     # The table output is BF16, so the pack that follows it needs no cast.
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
-    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0, "silu": 1, "quantize_act_default_1": 0,
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3, "silu": 1, "quantize_act_default_1": 0,
                      "qlinear_1": 1}
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["silu"]
@@ -188,8 +193,8 @@ def test_fp32_activation_with_a_host_consumer_returns_its_exported_type(tmp_path
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
     record = json.loads((tmp_path / "capture/source.json").read_text())
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
-    assert [op["site"] for op in record["host_operations"]] == ["add", "add_1"]
-    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0, "silu": 2, "quantize_act_default_1": 1,
+    assert [op["site"] for op in record["host_operations"]] == ["add_1"]
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3, "silu": 2, "quantize_act_default_1": 1,
                      "qlinear_1": 1, "add_1": 0}
 
 
