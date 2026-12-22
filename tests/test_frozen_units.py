@@ -19,14 +19,15 @@ from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
 from atlas_mlir_native.export_capture import assemble, capture, output_ports, panels
 from atlas_mlir_native.export_loader import load_export
-from atlas_mlir_native.row_capture import spelled
-from examples.designs.atlas.spec import rows
+from atlas_mlir_native.row_capture import design_rows, spelled
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository import hooks
 from merlin.verification.numerical import load_program
 from test_mixed_matrix_image import ROOT, check_pair
+
+rows = design_rows()
 
 
 def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False, module=None,

@@ -514,10 +514,9 @@ def quantizer(design, source, bundle, bindings, selected=None):
         module.site = node.name
         return module
 
-    from examples.designs.atlas.spec import rows
     from . import row_capture
 
-    return row_capture.quantizer(design, rows, quantizer_type=_ExportQuantizer, extra_rules=[
+    return row_capture.quantizer(design, row_capture.design_rows(), quantizer_type=_ExportQuantizer, extra_rules=[
         pack_rule(scale),
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),

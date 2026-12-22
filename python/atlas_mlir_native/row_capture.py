@@ -2,8 +2,11 @@
 
 import hashlib
 import json
+import sys
 from dataclasses import replace
 from functools import lru_cache
+from importlib import import_module
+from importlib.util import module_from_spec, spec_from_file_location
 from operator import attrgetter
 from pathlib import Path
 
@@ -13,6 +16,7 @@ from m2m.ir.decompositions import DecompResult
 from m2m.quantize.authored import AuthoredRule, rewrite
 from merlin.compiler.quantization.rows import RowQuantizer, softmax_rules
 from merlin.contracts import load_design
+from merlin.oot import designs
 from xdsl.dialects.builtin import ArrayAttr, FloatAttr, IntegerAttr, StringAttr, f64, i64
 
 from . import model_import
@@ -74,6 +78,18 @@ def integral_exp2_rule(design):
 _references = {}
 
 
+@lru_cache
+def design_rows():
+    """Load the rows module from the folder of the Atlas design that Merlin finds. register_rows checks its digest."""
+    path, looked = designs.find("atlas", "spec/rows.py")
+    _require(path, f"no Atlas row programs at {', '.join(map(str, looked))}")
+    source = spec_from_file_location("_atlas_design", path.with_name("__init__.py"),
+                                     submodule_search_locations=[str(path.parent)])
+    sys.modules[source.name] = package = module_from_spec(source)  # rows imports its siblings when called
+    source.loader.exec_module(package)
+    return import_module(f"{source.name}.rows")
+
+
 def register_rows(design, reference):
     """Bind the selected Atlas spec's rows module for eager execution and PT2 replay."""
     digest = design.sha256
@@ -118,8 +134,7 @@ def _program_record(program, width, spec, design_sha256):
 
 def row_programs(design, deployed):
     """Generate again, from the design on disk, each row program that a saved graph calls."""
-    from examples.designs.atlas.spec import rows
-
+    rows = design_rows()
     pin = register_rows(design, rows)
     calls = [n.args for n in deployed.graph.nodes if n.target == torch.ops.atlas_contract.row_span.default]
     _require(all(args[-1] == pin for args in calls), "row design mismatch")

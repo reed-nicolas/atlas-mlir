@@ -1,16 +1,37 @@
 """Authored row recognition on exported FX, before decomposition."""
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
 from m2m.quantize.authored import AuthoredQuantizer, rewrite
 
 from atlas_mlir_native.row_capture import (
-    capture, integral_exp2_rule, lineage, quantizer, residual_rule, timestep_rules,
+    capture, design_rows, integral_exp2_rule, lineage, quantizer, residual_rule, timestep_rules,
 )
-from examples.designs.atlas.spec import rows
 from merlin.contracts import load_design
+from merlin.oot import designs
+
+rows = design_rows()
+
+
+def test_design_rows_load_without_the_merlin_checkout_on_the_path(tmp_path):
+    (tmp_path / "examples").mkdir()
+    (tmp_path / "examples/__init__.py").write_text("")
+    checkout = designs.root().parents[1]
+    path = [str(tmp_path), *(p for p in sys.path if p and Path(p).resolve() != checkout.resolve())]
+    script = """import examples, os
+from atlas_mlir_native.row_capture import design_rows, register_rows
+from merlin.contracts import load_design
+rows = design_rows()
+register_rows(load_design(os.environ["MERLIN_OOT_DESIGN"]), rows)
+assert not hasattr(examples, "designs") and rows.span("rms_norm", 50)["stages"]
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=tmp_path, check=True,
+                   env={**os.environ, "PYTHONPATH": os.pathsep.join(path)})
 
 
 def _checked(tmp_path, model, inputs, expected, *, extra_rules=()):
