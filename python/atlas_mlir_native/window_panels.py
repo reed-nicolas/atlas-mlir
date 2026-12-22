@@ -15,10 +15,17 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
 _TURN = torch.ops.atlas_contract.transpose_fp8.default
 
 
+def _casts(node):
+    """Whether a call keeps the type of its operand, widens BF16 to FP32, or rounds FP32 to BF16."""
+    if node.target not in (torch.ops.aten.to.dtype, torch.ops.aten._to_copy.default):
+        return False
+    types = {node.meta["val"].dtype, node.args[0].meta["val"].dtype}
+    return len(types) == 1 or types == {torch.bfloat16, torch.float32}
+
+
 def _moves(node):
-    """Whether a call only moves elements. A cast to the type that its operand has changes no bit."""
-    return node.target in _LAYOUT or (node.target == torch.ops.aten.to.dtype
-                                      and node.meta["val"].dtype == node.args[0].meta["val"].dtype)
+    """Whether a call only moves or casts elements. The numbers of a value say which casts change no bit."""
+    return node.target in _LAYOUT or _casts(node)
 
 
 def _numbers(values):
@@ -26,7 +33,10 @@ def _numbers(values):
 
     Each element of each producing panel has a number of its own from 1. The padding of a tile gives 0. Each
     element of any other value has a negative number of its own, and so has each lane that a pad call named
-    in values adds, since the model wrote it. The layout calls run on the numbers.
+    in values adds, since the model wrote it. The layout calls run on the numbers. A cast keeps them, except that
+    a cast from FP32 to BF16 rounds: there only the lanes of a BF16 panel, which an earlier cast widened, and the
+    padding of a tile keep theirs, and every other lane has a new number. A widened word that is no NaN rounds
+    to itself.
     """
     numbered, panels = {}, []
 
@@ -39,9 +49,13 @@ def _numbers(values):
             return numbered[node]
         if _moves(node):
             args = torch.fx.node.map_arg(node.args, number)
-            value = args[0] if node.target == torch.ops.aten.to.dtype else node.target(*args, **node.kwargs)
+            value = args[0] if _casts(node) else node.target(*args, **node.kwargs)
             if node.name in values and node.target == torch.ops.aten.pad.default:
                 value = torch.where(node.target(torch.ones_like(args[0]), args[1]) > 0, value, other(node))
+            elif _casts(node) and node.meta["val"].dtype != node.args[0].meta["val"].dtype == torch.float32:
+                narrow = torch.tensor([False] + [panel.meta["val"].dtype == torch.bfloat16 for panel in panels])
+                kept = (value == 0) | narrow[(value.clamp(min=0) + 1023) // 1024]
+                value = torch.where(kept, value, other(node))
         elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
             # The padding of a transposed tile stays padding.
             kept = number(node.args[0]).t() != 0 if node.target == _TURN else True

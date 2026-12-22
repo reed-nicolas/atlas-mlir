@@ -1038,6 +1038,79 @@ def test_a_reader_takes_a_tile_that_is_one_whole_panel(tmp_path, rows, whole):
     assert [bool(origins[site]) for site in ("view", "transpose")] == [not whole] * 2
 
 
+def _widen(y, cos, sin):
+    return torch.sigmoid(y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16))
+
+
+def _widen_for_two(y, cos, sin):
+    wide = y.float().view(1, -1, 2, 64).transpose(1, 2)
+    return torch.sigmoid(wide.to(torch.bfloat16)) + torch.cos(wide).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("use, kept", [(_widen, []), (_widen_for_two, ["to"])])
+def test_a_reader_takes_a_panel_through_a_cast_to_fp32_and_back(tmp_path, use, kept):
+    """A BF16 word that is widened and rounded again is the same word, so each tile of the sigmoid is still a panel."""
+    origins, calls = _capture_heads(tmp_path, use, 64)
+    assert all(not str(call.args[0].target).startswith("aten.") for call in calls("sigmoid"))
+    # The rounding is folded, and the widened value stays when the host reads it too.
+    assert origins["to"] == kept and origins["to_1"] == []
+
+
+@pytest.mark.parametrize("use", [
+    # The host changes the FP32 value between the two casts.
+    lambda y, cos, sin: torch.sigmoid(torch.cos(y.float().view(1, -1, 2, 64).transpose(1, 2)).to(torch.bfloat16)),
+    # The cast goes to another type.
+    lambda y, cos, sin: torch.sigmoid(y.double().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16))])
+def test_a_reader_keeps_its_grid_after_any_other_cast(tmp_path, use):
+    origins, calls = _capture_heads(tmp_path, use, 64)
+    assert all(str(call.args[0].target).startswith("aten.") for call in calls("sigmoid"))
+    assert origins["to"] and origins["to_1"]
+
+
+def test_a_rounded_fp32_tile_is_no_panel(tmp_path):
+    """The host's cosine has the shape of a tile, and its rounding makes other words, which the lane after it reads."""
+    origins, calls = _capture_heads(tmp_path, lambda y, cos, sin: -torch.cos(y.float()[0, :, :32]).to(torch.bfloat16), 32)
+    call, = calls("neg")
+    assert call.args[0].target == torch.ops.aten.to.dtype and origins["to_1"] == ["to_1"]
+
+
+def test_a_cast_keeps_the_number_of_a_lane_that_a_bf16_panel_holds_and_of_no_other():
+    from atlas_mlir_native import window_panels
+
+    aten, graph = torch.ops.aten, torch.fx.Graph()
+
+    def call(target, *args, dtype=None, shape=(32, 32)):
+        node = graph.call_function(target, args, {"dtype": dtype} if dtype else {})
+        node.meta["val"] = torch.empty(shape, dtype=dtype or args[0].meta["val"].dtype)
+        return node
+
+    def cast(node, *types):
+        for dtype in types:
+            node = call(aten._to_copy.default, node, dtype=dtype)
+        return node
+
+    bf16, fp32 = torch.bfloat16, torch.float32
+    x, y = graph.placeholder("x"), graph.placeholder("y")
+    x.meta["val"], y.meta["val"] = torch.empty(32, 32, dtype=bf16), torch.empty(32, 32)
+    panel = call(torch.ops.atlas_contract.relu_bf16.default, x)
+    padded = call(aten.pad.default, call(aten.slice.Tensor, panel, 0, 0, 5, shape=(5, 32)), [0, 0, 0, 27])
+    wide = call(aten.mul.Tensor, y, y)
+    _, number = window_panels._numbers({})
+    same = lambda a, b: torch.equal(number(a), number(b))  # noqa: E731
+    # A BF16 panel that is widened and rounded is the panel, with its padding, however often.
+    assert number(panel).min() > 0 and same(cast(panel, fp32, bf16), panel) and same(cast(panel, fp32, bf16, fp32, bf16), panel)
+    assert same(cast(padded, fp32, bf16), padded) and int((number(padded) == 0).sum()) == 27 * 32
+    # An FP32 tile that is rounded is a value of its own, and so is that value widened again.
+    rounded = cast(wide, bf16)
+    assert number(wide).min() > 0 and number(rounded).max() < 0 and not same(cast(rounded, fp32), wide)
+    assert same(cast(rounded, fp32), rounded)
+    # Two roundings of one FP32 tile are two calls, and each has numbers of its own.
+    assert not same(cast(wide, bf16), rounded)
+    # A cast to any other type is no layout.
+    for other in (torch.float64, torch.float16, torch.int32):
+        assert not window_panels._moves(cast(panel, other)) and not same(cast(panel, other, bf16), panel)
+
+
 def _swap(program, origins, joined, site, slot):
     first, second = [n for n in program.graph.nodes
                      if n.name in origins[site] and not str(n.target).startswith("aten.")][:2]
