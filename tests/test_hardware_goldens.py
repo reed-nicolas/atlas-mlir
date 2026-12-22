@@ -280,3 +280,25 @@ def test_each_site_replays_on_its_authorized_unit(tmp_path):
 
     with pytest.raises(ValueError, match='does not read the weight codes of site a'):
         produce('wrong-site', ['mxu0'], {'a': {'weight': {'codes': 'b.weight_codes'}}})
+
+
+@pytest.mark.parametrize("width", [1, 24, 32, 64, 227, 1025])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_softmax_preserves_head_boundaries_and_reduction_order(width, dtype):
+    from examples.designs.atlas.spec import rows
+
+    x = torch.randn((2, 3, 4, width), generator=torch.Generator().manual_seed(81)).to(dtype)
+    x[:, 0, 0] = -torch.inf
+    x[:, 1, 1, ::2] = -torch.inf
+    x[:, 2, 2, 0] = torch.nan
+    raw = x.view(torch.uint16) if dtype == torch.bfloat16 else x
+    expected = torch.from_numpy(rows.evaluate("softmax", raw.numpy()))
+    aten = torch.ops.aten
+    for target, args in [(aten.softmax.int, (x, 3)), (aten._softmax.default, (x, -1, False))]:
+        result = goldens._row(target, args, {})
+        assert result.shape == x.shape and result.dtype == dtype
+        assert torch.equal(result.view(torch.uint8), expected.view(torch.bfloat16).to(dtype).view(torch.uint8))
+    with pytest.raises(ValueError, match="last-axis softmax"):
+        goldens._row(aten.softmax.int, (x, 1), {})
+    with pytest.raises(ValueError, match="last-axis softmax"):
+        goldens._row(aten._softmax.default, (x, -1, True), {})

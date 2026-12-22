@@ -336,6 +336,26 @@ def test_entry_cast_rms_chain_places_the_row_program(tmp_path):
     assert len(golden) == 2 and counts["VREDSUM_ROW_BF16"] == sum(s[1] == "VREDSUM_ROW_BF16" for s in stages)
 
 
+class _WideSoftmax(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+
+    def forward(self, x):
+        return torch.softmax(self.linear(x).to(torch.float32), -1).to(torch.bfloat16)
+
+
+def test_fp32_softmax_casts_around_its_bf16_rows(tmp_path):
+    source = _export(tmp_path / "source", module=_WideSoftmax, shapes=[(1, 5, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert {op["target"] for op in record["host_operations"]} == {"aten.to.dtype"}
+    for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["softmax"]
+        assert row["input_cast"] == "bfloat16" and row["departure"] == goldens.ENTRY["softmax"]
+
+
 class _HostSigmoid(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -773,9 +793,11 @@ def test_reshape_sites_are_indexed_once(monkeypatch):
 
     graph, names = torch.fx.Graph(), [f"r{i}" for i in range(8)]
     node = graph.placeholder("x")
+    node.meta["val"] = torch.zeros(0)
     values = Values(x=Fake(owner=Fake(attributes={}, operands=())))
     for name, before in zip(names, ["x", *names]):
         node = graph.create_node("call_function", torch.ops.aten.reshape.default, (node, [-1]), name=name)
+        node.meta["val"] = torch.zeros(len(values))  # each reshape changes the shape
         values[name] = Fake(owner=Fake(attributes={"prov.original_sites": [Fake(data=name)]}, operands=(values[before],)))
     converted = Fake(module=None, arguments=[], original_aten_sites=[], fx_values=values,
                      fx_operations={value.owner: name for name, value in values.items()})

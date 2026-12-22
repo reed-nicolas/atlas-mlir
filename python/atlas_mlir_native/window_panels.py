@@ -222,7 +222,9 @@ def check_sites(replay, captured, lineage, joined):
     contraction, has no logical value of its own. Its reader shows an error in it.
     """
     def key(value):
-        return value.numel(), value.shape[-1:], value.dtype  # Leading dimensions are layout.
+        # Leading dimensions are layout, and the export spells an E4M3 code as a byte.
+        dtype = torch.uint8 if value.dtype == torch.float8_e4m3fn else value.dtype
+        return value.numel(), value.shape[-1:], dtype
 
     owners = {name: site for site, calls in lineage.items() for name in calls}
     held, clamped, moved = {}, {}, set()

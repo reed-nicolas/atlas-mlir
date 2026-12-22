@@ -195,4 +195,18 @@ void atlas_test::runTimingGraph(MLIRContext &) {
       }
     }
   }
+  // A DMA store of the first 32 bytes of a VSTORE waits as long as one of all 2,048 bytes.
+  int waits[2];
+  for (int whole = 0; whole < 2; ++whole) {
+    RegValues entry = unknownRegs();
+    entry[1] = 0;
+    entry[2] = 0x80000000;
+    entry[3] = whole ? 2048 : 32;
+    DepGraph graph = buildGraph({{findOp("vstore"), 0, 0, 0}, {findOp("dma.store.ch0"), 2, 1, 3}}, entry, nullptr);
+    waits[whole] = 0;
+    for (const Edge &edge : graph.edges)
+      if (edge.from == 0 && edge.to == 1) waits[whole] = std::max(waits[whole], edge.distance);
+  }
+  check(waits[0] > 1 && waits[0] == waits[1], "a DMA store of a prefix waits for the entire VSTORE",
+        std::to_string(waits[0]) + " and " + std::to_string(waits[1]));
 }

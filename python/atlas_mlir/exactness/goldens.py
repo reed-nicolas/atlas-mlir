@@ -23,8 +23,9 @@ SOURCES = {
 }
 VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
-# The basis for rounding an FP32 row input once to BF16, by whether the row is an RMSNorm.
+# The basis for rounding an FP32 row input once to BF16, by whether the row is an RMSNorm, or for a softmax.
 ENTRY = {True: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
+         'softmax': 'BF16 softmax with an FP32 entry cast, decided 2026-12-14',
          False: 'FP32 activation input rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
                 'and its difference is measured'}
 NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
@@ -203,6 +204,12 @@ def _row(target, args, kwargs):
         words = binary("add" if target == aten.add.Tensor else "mul", *(v.view(torch.uint16).numpy() for v in (x, y)))
         return torch.from_numpy(words).view(torch.bfloat16)
     value = args[0]
+    if target in (aten.softmax.int, aten._softmax.default) and value.dtype == torch.float32:
+        # An FP32 softmax runs on BF16 between casts. A NaN keeps the canonical quiet word.
+        if args[2:] not in ((), (None,), (False,), (value.dtype,)):
+            raise ValueError("expected last-axis softmax without a dtype change")
+        x = np.where(np.isnan(value.numpy()), np.uint16(0x7fc0), value.to(torch.bfloat16).view(torch.uint16).numpy())
+        return _row(target, (torch.from_numpy(x).view(torch.bfloat16), args[1]), kwargs).to(value.dtype)
     if value.dtype != torch.bfloat16 or value.ndim < 2:
         raise ValueError("row replay requires BF16 rows")
     if kwargs and (target != aten.gelu.default or set(kwargs) != {"approximate"}
@@ -332,6 +339,8 @@ def replay(hw, graph, units=None, *, depart=True):
                     args = args[0].to(torch.bfloat16), *args[1:]
                     norm = n.target == aten.rms_norm.default
                     row.update(input_cast="bfloat16", approved_departure=norm, departure=ENTRY[norm])
+                elif dtype == torch.float32 and row["program"] == "softmax":
+                    row.update(input_cast="bfloat16", departure=ENTRY["softmax"])
                 value = _row(n.target, args, kwargs).to(dtype)
                 self.rows[n.name] = row | difference(value, super().run_node(n))
                 return value

@@ -254,13 +254,29 @@ def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
     from atlas_mlir_native.export_capture import CaptureRefusal, _ExportQuantizer
 
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
-    program = torch.export.export(op, (torch.ones(shape, dtype=dtype),))
+    x = (4 * torch.randn(shape, generator=torch.Generator().manual_seed(3))).to(dtype)
+    x[..., 0, 0], x[..., 1, -1], x[..., 2, :] = float("nan"), float("inf"), float("-inf")
+    program = torch.export.export(op, (x,))
     q = quantizer(design, rows, quantizer_type=_ExportQuantizer)
-    if not isinstance(op, torch.nn.Softmax):  # a pointwise activation takes padded panels and one entry cast
-        rewrite(program, q)
+    if shape != (32, 1):  # a row takes padded panels and one entry cast, and a softmax needs two lanes
+        graph, _ = rewrite(program, q)
+        if dtype == torch.float32 and isinstance(op, torch.nn.Softmax):  # equal to the Penguin rows on every word
+            from atlas_mlir.exactness.goldens import _row
+
+            want = _row(torch.ops.aten.softmax.int, (x, -1), {})
+            assert want.dtype == dtype and graph(x).view(torch.int32).equal(want.view(torch.int32))
         return
     with pytest.raises(CaptureRefusal, match="requires BF16 of rank two or more"):
         rewrite(program, q)
+
+
+@pytest.mark.parametrize("target", [torch.ops.aten.silu.default, torch.ops.aten.sigmoid.default,
+                                    torch.ops.aten.gelu.default])
+def test_row_replay_refuses_a_raw_fp32_activation(target):
+    from atlas_mlir.exactness.goldens import _row
+
+    with pytest.raises(ValueError, match="requires BF16"):
+        _row(target, (torch.ones(1, 35, 48),), {})
 
 
 def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):

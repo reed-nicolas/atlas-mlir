@@ -64,17 +64,95 @@ _LAYOUT = ('aten._to_copy.default', 'aten.cat.default', 'aten.expand.default', '
            'aten.permute.default', 'aten.reshape.default', 'aten.slice.Tensor')
 
 
+# The integer exponent arithmetic that a site with a scale computed at run time leaves on the host.
+_PACK_SCALE = ('aten.amax.default', 'aten.clamp.default', 'aten.mul.Tensor', 'aten.ne.Scalar', 'aten.sub.Tensor')
+_PRODUCT_SCALE = ('aten.add.Tensor', 'aten.clamp.default', 'aten.__rshift__.Scalar', 'aten.sub.Tensor', 'aten.mul.Tensor',
+                  'aten.view.dtype')
+_SCALE = {'atlas.quantize_act.default': _PACK_SCALE, 'atlas.qk_matmul.default': _PRODUCT_SCALE,
+          'atlas.pv_matmul.default': _PRODUCT_SCALE}
+
+
 def unplanned_host_calls(source, host):
     """Return the calls whose host placement differs from the capture receipt.
 
-    The host runs every call of a host operation. It may also run the panel
-    layout and the casts that capture added to an authored site.
+    The host runs every call of a host operation. Of an authored site it may
+    also run the panel layout and casts that capture added, the exponent
+    constant, and, for a site whose scale is computed at run time, the integer
+    arithmetic on that scale.
     """
-    planned = {name for op in source['host_operations'] for name in source['lineage'][op['site']]}
-    authored = {r['site'] for r in source['reports'] if r['status'] == 'replaced'}
-    layout = {name for name, call in source['occurrences'].items()
-              if call['site'] in authored and call['target'] in _LAYOUT}
-    return (host - layout) ^ planned
+    calls, lineage = source['occurrences'], source['lineage']
+    planned = {name: op['target'] for op in source['host_operations'] for name in lineage[op['site']]}
+    authored = {r['site']: r['overload'] for r in source['reports'] if r['status'] == 'replaced'}
+    live = {call['site'] for call in calls.values() if call['target'] == 'atlas_contract.pack_scaled.default'}
+    constants = {name for site in authored for name in lineage[site] if name not in calls}
+
+    def stays(name):
+        call = calls.get(name)
+        if call is None or call['site'] not in authored:
+            return name in constants
+        overload = authored[call['site']]
+        if call['target'] in _LAYOUT:
+            return True
+        scale = _SCALE.get(overload, ()) if overload != 'atlas.quantize_act.default' or call['site'] in live else ()
+        # A product restores each tile on the device, so only its exponent arithmetic stays.
+        return call['target'] in scale
+
+    return {name for name in host if name not in planned and not stays(name)} | (planned.keys() - host)
+
+
+def passes_through(node, env):
+    """Whether a host call that left no operation is a view or cast that hands on its input's type and bytes."""
+    import torch
+
+    value, result = env[node.args[0]], env[node]
+    # An operation that computes may leave its input unchanged on one run. Only a view by its schema can be absent.
+    return (getattr(node.target, 'is_view', False) and isinstance(result, torch.Tensor)
+            and result.dtype == value.dtype and result.numel() == value.numel()
+            and torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (result, value))))
+
+
+def region_differences(nodes, env, regions, folded, hosts, raw):
+    """Return the host regions whose reads or results differ from the captured program.
+
+    A region reads the values it first uses and returns those used outside it, as
+    captured. A call in `folded` left no operation and hands on its input, so a
+    boundary looks through it.
+    """
+    def source(node):
+        while node.name in folded:
+            node = node.args[0]
+        return node
+
+    def readers(node):
+        for user in node.users:
+            yield from readers(user) if user.name in folded else (user,)
+
+    differ = []
+    for symbol, args, results in hosts:
+        names = regions[symbol]
+        inside = [n for n in nodes if n.name in names]
+        reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes) if a.name not in names)
+        leaves = [n for n in inside if any(u.name not in names for u in readers(n))]
+        if [raw(env[n]) for n in reads] != list(args) or [raw(env[n]) for n in leaves] != list(results):
+            differ.append(symbol)
+    return differ
+
+
+def lanes_match(launched, engine, raw):
+    """Compare each launched call of a lane with an integer port against the captured calls on the same input.
+
+    The captured program computes every live exponent again, so a stale or shifted exponent differs
+    from it even when the packed codes agree with their scale.
+    """
+    import torch
+
+    captured = Counter()
+    for node in engine.module.graph.nodes:
+        if node.op == 'call_function' and getattr(node.target, 'namespace', None) == 'atlas_contract':
+            values = [engine.env[v] for v in (*node.args, node) if isinstance(v, torch.fx.Node)]
+            if any(v.dtype == torch.int32 for v in values):
+                captured[tuple(map(raw, values[:-1])), raw(values[-1])] += 1
+    return Counter(launched) == captured
 
 
 def _read(path):
@@ -124,7 +202,9 @@ class PlacedStages:
         regions = graph['host_regions']
         self.identity = digest(compiled / 'image-graph.json')
         self.hashes = {str(compiled / 'image-graph.json'): self.identity}
-        for region in regions.values():
+        for symbol, region in regions.items():
+            host = compiled / symbol / 'host.mlir'
+            self.hashes[str(host)] = digest(host)
             self.hashes[str(compiled / region['rv64_object'])] = region['rv64_sha256']
             self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
@@ -228,6 +308,27 @@ class PlacedStages:
         if source['row_programs'] != programs:
             raise Refusal('generated row programs differ from the design')
 
+    def _lane_ports(self):
+        """Find each call of a lane with a port of a separate type, by launch argument and result."""
+        from merlin.compiler.frontend import ir
+        from merlin.compiler.placement import outlined
+
+        separate = self.design.software['programming']['separate_port_types']
+        ports = {}
+        for index, group in enumerate(self.groups):
+            _, receipt = self.images[group['symbol']]
+            module = ir.parse(receipt.with_name('input.mlir').read_text())
+            entry = ir.entry_function(module).body.block
+            for dispatch in outlined.dispatches(module):
+                types = [str(v.type.element_type) for v in (*dispatch.call.operands, *dispatch.call.results)]
+                if set(types) & set(separate):
+                    # Each call of such a lane reads launch arguments and returns one launch result.
+                    result, = dispatch.call.results
+                    ports.setdefault(index, []).append((
+                        [entry.args.index(v) for v in dispatch.call.operands],
+                        list(entry.last_op.operands).index(result), types[-1] in separate))
+        return ports
+
     def measure(self, context, out):
         source = _read(out / 'capture/source.json')
         seal = out / 'capture/goldens/seal.json'
@@ -239,12 +340,19 @@ class PlacedStages:
                 or source['bundle_sha256'] != digest(out / 'capture/bundle/bundle.json')):
             raise Refusal('placed capture differs from the selected source')
         self._check_rows(source, out / 'capture/deployed.pt2')
-        sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
-        self.host_ops = source['host_operations']
-        if unplanned_host_calls(source, self.host_sites):
+        # A head of several panels takes the integer maximum of its panel exponents on the host,
+        # so its quantizer is counted as a host site.
+        maxima = source['host_maxima']
+        sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced' and r['site'] not in maxima]
+        self.host_ops = source['host_operations'] + [{'site': site, 'target': 'aten.amax.default'} for site in maxima]
+        self.lane_ports = self._lane_ports()
+        unplanned = unplanned_host_calls(source, self.host_sites)
+        # A planned call may leave no operation. Placed execution shows on every input that it hands on its input.
+        self.folded = unplanned - self.host_sites
+        if unplanned & self.host_sites:
             raise Refusal('outlined host operations differ from capture')
         accounted = sites + [op['site'] for op in self.host_ops]
-        if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
+        if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) + len(maxima) != len(source['reports']):
             raise Refusal('placed image must cover every authored site')
         self.sites = sites
         context.update(authored_export=self.source, fixture=self.fixture, authored_hashes=self.hashes,
@@ -339,16 +447,24 @@ class PlacedStages:
         def raw(t):
             return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
-        runs = {}
+        runs, scaled, exponents = {}, None, None
         original = []
         arguments = list(self.arguments)
-        for label in ('positive', 'negative'):
-            if label == 'negative':
-                index = flip['input_index']
-                inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
+        # A third input scales every floating input by four, so that exponents computed at run time move.
+        for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
+            if label != 'positive':
+                if label == 'negative':
+                    index = flip['input_index']
+                    inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
+                    if sha256(raw(inputs[index])).hexdigest() != flip['input_after_sha256']:
+                        raise Refusal('model checker and placed invocation mutated different inputs')
+                else:
+                    # Undo the flip, so that the scaled input is the fixture's own.
+                    inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
+                    for value in inputs:
+                        if value.is_floating_point():
+                            value.mul_(4)
                 changed = tuple(map(raw, inputs))
-                if sha256(changed[index]).hexdigest() != flip['input_after_sha256']:
-                    raise Refusal('model checker and placed invocation mutated different inputs')
                 for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
                     arguments[port] = panel
             engine = replay(hw, graph, units)
@@ -357,24 +473,37 @@ class PlacedStages:
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
-            if hosts:
-                # A region reads the values it first uses and returns those used outside it, as
-                # captured. The captured program must itself reproduce the independent replay.
+            if hosts or self.folded:
+                # The captured program must itself reproduce the independent replay.
                 program = torch.export.load(context['out'] / 'capture/deployed.pt2')
                 live = [n.meta['val'] for n in program.graph.nodes if n.name in program.graph_signature.user_inputs]
                 engine = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
                 captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
                                         for i, v in zip(self.live, live, strict=True)))
-                for symbol, args, results in hosts:
-                    names = self.regions[symbol]
-                    inside = [n for n in engine.module.graph.nodes if n.name in names]
-                    reads = dict.fromkeys(a for n in inside for a in n.all_input_nodes if a.name not in names)
-                    if ([raw(engine.env[n]) for n in reads] != list(args) or list(results) != [
-                            raw(engine.env[n]) for n in inside if any(u.name not in names for u in n.users)]):
-                        raise Refusal('linked host boundaries differ from the captured program')
+                launched = [(tuple(trace[i][2][a] for a in operands), trace[i][3][result])
+                            for i, ports in self.lane_ports.items() for operands, result, _ in ports]
+                if not lanes_match(launched, engine, raw):
+                    raise Refusal('placed lane launches differ from the captured operands or results')
+                nodes = list(engine.module.graph.nodes)
+                changed = [n.name for n in nodes if n.name in self.folded and not passes_through(n, engine.env)]
+                if changed:
+                    raise Refusal(f'host calls that left no operation change their value: {changed}')
+                differ = region_differences(nodes, engine.env, self.regions, self.folded, hosts, raw)
+                if differ:
+                    raise Refusal(f'linked host boundaries differ from the captured program in {differ}')
                 if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
                          self.outputs) != expected:
                     raise Refusal('captured program differs from independent replay')
+            if label == 'scaled':
+                if _join(actual, fixture.outputs, self.outputs) != expected:
+                    raise Refusal('placed scaled input disagrees with independent replay')
+                now = [trace[i][3][result] for i, ports in self.lane_ports.items() for _, result, live in ports if live]
+                scaled = dict(result='EXACT', lane_results=len(now), moved=sum(a != b for a, b in zip(exponents, now)))
+                if now and not scaled['moved']:
+                    raise Refusal('scaled input moved no exponent computed at run time')
+                continue
+            exponents = exponents or [trace[i][3][result] for i, ports in self.lane_ports.items()
+                                      for _, result, live in ports if live]
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
             if (_join(actual, fixture.outputs, self.outputs) != expected
@@ -416,6 +545,8 @@ class PlacedStages:
                       sites_on_atlas=self.sites, host_ops=self.host_ops, launch_ceiling=len(images), runs=runs,
                       units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
                       runner_sha256=runner_sha, checks=checks)
+        if scaled:
+            placed['scaled_input'] = scaled
         record['placed'] = placed
         _write(gate.receipt, record)
         hashes[str(gate.receipt)] = digest(gate.receipt)
