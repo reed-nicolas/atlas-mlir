@@ -507,13 +507,13 @@ def order_by_dependency(module):
         last = min((step[reader] for v in op.results for reader in readers[v]), default=0)
         last -= last % 2 != (op in device)
         if last > step[op]:
-            held = [v for v in reads[op] if (op in device or v not in free)
-                    and all(step[reader] < last for reader in readers[v] if reader is not op)]
+            held = [v for v in reads[op] if (op in device or v not in free) and latest[v] < last]
             # The calls of the later step load their operands. A call that waits for them shares those loads.
-            shared = [v for v in reads[op] if op in device and step.get(v.owner, 0) < step[op]
-                      and any(step[reader] == last for reader in readers[v] if reader in device)]
+            shared = [v for v in reads[op] if op in device and step.get(v.owner, 0) < step[op] and loads[v, last]]
             if _bytes(held) <= _bytes(op.results) + _bytes(shared):
                 step[op] = last
+    latest = {value: max(step[reader] for reader in users) for value, users in readers.items()}
+    loads = Counter((value, step[op]) for op in device for value in reads[op])
 
     order = sorted(ops, key=step.__getitem__)
     if order == ops:
@@ -524,6 +524,11 @@ def order_by_dependency(module):
     return True
 
 
+                for value in reads[op]:
+                    latest[value] = max(latest[value], last)
+                    if op in device:
+                        loads[value, step[op]] -= 1
+                        loads[value, last] += 1
 def _pure(op):
     """Whether an operation only computes results from the tensors and scalars that it reads.
 
