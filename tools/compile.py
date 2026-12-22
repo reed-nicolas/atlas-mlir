@@ -49,7 +49,6 @@ def checked_input(source: Path, context: dict):
     design = load_design(Path(selected))
     text = source.read_bytes().decode("utf-8")
     module = parse(text)
-    module.verify()
     from merlin.compiler.placement import outlined
 
     placed = outlined.UNITS in module.attributes
@@ -62,6 +61,7 @@ def checked_input(source: Path, context: dict):
         tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
         vectors = [row for row in dispatches if row.is_elementwise]
     else:
+        module.verify()
         verify(module, [design])
         tiles = [(op, op.attributes) for op in module.walk() if op_name(op) == "merlin_iface.tile"]
     if not tiles and not vectors:

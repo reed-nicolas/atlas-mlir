@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import runpy
 
 import pytest
 
@@ -183,7 +184,7 @@ def test_mxu0_field_15_image_follows_the_declared_domain(tmp_path):
                 grade(f"nan-{index}-{code:02x}", arguments, serialize(expected))
 
 
-def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path):
+def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch):
     design_path, runner = selected()
     import torch
     from xdsl.dialects import builtin, func
@@ -225,6 +226,18 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path):
     config["designs"] = {design.name: str(design_path)}
     config["quantization"] = {"recipe": recipe}
     context.write_text(json.dumps(config))
+    # outlined.verify covers the whole placed program, and xDSL's own verify would scan it again for every call.
+    monkeypatch.syspath_prepend(ROOT / "tools")
+    checked_input = runpy.run_path(str(ROOT / "tools/compile.py"))["checked_input"]
+    with monkeypatch.context() as patch:
+        patch.setattr(outlined, "verify", lambda *_: None)
+        patch.setattr(builtin.ModuleOp, "verify", lambda *_: pytest.fail("a second verify of the whole program"))
+        checked_input(source, config)
+    entry.body.block.last_op.operands = [packed.results[0]]
+    broken = tmp_path / "broken.mlir"
+    broken.write_text(ir.print_generic(module))
+    with pytest.raises(ValueError, match="invalid standard MLIR in placed program"):
+        checked_input(broken, config)
     compiled = tmp_path / "compiled"
     record = compile_oot(ROOT, source, compiled, context=context, design=design_path)
     counts = record["device_image"]["instruction_counts"]
