@@ -237,6 +237,9 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
     from atlas_mlir.deploy import deploy, digest, Refusal, verify_placed_kit
 
     out = deploy(cumsum.root, out=tmp_path / "deployment")
+    # A copy keeps the time of its source, so the second fixture took the seal of the first.
+    seals = [root / "capture/goldens/seal.json" for root in (out, out / "fixtures/1")]
+    assert seals[0].stat().st_mtime_ns == seals[1].stat().st_mtime_ns
     for fixture, root in enumerate((out, out / "fixtures/1")):
         status = json.loads((root / "deploy-status.json").read_text())
         assert status["status"] == "PACKAGED" and status["provider"] == "placed"

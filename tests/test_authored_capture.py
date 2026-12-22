@@ -3,6 +3,7 @@
 import json
 import os
 import operator
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -264,6 +265,42 @@ def test_frozen_rejects_changed_output(two_mlp, frozen, tmp_path, monkeypatch):
     monkeypatch.setattr(export_capture._Reference, "run", corrupt)
     with pytest.raises(ValueError, match="fixture 1: authored output differs from sealed reference"):
         export_capture.capture(ROOT, design, two_mlp.root, tmp_path / "changed", fixture=1)
+
+
+def test_later_fixtures_take_the_first_seal(two_mlp, frozen, tmp_path, monkeypatch):
+    from atlas_mlir.deploy_placed import PlacedStages
+    from atlas_mlir_native import export_capture
+
+    design, own = frozen
+    stages = PlacedStages(design, two_mlp, False)
+    stages.admit(two_mlp.root, tmp_path)
+    monkeypatch.setattr(export_capture, "subprocess", None)  # The second capture replays no goldens.
+    stages.for_fixture(1).admit(two_mlp.root, tmp_path / "1")
+    for name in ("seal.json", "goldens.safetensors"):
+        shared = (tmp_path / "1/capture/goldens" / name).read_bytes()
+        assert shared == (tmp_path / "capture/goldens" / name).read_bytes() == (own / "1/goldens" / name).read_bytes()
+
+
+@pytest.mark.parametrize("key, value, error", [
+    ("source_sha256", {"model.pt2": "0" * 64}, "another export"),
+    ("producer_sha256", "0" * 64, "seal differs"),
+    ("goldens_sha256", "0" * 64, "seal differs"),
+    ("hardware_sources", {"mxu.accum_torch": "0" * 64}, "another reference"),
+    ("torch", "0", "another reference"),
+    ("units", {"other": "mxu1"}, "units differ"),
+])
+def test_wrong_shared_seal_is_refused(two_mlp, frozen, tmp_path, key, value, error):
+    from atlas_mlir_native.export_capture import _hardware_outputs
+
+    wrong = tmp_path / "wrong"
+    shutil.copytree(frozen[1] / "0/goldens", wrong)
+    seal = json.loads((wrong / "seal.json").read_text())
+    case, units = two_mlp.fixtures[1], seal["units"]
+    _hardware_outputs(two_mlp, case, tmp_path / "right", units, wrong)
+    seal[key] = {**seal[key], **value} if isinstance(value, dict) else value
+    (wrong / "seal.json").write_text(json.dumps(seal))
+    with pytest.raises(ValueError, match=error):
+        _hardware_outputs(two_mlp, case, tmp_path / "refused", units, wrong)
 
 
 def test_pack_all_bf16_words(two_mlp):

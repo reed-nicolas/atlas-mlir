@@ -10,6 +10,7 @@ import math
 import operator
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -29,7 +30,7 @@ from merlin.oot.repository import hooks
 from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
-from atlas_mlir.exactness.goldens import hardware, replay, resolve_unit, select_units
+from atlas_mlir.exactness.goldens import SOURCES, hardware, replay, resolve_unit, select_units
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -1289,18 +1290,26 @@ def _occurrences(deployed, origins, converted, design, recipe):
     return occurrences
 
 
-def _hardware_outputs(bundle, case, target, units):
+def _hardware_outputs(bundle, case, target, units, sealed=None):
     # Replay the unchanged FX first. Its saved outputs precede the approved
     # truncating bias and sign clamp, so compare the authored graph to the
     # independent hardware replay of the same sealed inputs.
     producer = Path(__file__).parents[1] / "atlas_mlir/exactness/goldens.py"
-    choices = [arg for site, unit in units.items() for arg in ("--unit", f"{site}={unit}")]
-    subprocess.run([sys.executable, producer, bundle.fx_dir, target, *choices], check=True,
-                   env={**os.environ, "ATLAS_TORCHAO_ROOT": str(source_root())})
+    if sealed:
+        shutil.copytree(sealed, target)
+    else:
+        choices = [arg for site, unit in units.items() for arg in ("--unit", f"{site}={unit}")]
+        subprocess.run([sys.executable, producer, bundle.fx_dir, target, *choices], check=True,
+                       env={**os.environ, "ATLAS_TORCHAO_ROOT": str(source_root())})
     seal = json.loads((target / "seal.json").read_text())
     path = target / "goldens.safetensors"
     _require(seal["producer_sha256"] == sha256_file(producer) and seal["goldens_sha256"] == sha256_file(path),
              "hardware golden seal differs")
+    # The capture checked the atlas-torchao files against SOURCES when it loaded them.
+    _require(seal["hardware_sources"] == SOURCES and seal["torch"] == torch.__version__,
+             "hardware golden seal has another reference")
+    _require(seal["source_sha256"] == {name: bundle.inventory[f"fx/{name}"]["sha256"] for name in (
+        "model.pt2", "fixtures.safetensors", "parity.json", "policy.json")}, "hardware golden seal has another export")
     _require(seal["units"] == units, "hardware fixture units differ")
     record = seal["cases"][case.index]
     _require(record["inputs"] == {t.name: t.sha256() for t in case.inputs}, "hardware fixture inputs differ")
@@ -1383,8 +1392,10 @@ def _mxu1_outputs(bundle, case):
     }
 
 
-def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False):
-    """Capture one authenticated fixture and record operand identities before placement."""
+def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None):
+    """Capture one authenticated fixture and record operand identities before placement.
+
+    sealed is the goldens folder of another fixture of this export, whose seal covers every fixture."""
     bundle = load_export(source)
     case = bundle.fixtures[fixture]
     original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
@@ -1434,7 +1445,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     with torch.no_grad():
         export.run(*exported)
         outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
-    expected, rows = _hardware_outputs(bundle, case, output / "goldens", units)
+    expected, rows = _hardware_outputs(bundle, case, output / "goldens", units, sealed)
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
     wrong = check_sites(export, placed, origins, joined)
