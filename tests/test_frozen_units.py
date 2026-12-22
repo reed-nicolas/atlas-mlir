@@ -1025,6 +1025,16 @@ def test_a_lane_runs_on_the_panels_of_any_number_of_heads(tmp_path, heads):
         assert all(not str(call.args[0].target).startswith("aten.") for call in lanes(site)), site
 
 
+def test_a_lane_runs_on_the_panels_of_a_head_that_a_model_selects(tmp_path):
+    def use(y, cos, sin):
+        heads = y.view(1, -1, 2, 64).permute(2, 0, 1, 3)
+        return heads[0] * cos + heads[1] * sin
+
+    _, lanes = _capture_heads(tmp_path, use)
+    for site in ("mul", "mul_1"):
+        assert all(not str(call.args[0].target).startswith("aten.") for call in lanes(site)), site
+
+
 def test_a_lane_reads_the_lanes_that_a_model_pads(tmp_path):
     """They are values, unlike the padding of a tile. Eight rows under 24 fill the panels of the linear."""
     use = lambda y, z, _: torch.nn.functional.pad(y, (0, 0, 0, 8)) * z  # noqa: E731

@@ -14,7 +14,7 @@ _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.m
 _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default,
            torch.ops.aten.pad.default, torch.ops.aten.slice.Tensor, torch.ops.aten.cat.default,
            torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default,
-           torch.ops.aten.unsqueeze.default)
+           torch.ops.aten.unsqueeze.default, torch.ops.aten.select.int)
 _TURN = torch.ops.atlas_contract.transpose_fp8.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
 # Beside the lanes, the calls that work on each row of a tile alone, and that Atlas defines for every word. A live
