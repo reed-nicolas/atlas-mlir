@@ -21,12 +21,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: ucb-ee194-tapeout/npu_model
-          ref: b97b2f5a97e432141c4ef8504bec396651d77a8f
-          path: out/package-model
+          repository: ucb-ee194-tapeout/penguin-perfmodel
+          ref: 6184baa9c659e76b5cc6c053dfd2dac0b04f77b9
+          path: out/package-penguin
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.12'
       - name: Read compiler pins from the package requirements
         shell: bash
         run: |
@@ -45,7 +45,7 @@ jobs:
           path: out/package-merlin
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.12'
       - name: Save numerical interpreter
         shell: bash
         run: echo "MODEL_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
@@ -66,8 +66,8 @@ jobs:
         run: |
           "$MODEL_PYTHON" -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
           "$MODEL_PYTHON" -m pip install "$(echo dist/*.whl)[oot,test]" tabulate
-          "$MODEL_PYTHON" -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
-          cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$MODEL_PYTHON" -DATLAS_NPU_MODEL_ROOT="$GITHUB_WORKSPACE/out/package-model"
+          PYTHONPATH=python "$MODEL_PYTHON" -m atlas_mlir.exactness.penguin_model out/package-penguin
+          cmake -S . -B build -G Ninja -DMLIR_DIR="$CONDA_PREFIX/lib/cmake/mlir" -DPython3_EXECUTABLE="$MODEL_PYTHON" -DATLAS_PENGUIN_ROOT="$GITHUB_WORKSPACE/out/package-penguin"
           cmake --build build --parallel 2
           PYTHONPATH="$GITHUB_WORKSPACE/out/package-merlin/src:$GITHUB_WORKSPACE/out/package-merlin" ctest --test-dir build --output-on-failure --parallel 2 -E 'atlas-python-test_virtual_evaluator'
       - uses: actions/upload-artifact@v4
@@ -120,9 +120,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ucb-ee194-tapeout/penguin-perfmodel
+          ref: 6184baa9c659e76b5cc6c053dfd2dac0b04f77b9
+          path: out/package-penguin
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           name: atlas-mlir-linux-x86_64
@@ -131,12 +136,13 @@ jobs:
         run: |
           python -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
           python -m pip install "$(echo dist/*.whl)[oot,test]" tabulate
-          python -m pip install --no-deps --editable 'git+https://github.com/ucb-ee194-tapeout/npu_model@b97b2f5a97e432141c4ef8504bec396651d77a8f#egg=npu-model'
+          python -m atlas_mlir.exactness.penguin_model out/package-penguin
       - name: Requalify the CPU model with emitted programs
         env:
-          ATLAS_RUN_NPU_MODEL: '1'
+          ATLAS_PENGUIN_ROOT: ${{ github.workspace }}/out/package-penguin
+          MERLIN_PENGUIN_PERFMODEL: ${{ github.workspace }}/out/package-penguin/target/release/npu-model-rs
         run: |
           export ATLAS_OOT_BIN_DIR="$(python -c 'from atlas_mlir.toolchain import bin_dir; print(bin_dir())')"
           export TMPDIR="$RUNNER_TEMP/atlas-work"
           mkdir -p "$TMPDIR"
-          python -m pytest test/test_model_provenance.py test/test_virtual_evaluator*.py test/test_spill_model_execution.py -q --basetemp "$TMPDIR/pytest-numerical"
+          python -m pytest test/test_virtual_evaluator*.py test/test_spill_model_execution.py -q --basetemp "$TMPDIR/pytest-numerical"
