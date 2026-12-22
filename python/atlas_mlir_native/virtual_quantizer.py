@@ -7,6 +7,8 @@ tile with the signed exponent read from its second port. Every port owns one
 2,048-byte slot. The standard compiler owns resource placement, waits,
 scheduling, and contracts.
 """
+from itertools import accumulate
+
 from .scalar_ssa import ScalarBuilder
 
 STATE = '!atlas.virtual_state'
@@ -91,9 +93,13 @@ def exponent(b, maximum):
     return b.select(selected, b.constant(ABSENT), b.compare('ne', maximum, zero))
 
 
-def peaks(entry, base, count):
-    """Store the exponent of each of `count` BF16 tiles in the matching result cell, one tile after another."""
-    abi = _abi(entry, base, ["bf16"] * count, ["i32"] * count)
+def peaks(entry, base, chains):
+    """Store the exponent of the largest finite magnitude of each chain of BF16 tiles, one tile after another.
+
+    `chains` gives the number of tiles in each chain, in port order. A chain keeps its largest magnitude in a
+    register and stores the exponent after its last tile.
+    """
+    abi = _abi(entry, base, ["bf16"] * sum(chains), ["i32"] * len(chains))
     b = Builder()
     c, add = b.constant, lambda lhs, rhs: b.binary('add', lhs, rhs)
     state = b.op('virtual_start', [], [], [STATE])
@@ -101,7 +107,9 @@ def peaks(entry, base, count):
     zeros = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), c(127)],
                  [BF16, 'i32'], [FP8])
     state = b.save(state, cell, zeros, FP8)
-    for n, (source, result) in enumerate(zip(abi["inputs"], abi["outputs"], strict=True)):
+    ends = dict(zip(accumulate(chains), abi["outputs"], strict=True))
+    held = None
+    for n, source in enumerate(abi["inputs"]):
         ds, tile = b.op('virtual_dma_load_bf16', [state, c(source["address"]), c(PORT)], [STATE, 'i32', 'i32'],
                         [STATE, BF16])
         extrema = []
@@ -126,11 +134,16 @@ def peaks(entry, base, count):
         update = b.binary('and', b.compare('ult', f'%lm{n}', val), b.compare('ult', val, c(0x7f80)))
         b.emit(f'cf.br ^lane{n}({ls}, {add(f"%li{n}", c(1))}, {b.select(val, f"%lm{n}", update)} : {STATE}, i32, i32)')
         b.emit(f'^join{n}(%js{n}: {STATE}, %jm{n}: i32):')
-        state = b.op('virtual_slot_store', [f'%js{n}', cell, exponent(b, f'%jm{n}'), c(0)],
-                     [STATE, SLOT, 'i32', 'i32'], [STATE], 'kind = "sw", byte_offset = 0 : i32')
-        state, word = b.op('virtual_restore', [state, cell], [STATE, SLOT], [STATE, FP8])
-        state = b.op('virtual_dma_store_fp8', [state, word, c(result["address"]), c(CELL)],
-                     [STATE, FP8, 'i32', 'i32'], [STATE])
+        state = f'%js{n}'
+        # Magnitudes order as their exponents do, and a tile with no finite value holds zero.
+        held = f'%jm{n}' if held is None else b.select(f'%jm{n}', held, b.compare('ult', held, f'%jm{n}'))
+        if n + 1 in ends:
+            state = b.op('virtual_slot_store', [state, cell, exponent(b, held), c(0)],
+                         [STATE, SLOT, 'i32', 'i32'], [STATE], 'kind = "sw", byte_offset = 0 : i32')
+            state, word = b.op('virtual_restore', [state, cell], [STATE, SLOT], [STATE, FP8])
+            state = b.op('virtual_dma_store_fp8', [state, word, c(ends[n + 1]["address"]), c(CELL)],
+                         [STATE, FP8, 'i32', 'i32'], [STATE])
+            held = None
     return b.module(state, abi), abi
 
 

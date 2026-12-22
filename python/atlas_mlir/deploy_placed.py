@@ -65,7 +65,7 @@ _LAYOUT = ('aten._to_copy.default', 'aten.cat.default', 'aten.expand.default', '
 
 
 # The integer exponent arithmetic that a site with a scale computed at run time leaves on the host.
-_PACK_SCALE = ('aten.amax.default', 'aten.clamp.default', 'aten.mul.Tensor', 'aten.ne.Scalar', 'aten.sub.Tensor')
+_PACK_SCALE = ('aten.clamp.default', 'aten.mul.Tensor', 'aten.ne.Scalar', 'aten.sub.Tensor')
 _PRODUCT_SCALE = ('aten.add.Tensor', 'aten.clamp.default', 'aten.__rshift__.Scalar', 'aten.sub.Tensor', 'aten.mul.Tensor',
                   'aten.view.dtype')
 _SCALE = {'atlas.quantize_act.default': _PACK_SCALE, 'atlas.qk_matmul.default': _PRODUCT_SCALE,
@@ -163,12 +163,18 @@ def lanes_match(launched, engine, raw):
     """
     import torch
 
-    captured = Counter()
+    captured, chains = Counter(), {}
     for node in engine.module.graph.nodes:
         if node.op == 'call_function' and getattr(node.target, 'namespace', None) == 'atlas_contract':
-            values = [engine.env[v] for v in (*node.args, node) if isinstance(v, torch.fx.Node)]
-            if any(v.dtype == torch.int32 for v in values):
-                captured[tuple(map(raw, values[:-1])), raw(values[-1])] += 1
+            operands = [v for v in node.args if isinstance(v, torch.fx.Node)]
+            if any(engine.env[v].dtype == torch.int32 for v in (*operands, node)):
+                # A seed is the result of the same lane on the tile before. It stays on the device, so a
+                # launch shows the tiles of the whole chain and the result of its last call.
+                seeded = [v for v in operands[1:] if v.target is node.target]
+                chains[node] = (*(tile for v in seeded for tile in chains[v]),
+                                *(raw(engine.env[v]) for v in operands if v not in seeded))
+                if not any(user.target is node.target and node in user.args[1:] for user in node.users):
+                    captured[chains[node], raw(engine.env[node])] += 1
     return Counter(launched) == captured
 
 
@@ -331,7 +337,7 @@ class PlacedStages:
         from merlin.compiler.placement import outlined
 
         separate = self.design.software['programming']['separate_port_types']
-        ports = {}
+        ports, chains = {}, {}
         for index, group in enumerate(self.groups):
             _, receipt = self.images[group['symbol']]
             module = ir.parse(receipt.with_name('input.mlir').read_text())
@@ -339,11 +345,15 @@ class PlacedStages:
             for dispatch in outlined.dispatches(module):
                 types = [str(v.type.element_type) for v in (*dispatch.call.operands, *dispatch.call.results)]
                 if set(types) & set(separate):
-                    # Each call of such a lane reads launch arguments and returns one launch result.
+                    # Each call of such a lane reads launch arguments, or the result of the call before it in
+                    # the same image as its seed. The last call of such a chain returns one launch result.
                     result, = dispatch.call.results
-                    ports.setdefault(index, []).append((
-                        [entry.args.index(v) for v in dispatch.call.operands],
-                        list(entry.last_op.operands).index(result), types[-1] in separate))
+                    operands = dispatch.call.operands
+                    chains[result] = [*(a for v in operands if v in chains for a in chains[v]),
+                                      *(entry.args.index(v) for v in operands if v not in chains)]
+                    if result in entry.last_op.operands:
+                        ports.setdefault(index, []).append((
+                            chains[result], list(entry.last_op.operands).index(result), types[-1] in separate))
         return ports
 
     def measure(self, context, out):
@@ -357,11 +367,8 @@ class PlacedStages:
                 or source['bundle_sha256'] != digest(out / 'capture/bundle/bundle.json')):
             raise Refusal('placed capture differs from the selected source')
         self._check_rows(source, out / 'capture/deployed.pt2')
-        # A head of several panels takes the integer maximum of its panel exponents on the host,
-        # so its quantizer is counted as a host site.
-        maxima = source['host_maxima']
-        sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced' and r['site'] not in maxima]
-        self.host_ops = source['host_operations'] + [{'site': site, 'target': 'aten.amax.default'} for site in maxima]
+        sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
+        self.host_ops = source['host_operations']
         self.lane_ports = self._lane_ports()
         unplanned = unplanned_host_calls(source, self.host_sites)
         # A planned call may leave no operation. Placed execution shows on every input that it hands on its input.
@@ -369,7 +376,7 @@ class PlacedStages:
         if unplanned & self.host_sites:
             raise Refusal('outlined host operations differ from capture')
         accounted = sites + [op['site'] for op in self.host_ops]
-        if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) + len(maxima) != len(source['reports']):
+        if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
             raise Refusal('placed image must cover every authored site')
         self.sites = sites
         context.update(authored_export=self.source, fixture=self.fixture, authored_hashes=self.hashes,

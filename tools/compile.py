@@ -139,7 +139,7 @@ def checked_input(source: Path, context: dict):
     if generated:
         if len(identity) != 1:
             raise ValueError("a lane with a separate port type takes its own image")
-        # An integer result takes both extrema of its tile by row and by tile, and the image zeroes one cell.
+        # An integer result takes both extrema of each of its tiles by row and by tile, and the image zeroes one cell.
         expected = (Counter(dict.fromkeys(
             ("VREDMAX_ROW_BF16", "VREDMAX_BF16", "VREDMIN_ROW_BF16", "VREDMIN_BF16"), len(vectors)), VFP8PACK=1)
             if vectors[0].call.results[0].type.element_type == i32 else Counter(VFP8PACK=len(vectors)))
@@ -376,6 +376,17 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
     return dict(sorted(counts.items())), acknowledged, packed, binary_words
 
 
+def chain_lengths(calls):
+    """The number of exponent calls in each chain, where a second operand is the result of the call before it."""
+    lengths = []
+    for n, op in enumerate(calls):
+        _, *seed = op.operands
+        if seed and (n == 0 or seed != list(calls[n - 1].results)):
+            raise ValueError("an exponent seed is the result of the call before it")
+        lengths[-1:] = [lengths[-1] + 1] if seed else [*lengths[-1:], 1]
+    return lengths
+
+
 def lower_live(text, base):
     """Generate the exponent image or the live pack image."""
     from merlin.compiler.frontend.ir import entry_function
@@ -385,13 +396,16 @@ def lower_live(text, base):
     entry = function.body.block
     *calls, result = entry.ops
     args, name = list(entry.args), function.sym_name.data
-    if ([v for op in calls for v in op.results] != list(result.operands)
-            or any(v not in args for op in calls for v in op.operands)):
-        raise ValueError("a live quantization image requires host operands and every result in order")
+    results = [v for op in calls for v in op.results]
     if calls[0].results[0].type.element_type == i32:
-        if [v for op in calls for v in op.operands] != args:
-            raise ValueError("an exponent image requires one tile per call in order")
-        return virtual_quantizer.peaks(name, base, len(calls))
+        # Each call reduces one tile. A seed stays on the device, and the last call of a chain returns its result.
+        chains = chain_lengths(calls)
+        ends = [v for v, later in zip(results, [*calls[1:], None]) if later is None or len(later.operands) == 1]
+        if [op.operands[0] for op in calls] != args or ends != list(result.operands):
+            raise ValueError("an exponent image requires one tile per call in order and one result per chain")
+        return virtual_quantizer.peaks(name, base, chains)
+    if results != list(result.operands) or any(v not in args for op in calls for v in op.operands):
+        raise ValueError("a live quantization image requires host operands and every result in order")
     ports = ["i32" if v.type.element_type == i32 else "bf16" for v in args]
     return virtual_quantizer.packs(name, base, ports, [tuple(args.index(v) for v in op.operands) for op in calls])
 

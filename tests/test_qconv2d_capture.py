@@ -422,12 +422,13 @@ def test_scale_arithmetic_stays_on_the_host_only_for_its_own_site():
     source = {"reports": [{"site": site, "status": "replaced", "overload": o} for site, o in overloads.items()],
               "host_operations": [{"site": "select", "target": "aten.select.int"},
                                   {"site": "user", "target": "aten.add.Tensor"}],
-              "lineage": {"live": ["peak", "amax", "sub", "pack"], "fixed": ["full", "code", "shift"],
+              "lineage": {"live": ["peak", "next", "amax", "sub", "pack"], "fixed": ["full", "code", "shift"],
                           "product": ["tile", "restore", "sum", "bits"], "linear": ["weights", "extra"],
                           "select": ["select"], "user": ["user"]},
               "occurrences": {
                   "peak": call("live", "atlas_contract.peak_exponent.default", "x"),
-                  "amax": call("live", "aten.amax.default", "peak"), "sub": call("live", "aten.sub.Tensor", "amax"),
+                  "next": call("live", "atlas_contract.peak_exponent.default", "y", "peak"),
+                  "amax": call("live", "aten.amax.default", "next"), "sub": call("live", "aten.sub.Tensor", "next"),
                   "pack": call("live", "atlas_contract.pack_scaled.default", "x", "sub"),
                   "code": call("fixed", "atlas_contract.pack_fp8.default", "x"),
                   "shift": call("fixed", "aten.sub.Tensor", "full"),
@@ -438,13 +439,14 @@ def test_scale_arithmetic_stays_on_the_host_only_for_its_own_site():
                   "weights": call("linear", "merlin_contract.tile.default", "code", "w"),
                   "extra": call("linear", "aten.add.Tensor", "weights", "b"),
                   "select": call("select", "aten.select.int", "x"), "user": call("user", "aten.add.Tensor", "x", "y")}}
-    host = {"amax", "sub", "sum", "bits", "full", "user"}
+    host = {"sub", "sum", "bits", "full", "user"}
     # An absent planned call is reported. Placed execution decides whether it hands on its input.
     assert not unplanned_host_calls(source, host | {"select"}) and unplanned_host_calls(source, host) == {"select"}
     assert unplanned_host_calls(source, host - {"user"}) == {"select", "user"}
     host.add("select")
-    # An add of a site with no scale, a product's restore, a lane, and a fixed pack's arithmetic are refused.
-    for name in ("extra", "restore", "pack", "peak", "code", "shift", "unknown"):
+    # An add of a site with no scale, a product's restore, a lane, a seeded lane, a maximum of exponents on the
+    # host, and a fixed pack's arithmetic are refused.
+    for name in ("extra", "restore", "pack", "peak", "next", "amax", "code", "shift", "unknown"):
         assert unplanned_host_calls(source, host | {name}) == {name}
 
 

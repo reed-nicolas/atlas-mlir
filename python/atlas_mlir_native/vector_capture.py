@@ -56,18 +56,23 @@ ABSENT = -1 << 31
 
 
 @torch.library.custom_op("atlas_contract::peak_exponent", mutates_args=())
-def peak_exponent(value: torch.Tensor) -> torch.Tensor:
-    """Floor of log2 of the largest finite magnitude of one tile, or ABSENT when it has none."""
+def peak_exponent(value: torch.Tensor, seed: torch.Tensor | None = None) -> torch.Tensor:
+    """Floor of log2 of the largest finite magnitude of one tile, or ABSENT when it has none.
+
+    A seed is the exponent of the tiles before this one, and the result is the larger of the two.
+    """
     if value.dtype != torch.bfloat16 or value.shape != (32, 32):
         raise ValueError("expected one BF16 tile")
+    if seed is not None and (seed.dtype != torch.int32 or seed.shape != (1, 1)):
+        raise ValueError("expected one signed tile exponent as the seed")
     magnitude = value.float().abs()
     peak = torch.where(magnitude.isfinite(), magnitude, 0).max()
     exponent = int(torch.frexp(peak).exponent) - 1 if peak else ABSENT
-    return torch.full((1, 1), exponent, dtype=torch.int32)
+    return torch.full((1, 1), exponent if seed is None else max(exponent, int(seed)), dtype=torch.int32)
 
 
 @peak_exponent.register_fake
-def _peak_fake(value):
+def _peak_fake(value, seed=None):
     return torch.empty((1, 1), dtype=torch.int32)
 
 
@@ -141,6 +146,12 @@ def decompositions(design):
         init, body = emit(source, operation, scale_code=scale)
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
 
+    def peak(operands, metadata, _):
+        # A seeded reduction starts from its second operand and needs no initial value of its own.
+        init, body = emit(operands[0], "finite_peak_exponent", exponent=operands[1] if len(operands) > 1 else None)
+        return DecompResult(ops=[op for op in (init, body) if op is not None], result=body.results[0],
+                            pattern_hint="unary_lane")
+
     def scaled(operands, metadata, _):
         init, body = emit(operands[0], "exponent_scaled_e4m3_rne", exponent=operands[1])
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
@@ -155,6 +166,6 @@ def decompositions(design):
         "atlas_contract.bias_bf16.default": partial(binary, "bias", "bias"),
         "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
-        "atlas_contract.peak_exponent.default": partial(lower, "finite_peak_exponent"),
+        "atlas_contract.peak_exponent.default": peak,
         "atlas_contract.pack_scaled.default": scaled,
     }

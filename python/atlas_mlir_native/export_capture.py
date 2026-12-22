@@ -114,9 +114,14 @@ def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32, *, hea
         # Each head takes whole tiles. A padded zero has no exponent, and its code is cropped.
         whole = x if m % 32 == k % 32 == 0 else torch.nn.functional.pad(x, (0, -k % 32, 0, -m % 32))
         tiles = _split(whole)
-        # The host takes the integer maximum of each head's tile exponents and subtracts the design's headroom.
+        # Each head reduces its tiles in one chain: a tile after the first starts from the exponent before it,
+        # so the last one holds the head's maximum. The host subtracts the design's headroom.
         # A head with no finite value scales by one.
-        peak = _join([vector_capture.peak_exponent(tile) for tile in tiles], 0).reshape(heads, -1).amax(1, True)
+        peaks, chain = [], len(tiles) // heads
+        for n, tile in enumerate(tiles):
+            peaks.append(vector_capture.peak_exponent(tile, peaks[-1]) if n % chain
+                         else vector_capture.peak_exponent(tile))
+        peak = _join(peaks[chain - 1::chain], 0)
         # -133 is the least BF16 exponent, so the clamp only keeps an absent peak from wrapping.
         exponent = (peak.clamp(-133) - headroom) * (peak != vector_capture.ABSENT)
         scales = [exponent[head:head + 1] for head in range(heads)] if heads > 1 else [exponent]
@@ -146,8 +151,12 @@ def _panel_relu(x):
     return _crop([vector_capture.relu_bf16(panel) for panel in _split(x)], x.shape)
 
 
-def pack_rule(scale, headroom):
-    """Keep live per-head reductions intact, and panelize only fixed scales."""
+def pack_rule(scale, headroom, slots):
+    """Keep live per-head reductions intact, and panelize only fixed scales.
+
+    A head reduces its tiles in one chain, and a chain stays in one image, which reads at most `slots` tiles.
+    A head of more tiles is refused by name.
+    """
     def check(node):
         if node.args[1] == "dynamic":
             if (node.args[2:5] != ("head", "ref", None) or node.args[5] not in ("uint8", "float8_e4m3fn")
@@ -158,6 +167,9 @@ def pack_rule(scale, headroom):
             shape = node.args[0].meta["val"].shape
             if any(n <= 0 for n in shape) or len(shape) < 2:
                 return "requires nonempty heads"
+            tiles = -(-shape[-2] // 32) * -(-shape[-1] // 32)
+            if tiles > slots:
+                return f"requires heads of at most {slots} tiles, and a head here has {tiles}"
             return None
         if (node.args[1] != "static" or type(node.args[4]) is not int
                 or not scale["exponent"][0] <= node.args[4] <= scale["exponent"][1]
@@ -778,7 +790,8 @@ def quantizer(design, source, bundle, bindings, selected=None):
     from . import row_capture
 
     return row_capture.quantizer(design, row_capture.design_rows(), quantizer_type=_ExportQuantizer, extra_rules=[
-        pack_rule(scale, design.software["programming"]["scaled_pack_headroom"]),
+        pack_rule(scale, design.software["programming"]["scaled_pack_headroom"],
+                  design.software["programming"]["image_capacity"]["input_slots"]),
         AuthoredRule(torch.ops.atlas.qk_matmul.default, None, _head_check, "atlas.qk_matmul", bind=bind_product),
         AuthoredRule(torch.ops.atlas.pv_matmul.default, None, _head_check, "atlas.pv_matmul", bind=bind_product),
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
@@ -1124,7 +1137,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             else:
                 exponent, layout = claim(node, aten.reshape.default)
                 _require(layout == [*shape[:-2], 1, 1], "changed live exponent layout")
-            # Both results share the tile exponents, their integer maximum on the host, and the bias.
+            # Both results share the chained tile exponents and the bias.
             _require(seen.setdefault(producer, exponent) is exponent, "changed shared operand")
             biased, present = claim(exponent, aten.mul.Tensor)
             peak, missing = claim(present, aten.ne.Scalar)
@@ -1133,11 +1146,17 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             headroom = design.software["programming"]["scaled_pack_headroom"]
             _require(same is peak and (least, bias, missing) == (-133, headroom, vector_capture.ABSENT),
                      "changed live exponent")
-            table, *reduction = claim(peak, aten.amax.default)
-            table, layout = claim(table, aten.reshape.default)
-            _require(reduction == [[1], True] and layout == [heads, -1], "changed live exponent maximum")
-            count = math.prod(whole[-2:]) // 1024 * heads
-            peaks = [claim(part, contract.peak_exponent.default)[0] for part in parts(table, count, 0)]
+            # Each head's exponent ends a chain over its own tiles: the first tile has no seed, and each
+            # later one is seeded with the tile before it.
+            peaks, chain = [], math.prod(whole[-2:]) // 1024
+            for last in parts(peak, heads, 0):
+                tiles_of_head = []
+                while last is not None:
+                    tile, *seed = claim(last, contract.peak_exponent.default)
+                    tiles_of_head.append(tile)
+                    last, = seed or [None]
+                _require(len(tiles_of_head) == chain, "changed live exponent chain")
+                peaks += tiles_of_head[::-1]
             _require(index == 1 or peaks == list(tiles), "changed live pack operand")
             value = unsplit(peaks, whole)
             if whole != shape:
@@ -1350,7 +1369,7 @@ def _occurrences(deployed, origins, converted, design, recipe):
                          f"{name}: lost MLIR provenance")
             # Walk the data edge through the reshape and the padded im2col gather.
             edge = value.owner
-            if node.target in (torch.ops.aten.im2col.default, torch.ops.aten.reshape.default, torch.ops.aten.amax.default):
+            if node.target in (torch.ops.aten.im2col.default, torch.ops.aten.reshape.default):
                 operation = converted.fx_operations[edge]
                 while edge.operands and converted.fx_operations.get(edge.operands[0].owner) == operation:
                     edge = edge.operands[0].owner
@@ -1557,10 +1576,6 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
         "host_operations": _host_operations(original, reports), "row_programs": row_programs,
-        # A head of several panels takes the integer maximum of its panel exponents on the host.
-        "host_maxima": sorted(owners[node.name] for node in deployed.graph.nodes
-                              if node.target is torch.ops.aten.amax.default and node.name in owners
-                              and node.args[0].meta["val"].shape[1] > 1),
         # Live ports carry row-major 32 by 32 panels of these logical tensors (see panels and assemble).
         "panels": {"input": layout and list(layout), "output": list(shapes[0]) if panelled else None},
     })

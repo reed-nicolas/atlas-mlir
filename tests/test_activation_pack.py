@@ -24,7 +24,7 @@ def test_fp32_rounds_to_bf16_before_pack(tmp_path):
     # Just above an E4M3 tie, still a tie after BF16 rounding.
     x = torch.tensor([1.06251, -1.06251, 1.07, 0.0]).repeat(1, 50, 8)
     source = torch.export.export(Pack(), (x,))
-    rule = capture.pack_rule({"exponent": [-127, 127]}, 8)
+    rule = capture.pack_rule({"exponent": [-127, 127]}, 8, 128)
     model, _ = rewrite(source, AuthoredQuantizer([rule]))
     path = tmp_path / "pack.pt2"
     torch.export.save(torch.export.export(model, (x,)), path)
@@ -46,8 +46,12 @@ class LivePack(torch.nn.Module):
         return torch.ops.atlas.quantize_act.default(x, "dynamic", "head", "ref", None, "uint8")
 
 
-def _lane_image(design, tmp_path, name, tiles):
-    """Place `tiles` calls of one live lane alone, compile their device image, and return its runner."""
+def _lane_image(design, tmp_path, name, tiles, chain=1):
+    """Place `tiles` calls of one live lane alone, compile their device image, and return its runner.
+
+    Exponent calls come in chains, each call seeded with the one before it. `chain` is their common length
+    or the length of each.
+    """
     from pathlib import Path
     import sys
     from types import SimpleNamespace
@@ -64,13 +68,20 @@ def _lane_image(design, tmp_path, name, tiles):
     side = design.software["configuration"]["tile"]
     source, scale = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
     if name == "peak_exponent":
-        body = func.FuncOp("forward", ([source] * tiles, [scale] * tiles))
-        ops = [emit(arg, "finite_peak_exponent") for arg in body.args]
+        lengths = [chain] * (tiles // chain) if type(chain) is int else list(chain)
+        first = {sum(lengths[:n]) for n in range(len(lengths))}
+        body = func.FuncOp("forward", ([source] * tiles, [scale] * len(lengths)))
+        ops = []
+        for n, arg in enumerate(body.args):
+            ops.append(emit(arg, "finite_peak_exponent", exponent=None if n in first else ops[-1][1].results[0]))
+        results = [ops[n - 1][1].results[0] for n in sorted(first | {tiles})[1:]]
+        name = f"{name}_{'_'.join(map(str, lengths))}"
     else:
         codes = builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))
         body = func.FuncOp("forward", ([*[source] * tiles, scale], [codes] * tiles))
         ops = [emit(arg, "exponent_scaled_e4m3_rne", exponent=body.args[-1]) for arg in body.args[:-1]]
-    body.body.block.add_ops([*(op for pair in ops for op in pair), func.ReturnOp(*(pair[1].results[0] for pair in ops))])
+        results = [pair[1].results[0] for pair in ops]
+    body.body.block.add_ops([*(op for pair in ops for op in pair if op is not None), func.ReturnOp(*results)])
     program = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([body])))
     capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
     lowered = lower_prepared(program, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
@@ -87,6 +98,9 @@ def _lane_image(design, tmp_path, name, tiles):
                     "--context", "context.json", "--out", name], cwd=tmp_path, check=True)
     abi = json.loads((tmp_path / name / "abi.json").read_text())
     code = (tmp_path / name / "program.bin").read_bytes()
+    # The image halts once, at its last word, so it can join its neighbors in one launch.
+    words = [code[at:at + 4] for at in range(0, len(code), 4)]
+    assert words.index((0x73).to_bytes(4, "little")) == len(words) - 1
 
     def run(*inputs):
         poison = [b"\xa5" * port.get("logical_bytes", port["bytes"]) for port in abi["outputs"]]
@@ -121,7 +135,8 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
     x[0, 3] = torch.arange(4096).reshape(64, 64)
     source = torch.export.export(LivePack(), (x,))
     headroom = design.software["programming"]["scaled_pack_headroom"]
-    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom)]))
+    slots = design.software["programming"]["image_capacity"]["input_slots"]
+    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom, slots)]))
     path = tmp_path / "live.pt2"
     torch.export.save(torch.export.export(model, (x,)), path)
     deployed = torch.export.load(path)
@@ -129,7 +144,15 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
     _, sites = capture.convert_checked(deployed, (x,), origins, design, capture.vector_capture.decompositions(design))
     targets = [row["target"] for row in sites.values()]
     assert targets.count("atlas_contract.peak_exponent.default") == targets.count("atlas_contract.pack_scaled.default") == 16
+    seeds = [n for n in deployed.graph.nodes if n.target is torch.ops.atlas_contract.peak_exponent.default]
+    # Each head is one chain of four: only its first tile has no seed, and each seed is the tile before it.
+    assert [len(n.args) for n in seeds] == [1, 2, 2, 2] * 4
+    assert all(n.args[1] is seeds[i - 1] for i, n in enumerate(seeds) if i % 4)
+    assert not any(n.target is torch.ops.aten.amax.default for n in deployed.graph.nodes)
     peaks, packs = (_lane_image(design, tmp_path, name, 4) for name in ("peak_exponent", "pack_scaled"))
+    # One image of two heads, each a chain of four tiles, and one whose chains differ in length.
+    heads = _lane_image(design, tmp_path, "peak_exponent", 8, chain=4)
+    mixed = _lane_image(design, tmp_path, "peak_exponent", 8, chain=(2, 1, 1, 4))
     for change in (False, True):
         if change:
             x[0, 3, 5, 5] = 2.0 ** 13
@@ -138,7 +161,13 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
             tiles = [capture._bytes(x[0, head, r:r + 32, c:c + 32]) for r in (0, 32) for c in (0, 32)]
             found = [int.from_bytes(word, "little", signed=True) for word in peaks(*tiles)]
             assert found == [_peak_reference(tile) for tile in tiles]
-            # The host takes the integer maximum of the four panel exponents, then the bias and the zero rule.
+            # The chain returns the largest of the four panel exponents in one cell, beside another head's.
+            other = [capture._bytes(x[0, head - 1, r:r + 32, c:c + 32]) for r in (0, 32) for c in (0, 32)]
+            chained = [int.from_bytes(word, "little", signed=True) for word in heads(*other, *tiles)]
+            assert chained == [max(map(_peak_reference, other)), max(found)]
+            parts = [int.from_bytes(word, "little", signed=True) for word in mixed(*tiles, *other)]
+            assert parts == [max(found[:2]), found[2], found[3], max(map(_peak_reference, other))]
+            # The host applies the bias and the zero rule.
             scale = max(found) - 8 if max(found) != -1 << 31 else 0
             assert scale == int(exponent[0, head])
             packed = packs(*tiles, scale.to_bytes(4, "little", signed=True))
@@ -149,10 +178,46 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
         if change:
             assert int(exponent[0, 3]) != original
         original = int(exponent[0, 3])
+    # A seed from another head, a chain that skips a tile, a first tile with a seed, and a wrong bias.
+    for node, seed, refusal in ((seeds[5], seeds[0], "changed"), (seeds[2], seeds[0], "changed live exponent chain"),
+                                (seeds[4], seeds[3], "changed"), (seeds[3], None, "changed live exponent chain")):
+        kept = node.args
+        node.args = (node.args[0], seed) if seed is not None else node.args[:1]
+        with pytest.raises(ValueError, match=refusal):
+            capture.lineage(source, deployed, reports, {}, design)
+        node.args = kept
+    capture.lineage(source, deployed, reports, {}, design)
     projection, = (n for n in deployed.graph.nodes if n.target is torch.ops.aten.sub.Tensor)
     projection.update_arg(1, 7)
     with pytest.raises(ValueError, match="changed live exponent"):
         capture.lineage(source, deployed, reports, {}, design)
+
+
+def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_path):
+    from merlin.contracts import load_design
+
+    activate()
+    import exporter.atlas_fx_ops  # noqa: F401
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    programming = design.software["programming"]
+    slots = programming["image_capacity"]["input_slots"]
+    rule = capture.pack_rule({}, programming["scaled_pack_headroom"], slots)
+    # The largest head that one image reads is one chain, and its image returns the head's exponent.
+    x = torch.randn((1, 32 * slots, 32), generator=torch.Generator().manual_seed(11)).bfloat16()
+    x[0, 32 * (slots - 1)] = 2.0 ** 40
+    model, _ = rewrite(torch.export.export(LivePack(), (x,)), AuthoredQuantizer([rule]))
+    deployed = torch.export.export(model, (x,))
+    seeds = [n for n in deployed.graph.nodes if n.target is torch.ops.atlas_contract.peak_exponent.default]
+    assert [len(n.args) for n in seeds] == [1] + [2] * (slots - 1)
+    assert [capture._bytes(value) for value in deployed.module()(x)] == [capture._bytes(value) for value in LivePack()(x)]
+    tiles = [capture._bytes(x[0, row:row + 32]) for row in range(0, 32 * slots, 32)]
+    found, = _lane_image(design, tmp_path, "peak_exponent", slots, chain=slots)(*tiles)
+    assert int.from_bytes(found, "little", signed=True) == max(map(_peak_reference, tiles)) == 40
+    # One tile more would cut the chain, so the capture refuses that head by name.
+    wide = torch.zeros((1, 32 * (slots + 1), 32), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=f"heads of at most {slots} tiles, and a head here has {slots + 1}"):
+        rewrite(torch.export.export(LivePack(), (wide,)), AuthoredQuantizer([rule]))
 
 
 def test_live_pack_operators_on_every_bf16_word():
@@ -175,6 +240,9 @@ def test_live_pack_operators_on_every_bf16_word():
                     else field - 127 if field else fraction.bit_length() - 134)
         tile[5, 7] = x[word]
         assert int(vector.peak_exponent(tile)) == expected, word
+        # A seed of either sign, and the absent one, gives the larger of the two.
+        for seed in (vector.ABSENT, -(word % 150) - 1, word % 130):
+            assert int(vector.peak_exponent(tile, torch.full((1, 1), seed, dtype=torch.int32))) == max(expected, seed)
     quantize = torch.ops.atlas.quantize_act.default
     tiles = x.reshape(64, 32, 32)
     for exponent in range(-127, 128):
@@ -199,7 +267,8 @@ def test_live_head_pack_pads_heads_to_whole_tiles(tmp_path):
     x[1, 2, 16, 39] = torch.inf
     source = torch.export.export(LivePack(), (x,))
     headroom = design.software["programming"]["scaled_pack_headroom"]
-    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom)]))
+    slots = design.software["programming"]["image_capacity"]["input_slots"]
+    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom, slots)]))
     path = tmp_path / "live.pt2"
     torch.export.save(torch.export.export(model, (x,)), path)
     deployed = torch.export.load(path)
@@ -325,7 +394,8 @@ def _saved_product(tmp_path):
     inputs = tuple(torch.randn((1, 2, 32, 32), generator=rng).to(torch.bfloat16) for _ in range(2))
     source = torch.export.export(LiveProduct(), inputs)
     headroom = design.software["programming"]["scaled_pack_headroom"]
-    rules = [capture.pack_rule({}, headroom),
+    slots = design.software["programming"]["image_capacity"]["input_slots"]
+    rules = [capture.pack_rule({}, headroom, slots),
              AuthoredRule(torch.ops.atlas.qk_matmul.default, None, capture._head_check, "atlas.qk_matmul", bind=bind)]
     model, reports = rewrite(source, AuthoredQuantizer(rules))
     path = tmp_path / "product.pt2"
@@ -403,3 +473,17 @@ def test_lane_launches_must_equal_the_captured_calls():
     assert not lanes_match(launches(peak + 1), engine, raw)
     assert not lanes_match(launches(peak)[1:], engine, raw)
     assert not lanes_match(launches(peak) + launches(peak)[:1], engine, raw)
+
+    class Chain(torch.nn.Module):
+        def forward(self, x, y):
+            return vector_capture.peak_exponent(y, vector_capture.peak_exponent(x))
+
+    y = x * 64
+    engine = torch.fx.Interpreter(torch.export.export(Chain(), (x, y)).module(), garbage_collect_values=False)
+    both = engine.run(x, y)
+    assert int(both) == int(peak) + 6
+    # A seed stays on the device, so one launch shows both tiles in order and the result of the last call.
+    assert lanes_match([((raw(x), raw(y)), raw(both))], engine, raw)
+    for wrong in ([((raw(x), raw(y)), raw(peak))], [((raw(y), raw(x)), raw(both))], [((raw(y),), raw(both))],
+                  [((raw(x),), raw(peak)), ((raw(y),), raw(both))]):
+        assert not lanes_match(wrong, engine, raw)
