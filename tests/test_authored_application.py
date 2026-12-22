@@ -82,6 +82,30 @@ def test_fused_host_operations_round_each_bf16_result(tmp_path):
     assert output.read_text().count("arith.truncf") == 2
 
 
+def test_a_host_region_takes_one_pointer_list_and_records_it(tmp_path):
+    import json
+
+    from atlas_mlir_native.authored_application import _host_objects
+    from atlas_mlir_native.authored_host import compile_static_host
+    from merlin.runtime.abi import POINTER_LIST_ABI
+    from merlin.runtime.host_phase import HostProfile
+
+    source, directory = tmp_path / "host.mlir", tmp_path / "rv64"
+    directory.mkdir()
+    source.write_text("""func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+      return %b, %a : tensor<4xf32>, tensor<4xf32>
+    }""")
+    rv64, params, temporary = compile_static_host(source, directory, HostProfile.load(Path(__file__).parents[1]))
+    assert (len(params), temporary) == (4, 0)
+    assert "llvm.func @forward(%arg0: !llvm.ptr, %arg1: !llvm.ptr)" in (directory / "host.llvm.mlir").read_text()
+    record = json.loads((directory / "compile.json").read_text())
+    assert record["abi"] == POINTER_LIST_ABI
+    # A region of an earlier build, with one C argument for each pointer, does not reach the driver.
+    (directory / "compile.json").write_text(json.dumps(dict(record, abi="merlin.c")))
+    with pytest.raises(ValueError, match=POINTER_LIST_ABI):
+        _host_objects(directory, rv64, "atlas_phase_0", [], {})
+
+
 def test_bf16_tile_moves_in_one_copy_as_column_halves(tmp_path):
     import ctypes
     import subprocess
