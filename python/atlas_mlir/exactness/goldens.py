@@ -97,6 +97,25 @@ def select_units(hw, graph, policy, selected=None):
     return units
 
 
+def difference(value, exported):
+    """Measure BF16 words against FX. Steps and the relative RMS error cover finite words.
+
+    A word that crosses zero counts every step between, so read the steps beside the relative error.
+    An FP32 value is rounded to BF16 first.
+    """
+    value, exported = (v.to(torch.bfloat16) for v in (value, exported))
+    words = [v.contiguous().view(torch.int16).int() for v in (value, exported)]
+    finite = value.isfinite() & exported.isfinite()
+    new, old = (torch.where(w < 0, -(w & 0x7fff), w)[finite] for w in words)
+    steps = (new - old).abs()
+    new, old = (v[finite].double() for v in (value, exported))
+    size = float(old.square().sum())
+    return {'words': value.numel(), 'words_changed': int((words[0] != words[1]).sum()),
+            'largest_bf16_steps': int(steps.max()) if len(steps) else 0,
+            'mean_bf16_steps': float(steps.double().mean()) if len(steps) else 0.,
+            'relative_rms_error': (float((new - old).square().sum()) / size) ** .5 if size else None}
+
+
 def _row(target, args, kwargs):
     """Independent chip sequences using the pinned Penguin RTL arithmetic."""
     from atlas_mlir_native.reference_eval.device import penguin
@@ -181,18 +200,16 @@ def replay(hw, graph, units=None):
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
-                self.rows[n.name] = row
                 args, kwargs = self.fetch_args_kwargs_from_env(n)
-                if args[0].dtype != torch.float32 or n.target not in (
+                dtype = args[0].dtype
+                if dtype == torch.float32 and n.target in (
                         aten.gelu.default, aten.silu.default, aten.sigmoid.default):
-                    return _row(n.target, args, kwargs)
-                # The tables take the FP32 input rounded to BF16. Record the difference from the exported operation.
-                result = _row(n.target, (args[0].to(torch.bfloat16), *args[1:]), kwargs).to(torch.float32)
-                exported = n.target(*args, **kwargs)
-                row.update(input_cast="bfloat16", words=result.numel(),
-                           differing_words=int((result.view(torch.int32) != exported.view(torch.int32)).sum()),
-                           max_abs_difference=float((result - exported).abs().max()))
-                return result
+                    # The tables take the FP32 input rounded to BF16.
+                    args = args[0].to(torch.bfloat16), *args[1:]
+                    row["input_cast"] = "bfloat16"
+                value = _row(n.target, args, kwargs).to(dtype)
+                self.rows[n.name] = row | difference(value, super().run_node(n))
+                return value
             return super().run_node(n)
 
         def call_function(self, target, args, kwargs):
@@ -253,7 +270,9 @@ def produce(fx, out, selected=None):
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
                         'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
-                        'outputs': {k: tensor_digest(goldens[k]) for k in outputs}})
+                        'outputs': {k: tensor_digest(goldens[k]) for k in outputs},
+                        'outputs_against_export': {k: difference(goldens[k], fixtures[k]) for k in outputs
+                                                   if goldens[k].dtype in (torch.bfloat16, torch.float32)}})
     out.mkdir(parents=True, exist_ok=False)
     target = out / 'goldens.safetensors'
     save_file(goldens, target)

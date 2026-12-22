@@ -171,7 +171,25 @@ def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["silu"]
         assert row["input_cast"] == "bfloat16" and row["words"] == 2500 and row["approved_departure"]
-        assert 0 < row["differing_words"] <= 2500 and 0 < row["max_abs_difference"] < 0.1
+        assert 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
+        output, = case["outputs_against_export"].values()
+        assert output["words"] == 1600 and output["words_changed"] > 0
+
+
+class _Fp32SiluSum(_Fp32Silu):
+    def forward(self, x):
+        y = torch.nn.functional.silu(self.linear(x) + self.bias)
+        return self.out(y), y + self.bias
+
+
+def test_fp32_activation_with_a_host_consumer_returns_its_exported_type(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32SiluSum, shapes=[(1, 50, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert [op["site"] for op in record["host_operations"]] == ["add", "add_1"]
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0, "silu": 2, "quantize_act_default_1": 1,
+                     "qlinear_1": 1, "add_1": 0}
 
 
 @pytest.mark.parametrize("before", [False, True])
