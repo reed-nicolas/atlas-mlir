@@ -34,6 +34,7 @@ A row has `approved_departure` true only for these departures, and `departure` n
 
 - Truncated bias and residual adds
 - BF16 RMSNorm and softmax, with an FP32 entry cast
+- BF16 LayerNorm on the Atlas tables
 - SiLU, sigmoid, and GELU of a BF16 input, with erf GELU in tanh form
 - A timestep whose steps and frequencies on the fixture all lie in the range above
 

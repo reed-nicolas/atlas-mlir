@@ -1555,9 +1555,8 @@ def test_export_places_declared_rows(tmp_path, row, program):
     for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
         entry, = case["bf16_vpu_rows"].values()
         assert entry["program"] == program
-        # LayerNorm alone is not approved.
-        assert entry["approved_departure"] is (program != "layer_norm")
-        named = {"softmax": goldens.SOFTMAX, "layer_norm": goldens.NORM,
+        assert entry["approved_departure"]
+        named = {"softmax": goldens.SOFTMAX, "layer_norm": goldens.DECIDED[torch.ops.aten.layer_norm.default],
                  "rms_norm": goldens.DECIDED[torch.ops.aten.rms_norm.default]}
         assert entry["departure"] == named.get(program, goldens.TABLES)
         assert case["outputs_with_exported_rounding"] != case["outputs"]

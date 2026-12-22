@@ -30,11 +30,11 @@ UNITS = ('mxu0', 'mxu1')
 SOFTMAX = 'BF16 softmax with an FP32 entry cast'
 TABLES = 'SiLU, sigmoid, and GELU on the Atlas tables, with erf GELU in tanh form'
 DECIDED = {torch.ops.aten.rms_norm.default: 'BF16 RMSNorm with an FP32 entry cast',
+           torch.ops.aten.layer_norm.default: 'BF16 LayerNorm on the Atlas tables',
            torch.ops.aten.softmax.int: SOFTMAX, torch.ops.aten._softmax.default: SOFTMAX,
            torch.ops.aten.gelu.default: TABLES, torch.ops.aten.silu.default: TABLES,
            torch.ops.aten.sigmoid.default: TABLES}
 RULE = 'not approved, it runs on Atlas and its difference is measured'
-NORM = f'BF16 LayerNorm on the Atlas tables, {RULE}'
 ENTRY = f'FP32 activation input rounded once to BF16, {RULE}'
 NAMED = 'BF16 adds truncate, approved for bias and residual adds'
 LANES = {torch.ops.aten.add.Tensor: 'add', torch.ops.aten.sub.Tensor: 'sub',
@@ -442,7 +442,7 @@ def replay(hw, graph, units=None, *, depart=True):
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
                 row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN,
-                       "approved_departure": n.target in DECIDED, "departure": DECIDED.get(n.target, NORM),
+                       "approved_departure": n.target in DECIDED, "departure": DECIDED.get(n.target),
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if lane:
                     program, basis = lane
