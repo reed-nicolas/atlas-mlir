@@ -31,7 +31,7 @@ rows = design_rows()
 
 
 def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False, module=None,
-            shapes=None):
+            shapes=None, dtype=torch.bfloat16):
     activate()
     from exporter import quant_export
     from scripts.tile_flow.export_module import export_module
@@ -41,7 +41,7 @@ def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, b
             layer = module()
             with torch.no_grad():
                 layer.linear.weight[32:] *= 16
-            return layer.bfloat16()
+            return layer.to(dtype)
         if shape:
             layer = torch.nn.Linear(shape[-1], 50)
             with torch.no_grad():
@@ -57,7 +57,7 @@ def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, b
         return torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.ReLU(),
                                    torch.nn.Linear(32, 32), torch.nn.ReLU()).bfloat16()
 
-    cases = [tuple(torch.randn(s, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed + 10 * i))
+    cases = [tuple(torch.randn(s, dtype=dtype, generator=torch.Generator().manual_seed(seed + 10 * i))
                    for i, s in enumerate(shapes or [shape or (32, width)])) for seed in (41, 42)]
     # Use the exporter's actual permission arguments, which export_module does not expose.
     export = partial(quant_export.export, allowed_mxu=allowed, site_allowed_mxu=sites)
@@ -130,6 +130,24 @@ def test_leading_dimension_and_tails_reach_placed_tiles(tmp_path):
         golden, counts = _place(source, tmp_path / str(case.index), {"0": "mxu1"}, fixture=case.index)
         assert len(golden) == 2 and counts["VFP8PACK"] == counts["VADD_BF16"] == 2
         assert counts["VMATMUL_MXU1"] == counts["VMATMUL_ACC_MXU1"] == 2
+
+
+class _Fp32Head(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+        self.bias = torch.nn.Parameter(torch.randn(50))
+
+    def forward(self, x):
+        return self.linear(x) + self.bias
+
+
+def test_fp32_linear_casts_once_around_its_bf16_tiles(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32Head, shapes=[(1, 50, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0}
 
 
 @pytest.mark.parametrize("before", [False, True])
