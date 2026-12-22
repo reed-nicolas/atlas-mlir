@@ -225,6 +225,48 @@ def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_pat
         rewrite(torch.export.export(LivePack(), (wide,)), AuthoredQuantizer([rule]))
 
 
+def test_an_exponent_image_reads_a_tile_as_its_producer_stored_it_and_a_pack_reads_dense_rows(tmp_path):
+    from types import SimpleNamespace
+
+    from check_compiled_tile import check_signature
+    from merlin.contracts import load_design
+    from xdsl.dialects import builtin
+
+    from atlas_mlir_native.layout import pack_bf16_pair_halves
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    side = design.software["configuration"]["tile"]
+    peaks, packs = (_lane_image(design, tmp_path, name, 2, chain=2) for name in ("peak_exponent", "pack_scaled"))
+    abis = {name: json.loads((tmp_path / folder / "abi.json").read_text())
+            for name, folder in (("peak_exponent", "peak_exponent_2"), ("pack_scaled", "pack_scaled"))}
+    # A product or a lane stores a BF16 tile as two halves of columns. The exponent image reads it so, and the
+    # pack reads dense rows, since each code keeps the place of its word.
+    assert [port["layout"] for port in abis["peak_exponent"]["inputs"]] == ["bf16_column_halves"] * 2
+    assert [port["layout"] for port in abis["pack_scaled"]["inputs"]] == ["row_major"] * 3
+    values = torch.randn((2, side, side), generator=torch.Generator().manual_seed(5)).bfloat16()
+    values[1, 3, 20] = 2.0 ** 9
+    rows = [capture._bytes(tile) for tile in values]
+    halves = [pack_bf16_pair_halves(tile) for tile in rows]
+    assert halves != rows
+    # The same words in either order give the same exponent, and other codes.
+    assert peaks(*rows) == peaks(*halves) == [(9).to_bytes(4, "little", signed=True)]
+    scale = (1).to_bytes(4, "little", signed=True)
+    assert packs(*rows, scale) != packs(*halves, scale)
+    geometry = SimpleNamespace(tile_m=side, tile_n=side, tile_k=side, register_bytes=side * side,
+                               result_bytes=2 * side * side)
+    tile, cell = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
+    codes = builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))
+    signatures = {"peak_exponent": SimpleNamespace(inputs=[tile, tile], outputs=[cell]),
+                  "pack_scaled": SimpleNamespace(inputs=[tile, tile, cell], outputs=[codes, codes])}
+    other = {"row_major": "bf16_column_halves", "bf16_column_halves": "row_major"}
+    for name, abi in abis.items():
+        check_signature(abi, signatures[name], geometry, (name,), design=design)
+        # Each image is refused with the layout of the other.
+        abi["inputs"][0]["layout"] = other[abi["inputs"][0]["layout"]]
+        with pytest.raises(ValueError, match="tensor and image layout disagree"):
+            check_signature(abi, signatures[name], geometry, (name,), design=design)
+
+
 def test_live_pack_operators_on_every_bf16_word():
     """The exponent of every word alone in a tile, and the pack of every word at each of the 255 exponents.
 
