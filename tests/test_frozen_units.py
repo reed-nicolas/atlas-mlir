@@ -405,3 +405,29 @@ def test_policy_may_cover_more_than_the_exported_part(tmp_path, monkeypatch):
     data["buffer_inventory"] = {**data["buffer_inventory"], "other.weight_codes": {}}
     with pytest.raises(ValueError, match="missing or duplicated contraction policy site"):
         _place(source, tmp_path / "unbound", {"0": "mxu1", "2": "mxu1"})
+
+
+def test_decomposition_builds_the_signature_tables_once(monkeypatch):
+    from torch.export import ExportGraphSignature
+    from atlas_mlir_native.export_capture import _signature_tables_once
+
+    class Buffers(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            for i in range(64):
+                self.register_buffer(f"b{i}", torch.full((2,), float(i)))
+
+        def forward(self, x):
+            return x + sum(getattr(self, f"b{i}") for i in range(64))
+
+    builds = []
+    table = ExportGraphSignature.inputs_to_buffers.fget
+    monkeypatch.setattr(ExportGraphSignature, "inputs_to_buffers", property(lambda s: builds.append(s) or table(s)))
+    program = torch.export.export(Buffers(), (torch.zeros(2),))
+    plain = program.run_decompositions({})
+    each = len(builds)
+    with _signature_tables_once():
+        once = program.run_decompositions({})
+    assert len(builds) - each < 64 <= each
+    assert str(once.graph) == str(plain.graph) and once.graph_signature == plain.graph_signature
+    assert [(n.name, sorted(n.meta)) for n in once.graph.nodes] == [(n.name, sorted(n.meta)) for n in plain.graph.nodes]
