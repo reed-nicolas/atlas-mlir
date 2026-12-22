@@ -152,8 +152,8 @@ class SpanOp(IRDLOperation):
 
     def verify_(self):
         tile = TensorType(bf16, (32, 32))
-        if (self.program.data not in ("rms_norm", "layer_norm", "softmax") or self.result.type != tile
-                or (self.epsilon is None) != (self.program.data == "softmax")
+        if (self.program.data not in ("rms_norm", "layer_norm", "softmax", "cumsum") or self.result.type != tile
+                or (self.epsilon is None) != (self.program.data in ("softmax", "cumsum"))
                 or any(v.type != tile for v in self.tiles)
                 or not 0 <= self.index.value.data < -(-self.width.value.data // 32)):
             raise VerifyException("spelled row needs BF16 tiles of one reduced row")

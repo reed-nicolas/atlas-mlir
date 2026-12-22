@@ -1,4 +1,4 @@
-"""Deploy two MLP images around a host cumsum and grade the linked program on Penguin."""
+"""Deploy two MLP images around a host cumsum over the columns and grade the linked program on Penguin."""
 
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
@@ -31,20 +31,19 @@ from test_mixed_matrix_image import ROOT
 
 SPEC = Path(os.environ["MERLIN_OOT_DESIGN"])
 FLIP = 1  # The sign byte of the first activation.
+CUMSUM = {"site": "cumsum", "target": "aten.cumsum.default",
+          "reason": "requires a sum along the last dimension, not 0 of 2"}
 
 
 def _bytes(value):
     return value.contiguous().view(torch.uint8).numpy().tobytes()
 
 
-@pytest.fixture(scope="module")
-def cumsum(tmp_path_factory):
+def _cumsum(path, dim):
     from atlas_mlir.torchao import activate
     from atlas_mlir_native.export_loader import load_export
 
     activate()
-    if path := os.environ.get("ATLAS_CUMSUM"):
-        return load_export(path)
     from scripts.tile_flow.export_module import export_module
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
 
@@ -55,7 +54,7 @@ def cumsum(tmp_path_factory):
             self.fc2 = torch.nn.Linear(32, 32)
 
         def forward(self, x):
-            return torch.relu(self.fc2(torch.cumsum(torch.relu(self.fc1(x)), dim=-1)))
+            return torch.relu(self.fc2(torch.cumsum(torch.relu(self.fc1(x)), dim=dim)))
 
     def build():
         module = MLPCumsumMLP().to(torch.bfloat16)
@@ -66,7 +65,6 @@ def cumsum(tmp_path_factory):
                 linear.bias.copy_(torch.randn(32, generator=generator, dtype=torch.float64) * 32 ** -0.5)
         return module
 
-    path = tmp_path_factory.mktemp("mlp_cumsum_mlp") / "source"
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(17)
         samples = [(torch.randn(32, 32, generator=torch.Generator().manual_seed(seed), dtype=torch.float64)
@@ -74,6 +72,22 @@ def cumsum(tmp_path_factory):
         assert export_module(build, samples, samples, algo="atlas_v1_awq_tile_static", out_dir=path)["ok"]
         make_bundle_manifest(path)
     return load_export(path)
+
+
+@pytest.fixture(scope="module")
+def cumsum(tmp_path_factory):
+    """Atlas sums only along rows, so this sum stays on the host."""
+    return _cumsum(tmp_path_factory.mktemp("mlp_cumsum_mlp") / "source", 0)
+
+
+def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
+    from atlas_mlir.deploy import deploy
+
+    out = deploy(_cumsum(tmp_path / "source", -1).root, out=tmp_path / "deployment")
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert not record["placed"]["host_ops"] and record["positive"]["launch_count"] == 1
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
 def boundary(cumsum, x):
@@ -122,7 +136,7 @@ def deployed(cumsum, tmp_path_factory):
                              elements=frozenset({"bf16", "f8E4M3FN"}))
         assert report["ok"] and report["programs"]["forward"]["check"]
         hosts = json.loads((root / "source.json").read_text())["host_operations"]
-        assert hosts == [{"site": "cumsum", "target": "aten.cumsum.default"}]
+        assert hosts == [CUMSUM]
         source = root / "lowered/forward/interface.mlir"
         data = load_program(root / "bundle", "forward", io_only=True)
         manifest, = json.loads((root / "bundle/bundle.json").read_text())["programs"]
@@ -275,7 +289,7 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
         graph = kit / "application/image-graph.json"
         assert digest(graph) == status["placed_compile_sha256"] == placed["compile_sha256"]
         assert placed["fixture"] == fixture and placed["launch_ceiling"] == 2
-        assert placed["host_ops"] == [{"site": "cumsum", "target": "aten.cumsum.default"}]
+        assert placed["host_ops"] == [CUMSUM]
         assert len(placed["sites_on_atlas"]) == 6 and len(json.loads(graph.read_text())["hosts"]) == 1
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         assert record["byte_flip"]["changed_byte_count"] == 1
@@ -596,7 +610,7 @@ def test_capture_refuses_changed_host_operation(cumsum, deployed, fault, error):
     capture.lineage(original, changed, receipt["reports"], receipt["bindings"], design)
     node, = (n for n in changed.graph.nodes if n.target is torch.ops.aten.cumsum.default)
     if fault == "literal":
-        node.update_arg(1, 0)
+        node.update_arg(1, 1)
     elif fault == "keyword":
         exported, = (n for n in original.graph.nodes if n.target is torch.ops.aten.cumsum.default)
         exported.kwargs = {"dtype": torch.bfloat16}

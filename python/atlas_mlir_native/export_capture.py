@@ -23,7 +23,7 @@ from m2m.bundle import write_manifest, write_program
 from m2m.contract_tile import tile
 from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
 from m2m.quantize.authored import AuthoredRule, rewrite
-from atlas_mlir_native.row_rules import RowQuantizer, rms_chain
+from atlas_mlir_native.row_rules import LastAxis, RowQuantizer, rms_chain
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.compiler.interface.tiles import RECIPE_SET, reference_recipe, source_tiles
 from merlin.oot.repository import hooks
@@ -31,7 +31,7 @@ from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
 from atlas_mlir.exactness.goldens import (
-    SOURCES, hardware, product_site, replay, resolve_unit, select_units, timestep)
+    SOURCES, cumulative, hardware, product_site, replay, resolve_unit, select_units, timestep)
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -268,7 +268,8 @@ def _check_angle(node, fixed=()):
 
 # A refused site of these stays on the host as exported, and its receipt gives the reason.
 _HOSTED = {**dict.fromkeys(_LANES, _check_lanes), **dict.fromkeys(_ANGLES, _check_angle),
-           torch.ops.aten.transpose.int: _check_transpose}
+           torch.ops.aten.transpose.int: _check_transpose,
+           torch.ops.aten.cumsum.default: cumulative}
 
 
 def _lanes(operation, x, y):
@@ -479,7 +480,7 @@ def _panel_rows():
     """Rules that run on any padded BF16 panels. A row reduction spells its logical rows over them."""
     from .row_capture import ACTIVATIONS
 
-    return (*ACTIVATIONS.values(), *_REDUCTIONS)
+    return (*ACTIVATIONS.values(), *_REDUCTIONS, "cumsum")
 
 
 def _panel_paths(model):
@@ -671,19 +672,20 @@ def _host_panels(model, tiled, digest):
         if node.op != "call_module" or _rule(node) not in _panel_rows():
             continue
         value = node.args[0].meta["val"]
-        if tuple(value.shape) == (32, 32) and value.dtype == BF16:
+        single = tuple(value.shape) == (32, 32) and value.dtype == BF16
+        if single and _rule(node) != "cumsum":  # The design has a program of one tile for each other row.
             continue
         site = node.meta["m2m_authored_annotation"]["site"]
         rows = model.get_submodule(node.target)
-        if _rule(node) in _REDUCTIONS:
+        if _rule(node) in (*_REDUCTIONS, "cumsum"):
             spell = Spell(_rule(node), digest, value.shape[-1])
             rows = type(rows)(spell, rows.rms) if hasattr(rows, "rms") else type(rows)(spell)
             setattr(model, node.target, rows)
             spelled.add(site)
-        if node in tiled:
+        if node in tiled and not single:
             continue
         user = next(iter(node.users)) if len(node.users) == 1 else None
-        keep = user is not None and (_rule(user) in _panel_rows()
+        keep = not single and user is not None and (_rule(user) in _panel_rows()
                                      or _rule(user) == "atlas.pack_fp8" and user.args[1] == "static")
         if node.args[0] not in kept:
             split.add(site)
@@ -847,6 +849,8 @@ def quantizer(design, source, bundle, bindings, selected=None):
         AuthoredRule(torch.ops.aten.add.Tensor, _sum, _check_lanes, "atlas.add_bf16"),
         AuthoredRule(torch.ops.aten.sub.Tensor, _difference, _check_lanes, "atlas.sub_bf16"),
         AuthoredRule(torch.ops.aten.transpose.int, _transpose, _check_transpose, "atlas.transpose_fp8", FP8),
+        # _host_panels spells each of these over its panels in place of the copy.
+        AuthoredRule(torch.ops.aten.cumsum.default, LastAxis(torch.clone), cumulative, "cumsum"),
     ])
 
 
@@ -1025,8 +1029,9 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
     def spell(tiles, shape):
         """Claim each output tile of a spelled row and return its input tiles."""
         aten = torch.ops.aten
-        program = {aten.rms_norm.default: "rms_norm", aten.layer_norm.default: "layer_norm"}.get(site.target, "softmax")
-        eps = None if program == "softmax" else _epsilon(site, program == "rms_norm")
+        program = {aten.rms_norm.default: "rms_norm", aten.layer_norm.default: "layer_norm",
+                   aten.cumsum.default: "cumsum"}.get(site.target, "softmax")
+        eps = None if program in ("softmax", "cumsum") else _epsilon(site, program == "rms_norm")
         width, count = shape[-1], -(-shape[-1] // 32)
         # The norm module sits at its site, or inside the host panels that wrap it.
         lanes = [f"_m2m_authored_{site.name}.{inner}operation.lanes" for inner in ("", "rows.")]

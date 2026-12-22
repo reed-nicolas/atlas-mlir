@@ -1,5 +1,6 @@
 """Check export authority through authored placement and compiled, restored hardware words."""
 from collections import OrderedDict
+from contextlib import nullcontext
 from functools import partial
 import json
 import math
@@ -18,8 +19,9 @@ from atlas_mlir.deploy import Refusal
 from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
-from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, output_ports, panels,
-                                                pure_program)
+from atlas_mlir_native import export_capture
+from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, lineage, output_ports,
+                                                panels, pure_program)
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.window_panels import _blocks
 from atlas_mlir_native.row_capture import design_rows, spelled
@@ -909,6 +911,87 @@ def test_a_seal_has_the_exported_rounding_of_a_difference(tmp_path):
         assert case["bf16_vpu_rows"]["sub"]["words_changed"] > 0
         pairs = zip(case["outputs"].values(), case["outputs_with_exported_rounding"].values(), strict=True)
         assert [sealed == exported for sealed, exported in pairs] == [True, False]
+
+
+class _Prefixes(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+        self.last = torch.nn.Linear(24, 32)
+
+    def forward(self, x):
+        y = self.linear(x)
+        return self.last(y[..., :24].cumsum(-1)), y.cumsum(-1), y.cumsum(1), y[..., :1].cumsum(-1)
+
+
+@pytest.fixture(scope="module")
+def prefixes(tmp_path_factory):
+    """An export, its capture without panels, and what that capture gave to the lineage check."""
+    root, calls = tmp_path_factory.mktemp("prefixes"), []
+
+    def check(source, *args, **options):
+        calls.append((source, options))
+        return lineage(source, *args, **options)
+
+    source = _export(root / "source", module=_Prefixes, shapes=[(2, 35, 40)])
+    with patch.object(export_capture, "lineage", check):
+        capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, root / "capture")
+    return source, root / "capture", *calls[0]
+
+
+def test_a_cumulative_sum_runs_on_atlas_when_its_rows_fit_in_a_tile(prefixes, tmp_path):
+    # EXACT or raises
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), prefixes[0].root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert {(r["site"], r.get("reason")) for r in record["host_operations"] if "cumsum" in r["site"]} == {
+        ("cumsum_1", "requires rows of at most 32 lanes, not 50"),
+        ("cumsum_2", "requires a sum along the last dimension, not 1 of 3")}
+    assert sum(r["target"] == "atlas_contract.row_span.default" for r in record["occurrences"].values()) == 3 + 3
+    assert [(r["program"], r["width"]) for r in record["row_programs"]] == [("cumsum", 1), ("cumsum", 24)]
+
+
+class _Mixed(torch.nn.Module):
+    """Sums beside rows that take one whole tile, at the borders of the program and between its products."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.linear, self.last = torch.nn.Linear(width, width), torch.nn.Linear(width, width)
+
+    def forward(self, x):
+        silu = torch.nn.functional.silu
+        y = self.linear(torch.softmax(silu(x).cumsum(-1), -1))
+        return silu(self.last(y.cumsum(-1).cumsum(-1))).cumsum(-1)
+
+
+@pytest.mark.parametrize("shape", [(32, 32), (2, 35, 24)])
+def test_a_cumulative_sum_joins_the_panels_of_its_neighbours(shape, tmp_path):
+    source = _export(tmp_path / "source", module=lambda: _Mixed(shape[-1]), shapes=[shape])
+    # EXACT or raises
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert not record["host_operations"]
+
+
+@pytest.mark.parametrize("fault, reason", [
+    (None, None), ("lanes", "changed lane tile"), ("width", "changed spelled row"), ("program", "changed spelled row"),
+    ("tile", "changed activation slice")])
+def test_a_changed_cumulative_sum_is_refused(prefixes, fault, reason):
+    _, root, source, options = prefixes
+    record = json.loads((root / "source.json").read_text())
+    program = torch.export.load(root / "deployed.pt2")
+    first, second, *_ = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.row_span.default]
+    if fault == "lanes":
+        name = program.graph_signature.inputs_to_buffers[first.args[0][1].name]
+        program.state_dict[name].view(torch.uint8)[0, 0] ^= 1
+    elif fault == "width":
+        first.update_arg(2, 23)
+    elif fault == "program":
+        first.update_arg(1, "softmax")
+    elif fault == "tile":
+        first.update_arg(0, second.args[0])
+    with pytest.raises(ValueError, match=reason) if fault else nullcontext():
+        lineage(source, program, record["reports"], record["bindings"],
+                load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), **options)
 
 
 class _RowSum(torch.nn.Module):

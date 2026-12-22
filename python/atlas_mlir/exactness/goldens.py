@@ -43,6 +43,7 @@ RULED = f'BF16 adds truncate, here another add or a rounded constant, {RULE}'
 SUBTRACTED = f'BF16 differences truncate as the sums do, {RULE}'
 WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, '
         f'{RULE}, here and in outputs_against_export')
+CUMULATED = f'BF16 cumulative sums add each row prefix pairwise in FP32 and round once, and a NaN fills its row, {RULE}'
 STEP = 'timestep on VMUL, VSIN, and VCOS with BF16 angles'
 EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
@@ -200,6 +201,19 @@ def timestep(node, fixed=()):
     return live(operands[torch.int64]) and not live(operands[torch.float32])
 
 
+def cumulative(node, fixed=()):
+    """Say why a cumulative sum stays on the host, or None. Atlas carries no FP32 sum to another tile."""
+    x, dim = node.args[0].meta['val'], node.args[1]
+    if node.kwargs or len(node.args) != 2:
+        return 'requires a sum without an explicit dtype'
+    if x.dtype != torch.bfloat16 or x.ndim < 2 or not x.numel():
+        return f'requires nonempty BF16 of rank two or more, not {x.dtype} {tuple(x.shape)}'
+    if dim % x.ndim != x.ndim - 1:
+        return f'requires a sum along the last dimension, not {dim} of {x.ndim}'
+    if x.shape[-1] > 32:
+        return f'requires rows of at most 32 lanes, not {x.shape[-1]}'
+
+
 def _step_row(steps, frequencies):
     """Give the seal's basis for a timestep. Only these steps and frequencies are approved."""
     covered = bool(0 <= steps.min() and steps.max() <= 99 and 0 < frequencies.min() and frequencies.max() <= 1)
@@ -263,6 +277,10 @@ def _penguin():
     return penguin_model, penguin_numerics
 
 
+def _floats(words):
+    return (words.astype(np.uint32) << 16).view(np.float32)
+
+
 def _row(target, args, kwargs):
     """Independent chip sequences using the pinned Penguin RTL arithmetic."""
     _, rtl = _penguin()
@@ -297,6 +315,13 @@ def _row(target, args, kwargs):
         negative = binary("max", binary("sub", 0, x), 0xc300)
         gate = unary("rcp", binary("add", 0x3f80, unary("exp", negative)))
         result = binary("mul", x, gate) if target == aten.silu.default else gate
+    elif target == aten.cumsum.default:
+        rows, lanes = x.reshape(-1, 1, x.shape[-1]), np.arange(x.shape[-1])
+        prefixes = np.where(lanes <= lanes[:, None], rows, 0).reshape(-1, len(lanes))
+        sums = rtl.row_sum(np.pad(prefixes, ((0, 0), (0, 32 - len(lanes))))).reshape(-1, len(lanes))
+        sums = binary("add", sums, 0)  # The export starts from +0, so no sum is -0.
+        # The maximum that puts each sum in its lane keeps a NaN in every lane.
+        result = np.where(np.isnan(_floats(sums)).any(1, keepdims=True), np.uint16(0x7fc0), sums).reshape(x.shape)
     else:
         x = x.reshape(-1, x.shape[-1])
 
@@ -438,11 +463,13 @@ def replay(hw, graph, units=None, *, depart=True):
                 steps, frequencies = sorted((self.env[v] for v in n.args), key=torch.is_floating_point)
                 self.steps[n] = _step_row(steps, frequencies), steps * frequencies
             angle = n.target in (aten.sin.default, aten.cos.default) and n.args[0] in self.steps
-            if lane or angle or n.op == "call_function" and n.target in (
+            summed = n.target == aten.cumsum.default and not cumulative(n)
+            if lane or angle or summed or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
                 row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN,
-                       "approved_departure": n.target in DECIDED, "departure": DECIDED.get(n.target),
+                       "approved_departure": n.target in DECIDED,
+                       "departure": DECIDED.get(n.target, CUMULATED if summed else None),
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if lane:
                     program, basis = lane

@@ -28,6 +28,52 @@ def test_relu_clamps_only_bf16_sign_bits():
     assert torch.equal(torch.relu(x).view(torch.int16), exported)
 
 
+def test_a_cumulative_sum_of_short_rows_adds_each_prefix_pairwise():
+    class Sums(torch.nn.Module):
+        def forward(self, x):
+            return x.cumsum(-1), x[..., :24].cumsum(-1), x.cumsum(0), x.repeat(1, 1, 2).cumsum(-1), x.float().cumsum(-1)
+
+    rng = torch.Generator().manual_seed(5)
+    x = (torch.randn(4, 64, 32, generator=rng) * 2. ** torch.randint(-20, 21, (4, 64, 32), generator=rng)).bfloat16()
+    x[0, 0] = 2. ** -25  # One after the other these vanish below the FP32 step of 1. In pairs they pass the tie.
+    x[0, 0, :2] = torch.tensor([1, 2. ** -8])
+    graph = torch.export.export(Sums(), (x,)).module()
+    engine = goldens.replay(goldens.hardware(), graph)
+    actual, exported = engine.run(x), Sums()(x)
+    # Atlas has no FP32 carry between tiles, and the export keeps the other sums.
+    assert list(engine.rows) == ["cumsum", "cumsum_1"]
+    assert all(map(torch.equal, actual[2:], exported[2:]))
+    for row, value, fx in zip(engine.rows.values(), actual, exported):
+        lanes = torch.arange(32)
+        level = torch.stack([torch.where(lanes <= lane, x, 0) for lane in range(value.shape[-1])], -2).float()
+        while level.shape[-1] > 1:
+            level = level[..., ::2] + level[..., 1::2]
+        assert torch.equal(value, level[..., 0].bfloat16())
+        assert row["departure"] == goldens.CUMULATED and not row["approved_departure"] and row["program"] == "cumsum"
+        assert row["words_changed"] == int((value != fx).sum()) and row["largest_bf16_steps"] <= 1
+    assert engine.rows["cumsum"]["words_changed"] > 0 and actual[0][0, 0, -1] > exported[0][0, 0, -1] == 1
+
+
+@pytest.mark.parametrize("shape, dtype, args, options, reason", [
+    ((5, 32), torch.bfloat16, (-1,), {}, None),
+    ((5, 32), torch.bfloat16, (1,), {}, None),
+    ((5, 32), torch.bfloat16, (-1,), {"dtype": torch.bfloat16}, "an explicit dtype"),
+    ((5, 32), torch.float32, (-1,), {}, "not torch.float32"),
+    ((32,), torch.bfloat16, (0,), {}, "rank two or more"),
+    ((0, 32), torch.bfloat16, (-1,), {}, "nonempty"),
+    ((5, 32), torch.bfloat16, (0,), {}, "the last dimension, not 0 of 2"),
+    ((5, 33), torch.bfloat16, (-1,), {}, "at most 32 lanes, not 33")])
+def test_a_cumulative_sum_that_stays_on_the_host_names_its_condition(shape, dtype, args, options, reason):
+    class Sum(torch.nn.Module):
+        def forward(self, x):
+            return x.cumsum(*args, **options)
+
+    graph = torch.export.export(Sum(), (torch.zeros(shape, dtype=dtype),)).graph
+    node, = (n for n in graph.nodes if n.target is torch.ops.aten.cumsum.default)
+    refused = goldens.cumulative(node)
+    assert refused is None if reason is None else reason in refused
+
+
 def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
     x = torch.full((32, 32), -88.5, dtype=torch.bfloat16)
     aten = torch.ops.aten
