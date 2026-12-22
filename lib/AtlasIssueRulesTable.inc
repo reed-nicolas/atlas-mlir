@@ -6,7 +6,7 @@ static_assert(kLineBytes == 32 && kVmemBankBytes == 262144, "issue-rules VMEM ge
 constexpr ScalarTiming kScalarTiming = {1, {0, 0}};
 constexpr ScalarLsuTiming kScalarLsuTiming = {0, 1, {1, 1}, 4, {0, 2}, {3, 3}};
 constexpr VloadTiming kVloadTiming = {1, 3, 35, {0, 34}, {1, 32}};
-constexpr VstoreTiming kVstoreTiming = {1, 3, 32, {0, 34}, {3, 34}};
+constexpr VstoreTiming kVstoreTiming = {1, 3, 34, {0, 34}, {3, 34}};
 constexpr MxuTiming kMxuTiming[] = {
     // {accumulatorRow0, poppedMreg}, weightReadAge, sourceReadRelease, computeCapacity, weightOverwriteAfterCompute,
     // {sourcePorts, resultPorts, pushStream, accumulatorRead}
@@ -38,4 +38,4 @@ constexpr std::pair<const char *, int> kVpuLogicGroups[] = {{"vadd.bf16", 0}, {"
     {"vredmax.bf16", 1}, {"vminimum.bf16", 2}, {"vredmin.bf16", 2}, {"vexp.bf16", 3}, {"vexp2.bf16", 3},
     {"vcos.bf16", 4}, {"vsin.bf16", 4}, {"vcube.bf16", 5}, {"vsquare.bf16", 5}, {"vli.all", 6}, {"vli.col", 6},
     {"vli.one", 6}, {"vli.row", 6}};
-constexpr XluTiming kXluTiming = {1, 34, 32, 66, {0, 65}};
+constexpr XluTiming kXluTiming = {1, 34, 33, 66, {0, 65}};
