@@ -110,7 +110,9 @@ def difference(value, exported):
     """Measure BF16 words against FX. Steps and the relative RMS error cover words finite on both sides.
 
     A word that crosses zero counts every step between, so read the steps beside the relative error.
+    An FP32 value is rounded to BF16 first.
     """
+    value, exported = (v.to(torch.bfloat16) for v in (value, exported))
     words = [v.contiguous().view(torch.int16).int() for v in (value, exported)]
     finite = value.isfinite() & exported.isfinite()
     new, old = (torch.where(w < 0, -(w & 0x7fff), w)[finite] for w in words)
@@ -259,8 +261,16 @@ def replay(hw, graph, units=None):
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
-                self.rows[n.name] = row
-                return _row(n.target, *self.fetch_args_kwargs_from_env(n))
+                args, kwargs = self.fetch_args_kwargs_from_env(n)
+                dtype = args[0].dtype
+                if dtype == torch.float32 and n.target in (
+                        aten.gelu.default, aten.silu.default, aten.sigmoid.default):
+                    # The tables take the FP32 input rounded to BF16.
+                    args = args[0].to(torch.bfloat16), *args[1:]
+                    row["input_cast"] = "bfloat16"
+                value = _row(n.target, args, kwargs).to(dtype)
+                self.rows[n.name] = row | difference(value, super().run_node(n))
+                return value
             if n.name in self.chains:
                 _, eps, calls = self.chains[n.name]
                 x = self.held.pop(n.name)
@@ -332,7 +342,9 @@ def produce(fx, out, selected=None):
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
                         'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
-                        'outputs': {k: tensor_digest(goldens[k]) for k in outputs}})
+                        'outputs': {k: tensor_digest(goldens[k]) for k in outputs},
+                        'outputs_against_export': {k: difference(goldens[k], fixtures[k]) for k in outputs
+                                                   if goldens[k].dtype in (torch.bfloat16, torch.float32)}})
     out.mkdir(parents=True, exist_ok=False)
     target = out / 'goldens.safetensors'
     save_file(goldens, target)
