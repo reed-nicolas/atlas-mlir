@@ -311,6 +311,11 @@ def load_export(path: str | os.PathLike[str]) -> ExportBundle:
             _fail("bundle manifest is missing its inventory")
         for name, expected in bundle_manifest["files"].items():
             record(_member(root, name), expected)
+    # Optional hardware replay is generated after the export manifest.
+    for name in ("hw/fixtures_hw.json", "hw/fixtures_hw_mxu1.safetensors"):
+        path = _member(root, name)
+        if path.exists():
+            record(path)
     verification_path = _member(root, "verify_bundle.json")
     record(verification_path)
     verification = verify_bundle_receipt(verification_path)

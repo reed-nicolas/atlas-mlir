@@ -16,7 +16,26 @@ live SPI DDR runs currently refuse. Omit `-o` to use `EXPORT-deployment`.
 `--simulate` runs the packaged positive and negative in Spike. Single-ELF
 simulation uses the packaged inputs.
 
-Use the refactor Merlin and model2MLIR source environment with xDSL 0.72,
+Authored exports use placed capture by default.
+A connected device entry runs as one image. Merlin links separate images and compiled host regions when the graph crosses a host operation.
+On DDR, images with no host region between them run back to back in one launch, as many as fit instruction memory. Each image is compiled and checked alone, and the joined program is checked again.
+For example, the two MLPs around cumsum run as two images and one host region.
+The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
+The required two-MLP test compares both packaged images with independent OOT builds. It uses the workflow's `ATLAS_BAREMETAL_IDE` checkout and RISC-V GCC on `PATH`.
+Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
+Each placed kit includes the program of each launch in `kit/application/tiles/<launch>/program.bin`, the compile record of its images in `kit/application/tiles/<launch>/<image>/compile.json`, and the placed checks in `kit/qualification/check.json`.
+Every placed kit includes `kit/application/image-graph.json` with the ordered groups and host builds.
+Equal images are compiled once, and each keeps its own copy of the compile record.
+A dispatch name in an image's `compile.json` or `abi.json` is a position in that image, and `indices` in the group gives its dispatch in the program.
+Use `atlascc run OUT --simulate` for fixture zero and `atlascc run OUT/fixtures/1 --simulate` for the second fixture.
+A failed placement or check stops deployment.
+
+If an authored rule refuses capture, `atlascc deploy EXPORT -o OUT --allow-retained` permits the retained provider for fixture zero.
+Without permission, `deploy-status.json` records `REFUSED`, the attempted provider, and the rule's reason.
+A successful deploy and each run's `provider.json` record the selected provider.
+A retained EXACT compares against that provider's reference and does not qualify a placed image.
+
+Use the refactor Merlin and model2MLIR source environment with xDSL 0.75,
 Torch 2.10, and `ml-dtypes`. Set `MERLIN_OOT_DESIGN` to Merlin's
 `examples/designs/atlas/spec` and `ATLAS_OOT_BIN_DIR` to the Atlas native
 build's `bin` directory. The authored K32 and K64 path binds the device tile
@@ -82,7 +101,7 @@ Simulation uses the ELF pair under simulation/ with counters disabled.
 
 ## Existing staged packages
 
-A staged application (`mode: bench_staged`) is an ordered schedule of step packages, with the bench host holding every tensor. Each step package gets measured objects, and its sizing link must place them, its stack, and its heap inside its own host window; a step that does not fit is blocked, named in `deploy-status.json`, and the deployment's status is `PACKAGED_BLOCKED` instead of `PACKAGED`. The composed plan binds application inputs from the capture, step inputs, weights, and outputs as byte ranges of whole values, and references the application outputs with the independent source reference; every output reference must be nonzero. Before any link, the composed plan runs in simulation, each step as its generated application with every launch in the pinned functional model, and so does its declared negative, one byte change of the first application input that must fail at a referenced output. Bind chooses it with the independent reference: the first, middle, and last nonzero elements, each with bit 6 and then bit 7 of its most significant byte flipped, are evaluated in that order on the source inputs, and the first whose reference changes an application output is executed; `bundle/manifest.json` (`staged.negative`) records it and every candidate tried, and bind refuses if none changes an output (a trained model can absorb a single saturated pixel). Its receipt is `OUT/composed-check.json`. Each step is then linked with zero bytes in its input ranges (the runner writes inputs and weights before every start), and the package holds the step ELFs, values, ranges, references, negative, receipt, and runner. Simulation needs Spike, `dtc`, the pinned model, and `COMPOSED_MODEL_PYTHON`; each step runs with the checker's functional runtime in `python/atlas_mlir/exactness`.
+A staged application (`mode: bench_staged`) is an ordered schedule of step packages, with the bench host holding every tensor. Each step package gets measured objects, and its sizing link must place them, its stack, and its heap inside its own host window; a step that does not fit is blocked, named in `deploy-status.json`, and the deployment's status is `PACKAGED_BLOCKED` instead of `PACKAGED`. The composed plan binds application inputs from the capture, step inputs, weights, and outputs as byte ranges of whole values, and references the application outputs with the independent source reference; every output reference must be nonzero. Before any link, the composed plan runs in simulation, each step as its generated application with every launch in the pinned functional model, and so does its declared negative, one byte change of the first application input that must fail at a referenced output. Bind chooses it with the independent reference: the first, middle, and last nonzero elements, each with bit 6 and then bit 7 of its most significant byte flipped, are evaluated in that order on the source inputs, and the first whose reference changes an application output is executed; `bundle/manifest.json` (`staged.negative`) records it and every candidate tried, and bind refuses if none changes an output (a trained model can absorb a single saturated pixel). Its receipt is `OUT/composed-check.json`. Each step is then linked with zero bytes in its input ranges (the runner writes inputs and weights before every start), and the package holds the step ELFs, values, ranges, references, negative, receipt, and runner. Simulation needs Spike, `dtc`, the pinned model, and `COMPOSED_MODEL_PYTHON`; each step runs with the checker's `penguin_runtime.py` in `python/atlas_mlir/exactness`.
 
 `atlascc run OUT --simulate` reruns the package with each linked ELF unchanged in Spike and the simulated Atlas devices, then its negative. A `PACKAGED_BLOCKED` package simulates each blocked step as its application, and `atlascc run OUT` refuses it. Intermediate step boundaries are not referenced: only application outputs are compared. Staged packages carry simulation evidence only; no staged deployment is qualified on silicon.
 

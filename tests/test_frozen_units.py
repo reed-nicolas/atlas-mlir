@@ -1,0 +1,1592 @@
+"""Check export authority through authored placement and compiled, restored hardware words."""
+from collections import OrderedDict
+from functools import partial
+import json
+import math
+import os
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+from safetensors.torch import load_file
+from torch.nn.functional import dropout, silu
+
+from atlas_mlir.deploy import Refusal
+from atlas_mlir.deploy_placed import PlacedStages
+from atlas_mlir.exactness import goldens
+from atlas_mlir.torchao import activate
+from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, output_ports, panels,
+                                                pure_program)
+from atlas_mlir_native.export_loader import load_export
+from atlas_mlir_native.window_panels import _blocks
+from atlas_mlir_native.row_capture import design_rows, spelled
+from merlin.contracts import load_design
+from merlin.oot.grading.probe import compile as compile_oot
+from merlin.oot.placement import PlacedProgram
+from merlin.oot.repository import hooks
+from merlin.verification.numerical import load_program
+from test_mixed_matrix_image import ROOT, check_pair
+
+rows = design_rows()
+
+
+def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False, module=None,
+            shapes=None, dtype=torch.bfloat16, cases=None):
+    activate()
+    from exporter import quant_export
+    from scripts.tile_flow.export_module import export_module
+
+    def build():
+        if module:
+            layer = module()
+            with torch.no_grad():
+                layer.linear.weight[32:] *= 16
+            return layer.to(dtype)
+        if shape:
+            layer = torch.nn.Linear(shape[-1], 50)
+            with torch.no_grad():
+                layer.weight[32:] *= 16  # a distinct exponent for the tail panel
+            layers = [layer]
+            if row is not None:
+                layers.insert(0 if before else 1, row)
+            return torch.nn.Sequential(*layers).bfloat16()
+        if row is not None:
+            return torch.nn.Sequential(torch.nn.Linear(32, 32, bias=False), row).bfloat16()
+        if width == 64:
+            return torch.nn.Sequential(torch.nn.Linear(64, 32, bias=False)).bfloat16()
+        return torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.ReLU(),
+                                   torch.nn.Linear(32, 32), torch.nn.ReLU()).bfloat16()
+
+    cases = cases or [tuple(torch.randn(s, dtype=dtype, generator=torch.Generator().manual_seed(seed + 10 * i))
+                   for i, s in enumerate(shapes or [shape or (32, width)])) for seed in (41, 42)]
+    # Use the exporter's actual permission arguments, which export_module does not expose.
+    export = partial(quant_export.export, allowed_mxu=allowed, site_allowed_mxu=sites)
+    with torch.random.fork_rng(devices=[]), patch.object(quant_export, "export", export):
+        torch.manual_seed(17)
+        assert export_module(build, cases, cases, algo="atlas_v1_awq_tile_static", out_dir=path)["ok"]
+    return load_export(path)
+
+
+def _place(source, out, expected, *, selected=None, fixture=0):
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    bundle = capture(ROOT, design, source.root, out, selected=selected, fixture=fixture)
+    seal = json.loads((out / "goldens/seal.json").read_text())
+    assert seal["units"] == expected
+    record = json.loads((out / "source.json").read_text())
+    assert {b["site"]: b["unit"] for b in record["bindings"].values()} == expected
+    lowered = out / "lowered"
+    report = hooks.lower(ROOT, bundle, [design], lowered, check_level="final", elements=frozenset({"bf16", "f8E4M3FN"}))
+    assert report["ok"] and report["quantization"]["admitted"] and report["programs"]["forward"]["check"]
+    interface = lowered / "forward/interface.mlir"
+    placed = PlacedProgram(interface.read_text(), design)
+    mappings = [d.mapping for d in placed.dispatches if d.is_tile]
+    case = source.fixtures[fixture]
+    rows = -(-math.prod(case.inputs[0].shape[:-1]) // 32)
+    assert mappings == [unit + "_matmul" for site, unit in expected.items()
+                        for _ in range(rows * math.prod(-(-n // 32) for n in
+                                                        source.metadata["policy"]["sites"][site]["weight"]["codes_shape"]))]
+    compiled = out / "compiled"
+    compile_oot(ROOT, interface, compiled, context=interface.with_name("context.json"))
+    data = load_program(bundle, "forward", io_only=True)
+    arguments = tuple(v.tobytes() for v in data.arguments)
+    live = [a["index"] for a in json.loads((bundle / "bundle.json").read_text())["programs"][0]["arguments"]
+            if a["kind"] == "input"]
+    x = torch.frombuffer(bytearray(case.inputs[0].read_bytes()), dtype=torch.bfloat16).reshape(case.inputs[0].shape)
+    ports = panels(x) if record["panels"]["input"] else (x,)
+    assert [arguments[i] for i in live] == [_bytes(p) for p in ports]
+    tensor = load_file(out / "goldens/goldens.safetensors")[case.outputs[0].name]
+    authored = [torch.from_numpy(v.view("uint16")).view(torch.bfloat16) for v in data.goldens]
+    golden = tuple(_bytes(p) for p in (output_ports(tensor, authored) if record["panels"]["output"] else (tensor,)))
+    graph = torch.export.load(source.graph_path).module()
+    hw = goldens.hardware()
+    units = goldens.select_units(hw, graph, source.metadata["fx_policy"], expected)
+
+    def replay(changed):
+        value = (torch.frombuffer(bytearray(changed), dtype=torch.bfloat16).reshape(32, 32), *ports[1:])
+        result = goldens.replay(hw, graph, units).run(assemble(value, tuple(x.shape)))
+        if not record["panels"]["output"]:
+            return (_bytes(result),)
+        # Padded output lanes are layout, and can depend on the input.
+        padding = torch.utils._pytree.tree_leaves(torch.export.load(out / "deployed.pt2").module()(*value))
+        return tuple(_bytes(p) for p in output_ports(result, padding))
+
+    runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]).resolve()
+    image, _, _, grade = check_pair(out, interface, compiled, design, runner, arguments, golden, replay, 0, live=live[0])
+    if len(live) > 1 and set(expected.values()) == {"mxu0"}:
+        wrong = (_bytes(goldens.replay(hw, graph).run(x)),)
+        assert wrong != golden
+        assert not grade("wrong-unit", arguments, wrong)["passed"]
+    return golden, image.record["device_image"]["instruction_counts"]
+
+
+def _bytes(value):
+    return value.contiguous().view(torch.uint8).numpy().tobytes()
+
+
+def test_leading_dimension_and_tails_reach_placed_tiles(tmp_path):
+    # Five rows under one leading dimension, K 40 and N 50: every panel edge has a tail.
+    source = _export(tmp_path / "tails", shape=(1, 5, 40))
+    for case in source.fixtures:
+        golden, counts = _place(source, tmp_path / str(case.index), {"0": "mxu1"}, fixture=case.index)
+        assert len(golden) == 2 and counts["VFP8PACK"] == counts["VADD_BF16"] == 2
+        assert counts["VMATMUL_MXU1"] == counts["VMATMUL_ACC_MXU1"] == 2
+
+
+class _Fp32Head(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+        self.bias = torch.nn.Parameter(torch.randn(50))
+
+    def forward(self, x):
+        return self.linear(x) + self.bias
+
+
+def test_fp32_linear_casts_once_around_its_bf16_tiles(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32Head, shapes=[(1, 50, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3}  # both operands and the sum
+    assert not record["host_operations"]
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["add"]
+        assert row["departure"] == goldens.WIDE and not row["approved_departure"] and row["input_cast"] == "bfloat16"
+        assert row["words"] == 2500 and 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
+
+
+class _Scores(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 40, bias=False)
+        self.register_buffer("mask", torch.full((40, 40), -math.inf).triu(1))
+
+    def forward(self, x):
+        return torch.softmax(self.linear(x) * 0.3 + self.mask, -1).to(torch.bfloat16)
+
+
+def test_a_score_chain_stays_in_bf16_between_atlas_sites(tmp_path):
+    source = _export(tmp_path / "source", module=_Scores, shapes=[(1, 40, 40)], dtype=torch.float32)
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    for panels, expected in ((False, {"qlinear": 1, "mul": 2, "add": 3, "softmax": 2}),
+                             (True, {"qlinear": 0, "mul": 0, "add": 1, "softmax": 1})):
+        out = tmp_path / str(panels)
+        capture(ROOT, design, source.root, out, panels=panels)  # EXACT or raises
+        record = json.loads((out / "source.json").read_text())
+        assert {op["target"] for op in record["host_operations"]} == {"aten.to.dtype"}
+        casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+        assert {site: casts[site] for site in expected} == expected  # the mask and the FP32 result keep theirs
+
+
+class _MixedInPlace(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 40, bias=False)
+
+    def forward(self, x):
+        y = self.linear(x)
+        y += x.float() * 0.3
+        return y
+
+
+def test_an_fp32_value_added_in_place_keeps_the_bf16_result(tmp_path):
+    source = _export(tmp_path / "source", module=_MixedInPlace, shapes=[(1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        output, = case["outputs_against_export"].values()
+        assert output["words"] == 200 and output["relative_rms_error"] < 0.02
+
+
+def test_fp32_linear_binds_the_bias_its_policy_records(tmp_path):
+    from exporter import quant_export
+    build = quant_export.build_policy
+
+    class Doubled(_Fp32Head):
+        def forward(self, x):
+            return torch.add(self.linear(x), self.bias, alpha=2)
+
+    def recorded(name, module=_Fp32Head):
+        def policy(*args, **kwargs):
+            result = build(*args, **kwargs)
+            result["sites"]["linear"]["bias"] = {"tensor": name, "dtype": "float32"}
+            return result
+        with patch.object(quant_export, "build_policy", policy):
+            return _export(tmp_path / module.__name__ / name, module=module, shapes=[(1, 50, 40)], dtype=torch.float32)
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    capture(ROOT, design, recorded("bias").root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert "atlas.qlinear.default" in {r["overload"] for r in record["reports"]}
+    with pytest.raises(ValueError, match="linear: "):
+        capture(ROOT, design, recorded("linear.weight").root, tmp_path / "other", panels=True)
+    with pytest.raises(ValueError, match="linear: missing bias evidence"):  # twice the bias is not the recorded one
+        capture(ROOT, design, recorded("bias", Doubled).root, tmp_path / "doubled", panels=True)
+
+
+class _Fp32Silu(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+        self.bias = torch.nn.Parameter(torch.randn(50))
+        self.out = torch.nn.Linear(50, 32, bias=False)
+
+    def forward(self, x):
+        return self.out(torch.nn.functional.silu(self.linear(x) + self.bias))
+
+
+def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32Silu, shapes=[(1, 50, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    # The table output is BF16, so the pack that follows it needs no cast.
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3, "silu": 1, "quantize_act_default_1": 0,
+                     "qlinear_1": 1}
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["silu"]
+        assert row["input_cast"] == "bfloat16" and row["words"] == 2500
+        assert row["departure"] == goldens.ENTRY and not row["approved_departure"]
+        assert 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
+        output, = case["outputs_against_export"].values()
+        assert output["words"] == 1600 and output["words_changed"] > 0
+
+
+class _Fp32SiluSum(_Fp32Silu):
+    def forward(self, x):
+        y = torch.nn.functional.silu(self.linear(x) + self.bias)
+        return self.out(y), y.abs()
+
+
+def test_fp32_activation_with_a_host_consumer_returns_its_exported_type(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32SiluSum, shapes=[(1, 50, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert [op["site"] for op in record["host_operations"]] == ["abs_1"]
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 3, "silu": 2, "quantize_act_default_1": 1,
+                     "qlinear_1": 1, "abs_1": 0}
+
+
+class _Fp32Norm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.norm = torch.nn.RMSNorm(40, eps=1e-5, elementwise_affine=False)
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+
+    def forward(self, x):
+        return self.linear(self.norm(x))
+
+
+class _Fp32NormSum(_Fp32Norm):
+    def forward(self, x):
+        y = self.norm(x)
+        return self.linear(y), y.abs()
+
+
+@pytest.mark.parametrize("module,expected", [
+    (_Fp32Norm, {"rms_norm": 1, "quantize_act_default": 0, "qlinear": 1}),
+    # A host reader takes the result in the exported type.
+    (_Fp32NormSum, {"rms_norm": 2, "quantize_act_default": 1, "qlinear": 1, "abs_1": 0})])
+def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path, module, expected):
+    source = _export(tmp_path / "source", module=module, shapes=[(1, 5, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert casts == expected
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["rms_norm"]
+        assert row["input_cast"] == "bfloat16" and row["words"] == 200
+        assert row["departure"] == goldens.DECIDED[torch.ops.aten.rms_norm.default] and row["approved_departure"]
+        assert 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
+
+
+class _CastNorm(_Fp32Norm):
+    def forward(self, x):
+        return self.linear(self.norm(x.float()).to(torch.bfloat16))
+
+
+class _CastResult(_Fp32Norm):
+    def forward(self, x):
+        y = self.linear(x)
+        return y, y.float()
+
+
+@pytest.mark.parametrize("module,hosts", [(_CastNorm, ["to", "to_1"]), (_CastResult, ["to"])])
+def test_exported_casts_stay_on_the_host_beside_atlas_sites(tmp_path, module, hosts):
+    source = _export(tmp_path / "source", module=module, shapes=[(1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert record["host_operations"] == [{"site": site, "target": "aten.to.dtype"} for site in hosts]
+    calls = [n for n in torch.export.load(tmp_path / "capture/deployed.pt2").graph.nodes if n.op == "call_function"]
+    assert sorted(n.name for n in calls) == sorted(name for names in record["lineage"].values() for name in names)
+
+
+def test_a_metadata_check_is_removed_only_when_its_input_satisfies_it():
+    check = torch.ops.aten._assert_tensor_metadata.default
+
+    def discharge(*args, **kwargs):
+        program = torch.export.export(torch.nn.Identity(), (torch.zeros(2, 3, dtype=torch.bfloat16),))
+        x, = (n for n in program.graph.nodes if n.op == "placeholder")
+        with program.graph.inserting_after(x):
+            node = program.graph.call_function(check, (x, *args), kwargs)
+        discharge_metadata_checks(program)
+        return node not in program.graph.nodes
+
+    assert discharge([2, 3], [3, 1], torch.bfloat16, device=torch.device("cpu"), layout=torch.strided)
+    assert discharge(None, None, torch.bfloat16) and discharge(dtype=torch.bfloat16)
+    for key, wrong in (("dtype", torch.float32), ("size", [3, 2]), ("stride", [1, 2]),
+                       ("device", torch.device("meta")), ("layout", torch.sparse_coo)):
+        with pytest.raises(ValueError, match=f"does not have the declared {key}"):
+            discharge(**{key: wrong})
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_activation_on_padded_panels(tmp_path, before):
+    source = _export(tmp_path / "source", shape=(1, 5, 40), row=torch.nn.SiLU(), before=before)
+    golden, counts = _place(source, tmp_path / "placed", {"1" if before else "0": "mxu1"})
+    assert len(golden) == counts["VEXP"] == counts["VRECIP_BF16"] == 2
+
+
+def test_terminal_activation_on_one_padded_panel(tmp_path):
+    source = _export(tmp_path / "source", module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(32, 16), sigmoid=torch.nn.Sigmoid())))
+    golden, counts = _place(source, tmp_path / "placed", {"linear": "mxu1"})
+    assert len(golden) == counts["VEXP"] == counts["VRECIP_BF16"] == 1
+
+
+@pytest.mark.parametrize("row,shape,before", [
+    (torch.nn.RMSNorm(50, elementwise_affine=False), (1, 5, 40), False),
+    (torch.nn.LayerNorm(40, elementwise_affine=False), (1, 5, 40), True),
+    (torch.nn.RMSNorm(20, elementwise_affine=False), (1, 5, 20), True),
+    (torch.nn.Softmax(-1), (1, 5, 40), False),
+])
+def test_row_reduction_over_a_partial_or_wide_row(tmp_path, row, shape, before):
+    source = _export(tmp_path / "source", shape=shape, row=row, before=before)
+    out = tmp_path / "placed"
+    golden, counts = _place(source, out, {"1" if before else "0": "mxu1"})
+    assert not json.loads((out / "source.json").read_text())["host_operations"]
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    program = {torch.nn.RMSNorm: "rms_norm", torch.nn.LayerNorm: "layer_norm"}.get(type(row), "softmax")
+    stages = spelled(program, 50 if program == "softmax" else row.normalized_shape[0], design.sha256)["stages"]
+    # Five rows are one row group, so each spelled stage runs once.
+    assert len(golden) == 2 and counts["VREDSUM_ROW_BF16"] == sum(s[1] == "VREDSUM_ROW_BF16" for s in stages)
+
+
+class _EntryCastRMSNorm(torch.nn.Module):
+    """The Llama RMSNorm body: FP32 statistics entered and left by casts."""
+
+    def forward(self, x):
+        h = x.to(torch.float32)
+        return (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-5)).to(torch.bfloat16)
+
+
+def test_difference_counts_changed_words_across_zero():
+    from atlas_mlir.exactness.goldens import difference
+
+    got, want = (torch.tensor(w, dtype=torch.int16).view(torch.bfloat16) for w in (
+        [0x3f80, 0x3f82, -0x7fff, -0x8000, 0x7f80, 0x3f80], [0x3f80, 0x3f80, 1, 0, 0x3f80, 0x7fc0]))
+    measured = difference(got, want)
+    assert (measured["words"], measured["words_changed"]) == (6, 5)
+    assert (measured["largest_bf16_steps"], measured["finiteness_changed"]) == (2, 2)
+
+
+def test_entry_cast_rms_chain_places_the_row_program(tmp_path):
+    source = _export(tmp_path / "source", shape=(1, 5, 40), row=_EntryCastRMSNorm())
+    out = tmp_path / "placed"
+    golden, counts = _place(source, out, {"0": "mxu1"})
+    record = json.loads((out / "source.json").read_text())
+    assert not record["host_operations"]
+    assert set(record["lineage"]) == {r["site"] for r in record["reports"]}  # deploy requires every site covered
+    report, = (r for r in record["reports"] if r["overload"] == "aten.rms_norm.default")
+    for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
+        entry, = case["bf16_vpu_rows"].values()  # the chain's own FP32 sum and product have no row
+        assert entry == case["bf16_vpu_rows"][report["site"]]
+        assert entry["target"] == "fp32_rms_chain" and entry["program"] == "rms_norm"
+        assert not entry["approved_departure"] and "applied to this chain" in entry["departure"]
+        assert entry["words"] == 250 and 0 < entry["words_changed"] < 250 and 0 < entry["largest_bf16_steps"] <= 8
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    stages = spelled("rms_norm", 50, design.sha256)["stages"]
+    assert len(golden) == 2 and counts["VREDSUM_ROW_BF16"] == sum(s[1] == "VREDSUM_ROW_BF16" for s in stages)
+
+
+class _WideSoftmax(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+
+    def forward(self, x):
+        return torch.softmax(self.linear(x).to(torch.float32), -1).to(torch.bfloat16)
+
+
+def test_fp32_softmax_casts_around_its_bf16_rows(tmp_path):
+    source = _export(tmp_path / "source", module=_WideSoftmax, shapes=[(1, 5, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert {op["target"] for op in record["host_operations"]} == {"aten.to.dtype"}
+    for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["softmax"]
+        assert row["input_cast"] == "bfloat16" and row["departure"] == goldens.SOFTMAX and row["approved_departure"]
+
+
+class _Fp32Chain(torch.nn.Module):
+    """An FP32 RMSNorm body whose result meets an FP32 weight and whose input has another reader."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+        self.weight = torch.nn.Parameter(torch.randn(40))
+
+    def forward(self, x):
+        y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5)
+        return self.linear(self.weight * y), x + 1.0
+
+
+def test_fp32_rms_chain_without_casts_rounds_its_input_once(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32Chain, shapes=[(1, 5, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    report, = (r for r in record["reports"] if r["overload"] == "aten.rms_norm.default")
+    assert not record["host_operations"]
+    assert not any("pow" in name or "rsqrt" in name for name in record["lineage"])
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"][report["site"]]
+        assert row["target"] == "fp32_rms_chain" and row["input_cast"] == "bfloat16" and not row["approved_departure"]
+        assert row["words"] == 200 and 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
+
+
+class SmolVLMWithExpertModel(torch.nn.Module):
+    """An attention routine that several layers call. The exporter finds it by this name, and it never runs forward."""
+    num_attention_heads = num_key_value_heads = 1
+
+    def eager_attention_forward(self, mask, batch, width, *states):
+        q, k, v = (state.transpose(1, 2) for state in states)
+        return (torch.softmax(q @ k.mT * width ** -.5, -1) @ v).transpose(1, 2).reshape(batch, -1, width)
+
+
+class _SharedAttention(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn = SmolVLMWithExpertModel()
+        self.linear, self.second = torch.nn.Linear(32, 32, bias=False), torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x):
+        for layer in (self.linear, self.second):
+            x = layer(x).view(1, 32, 1, 32)
+            x = self.attn.eager_attention_forward(None, 1, 32, x, x, x)
+        return x
+
+
+def test_an_attention_site_that_two_layers_call_is_named_by_its_packs(tmp_path):
+    source = _export(tmp_path / "source", module=_SharedAttention, shapes=[(1, 32, 32)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    reports = json.loads((tmp_path / "capture/source.json").read_text())["reports"]
+    assert [r["overload"] for r in reports].count("atlas.qk_matmul.default") == 2
+    assert [r["overload"] for r in reports].count("atlas.pv_matmul.default") == 2
+
+
+class _InPlace(torch.nn.Module):
+    """Operations that overwrite a linear's result, and a buffer filled slice by slice."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.out = torch.nn.Linear(40, 40, bias=False), torch.nn.Linear(40, 40, bias=False)
+        with torch.no_grad():
+            self.out.weight[32:] *= 16
+
+    def forward(self, x, wide):
+        y = self.linear(x)
+        y += x
+        y *= 1.7
+        z = self.out(silu(y, inplace=True))
+        z += wide
+        whole = torch.empty_like(z)
+        whole[..., :8] = z[..., 32:]
+        whole[..., 8:] = z[..., :32]
+        return whole
+
+
+def test_in_place_sums_and_slice_writes_become_pure_operations(tmp_path):
+    source = _export(tmp_path / "source", module=_InPlace, shapes=[(1, 5, 40), (1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert [r["overload"] for r in record["reports"]].count("aten.add.Tensor") == 2
+    assert [op["target"] for op in record["host_operations"]] == [
+        "aten.zeros.default", "aten.slice.Tensor", "aten.slice_scatter.default", "aten.slice.Tensor",
+        "aten.slice_scatter.default"]
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        rows = case["bf16_vpu_rows"]
+        assert rows["add_"]["departure"] == goldens.NAMED and rows["add_"]["words_changed"] > 0
+        assert [rows[name]["program"] for name in ("add_", "mul_", "silu_")] == ["add", "mul", "silu"]
+
+
+def test_a_golden_splits_each_write_once_and_keeps_its_aliases():
+    class Body(torch.nn.Module):
+        def forward(self, x):
+            z = x * 2
+            view = z.view(8, 4)
+            silu(z, inplace=True).add_(1)
+            return view, z
+
+    x = torch.randn(4, 8)
+    graph = torch.export.export(Body(), (x,)).module()
+    expected = graph(x)
+    for _ in range(2):  # one graph serves several replays
+        goldens._split_writes(graph.graph)
+        assert [str(n.target) for n in graph.graph.nodes if n.op == "call_function"][-5:] == [
+            "aten.view.default", "aten.silu.default", "aten.copy_.default", "aten.add.Tensor", "aten.copy_.default"]
+        assert all(map(torch.equal, torch.fx.Interpreter(graph).run(x), expected))
+
+
+@pytest.mark.parametrize("name, write", [
+    ("pow_.Scalar", lambda z: z.pow_(2)),  # pow.Scalar takes a number first
+    ("t_.default", lambda z: z.t_()), ("fill_diagonal_.default", lambda z: z.fill_diagonal_(3)),
+])
+def test_a_golden_refuses_a_write_without_a_pure_call_of_its_arguments(name, write):
+    class Body(torch.nn.Module):
+        def forward(self, x):
+            return write(x * 2)
+
+    graph = torch.export.export(Body(), (torch.randn(4, 8),)).module()
+    with pytest.raises(ValueError, match=rf"aten\.{name} has no pure call"):
+        goldens._split_writes(graph.graph)
+
+
+@pytest.mark.parametrize("body", [
+    lambda x, y, b: (x * 2).add_(y),
+    lambda x, y, b: (x.bfloat16() * 2).add_(y),  # formed in FP32, stored in BF16
+    lambda x, y, b: [z := x * 2, v := z.view(8, 4), z.add_(y), v][2:],  # a view also sees the write
+    lambda x, y, b: [z := x * 2, h := dropout(z, 0.1, False), h.add_(y), z + 1][2:],  # h is z
+    lambda x, y, b: [z := x * 2, h := dropout(z, 0.0, True), h.add_(y), z + 1][2:],
+    lambda x, y, b: [z := x * 2, h := torch.ops.aten.data.default(z), h.add_(y), z + 1][2:],
+    lambda x, y, b: [z := y * 2, b[:, :3].copy_(z[:, 5:]), b[:, 3:].copy_(z[:, :5]), z.mul_(3), b + 1][3:],
+    lambda x, y, b: [b[:, 5:].copy_(x[:, 5:]), b[:, :5].copy_(y[:, :5]), b][-1],
+    lambda x, y, b: [b[:, :5].copy_(x[:, :5]), b[:, 3:].copy_(y[:, 3:]), b][-1],  # an overlap
+    lambda x, y, b: [b[:, :4].copy_(x[:, :1]), b[:, 4:].copy_(y[:, 4:]), b.view(8, 4).add_(1), b][-1],
+    lambda x, y, b: [b[:, :4].copy_(x[:, :4].double()), b[:, 4:].copy_(y[:, 4:]), b][-1],
+    lambda x, y, b: [b.copy_(x.double() / 3), b + 1][1:],  # the buffer rounds
+    lambda x, y, b: [x.t().reshape(4, 8), (x * 2).add_(y)],
+    lambda x, y, b: [p + q for p, q in zip(x.split(3, -1), y.chunk(3, 1))],
+    lambda x, y, b: torch.ops.aten.alias.default(x.clone()).to(torch.float32) + y,
+    lambda x, y, b: (x + y).clone(),
+    lambda x, y, b: x.view(8, 4).add_(y.view(8, 4)),  # the target is a view of an input
+    lambda x, y, b: [y[:, :4].copy_(x[:, :4]), x + y][-1:],
+])
+def test_a_pure_program_has_the_values_of_its_export(body):
+    class Body(torch.nn.Module):
+        def forward(self, x, y):
+            return body(x, y, torch.empty_like(x))
+
+    inputs = tuple(torch.randn(4, 8, generator=torch.Generator().manual_seed(k)) for k in (1, 2))
+    program = torch.export.export(Body(), inputs)
+    changed = tuple(v.clone() for v in inputs)
+    expected = program.module()(*changed)
+    if not all(map(torch.equal, changed, inputs)):
+        with pytest.raises(ValueError, match=r"in-place operations \['(add|copy)_'\] write an input"):
+            pure_program(program)
+        return
+    program = pure_program(program)
+    program.validate()
+    calls = [n for n in program.graph.nodes if n.op == "call_function"]
+    assert not any(n.target._schema.is_mutable for n in calls)
+    returned = {spec.arg.name for spec in program.graph_signature.output_specs}
+    assert not {str(n.target) for n in calls if n.name not in returned} & {
+        "aten.alias.default", "aten.clone.default", "aten.split.Tensor", "aten.chunk.default", "aten._to_copy.default",
+        "aten._unsafe_view.default"}
+    assert not any(str(n.target) == "aten.to.dtype" and n.args[1] == n.args[0].meta["val"].dtype for n in calls)
+    actual, expected = (v if isinstance(v, (list, tuple)) else [v] for v in (program.module()(*inputs), expected))
+    assert len(actual) == len(expected) and all(map(torch.equal, actual, expected))
+
+
+def test_a_pure_program_refuses_a_write_that_is_left_and_keeps_an_active_dropout():
+    class Body(torch.nn.Module):
+        def forward(self, x):
+            return (x * 2).add_(dropout(x, 0.5, True))
+
+    program = torch.export.export(Body(), (torch.randn(4, 8),))
+    with patch.object(torch.export.ExportedProgram, "run_decompositions", lambda self, table: self):
+        with pytest.raises(ValueError, match=r"in-place operations \['add_'\]"):
+            pure_program(program)
+    assert any("dropout" in str(n.target) or "bernoulli" in str(n.target) for n in pure_program(program).graph.nodes)
+
+
+class _HostSigmoid(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+
+    def forward(self, x):
+        y = self.linear(x)
+        return y * torch.sigmoid(y / 1.702)
+
+
+class _CatSigmoid(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, t, c):
+        return self.linear(torch.sigmoid(torch.cat([t, c], -1)))
+
+
+@pytest.mark.parametrize("module,shapes,host", [
+    (_HostSigmoid, [(1, 5, 32)], ["div"]),
+    (_CatSigmoid, [(5, 24), (5, 16)], ["cat"]),
+])
+def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, shapes, host):
+    source = _export(tmp_path / "source", module=module, shapes=shapes)
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert [op["site"] for op in record["host_operations"]] == host
+    program = torch.export.load(out / "deployed.pt2").module()
+    inputs = [torch.frombuffer(bytearray(t.read_bytes()), dtype=torch.bfloat16).reshape(t.shape)
+              for t in source.fixtures[0].inputs]
+    engine = torch.fx.Interpreter(program, garbage_collect_values=False)
+    engine.run(*(panels(inputs[0]) if record["panels"]["input"] else inputs))
+    rows = [engine.env[n] for n in program.graph.nodes if n.target is torch.ops.atlas_contract.unary.default]
+    # Sigmoid sends each zero-padded lane to 0.5. A crop or a zero weight column discards it.
+    matrix = assemble(rows, (32, 64))
+    assert len(rows) == 2 and torch.all(matrix[5:] == 0.5) and torch.all(matrix[:, 40:] == 0.5)
+
+
+class _Timestep(torch.nn.Module):
+    """The sinusoidal embedding of live integer steps beside one of fixed positions."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(160, 50)
+        self.register_buffer("positions", torch.arange(5))
+
+    def forward(self, steps):
+        frequencies = torch.exp(torch.arange(40) * -0.2)[None]
+        angles, fixed = steps[:, None] * frequencies, self.positions[:, None] * frequencies
+        table = torch.cat([angles.sin(), angles.cos(), fixed.sin(), fixed.cos()], -1)
+        return self.linear(table.to(torch.bfloat16))
+
+
+# Penguin and atlas-torchao disagree on the sine and cosine of 100000. Only the last case lies within steps 0 to 99.
+STEPS = [(torch.tensor(steps),) for steps in ([0, 1, 97, 500, 999], [3, 40, 250, 100000, 80], [0, 25, 62, 88, 99])]
+
+
+@pytest.mark.parametrize("panels", [False, True])
+def test_a_live_timestep_takes_its_sine_and_cosine_from_the_tables(tmp_path, panels):
+    source = _export(tmp_path / "source", module=_Timestep, cases=STEPS)
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    for fixture in range(2):
+        out = tmp_path / str(fixture)
+        capture(ROOT, design, source.root, out, fixture=fixture, panels=panels)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    rules = {r["site"]: r["rule"] for r in record["reports"]}
+    assert [rules.get(site) for site in ("mul_1", "sin", "cos")] == ["atlas.mul_bf16", "sin", "cos"]
+    # No step reaches the frequencies or the fixed positions, so they stay on the host.
+    reasons = {op["site"]: op["reason"] for op in record["host_operations"] if "reason" in op}
+    assert reasons.keys() == {"mul", "mul_2", "sin_1", "cos_1"} and all(reasons.values())
+    assert "live timestep" in reasons["sin_1"]
+    cases = json.loads((out / "goldens/seal.json").read_text())["cases"]
+    for case, approved in zip(cases, (False, False, True), strict=True):
+        rows = case["bf16_vpu_rows"]
+        assert [rows[site]["program"] for site in ("mul_1", "sin", "cos")] == ["mul", "sin", "cos"]
+        assert not rows.keys() & reasons.keys()
+        for site in ("mul_1", "sin", "cos"):
+            assert rows[site]["departure"].startswith(goldens.STEP)
+            assert rows[site]["approved_departure"] is approved
+            assert rows[site]["input_cast"] == "bfloat16" and rows[site]["words"] == 200
+        assert rows["sin"]["words_changed"] and rows["cos"]["words_changed"]
+
+
+class _DivLinear(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, y):
+        return self.linear(x / y)
+
+
+def test_pack_of_a_host_value_takes_padded_panels(tmp_path):
+    source = _export(tmp_path / "source", module=_DivLinear, shapes=[(1, 5, 40), (1, 5, 40)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert [op["site"] for op in record["host_operations"]] == ["div"]
+    program = torch.export.load(out / "deployed.pt2")
+    packs = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.pack_fp8.default]
+    assert [tuple(n.args[0].meta["val"].shape) for n in packs] == [(32, 32)] * 2
+
+
+class _HostNorm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+        self.norm = torch.nn.RMSNorm(40, elementwise_affine=False)
+
+    def forward(self, x):
+        y = self.linear(x)
+        return y / self.norm(y)
+
+
+def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
+    source = _export(tmp_path / "source", module=_HostNorm, shapes=[(1, 5, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert [op["site"] for op in record["host_operations"]] == ["div"]
+
+
+def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
+    norms = torch.nn.Sequential(torch.nn.LayerNorm(20, elementwise_affine=False),
+                                torch.nn.RMSNorm(20, elementwise_affine=False))
+    out = tmp_path / "placed"
+    _place(_export(tmp_path / "source", shape=(1, 5, 20), row=norms, before=True), out, {"1": "mxu1"})
+    # Deploy generates each recorded program again and refuses any difference.
+    source = json.loads((out / "source.json").read_text())
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    layer, rms = source["row_programs"]
+    assert [(r["program"], r["width"]) for r in (layer, rms)] == [("layer_norm", 20), ("rms_norm", 20)]
+
+    def check(records, design=design):
+        PlacedStages._check_rows(SimpleNamespace(design=design), {"row_programs": records}, out / "deployed.pt2")
+
+    check([layer, rms])
+    for records in ([layer], [], [layer, {**rms, "width": 21}], [layer, {**rms, "stages_sha256": "0" * 64}],
+                    [layer, {**rms, "design_sha256": "0" * 64}]):
+        with pytest.raises(Refusal, match="generated row programs differ"):
+            check(records)
+    first, *stages = rows.span("rms_norm", 20)["stages"]
+    changed = {**rows.span("rms_norm", 20), "stages": [[*first[:-1], 0], *stages]}
+    with patch.object(rows, "span", lambda *_: changed), pytest.raises(Refusal, match="generated row programs differ"):
+        check([layer, rms])
+    other = {k: v for k, v in design.software["row_programs"].items() if k != "silu"}
+    with pytest.raises(Refusal, match="design mismatch"):
+        check([layer, rms], replace(design, software={**design.software, "row_programs": other}))
+
+
+class _Chunk(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 64)
+
+    def forward(self, x):
+        scale, shift = self.linear(x).chunk(2, -1)
+        return x * scale + shift
+
+
+def test_projections_of_a_host_operation_keep_their_index(tmp_path):
+    source = _export(tmp_path / "source", module=_Chunk, shapes=[(32, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert [op["target"] for op in record["host_operations"]] == ["aten.slice.Tensor"] * 2
+
+
+class _SelfLanes(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x):
+        y = x + x
+        return self.linear(y * y - x)
+
+
+def test_a_tensor_combined_with_itself_is_placed(tmp_path):
+    from collections import Counter
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    source = _export(tmp_path / "source", module=_SelfLanes, shapes=[(1, 5, 40)])
+    bundle = capture(ROOT, design, source.root, tmp_path / "placed", panels=True)
+    assert not json.loads((tmp_path / "placed/source.json").read_text())["host_operations"]
+    lowered = tmp_path / "lowered"
+    assert hooks.lower(ROOT, bundle, [design], lowered, check_level="final", elements=frozenset({"bf16", "f8E4M3FN"}))["ok"]
+    placed = PlacedProgram((lowered / "forward/interface.mlir").read_text(), design)
+    # Two column panels each, for the sum, the product, the difference, and the linear's restore and bias.
+    assert Counter(d.mapping for d in placed.dispatches) == {
+        "bias": 4, "scale": 4, "subtract": 2, "pack_fp8": 2, "mxu1_matmul": 4}
+
+
+
+class _LaneRelu(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, z):
+        return torch.relu(torch.relu(torch.relu(self.linear(x) * z) + z) - 0.25 * z)
+
+
+def test_a_relu_stays_on_the_panels_of_the_lane_before_it(tmp_path):
+    source = _export(tmp_path / "source", module=_LaneRelu, shapes=[(1, 5, 40), (1, 5, 50)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    program = torch.export.load(out / "deployed.pt2")
+    relus = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.relu_bf16.default]
+    contract = torch.ops.atlas_contract
+    assert [n.args[0].target for n in relus] == [
+        contract.mul_bf16.default, contract.bias_bf16.default] * 2 + [contract.sub_bf16.default] * 2
+    differences = [n for n in program.graph.nodes if n.target is contract.sub_bf16.default]
+    assert [n.args[0].target for n in differences] == [contract.relu_bf16.default] * 2
+
+
+class _Difference(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+
+    def forward(self, x, y):
+        z = self.linear(x)
+        return z, torch.relu(z - y)
+
+
+def test_a_seal_has_the_exported_rounding_of_a_difference(tmp_path):
+    source = _export(tmp_path / "source", module=_Difference, shapes=[(1, 5, 40), (1, 5, 50)])
+    # The clamp reads the panels of the difference, or capture refuses it.
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        assert case["bf16_vpu_rows"]["sub"]["words_changed"] > 0
+        pairs = zip(case["outputs"].values(), case["outputs_with_exported_rounding"].values(), strict=True)
+        assert [sealed == exported for sealed, exported in pairs] == [True, False]
+
+
+class _RowSum(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, z):
+        return self.linear(x) + z
+
+
+def test_a_row_repeated_over_all_rows_is_split_once(tmp_path):
+    source = _export(tmp_path / "source", module=_RowSum, shapes=[(1, 64, 40), (50,)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    graph = torch.export.load(out / "deployed.pt2").graph
+    rows = [n.args[1] for n in graph.nodes if n.target is torch.ops.atlas_contract.bias_bf16.default]
+    rows = [row for row in rows if row.op == "call_function"]  # The linear's own bias is a parameter.
+    assert len(rows) == 4 and len(set(rows)) == 2
+
+
+class _SlicedSum(torch.nn.Module):
+    def __init__(self, rows):
+        super().__init__()
+        self.linear, self.rows = torch.nn.Linear(40, 50), rows
+
+    def forward(self, x, z):
+        return self.linear(x)[self.rows] + z
+
+
+@pytest.mark.parametrize("rows, kept", [(slice(1, None, 2), 35), (slice(1, None), 69), (slice(-40, None), 40)])
+def test_a_slice_of_the_model_is_not_a_row_of_panels(tmp_path, rows, kept):
+    source = _export(tmp_path / "source", module=partial(_SlicedSum, rows), shapes=[(70, 40), (50,)])
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    capture(ROOT, design, source.root, tmp_path / "placed", panels=True)  # EXACT or raises
+    graph = torch.export.load(tmp_path / "placed/deployed.pt2").graph
+    result, = next(node for node in graph.nodes if node.op == "output").args[0]
+    assert result.meta["val"].shape == (kept, 50)
+
+
+class _Joined(torch.nn.Module):
+    def __init__(self, use):
+        super().__init__()
+        self.linear, self.second, self.use = torch.nn.Linear(40, 50), torch.nn.Linear(50, 40), use
+
+    def forward(self, x, z):
+        return self.second(self.use(self.linear(x), z))
+
+
+def _alone(y, z):
+    return torch.relu(y * z + z) - z
+
+
+def _read_twice(y, z):
+    product = y * z
+    return product + z - product
+
+
+def _packed(y, z):
+    return torch.relu(torch.sigmoid(y * z))  # The sigmoid of the padding is 0.5.
+
+
+def _reshaped(y, z):
+    return (y.reshape(5, 1, 50) * z.reshape(5, 1, 50) - 1).reshape(1, 5, 50)
+
+
+@pytest.mark.parametrize("use, joined", [
+    (_alone, {"mul": True, "add": True, "relu": True}), (_read_twice, {"mul": True, "add": True}),
+    (_packed, {"mul": True, "relu": True}), (_reshaped, {"mul": True})])
+def test_a_lane_reads_the_panels_before_it(tmp_path, use, joined):
+    """Also beside a second reader, before a PACK, and after a site that is layout alone."""
+    source = _export(tmp_path / "source", module=partial(_Joined, use), shapes=[(1, 5, 40), (1, 5, 50)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    nodes = {n.name: n for n in torch.export.load(out / "deployed.pt2").graph.nodes}
+    origins = json.loads((out / "source.json").read_text())["lineage"]
+    for site, direct in joined.items():
+        calls = [nodes[name] for name in origins[site] if not str(nodes[name].target).startswith("aten.")]
+        feeds = [call.args[0] for call in calls]
+        assert len(calls) == 2 and all(str(feed.target).startswith("aten.") != direct for feed in feeds), site
+        # The first panel's chain is complete before the second one starts.
+        assert not direct or calls[0] < feeds[1]
+
+
+class _Chain(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, z):
+        return torch.relu(self.linear(x) * z + z) * z
+
+
+@pytest.mark.parametrize("site, named", [
+    ("mul", "'mul'"), ("add", "'add'"), ("relu", "'add', 'relu'"), ("mul_1", "'mul_1'")])
+def test_a_wrong_panel_in_a_joined_chain_names_its_site(tmp_path, monkeypatch, site, named):
+    """Each site is compared, also without a join. A clamped sum holds the ReLU's value, so both are named."""
+    from atlas_mlir_native import window_panels
+
+    panelize = window_panels.panelize
+
+    def faulty(program, *args):
+        origins, joined = args[0], panelize(program, *args)
+        assert set(joined) == {"qlinear", "mul", "add", "relu"}
+        first, second = (n for n in program.graph.nodes if n.name in origins[site] and n.target in window_panels._LANES)
+        second.args = (first.args[0], *second.args[1:])
+        program.graph_module.recompile()
+        return joined
+
+    source = _export(tmp_path / "source", module=_Chain, shapes=[(1, 5, 40), (1, 5, 50)])
+    monkeypatch.setattr(window_panels, "panelize", faulty)
+    with pytest.raises(ValueError, match=rf"source sites \[{named}"):
+        capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "placed", panels=True)
+
+
+class _Heads(torch.nn.Module):
+    def __init__(self, use, width=128, last=None):
+        super().__init__()
+        self.linear, self.use = torch.nn.Linear(40, width), use
+        self.last = torch.nn.Linear(last, 40) if last else torch.nn.Identity()
+
+    def forward(self, x, cos, sin):
+        return self.last(self.use(self.linear(x), cos, sin))
+
+
+def _heads(y, count=2):
+    return y.view(1, -1, count, 64).transpose(1, 2)
+
+
+def _rotary(y, cos, sin, count=2):
+    heads = _heads(y, count)
+    return heads * cos + torch.cat([-heads[..., 32:], heads[..., :32]], -1) * sin
+
+
+def _capture_heads(tmp_path, use, rows=5, table=None, **module):
+    shapes = [(1, rows, 40), *[table or (1, 1, rows, 64)] * 2]
+    source = _export(tmp_path / "source", module=partial(_Heads, use, **module), shapes=shapes)
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    nodes = {n.name: n for n in torch.export.load(out / "deployed.pt2").graph.nodes}
+    origins = json.loads((out / "source.json").read_text())["lineage"]
+    return origins, lambda site: [nodes[name] for name in origins[site] if not str(nodes[name].target).startswith("aten.")]
+
+
+@pytest.mark.parametrize("rows, tall", [(5, 1), (64, 2)])
+def test_a_lane_runs_on_the_panels_that_hold_its_operand(tmp_path, rows, tall):
+    """The linear cuts two heads into panels of 32 columns, and their readers would cut each head on its own."""
+    origins, lanes = _capture_heads(tmp_path, _rotary, rows)
+    count = {site: len(lanes(site)) // tall for site in ("neg", "mul", "mul_1", "add")}
+    assert count == {"neg": 2, "mul": 4, "mul_1": 4, "add": 4}
+    for site in ("neg", "mul", "mul_1", "add"):
+        assert all(not str(call.args[0].target).startswith("aten.") for call in lanes(site)), site
+    # A sum takes the panel that holds the same lanes, and each half of a table is cut once for both heads.
+    assert all(not str(call.args[1].target).startswith("aten.") for call in lanes("add"))
+    assert len({call.args[1] for call in lanes("mul")}) == 2 * tall
+    # The layout between the sites is folded. Its values are still compared on the panels.
+    assert [origins[site] for site in ("view", "transpose", "slice_1", "slice_2", "cat")] == [[]] * 5
+
+
+@pytest.mark.parametrize("use, layout", [
+    (lambda y, cos, sin: -torch.cat([y.view(1, 1, 10, 64), cos], 2), "cat"),  # lanes that no panel holds
+    (lambda y, cos, sin: -torch.cat([y, y], 1), "cat"),  # each lane twice
+    (lambda y, cos, sin: -y.transpose(1, 2), "transpose")])  # elements that move within their lanes
+def test_a_lane_keeps_its_grid_unless_panels_hold_each_lane_once(tmp_path, use, layout):
+    origins, lanes = _capture_heads(tmp_path, use)
+    assert origins[layout] and all(str(call.args[0].target).startswith("aten.") for call in lanes("neg"))
+
+
+@pytest.mark.parametrize("heads", [2, 3, 4, 8])
+def test_a_lane_runs_on_the_panels_of_any_number_of_heads(tmp_path, heads):
+    """A tile of 32 rows takes rows of 40 from up to eight heads, one box of each panel."""
+    _, lanes = _capture_heads(tmp_path, partial(_rotary, count=heads), 40, width=64 * heads)
+    for site in ("neg", "mul", "mul_1", "add"):
+        assert all(not str(call.args[0].target).startswith("aten.") for call in lanes(site)), site
+
+
+def test_a_lane_runs_on_the_panels_of_a_head_that_a_model_selects(tmp_path):
+    def use(y, cos, sin):
+        heads = y.view(1, -1, 2, 64).permute(2, 0, 1, 3)
+        return heads[0] * cos + heads[1] * sin
+
+    _, lanes = _capture_heads(tmp_path, use)
+    for site in ("mul", "mul_1"):
+        assert all(not str(call.args[0].target).startswith("aten.") for call in lanes(site)), site
+
+
+def test_a_lane_reads_the_lanes_that_a_model_pads(tmp_path):
+    """They are values, unlike the padding of a tile. Eight rows under 24 fill the panels of the linear."""
+    use = lambda y, z, _: torch.nn.functional.pad(y, (0, 0, 0, 8)) * z  # noqa: E731
+    _capture_heads(tmp_path, use, 24, (1, 32, 64), width=64)  # EXACT or raises
+
+
+def _beside(y, z, _):
+    rows = torch.cat((_heads(y)[:, :1], z), 2)
+    return rows * 2.0 + rows
+
+
+def test_a_lane_reads_the_lanes_that_the_host_joins(tmp_path):
+    """Rows of the host under one head are on no panel, so the product keeps its grid."""
+    origins, lanes = _capture_heads(tmp_path, _beside, 24, (1, 1, 8, 64))
+    assert origins["cat"] and all(str(call.args[0].target).startswith("aten.") for call in lanes("mul"))
+
+
+def _halves(y, cos, sin):
+    for _ in range(2):
+        y = torch.cat((-y[..., 100:], y[..., :100]), -1)
+    return y
+
+
+def test_a_lane_keeps_its_grid_when_the_host_would_get_more_calls(tmp_path):
+    """Halves of 100 columns lie across the panels, so the host would put each negated tile together from parts."""
+    with pytest.warns(UserWarning, match=r"sites \['neg'\] keep their tiles, .* 62 calls for 51"):
+        _, lanes = _capture_heads(tmp_path, _halves, 20, width=200)
+    assert all(str(call.args[0].target).startswith("aten.") for call in lanes("neg"))
+
+
+def test_a_lane_reads_a_panel_once(tmp_path):
+    """Both halves of the rows are the same panel, and a call on it has one other operand."""
+    _capture_heads(tmp_path, lambda y, z, _: torch.cat((y, y), 1) * z, 32, (1, 64, 64), width=64)  # EXACT or raises
+
+
+@pytest.mark.parametrize("left, right, cut", [(16, 16, True), (8, 24, False)])
+def test_a_tile_is_cut_into_boxes_only_on_one_grid(left, right, cut):
+    """Two rows of two boxes from four panels. The lower boxes must meet under the place where the upper ones do."""
+    def box(panel, tall, wide):
+        return 1 + 1024 * panel + 32 * torch.arange(tall)[:, None] + torch.arange(wide)
+
+    upper, lower = (box(0, 16, 16), box(1, 16, 16)), (box(2, 16, left), box(3, 16, right))
+    tile = torch.cat((torch.cat(upper, 1), torch.cat(lower, 1)))
+    blocks = _blocks(tile)
+    assert blocks == ([[(0, 16, 16), (1024, 16, 16)], [(2048, 16, 16), (3072, 16, 16)]] if cut else None)
+
+
+def test_a_site_that_cuts_no_tile_runs_beside_one_that_keeps_its_grid(tmp_path):
+    """The product would cut tiles of 5 rows from two heads and keeps its grid. The sum joins on that grid."""
+    use = lambda y, cos, _: _heads(y) * cos + torch.sigmoid(_heads(y))  # noqa: E731
+    with pytest.warns(UserWarning, match="keep their tiles"):
+        _, lanes = _capture_heads(tmp_path, use)
+    assert all(str(call.args[0].target).startswith("aten.") for call in lanes("mul"))
+    assert not any(str(arg.target).startswith("aten.") for call in lanes("add") for arg in call.args[:2])
+
+
+def test_a_cast_that_changes_the_type_is_no_layout(tmp_path):
+    """The whole numbers of a head are not on its panels, so the negation keeps its grid."""
+    _, lanes = _capture_heads(tmp_path, lambda y, cos, sin: -_heads(y).to(torch.int32).to(torch.bfloat16))
+    assert all(str(call.args[0].target).startswith("aten.") for call in lanes("neg"))
+
+
+@pytest.mark.parametrize("use, rows, table, width", [
+    (lambda y, z, _: y[..., :32] * z, 24, (1, 24, 32), 128),
+    (lambda y, z, _: y[:, 32:] * z, 64, (1, 32, 64), 64),
+    (lambda y, z, _: (y * z)[..., 32:64] + 1.0, 24, (1, 24, 128), 128),
+    (lambda y, z, _: torch.cat((z, y), 1)[:, 32:] * 2.0 + y, 24, (1, 32, 64), 64),
+    (lambda y, z, _: torch.nn.functional.pad(y.view(1, 24, 2, 32), (0, 0, 0, 0, 0, 8))[:, :24].transpose(1, 2) * z,
+     24, (1, 2, 24, 32), 64)])
+def test_a_panel_that_a_model_drops_keeps_its_reader(tmp_path, use, rows, table, width):
+    """Columns, rows, a part of a product, rows of the host, and rows that a model pads and takes away again."""
+    _capture_heads(tmp_path, use, rows, table, width=width)  # EXACT or raises
+
+
+def _squash(y, cos, sin):
+    return torch.sigmoid(y.view(1, -1, 2, 64).transpose(1, 2))
+
+
+@pytest.mark.parametrize("rows, whole", [(64, True), (5, False)])
+def test_a_reader_takes_a_tile_that_is_one_whole_panel(tmp_path, rows, whole):
+    """A sigmoid keeps its grid. Its tile of 64 rows is one panel of the linear, and its tile of 5 rows is padded."""
+    origins, calls = _capture_heads(tmp_path, _squash, rows)
+    assert all(str(call.args[0].target).startswith("aten.") != whole for call in calls("sigmoid"))
+    assert [bool(origins[site]) for site in ("view", "transpose")] == [not whole] * 2
+
+
+def _repeat(y, cos, sin):
+    heads = y.view(1, -1, 2, 64).transpose(1, 2)
+    return torch.sigmoid(heads.unsqueeze(2).expand(1, 2, 2, 64, 64).reshape(1, 4, 64, 64))
+
+
+def test_a_reader_takes_each_panel_of_a_repeated_head(tmp_path):
+    """Two heads of 64 rows are each read twice, as the keys and values that several query heads share."""
+    origins, calls = _capture_heads(tmp_path, _repeat, 64)
+    operands = [call.args[0] for call in calls("sigmoid")]
+    assert len(operands) == 16 and len(set(operands)) == 8
+    assert all(not str(node.target).startswith("aten.") for node in operands)
+    assert [origins[site] for site in ("view", "transpose", "unsqueeze", "expand", "reshape")] == [[]] * 5
+
+
+def _widen(y, cos, sin):
+    return -y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16)
+
+
+def _widen_for_two(y, cos, sin):
+    wide = y.float().view(1, -1, 2, 64).transpose(1, 2)
+    return -wide.to(torch.bfloat16) + torch.cos(wide).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("use, kept", [(_widen, []), (_widen_for_two, ["to"])])
+def test_a_reader_takes_a_panel_through_a_cast_to_fp32_and_back(tmp_path, use, kept):
+    """A BF16 word that is widened and rounded again is the same word, so each tile of the negation is still a panel."""
+    origins, calls = _capture_heads(tmp_path, use, 64)
+    assert calls("neg") and all(not str(call.args[0].target).startswith("aten.") for call in calls("neg"))
+    # The rounding is folded, and the widened value stays when the host reads it too.
+    assert origins["to"] == kept and origins["to_1"] == []
+
+
+@pytest.mark.parametrize("use", [
+    # The host changes the FP32 value between the two casts.
+    lambda y, cos, sin: -torch.cos(y.float().view(1, -1, 2, 64).transpose(1, 2)).to(torch.bfloat16),
+    # A ReLU passes a NaN word on, and the cast may write another one.
+    lambda y, cos, sin: torch.relu(y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16)),
+    # The model may view a widened value whose operand has no such view.
+    lambda y, cos, sin: torch.relu(y[:, None].expand(1, 2, 64, 128).float().view(1, 128, 128).to(torch.bfloat16)),
+    # The cast goes to another type.
+    lambda y, cos, sin: -(y.double().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16))])
+def test_a_reader_keeps_its_grid_after_any_other_cast(tmp_path, use):
+    origins, calls = _capture_heads(tmp_path, use, 64)
+    readers = [call for site in ("neg", "relu") if site in origins for call in calls(site)]
+    assert readers and all(str(call.args[0].target).startswith("aten.") for call in readers)
+    assert origins["to"] and origins["to_1"]
+
+
+def test_a_rounded_fp32_tile_is_no_panel(tmp_path):
+    """The host's cosine has the shape of a tile, and its rounding makes other words, which the lane after it reads."""
+    origins, calls = _capture_heads(tmp_path, lambda y, cos, sin: -torch.cos(y.float()[0, :, :32]).to(torch.bfloat16), 32)
+    call, = calls("neg")
+    assert call.args[0].target == torch.ops.aten.to.dtype and origins["to_1"] == ["to_1"]
+
+
+def test_a_cast_keeps_the_number_of_a_lane_that_a_bf16_panel_holds_and_of_no_other():
+    from atlas_mlir_native import window_panels
+
+    aten, graph = torch.ops.aten, torch.fx.Graph()
+
+    def call(target, *args, dtype=None, shape=(32, 32)):
+        node = graph.call_function(target, args, {"dtype": dtype} if dtype else {})
+        node.meta["val"] = torch.empty(shape, dtype=dtype or args[0].meta["val"].dtype)
+        return node
+
+    def cast(node, *types):
+        for dtype in types:
+            node = call(aten._to_copy.default, node, dtype=dtype)
+        return node
+
+    bf16, fp32 = torch.bfloat16, torch.float32
+    x, y = graph.placeholder("x"), graph.placeholder("y")
+    x.meta["val"], y.meta["val"] = torch.empty(32, 32, dtype=bf16), torch.empty(32, 32)
+    panel = call(torch.ops.atlas_contract.relu_bf16.default, x)
+    padded = call(aten.pad.default, call(aten.slice.Tensor, panel, 0, 0, 5, shape=(5, 32)), [0, 0, 0, 27])
+    wide = call(aten.mul.Tensor, y, y)
+    _, number = window_panels._numbers({})
+    same = lambda a, b: torch.equal(number(a), number(b))  # noqa: E731
+    # A BF16 panel that is widened and rounded is the panel, with its padding, however often.
+    assert number(panel).min() > 0 and same(cast(panel, fp32, bf16), panel) and same(cast(panel, fp32, bf16, fp32, bf16), panel)
+    assert same(cast(padded, fp32, bf16), padded) and int((number(padded) == 0).sum()) == 27 * 32
+    # An FP32 tile that is rounded is a value of its own, and so is that value widened again.
+    rounded = cast(wide, bf16)
+    assert number(wide).min() > 0 and number(rounded).max() < 0 and not same(cast(rounded, fp32), wide)
+    assert same(cast(rounded, fp32), rounded)
+    # Two roundings of one FP32 tile are two calls, and each has numbers of its own.
+    assert not same(cast(wide, bf16), rounded)
+    # A cast to any other type is no layout.
+    for other in (torch.float64, torch.float16, torch.int32):
+        assert not window_panels._moves(cast(panel, other)) and not same(cast(panel, other, bf16), panel)
+
+
+_WORDS = torch.tensor([0x7fc0, 0xff81, 0x7f80, 0xff80, 0x7f7f, 0xff7f, 0x8000, 0x0001], dtype=torch.int32)
+
+
+class _Tail(torch.nn.Module):
+    """A product by one makes a tile, and a site reads its first 24 rows over padding."""
+    def __init__(self, use, design):
+        super().__init__()
+        from atlas_mlir_native import mxu1_capture, row_capture
+
+        self.use, self.pin = use, row_capture.register_rows(design, rows)
+        self.identity = mxu1_capture.register_tile(design)
+
+    def forward(self, x, y, scale):
+        held = torch.nn.functional.pad(torch.ops.atlas_contract.mul_bf16(x, None, 0x3f80)[:24], (0, 0, 0, 8))
+        return self.use(self, held, y, scale)
+
+
+def _product(m, left, right, *partial):
+    codes = [torch.ops.atlas_contract.pack_fp8(x, 127) for x in (left, right)]
+    return torch.ops.merlin_contract.tile(*codes, *m.identity, *partial)
+
+
+_call = torch.ops.atlas_contract
+
+
+@pytest.mark.parametrize("use, alone", [
+    (lambda m, x, y, s: _call.mul_bf16(x, y)[:24], True),
+    (lambda m, x, y, s: _call.sub_bf16(y, x)[:24], True),
+    (lambda m, x, y, s: _call.pack_scaled(x, s)[:24], True),
+    (lambda m, x, y, s: _call.bias_bf16(y, x)[:24], True),
+    (lambda m, x, y, s: _call.unary(x, "gelu_tanh", m.pin)[:24], True),
+    (lambda m, x, y, s: _call.unary(x, "silu", m.pin)[:24], True),
+    (lambda m, x, y, s: _call.unary(x, "sigmoid", m.pin)[:24], True),
+    (lambda m, x, y, s: _call.softmax(x, m.pin)[:24], True),
+    (lambda m, x, y, s: _call.rms_norm(x, 1e-6, m.pin)[:24], True),
+    (lambda m, x, y, s: _call.layer_norm(x, 1e-6, m.pin)[:24], True),
+    (lambda m, x, y, s: _call.bias_bf16(_product(m, x, y) * 2.0 ** 120, y)[:24], True),
+    (lambda m, x, y, s: (_product(m, y, x) * 0.5)[:24], False),
+    (lambda m, x, y, s: _call.peak_exponent(x), False),
+    (lambda m, x, y, s: (_call.pack_scaled(z := _call.unary(x, "silu", m.pin), s)[:24], _call.peak_exponent(z)), False),
+    (lambda m, x, y, s: _call.transpose_fp8(_call.pack_scaled(x, s))[:, :24], False),
+    (lambda m, x, y, s: torch.exp(_call.unary(x, "silu", m.pin).reshape(16, 64))[:12], False),
+    (lambda m, x, y, s: (x * 0.5)[:24], False),
+    (lambda m, x, y, s: _call.unary(torch.cat(((z := _call.unary(x, "sigmoid", m.pin))[16:], z[:16])), "silu", m.pin)[:16], False),
+    (lambda m, x, y, s: _call.unary(torch.cat((x[:24], y[:8])), "silu", m.pin), False),
+    (lambda m, x, y, s: _call.softmax(torch.nn.functional.pad(x[:24, :20], (0, 12, 0, 8)), m.pin)[:24, :20], False),
+    (lambda m, x, y, s: (_product(m, x, y) * 0.5)[24:25], False),
+    (lambda m, x, y, s: _product(m, y, y, x)[:24], False),
+    (lambda m, x, y, s: _call.transpose_fp8(_call.pack_scaled(x, s))[:24], False),
+], ids="mul sub pack add gelu silu sigmoid softmax rms layer product right peak both turn host scale moved "
+       "joined columns returned partial turned".split())
+def test_a_reader_of_each_row_alone_takes_a_tile_with_rows_of_padding(use, alone):
+    """No word in the rows below reaches a real row, or a call that reads the whole tile keeps the padding."""
+    from atlas_mlir_native import window_panels
+    from atlas_mlir_native.export_capture import _Reference
+
+    activate()
+    model = _Tail(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    draw = torch.Generator().manual_seed(3)
+    x, y = (torch.randn(32, 32, generator=draw).bfloat16() for _ in range(2))
+    inputs = x, y, torch.ones(1, 1, dtype=torch.int32)
+    program = torch.export.export(model, inputs)
+    expected = torch.utils._pytree.tree_leaves(program.module()(*inputs))
+    first, *site = [n.name for n in program.graph.nodes if n.op == "call_function"]
+    window_panels.panelize(program, {"first": [first], "site": site})
+    held = next(n for n in program.graph.nodes if n.name == first)
+    assert any(user.target not in window_panels._LAYOUT for user in held.users) == alone
+    x[24:] = _WORDS.to(torch.uint16).view(torch.bfloat16)[:, None]
+    for kept, value in zip(expected, torch.utils._pytree.tree_leaves(_Reference(program.module(), garbage_collect_values=False).run(*inputs)), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+    if any(n.target == _call.pack_fp8.default for n in program.graph.nodes) and alone:
+        x[23, 0] = torch.nan  # The last real row keeps the whole check.
+        with pytest.raises(ValueError, match="pack requires finite"):
+            _Reference(program.module(), garbage_collect_values=False).run(*inputs)
+
+
+def _tail_graph(use, shape=None, tiles=3):
+    """Export use over tiles, with a site for the products by one that make its operands, and panelize it."""
+    from atlas_mlir_native import window_panels
+
+    activate()
+
+    class Made(_Tail):
+        def forward(self, *tiles):
+            return self.use(self, *(_call.mul_bf16(x, None, 0x3f80) for x in tiles))
+
+    model = Made(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    program = torch.export.export(model, tuple(torch.zeros(32, 32, dtype=torch.bfloat16) for _ in range(tiles)))
+    names = [n.name for n in program.graph.nodes if n.op == "call_function"]
+    window_panels.panelize(program, {"first": names[:tiles], "site": names[tiles:]}, *[shape] * bool(shape))
+    return program
+
+
+def _first(x, rows):
+    return torch.nn.functional.pad(x[:rows], (0, 0, 0, 32 - rows))
+
+
+@pytest.mark.parametrize("rows, shape, alone", [(24, (1, 24, 32), True), (24, (28, 32), False), (24, (56, 32), False),
+                                                (24, None, False)])
+def test_a_returned_panel_may_hold_padding_that_its_crop_drops(rows, shape, alone):
+    program = _tail_graph(lambda m, x, *_: (_call.unary(_first(x, rows), "silu", m.pin),), shape, 1)
+    reader, = (n for n in program.graph.nodes if n.target == _call.unary.default)
+    assert (reader.args[0].target == _call.mul_bf16.default) == alone
+
+
+@pytest.mark.parametrize("use, taken", [
+    # A unary call may tell the NaN word that the cast writes in a real row from the word of the panel.
+    (lambda m, x, s: _call.unary(x, "silu", m.pin)[:24], False),
+    # A PACK gives every NaN word one result, but the rows of padding are returned.
+    (lambda m, x, s: _call.pack_scaled(x, s), False),
+    (lambda m, x, s: _call.pack_scaled(x, s)[:24], True)], ids=["nan", "padding", "neither"])
+def test_a_padded_tile_that_a_cast_rounds_meets_both_rules(use, taken):
+    program = _tail_graph(lambda m, x, y: use(m, _first(x.float(), 24).to(torch.bfloat16), _call.peak_exponent(y)), tiles=2)
+    panel = next(n for n in program.graph.nodes if n.target == _call.mul_bf16.default)
+    reader, = (n for n in program.graph.nodes if n.target in (_call.unary.default, _call.pack_scaled.default))
+    assert (reader.args[0] is panel) == taken
+
+
+def test_a_product_in_place_reads_codes_of_a_pack():
+    """The codes of another call would need their own proof that a product admits each of them."""
+    def use(m, x, y, s):
+        turned = _call.transpose_fp8(_call.pack_scaled(x, s))
+        return (torch.ops.merlin_contract.tile(_first(turned, 24), _call.pack_fp8(y, 127), *m.identity) * 0.5)[:24]
+
+    product, = (n for n in _tail_graph(use).graph.nodes if n.target == torch.ops.merlin_contract.tile.default)
+    assert product.args[0].target == torch.ops.aten.pad.default
+
+
+def test_a_restore_is_checked_on_the_fewest_rows_that_are_real():
+    """The first product has 16 real rows and the second, which goes on from it, has 24."""
+    from atlas_mlir_native.export_capture import _Reference
+
+    def use(m, x, y, s):
+        partial = _product(m, _first(x, 16), s)
+        return (_product(m, _first(y, 24), s, partial) * 2.0 ** 120)[:16]
+
+    program = _tail_graph(use)
+    x, y, s = torch.zeros(3, 32, 32, dtype=torch.bfloat16)
+    x[16:], s[:] = 448, 448
+    result = _Reference(program.module(), garbage_collect_values=False).run(x, y, s)
+    assert not result.any()
+    packs = [n for n in program.graph.nodes if n.target == _call.pack_fp8.default]
+    assert all(n.args[0].target == _call.mul_bf16.default for n in packs)
+
+
+def test_rows_of_two_tiles_are_followed_once(monkeypatch):
+    """Both tiles of each softmax read both tiles of the one before it."""
+    from atlas_mlir_native import window_panels
+
+    seen, alone = [], window_panels._alone
+    monkeypatch.setattr(window_panels, "_alone", lambda *args: seen.append(args) or alone(*args))
+
+    def use(m, *tiles):
+        tiles = [_first(x, 24) for x in tiles]
+        for _ in range(10):
+            tiles = [_call.row_span(tiles, "softmax", 64, None, i, m.pin) for i in range(2)]
+        return tiles[0][:24], tiles[1][:24]
+
+    program = _tail_graph(use, tiles=2)
+    assert not any(n.target == torch.ops.aten.pad.default for n in program.graph.nodes)
+    assert len(seen) < 200
+
+
+def _swap(program, origins, joined, site, slot):
+    first, second = [n for n in program.graph.nodes
+                     if n.name in origins[site] and not str(n.target).startswith("aten.")][:2]
+    assert first.args[slot] is not second.args[slot]
+    second.args = (*second.args[:slot], first.args[slot], *second.args[slot + 1:])
+
+
+def _turn(program, origins, joined, site, slot):
+    names, number = joined[site]
+    joined[site] = names, number.flip(-1)
+
+
+@pytest.mark.parametrize("fault, site, slot, use, rows", [
+    (_swap, "mul", 1, _rotary, 5), (_swap, "neg", 0, _rotary, 5), (_turn, "transpose", None, _rotary, 5),
+    (_swap, "sigmoid", 0, _squash, 64)])
+def test_a_wrong_tile_on_another_grid_names_its_site(tmp_path, monkeypatch, fault, site, slot, use, rows):
+    """A table tile of the other head, the panel of the other head, a folded layout read backwards, and the
+    panel of the other head under a reader that keeps its grid."""
+    from atlas_mlir_native import window_panels
+
+    panelize = window_panels.panelize
+
+    def faulty(program, *args):
+        origins, joined = args[0], panelize(program, *args)
+        fault(program, origins, joined, site, slot)
+        program.graph_module.recompile()
+        return joined
+
+    monkeypatch.setattr(window_panels, "panelize", faulty)
+    with pytest.raises(ValueError, match=rf"source sites \['{site}'"):
+        _capture_heads(tmp_path, use, rows)
+
+
+def test_site_permissions_reach_placed_tiles(tmp_path):
+    both = ["mxu0", "mxu1"]
+    mixed = {"0": "mxu0", "2": "mxu1"}
+    source = _export(tmp_path / "mixed", allowed=both, sites={k: [v] for k, v in mixed.items()})
+    _place(source, tmp_path / "placed", mixed)
+    with pytest.raises(ValueError, match="2: mxu0 is not authorized"):
+        _place(source, tmp_path / "reassigned", mixed, selected={"2": "mxu0"})
+    choice = _export(tmp_path / "choice", allowed=both)
+    with pytest.raises(ValueError, match="select one"):
+        _place(choice, tmp_path / "ambiguous", mixed)
+    outputs = []
+    for unit in both:
+        units = dict.fromkeys(mixed, unit)
+        golden, _ = _place(choice, tmp_path / unit, units, selected=units)
+        outputs.append(golden)
+    assert outputs[0] != outputs[1]
+    default = _export(tmp_path / "default")
+    narrower = _export(tmp_path / "narrower", allowed=both, sites=dict.fromkeys(mixed, ["mxu0"]))
+    assert _place(default, tmp_path / "implicit", dict.fromkeys(mixed, "mxu1"))[0] == outputs[1]
+    assert _place(narrower, tmp_path / "site", dict.fromkeys(mixed, "mxu0"))[0] == outputs[0]
+
+
+def test_seed_and_restore_match_the_selected_hardware_golden(tmp_path):
+    source = _export(tmp_path / "seed", width=64, allowed=["mxu0"])
+    for case in source.fixtures:
+        _, counts = _place(source, tmp_path / str(case.index), {"0": "mxu0"}, fixture=case.index)
+        assert counts["VMATMUL_MXU0"] == counts["VMATMUL_ACC_MXU0"] == counts["VMUL_BF16"] == 1
+        assert counts["VMATPOP_BF16_MXU0"] == counts["VFP8PACK"] == 2
+    with pytest.raises(ValueError, match="0: mxu1 is not authorized"):
+        _place(source, tmp_path / "illegal", {"0": "mxu0"}, selected={"0": "mxu1"})
+    (source.export_dir / "policy.json").unlink()
+    with pytest.raises(ValueError, match="missing inventory member"):
+        load_export(source.root)
+
+
+@pytest.mark.parametrize("row,compared", [(None, "equal"), (torch.nn.SiLU(), "vector rows")])
+def test_linear_golden_is_compared_with_the_hardware_file(tmp_path, row, compared):
+    from hashlib import sha256
+    from safetensors.torch import save_file
+    from scripts.tile_flow import hw_fixtures
+
+    def replay(out):
+        capture(ROOT, design, source.root, tmp_path / out)
+        return json.loads((tmp_path / out / "source.json").read_text())["mxu1_replay"]
+
+    source = _export(tmp_path / "source", row=row)
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    assert replay("before") == "no file"
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("CUDA_VISIBLE_DEVICES", "")
+        hw_fixtures.main(["--bundle", str(source.root), "--out", str(source.root / "hw"), "--units", "mxu1",
+                          "--threads", "1", "--no-compile"])
+    assert replay("same") == compared
+    path = source.root / "hw/fixtures_hw_mxu1.safetensors"
+    tensors = load_file(path)
+    tensors[source.fixtures[0].outputs[0].name].view(torch.int16).flatten()[0] ^= 1
+    save_file(tensors, path)
+    seal = json.loads((path.parent / "fixtures_hw.json").read_text())
+    seal["files"][path.name]["sha256"] = sha256(path.read_bytes()).hexdigest()
+    (path.parent / "fixtures_hw.json").write_text(json.dumps(seal))
+    if row is not None:
+        assert replay("changed") == compared
+        return
+    with pytest.raises(ValueError, match="inconsistent MXU1 fixture replay"):
+        replay("changed")
+
+
+@pytest.mark.parametrize("row,program", [
+    (torch.nn.GELU(), "gelu_tanh"),
+    (torch.nn.GELU(approximate="tanh"), "gelu_tanh"),
+    (torch.nn.Sigmoid(), "sigmoid"),
+    (torch.nn.SiLU(), "silu"),
+    (torch.nn.Softmax(dim=-1), "softmax"),
+    (torch.nn.RMSNorm(32, elementwise_affine=False), "rms_norm"),
+    (torch.nn.LayerNorm(32, elementwise_affine=False), "layer_norm"),
+])
+def test_export_places_declared_rows(tmp_path, row, program):
+    from collections import Counter
+
+    source = _export(tmp_path / "source", row=row)
+    out = tmp_path / "placed"
+    _, counts = _place(source, out, {"0": "mxu1"})
+    assert not json.loads((out / "source.json").read_text())["host_operations"]
+    for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
+        entry, = case["bf16_vpu_rows"].values()
+        assert entry["program"] == program
+        # LayerNorm alone is not approved.
+        assert entry["approved_departure"] is (program != "layer_norm")
+        named = {"softmax": goldens.SOFTMAX, "layer_norm": goldens.NORM,
+                 "rms_norm": goldens.DECIDED[torch.ops.aten.rms_norm.default]}
+        assert entry["departure"] == named.get(program, goldens.TABLES)
+        assert case["outputs_with_exported_rounding"] != case["outputs"]
+        if isinstance(row, torch.nn.GELU):
+            assert entry["approximate"] == row.approximate
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    stages = design.software["row_programs"][program]["stages"]
+    expected = Counter(["VFP8PACK", "VMATMUL_MXU1", "VMUL_BF16", *(s[1] for s in stages)])
+    assert {op: counts[op] for op in expected} == expected
+
+
+def test_policy_may_cover_more_than_the_exported_part(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from atlas_mlir_native import export_capture
+
+    source = _export(tmp_path / "source")
+    bundle = export_capture.load_export(source.root)
+    data = dict(bundle.metadata)
+    other = {"kind": "linear", "status": "quantized", "weight": {"codes": "other.weight_codes"}}
+    table = {**other, "kind": "embedding", "weight": {"codes": "table.weight_codes"}}
+    data["quantized_sites"] = [*data["quantized_sites"], "other", "table"]
+    data["policy"] = {**data["policy"], "sites": {**data["policy"]["sites"], "other": other, "table": table}}
+    data["buffer_inventory"] = {**data["buffer_inventory"], "table.weight_codes": {}}
+    monkeypatch.setattr(export_capture, "load_export", lambda root: replace(bundle, metadata=data))
+    _place(source, tmp_path / "placed", {"0": "mxu1", "2": "mxu1"})
+    data["buffer_inventory"] = {**data["buffer_inventory"], "other.weight_codes": {}}
+    with pytest.raises(ValueError, match="missing or duplicated contraction policy site"):
+        _place(source, tmp_path / "unbound", {"0": "mxu1", "2": "mxu1"})
+
+
+def test_decomposition_builds_the_signature_tables_once(monkeypatch):
+    from torch.export import ExportGraphSignature
+    from atlas_mlir_native.export_capture import _signature_tables_once
+
+    class Buffers(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            for i in range(64):
+                self.register_buffer(f"b{i}", torch.full((2,), float(i)))
+
+        def forward(self, x):
+            return x + sum(getattr(self, f"b{i}") for i in range(64))
+
+    builds = []
+    table = ExportGraphSignature.inputs_to_buffers.fget
+    monkeypatch.setattr(ExportGraphSignature, "inputs_to_buffers", property(lambda s: builds.append(s) or table(s)))
+    program = torch.export.export(Buffers(), (torch.zeros(2),))
+    plain = program.run_decompositions({})
+    each = len(builds)
+    with _signature_tables_once():
+        once = program.run_decompositions({})
+    assert len(builds) - each < 64 <= each
+    assert str(once.graph) == str(plain.graph) and once.graph_signature == plain.graph_signature
+    assert [(n.name, sorted(n.meta)) for n in once.graph.nodes] == [(n.name, sorted(n.meta)) for n in plain.graph.nodes]
+
+
+def test_reshape_sites_are_indexed_once(monkeypatch):
+    from atlas_mlir_native import export_capture
+
+    class Fake:
+        def __init__(self, **fields):
+            self.__dict__.update(fields)
+
+    class Values(dict):
+        scans = 0
+
+        def values(self):
+            self.scans += 1
+            return super().values()
+
+    graph, names = torch.fx.Graph(), [f"r{i}" for i in range(8)]
+    node = graph.placeholder("x")
+    node.meta["val"] = torch.zeros(0)
+    values = Values(x=Fake(owner=Fake(attributes={}, operands=())))
+    for name, before in zip(names, ["x", *names]):
+        node = graph.create_node("call_function", torch.ops.aten.reshape.default, (node, [-1]), name=name)
+        node.meta["val"] = torch.zeros(len(values))  # each reshape changes the shape
+        values[name] = Fake(owner=Fake(attributes={"prov.original_sites": [Fake(data=name)]}, operands=(values[before],)))
+    converted = Fake(module=None, arguments=[], original_aten_sites=[], fx_values=values,
+                     fx_operations={value.owner: name for name, value in values.items()})
+    monkeypatch.setattr(export_capture, "source_tiles", lambda *args: [])
+
+    found = export_capture._occurrences(Fake(graph=graph), {"site": names}, converted, None, None)
+    assert values.scans == 1
+    assert found == {name: dict(site="site", target=str(torch.ops.aten.reshape.default), operands=[before])
+                     for name, before in zip(names, ["x", *names])}
+    values["copy"] = Fake(owner=Fake(attributes={"prov.original_sites": [Fake(data="r3")]}, operands=()))
+    with pytest.raises(ValueError, match="r3: missing or ambiguous MLIR value"):
+        export_capture._occurrences(Fake(graph=graph), {"site": names}, converted, None, None)
+    del values["copy"], values["r5"]
+    with pytest.raises(ValueError, match="r5: missing or ambiguous MLIR value"):
+        export_capture._occurrences(Fake(graph=graph), {"site": names}, converted, None, None)

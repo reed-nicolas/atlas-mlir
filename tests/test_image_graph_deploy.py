@@ -1,0 +1,1249 @@
+"""Deploy two MLP images around a host cumsum and grade the linked program on Penguin."""
+
+from collections import Counter, OrderedDict
+from dataclasses import dataclass
+from hashlib import sha256
+from itertools import accumulate
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from atlas_mlir.deploy_placed import PlacedStages
+from merlin.compiler.frontend import ir
+from merlin.contracts import load_design
+from merlin.oot.placement import PlacedProgram
+from merlin.oot.repository.dispatch_checks import verify_image_graph
+from merlin.verification import native
+from merlin.verification.numerical import load_program
+from merlin.verification.reference import storage_dtype
+from safetensors.torch import load_file
+from xdsl.dialects import arith
+from xdsl.dialects.func import CallOp, FuncOp
+
+from test_hardware_goldens import goldens
+from test_mixed_matrix_image import ROOT
+
+SPEC = Path(os.environ["MERLIN_OOT_DESIGN"])
+FLIP = 1  # The sign byte of the first activation.
+
+
+def _bytes(value):
+    return value.contiguous().view(torch.uint8).numpy().tobytes()
+
+
+@pytest.fixture(scope="module")
+def cumsum(tmp_path_factory):
+    from atlas_mlir.torchao import activate
+    from atlas_mlir_native.export_loader import load_export
+
+    activate()
+    if path := os.environ.get("ATLAS_CUMSUM"):
+        return load_export(path)
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class MLPCumsumMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc1 = torch.nn.Linear(32, 32)
+            self.fc2 = torch.nn.Linear(32, 32)
+
+        def forward(self, x):
+            return torch.relu(self.fc2(torch.cumsum(torch.relu(self.fc1(x)), dim=-1)))
+
+    def build():
+        module = MLPCumsumMLP().to(torch.bfloat16)
+        generator = torch.Generator().manual_seed(17)
+        for linear in (module.fc1, module.fc2):
+            with torch.no_grad():
+                linear.weight.copy_(torch.randn(32, 32, generator=generator, dtype=torch.float64) * 32 ** -0.5)
+                linear.bias.copy_(torch.randn(32, generator=generator, dtype=torch.float64) * 32 ** -0.5)
+        return module
+
+    path = tmp_path_factory.mktemp("mlp_cumsum_mlp") / "source"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        samples = [(torch.randn(32, 32, generator=torch.Generator().manual_seed(seed), dtype=torch.float64)
+                    .to(torch.bfloat16),) for seed in (41, 42)]
+        assert export_module(build, samples, samples, algo="atlas_v1_awq_tile_static", out_dir=path)["ok"]
+        make_bundle_manifest(path)
+    return load_export(path)
+
+
+def boundary(cumsum, x):
+    """Replay the sealed FX graph on hardware numerics and keep the values around the host cumsum."""
+    graph = torch.export.load(cumsum.graph_path).module()
+    engine = goldens.replay(goldens.hardware(), graph)
+    node, = (n for n in graph.graph.nodes if n.target is torch.ops.aten.cumsum.default)
+    values, step = {}, engine.run_node
+
+    def run_node(n):
+        values[n.name] = step(n)
+        return values[n.name]
+
+    engine.run_node = run_node
+    x = torch.frombuffer(bytearray(x), dtype=torch.bfloat16).reshape(32, 32)
+    output = engine.run(x)
+    return _bytes(values[node.args[0].name]), _bytes(values[node.name]), _bytes(output)
+
+
+def flipped(value):
+    changed = bytearray(value)
+    changed[FLIP] ^= 0x80
+    return bytes(changed)
+
+
+@pytest.fixture
+def straight(monkeypatch):
+    """A planner that holds no line, so that it plans no loop."""
+    from atlas_mlir import image_graph
+
+    monkeypatch.setattr(image_graph, "HELD_LINES", 0)
+
+
+@pytest.fixture(scope="module")
+def deployed(cumsum, tmp_path_factory):
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
+    from atlas_mlir_native.export_capture import capture
+    from merlin.oot.repository import hooks
+
+    design = load_design(SPEC)
+    cases = {}
+    for case in cumsum.fixtures:
+        root = tmp_path_factory.mktemp(f"cumsum_{case.index}") / "case"
+        capture(ROOT, design, cumsum.root, root, fixture=case.index)
+        report = hooks.lower(ROOT, root / "bundle", [design], root / "lowered", check_level="final",
+                             elements=frozenset({"bf16", "f8E4M3FN"}))
+        assert report["ok"] and report["programs"]["forward"]["check"]
+        hosts = json.loads((root / "source.json").read_text())["host_operations"]
+        assert hosts == [{"site": "cumsum", "target": "aten.cumsum.default"}]
+        source = root / "lowered/forward/interface.mlir"
+        data = load_program(root / "bundle", "forward", io_only=True)
+        manifest, = json.loads((root / "bundle/bundle.json").read_text())["programs"]
+        live, = (r["index"] for r in manifest["arguments"] if r["kind"] == "input")
+        arguments = tuple(a.tobytes() for a in data.arguments)
+        key = f"case_{case.index}.output_0"
+        expected = load_file(root / "goldens/goldens.safetensors")[key].view(torch.uint8).numpy().tobytes()
+        seal = json.loads((root / "goldens/seal.json").read_text())
+        assert sha256(expected).hexdigest() == seal["cases"][case.index]["outputs"][key]
+        # Before linking, check the host region natively on independently captured boundary values.
+        program = PlacedProgram(source.read_text(), design)
+        selection = plan_images(program, image_capacity(design))
+        source = source.with_name("planned.mlir")
+        source.write_text(ir.print_generic(program.module))
+        _, _, hosts = program.image_graph(selection)
+        (symbol, region), = hosts.items()
+        compiled = native.compile_program(region, root / "boundary", name=symbol)
+        captured = {"fixture": boundary(cumsum, arguments[live]), "flipped": boundary(cumsum, flipped(arguments[live]))}
+        assert captured["fixture"][2] == expected and captured["flipped"][2] != expected
+        element, = compiled["arguments"]
+        for relu, total, _ in captured.values():
+            words = np.frombuffer(relu, dtype=np.uint16).copy()
+            words[np.argmax(words & 0x7FFF)] ^= 0x8000
+            for value, agrees in ((relu, True), (words.tobytes(), False)):
+                (host,), _ = native.execute(compiled, [np.frombuffer(value, dtype=storage_dtype(element))
+                                                       .reshape(32, 32)], repeats=1)
+                assert (host.tobytes() == total) is agrees  # A wrong boundary value changes the result.
+        record = link(source, root / "linked", design=design, design_path=SPEC, selection=selection,
+                      context=source.with_name("context.json"))
+        cases[case.index] = dict(root=root, record=record, arguments=arguments, live=live, expected=expected,
+                                 captured=captured, selection=selection, source=source)
+    return design, cases
+
+
+@pytest.mark.parametrize("case", [0, 1])
+def test_cumsum_graph_is_exact_and_fails_wrong_results(deployed, case):
+    from atlas_mlir.exactness.penguin_model import verify_runner
+    from atlas_mlir.image_graph import native_host_binder
+    from merlin.runtime.device_image import image_binder, link_image_calls, load_image
+    from tools.check_penguin_image import check
+
+    design, cases = deployed
+    row = cases[case]
+    root, record, out = row["root"], row["record"], row["root"] / "linked"
+    assert [g["indices"] for g in record["groups"]] == [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]
+    assert len(record["images"]) == 2 and record["hosts"] == ["__merlin_host_0"]
+    host = record["host_regions"]["__merlin_host_0"]
+    assert host["target_triple"] == "riscv64-unknown-elf"
+    assert (out / host["rv64_object"]).read_bytes()[:4] == b"\x7fELF" and host["native_sha256"] != host["rv64_sha256"]
+    module = ir.parse((out / "linked.mlir").read_text())
+    calls = [op for op in ir.entry_function(module).body.block.ops if isinstance(op, CallOp)]
+    assert [c.callee.root_reference.data for c in calls] == ["atlas_image_0", "__merlin_host_0", "atlas_image_1"]
+    declarations = {op.sym_name.data: op for op in module.ops if isinstance(op, FuncOp) and not op.body.blocks}
+
+    runner = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
+    runner_digest = verify_runner(runner)
+    images = {s: load_image(out / f"{s}/compiled/compile.json", design) for s in ("atlas_image_0", "atlas_image_1")}
+    digests = [sha256(images[s].code).hexdigest() for s in ("atlas_image_0", "atlas_image_1")]
+    seen = []
+    bind_native = native_host_binder(out, record)
+
+    def bind_host(symbol, signature):
+        run = bind_native(symbol, signature)
+        return lambda arguments, context=None: seen.append(arguments[0]) or run(arguments, context)
+
+    invoke = link_image_calls(out / "linked.mlir", design=design, bind=image_binder(ROOT, design=design, penguin=runner),
+                              bind_host=bind_host)
+
+    def execute(name, arguments, reference):
+        timings = []
+        actual, = invoke(list(arguments), timings.append)
+        assert [t["image_sha256"] for t in timings] == digests
+        for timing in timings:
+            assert timing["halt"] == "ecall" and timing["numerics"] == "rtl"
+            assert timing["executable_sha256"] == runner_digest
+        outcome = {"launches": timings, "dma_bytes": sum(d["bytes"] for t in timings for d in t["dma"]),
+                   "golden_sha256": [sha256(reference).hexdigest()], "output_sha256": [sha256(actual).hexdigest()]}
+        (root / f"{name}.json").write_text(json.dumps(outcome, indent=2))
+        return actual
+
+    entry = list(ir.entry_function(module).body.block.args)
+    assert calls[0].arguments[0] is entry[row["live"]] and calls[2].arguments[0] is calls[1].results[0]
+    assert all(v in entry for c in (calls[0], calls[2]) for v in c.arguments[1:])
+
+    def grade(name, x, relu, total, final, *, interlocked=True):
+        """Grade each image call with the whole-frame grader on independently replayed boundary values."""
+        results = []
+        for call, first, golden in ((calls[0], x, relu), (calls[2], total, final)):
+            symbol = call.callee.root_reference.data
+            arguments = [first, *(row["arguments"][entry.index(v)] for v in call.arguments[1:])]
+            result = check(images[symbol], arguments, (golden,), root / name / symbol, runner=runner,
+                           runner_sha256=runner_digest, interlocked=interlocked, design=design,
+                           signature=declarations[symbol].function_type)
+            assert result["completed"] and result["model"]["numerics"] == "rtl" and result["model"]["cycles"] > 0
+            assert result["passed"] == result["memory_exact"]
+            results.append(result)
+        return results
+
+    arguments, expected, live = row["arguments"], row["expected"], row["live"]
+    fixture, flip = row["captured"]["fixture"], row["captured"]["flipped"]
+    assert execute("invoke", arguments, expected) == expected
+    assert seen.pop() == fixture[0]
+    exact = grade("exact", arguments[live], *fixture)
+    assert all(r["passed"] for r in exact)
+    assert all(r["passed"] for r in grade("strict", arguments[live], *fixture, interlocked=False))
+
+    changed = (*arguments[:live], flipped(arguments[live]), *arguments[live + 1:])
+    negative = execute("invoke-flip", changed, flip[2])
+    assert negative == flip[2] and negative != expected
+    assert seen.pop() == flip[0]
+    assert all(a != b for a, b in zip(flip, fixture, strict=True))
+    replayed = grade("replay", changed[live], *flip)
+    mismatch = grade("mismatch", changed[live], fixture[0], flip[1], fixture[2])
+    assert all(r["passed"] for r in replayed) and not any(r["passed"] for r in mismatch)
+    assert [r["actual_memory_sha256"] for r in mismatch] == [r["expected_memory_sha256"] for r in replayed]
+
+    wrong = bytes([expected[0] ^ 1]) + expected[1:]
+    corrupt = grade("corrupt", arguments[live], *fixture[:2], wrong)
+    assert corrupt[0]["passed"] and not corrupt[1]["passed"]
+    assert corrupt[1]["actual_memory_sha256"] == exact[1]["expected_memory_sha256"]
+
+
+def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
+    from atlas_mlir.deploy import deploy, digest, Refusal, verify_placed_kit
+
+    out = deploy(cumsum.root, out=tmp_path / "deployment")
+    # A copy keeps the time of its source, so the second fixture took the seal of the first.
+    seals = [root / "capture/goldens/seal.json" for root in (out, out / "fixtures/1")]
+    assert seals[0].stat().st_mtime_ns == seals[1].stat().st_mtime_ns
+    for fixture, root in enumerate((out, out / "fixtures/1")):
+        status = json.loads((root / "deploy-status.json").read_text())
+        assert status["status"] == "PACKAGED" and status["provider"] == "placed"
+        kit = root / "kit"
+        record = json.loads((kit / "qualification/check.json").read_text())
+        placed = record["placed"]
+        graph = kit / "application/image-graph.json"
+        assert digest(graph) == status["placed_compile_sha256"] == placed["compile_sha256"]
+        assert placed["fixture"] == fixture and placed["launch_ceiling"] == 2
+        assert placed["host_ops"] == [{"site": "cumsum", "target": "aten.cumsum.default"}]
+        assert len(placed["sites_on_atlas"]) == 6 and len(json.loads(graph.read_text())["hosts"]) == 1
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        assert record["byte_flip"]["changed_byte_count"] == 1
+        for label in ("positive", "negative"):
+            assert record[label]["launch_count"] == len(placed["checks"][label]) == 2
+        assert list(placed["checks"]) == ["positive", "strict", "corrupt", "negative", "mismatch"]
+        for label, frames in placed["checks"].items():
+            assert frames == [digest(root / "placed" / label / str(i) / "verification.json") for i in range(2)]
+        verify_placed_kit(kit, status)
+        program = kit / "application/tiles/1/program.bin"
+        words = program.read_bytes()
+        program.write_bytes(words[:-4])
+        with pytest.raises(Refusal, match="launch differs from its images"):
+            verify_placed_kit(kit, status)
+        program.write_bytes(words)
+        second = kit / "application/tiles/1/0/compile.json"
+        second.write_bytes(second.read_bytes() + b" ")
+        with pytest.raises(Refusal, match="image changed"):
+            verify_placed_kit(kit, status)
+
+
+def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
+    from atlas_mlir.deploy import deploy
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export, _Fp32Head
+
+    source = _export(tmp_path / "source", module=_Fp32Head, shapes=[(1, 5, 40)], dtype=torch.float32)
+    bias = torch.export.load(source.graph_path).state_dict["bias"]
+    words = bias.contiguous().view(torch.int32)
+    # Some words round up, so a host that truncates them fails the comparison below.
+    assert (bias.bfloat16().view(torch.int16) != words >> 16).any() and (words & 0xffff).any()
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert "add" in record["placed"]["sites_on_atlas"]
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
+def test_two_query_heads_share_one_key_and_value_head(tmp_path):
+    """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale."""
+    from atlas_mlir.deploy import deploy
+    from atlas_mlir.torchao import activate
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from transformers import LlamaConfig
+    from transformers.models.llama.modeling_llama import LlamaAttention
+
+    activate()
+    from scripts.tile_flow.export_module import export_module
+
+    class Attention(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            config = LlamaConfig(hidden_size=64, num_attention_heads=2, num_key_value_heads=1, head_dim=32)
+            config._attn_implementation = "eager"
+            self.attn = LlamaAttention(config, layer_idx=0)
+            with torch.no_grad():
+                for linear in (self.attn.q_proj, self.attn.o_proj):
+                    linear.weight[32:] *= 16  # a distinct exponent for the second panel
+
+        def forward(self, x, cos, sin, mask):
+            return self.attn(x, (cos, sin), mask)[0]
+
+    def sample(seed):
+        x = torch.randn((1, 32, 64), generator=torch.Generator().manual_seed(seed))
+        angle = torch.outer(torch.arange(32.), 10000. ** (-torch.arange(16.) / 16)).repeat(1, 2)[None]
+        mask = torch.full((1, 1, 32, 32), torch.finfo(torch.bfloat16).min).triu(1)
+        return tuple(value.bfloat16() for value in (x, angle.cos(), angle.sin(), mask))
+
+    samples = [sample(seed) for seed in (41, 42)]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        assert export_module(lambda: Attention().bfloat16(), samples, samples, algo="atlas_v1_awq_tile_static",
+                             out_dir=tmp_path / "source")["ok"]
+    make_bundle_manifest(tmp_path / "source")
+    out = deploy(tmp_path / "source", out=tmp_path / "deployment")
+    lowered = (out / "lowered/forward/interface.mlir").read_text()
+    # Two of the six exponent calls repeat another. No pack repeats one.
+    assert [lowered.count(f'mapping = "{name}"') for name in ("peak_exponent", "pack_scaled")] == [4, 6]
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
+@dataclass
+class OneBrokenFixture(PlacedStages):
+    broken: int = 0
+
+    def build(self, out):
+        if self.fixture == self.broken:
+            raise ValueError(f"fixture {self.fixture} is broken")
+        return super().build(out)
+
+
+@pytest.mark.parametrize("broken", (0, 1))
+def test_deploy_fails_with_either_fixture_and_keeps_both(cumsum, tmp_path, broken):
+    from atlas_mlir.deploy import deploy
+
+    out = tmp_path / "deployment"
+    with pytest.raises(ValueError, match=f"fixture {broken} is broken"):
+        deploy(cumsum.root, out=out, stages=OneBrokenFixture(load_design(SPEC), cumsum, False, broken=broken))
+    first, second = (json.loads((root / "deploy-status.json").read_text()) for root in (out, out / "fixtures/1"))
+    assert first["status"] == "INCOMPLETE" and first["error"] == f"fixture {broken} is broken"
+    assert ("package" in first["completed"]) == (broken == 1)
+    assert second["status"] == ("PACKAGED" if broken == 0 else "INCOMPLETE")
+    assert second.get("error") == (None if broken == 0 else "fixture 1 is broken")
+
+
+def _rewrite(path, old, new):
+    text = path.read_text()
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new))
+
+
+def _misordered(out, row, design):
+    # Both images have the same type, so each binding alone is accepted.
+    text = (out / "linked.mlir").read_text().replace("func.call @atlas_image_0(", "func.call @SWAP(")
+    text = text.replace("func.call @atlas_image_1(", "func.call @atlas_image_0(").replace("@SWAP(", "@atlas_image_1(")
+    ir.parse(text).verify()
+    (out / "linked.mlir").write_text(text)
+
+
+def _stale(out, row, design):
+    # The image was rebuilt after the link recorded its receipt digest.
+    receipt = out / "atlas_image_1/compiled/compile.json"
+    receipt.write_text(receipt.read_text() + "\n")
+
+
+def _edited(out, row, design):
+    # A slice that returns the bias instead of the relu compiles and binds with the same type.
+    from atlas_mlir.image_graph import ROOT as DEPLOY
+    from merlin.oot.grading.probe import compile as compile_oot
+    from merlin.runtime.device_image import link_runtime_calls
+
+    sliced = out / "atlas_image_1/slice.mlir"
+    _rewrite(sliced, '"func.return"(%7) : (tensor<32x32xbf16>) -> ()', '"func.return"(%6) : (tensor<32x32xbf16>) -> ()')
+    shutil.rmtree(out / "atlas_image_1/compiled")
+    compile_oot(DEPLOY, sliced, out / "atlas_image_1/compiled", context=row["source"].with_name("context.json"),
+                design=SPEC)
+    module = ir.parse((out / "linked.mlir").read_text())
+    for op in module.ops:
+        if isinstance(op, FuncOp) and not op.body.blocks:
+            for key in ("merlin_runtime.device_image", "merlin_runtime.compile_receipt", "merlin_runtime.compile_sha256"):
+                op.attributes.pop(key, None)
+    link_runtime_calls(module, {s: (out / s / "slice.mlir", out / s / "compiled/compile.json")
+                                for s in ("atlas_image_0", "atlas_image_1")}, out / "linked.mlir", design=design)
+
+
+def _dropped(out, row, design):
+    # The host cumsum reads the live input, so the first image's escaping result is dropped.
+    _rewrite(out / "linked.mlir", "func.call @__merlin_host_0(%5)", "func.call @__merlin_host_0(%4)")
+
+
+@pytest.mark.parametrize("fault, error", [
+    (_misordered, "disagrees with the canonical"),
+    (_stale, "compile receipt differs"),
+    (_edited, "compiled from a different slice"),
+    (_dropped, "disagrees with the canonical"),
+], ids=["misordered", "stale", "edited", "dropped"])
+def test_cumsum_link_refuses(deployed, tmp_path, fault, error):
+    design, cases = deployed
+    row = cases[0]
+    verify = lambda out: verify_image_graph(row["source"].read_text(), row["selection"], out / "linked.mlir",
+                                            design=design)
+    assert verify(row["root"] / "linked")["graph_sha256"] == row["record"]["graph_sha256"]
+    out = tmp_path / "linked"
+    shutil.copytree(row["root"] / "linked", out)
+    fault(out, row, design)
+    with pytest.raises(ValueError, match=error):
+        verify(out)
+
+
+@pytest.mark.parametrize("fault, error", [("literal", "cumsum: changed host operation"),
+                                          ("keyword", "cumsum: changed operand edge"),
+                                          ("target", "cumsum: changed operand edge")])
+def test_capture_refuses_changed_host_operation(cumsum, deployed, fault, error):
+    from atlas_mlir.export_intake import load_saved_program
+    from atlas_mlir_native import export_capture as capture
+
+    design, cases = deployed
+    root = cases[0]["root"]
+    original, _ = load_saved_program(cumsum)
+    changed = torch.export.load(root / "deployed.pt2")
+    receipt = json.loads((root / "source.json").read_text())
+    capture.lineage(original, changed, receipt["reports"], receipt["bindings"], design)
+    node, = (n for n in changed.graph.nodes if n.target is torch.ops.aten.cumsum.default)
+    if fault == "literal":
+        node.update_arg(1, 0)
+    elif fault == "keyword":
+        exported, = (n for n in original.graph.nodes if n.target is torch.ops.aten.cumsum.default)
+        exported.kwargs = {"dtype": torch.bfloat16}
+        with pytest.raises(ValueError, match=error):  # A dropped keyword literal.
+            capture.lineage(original, changed, receipt["reports"], receipt["bindings"], design)
+        node.kwargs = {"dtype": torch.bfloat16}
+        capture.lineage(original, changed, receipt["reports"], receipt["bindings"], design)
+        node.kwargs = {"dtype": torch.float32}
+    else:
+        node.target = torch.ops.aten.cumprod.default
+    with pytest.raises(ValueError, match=error):
+        capture.lineage(original, changed, receipt["reports"], receipt["bindings"], design)
+
+
+def _framed(capacity, slots):
+    return dict(capacity, frame_bytes=slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"])
+
+
+def _host_only(row):
+    """The cumsum host region alone, placed with the source program's unit table."""
+    source = ir.parse(row["source"].read_text())
+    module = ir.parse((row["root"] / "linked/__merlin_host_0/host.mlir").read_text())
+    module.attributes.update(source.attributes)
+    return ir.print_generic(module)
+
+
+def _chain(row):
+    """The two layers with the host cumsum removed, so ten dispatches form one connected run."""
+    module = ir.parse(row["source"].read_text())
+    block = ir.entry_function(module).body.block
+    calls = [op for op in block.ops if isinstance(op, CallOp)]
+    first, second = calls[4], calls[5]
+    between, op = [], first.next_op
+    while op is not second:
+        between.append(op)
+        op = op.next_op
+    second.operands[0] = first.results[0]
+    for op in reversed(between):
+        block.erase_op(op)
+    return ir.print_generic(module)
+
+
+def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path):
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
+
+    design, cases = deployed
+    capacity = image_capacity(design)
+    row = cases[0]
+    options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
+    host = tmp_path / "host.mlir"
+    host.write_text(_host_only(row))
+    assert plan_images(PlacedProgram(host.read_text(), design), capacity) == {}
+    with pytest.raises(ValueError, match="at least one placed image"):
+        link(host, tmp_path / "host", **options)
+    assert not (tmp_path / "host").exists()
+
+    chain = tmp_path / "chain.mlir"
+    chain.write_text(_chain(row))
+    program = PlacedProgram(chain.read_text(), design)
+    assert list(plan_images(program, capacity)) == [tuple(range(10))]
+    split = plan_images(program, _framed(capacity, 4))
+    assert len(split) == 2 and [i for group in split for i in group] == list(range(10))
+    program.image_graph(split)
+    with pytest.raises(ValueError, match="placement must split"):
+        plan_images(program, _framed(capacity, 1))
+    # Only a BF16 row at or above the PACK scratch splits an image with a PACK. A tile above it loads through DMA.
+    first, last = [i for i, v in enumerate(program.image_ports(program.dispatches)[0]) if len(v.type.get_shape()) == 1]
+    assert len(plan_images(program, dict(capacity, pack_input_slots=last + 1))) == 1
+    low = plan_images(program, dict(capacity, pack_input_slots=first + 1))
+    assert len(low) == 2 and len(program.image_ports(program.dispatches[:len(next(iter(low)))])[0]) > first + 1
+    # An image without a PACK keeps its rows in the whole input window. With a smaller window the second product is cut.
+    assert [len(image) for image in split] == [6, 4]
+    assert [len(image) for image in plan_images(program, dict(_framed(capacity, 4), row_input_slots=2))] == [6, 2, 2]
+    with pytest.raises(ValueError, match="covering each dispatch once"):
+        link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
+    assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
+    selection = {tuple(range(5)): "first", tuple(range(5, 10)): "second"}
+    record = link(chain, tmp_path / "chain", selection=selection, **options)
+    assert [g["indices"] for g in record["groups"]] == [list(range(5)), list(range(5, 10))]
+    assert [image["symbol"] for image in record["images"]] == ["first", "second"] and record["hosts"] == []
+
+
+@pytest.mark.parametrize("planted", (False, True))
+def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, monkeypatch, planted):
+    from atlas_mlir import image_graph
+    from merlin.compiler.placement import outlined
+    from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, StringAttr
+
+    design, cases = deployed
+    row = cases[0]
+    module = ir.parse(_chain(row))
+    rows = outlined.dispatches(module)
+    # The second layer computes the first one again under its own names and sites, with one constant planted.
+    for first, second in zip(rows[:5], rows[5:], strict=True):
+        body = first.function.body.clone()
+        for op in body.walk():
+            if sites := op.attributes.get("prov.original_sites"):
+                op.attributes["prov.original_sites"] = ArrayAttr(StringAttr(f"{site.data}_again") for site in sites)
+        if planted and first.mapping == "scale":
+            factor = next(op for op in body.walk() if op.name == "arith.constant")
+            factor.value = IntegerAttr(factor.value.value.data + 0x80, factor.value.type)  # twice the BF16 factor
+        second.function.detach_region(second.function.body)
+        second.function.add_region(body)
+    source = tmp_path / "chain.mlir"
+    source.write_text(ir.print_generic(module))
+
+    compiled, compile_oot = [], image_graph.compile_oot
+    monkeypatch.setattr(image_graph, "compile_oot", lambda *a, **k: compiled.append(a[1]) or compile_oot(*a, **k))
+    out = tmp_path / "linked"
+    record = image_graph.link(source, out, design=design, design_path=SPEC,
+                              selection={tuple(range(5)): "first", tuple(range(5, 10)): "second"},
+                              context=row["source"].with_name("context.json"))
+    first, second = ((out / symbol / "compiled/program.bin").read_bytes() for symbol in ("first", "second"))
+    assert len(compiled) == 1 + planted and (first != second) == planted
+    assert [image["symbol"] for image in record["images"]] == ["first", "second"]
+    assert [group["indices"] for group in record["groups"]] == [list(range(5)), list(range(5, 10))]
+
+
+@pytest.mark.parametrize("slots, most, looped", (
+    (None, None, True), (None, None, False), (130, None, False), (None, 130, False)))
+def test_chains_over_one_image_run_as_one_loop_or_share_their_panels_across_cuts_in_k(tmp_path, monkeypatch, slots,
+                                                                                    most, looped):
+    from atlas_mlir import image_graph
+    from atlas_mlir.image_graph import CapacityError, image_capacity, link
+    from atlas_mlir_native.export_capture import capture, panels
+    from merlin.oot.repository import hooks
+    from merlin.runtime.device_image import image_binder, link_image_calls, load_image
+    from test_frozen_units import _export
+
+    design = load_design(SPEC)
+    capacity = image_capacity(design)
+    if not looped:
+        monkeypatch.setattr(image_graph, "HELD_LINES", 0)
+    if slots:  # A frame that holds no whole chain with its operand tiles.
+        capacity = _framed(capacity, slots)
+        monkeypatch.setattr(image_graph, "image_capacity", lambda *_: capacity)
+    if most:  # A compiler that refuses the whole program and takes its halves.
+        compile_oot = image_graph.compile_oot
+
+        def compiler(root, path, *args, **kwargs):
+            if len(PlacedProgram(path.read_text(), design).dispatches) > most:
+                raise RuntimeError("spill rewrite work limit reached")
+            return compile_oot(root, path, *args, **kwargs)
+
+        monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    # Two columns read the same 65 activation tiles and 65 weight tiles each. Their bias rows come after those tiles, above
+    # the PACK scratch, so no image holds the whole program.
+    source = _export(tmp_path / "source", shapes=[(32, 2080)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(2080, 64))))
+    bundle = capture(ROOT, design, source.root, tmp_path / "placed")
+    report = hooks.lower(ROOT, bundle, [design], tmp_path / "lowered", check_level="final",
+                         elements=frozenset({"bf16", "f8E4M3FN"}))
+    assert report["ok"] and report["programs"]["forward"]["check"]
+    interface = tmp_path / "lowered/forward/interface.mlir"
+    options = dict(design=design, design_path=SPEC, context=interface.with_name("context.json"))
+
+    program = PlacedProgram(interface.read_text(), design)
+    whole = tuple(range(len(program.dispatches)))
+    entry = ir.entry_function(program.module).body.block.args
+    assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["row_input_slots"]
+    if not looped:  # A loop holds the whole program, since it puts its bias rows first.
+        with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
+            link(interface, tmp_path / "whole", selection={whole: "whole"}, **options)
+
+    out = tmp_path / "linked"
+    record = link(interface, out, **options)
+    # The calls move, so the record names the dispatches of the program saved beside the linked graph.
+    assert [i for group in record["groups"] for i in group["indices"]] == list(whole) and not record["hosts"]
+    planned = (out / record["source"]).read_text()
+    assert sha256(planned.encode()).hexdigest() == record["source_sha256"]
+    assert looped or planned != interface.read_text()
+    program = PlacedProgram(planned, design)
+    image, ports, loops = {}, [], []
+    for n, group in enumerate(record["groups"]):
+        rows = [program.dispatches[i] for i in group["indices"]]
+        image.update((row.call, n) for row in rows)
+        abi = load_image(out / group["symbol"] / "compiled/compile.json", design).abi
+        ports.append(len(abi["inputs"]))
+        loops.append(abi.get("loop"))
+        if "loop" not in abi and any(row.mapping == "pack_fp8" for row in rows):
+            assert all(port["index"] < capacity["pack_input_slots"]
+                       for port in abi["inputs"] if port["layout"] == "bf16_row")
+    # The tiles of one image go through DMA staging past the end of the native input window.
+    assert (max(ports) > capacity["row_input_slots"]) == (slots is None)
+    assert not most or max(len(group["indices"]) for group in record["groups"]) <= most
+    if looped:
+        # The two chains are one rectangle. Its 65 packed activations are held, and each round streams one column.
+        loop = loops[0]
+        assert (loop["held_lines"], loop["rounds"], loop["steps"]) == (1, 2, 65)
+    calls = [op for op in ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops
+             if isinstance(op, CallOp)]
+    # Each matmul after the first is seeded by the partial of the one before it, and a cut hands it to a later image.
+    tiles = [row.call for row in program.dispatches if row.is_tile]
+    seeds = [(image[v.owner], image[call]) for call in tiles for v in call.arguments if v.owner in tiles]
+    cuts = [(a, b) for a, b in seeds if a != b]
+    assert len(seeds) == len(tiles) - 2 == 128 and all(a < b for a, b in cuts)
+    assert all("bf16" in [v.type.element_type.name for v in calls[b].arguments if v.owner is calls[a]] for a, b in cuts)
+
+    # Both chains cross each cut in K together, and each activation is packed and read by both in one image. A refused image
+    # is cut between the chains, so the packed activations cross that cut.
+    assert set(Counter(cuts).values()) == ({2} if slots else set())
+    packs = [row.call for row in program.dispatches if row.mapping == "pack_fp8"]
+    crossing = {call for call in packs for value in call.results for use in value.uses if image[use.operation] != image[call]}
+    assert len(packs) == 65 and len(crossing) == (65 if most else 0)
+
+    penguin = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
+    binder = image_binder(ROOT, design=design, penguin=penguin, max_cycles=2_000_000)
+    invoke = link_image_calls(out / "linked.mlir", design=design, bind=binder)
+    arguments = [a.tobytes() for a in load_program(bundle, "forward", io_only=True).arguments]
+    manifest, = json.loads((bundle / "bundle.json").read_text())["programs"]
+    live = [a["index"] for a in manifest["arguments"] if a["kind"] == "input"]
+    replay = goldens.replay(goldens.hardware(), torch.export.load(source.graph_path).module())
+    outputs = []
+    for case in source.fixtures:
+        for data in (case.inputs[0].read_bytes(), flipped(case.inputs[0].read_bytes())):
+            x = torch.frombuffer(bytearray(data), dtype=torch.bfloat16).reshape(32, 2080)
+            for i, panel in zip(live, panels(x), strict=True):
+                arguments[i] = _bytes(panel)
+            timings = []
+            actual = invoke(list(arguments), timings.append)
+            assert list(actual) == [_bytes(panel) for panel in panels(replay.run(x))]
+            assert len(timings) == len(record["groups"])
+            assert all(t["halt"] == "ecall" and t["numerics"] == "rtl" for t in timings)
+            outputs.append(tuple(actual))
+    assert len(set(outputs)) == 4  # Each flipped sign changes its fixture's result.
+
+
+def test_native_host_binder_checks_the_recorded_build(deployed):
+    from atlas_mlir.image_graph import native_host_binder
+
+    _, cases = deployed
+    row = cases[0]
+    out = row["root"] / "linked"
+    module = ir.parse((out / "linked.mlir").read_text())
+    signature, = (op.function_type for op in module.ops if isinstance(op, FuncOp) and op.sym_name.data == "__merlin_host_0")
+    record = json.loads(json.dumps(row["record"]))
+    assert callable(native_host_binder(out, record)("__merlin_host_0", signature))
+    record["host_regions"]["__merlin_host_0"]["native_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="native build of @__merlin_host_0 differs"):
+        native_host_binder(out, record)("__merlin_host_0", signature)
+
+
+def test_balance_independent_chains_with_a_shared_weight():
+    from atlas_mlir.image_graph import image_capacity, plan_images
+    from merlin.compiler.interface.tiles import PINS, tile_program
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    first, ret = block.ops
+    row, = outlined.dispatches(module)
+    pins = {key: row.attributes[key] for key in PINS}
+    outputs = [first.results[0]]
+    for _ in range(3):
+        activation = block.insert_arg(block.args[0].type, len(block.args))
+        call = outlined.insert_tile(module, design, row.mapping, [activation, block.args[1]], outputs[0].type, pins)
+        block.insert_op_before(call, ret)
+        outputs.extend(call.results)
+    ret.operands = outputs
+    entry.update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+    capacity = image_capacity(design)
+    assert list(plan_images(program, _framed(capacity, 9))) == [(0, 1, 2, 3)]
+    # Three chains fit, but two equal images avoid a smaller tail.
+    assert list(plan_images(program, _framed(capacity, 7))) == [(0, 1), (2, 3)]
+
+
+def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeypatch):
+    from atlas_mlir.image_graph import image_capacity, plan_images
+    from merlin.compiler.interface.tiles import PINS, tile_program
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    first, ret = block.ops
+    row, = outlined.dispatches(module)
+    pins = {key: row.attributes[key] for key in PINS}
+    tile, partial = block.args[0].type, first.results[0].type
+
+    def port(kind):
+        return block.insert_arg(kind, len(block.args))
+
+    def call(operands, before=ret):
+        op = outlined.insert_tile(module, design, row.mapping, operands, partial, pins)
+        block.insert_op_before(op, before)
+        return op.results[0]
+
+    # Two rows meet three columns, the rows inside the columns. A product on a partial of its own stands
+    # before and behind them in the same run.
+    rows, columns = [block.args[0], port(tile)], [block.args[1], port(tile), port(tile)]
+    outputs = [call([port(tile), port(tile), port(partial)], before=first), first.results[0]]
+    outputs += [call([rows[r], columns[c]]) for c in range(3) for r in range(2) if r or c]
+    outputs.append(call([port(tile), port(tile), port(partial)]))
+    ret.operands = outputs
+    entry.update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+    # The frame holds two columns and not three, so one loop takes two columns and the next one the third.
+    capacity = dict(image_capacity(design), frame_bytes=18000)
+    text = ir.print_generic(module)
+    assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
+    # With no line to hold, the images are cut by size and across the rectangle.
+    monkeypatch.setattr("atlas_mlir.image_graph.HELD_LINES", 0)
+    assert list(plan_images(PlacedProgram(text, design), capacity)) == [(0,), (1, 2, 3), (4, 5, 6), (7,)]
+
+
+def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False, between=False):
+    """Chains of MXU1 steps, one for each pair of a row of activations and a column of weights.
+
+    With the dispatch of a pack each activation is packed in the program, but for the last `plain` ones of each row.
+    With `between` each pack stands in front of its first reader. When turned, every second column walks K backwards."""
+    from merlin.compiler.interface.tiles import PINS, tile_program
+    from merlin.compiler.placement import outlined
+
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    row, = outlined.dispatches(module)
+    pins, output, ret = {key: row.attributes[key] for key in PINS}, row.call.results[0].type, block.last_op
+    activations, weights = ([[block.insert_arg(block.args[side].type, len(block.args)) for _ in range(depth)]
+                             for _ in range(count)] for side, count in enumerate((rows, columns)))
+    outputs, shared = [], {}
+    if pack:
+        for panel in activations:
+            for k in range(depth - plain):
+                value = block.insert_arg(pack.call.operands[0].type, len(block.args))
+                call = outlined.insert(module, [value], [panel[k].type], pack.function.body.clone(), pack.attributes)
+                block.insert_op_before(call, ret)
+                block.erase_arg(panel[k])
+                panel[k] = call.results[0]
+    for n, column in enumerate(weights):
+        for panel in activations:
+            partial = []
+            for operands in list(zip(panel, column))[::-1 if turned and n % 2 else 1]:
+
+                call = outlined.insert_tile(module, design, row.mapping, [*operands, *partial], output, pins, shared=shared)
+                block.insert_op_before(call, ret)
+                partial = call.results
+            outputs.extend(partial)
+    ret.operands = outputs
+    if between:
+        calls = [op for op in block.ops if isinstance(op, CallOp)]
+        for call in [tile.owner for panel in activations for tile in panel]:
+            reader = next(op for op in calls if call.results[0] in op.operands)
+            call.detach()
+            block.insert_op_before(call, reader)
+    block.erase_op(row.call)
+    module.body.block.erase_op(row.function)
+    entry.update_function_type()
+    return ir.print_generic(module)
+
+
+def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):
+    """Two rows meet two columns, and a tile of the second row waits for the host. The first row could run a device
+    step early, but then each step loads both columns, and no loop holds the product."""
+    from atlas_mlir import image_graph
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    module = ir.parse(_grid(design, 2, 2, 2))
+    block = ir.entry_function(module).body.block
+    chains = outlined.dispatches(module)
+    early, tile = chains[0].call, chains[2].call.operands[0]
+    first = early.clone()
+    block.insert_op_before(first, early)
+    host = arith.TruncFOp(first.results[0], tile.type)
+    block.insert_op_before(host, early)
+    tile.replace_all_uses_with(host.results[0])
+    block.erase_arg(tile)
+    ret = block.last_op
+    ret.operands = [*ret.operands, *first.results]
+    ir.entry_function(module).update_function_type()
+    source, context = tmp_path / "interface.mlir", tmp_path / "context.json"
+    source.write_text(ir.print_generic(module))
+    context.write_text("{}")
+
+    def stop(_, slices):
+        raise LookupError(sorted(sliced.count('"func.call"') for sliced in slices))
+
+    monkeypatch.setattr(image_graph, "_parallel", stop)
+    with pytest.raises(LookupError) as found:
+        image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
+    assert found.value.args[0] == [1, 8]
+
+
+def test_a_pack_stays_with_what_makes_its_input(deployed):
+    """Four packs lead a product of two rows and two columns. The input of the first two is made by a scale in front."""
+    from atlas_mlir.image_graph import _products
+    from merlin.compiler.placement import outlined
+
+    design, cases = deployed
+    rows = {row.mapping: row for row in PlacedProgram(_chain(cases[0]), design).dispatches}
+    pack, scale = rows["pack_fp8"], rows["scale"]
+    module = ir.parse(_grid(design, 2, 2, 2, pack=pack))
+
+    def cuts():
+        return [(first, end) for first, end, _ in _products(PlacedProgram(ir.print_generic(module), design).dispatches)]
+
+    assert cuts() == [(0, 12)]
+    first, second, *_ = [row.call for row in outlined.dispatches(module)]
+    block = first.parent
+    for call in (first, second):
+        made = outlined.insert(module, [call.operands[0]], [call.operands[0].type], scale.function.body.clone(),
+                               scale.attributes)
+        block.insert_op_before(made, first)
+        call.operands[0] = made.results[0]
+    # The scales and their packs are one image, and the product takes the other two packs.
+    assert cuts() == [(0, 4), (4, 14)]
+
+
+def test_neighbouring_chains_split_k_to_load_each_tile_once():
+    from atlas_mlir.image_graph import _cuts, image_capacity, order_by_plan, plan_images, rewrite
+
+    design = load_design(SPEC)
+    depth = 16
+    text = _grid(design, 2, 2, depth)
+    program = PlacedProgram(text, design)
+
+    def traffic(calls, plan):
+        ports = [program.image_ports([calls[i] for i in image]) for image in plan]
+        return [[sum(v.type.element_type.bitwidth * 128 for v in side) for side in image] for image in ports]
+
+    # One chain fills an image, so the plan in the order of capture loads each of the 64 operand tiles twice.
+    capacity = _framed(image_capacity(design), 2 * depth + 4)
+    cuts = _cuts(program, program.dispatches, capacity)
+    assert traffic(program.dispatches, [range(a, b) for a, b in zip(cuts, cuts[1:])]) == [[32 * 1024, 2048]] * 4
+    chains = {call: n // depth for n, call in enumerate(row.call for row in program.dispatches)}
+    plan = plan_images(program, capacity)
+    calls = program.dispatches
+    # Planning leaves the program as it is. Its text in the order of the plan is a program of its own.
+    assert ir.print_generic(program.module) == text and [row.call for row in calls] == list(chains)
+    order = [i for image in plan for i in image]
+    assert order != sorted(order) == list(range(len(chains)))
+    placed = PlacedProgram(rewrite(text, lambda module: order_by_plan(module, plan)), design)
+    reads = [[[v.index for v in row.call.operands[:2]] for row in rows] for rows in (placed.dispatches, calls)]
+    assert reads[0] == [reads[1][i] for i in order]
+    # Eight steps of all four chains, then seven, then one. Each tile is loaded once, and two cuts carry four partials.
+    assert [len(image) for image in plan] == [32, 28, 4]
+    assert traffic(calls, plan) == [[32 * 1024, 4 * 2048], [28 * 1024 + 4 * 2048, 4 * 2048], [4 * 1024 + 4 * 2048, 4 * 2048]]
+    # Inside an image a chain stays in one piece, so its partial stays in the accumulator.
+    for image in plan:
+        order = [chains[calls[i].call] for i in image]
+        assert order == sorted(order)
+    ends = list(accumulate(map(len, plan), initial=0))
+    placed.image_graph({tuple(range(a, b)): symbol for a, b, symbol in zip(ends, ends[1:], plan.values())})
+    # Chains that share an image already stay in the order of capture.
+    whole = PlacedProgram(text, design)
+    assert list(plan_images(whole, image_capacity(design))) == [tuple(range(len(chains)))]
+    assert ir.print_generic(whole.module) == text
+
+
+def test_an_image_holds_only_what_the_compiler_can_spill(deployed, tmp_path, monkeypatch, straight):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    # Four chains read 100 activation tiles in each of two rows and 100 weight tiles in each of two columns. The ports fit
+    # one frame, but 300 tiles wait for a later chain, more than the registers and the spill window hold. The second column
+    # walks K backwards here, so the chains are no rectangle that the compiler lowers as a loop.
+    source = tmp_path / "turned.mlir"
+    source.write_text(_grid(design, 2, 2, 100, turned=True))
+    options = dict(design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
+    whole = {tuple(range(400)): "whole"}
+    # The rule only estimates, so the compiler itself refuses the selection of a caller.
+    with pytest.raises(RuntimeError, match=image_graph.TOO_LARGE):
+        image_graph.link(source, tmp_path / "selected", selection=whole, **options)
+
+    # The compiler takes each planned image at once. The split in K loads each of the 400 tiles once.
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 2, 100))
+    compiled, compile_oot = [], image_graph.compile_oot
+    monkeypatch.setattr(image_graph, "compile_oot", lambda *a, **k: compiled.append(a[1]) or compile_oot(*a, **k))
+    record = image_graph.link(source, tmp_path / "linked", **options)
+    program = PlacedProgram((tmp_path / "linked/placed.mlir").read_text(), design)
+    ports = [program.image_ports([program.dispatches[i] for i in group["indices"]])[0] for group in record["groups"]]
+    assert len(compiled) == len(ports) == 2 and max(map(len, ports)) > image_graph.image_capacity(design)["row_input_slots"]
+    assert sum(v.type.element_type.bitwidth == 8 for side in ports for v in side) == 400
+
+
+def test_a_refused_image_is_halved_between_chains():
+    from atlas_mlir.image_graph import _recut, image_capacity
+
+    design = load_design(SPEC)
+    program, capacity = PlacedProgram(_grid(design, 1, 4, 4), design), image_capacity(design)
+    selection = {tuple(range(12)): "refused", tuple(range(12, 16)): "accepted"}
+
+    def pieces(capacity):
+        halves = _recut(program, selection, {"refused"}, capacity)
+        assert [i for image in halves for i in image] == list(range(16)) and len(set(halves.values())) == len(halves)
+        return list(map(len, halves))
+
+    # The middle row of three chains of four lies inside the second one. A half that does not fit is cut again.
+    assert pieces(capacity) == [4, 8, 4]
+    assert pieces(_framed(capacity, 9)) == [4, 4, 4, 4]
+
+
+def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    row = cases[0]
+    chain = tmp_path / "chain.mlir"
+    chain.write_text(_chain(row))
+    options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
+    capacity, compile_oot = image_graph.image_capacity(design), image_graph.compile_oot
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *_: _framed(capacity, 4))
+    compiled, reason, most = [], "spill rewrite work limit reached (limit=256, used=256)", 4
+
+    def compiler(root, path, *args, **kwargs):
+        compiled.append(len(PlacedProgram(path.read_text(), design).dispatches))
+        if compiled[-1] > most:
+            raise RuntimeError(reason)
+        return compile_oot(root, path, *args, **kwargs)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    record = image_graph.link(chain, tmp_path / "linked", **options)
+    sizes = [len(group["indices"]) for group in record["groups"]]
+    # The plan is an image of six and one of four. The one of four compiles once.
+    assert sorted(compiled[:2]) == [4, 6] and sizes[-1] == 4 and sum(sizes) == 10
+    assert sorted(compiled[2:]) == sorted(sizes[:-1]) and len(sizes) > 2
+    assert sorted(path.name for path in (tmp_path / "linked").iterdir() if path.is_dir()) == [
+        group["symbol"] for group in record["groups"]]
+
+    # A selection of the caller, one dispatch, and any other failure keep the reason of the compiler.
+    compiled.clear()
+    with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
+        image_graph.link(chain, tmp_path / "own", selection={tuple(range(6)): "first", tuple(range(6, 10)): "last"}, **options)
+    assert len(compiled) == 2
+    most = 0
+    with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
+        image_graph.link(chain, tmp_path / "single", **options)
+    assert compiled[-1] == 1
+    failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
+                "Atlas work budget exhausted: register-allocation", "step budget 100 exhausted at block 0")
+    for n, reason in enumerate(failures):
+        compiled.clear()
+        with pytest.raises(RuntimeError, match=reason):
+            image_graph.link(chain, tmp_path / f"other-{n}", **options)
+        assert len(compiled) <= 2
+
+    # The verifier of the timing visits each word, so its budget is a limit on the size of the image.
+    most = 4
+    reason = "Atlas work budget exhausted: stream-timing-verification (used=99999999, requested=2, limit=100000000)"
+    record = image_graph.link(chain, tmp_path / "timing", **options)
+    assert [len(group["indices"]) for group in record["groups"]] == sizes
+
+
+def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypatch, straight):
+    from atlas_mlir import image_graph
+    from atlas_mlir.image_graph import CapacityError, _launches, image_capacity, link
+
+    design, cases = deployed
+    # The data window starts 256 KiB before the next MiB, which no frame may cross.
+    assert image_capacity(design)["frame_bytes"] == 1 << 20 and image_capacity(design, True)["frame_bytes"] == 256 << 10
+    context = json.loads(cases[0]["source"].with_name("context.json").read_text())
+    (tmp_path / "context.json").write_text(json.dumps(context | {"atlas_placement": "onchip"}))
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 2, 32))
+    with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
+        link(source, tmp_path / "linked", design=design, design_path=SPEC, context=tmp_path / "context.json",
+             selection={tuple(range(128)): "whole"})
+    # A window that starts at such a multiple leaves room for a whole frame. An on-chip launch still holds one image.
+    monkeypatch.setattr(image_graph, "SOC", SimpleNamespace(memory_region=lambda _: SimpleNamespace(base=3 << 20)))
+    assert image_capacity(design, True) == image_capacity(design) | {"imem_bytes": 0}
+    program, images = PlacedProgram(source.read_text(), design), [range(64), range(64, 128)]
+    assert [_launches(program, images, image_capacity(design, onchip)) for onchip in (False, True)] == [1, 2]
+
+
+def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
+    from merlin.compiler.placement import outlined
+
+    design, cases = deployed
+    row = cases[0]
+    module = ir.parse((row["root"] / "linked/atlas_image_0/slice.mlir").read_text())
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    chain = outlined.dispatches(module)
+    ret = block.last_op
+    outputs = list(ret.operands)
+    # Give each chain a fresh activation and the same weight, bias, and scale.
+    for _ in range(20):
+        mapped = {block.args[0]: block.insert_arg(block.args[0].type, len(block.args))}
+        for step in chain:
+            args = [mapped.get(v, v) for v in step.call.operands]
+            call = outlined.insert(module, args, step.call.result_types, step.function.body.clone(), step.attributes)
+            block.insert_op_before(call, ret)
+            mapped.update(zip(step.call.results, call.results, strict=True))
+        outputs.append(mapped[ret.operands[0]])
+    ret.operands = outputs
+    entry.update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+    selection = plan_images(program, _framed(image_capacity(design), 28))
+    source = tmp_path / "chains.mlir"
+    source.write_text(ir.print_generic(program.module))
+    assert list(map(len, selection)) == [13 * len(chain), 8 * len(chain)]
+    link(source, tmp_path, design=design, design_path=SPEC, selection=selection,
+         context=row["source"].with_name("context.json"))
+    for symbol, count in zip(selection.values(), (13, 8), strict=True):
+        record = json.loads((tmp_path / symbol / "compiled/compile.json").read_text())
+        factors = record["physical_scale_immediates"]
+        assert len(factors) == count and len({v["load_word"] for v in factors.values()}) == 1
+        counts = record["device_image"]["instruction_counts"]
+        assert counts["VLI_ALL"] == 2  # One scale and one padding value for the shared bias.
+        assert counts["VREDMAX_BF16"] == 2
+
+
+def test_padding_constant_stays_in_each_host_region():
+    from atlas_mlir.image_graph import localize_scalars, rewrite
+
+    text = """builtin.module {
+      func.func private @device(tensor<32xbf16>) -> tensor<32xbf16>
+      func.func @forward() -> tensor<32xbf16> {
+        %c = arith.constant 0.0 : bf16
+        %a = "tensor.splat"(%c) : (bf16) -> tensor<32xbf16>
+        %b = func.call @device(%a) : (tensor<32xbf16>) -> tensor<32xbf16>
+        %d = "tensor.splat"(%c) : (bf16) -> tensor<32xbf16>
+        func.return %d : tensor<32xbf16>
+      }
+    }"""
+    result = rewrite(text, localize_scalars)
+    first, lhs, _, second, rhs, _ = ir.entry_function(ir.parse(result)).body.block.ops
+    assert lhs.operands[0].owner is first and rhs.operands[0].owner is second
+    assert first.properties == second.properties
+    assert rewrite(result, localize_scalars) == result
+
+
+def test_fixtures_must_compile_to_one_program(tmp_path):
+    from atlas_mlir.deploy import Refusal, same_program
+
+    def kit(name, image, host):
+        path = tmp_path / name / "kit/application"
+        path.mkdir(parents=True)
+        graph = {"images": [{"symbol": "atlas_image_0", "compile_sha256": image, "input_sha256": "input"}],
+                 "host_regions": {"__merlin_host_0": {"rv64_sha256": host, "native_sha256": name}}}
+        (path / "image-graph.json").write_text(json.dumps(graph))
+        return tmp_path / name
+
+    same_program(kit("first", "image", "host"), kit("same", "image", "host"), 1)
+    with pytest.raises(Refusal, match="fixture 1 compiles to another program than fixture 0: image atlas_image_0"):
+        same_program(tmp_path / "first", kit("baked image", "other", "host"), 1)
+    with pytest.raises(Refusal, match="fixture 1 .* fixture 0: host object __merlin_host_0"):
+        same_program(tmp_path / "first", kit("baked host", "image", "other"), 1)
+
+
+def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    capacity, compile_oot = image_graph.image_capacity(design), image_graph.compile_oot
+    # Two rows are held over sixteen columns. Straight code walks K outermost, so its images list the calls in another
+    # order, and it moves fewer bytes than cuts between the chains.
+    source = tmp_path / "loop.mlir"
+    source.write_text(_grid(design, 2, 16, 32))
+    program = PlacedProgram(source.read_text(), design)
+    loop, = image_graph.plan_images(program, capacity)
+    with monkeypatch.context() as patch:
+        patch.setattr(image_graph, "HELD_LINES", 0)
+        straight = list(image_graph.plan_images(program, capacity))
+    assert len(straight) > 1 and [i for image in straight for i in image] != list(loop)
+    assert list(image_graph._recut(program, {loop: "refused"}, {"refused"}, capacity)) == straight
+
+    def compiler(root, path, *args, **kwargs):
+        if len(PlacedProgram(path.read_text(), design).dispatches) == len(loop):
+            raise RuntimeError("insufficient non-spillable working registers")
+        return compile_oot(root, path, *args, **kwargs)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    record = image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                              context=cases[0]["source"].with_name("context.json"))
+    assert [len(group["indices"]) for group in record["groups"]] == list(map(len, straight))
+    assert [i for group in record["groups"] for i in group["indices"]] == list(loop)
+
+
+def _lowered(sliced, directory):
+    """The port record of one image after the compiler has chosen between a loop and straight code."""
+    from test_loop_image import lower, native as image_compiler
+
+    directory.mkdir()
+    return lower(directory, image_compiler.lower_placed_tiles(sliced, ())[0])[1]
+
+
+@pytest.mark.parametrize("shape, packs, looped", (
+    ((2, 4, 4), None, False),        # 24 inputs lie in the indexed window
+    ((2, 30, 8), None, True),        # 256 inputs do not
+    ((2, 16, 8), "before", True),
+    ((2, 16, 8), "between", True),   # a pack may stand between the products
+    ((2, 1, 169), "before", False),  # one held line, and 509 ports fit the frame as straight code
+    ((1, 60, 8), None, True),        # 548 ports do not
+))
+def test_the_planner_predicts_the_loops_of_the_compiler(deployed, tmp_path, shape, packs, looped):
+    from atlas_mlir.image_graph import _looped, image_capacity
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    text = _grid(design, *shape, pack=pack if packs else None, between=packs == "between")
+    program = PlacedProgram(text, design)
+    (sliced,) = program.image_graph({tuple(range(len(program.dispatches))): "image"})[1].values()
+    assert ("loop" in _lowered(sliced, tmp_path / "image")) == looped
+    assert bool(_looped(program, program.dispatches, image_capacity(design))) == looped
+
+
+def test_a_refused_loop_is_not_cut_into_smaller_loops(tmp_path):
+    from atlas_mlir.image_graph import _looped, _ordered, _recut, image_capacity
+
+    design = load_design(SPEC)
+    program, capacity = PlacedProgram(_grid(design, 2, 30, 8), design), image_capacity(design)
+    whole = tuple(range(len(program.dispatches)))
+    assert _looped(program, program.dispatches, capacity)
+    images = _recut(program, {whole: "refused"}, {"refused"}, capacity)
+    assert sorted(i for image in images for i in image) == list(whole)
+    _, program, images = _ordered(ir.print_generic(program.module), program, images, design)
+    for symbol, sliced in program.image_graph(images)[1].items():
+        assert "loop" not in _lowered(sliced, tmp_path / symbol)
+
+
+def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deployed, tmp_path, capsys):
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
+    from merlin.runtime.device_image import load_image
+
+    design, cases = deployed
+    options = dict(design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    # Nine packed rows meet eight columns. The plan is one loop that holds the columns, and with the packs in the image
+    # the compiler has too few working registers for eight held lines.
+    source = tmp_path / "packed.mlir"
+    source.write_text(_grid(design, 9, 8, 12, pack=pack))
+    assert len(plan_images(PlacedProgram(source.read_text(), design), image_capacity(design))) == 1
+    record = link(source, tmp_path / "packed", **options)
+    assert "atlas_image_0 is cut again, the compiler refused it" in capsys.readouterr().err
+    assert len(record["groups"]) > 1
+    assert [i for group in record["groups"] for i in group["indices"]] == list(range(9 * 12 + 9 * 8 * 12))
+
+    # One plain tile at the end of each packed row leaves the row without one stride, so the image is straight-line code.
+    source = tmp_path / "mixed.mlir"
+    source.write_text(_grid(design, 1, 2, 70, pack=pack, plain=1))
+    record = link(source, tmp_path / "mixed", **options)
+    assert "cut again" not in capsys.readouterr().err
+    for group in record["groups"]:
+        assert "loop" not in load_image(tmp_path / "mixed" / group["symbol"] / "compiled/compile.json", design).abi
+
+
+def test_a_loop_whose_words_differ_from_its_tiles_ends_its_compile(deployed, tmp_path, monkeypatch):
+    """The words of a loop have no static proof, so the image compiler runs them against a replay of the tiles."""
+    import sys
+
+    from atlas_mlir.toolchain import bin_dir
+    sys.path.insert(0, str(ROOT / "tools"))
+    import compile as image_compiler
+
+    design, cases = deployed
+    program = PlacedProgram(_grid(design, 2, 40, 4), design)
+    _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
+    (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
+    context, replay, replays = cases[0]["source"].with_name("context.json"), image_compiler.replay_tiles, []
+
+    def replayed(tile_ir, wrong=0):
+        operands, (first, *rest) = replay(tile_ir)
+        replays.append(wrong)
+        return operands, [bytes([first[0] ^ wrong]) + first[1:], *rest]
+
+    monkeypatch.setattr(image_compiler, "replay_tiles", replayed)
+    image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "right", bin_dir())
+    assert replays == [0]  # the image is a loop, and it is run once
+    monkeypatch.setattr(image_compiler, "replay_tiles", lambda tile_ir: replayed(tile_ir, 1))
+    with pytest.raises(ValueError, match="result 0 of the looped image differs from a replay of its placed tiles"):
+        image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "wrong", bin_dir())
+    assert replays == [0, 1]
+
+
+@pytest.mark.parametrize("reason", (
+    "atlas-opt died with <Signals.SIGSEGV: 11>", "timed out after 600s",
+    "result 0 of the looped image differs from a replay of its placed tiles",
+    # A loop that never ends runs out of steps in the evaluator, which is no refusal of the compiler.
+    "step budget 4000000 exhausted at block 3, operation 0 (atlas_virtual.branch)"))
+def test_only_a_refusal_of_the_compiler_cuts_a_loop_again(deployed, tmp_path, monkeypatch, reason):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 40, 4))
+    program, capacity = PlacedProgram(source.read_text(), design), image_graph.image_capacity(design)
+    images = len(image_graph.plan_images(program, capacity))
+    assert image_graph._looped(program, program.dispatches, capacity)  # two held rows meet 40 columns
+    compiled = []
+
+    def compiler(root, path, *args, **kwargs):
+        compiled.append(path)
+        raise RuntimeError(reason)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    with pytest.raises(RuntimeError, match=re.escape(reason)):
+        image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                         context=cases[0]["source"].with_name("context.json"))
+    assert len(compiled) <= images
