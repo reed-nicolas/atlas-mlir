@@ -145,6 +145,18 @@ def test_conv_policy(conv, design, fault):
         rewrite(source, capture.quantizer(design, source, bundle, {}))
 
 
+@pytest.mark.parametrize("word", [0x7fc0, 0xffef])
+def test_conv_refuses_a_nan_bias_word(conv, design, monkeypatch, word):
+    source, _ = load_saved_program(conv)
+    site, = conv.metadata["policy"]["sites"].values()
+    frozen = load_file(conv.export_dir / "model.safetensors")
+    for bias in (source.state_dict[source._atlas_export_prefix + site["bias"]["tensor"]], frozen[site["bias"]["tensor"]]):
+        bias.view(torch.int16)[0] = torch.tensor(word).short()
+    monkeypatch.setattr(capture, "load_file", lambda path: frozen)
+    with pytest.raises(ValueError, match="bias row holds a NaN word"):
+        rewrite(source, capture.quantizer(design, source, conv, {}))
+
+
 @pytest.mark.parametrize("fault", ["panel", "bias", "seed", "restore", "window", "lineage"])
 def test_conv_reload(conv, captured, design, fault):
     source, _ = load_saved_program(conv)
