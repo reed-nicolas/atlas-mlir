@@ -503,6 +503,12 @@ def phase_stack_usage(object_path, entry, *, admitted):
     return int(frames[0][1], 16), libraries
 
 
+# An image is one line of megabytes, and GCC's indentation warning reads the file again for every guarded statement.
+OBJECT_OPTIONS = ('-Os', '-ffunction-sections', '-fdata-sections', '-fstack-usage', '-fcallgraph-info=su',
+                  '-Wno-misleading-indentation', '-fno-fast-math', '-ffp-contract=off', '-frounding-math',
+                  '-DATLAS_IMAGE_SECTIONS')
+
+
 def objects(context, *, directory='objects'):
     """Compile application, checker, startup and drivers without an ELF link."""
     from atlas_mlir_native.elf_build.sections import measure
@@ -609,8 +615,7 @@ set_directory_properties(PROPERTIES LINK_OPTIONS "${deployment_link_options}")
 add_library(atlas_deployment_objects OBJECT
 ''' + '\n'.join(_quoted(p) for p in sources) + ''')
 target_include_directories(atlas_deployment_objects PRIVATE ''' + _quoted(generated) + ''')
-target_compile_options(atlas_deployment_objects PRIVATE -Os -ffunction-sections -fdata-sections -fstack-usage -fcallgraph-info=su
-  -fno-fast-math -ffp-contract=off -frounding-math -DATLAS_IMAGE_SECTIONS)
+target_compile_options(atlas_deployment_objects PRIVATE ''' + ' '.join(OBJECT_OPTIONS) + ''')
 target_compile_options(atlas_deployment_objects PRIVATE "$<$<COMPILE_LANGUAGE:ASM>:-Wa,-I,'''
                      + str(generated).replace('\\', '/').replace('"', '\\"') + '''>")
 target_link_libraries(atlas_deployment_objects PRIVATE glossy)
