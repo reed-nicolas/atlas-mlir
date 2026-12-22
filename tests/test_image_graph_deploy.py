@@ -417,16 +417,19 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     chain.write_text(_chain(row))
     program = PlacedProgram(chain.read_text(), design)
     assert list(plan_images(program, capacity)) == [tuple(range(10))]
-    split = plan_images(program, dict(capacity, input_slots=3))
+    frame = lambda slots: slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+    split = plan_images(program, dict(capacity, frame_bytes=frame(4)))
     assert len(split) == 2 and [i for group in split for i in group] == list(range(10))
     program.image_graph(split)
     with pytest.raises(ValueError, match="placement must split"):
-        plan_images(program, dict(capacity, input_slots=0))
+        plan_images(program, dict(capacity, frame_bytes=0))
     # Only a BF16 row at or above the PACK scratch splits an image with a PACK. A tile above it loads through DMA.
     first, last = [i for i, v in enumerate(program.image_ports(program.dispatches)[0]) if len(v.type.get_shape()) == 1]
     assert len(plan_images(program, dict(capacity, pack_input_slots=last + 1))) == 1
     low = plan_images(program, dict(capacity, pack_input_slots=first + 1))
     assert len(low) == 2 and len(program.image_ports(program.dispatches[:len(next(iter(low)))])[0]) > first + 1
+    # An image without a PACK keeps its row below the end of the input window.
+    assert list(map(len, plan_images(program, dict(capacity, frame_bytes=frame(4), row_input_slots=2)))) == [6, 2, 2]
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
@@ -436,7 +439,8 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     assert [image["symbol"] for image in record["images"]] == ["first", "second"] and record["hosts"] == []
 
 
-def test_linear_over_one_image_is_cut_inside_k(tmp_path):
+def test_linear_over_the_input_window_is_one_image_and_a_refused_image_is_cut_inside_k(tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
     from atlas_mlir.image_graph import CapacityError, image_capacity, link
     from atlas_mlir_native.export_capture import capture, panels
     from merlin.oot.repository import hooks
@@ -445,7 +449,7 @@ def test_linear_over_one_image_is_cut_inside_k(tmp_path):
 
     design = load_design(SPEC)
     capacity = image_capacity(design)
-    # One column reads 65 activation and 65 weight tiles, so no image holds its whole chain.
+    # One column reads 65 activation and 65 weight tiles, more than the native input window has slots.
     source = _export(tmp_path / "source", shapes=[(32, 2080)], module=lambda: torch.nn.Sequential(
         OrderedDict(linear=torch.nn.Linear(2080, 32))))
     bundle = capture(ROOT, design, source.root, tmp_path / "placed")
@@ -458,50 +462,73 @@ def test_linear_over_one_image_is_cut_inside_k(tmp_path):
     program = PlacedProgram(interface.read_text(), design)
     whole = tuple(range(len(program.dispatches)))
     entry = ir.entry_function(program.module).body.block.args
-    assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["input_slots"]
+    window = capacity["row_input_slots"]
+    assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > window
+    # The bias row of the whole chain would sit above the PACK scratch. The planner refuses it, and the compiler too.
     with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
         link(interface, tmp_path / "whole", selection={whole: "whole"}, **options)
+    with monkeypatch.context() as unchecked:
+        unchecked.setattr(image_graph, "_fits", lambda *_: True)
+        with pytest.raises(RuntimeError, match="tile index exceeds its VMEM bank"):
+            link(interface, tmp_path / "unchecked", selection={whole: "whole"}, **options)
 
-    out = tmp_path / "linked"
-    record = link(interface, out, **options)
-    assert [i for group in record["groups"] for i in group["indices"]] == list(whole) and not record["hosts"]
-    image = {}
-    for n, group in enumerate(record["groups"]):
-        rows = [program.dispatches[i] for i in group["indices"]]
-        image.update((row.call, n) for row in rows)
-        abi = load_image(out / group["symbol"] / "compiled/compile.json", design).abi
-        assert all(len(abi[f"{side}s"]) <= capacity[f"{side}_slots"] for side in ("input", "output"))
-        if any(row.mapping == "pack_fp8" for row in rows):
-            assert all(port["index"] < capacity["pack_input_slots"]
-                       for port in abi["inputs"] if port["layout"] == "bf16_row")
-    calls = [op for op in ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops
-             if isinstance(op, CallOp)]
-    # Each matmul after the first is seeded by the partial of the one before it, and a cut hands it to a later image.
-    tiles = [row.call for row in program.dispatches if row.is_tile]
-    seeds = [(image[v.owner], image[call]) for call in tiles for v in call.arguments if v.owner in tiles]
-    cuts = [(a, b) for a, b in seeds if a != b]
-    assert len(seeds) == len(tiles) - 1 == 64 and cuts and all(a < b for a, b in cuts)
-    assert all("bf16" in [v.type.element_type.name for v in calls[b].arguments if v.owner is calls[a]] for a, b in cuts)
+    compile_oot = image_graph.compile_oot
 
-    invoke = link_image_calls(out / "linked.mlir", design=design, bind=image_binder(
-        ROOT, design=design, penguin=Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]), max_cycles=2_000_000))
+    def short_images_only(root, path, *args, **kwargs):
+        if len(PlacedProgram(path.read_text(), design).dispatches) > 60:
+            raise RuntimeError("spill rewrite work limit reached")
+        return compile_oot(root, path, *args, **kwargs)
+
     arguments = [a.tobytes() for a in load_program(bundle, "forward", io_only=True).arguments]
     manifest, = json.loads((bundle / "bundle.json").read_text())["programs"]
     live = [a["index"] for a in manifest["arguments"] if a["kind"] == "input"]
     replay = goldens.replay(goldens.hardware(), torch.export.load(source.graph_path).module())
-    outputs = []
-    for case in source.fixtures:
-        for data in (case.inputs[0].read_bytes(), flipped(case.inputs[0].read_bytes())):
-            x = torch.frombuffer(bytearray(data), dtype=torch.bfloat16).reshape(32, 2080)
-            for i, panel in zip(live, panels(x), strict=True):
-                arguments[i] = _bytes(panel)
-            timings = []
-            actual, = invoke(list(arguments), timings.append)
-            assert actual == _bytes(replay.run(x))
-            assert len(timings) == len(calls)
-            assert all(t["halt"] == "ecall" and t["numerics"] == "rtl" for t in timings)
-            outputs.append(actual)
-    assert len(set(outputs)) == 4  # Each flipped sign changes its fixture's result.
+    tiles = [row.call for row in program.dispatches if row.is_tile]
+    for name, compiler in (("linked", compile_oot), ("cut", short_images_only)):
+        monkeypatch.setattr(image_graph, "compile_oot", compiler)
+        out = tmp_path / name
+        record = link(interface, out, **options)
+        assert [i for group in record["groups"] for i in group["indices"]] == list(whole) and not record["hosts"]
+        image, ports = {}, []
+        for n, group in enumerate(record["groups"]):
+            rows = [program.dispatches[i] for i in group["indices"]]
+            image.update((row.call, n) for row in rows)
+            abi = load_image(out / group["symbol"] / "compiled/compile.json", design).abi
+            ports.append(len(abi["inputs"]))
+            below = capacity["pack_input_slots"] if any(row.mapping == "pack_fp8" for row in rows) else window
+            assert all(port["index"] < below for port in abi["inputs"] if port["layout"] == "bf16_row")
+        calls = [op for op in ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops
+                 if isinstance(op, CallOp)]
+        # Each matmul after the first is seeded by the partial of the one before it. A cut hands it to a later image.
+        seeds = [(image[v.owner], image[call]) for call in tiles for v in call.arguments if v.owner in tiles]
+        cuts = [(a, b) for a, b in seeds if a != b]
+        assert len(seeds) == len(tiles) - 1 == 64 and all(a < b for a, b in cuts)
+        assert all("bf16" in [v.type.element_type.name for v in calls[b].arguments if v.owner is calls[a]]
+                   for a, b in cuts)
+        if name == "linked":
+            # The whole reduction is one image, and its tiles go through DMA staging past the end of the input window.
+            assert not cuts and max(ports) > window
+        else:
+            assert cuts and max(len(group["indices"]) for group in record["groups"]) <= 60
+
+        invoke = link_image_calls(out / "linked.mlir", design=design, bind=image_binder(
+            ROOT, design=design, penguin=Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]), max_cycles=2_000_000))
+        outputs = []
+        for case in source.fixtures:
+            for data in (case.inputs[0].read_bytes(), flipped(case.inputs[0].read_bytes())):
+                x = torch.frombuffer(bytearray(data), dtype=torch.bfloat16).reshape(32, 2080)
+                for i, panel in zip(live, panels(x), strict=True):
+                    arguments[i] = _bytes(panel)
+                timings = []
+                actual, = invoke(list(arguments), timings.append)
+                assert actual == _bytes(replay.run(x))
+                assert len(timings) == len(calls)
+                assert all(t["halt"] == "ecall" and t["numerics"] == "rtl" for t in timings)
+                outputs.append(actual)
+        assert len(set(outputs)) == 4  # Each flipped sign changes its fixture's result.
+    # A selection of the caller is never cut. It keeps the compiler's reason.
+    with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
+        link(interface, tmp_path / "selected", selection={whole[:-1]: "first", whole[-1:]: "last"}, **options)
 
 
 def test_native_host_binder_checks_the_recorded_build(deployed):
@@ -541,9 +568,10 @@ def test_balance_independent_chains_with_a_shared_weight():
     entry.update_function_type()
     program = PlacedProgram(ir.print_generic(module), design)
     capacity = image_capacity(design)
-    assert list(plan_images(program, dict(capacity, input_slots=5))) == [(0, 1, 2, 3)]
+    frame = lambda slots: slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+    assert list(plan_images(program, dict(capacity, frame_bytes=frame(9)))) == [(0, 1, 2, 3)]
     # Three chains fit, but two equal images avoid a smaller tail.
-    assert list(plan_images(program, dict(capacity, input_slots=4))) == [(0, 1), (2, 3)]
+    assert list(plan_images(program, dict(capacity, frame_bytes=frame(7)))) == [(0, 1), (2, 3)]
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
@@ -571,7 +599,8 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
     entry.update_function_type()
     source = tmp_path / "chains.mlir"
     source.write_text(ir.print_generic(module))
-    capacity = dict(image_capacity(design), input_slots=15)
+    capacity = image_capacity(design)
+    capacity["frame_bytes"] = 28 * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
     selection = plan_images(PlacedProgram(source.read_text(), design), capacity)
     assert list(map(len, selection)) == [13 * len(chain), 8 * len(chain)]
     link(source, tmp_path, design=design, design_path=SPEC, selection=selection,

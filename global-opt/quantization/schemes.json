@@ -33,11 +33,11 @@
       "1aea11d880f9cb1658c9e22657e8981b514498815461000d337f4a78ed933776": "mxu0_matmul / f8E4M3FN / per_step",
       "959a745a1f71fbbeedc764e3e54dc3fba31cac6f37ca14ab2d228313ad556c2b": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
     },
-    "e7b73fbe568e6425a545f8cf9501a9f4faa5e6157634ba2b140da8a396937ba4": {
-      "85816b221c0989ebb42fbbf57a5685718337810acb8b65b5628fa8c420ddd2f0": "mxu0_matmul / raw virtual tile",
-      "8cf049916727dcffc8510d7363f2429e82fdaecc7e0dfd260695d1a81d31da2d": "mxu1_matmul / raw virtual tile",
-      "2f5aa579097693fe92a99b0790ba5df9f31731e01e2504dc684e6be1c40671b1": "mxu0_matmul / f8E4M3FN / per_step",
-      "52a09d49bb6863769b6d797818bc123efa4ea27981bea9245d35b3a9d1980332": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
+    "2234aa7cfb142b91b525dbdb86a675519469f80fd80b52e5b44b53ddae348b35": {
+      "d453f5a4f101074510895f9bb3081321e7d273e426adb4bd9145a5ae8dbc49a9": "mxu0_matmul / raw virtual tile",
+      "8e8c2371f309a4b95c1cabf1a1eab8bbfd376e8d78b8b9ad0bd5e9d03c4684c4": "mxu1_matmul / raw virtual tile",
+      "5ada496ca5e18635547eff619d9588e66dc2ec45c5fda8b2d7cf950527cd74da": "mxu0_matmul / f8E4M3FN / per_step",
+      "037ba799383581f4d7ba77b5c3bbf121f66b22ba53c519a3bba7b2c92315abc2": "mxu1_matmul / model47 cap448 / signed power-of-two exponents / BF16 K32"
     }
   }
 }

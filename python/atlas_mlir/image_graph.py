@@ -1,10 +1,10 @@
 """Link Atlas group images with compiled host regions, as Merlin tutorial 08 does.
 
-By default the placed dispatches are cut into images that fit the
-image capacity declared in the Atlas spec, and an image with a PACK keeps its
-BF16 rows below the native compiler's PACK scratch. A caller can pass its own selection.
-Merlin checks either one, and the OOT compiler still refuses an emitted image
-that exceeds instruction memory. Each host span is compiled twice. The RV64
+By default the placed dispatches are cut into images that fit the frame
+declared in the Atlas spec and keep their BF16 rows inside the native
+compiler's input window. Only that compiler knows what an image spills and how
+many words it takes, so an image that it refuses is cut in two and compiled again.
+A caller can pass its own selection. Merlin checks either one. Each host span is compiled twice. The RV64
 object from this repository's host profile is the deployed build. Merlin's
 native loader builds the verification library.
 """
@@ -12,6 +12,7 @@ native loader builds the verification library.
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 
 import numpy as np
@@ -39,10 +40,11 @@ class CapacityError(ValueError):
 
 
 def image_capacity(design):
-    """The design's image capacity, and the input slots below the native compiler's PACK scratch."""
+    """The design's image capacity, and the input slots of the native compiler's window and below its PACK scratch."""
     capacity = design.software["programming"]["image_capacity"]
     abi = json.loads(subprocess.check_output([bin_dir() / "atlas-emit", "--tile-abi"], text=True))
-    return {**capacity, "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"]}
+    return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
+            "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"]}
 
 
 def _slots(types, capacity):
@@ -51,24 +53,28 @@ def _slots(types, capacity):
                for t in types)
 
 
+def _frame(ports, capacity):
+    return (_slots((v.type for side in ports for v in side), capacity) * capacity["slot_bytes"]
+            + capacity["frame_guard_bytes"])
+
+
 def _fits(program, rows, capacity):
-    inputs, outputs = program.image_ports(rows)
-    incoming = _slots((v.type for v in inputs), capacity)
-    outgoing = _slots((v.type for v in outputs), capacity)
-    frame = (incoming + outgoing) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+    ports = program.image_ports(rows)
     # Tiles load through DMA staging. Only a BF16 row stays in the input window, which the PACK scratch splits.
-    if any(row.mapping == "pack_fp8" for row in rows) and any(
-            len(v.type.get_shape()) == 1 for v in inputs[capacity["pack_input_slots"]:]):
-        return False
-    return (incoming <= capacity["input_slots"] and outgoing <= capacity["output_slots"]
-            and frame <= capacity["frame_bytes"])
+    window = capacity["pack_input_slots" if any(row.mapping == "pack_fp8" for row in rows) else "row_input_slots"]
+    return (_frame(ports, capacity) <= capacity["frame_bytes"]
+            and not any(len(v.type.get_shape()) == 1 for v in ports[0][window:]))
+
+
+def _sinks(rows):
+    calls = {row.call for row in rows}
+    return {i + 1 for i, row in enumerate(rows)
+            if not any(use.operation in calls for v in row.call.results for use in v.uses)}
 
 
 def _cuts(program, rows, capacity):
     """Prefer complete chains and equal slices for binary reuse."""
-    calls = {row.call for row in rows}
-    sinks = {i + 1 for i, row in enumerate(rows)
-             if not any(use.operation in calls for v in row.call.results for use in v.uses)}
+    sinks = _sinks(rows)
     cuts = [0]
     while (first := cuts[-1]) < len(rows):
         end = complete = first
@@ -102,6 +108,25 @@ def plan_images(program, capacity):
             selection[tuple(range(first + a, first + b))] = f"atlas_image_{len(selection)}"
         first = end
     return selection
+
+
+def _recut(program, selection, refused, capacity):
+    """Cut each image the compiler refused in two at its middle chain. A single dispatch keeps the compiler's reason."""
+    groups = []
+    for indices, symbol in sorted(selection.items()):
+        if symbol not in refused:
+            groups.append(indices)
+            continue
+        if len(indices) == 1:
+            raise refused[symbol]
+        rows = [program.dispatches[i] for i in indices]
+        ends = sorted(_sinks(rows) - {len(rows)}) or range(1, len(rows))
+        middle = min(ends, key=lambda end: abs(2 * end - len(rows)))
+        for first, last in ((0, middle), (middle, len(rows))):
+            # A cut can add ports, so each half is planned again.
+            cuts = _cuts(program, rows[first:last], capacity)
+            groups.extend(indices[first + a:first + b] for a, b in zip(cuts, cuts[1:]))
+    return {indices: f"atlas_image_{n}" for n, indices in enumerate(groups)}
 
 
 def rewrite(text, *edits):
@@ -190,11 +215,11 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     text, out = rewrite(Path(source).read_text(), sink_allocations, localize_splats), Path(out).resolve()
     program = PlacedProgram(text, design)
     capacity = image_capacity(design)
-    if selection is None:
+    planned = selection is None
+    if planned:
         selection = plan_images(program, capacity)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
-    graph, slices, hosts = program.image_graph(selection)
     for indices in selection:
         if not _fits(program, [program.dispatches[i] for i in indices], capacity):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
@@ -203,10 +228,24 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         path = out / symbol / "slice.mlir"
         path.parent.mkdir(parents=True)
         path.write_text(slices[symbol])
-        compile_oot(ROOT, path, path.parent / "compiled", context=context, design=design_path)
+        try:
+            compile_oot(ROOT, path, path.parent / "compiled", context=context, design=design_path)
+        except RuntimeError as refusal:
+            return refusal
         return path, path.parent / "compiled/compile.json"
 
-    images, regions = _parallel(compile_image, list(slices)), {}
+    while True:
+        graph, slices, hosts = program.image_graph(selection)
+        images = _parallel(compile_image, list(slices))
+        refused = {symbol: image for symbol, image in images.items() if isinstance(image, RuntimeError)}
+        if not refused:
+            break
+        if not planned:
+            raise next(iter(refused.values()))
+        selection = _recut(program, selection, refused, capacity)
+        for symbol in slices:
+            shutil.rmtree(out / symbol)
+    regions = {}
     profile = HostProfile.load(ROOT)
     for symbol, region in hosts.items():
         path = out / symbol / "host.mlir"
