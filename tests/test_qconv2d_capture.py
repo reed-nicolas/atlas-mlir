@@ -423,7 +423,7 @@ def test_site_check_refuses_a_value_of_another_shape():
 
     export, lineage = run("site", torch.zeros(5, 50, dtype=torch.bfloat16)), {"site": ["call"]}
     for shape, wrong in (((1, 5, 50), []), ((5, 49), ["site"]), ((32, 32), [])):
-        assert check_sites(export, run("call", torch.zeros(shape, dtype=torch.bfloat16)), lineage) == wrong
+        assert check_sites(export, run("call", torch.zeros(shape, dtype=torch.bfloat16)), lineage, {}) == wrong
 
 
 def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):
@@ -443,13 +443,14 @@ def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):
 
     for fault in (swap, crop, drop):
         def faulty(program, origins):
-            panelize(program, origins)
+            joined = panelize(program, origins)
             graph = program.graph
             slices = [n for n in graph.nodes if n.target == torch.ops.aten.slice.Tensor]
             fault(*next(pair for pair in zip(slices, slices[1:]) if pair[0].args[0] is pair[1].args[0]),
                   next(n for n in graph.nodes if n.target == torch.ops.atlas_contract.relu_bf16.default))
             graph.lint()
             program.graph_module.recompile()
+            return joined
 
         monkeypatch.setattr(window_panels, "panelize", faulty)
         with pytest.raises(ValueError, match=r"source sites \['"):

@@ -461,7 +461,82 @@ def test_a_relu_stays_on_the_panels_of_the_lane_before_it(tmp_path):
     program = torch.export.load(out / "deployed.pt2")
     relus = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.relu_bf16.default]
     contract = torch.ops.atlas_contract
-    assert [n.args[0].target for n in relus] == [contract.mul_bf16.default] * 2 + [contract.bias_bf16.default] * 2
+    assert [n.args[0].target for n in relus] == [contract.mul_bf16.default, contract.bias_bf16.default] * 2
+
+
+class _Joined(torch.nn.Module):
+    def __init__(self, use):
+        super().__init__()
+        self.linear, self.second, self.use = torch.nn.Linear(40, 50), torch.nn.Linear(50, 40), use
+
+    def forward(self, x, z):
+        return self.second(self.use(self.linear(x), z))
+
+
+def _alone(y, z):
+    return torch.relu(y * z + z) - z
+
+
+def _read_twice(y, z):
+    product = y * z
+    return product + z - product
+
+
+def _packed(y, z):
+    return torch.relu(torch.sigmoid(y * z))  # The sigmoid of the padding is 0.5.
+
+
+def _reshaped(y, z):
+    return (y.reshape(5, 1, 50) * z.reshape(5, 1, 50) - 1).reshape(1, 5, 50)
+
+
+@pytest.mark.parametrize("use, joined", [
+    (_alone, {"mul": True, "add": True, "relu": True}), (_read_twice, {"mul": True, "add": False}),
+    (_packed, {"mul": True, "relu": False}), (_reshaped, {"mul": False})])
+def test_a_lane_reads_the_panels_before_it(tmp_path, use, joined):
+    """A second reader, a PACK that needs zero padding, and a site that is layout alone keep the host join."""
+    source = _export(tmp_path / "source", module=partial(_Joined, use), shapes=[(1, 5, 40), (1, 5, 50)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    nodes = {n.name: n for n in torch.export.load(out / "deployed.pt2").graph.nodes}
+    origins = json.loads((out / "source.json").read_text())["lineage"]
+    for site, direct in joined.items():
+        calls = [nodes[name] for name in origins[site] if not str(nodes[name].target).startswith("aten.")]
+        feeds = [call.args[0] for call in calls]
+        assert len(calls) == 2 and all(str(feed.target).startswith("aten.") != direct for feed in feeds), site
+        # The first panel's chain is complete before the second one starts.
+        assert not direct or calls[0] < feeds[1]
+
+
+class _Chain(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, z):
+        return torch.relu(self.linear(x) * z + z) * z
+
+
+@pytest.mark.parametrize("site, named", [
+    ("mul", "'mul'"), ("add", "'add'"), ("relu", "'add', 'relu'"), ("mul_1", "'mul_1'")])
+def test_a_wrong_panel_in_a_joined_chain_names_its_site(tmp_path, monkeypatch, site, named):
+    """Each site is compared, also without a join. A clamped sum holds the ReLU's value, so both are named."""
+    from atlas_mlir_native import window_panels
+
+    panelize = window_panels.panelize
+
+    def faulty(program, origins):
+        joined = panelize(program, origins)
+        assert set(joined) == {"qlinear", "mul", "add", "relu"}
+        first, second = (n for n in program.graph.nodes if n.name in origins[site] and n.target in window_panels._LANES)
+        second.args = (first.args[0], *second.args[1:])
+        program.graph_module.recompile()
+        return joined
+
+    source = _export(tmp_path / "source", module=_Chain, shapes=[(1, 5, 40), (1, 5, 50)])
+    monkeypatch.setattr(window_panels, "panelize", faulty)
+    with pytest.raises(ValueError, match=rf"source sites \[{named}"):
+        capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "placed", panels=True)
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):

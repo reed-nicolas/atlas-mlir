@@ -1142,8 +1142,9 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
                       split=split, kept=kept, spelled=spelled)
     from .window_panels import check_sites, panelize
+    joined = {}
     if panels:
-        panelize(deployed, origins)
+        joined = panelize(deployed, origins)
         torch.export.save(deployed, saved)
     hw, graph = hardware(), original.module()
     export = replay(hw, graph, select_units(hw, graph, bundle.metadata["fx_policy"], units))
@@ -1155,7 +1156,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     expected, rows = _hardware_outputs(bundle, case, output / "goldens", units)
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
-    wrong = check_sites(export, placed, origins)
+    wrong = check_sites(export, placed, origins, joined)
     _require(not wrong and [_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference (source sites {wrong})")
     # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
