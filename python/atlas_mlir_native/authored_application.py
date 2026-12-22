@@ -163,7 +163,8 @@ def _align(size, alignment=64):
 
 
 def _layout(public_inputs, returns, constants, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None):
-    base = ports[0][0][0]["address"]
+    # Every image has its frame at one base. A looped image keeps its bias rows there, in front of its first port.
+    base = min(port["address"] for inputs, _ in ports for port in inputs)
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
     memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]

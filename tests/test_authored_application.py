@@ -57,6 +57,11 @@ def test_mixed_image_outputs_keep_the_full_bf16_tile_and_protect_fp8_padding():
     for sizes in ([1024], [1024, 0], [1024, True], [1024, 8192]):
         with pytest.raises(AssertionError, match="footprint"):
             output_ranges(dict(plan, output_payload_bytes=sizes), base, 8192)
+    # The window starts at the lowest port, which a looped image does not name first.
+    behind = [dict(address=base + 2048, bytes=1024), dict(address=base, bytes=64)]
+    placement, *_ = _layout([], [], {}, {}, [bytes(4)], [(behind, outputs[1:])],
+                            clock=1, workspace_bytes=64, calls=[], onchip=False)
+    assert placement["window"]["address"] == base
 
 
 def test_fused_host_operations_round_each_bf16_result(tmp_path):
