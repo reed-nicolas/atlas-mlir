@@ -168,6 +168,17 @@ def localize_splats(text):
     return ir.print_generic(module) if changed else text
 
 
+def host_sites(region):
+    """Name the captured operations that one host region computes.
+
+    An allocation computes nothing, and after CSE it or a shared constant may name another region's site.
+    """
+    return sorted({site.data for op in ir.parse(region).walk() if ir.op_name(op) != "tensor.empty"
+                   for names in [op.attributes.get("prov.original_sites", ())]
+                   if len(names) == 1 or ir.op_name(op) not in ("arith.constant", "tensor.splat")
+                   for site in names})
+
+
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
     text, out = sink_allocations(Path(source).read_text()), Path(out).resolve()
@@ -196,13 +207,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         path.write_text(region)
         deployed, _, temporary = compile_static_host(path, path.parent / "rv64", profile, timeout)
         verifier = native.compile_program(region, path.parent / "native", name=symbol)
-        # An allocation computes nothing; after CSE its provenance, or a shared constant's, may name another site.
-        sites = sorted({site.data for op in ir.parse(region).walk() if ir.op_name(op) != "tensor.empty"
-                        for names in [op.attributes.get("prov.original_sites", ())]
-                        if len(names) == 1 or ir.op_name(op) not in ("arith.constant", "tensor.splat")
-                        for site in names})
         regions[symbol] = {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
-                           "target_triple": profile.target_triple, "temporary_bytes": temporary, "sites": sites,
+                           "target_triple": profile.target_triple, "temporary_bytes": temporary, "sites": host_sites(region),
                            "native_library": verifier["library"].relative_to(out).as_posix(),
                            "native_sha256": sha256_file(verifier["library"]),
                            "arguments": verifier["arguments"], "results": verifier["results"]}
