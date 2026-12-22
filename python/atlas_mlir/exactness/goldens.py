@@ -178,7 +178,17 @@ def replay(hw, graph, units=None):
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 self.rows[n.name] = row
-                return _row(n.target, *self.fetch_args_kwargs_from_env(n))
+                args, kwargs = self.fetch_args_kwargs_from_env(n)
+                if args[0].dtype != torch.float32 or n.target not in (
+                        aten.gelu.default, aten.silu.default, aten.sigmoid.default):
+                    return _row(n.target, args, kwargs)
+                # The tables take the FP32 input rounded to BF16. Record the difference from the exported operation.
+                result = _row(n.target, (args[0].to(torch.bfloat16), *args[1:]), kwargs).to(torch.float32)
+                exported = n.target(*args, **kwargs)
+                row.update(input_cast="bfloat16", words=result.numel(),
+                           differing_words=int((result.view(torch.int32) != exported.view(torch.int32)).sum()),
+                           max_abs_difference=float((result - exported).abs().max()))
+                return result
             return super().run_node(n)
 
         def call_function(self, target, args, kwargs):

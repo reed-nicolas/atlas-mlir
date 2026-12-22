@@ -139,6 +139,31 @@ def test_fp32_linear_casts_once_around_its_bf16_tiles(tmp_path):
     assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0}
 
 
+class _Fp32Silu(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+        self.bias = torch.nn.Parameter(torch.randn(50))
+        self.out = torch.nn.Linear(50, 32, bias=False)
+
+    def forward(self, x):
+        return self.out(torch.nn.functional.silu(self.linear(x) + self.bias))
+
+
+def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32Silu, shapes=[(1, 50, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    # The table output is BF16, so the pack that follows it needs no cast.
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert casts == {"quantize_act_default": 1, "qlinear": 1, "add": 0, "silu": 1, "quantize_act_default_1": 0,
+                     "qlinear_1": 1}
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["silu"]
+        assert row["input_cast"] == "bfloat16" and row["words"] == 2500 and row["approved_departure"]
+        assert 0 < row["differing_words"] <= 2500 and 0 < row["max_abs_difference"] < 0.1
+
+
 @pytest.mark.parametrize("before", [False, True])
 def test_activation_on_padded_panels(tmp_path, before):
     source = _export(tmp_path / "source", shape=(1, 5, 40), row=torch.nn.SiLU(), before=before)
