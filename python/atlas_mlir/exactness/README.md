@@ -26,7 +26,7 @@ BF16 ReLU clears every sign-set word to zero and preserves all other bits.
 Other operations retain their captured semantics.
 Use these goldens only when the selected units and arithmetic agree with that scope.
 
-The producer uses `safetensors.torch` and the pinned exporter sources.
+The producer uses `safetensors.torch`, the pinned exporter sources, and for vector rows the sibling `penguin_numerics`.
 It writes `goldens.safetensors` with the original output keys and `seal.json` with each site's unit and the input, output, source, and file digests.
 Keep the seal with the export before compiling or comparing an image.
 

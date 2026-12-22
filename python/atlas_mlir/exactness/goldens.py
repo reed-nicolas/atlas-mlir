@@ -124,11 +124,24 @@ def difference(value, exported):
             'relative_rms_error': (float((new - old).square().sum()) / size) ** .5 if size else None}
 
 
+def _penguin():
+    """This directory's Penguin pin and RTL arithmetic, refused if loaded from elsewhere."""
+    directory = str(Path(__file__).resolve().parent)
+    sys.path.insert(0, directory)
+    try:
+        import penguin_model
+        import penguin_numerics
+    finally:
+        sys.path.remove(directory)
+    for module in (penguin_model, penguin_numerics):
+        if str(Path(module.__file__).resolve().parent) != directory:
+            raise ImportError(f'{module.__name__} was loaded from outside {directory}')
+    return penguin_model, penguin_numerics
+
+
 def _row(target, args, kwargs):
     """Independent chip sequences using the pinned Penguin RTL arithmetic."""
-    from atlas_mlir_native.reference_eval.device import penguin
-
-    _, rtl = penguin()
+    _, rtl = _penguin()
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
     value = args[0]
@@ -242,20 +255,17 @@ def replay(hw, graph, units=None):
             if n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
-                from atlas_mlir_native.reference_eval.device import MODEL_REVISION
-
-                row = {"target": str(n.target), "penguin_rtl": MODEL_REVISION, "approved_departure": True,
+                row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN, "approved_departure": True,
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 self.rows[n.name] = row
                 return _row(n.target, *self.fetch_args_kwargs_from_env(n))
             if n.name in self.chains:
-                from atlas_mlir_native.reference_eval.device import MODEL_REVISION
-
                 _, eps, calls = self.chains[n.name]
                 x = self.held.pop(n.name)
-                self.rows[n.name] = {"target": "fp32_rms_chain", "calls": calls, "penguin_rtl": MODEL_REVISION,
+                self.rows[n.name] = {"target": "fp32_rms_chain", "calls": calls,
+                                     "penguin_rtl": _penguin()[0].PENGUIN_PIN,
                                      "approved_departure": False, "program": "rms_norm",
                                      "departure": "BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14 for "
                                                   "aten.rms_norm and applied to this chain 2026-12-21"}
