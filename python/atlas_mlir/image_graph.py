@@ -231,6 +231,28 @@ def _looped(program, rows, capacity):
     return None
 
 
+def _launches(program, images, capacity):
+    """An estimate of the launches that the images of one device run take.
+
+    A launch ends where the next image no longer fits the instruction memory. The words of an image are fitted to
+    compiled images: 8 for a call, 7 for an input port, 14 for an output port, and 60 for a pack, or for a loop 27
+    for each K step of a held line. They only choose between two plans.
+    """
+    launches, room = 0, 0
+    for image in images:
+        rows = [program.dispatches[i] for i in image]
+        words = 60 * sum(row.mapping == "pack_fp8" for row in rows)
+        if chains := _looped(program, rows, capacity):
+            words += 100 + 27 * len(chains[0]["row"]) * min(len({c[side] for c in chains}) for side in ("row", "column"))
+        else:
+            inputs, outputs = program.image_ports(rows)
+            words += 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
+        if 4 * words > room:
+            launches, room = launches + 1, capacity["imem_bytes"]
+        room -= 4 * words
+    return launches
+
+
 def _loop_cuts(program, rows, chains, capacity):
     """Cut a product into rectangles for the native loop, or return None.
 
@@ -378,11 +400,11 @@ def plan_images(program, capacity):
             looped.extend(a + cut for cut in part[1:])
         images, loops = ([range(first + a, first + b) for a, b in zip(plan, plan[1:])] for plan in (cuts, looped))
         images = _split(program, images, capacity)
-        # Loops are cut in the given order of the calls. They are taken only where they move fewer bytes than
-        # the straight-line images, in no more launches.
+        # Loops are cut in the given order of the calls. They are taken where they need fewer launches than the
+        # straight-line images, or as many and fewer bytes.
         moved = [sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image]))
                  for plan in (images, loops)]
-        if len(loops) <= len(images) and moved[1] < moved[0]:
+        if (_launches(program, loops, capacity), moved[1]) < (_launches(program, images, capacity), moved[0]):
             images = loops
         after = row.call.next_op
         for image in images:
