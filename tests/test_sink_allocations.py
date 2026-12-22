@@ -1,7 +1,7 @@
 """Check that a shared allocation stays inside each consumer's host region."""
 from merlin.compiler.frontend import ir
 
-from atlas_mlir.image_graph import sink_allocations
+from atlas_mlir.image_graph import localize_splats, sink_allocations
 
 TEXT = '''"builtin.module"() ({
   "func.func"() <{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
@@ -66,3 +66,13 @@ def test_placed_use_keeps_original_and_separates_host_uses():
     original, first, cut, device, copy, last, _ = block.ops
     assert device.operands[0] is first.operands[1] is original.results[0]
     assert last.operands[1] is copy.results[0]
+
+
+def test_each_separated_host_consumer_gets_its_own_fill():
+    fill = """    %c = "arith.constant"() <{value = 0.0 : f32}> : () -> f32
+    %1 = "tensor.splat"(%c) {prov.original_sites = ["pad", "pad_1"]} : (f32) -> tensor<2xf32>"""
+    text = SHARED.replace("@NEXT", "@device").replace(
+        '    %1 = "tensor.empty"() {prov.original_sites = ["mul"]} : () -> tensor<2xf32>', fill)
+    assert _entry(localize_splats(sink_allocations(text))) == [
+        ("arith.constant", None), ("tensor.splat", None), ("func.call", "host"), ("func.call", "device"),
+        ("arith.constant", None), ("tensor.splat", None), ("func.call", "host"), ("func.return", None)]
