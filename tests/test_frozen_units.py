@@ -514,7 +514,7 @@ def test_in_place_sums_and_slice_writes_become_pure_operations(tmp_path):
     record = json.loads((tmp_path / "capture/source.json").read_text())
     assert [r["overload"] for r in record["reports"]].count("aten.add.Tensor") == 2
     assert [op["target"] for op in record["host_operations"]] == [
-        "aten.full_like.default", "aten.slice.Tensor", "aten.slice_scatter.default", "aten.slice.Tensor",
+        "aten.zeros.default", "aten.slice.Tensor", "aten.slice_scatter.default", "aten.slice.Tensor",
         "aten.slice_scatter.default"]
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         rows = case["bf16_vpu_rows"]

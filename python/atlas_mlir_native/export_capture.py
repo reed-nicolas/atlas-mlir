@@ -496,8 +496,11 @@ def pure_program(program):
                  f"in-place operations {names} write an input or a buffer")
         vars(program).update({key: value for key, value in vars(source).items() if key.startswith("_atlas_")})
         for node in program.graph.nodes:
-            if node.target is aten.empty_like.default:  # Any content stands for an unwritten buffer.
-                node.target, node.args = aten.full_like.default, (*node.args, 0)
+            if node.target is aten.empty_like.default:
+                # Any content stands for an unwritten buffer. Lowering drops an operand that gives only its shape.
+                # This covers empty_like alone, no other call that leaves memory unset or reads only a shape.
+                value = node.meta["val"]
+                node.target, node.args, node.kwargs = aten.zeros.default, ([*value.shape],), {"dtype": value.dtype}
             elif node.target is aten._to_copy.default:
                 node.target, node.args, node.kwargs = aten.to.dtype, (*node.args, node.kwargs["dtype"]), {}
             elif node.target is aten._unsafe_view.default:
