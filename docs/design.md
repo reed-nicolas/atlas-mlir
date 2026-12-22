@@ -37,11 +37,6 @@ These are off by default. Each is a field of `CodegenOptions` in `python/atlas_m
 
 | Option | What it changes |
 | --- | --- |
-| `--quantized-operand-reuse row-cache` | Keeps an FP8 activation row in VMEM across output-column tiles, up to 64 K32 tiles. |
-| `--quantized-operand-reuse prefix-cache` | As `row-cache`, and for wider rows keeps the first 64 tiles and streams the rest in order. |
-| `--quantized-operand-reuse wide-cache` | Keeps up to 192 K32 activation tiles (192 KiB); longer rows cache a bounded prefix. |
-| `--quantized-operand-reuse paired-cache` | Processes pairs of M32 tile rows so each weight column loads once for both rows (at most 96 KiB of slots). |
-| `--quantized-operand-reuse panel-cache` | Chooses a panel of 2, 4, 8, 16, or 32 tile rows by weight and partial-result traffic. |
 | `--looped-operand-reuse resident-a` | Keeps up to 24 activation tiles in registers across the N loop; requires the mandatory pipeline. |
 | `--staging-storage vmem` or `vmem-inputs` | Moves private BF16 intermediates, and with `vmem-inputs` repeated immutable inputs, into invocation-local VMEM. |
 
