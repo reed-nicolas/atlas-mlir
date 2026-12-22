@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from m2m.ir.decompositions import DecompResult
 from m2m.quantize.authored import AuthoredRule
-from merlin.compiler.quantization.rows import RowQuantizer, softmax_rules
+from atlas_mlir_native.row_rules import RowQuantizer, softmax_rules
 from merlin.contracts import load_design
 from merlin.oot import designs
 from xdsl.dialects.builtin import ArrayAttr, FloatAttr, IntegerAttr, StringAttr, f64, i64
