@@ -193,6 +193,28 @@ def test_fp32_activation_with_a_host_consumer_returns_its_exported_type(tmp_path
                      "qlinear_1": 1, "add_1": 0}
 
 
+class _Fp32Norm(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.norm = torch.nn.RMSNorm(40, eps=1e-5, elementwise_affine=False)
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+
+    def forward(self, x):
+        return self.linear(self.norm(x))
+
+
+def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32Norm, shapes=[(1, 5, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
+    assert casts == {"rms_norm": 1, "quantize_act_default": 0, "qlinear": 1}
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"]["rms_norm"]
+        assert row["input_cast"] == "bfloat16" and row["words"] == 200
+        assert 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
+
+
 @pytest.mark.parametrize("before", [False, True])
 def test_activation_on_padded_panels(tmp_path, before):
     source = _export(tmp_path / "source", shape=(1, 5, 40), row=torch.nn.SiLU(), before=before)

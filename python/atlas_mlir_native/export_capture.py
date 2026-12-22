@@ -368,8 +368,8 @@ class _ExportQuantizer(RowQuantizer):
             if report and (node.target in ACTIVATIONS or report["rule"] in _REDUCTIONS):
                 # Pointwise activations take any panels, and row reductions spell their rows over panels.
                 x = node.args[0].meta["val"]
-                if (x.dtype != BF16 and not (node.target in ACTIVATIONS and x.dtype == torch.float32)
-                        or x.ndim < 2 or x.shape[-1] < 2):
+                wide = x.dtype == torch.float32 and (node.target in ACTIVATIONS or report["rule"] == "rms_norm")
+                if x.dtype != BF16 and not wide or x.ndim < 2 or x.shape[-1] < 2:
                     raise CaptureRefusal(f"{node.name} ({report['rule']}): requires BF16 of rank two or more "
                                          f"and two or more lanes, not {x.dtype} {tuple(x.shape)}")
 
@@ -830,7 +830,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append(contraction(node, bindings[site.name]))
         elif site.name in spelled:
             shape = tuple(site.args[0].meta["val"].shape)
-            value = spell(node if isinstance(node, tuple) else uncrop(node, shape), shape)
+            if not isinstance(node, tuple):
+                wide = site.args[0].meta["val"].dtype != BF16
+                node = uncrop(uncast(node, torch.float32) if wide else node, shape)
+            value = spell(node, shape)
             pending.append((site.args[0], unsplit(value, shape) if site.name in split else value))
         elif site.name not in hosts:
             shape, wide = tuple(site.args[0].meta["val"].shape), site.args[0].meta["val"].dtype != BF16
