@@ -13,6 +13,7 @@ import json
 from multiprocessing import get_context
 import os
 from pathlib import Path
+import shutil
 import sys
 
 from .chiprunner.kit_manifest import system_path
@@ -211,23 +212,32 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
                 context['export'] = root
                 status['provider'] = 'session'
             else:
-                stages, arguments = authored.select(export, out, status, allow_retained=allow_retained)
+                stages, arguments = authored.select(export, out, status, allow_retained=allow_retained, start=start)
                 return arguments
         else:
             status['provider'] = getattr(type(stages), 'provider', 'injected')
+        if status['provider'] == 'placed':
+            return stages.admit(context['export'], out, start)
         return stages.admit(context['export'], out)
 
     pool, others = None, []
-    try:
-        arguments = step('admit', admit)
-        if status['provider'] == 'placed' and stages.fixture == 0 and len(stages.source.fixtures) > 1:
+
+    def start(placed):
+        nonlocal pool, others
+        if placed.fixture == 0 and len(placed.source.fixtures) > 1:
             from .deployment_link import step_workers
 
             # Every fixture is a complete deploy in its own folder. Processes, because most of the work holds the GIL.
             pool = ProcessPoolExecutor(step_workers(), mp_context=get_context('spawn'))
             others = [pool.submit(deploy, export, out=out / 'fixtures' / str(case.index), jtag=jtag,
                                   allow_host_vector=allow_host_vector, runner_tools=runner_tools,
-                                  stages=stages.for_fixture(case.index)) for case in stages.source.fixtures[1:]]
+                                  stages=placed.for_fixture(case.index)) for case in placed.source.fixtures[1:]]
+
+    try:
+        arguments = step('admit', admit)
+        if pool is not None and status['provider'] != 'placed':
+            pool.shutdown()  # The first capture was refused later, and the retained provider has no other fixtures.
+            shutil.rmtree(out / 'fixtures', ignore_errors=True)
         step('compile Atlas OOT application', lambda: stages.build(arguments))
         bound = step('measure', lambda: stages.measure(context, arguments))
         if bound is not None:

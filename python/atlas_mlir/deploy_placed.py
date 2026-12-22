@@ -215,13 +215,18 @@ class PlacedStages:
     def for_fixture(self, fixture):
         return replace(self, fixture=fixture)
 
-    def admit(self, export, out):
+    def admit(self, export, out, start=None):
+        """Capture this fixture, and call start as soon as the other fixtures can take its goldens."""
         from atlas_mlir_native.export_capture import capture
+
+        def replayed(goldens):
+            self.sealed = goldens
+            if start:
+                start(self)
 
         self.source.verify_unchanged()
         capture(data_root(), self.design, export, out / 'capture', fixture=self.fixture, panels=True,
-                sealed=self.sealed)
-        self.sealed = out / 'capture/goldens'
+                sealed=self.sealed, replayed=replayed)
         return out
 
     def _compile(self, interface, compiled):

@@ -1550,10 +1550,11 @@ def _mxu1_outputs(bundle, case):
     }
 
 
-def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None):
+def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None, replayed=None):
     """Capture one authenticated fixture and record operand identities before placement.
 
-    sealed is the goldens folder of another fixture of this export, whose seal covers every fixture."""
+    sealed is the goldens folder of another fixture of this export, whose seal covers every fixture. replayed is called
+    with the goldens folder once its seal is checked, before the long part of the capture."""
     bundle = load_export(source)
     case = bundle.fixtures[fixture]
     original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
@@ -1585,6 +1586,9 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     check_recipe(oot, design, recipe, units.values())
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
+    expected, rows = _hardware_outputs(bundle, case, output / "goldens", units, sealed)
+    if replayed:
+        replayed(output / "goldens")
     saved = output / "deployed.pt2"
     tiled = _panel_paths(model)
     split, kept, spelled = _host_panels(model, tiled, design.sha256)
@@ -1605,7 +1609,6 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     with torch.no_grad():
         export.run(*exported)
         outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
-    expected, rows = _hardware_outputs(bundle, case, output / "goldens", units, sealed)
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
     wrong = check_sites(export, placed, origins, joined)

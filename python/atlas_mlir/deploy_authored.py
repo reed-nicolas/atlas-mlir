@@ -40,7 +40,7 @@ class AuthoredStages:
         self.profile = profile
         self.design = deployment_design(profile)
 
-    def select(self, export, out, status, *, allow_retained):
+    def select(self, export, out, status, *, allow_retained, start=None):
         from atlas_mlir_native.export_capture import CaptureRefusal
         from atlas_mlir_native.export_loader import load_export
         from .deploy_placed import PlacedStages
@@ -50,7 +50,7 @@ class AuthoredStages:
             placed = PlacedStages(self.design, self.source, self.jtag)
             status['provider'] = placed.provider
             try:
-                return placed, placed.admit(export, out)
+                return placed, placed.admit(export, out, start)
             except CaptureRefusal as error:
                 status['placed_refusal'] = str(error)
                 if not allow_retained:
