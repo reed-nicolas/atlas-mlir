@@ -917,6 +917,75 @@ def test_products_that_share_a_launch_as_loops_are_looped(deployed):
     assert _launches(program, images, capacity) == 1
 
 
+def _packed_between(design, pack, rows, columns, depth):
+    """A grid in which a PACK reads each result right behind its chain, the calls of the grid, and what is packed."""
+    from merlin.compiler.placement import outlined
+
+    module = ir.parse(_grid(design, rows, columns, depth))
+    block, placed, made = ir.entry_function(module).body.block, outlined.dispatches(module), []
+    for row in placed[depth - 1::depth]:
+        call = outlined.insert(module, [row.call.results[0]], [placed[0].call.operands[0].type],
+                               pack.function.body.clone(), pack.attributes)
+        block.insert_op_after(call, row.call)
+        made.append(call.results[0])
+    block.last_op.operands = [*block.last_op.operands, *made]
+    ir.entry_function(module).update_function_type()
+    return module, [row.call for row in placed], made
+
+
+def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+    from atlas_mlir.image_graph import _looped, _ordered, gather_products, image_capacity, plan_images
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    # A straight-line image has room for a part of the program, and a launch for the words of the loop and the packs.
+    capacity = dict(image_capacity(design), frame_bytes=1 << 18, imem_bytes=4 * 8000)
+
+    def loops(program):
+        return [image for image in plan_images(program, capacity)
+                if _looped(program, [program.dispatches[i] for i in image], capacity)]
+
+    text = ir.print_generic(_packed_between(design, pack, 2, 30, 8)[0])
+    program = PlacedProgram(text, design)
+    order = gather_products(program, capacity)
+    assert order == [i for i in range(540) if i % 9 != 8] + list(range(8, 540, 9))
+    assert not loops(program)
+    _, program, _ = _ordered(text, program, {tuple(order): "program"}, design)
+    assert loops(program) == [tuple(range(480))]
+    assert gather_products(program, capacity) == list(range(540))
+
+    def stop(_, slices):
+        raise LookupError(max(sliced.count('"func.call"') for sliced in slices))
+
+    source, context = tmp_path / "interface.mlir", tmp_path / "context.json"
+    source.write_text(text)
+    context.write_text("{}")
+    with monkeypatch.context() as patch, pytest.raises(LookupError, match="^480$"):
+        patch.setattr(image_graph, "_parallel", stop)
+        patch.setattr(image_graph, "image_capacity", lambda *_: capacity)
+        image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
+
+    def gathered(module):
+        ir.entry_function(module).update_function_type()
+        return gather_products(PlacedProgram(ir.print_generic(module), design), capacity)
+
+    # The fourth chain reads the first PACK, so the calls that wait run before it.
+    module, calls, made = _packed_between(design, pack, 1, 4, 2)
+    calls[-2].operands[1] = made[0]
+    assert gathered(module) == [0, 1, 3, 4, 6, 7, 2, 5, 8, 9, 10, 11]
+    # The last two chains are a product of their own, so no call of the first product waits for them.
+    module, calls, _ = _packed_between(design, pack, 1, 4, 2)
+    block = ir.entry_function(module).body.block
+    row = [block.insert_arg(block.args[0].type, len(block.args)) for _ in range(2)]
+    for k, call in enumerate(calls[4:]):
+        call.operands[0] = row[k % 2]
+    assert gathered(module) == [0, 1, 3, 4, 2, 5, 6, 7, 9, 10, 8, 11]
+    # One chain with other calls around it keeps its order.
+    alone = PlacedProgram(_chain(cases[0]), design)
+    assert gather_products(alone, capacity) == list(range(len(alone.dispatches)))
+
+
 def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):
     """Two rows meet two columns, and a tile of the second row waits for the host. The first row could run a device
     step early, but then each step loads both columns, and no loop holds the product."""
