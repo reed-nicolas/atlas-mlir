@@ -244,8 +244,8 @@ def replay(hw, graph, units=None):
                 args, kwargs = self.fetch_args_kwargs_from_env(n)
                 dtype = args[0].dtype
                 if dtype == torch.float32 and n.target in (
-                        aten.gelu.default, aten.silu.default, aten.sigmoid.default):
-                    # The tables take the FP32 input rounded to BF16.
+                        aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.rms_norm.default):
+                    # A row program takes the FP32 input rounded to BF16.
                     args = args[0].to(torch.bfloat16), *args[1:]
                     row["input_cast"] = "bfloat16"
                 value = _row(n.target, args, kwargs).to(dtype)
