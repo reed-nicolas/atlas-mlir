@@ -19,7 +19,9 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include <algorithm>
@@ -865,6 +867,89 @@ public:
     return pressure.spilled;
   }
 
+  // The most spill window words `order` holds at once. As in
+  // --spill-atlas-virtual, the longest-lived tiles go until the rest fit the
+  // registers, and one that is spilled takes them only where it is made and
+  // used. A loaded tile takes them from its first use or from the later
+  // transfer that needs its staging window (VirtualAllocationPlan::stageLoads).
+  unsigned spillWords(ArrayRef<Operation *> order, const KindCounts &capacity) const {
+    unsigned end = order.size();
+    // Where each tile is made, and then each of its uses.
+    llvm::MapVector<Value, SmallVector<unsigned>> lives;
+    auto isTile = [](Value value) { return isa<VirtualBF16Type, VirtualFP8Type>(value.getType()); };
+    for (Value value : liveness.getLiveIn(&block))
+      if (isTile(value))
+        lives[value] = {0};
+    for (BlockArgument argument : block.getArguments())
+      if (isTile(argument))
+        lives[argument] = {0};
+    SmallVector<Value> staged;
+    for (auto [index, op] : llvm::enumerate(order)) {
+      for (Value operand : distinctOperands(op))
+        if (isTile(operand)) {
+          lives[operand].push_back(index);
+          llvm::erase(staged, operand);
+        }
+      if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMAStoreFP8Op,
+              VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op) &&
+          staged.size() == kAtlasDMAChannels) {
+        lives[staged.front()].push_back(index);
+        staged.erase(staged.begin());
+      }
+      for (Value result : op->getResults())
+        if (isVirtualDMALoadedTile(result)) {
+          lives[result];
+          staged.push_back(result);
+        } else if (isTile(result)) {
+          lives[result].push_back(index);
+        }
+    }
+    llvm::SmallDenseSet<Value> kept(liveness.getLiveOut(&block).begin(),
+                                    liveness.getLiveOut(&block).end());
+    for (Value operand : block.getTerminator()->getOperands())
+      kept.insert(operand);
+    for (auto &[value, points] : lives)
+      if (points.empty() || kept.contains(value))
+        points.push_back(end);
+
+    std::vector<int> words(end + 2);
+    for (RegisterKind kind : {RegisterKind::BF16, RegisterKind::FP8}) {
+      SmallVector<ArrayRef<unsigned>> tiles;
+      for (auto &[value, points] : lives)
+        if (registerKindOf(value) == kind)
+          tiles.push_back(points);
+      llvm::stable_sort(tiles, [](ArrayRef<unsigned> a, ArrayRef<unsigned> b) {
+        return a.back() - a.front() > b.back() - b.front();
+      });
+      auto tooFew = [&](size_t spilled) {
+        if (failed(work.charge(end + tiles.size())))
+          return false;
+        std::vector<int> live(end + 2);
+        for (auto [rank, points] : llvm::enumerate(tiles)) {
+          if (rank >= spilled) {
+            ++live[points.front()];
+            --live[points.back() + 1];
+            continue;
+          }
+          for (unsigned point : points) {
+            ++live[point];
+            --live[point + 1];
+          }
+        }
+        std::partial_sum(live.begin(), live.end(), live.begin());
+        return *llvm::max_element(live) > capacity[indexOf(kind)];
+      };
+      size_t spilled = *llvm::partition_point(llvm::seq<size_t>(0, tiles.size()), tooFew);
+      int size = kind == RegisterKind::BF16 ? kAtlasBF16TileWords : kAtlasRegisterWords;
+      for (ArrayRef<unsigned> points : ArrayRef(tiles).take_front(spilled)) {
+        words[points.front()] += size;
+        words[points.back() + 1] -= size;
+      }
+    }
+    std::partial_sum(words.begin(), words.end(), words.begin());
+    return *llvm::max_element(words);
+  }
+
   // Of the operations whose dependences are placed, take the one that starts
   // first, counting the spills it adds as delay: a value beyond `capacity`
   // costs VMEM saves and reloads, worth it only when the alternatives wait
@@ -1003,7 +1088,8 @@ void reorder(Block &block, ArrayRef<Operation *> ops) {
 // Reorder one block when the list schedule is estimated to finish before the
 // source order, spills included: --spill-atlas-virtual recovers pressure
 // beyond the registers, at a cost. The schedule is the best list schedule
-// over a few load lookaheads. A random order is taken as it is.
+// over a few load lookaheads, of those whose spilled tiles fit the spill
+// window. A random order is taken as it is.
 LogicalResult scheduleBlock(Block &block, unsigned index,
                             const Liveness &liveness,
                             const KindCounts &capacity,
@@ -1032,11 +1118,16 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
   auto cycles = [&](ArrayRef<unsigned> order) {
     return scheduler.makespan(order) + scheduler.spillCost(opsOf(order), capacity);
   };
+  unsigned window = VirtualAllocationPlan().fixed().spillWindowWords;
   std::vector<unsigned> order;
   int best = 0;
   for (unsigned lookahead : {1u, 2u, 4u, kMaxQueuedDMA}) {
     std::vector<unsigned> candidate = scheduler.listSchedule(capacity, lookahead);
     if (work.exhausted()) return failure();
+    bool fits = scheduler.spillWords(opsOf(candidate), capacity) <= window;
+    if (work.exhausted()) return failure();
+    if (!fits)
+      continue;
     int estimate = cycles(candidate);
     if (work.exhausted()) return failure();
     if (order.empty() || estimate < best) {
@@ -1048,7 +1139,7 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
   std::iota(source.begin(), source.end(), 0u);
   int sourceCycles = cycles(source);
   if (work.exhausted()) return failure();
-  if (best < sourceCycles)
+  if (!order.empty() && best < sourceCycles)
     reorder(block, opsOf(order));
   return success();
 }

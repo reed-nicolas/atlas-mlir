@@ -404,6 +404,31 @@ class VirtualSchedulingTest(unittest.TestCase):
         source = (EXAMPLES / "virtual_bf16_ssa.mlir").read_text()
         self.assertEqual(self.scheduled(source), run("atlas-opt", source).stdout)
 
+    def test_a_schedule_whose_spills_overflow_the_window_is_not_taken(self) -> None:
+        # The first pack is stored last, so the list schedule loads the tiles of
+        # every earlier store before the one its pack waits for. All but the 14
+        # in registers and the 8 in staging windows are spilled, and the window
+        # holds 120 tiles. The source order spills none.
+        def packs(count: int) -> str:
+            lines, state = [start(), const("size", 1024), const("half", 512)], "io0"
+            stores = []
+            for i in range(count):
+                lines += [const(f"a{i}", -1879048192 + 1024 * i), const(f"b{i}", -1870000128 + 512 * i),
+                          dma_load(state, f"l{i}", f"x{i}", f"a{i}", "size", "bf16"),
+                          f'%p{i} = "atlas.virtual_pack_fp8"(%x{i}) {{scale_code = 127 : i32}} : ({T}) -> {F}']
+                state = f"l{i}"
+                stores.append(lambda before, i=i: f'%o{i} = "atlas.virtual_dma_store_fp8"(%{before}, %p{i}, %b{i}, '
+                                                  f'%half) : ({S}, {F}, i32, i32) -> {S}')
+                if i:
+                    lines.append(stores[i](state))
+                    state = f"o{i}"
+            return function("packs", [*lines, stores[0](state), f"return %o0 : {S}"])
+        for count, words in ((142, 120 * 512), (143, 0)):
+            with self.subTest(packs=count):
+                spilled = run("atlas-opt", self.scheduled(packs(count)), "--spill-atlas-virtual")
+                self.assertEqual(spilled.returncode, 0, spilled.stderr)
+                self.assertIn(f"frame_words_used = {words} : i32", spilled.stdout)
+
     def test_unverified_input_is_rejected(self) -> None:
         source = function("bad", [
             start(), const("addr", -1879048192), const("size", 1024), const("short", 33),
