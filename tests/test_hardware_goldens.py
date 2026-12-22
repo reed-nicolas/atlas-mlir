@@ -36,6 +36,74 @@ def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
         goldens._row(aten.layer_norm.default, (x, [32], x[0]), {})
 
 
+def test_only_a_bias_or_a_residual_add_is_marked_approved():
+    hw = goldens.hardware()
+    rng = torch.Generator().manual_seed(3)
+
+    class Adds(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('weight', torch.randint(0x30, 0x48, (32, 32), dtype=torch.uint8, generator=rng))
+            self.register_buffer('exponent', torch.zeros(32, 1, dtype=torch.int32))
+            self.register_buffer('bias', torch.randn(32, generator=rng).bfloat16())
+
+        def forward(self, codes, x, y, shift):
+            def layer(bias=None):
+                return torch.ops.atlas.qlinear.default(
+                    codes, self.exponent[0], self.weight, self.exponent, bias, 'bfloat16', 'atlas_e4m3')
+
+            return (layer() + self.bias, x + layer(),
+                    x + y, x * y + y * x, layer() * (shift + 1) + shift, layer() * x + self.bias, layer() + shift,
+                    layer(self.bias) + self.bias, layer() + layer(), layer() + x * y,
+                    torch.add(layer(), x, alpha=2), layer().float() + x.float())
+
+    args = (torch.randint(0x30, 0x48, (2, 32, 32), dtype=torch.uint8, generator=rng),
+            *(torch.randn(n, 32, 32, generator=rng).bfloat16() for n in (2, 2, 1)))
+    graph = torch.export.export(Adds(), args).module()
+    adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
+    assert len(adds) == 13
+    assert goldens.named_adds(graph.graph) == {adds[0]: 'bias', adds[1]: 'residual_add'}
+    engine = goldens.replay(hw, graph)
+    engine.run(*args)
+    # The 2026-12-12 decision covers only these two. Every other sum and constant gives its own basis.
+    approved = {name for name, row in engine.rows.items() if row['approved_departure']}
+    assert approved == set(adds[:2]) and len(engine.rows) == 11
+    assert all(row['departure'] == (goldens.NAMED if name in approved else goldens.RULED)
+               for name, row in engine.rows.items())
+
+
+def test_bf16_sums_and_constants_use_penguin_arithmetic():
+    hw = goldens.hardware()
+    rng = torch.Generator().manual_seed(3)
+
+    class Adds(torch.nn.Module):
+        def forward(self, x, y, shift):
+            return (x + y, shift[0] + x, x * y + x, x + 1, x * 1.702, torch.add(x, y, alpha=2), x.float() + y.float(),
+                    shift[0, 0] + shift[0, 1])
+
+    args = tuple(torch.randn(n, 32, 32, generator=rng).bfloat16() for n in (2, 2, 1))
+    graph = torch.export.export(Adds(), args).module()
+    adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
+    engine = goldens.replay(hw, graph)
+    actual, exported = engine.run(*args), Adds()(*args)
+    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 5 + [True] * 3
+    assert list(engine.rows) == [*adds[:4], "mul_1"]
+    for row, a, b in zip(engine.rows.values(), actual, exported):
+        assert not row["approved_departure"] and row["largest_bf16_steps"] == 1
+        assert row["words_changed"] == int((a != b).sum()) and row["words"] == 2048
+    for a, b in zip(goldens.replay(hw, graph, depart=False).run(*args), exported, strict=True):
+        assert torch.equal(a, b)
+
+
+def test_difference_counts_words_and_steps():
+    old = torch.tensor([1., 0., -0., float('nan'), 0.0078125], dtype=torch.bfloat16)
+    new = torch.tensor([1.0234375, -0., -0., 1., -0.0078125], dtype=torch.bfloat16)
+    report = goldens.difference(old[:4], new[:4])
+    assert report == {'words': 4, 'words_changed': 3, 'largest_bf16_steps': 3, 'mean_bf16_steps': 1.,
+                      'finiteness_changed': 1, 'relative_rms_error': 3 / 131}
+    assert goldens.difference(old, new)['largest_bf16_steps'] == 2 * 0x3c00
+
+
 def test_native_fixtures_and_short_cancellation(tmp_path):
     hw = goldens.hardware()
     # The reset panel from test_quantized_sections. The old variant misses by one word.
@@ -139,7 +207,8 @@ def test_each_site_replays_on_its_authorized_unit(tmp_path):
     alone = {(site, unit): hw.Replay(torch.export.export(getattr(model, site), (x,)).module(),
                                      unit=unit, compile=False).run(x)
              for site in 'ab' for unit in goldens.UNITS}
-    mixed = (alone['a', 'mxu0'].float() + alone['b', 'mxu1'].float()).bfloat16()
+    mixed = hw.vadd_trunc(*(alone[site].view(torch.uint16).int() for site in (('a', 'mxu0'), ('b', 'mxu1'))))
+    mixed = mixed.short().view(torch.bfloat16)
     assert len({value.view(torch.int16).numpy().tobytes() for value in (*words.values(), mixed)}) == 3
     sites = {name: {'weight': {'codes': f'{name}.weight_codes'}} for name in 'ab'}
 

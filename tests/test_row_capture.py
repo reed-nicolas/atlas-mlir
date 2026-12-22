@@ -261,6 +261,72 @@ def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
         rewrite(program, q)
 
 
+def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):
+    from m2m.quantize.authored import AuthoredRule
+    from atlas_mlir.torchao import activate
+    from atlas_mlir_native import export_capture, vector_capture
+
+    activate()
+    import exporter.atlas_fx_ops  # noqa: F401
+
+    class Scales(torch.nn.Module):
+        def forward(self, x, y, z):
+            return -(x * y) * x, y[0, 0] * x, x * 1.702, x + 3, z * y
+
+    generator = torch.Generator().manual_seed(7)
+    z, y = (torch.randn(n, 35, 33, generator=generator) for n in (2, 1))
+    inputs = z.bfloat16(), y.bfloat16(), z
+    inputs[0][0, 0, 0] = -0.
+    source = torch.export.export(Scales(), inputs)
+    rules = [AuthoredRule(target, body, export_capture._check_lanes, "atlas.lanes") for target, body in (
+        (torch.ops.aten.mul.Tensor, export_capture._product), (torch.ops.aten.neg.default, export_capture._product),
+        (torch.ops.aten.add.Tensor, export_capture._sum))]
+    model, reports = rewrite(source, export_capture._ExportQuantizer(None, None, extra_rules=rules))
+    assert [r["site"] for r in reports] == ["mul", "neg", "mul_1", "mul_2", "mul_3", "add"]
+    path = tmp_path / "products.pt2"
+    torch.export.save(torch.export.export(model, inputs), path)
+    deployed = torch.export.load(path)
+    # A constant is rounded to BF16 first, and the sum truncates.
+    expected = list(Scales()(*inputs))
+    expected[2] = inputs[0] * torch.tensor(1.702).bfloat16()
+    expected[3] = vector_capture.bias_bf16(inputs[0], torch.tensor(3.).bfloat16())
+    for actual, expected in zip(deployed.module()(*inputs), expected, strict=True):
+        assert export_capture._bytes(actual) == export_capture._bytes(expected)
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    reasons = {h["site"]: h["reason"] for h in export_capture._host_operations(source, reports) if "reason" in h}
+    assert list(reasons) == ["mul_4"] and "requires nonempty CPU BF16" in reasons["mul_4"]
+    origins = export_capture.lineage(source, deployed, reports, {}, design)
+    export_capture.convert_checked(deployed, inputs, {r["site"]: origins[r["site"]] for r in reports}, design,
+                                   vector_capture.decompositions())
+    with pytest.raises(ValueError, match="changed operand edge"):
+        export_capture.lineage(source, deployed, reports[:-1], {}, design)
+    tile = next(n for n in deployed.graph.nodes if n.target == torch.ops.atlas_contract.mul_bf16.default
+                and n.args[1] is None)
+    assert tile.args[2] == 0xbf80
+    tile.update_arg(2, 0x3f80)
+    with pytest.raises(ValueError, match="changed lane constant"):
+        export_capture.lineage(source, deployed, reports, {}, design)
+
+
+def test_constant_words_match_torch():
+    from atlas_mlir_native.vector_capture import bf16_word
+
+    generator = torch.Generator().manual_seed(5)
+    bits = torch.randint(-2 ** 31, 2 ** 31, (4096,), generator=generator).int()
+    ties = bits & ~0xffff | 0x8000
+    values = torch.cat([bits, ties, ties + 1, ties - 1]).view(torch.float32)
+    values = values[~values.isnan()]
+    assert [bf16_word(v) for v in values.tolist()] == values.bfloat16().view(torch.uint16).tolist()
+
+
+def test_fx_multiplies_a_literal_in_fp32():
+    words = torch.arange(0x7f80).short().view(torch.bfloat16)
+    product = torch.ops.aten.mul.Tensor(words, 1.702)
+    assert torch.equal(product, (words.float() * 1.702).bfloat16())
+    # Atlas takes the literal in BF16, so these products are a recorded departure.
+    assert not torch.equal(product, words * torch.tensor(1.702, dtype=torch.bfloat16))
+
+
 def test_only_selected_equal_shape_adds_can_truncate(tmp_path):
     class Add(torch.nn.Module):
         def forward(self, x, y):

@@ -39,7 +39,8 @@ def panelize(program, origins):
         if value.target == aten.cat.default:
             children = [results(v) for v in value.args[0]]
             return [panel for row in children for panel in row] if all(children) else []
-        if value.target == torch.ops.atlas_contract.bias_bf16.default or (
+        contract = torch.ops.atlas_contract
+        if value.target in (contract.bias_bf16.default, contract.mul_bf16.default) or (
                 value.target == aten.mul.Tensor and value.args[0].target == tile):
             return [value]
         return []
@@ -72,6 +73,16 @@ def panelize(program, origins):
                 distribute(source, panels, before=True)
         elif op.target == relu and (panels := results(op.args[0])) not in ([], [op.args[0]]):
             distribute(op, panels)
+    layouts = {}
+    for node in list(graph.nodes):
+        # Lowering shares equal layout calls, for example when two lanes split one operand.
+        if node.target in (aten.reshape.default, aten.expand.default, aten.pad.default, aten.slice.Tensor):
+            shared = layouts.setdefault((node.target, str(node.args), str(node.kwargs)), node)
+            if shared is not node and len(owners[node.name]) > 1:
+                node.replace_all_uses_with(shared)
+                program.graph_signature.replace_all_uses(node.name, shared.name)
+                owners[node.name].remove(node.name)
+                graph.erase_node(node)
     for node in list(graph.nodes):
         # Lowering cancels a reshape that the next one undoes, so no host region can return it.
         inner = node.args[0] if node.target == aten.reshape.default else node

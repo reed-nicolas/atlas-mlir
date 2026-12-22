@@ -290,7 +290,7 @@ class _HostSigmoid(torch.nn.Module):
 
     def forward(self, x):
         y = self.linear(x)
-        return y * torch.sigmoid(1.702 * y)
+        return y * torch.sigmoid(y - 1.702)
 
 
 class _CatSigmoid(torch.nn.Module):
@@ -303,7 +303,7 @@ class _CatSigmoid(torch.nn.Module):
 
 
 @pytest.mark.parametrize("module,shapes,host", [
-    (_HostSigmoid, [(1, 5, 32)], ["mul", "mul_1"]),
+    (_HostSigmoid, [(1, 5, 32)], ["sub"]),
     (_CatSigmoid, [(5, 24), (5, 16)], ["cat"]),
 ])
 def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, shapes, host):
@@ -323,21 +323,21 @@ def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, sha
     assert len(rows) == 2 and torch.all(matrix[5:] == 0.5) and torch.all(matrix[:, 40:] == 0.5)
 
 
-class _AddLinear(torch.nn.Module):
+class _SubLinear(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.linear = torch.nn.Linear(40, 50)
 
     def forward(self, x, y):
-        return self.linear(x + y)
+        return self.linear(x - y)
 
 
 def test_pack_of_a_host_value_takes_padded_panels(tmp_path):
-    source = _export(tmp_path / "source", module=_AddLinear, shapes=[(1, 5, 40), (1, 5, 40)])
+    source = _export(tmp_path / "source", module=_SubLinear, shapes=[(1, 5, 40), (1, 5, 40)])
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
-    assert [op["site"] for op in record["host_operations"]] == ["add"]
+    assert [op["site"] for op in record["host_operations"]] == ["sub"]
     program = torch.export.load(out / "deployed.pt2")
     packs = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.pack_fp8.default]
     assert [tuple(n.args[0].meta["val"].shape) for n in packs] == [(32, 32)] * 2
@@ -351,7 +351,7 @@ class _HostNorm(torch.nn.Module):
 
     def forward(self, x):
         y = self.linear(x)
-        return y * self.norm(y)
+        return y - self.norm(y)
 
 
 def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
@@ -359,7 +359,7 @@ def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
-    assert [op["site"] for op in record["host_operations"]] == ["mul"]
+    assert [op["site"] for op in record["host_operations"]] == ["sub"]
 
 
 def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
@@ -388,6 +388,50 @@ def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
     other = {k: v for k, v in design.software["row_programs"].items() if k != "silu"}
     with pytest.raises(Refusal, match="design mismatch"):
         check([layer, rms], replace(design, software={**design.software, "row_programs": other}))
+
+
+class _SelfLanes(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x):
+        y = x + x
+        return self.linear(y * y)
+
+
+def test_a_tensor_combined_with_itself_is_placed(tmp_path):
+    from collections import Counter
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    source = _export(tmp_path / "source", module=_SelfLanes, shapes=[(1, 5, 40)])
+    bundle = capture(ROOT, design, source.root, tmp_path / "placed", panels=True)
+    assert not json.loads((tmp_path / "placed/source.json").read_text())["host_operations"]
+    lowered = tmp_path / "lowered"
+    assert hooks.lower(ROOT, bundle, [design], lowered, check_level="final", elements=frozenset({"bf16", "f8E4M3FN"}))["ok"]
+    placed = PlacedProgram((lowered / "forward/interface.mlir").read_text(), design)
+    # Two column panels each, for the sum, the product, and the linear's restore and bias.
+    assert Counter(d.mapping for d in placed.dispatches) == {"bias": 4, "scale": 4, "pack_fp8": 2, "mxu1_matmul": 4}
+
+
+
+class _LaneRelu(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, z):
+        return torch.relu(torch.relu(self.linear(x) * z) + z)
+
+
+def test_a_relu_stays_on_the_panels_of_the_lane_before_it(tmp_path):
+    source = _export(tmp_path / "source", module=_LaneRelu, shapes=[(1, 5, 40), (1, 5, 50)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    program = torch.export.load(out / "deployed.pt2")
+    relus = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.relu_bf16.default]
+    contract = torch.ops.atlas_contract
+    assert [n.args[0].target for n in relus] == [contract.mul_bf16.default] * 2 + [contract.bias_bf16.default] * 2
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):

@@ -35,6 +35,9 @@ from .export_loader import _fixtures, _json, _member, _tensors, load_export
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
 _WINDOWS = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
+_LANES = {torch.ops.aten.mul.Tensor: torch.ops.atlas_contract.mul_bf16.default,
+          torch.ops.aten.neg.default: torch.ops.atlas_contract.mul_bf16.default,
+          torch.ops.aten.add.Tensor: torch.ops.atlas_contract.bias_bf16.default}
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -161,6 +164,31 @@ def _crop(parts, shape):
     if result.shape[1] != width:
         result = torch.ops.aten.slice.Tensor(result, 1, 0, width)
     return result if len(leading) == 1 else result.reshape(*leading, width)
+
+
+def _check_lanes(node):
+    result = node.meta["val"]
+    if (node.kwargs or result.ndim < 2 or not result.numel() or result.device.type != "cpu"
+            or any(arg.meta["val"].dtype != BF16 if isinstance(arg, torch.fx.Node) else type(arg) not in (int, float)
+                   for arg in node.args)):
+        return "requires nonempty CPU BF16 tensors or constants and a result of rank two or more"
+
+
+def _lanes(operation, x, y):
+    """Run a lane operation on the padded panels of logical host values."""
+    if not isinstance(y, torch.Tensor):
+        return _crop([operation(tile, None, vector_capture.bf16_word(y)) for tile in _split(x)], x.shape)
+    shape = torch.broadcast_shapes(x.shape, y.shape)
+    lhs, rhs = (_split(v if v.shape == shape else v.expand(shape)) for v in (x, y))
+    return _crop([operation(*tiles) for tiles in zip(lhs, rhs, strict=True)], shape)
+
+
+def _product(x, y=-1):  # A negation multiplies by -1, which keeps signed zeros.
+    return _lanes(vector_capture.mul_bf16, x, y)
+
+
+def _sum(x, y):
+    return _lanes(vector_capture.bias_bf16, x, y)
 
 
 class _HostPanels(torch.nn.Module):
@@ -362,6 +390,10 @@ class _ExportQuantizer(RowQuantizer):
         for node in model.graph.nodes:
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
+                if node.target in _LANES:
+                    # The site stays on the host as exported, and the receipt gives the reason.
+                    del node.meta["m2m_authored_annotation"]
+                    continue
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
             if report and (node.target in ACTIVATIONS or report["rule"] in _REDUCTIONS):
                 # Pointwise activations take any panels, and row reductions spell their rows over panels.
@@ -389,9 +421,10 @@ def _host_panels(model, tiled, digest):
     kept, split, spelled = {}, set(), set()
     for node in model.graph.nodes:
         if node.target is _relu:
-            # After reload, panelize moves a clamp onto the panels of its private readout or its only PACK.
+            # After reload, panelize moves a clamp onto the panels of its private producer or its only PACK.
             x, user = node.args[0], next(iter(node.users))
-            if not (len(x.users) == 1 and _rule(x) in ("atlas.qconv2d", "atlas.qlinear")
+            if not (len(x.users) == 1 and _rule(x) in (
+                    "atlas.qconv2d", "atlas.qlinear", "atlas.add_bf16", "atlas.mul_bf16")
                     or len(node.users) == 1 and _rule(user) == "atlas.pack_fp8"):
                 node.target = _panel_relu
                 split.add(node.meta["m2m_authored_annotation"]["site"])
@@ -529,6 +562,9 @@ def quantizer(design, source, bundle, bindings, selected=None):
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
         AuthoredRule(torch.ops.atlas.qlinear.default, None, check, "atlas.qlinear", bind=bind),
         AuthoredRule(torch.ops.aten.relu.default, _relu, _check_bf16, "atlas.relu_bf16"),
+        AuthoredRule(torch.ops.aten.mul.Tensor, _product, _check_lanes, "atlas.mul_bf16"),
+        AuthoredRule(torch.ops.aten.neg.default, _product, _check_lanes, "atlas.mul_bf16"),
+        AuthoredRule(torch.ops.aten.add.Tensor, _sum, _check_lanes, "atlas.add_bf16"),
     ])
 
 
@@ -560,12 +596,13 @@ class _Reference(torch.fx.Interpreter):
 
 def _host_operations(source, reports):
     """Name each exported operation that no authored rule annotated. Capture keeps it on the host unchanged."""
-    authored = {r["overload"] for r in reports}
     chains = _rms_chains(source.graph)
     absorbed = {*chains, *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
-    return [{"site": n.name, "target": str(n.target)} for n in source.graph.nodes
-            if n.op == "call_function" and n.target is not operator.getitem and str(n.target) not in authored
-            and n not in absorbed]
+    sites, overloads = ({r[key] for r in reports} for key in ("site", "overload"))
+    overloads -= {str(target) for target in _LANES}  # only these run on both sides
+    return [{"site": n.name, "target": str(n.target)} | ({"reason": _check_lanes(n)} if n.target in _LANES else {})
+            for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem
+            and n not in absorbed and n.name not in sites and str(n.target) not in overloads]
 
 
 class _ChainSite:
@@ -818,6 +855,18 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append((site.args[0], node))
         elif site.target in (torch.ops.atlas.qlinear.default, torch.ops.atlas.qconv2d.default):
             pending.append(contraction(node, bindings[site.name]))
+        elif site.target in _LANES and site.name not in hosts:
+            shape = tuple(site.meta["val"].shape)
+            tiles = [claim(tile, _LANES[site.target]) for tile in uncrop(node, shape)]
+            operands = [arg for arg in site.args if isinstance(arg, torch.fx.Node)]
+            constant = () if len(operands) == 2 else (None, vector_capture.bf16_word((*site.args, -1)[1]))
+            _require(all(tuple(tile[len(operands):]) == constant for tile in tiles), "changed lane constant")
+            for operand, column in zip(operands, zip(*tiles)):
+                value = unsplit(column, shape)
+                if tuple(operand.meta["val"].shape) != shape:
+                    value, size = claim(value, torch.ops.aten.expand.default)
+                    _require(size == list(shape), "changed lane broadcast")
+                pending.append((operand, value))
         elif site.name in spelled:
             shape = tuple(site.args[0].meta["val"].shape)
             if not isinstance(node, tuple):
@@ -1067,7 +1116,9 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     evidence = {}
     if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
         reference, evidence = _mxu1_outputs(bundle, case)
-        _require(expected == [t.read_bytes() for t in reference], "inconsistent MXU1 fixture replay")
+        record = json.loads((output / "goldens/seal.json").read_text())["cases"][case.index]
+        _require(record["outputs_with_exported_rounding"] == {t.name: t.sha256() for t in reference},
+                 "inconsistent MXU1 fixture replay")
     from . import row_capture
 
     rules = {**row_capture.decompositions(design), **vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
