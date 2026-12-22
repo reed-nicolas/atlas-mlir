@@ -331,6 +331,26 @@ def test_a_tensor_combined_with_itself_is_placed(tmp_path):
     assert Counter(d.mapping for d in placed.dispatches) == {"bias": 4, "scale": 4, "pack_fp8": 2, "mxu1_matmul": 4}
 
 
+
+class _LaneRelu(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, z):
+        return torch.relu(torch.relu(self.linear(x) * z) + z)
+
+
+def test_a_relu_stays_on_the_panels_of_the_lane_before_it(tmp_path):
+    source = _export(tmp_path / "source", module=_LaneRelu, shapes=[(1, 5, 40), (1, 5, 50)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    program = torch.export.load(out / "deployed.pt2")
+    relus = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.relu_bf16.default]
+    contract = torch.ops.atlas_contract
+    assert [n.args[0].target for n in relus] == [contract.mul_bf16.default] * 2 + [contract.bias_bf16.default] * 2
+
+
 def test_site_permissions_reach_placed_tiles(tmp_path):
     both = ["mxu0", "mxu1"]
     mixed = {"0": "mxu0", "2": "mxu1"}

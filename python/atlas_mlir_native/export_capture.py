@@ -411,9 +411,10 @@ def _host_panels(model, tiled, digest):
     kept, split, spelled = {}, set(), set()
     for node in model.graph.nodes:
         if node.target is _relu:
-            # After reload, panelize moves a clamp onto the panels of its private readout or its only PACK.
+            # After reload, panelize moves a clamp onto the panels of its private producer or its only PACK.
             x, user = node.args[0], next(iter(node.users))
-            if not (len(x.users) == 1 and _rule(x) in ("atlas.qconv2d", "atlas.qlinear")
+            if not (len(x.users) == 1 and _rule(x) in (
+                    "atlas.qconv2d", "atlas.qlinear", "atlas.add_bf16", "atlas.mul_bf16")
                     or len(node.users) == 1 and _rule(user) == "atlas.pack_fp8"):
                 node.target = _panel_relu
                 split.add(node.meta["m2m_authored_annotation"]["site"])

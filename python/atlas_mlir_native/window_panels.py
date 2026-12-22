@@ -39,7 +39,8 @@ def panelize(program, origins):
         if value.target == aten.cat.default:
             children = [results(v) for v in value.args[0]]
             return [panel for row in children for panel in row] if all(children) else []
-        if value.target == torch.ops.atlas_contract.bias_bf16.default or (
+        contract = torch.ops.atlas_contract
+        if value.target in (contract.bias_bf16.default, contract.mul_bf16.default) or (
                 value.target == aten.mul.Tensor and value.args[0].target == tile):
             return [value]
         return []
