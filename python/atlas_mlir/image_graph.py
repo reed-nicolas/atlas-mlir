@@ -70,6 +70,7 @@ def image_capacity(design, onchip=False):
         capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span, "imem_bytes": 0}
     return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
             "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
+            "output_slots": abi["output_window_bytes"] // capacity["slot_bytes"],
             "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
             "held_bytes": abi["register_bytes"] * abi["fp8_register_count"],
             "separate_port_types": programming["separate_port_types"]}
@@ -108,13 +109,17 @@ def _holds(rows, capacity):
     return max(accumulate(held[n] for n in range(len(rows))), default=0) <= capacity["held_bytes"]
 
 
+def _row_above(rows, inputs, capacity):
+    """Whether a BF16 row lies past the input window. Tiles load through DMA staging, and the PACK scratch splits it."""
+    window = capacity["pack_input_slots" if any(row.mapping == "pack_fp8" for row in rows) else "row_input_slots"]
+    return any(len(v.type.get_shape()) == 1 for v in inputs[window:])
+
+
 def _placeable(program, rows, capacity):
     """Whether the ports of an image fit its frame, and its BF16 rows the input window of the compiler."""
     inputs, outputs = program.image_ports(rows)
     frame = _slots((v.type for v in (*inputs, *outputs)), capacity) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
-    # Tiles load through DMA staging. Only a BF16 row stays in the input window, which the PACK scratch splits.
-    window = capacity["pack_input_slots" if any(row.mapping == "pack_fp8" for row in rows) else "row_input_slots"]
-    return frame <= capacity["frame_bytes"] and not any(len(v.type.get_shape()) == 1 for v in inputs[window:])
+    return frame <= capacity["frame_bytes"] and not _row_above(rows, inputs, capacity)
 
 
 def _fits(program, rows, capacity):
@@ -215,11 +220,11 @@ def _rectangle(chains):
 def _held(program, rows, chains, capacity):
     """Whether the native loop holds a rectangle as the image of these rows.
 
-    Its tiles and biases come from outside the image, or from a pack in it that alone reads its input. Its results
+    Its tiles and biases come from outside the image, or from a pack in it that alone reads such a tile. Its results
     are the only values that leave. The smaller operand fits the VMEM slots with a partial and a bias for each held
     line, the bias rows fit the indexed input window, and every port fits the frame at its own size.
     """
-    inside = {row.call: row.mapping == "pack_fp8" and row.call.operands[0].has_one_use() for row in rows}
+    inside = {row.call: row.mapping == "pack_fp8" for row in rows}
     held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])
     inputs, outputs = program.image_ports(rows)
     biases = sum(len(v.type.get_shape()) == 1 for v in inputs)
@@ -227,7 +232,9 @@ def _held(program, rows, chains, capacity):
     # An FP8 tile takes 1 KiB. A BF16 tile and a bias row take a slot each, and each range may start a new slot.
     tiles = sum(v.type.element_type.bitwidth == 8 for v in inputs)
     slots = len(inputs) - tiles + tiles // 2 + 2 + len(outputs)
-    return (all(inside.get(v.owner, True) for c in chains for v in c["row"])
+    return (all(value.has_one_use() and value.owner not in inside
+                for value in (call.operands[0] for call, pack in inside.items() if pack))
+            and all(inside.get(v.owner, True) for c in chains for v in c["row"])
             and len({v.owner in inside for c in chains for v in c["row"]}) == 1
             and not any(v.owner in inside for c in chains for v in (*c["column"], *c["biases"]))
             and len(outputs) == len(chains)
@@ -236,16 +243,28 @@ def _held(program, rows, chains, capacity):
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["frame_bytes"])
 
 
-def _looped(program, rows, capacity):
-    """The chains of an image that is one rectangle which the native loop holds, or None.
+def _loops(program, rows, capacity):
+    """The chains of an image that the compiler lowers as a loop if its layout holds them, or None.
 
-    One held line shares no tile with another line, so the compiler takes straight code for it where that fits.
+    An image inside the indexed windows is straight code. Past them a rectangle is a loop. One held line shares no tile
+    with another line, so it is a loop only where straight code cannot place the ports.
     """
-    chains = _chains(rows)
-    if chains and chains[-1]["end"] == len(rows) and _rectangle(chains) and _held(program, rows, chains, capacity):
-        if min(len({c[side] for c in chains}) for side in ("row", "column")) > 1 or not _fits(program, rows, capacity):
-            return chains
+    # The compiler takes a pack wherever it stands.
+    chains = _chains(sorted(rows, key=lambda row: row.mapping != "pack_fp8"))
+    if not chains or chains[-1]["end"] != len(rows) or not _rectangle(chains):
+        return None
+    inputs, outputs = program.image_ports(rows)
+    beyond = len(inputs) > capacity["row_input_slots"] or len(outputs) > capacity["output_slots"]
+    several = min(len({c[side] for c in chains}) for side in ("row", "column")) > 1
+    if _row_above(rows, inputs, capacity) or beyond and (several or not _placeable(program, rows, capacity)):
+        return chains
     return None
+
+
+def _looped(program, rows, capacity):
+    """The chains of an image that is a loop with a layout that the planner counts on, or None."""
+    chains = _loops(program, rows, capacity)
+    return chains if chains and _held(program, rows, chains, capacity) else None
 
 
 def _launches(program, images, capacity):
@@ -297,12 +316,12 @@ def _loop_cuts(program, rows, chains, capacity):
     return cuts
 
 
-def _cuts(program, rows, capacity):
+def _cuts(program, rows, capacity, fits=_fits):
     """Prefer complete chains and equal slices for binary reuse."""
     sinks, cuts, count = _sinks(rows), [0], 1
     while (first := cuts[-1]) < len(rows):
         for ends in [end for end in sinks if end > first], range(first + 1, len(rows) + 1):
-            size = _largest(lambda n: _fits(program, rows[first:ends[n - 1]], capacity), count, len(ends))
+            size = _largest(lambda n: fits(program, rows[first:ends[n - 1]], capacity), count, len(ends))
             if size:
                 break
         else:
@@ -315,7 +334,7 @@ def _cuts(program, rows, capacity):
     width, tail = divmod(len(rows), len(cuts) - 1)
     if not tail and len(cuts) > 2:
         equal = range(0, len(rows) + 1, width)
-        if all(b in sinks and _fits(program, rows[a:b], capacity) for a, b in zip(equal, equal[1:])):
+        if all(b in sinks and fits(program, rows[a:b], capacity) for a, b in zip(equal, equal[1:])):
             return equal
     return cuts
 
@@ -326,7 +345,7 @@ def _separate(row, capacity):
     return any(str(t.element_type) in capacity["separate_port_types"] for t in (*signature.inputs, *signature.outputs))
 
 
-def _split(program, images, capacity):
+def _split(program, images, capacity, fits=_fits):
     """Walk K outermost over blocks of chains where that moves fewer bytes and needs no more images.
 
     Neighbouring chains read the same operand tiles step by step, and an image that holds one whole chain makes the next
@@ -376,13 +395,11 @@ def _split(program, images, capacity):
         def image(first, size):
             return sorted(chain.from_iterable(units[first:first + size]))
 
-        def fits(first, size):
-            return _fits(program, [rows[i] for i in image(first, size)], capacity)
-
         # Neighbouring images hold about as many steps, so the search starts from the size of the last one.
         plan, moved, first, size = [], 0, 0, len(units) // len(images)
         while first < len(units):
-            size = _largest(lambda n: fits(first, n), size, len(units) - first)
+            size = _largest(lambda n: fits(program, [rows[i] for i in image(first, n)], capacity),
+                            size, len(units) - first)
             if not size or len(plan) == len(images):
                 return best
             plan.append(image(first, size))
@@ -452,20 +469,22 @@ def _ordered(text, program, plan, design):
 
 
 def _recut(program, selection, refused, capacity):
-    """Cut each refused image in two at the chain end nearest its middle. A loop becomes the straight-line images that
-    it was planned against, so the images can list their dispatches in another order, as those of plan_images do."""
+    """Cut each refused image in two at the chain end nearest its middle. A loop becomes images that the compiler lowers
+    as straight code. They can list their dispatches in another order, as those of plan_images do."""
+    def straight(*image):
+        return _fits(*image) and not _loops(*image)
+
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
             groups.append(indices)
             continue
         rows = [program.dispatches[i] for i in indices]
-        if _looped(program, rows, capacity):
-            cuts = _cuts(program, rows, capacity)
-            images = [*map(tuple, _split(program, [indices[a:b] for a, b in zip(cuts, cuts[1:])], capacity))]
-            if images != [indices]:
-                groups += images
-                continue
+        if _loops(program, rows, capacity):
+            cuts = _cuts(program, rows, capacity, straight)
+            images = [indices[a:b] for a, b in zip(cuts, cuts[1:])]
+            groups += map(tuple, _split(program, images, capacity, straight))
+            continue
         middle = min(_sinks(rows)[:-1] or range(1, len(rows)), key=lambda end: abs(2 * end - len(rows)))
         for first, half in (0, rows[:middle]), (middle, rows[middle:]):
             # A cut can add ports, so each half is planned again.
@@ -486,8 +505,8 @@ def order_by_dependency(module):
 
     Calls that wait for the same step become neighbours, so they can share images. An operation that is first read in
     a later step waits for its reader when that holds no more bytes, which compares the values that only it still reads
-    with its results and with what the later step loads too. So a product stays in one step, and no two steps load its
-    weights. What the host makes from arguments and constants alone costs it nothing to put off.
+    with its results and with what the later step loads too. So the calls of a product tend to share a step, which loads
+    its weights once. What the host makes from arguments and constants alone costs it nothing to put off.
 
     Every value stays the same, because a placed call or a pure operation depends only on the SSA values it reads, and
     each still runs after what it reads. A program with any other operation in its entry block keeps its order.
