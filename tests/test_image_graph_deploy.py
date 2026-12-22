@@ -24,6 +24,7 @@ from merlin.verification.numerical import load_program
 from merlin.verification.reference import storage_dtype
 from safetensors.torch import load_file
 from xdsl.dialects import arith
+from xdsl.dialects.builtin import StringAttr, SymbolRefAttr
 from xdsl.dialects.func import CallOp, FuncOp
 
 from test_hardware_goldens import goldens
@@ -769,44 +770,62 @@ def test_balance_independent_chains_with_a_shared_weight():
     assert list(plan_images(program, _framed(capacity, 7))) == [(0, 1), (2, 3)]
 
 
-def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeypatch):
-    from atlas_mlir.image_graph import image_capacity, plan_images
+def _rectangle_in_a_run(design, small=False):
+    """Two rows meet three columns, the rows inside the columns. A product on a partial of its own stands before and
+    behind them in the same run. A small product may stand in front, which shares its row with the next call."""
     from merlin.compiler.interface.tiles import PINS, tile_program
     from merlin.compiler.placement import outlined
 
-    design = load_design(SPEC)
     module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
     entry = ir.entry_function(module)
     block = entry.body.block
     first, ret = block.ops
-    row, = outlined.dispatches(module)
-    pins = {key: row.attributes[key] for key in PINS}
+    matmul, = outlined.dispatches(module)
+    pins = {key: matmul.attributes[key] for key in PINS}
     tile, partial = block.args[0].type, first.results[0].type
 
     def port(kind):
         return block.insert_arg(kind, len(block.args))
 
     def call(operands, before=ret):
-        op = outlined.insert_tile(module, design, row.mapping, operands, partial, pins)
+        op = outlined.insert_tile(module, design, matmul.mapping, operands, partial, pins)
         block.insert_op_before(op, before)
         return op.results[0]
 
-    # Two rows meet three columns, the rows inside the columns. A product on a partial of its own stands
-    # before and behind them in the same run.
     rows, columns = [block.args[0], port(tile)], [block.args[1], port(tile), port(tile)]
-    outputs = [call([port(tile), port(tile), port(partial)], before=first), first.results[0]]
+    row = port(tile)
+    outputs = [call([row, port(tile)], before=first)] if small else []
+    outputs += [call([row, port(tile), port(partial)], before=first), first.results[0]]
     outputs += [call([rows[r], columns[c]]) for c in range(3) for r in range(2) if r or c]
     outputs.append(call([port(tile), port(tile), port(partial)]))
     ret.operands = outputs
     entry.update_function_type()
-    program = PlacedProgram(ir.print_generic(module), design)
+    return ir.print_generic(module)
+
+
+def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeypatch):
+    from atlas_mlir.image_graph import image_capacity, plan_images
+
+    design = load_design(SPEC)
+    text = _rectangle_in_a_run(design)
+    program = PlacedProgram(text, design)
     # The frame holds two columns and not three, so one loop takes two columns and the next one the third.
     capacity = dict(image_capacity(design), frame_bytes=18000, loop_frame_bytes=18000)
-    text = ir.print_generic(module)
     assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
-    # With no line to hold, the images are cut by size and across the rectangle.
+    # With no line to hold there is no loop, so the run is cut by size alone, into equal images.
     monkeypatch.setattr("atlas_mlir.image_graph.HELD_LINES", 0)
-    assert list(plan_images(PlacedProgram(text, design), capacity)) == [(0,), (1, 2, 3), (4, 5, 6), (7,)]
+    assert list(plan_images(PlacedProgram(text, design), capacity)) == [(0, 1), (2, 3), (4, 5), (6, 7)]
+
+
+def test_the_calls_between_two_loops_are_planned_together():
+    from atlas_mlir.image_graph import image_capacity, plan_images
+
+    design = load_design(SPEC)
+    program = PlacedProgram(_rectangle_in_a_run(design, small=True), design)
+    # One loop takes the whole rectangle, and straight-line images hold less. The small product and the call behind it
+    # read one row, so an image of both loads it once.
+    capacity = dict(image_capacity(design), frame_bytes=18000)
+    assert list(plan_images(program, capacity)) == [(0, 1), (2, 3, 4, 5, 6, 7), (8,)]
 
 
 def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False, between=False):
@@ -853,6 +872,36 @@ def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False, bet
     module.body.block.erase_op(row.function)
     entry.update_function_type()
     return ir.print_generic(module)
+
+
+def test_products_that_share_a_launch_as_loops_are_looped(deployed):
+    """Each product alone needs one launch either way, and its loop holds more bytes. Two of them share a launch only as
+    loops."""
+    from atlas_mlir.image_graph import _launches, image_capacity, plan_images
+    from merlin.compiler.placement import outlined
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    module = ir.parse(_grid(design, 2, 16, 8, pack=pack))
+    block, rows = ir.entry_function(module).body.block, outlined.dispatches(module)
+    ret = block.last_op
+    # The run returns what the packs read, so no loop takes the packs into its image.
+    ret.operands = [*ret.operands, *(row.call.operands[0] for row in rows if row.mapping == "pack_fp8")]
+    values = {arg: block.insert_arg(arg.type, len(block.args)) for arg in list(block.args)}
+    for n, row in enumerate(rows):
+        function, call = row.function.clone(), row.call.clone(values)
+        function.sym_name = StringAttr(f"again_{n}")
+        call.callee = SymbolRefAttr(function.sym_name)
+        module.body.block.add_op(function)
+        block.insert_op_before(call, ret)
+    ret.operands = [*ret.operands, *(values[value] for value in ret.operands)]
+    ir.entry_function(module).update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+    # A straight-line image has room for one product, and a launch for the words of one such image.
+    capacity = dict(image_capacity(design), frame_bytes=1 << 18, imem_bytes=4 * 6000)
+    images = list(plan_images(program, capacity))
+    assert images == [tuple(range(16)), tuple(range(16, 272)), tuple(range(272, 288)), tuple(range(288, 544))]
+    assert _launches(program, images, capacity) == 1
 
 
 def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):
