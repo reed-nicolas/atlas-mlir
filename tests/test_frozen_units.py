@@ -1038,6 +1038,20 @@ def test_a_reader_takes_a_tile_that_is_one_whole_panel(tmp_path, rows, whole):
     assert [bool(origins[site]) for site in ("view", "transpose")] == [not whole] * 2
 
 
+def _repeat(y, cos, sin):
+    heads = y.view(1, -1, 2, 64).transpose(1, 2)
+    return torch.sigmoid(heads.unsqueeze(2).expand(1, 2, 2, 64, 64).reshape(1, 4, 64, 64))
+
+
+def test_a_reader_takes_each_panel_of_a_repeated_head(tmp_path):
+    """Two heads of 64 rows are each read twice, as the keys and values that several query heads share."""
+    origins, calls = _capture_heads(tmp_path, _repeat, 64)
+    operands = [call.args[0] for call in calls("sigmoid")]
+    assert len(operands) == 16 and len(set(operands)) == 8
+    assert all(not str(node.target).startswith("aten.") for node in operands)
+    assert [origins[site] for site in ("view", "transpose", "unsqueeze", "expand", "reshape")] == [[]] * 5
+
+
 def _widen(y, cos, sin):
     return torch.sigmoid(y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16))
 
