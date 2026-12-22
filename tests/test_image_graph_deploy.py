@@ -311,6 +311,25 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
             verify_placed_kit(kit, status)
 
 
+@pytest.mark.parametrize("spare", [0, 1])
+def test_a_launch_needs_fewer_cycles_than_the_host_polls(cumsum, tmp_path, monkeypatch, spare):
+    from atlas_mlir.deploy import deploy, Refusal
+    from atlas_mlir.exactness import penguin_model
+    from atlas_mlir_native.authored_application import MAX_POLLS
+
+    run_at = penguin_model.run_at
+
+    def slow(*args, **kwargs):
+        run, memory = run_at(*args, **kwargs)
+        return replace(run, cycles=MAX_POLLS - spare), memory
+
+    monkeypatch.setattr(penguin_model, "run_at", slow)
+    # One cycle below the bound passes this check, and then differs from the cycles of the application.
+    reason = "launch took other cycles than in the application" if spare else "launch differs from its images run alone"
+    with pytest.raises(Refusal, match=reason):
+        deploy(cumsum.root, out=tmp_path / "deployment")
+
+
 def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
     from atlas_mlir.deploy import deploy
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
