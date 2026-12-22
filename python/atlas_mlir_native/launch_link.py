@@ -62,20 +62,30 @@ class _Places:
     """The place of each tensor in one launch. A piece is one port, or all ports of one range at their offsets."""
 
     def __init__(self, end=0):
-        self.end, self.pieces, self.owner = end, {}, {}
+        self.end, self.pieces, self.places = end, {}, {}
 
-    def add(self, call, image):
-        """Return the addresses of the image's ports, or None if a tensor already has its place in another piece."""
+    def add(self, call, image, bare=()):
+        """Return the addresses of the image's ports, or None if a tensor already has its place in another piece.
+
+        A port that is no part of a range can use a place inside an earlier one. A piece in BARE has no ADDI, so it
+        needs a multiple of a slot.
+        """
         values, addresses = [*call.arguments, *call.results], {}
         ports = [port for role in ("inputs", "outputs") for port in image.abi[role]]
         for start, size, members in _pieces(image.abi):
             piece = tuple((values[i], ports[i]["address"] - start) for i in members)
-            if any(self.owner.setdefault(value, piece) != piece for value, _ in piece):
+            if len(piece) == 1 and piece[0][0] in self.places:
+                place = self.places[piece[0][0]] - piece[0][1]
+                if start in bare and place % SLOT_BYTES:
+                    return None
+            elif piece in self.pieces:
+                place = self.pieces[piece]
+            elif any(value in self.places for value, _ in piece):
                 return None
-            if piece not in self.pieces:
-                self.pieces[piece] = self.end
+            else:
+                place = self.pieces[piece] = self.end
                 self.end += -(-size // SLOT_BYTES) * SLOT_BYTES
-            place = self.pieces[piece]
+                self.places.update((value, place + offset) for value, offset in piece)
             addresses.update((i, place + offset) for i, (_, offset) in zip(members, piece, strict=True))
         return [addresses[i] for i in range(len(ports))]
 
@@ -106,11 +116,13 @@ def launch_groups(calls, images, capacity, design):
             continue
         image = images[symbol(call)][0]
         rows = _forms(call, image)
-        if image.code not in moves:
-            moves[image.code] = _can_move(symbol(call), image, design)
-        alone = len(set(rows)) != len(dict(rows)) or not moves[image.code]
+        key = image.code, tuple((start, size) for start, size, _ in _pieces(image.abi))
+        if key not in moves:
+            moves[key] = _can_move(symbol(call), image, design)
+        bare = moves[key]
+        alone = len(set(rows)) != len(dict(rows)) or bare is None
         if (not alone and len(image.code) <= room and all(forms.get(value, form) == form for value, form in rows)
-                and places.add(call, image)):
+                and places.add(call, image, bare)):
             groups[-1].append(call)
         else:
             groups.append([call])
@@ -122,7 +134,8 @@ def launch_groups(calls, images, capacity, design):
 
 
 def _can_move(name, image, design):
-    pieces, constants = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}
+    """Return the ports and ranges that a LUI without an ADDI reaches, or None if the image cannot move."""
+    pieces, constants, bare = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set()
     try:
         for constant, address in _walk(image.code, image.abi, design):
             (word, *low), value = constant
@@ -131,10 +144,12 @@ def _can_move(name, image, design):
                 raise ValueError(f"word {word}: a constant reaches {address:#x}, outside one port or range")
             if not low and (value - start) % SLOT_BYTES:
                 raise ValueError(f"word {word}: one LUI does not state every place of its port or range")
+            if not low:
+                bare.add(start)
     except ValueError as error:
         print(f"image {name} runs alone, {error}", flush=True)
-        return False
-    return True
+        return None
+    return bare
 
 
 def _walk(code, abi, design):
