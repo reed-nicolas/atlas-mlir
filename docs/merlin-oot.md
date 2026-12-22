@@ -36,8 +36,7 @@ python -m pip check
 ```
 
 That extra pins the deployment revisions of Merlin and model2MLIR with xDSL 0.72.0. Keep the Torch 2.11 exporter
-and the Python 3.14 numerical checker in their own environments. The standalone capture API uses
-`atlas-mlir[capture]` in a separate environment with xDSL 0.68.0. The manifest's build command uses CMake and
+and the Python 3.14 numerical checker in their own environments. The manifest's build command uses CMake and
 the native OOT tools.
 
 ## Build the native tools
