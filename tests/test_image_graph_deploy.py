@@ -1,7 +1,7 @@
 """Deploy two MLP images around a host cumsum and grade the linked program on Penguin."""
 
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from itertools import accumulate
 import json
@@ -243,6 +243,20 @@ def test_cumsum_graph_is_exact_and_fails_wrong_results(deployed, case):
     corrupt = grade("corrupt", arguments[live], *fixture[:2], wrong)
     assert corrupt[0]["passed"] and not corrupt[1]["passed"]
     assert corrupt[1]["actual_memory_sha256"] == exact[1]["expected_memory_sha256"]
+
+
+def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, tmp_path, monkeypatch):
+    from atlas_mlir.deploy import Refusal, deploy
+
+    check = PlacedStages._check_placed
+
+    def unwritten(self, context, gate):
+        self.launches[0] = replace(self.launches[0], inputs=self.launches[0].inputs[1:])
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", unwritten)
+    with pytest.raises(Refusal, match="reads a place that neither the host nor an earlier image wrote"):
+        deploy(cumsum.root, out=tmp_path / "deployment")
 
 
 def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
