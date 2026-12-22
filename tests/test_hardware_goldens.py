@@ -52,6 +52,88 @@ def test_units_are_named_without_the_export_wrapper():
         goldens.select_units(hw, module, policy)
 
 
+def test_only_a_bias_or_a_residual_add_is_marked_approved():
+    hw = goldens.hardware()
+    rng = torch.Generator().manual_seed(3)
+
+    class Adds(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('weight', torch.randint(0x30, 0x48, (32, 32), dtype=torch.uint8, generator=rng))
+            self.register_buffer('exponent', torch.zeros(32, 1, dtype=torch.int32))
+            self.register_buffer('bias', torch.randn(32, generator=rng).bfloat16())
+
+        def forward(self, codes, x, y, shift):
+            def layer(bias=None, codes=codes):
+                return torch.ops.atlas.qlinear.default(
+                    codes, self.exponent[0], self.weight, self.exponent, bias, 'bfloat16', 'atlas_e4m3')
+
+            return (layer() + self.bias, x + layer(codes=codes.where(x > 0, codes | 1)), layer() + x,
+                    x + y, x * y + y * x, layer() * (shift + 1) + shift, layer() * x + self.bias, layer() + shift,
+                    layer(self.bias) + self.bias, layer() + layer(), layer() + x * y,
+                    torch.add(layer(), x, alpha=2), layer().float() + x.float())
+
+    args = (torch.randint(0x30, 0x48, (2, 32, 32), dtype=torch.uint8, generator=rng),
+            *(torch.randn(n, 32, 32, generator=rng).bfloat16() for n in (2, 2, 1)))
+    graph = torch.export.export(Adds(), args).module()
+    adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
+    assert len(adds) == 14
+    assert goldens.named_adds(graph.graph) == {adds[0]: 'bias', adds[1]: 'residual_add'}
+    engine = goldens.replay(hw, graph)
+    engine.run(*args)
+    # The 2026-12-12 decision covers only these two. A sum with a separate input is no residual.
+    sums = {name: row for name, row in engine.rows.items() if row['program'] == 'add'}
+    assert {name for name, row in engine.rows.items() if row['approved_departure']} == set(adds[:2])
+    assert len(sums) == 12 and all(row['departure'] == (goldens.NAMED if name in adds[:2] else goldens.RULED)
+                                   for name, row in sums.items())
+    assert {row['departure'] for name, row in engine.rows.items() if name not in sums} == {goldens.EQUAL}
+
+
+def test_bf16_sums_and_constants_use_penguin_arithmetic():
+    hw = goldens.hardware()
+    rng = torch.Generator().manual_seed(3)
+
+    class Adds(torch.nn.Module):
+        def forward(self, x, y, shift):
+            return (x + y, shift[0] + x, x * y + x, x + 1, x * 1.702, torch.add(x, y, alpha=2), x.float() + y.float(),
+                    shift[0, 0] + shift[0, 1], -x, x * shift)
+
+    args = tuple(torch.randn(n, 32, 32, generator=rng).bfloat16() for n in (2, 2, 1))
+    graph = torch.export.export(Adds(), args).module()
+    adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
+    engine = goldens.replay(hw, graph)
+    actual, exported = engine.run(*args), Adds()(*args)
+    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 5 + [True] * 5
+    equal = {name: engine.rows.pop(name) for name in ("mul", "neg", "mul_2")}
+    assert list(engine.rows) == [*adds[:4], "mul_1"]
+    for row, a, b in zip(engine.rows.values(), actual, exported):
+        assert not row["approved_departure"] and row["largest_bf16_steps"] == 1
+        assert row["words_changed"] == int((a != b).sum()) and row["words"] == 2048
+    assert all(row["departure"] == goldens.EQUAL and row["program"] == "mul" and not row["words_changed"]
+               for row in equal.values())
+    for a, b in zip(goldens.replay(hw, graph, depart=False).run(*args), exported, strict=True):
+        assert torch.equal(a, b)
+
+
+def test_a_product_gives_the_atlas_nan():
+    from atlas_mlir_native.vector_capture import mul_bf16
+
+    x = torch.tensor([[0x7f80, 0xffff, 0x7f81, 0x8000]], dtype=torch.uint16).view(torch.bfloat16)
+    y = torch.tensor([[0., 1., 1., 1.]], dtype=torch.bfloat16)
+    golden = goldens._row(torch.ops.aten.mul.Tensor, (x, y), {})
+    for value in (golden, mul_bf16(x, y)):
+        assert value.view(torch.uint16).tolist() == [[0x7fc0, 0x7fc0, 0x7fc0, 0x8000]]
+
+
+def test_difference_counts_words_and_steps():
+    old = torch.tensor([1., 0., -0., float('nan'), 0.0078125], dtype=torch.bfloat16)
+    new = torch.tensor([1.0234375, -0., -0., 1., -0.0078125], dtype=torch.bfloat16)
+    report = goldens.difference(old[:4], new[:4])
+    assert report == {'words': 4, 'words_changed': 3, 'largest_bf16_steps': 3, 'mean_bf16_steps': 1.,
+                      'finiteness_changed': 1, 'relative_rms_error': 3 / 131}
+    assert goldens.difference(old, new)['largest_bf16_steps'] == 2 * 0x3c00
+
+
 def test_native_fixtures_and_short_cancellation(tmp_path):
     hw = goldens.hardware()
     # The reset panel from test_quantized_sections. The old variant misses by one word.
@@ -155,7 +237,8 @@ def test_each_site_replays_on_its_authorized_unit(tmp_path):
     alone = {(site, unit): hw.Replay(torch.export.export(getattr(model, site), (x,)).module(),
                                      unit=unit, compile=False).run(x)
              for site in 'ab' for unit in goldens.UNITS}
-    mixed = (alone['a', 'mxu0'].float() + alone['b', 'mxu1'].float()).bfloat16()
+    mixed = hw.vadd_trunc(*(alone[site].view(torch.uint16).int() for site in (('a', 'mxu0'), ('b', 'mxu1'))))
+    mixed = mixed.short().view(torch.bfloat16)
     assert len({value.view(torch.int16).numpy().tobytes() for value in (*words.values(), mixed)}) == 3
     sites = {name: {'weight': {'codes': f'{name}.weight_codes'}} for name in 'ab'}
 

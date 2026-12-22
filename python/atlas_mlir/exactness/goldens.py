@@ -27,6 +27,9 @@ UNITS = ('mxu0', 'mxu1')
 ENTRY = {True: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
          False: 'FP32 activation input rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
                 'and its difference is measured'}
+NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
+RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
+EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
 
 def digest(path):
@@ -110,6 +113,50 @@ def select_units(hw, graph, policy, selected=None):
     return units
 
 
+def named_adds(graph):
+    """Name the adds the 2026-12-12 decision covers.
+
+    One adds a linear's bias. The other is a residual, which adds a contraction to a value that the
+    contraction was computed from, so that value skips the operations between.
+    """
+    aten, atlas = torch.ops.aten, torch.ops.atlas
+    sites = {}
+    for node in graph.nodes:
+        if node.target != aten.add.Tensor or node.kwargs or any(
+                not isinstance(arg, torch.fx.Node) or arg.meta['val'].dtype != torch.bfloat16 for arg in node.args):
+            continue
+        for layer, other in (node.args, node.args[::-1]):
+            if layer.target not in (atlas.qlinear.default, atlas.qconv2d.default):
+                continue
+            shape, operand = layer.meta['val'].shape, other.meta['val'].shape
+            above, pending = set(), [layer]
+            while pending:
+                pending += (new := set(pending.pop().all_input_nodes) - above)
+                above |= new
+            if other.op == 'get_attr':
+                if layer.target == atlas.qlinear.default and layer.args[4] is None and operand == shape[-1:]:
+                    sites[node.name] = 'bias'
+            elif operand == shape and other in above:
+                sites[node.name] = 'residual_add'
+    return sites
+
+
+def _lane(node):
+    """Return a BF16 sum's or product's Penguin operation and whether it can depart from FX, or None.
+
+    VADD_BF16 truncates each sum, and a constant is rounded to BF16 first. A negation multiplies by -1.
+    """
+    aten = torch.ops.aten
+    if (node.target not in (aten.add.Tensor, aten.mul.Tensor, aten.neg.default) or node.kwargs
+            or node.meta['val'].ndim < 2):
+        return None
+    tensors = [arg for arg in node.args if isinstance(arg, torch.fx.Node)]
+    if any(arg.meta['val'].dtype != torch.bfloat16 for arg in tensors):
+        return None
+    add = node.target == aten.add.Tensor
+    return 'add' if add else 'mul', add or len(tensors) < len(node.args)
+
+
 def difference(value, exported):
     """Measure BF16 words against FX. Steps and the relative RMS error cover words finite on both sides.
 
@@ -150,6 +197,11 @@ def _row(target, args, kwargs):
     _, rtl = _penguin()
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
+    if target in (aten.add.Tensor, aten.mul.Tensor, aten.neg.default):
+        x, y = (v if isinstance(v, torch.Tensor) else torch.tensor(v, dtype=torch.float32).bfloat16()
+                for v in (*args, -1)[:2])
+        words = binary("add" if target == aten.add.Tensor else "mul", *(v.view(torch.uint16).numpy() for v in (x, y)))
+        return torch.from_numpy(words).view(torch.bfloat16)
     value = args[0]
     if value.dtype != torch.bfloat16 or value.ndim < 2:
         raise ValueError("row replay requires BF16 rows")
@@ -240,8 +292,10 @@ def _rms_chains(graph):
     return chains
 
 
-def replay(hw, graph, units=None):
+def replay(hw, graph, units=None, *, depart=True):
     """Replay the captured graph with the authorized matrix and vector arithmetic."""
+    named = named_adds(graph.graph)
+
     class Hardware(hw.Replay):
         clamps = 0
 
@@ -258,11 +312,16 @@ def replay(hw, graph, units=None):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             aten = torch.ops.aten
-            if n.op == "call_function" and n.target in (
+            lane = _lane(n) if depart else None
+            if lane or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
                 row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN, "approved_departure": True,
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
+                if lane:
+                    program, departs = lane
+                    row.update(program=program, approved_departure=n.name in named,
+                               departure=NAMED if n.name in named else RULED if departs else EQUAL)
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 args, kwargs = self.fetch_args_kwargs_from_env(n)
@@ -318,7 +377,8 @@ def produce(fx, out, selected=None):
             raise ValueError(f'{name} differs from fx_manifest.json')
     hw = hardware()
     graph = torch.export.load(fx / 'model.pt2').module()
-    units = select_units(hw, graph, json.loads((fx / 'policy.json').read_text()), selected)
+    policy = json.loads((fx / 'policy.json').read_text())
+    units = select_units(hw, graph, policy, selected)
     fixtures = load_file(fx / 'fixtures.safetensors')
     cases = json.loads((fx / 'parity.json').read_text())['cases']
     keys = [k for case in cases for k in case['inputs'] + case['outputs']]
@@ -344,17 +404,29 @@ def produce(fx, out, selected=None):
             if value.shape != saved.shape or value.dtype != saved.dtype:
                 raise ValueError(f'{name} changed shape or dtype')
             goldens[name] = value.contiguous()
+        # The export's own MXU1 fixtures round these adds.
+        rounded = values
+        if any(row['program'] in ('add', 'mul') for row in engine.rows.values()):
+            rounded = tree_leaves(replay(hw, graph, units, depart=False).run(*args))
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
                         'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
                         'outputs': {k: tensor_digest(goldens[k]) for k in outputs},
                         'outputs_against_export': {k: difference(goldens[k], fixtures[k]) for k in outputs
-                                                   if goldens[k].dtype in (torch.bfloat16, torch.float32)}})
+                                                   if goldens[k].dtype in (torch.bfloat16, torch.float32)},
+                        'outputs_with_exported_rounding': {
+                            k: tensor_digest(v) for k, v in zip(outputs, rounded, strict=True)}})
     out.mkdir(parents=True, exist_ok=False)
     target = out / 'goldens.safetensors'
     save_file(goldens, target)
     seal = {'units': dict(units.values()), 'ipt_variant': VARIANT, 'hardware_sources': SOURCES,
             'torch': torch.__version__, 'producer_sha256': digest(Path(__file__)), 'source_sha256': sources,
+            'bf16_adds': {'rounding': 'trunc',
+                          'export_policy': {k: v for k, v in policy.get('runtime', {}).get('chip_options', {}).items()
+                                            if k.startswith('chip_vadd')},
+                          'decision': 'The export policy asks for nearest rounding on residual adds. Truncation was '
+                                      'decided 2026-12-12 for bias and residual adds. Every other sum and every '
+                                      'rounded constant names its own basis in bf16_vpu_rows.'},
             'baseline_exact': True, 'goldens_sha256': digest(target), 'cases': records}
     (out / 'seal.json').write_text(json.dumps(seal, indent=2, sort_keys=True) + '\n')
     return seal

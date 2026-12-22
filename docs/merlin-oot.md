@@ -7,6 +7,8 @@ reduction step. Both MXU0 and the model47 MXU1 contract accept an optional BF16 
 for an ordered K32 continuation, which the image stores and reloads. For placed BF16 tiles, VFP8PACK encodes the input.
 Each scale call restores its own BF16 literal with VLI_ALL and VMUL_BF16.
 VADD_BF16 then adds a tile or a 32-element row with truncation.
+BF16 products and negations also run on VMUL_BF16, and BF16 sums on VADD_BF16. Every NaN result is 0x7fc0.
+A constant operand is rounded to BF16 and loaded with VLI_ALL.
 A row occupies the first 64 bytes of an input slot. Atlas loads it once per use
 and copies its raw words into both register halves in VMEM before VLOAD.
 The buffer verifier checks each word against its original DMA offset.
