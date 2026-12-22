@@ -15,7 +15,8 @@ def test_installed_smoke_compiles_before_capture():
         if '--atlas-compile' in command:
             raise toolchain.ToolFailure('compilation failed')
         return ''
-    with patch.object(toolchain, 'bin_dir', return_value=Path('/site-packages/bin')), \
+    with patch.object(toolchain, 'PACKAGE', Path('/site-packages/atlas_mlir')), \
+         patch.object(toolchain, 'bin_dir', return_value=Path('/site-packages/bin')), \
          patch.object(toolchain, 'data_root', return_value=Path('/site-packages/share')), \
          patch.object(toolchain, 'run', side_effect=run), \
          patch.dict('os.environ', {}, clear=True), \

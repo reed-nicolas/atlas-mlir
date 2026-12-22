@@ -20,7 +20,7 @@ def f32(raw):
     return Tensor(np.asarray(raw, np.uint32), "f32")
 
 
-# Compiler declarations, as atlas-mlir row_softmax.py names them.
+# Score domains of the row softmax.
 ABSOLUTE32 = "bf16-signed-zero-or-normal-exp8-to132-abs-at-most32-v1"
 ROWSPAN80 = "bf16-row-relative-span80-pad32-v1"
 ROWSPAN96 = "bf16-row-relative-span96-pad32-v1"

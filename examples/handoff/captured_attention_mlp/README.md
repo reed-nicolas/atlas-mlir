@@ -14,8 +14,6 @@ f32. Atlas ReLU also turns `-0.0` into `+0.0`.
 | [`build_fixture.sh`](build_fixture.sh) | Linalg → virtual SSA → machine MLIR → `program.bin`. |
 | [`layout.json`](layout.json), [`two-output-layout.json`](two-output-layout.json) | Capsule DRAM layouts for one or two outputs. |
 | [`host.c`](host.c) | Directed host test: fixed inputs, three launches, checks every output cell. |
-| [`host_graph_mailbox.c`](host_graph_mailbox.c), [`build_graph_mailbox.sh`](build_graph_mailbox.sh) | Mailbox host ELF that takes runtime inputs. |
-| [`toolchain.md`](toolchain.md) | Pinned LLVM source and host build setup. |
 | [`start.S`](start.S), [`link.ld`](link.ld) | Bare-metal startup (machine mode) and linker script at `0x80000000`. |
 
 Run from the repository root, with a fresh output directory each time:
@@ -23,7 +21,7 @@ Run from the repository root, with a fresh output directory each time:
 ```sh
 export PYTHON_BIN=python3              # with the compiler Python dependencies
 ATLAS_BIN=build/bin             # atlas-opt, atlas-emit
-LLVM_BIN=/path/to/llvm23-install/bin  # clang, llvm-nm; see toolchain.md
+LLVM_BIN=/path/to/llvm23-install/bin  # clang, llvm-nm
 RUN=out/captured-attention-mlp
 ```
 
@@ -88,60 +86,6 @@ The ELF launches the program three times (FP8 inputs 0.5, 1.0, then 0.5/1.0
 alternating by column; expected outputs 0.0625, 0.125, then 0.125/0.0625), checks
 every cell and a guard, and leaves `atlas_handoff_status` (0 = pass). For two
 outputs, use `two-output-layout.json` and the `--two-output` build.
-
-## Mailbox host ELF
-
-`build_c_package.sh` stops at `source_f32_softmax_unqualified` when it compiles the
-two-output graph with the example's diagnostic policy, so the mailbox build, which
-needs that compiled graph, does not complete yet.
-
-The commands below use the checked-in Linalg capture. To capture a new
-PyTorch export, see [capture setup](../../../docs/host-launch.md#install-model2mlir-for-capture).
-
-This ELF takes six runtime f32 tiles per request through a mailbox. It needs a
-Merlin-native compilation of the two-output source (see
-[native Merlin binding](../../../docs/native-merlin-binding.md)), for example
-with `--diagnostic-graph-policy test/examples/attention_mlp_graph_rounded_pack.json`,
-in `$COMPILED`. `MERLIN_ROOT` is the Merlin checkout.
-
-```sh
-# usage: build_graph_mailbox.sh MERLIN_ROOT PYTHON LLVM_BIN SOURCE_LINALG COMPILED_NATIVE FRESH_OUT
-#          [--platform HOST_MAP SOC_MEMMAP CACHE_SYNC_C LINKER_SCRIPT MAX_POLLS]
-examples/handoff/captured_attention_mlp/build_graph_mailbox.sh \
-  "$MERLIN_ROOT" "$PYTHON_BIN" "$LLVM_BIN" \
-  test/examples/captured_attention_mlp32_two_outputs_linalg.mlir \
-  "$COMPILED" "$RUN/graph-mailbox"
-```
-
-Without `--platform`, the build uses the source-derived map, assumes coherent
-memory, and polls up to 10,000,000 times (`handoff-status.json` says
-`diagnostic_unbound`). With `--platform`, it checks the map, SoC memmap, and
-final ELF; see [building a board ELF](../../../docs/host-launch.md#building-a-board-elf).
-The build writes `host/shuttle-graph-host.elf` and `host/handoff-status.json`
-(ELF hash, mailbox address and offsets, output count). The mailbox protocol and
-status codes are in [host launch](../../../docs/host-launch.md#graph-mailbox).
-
-## Check a returned mailbox dump
-
-After a run, save the whole mailbox for each request. Make the expected output
-for the same inputs with `test/rtl/make_graph_target_fixture.py --compiled
-"$COMPILED" --case CASE --out DIR` (cases are in
-`test/examples/attention_mlp_graph_rtl_suite.json`), then:
-
-```sh
-$PYTHON_BIN tools/check_graph_mailbox_dump.py \
-  --handoff-status "$RUN/graph-mailbox/host/handoff-status.json" \
-  --execution-plan "$COMPILED/execution_plan.json" \
-  --elf "$RUN/graph-mailbox/host/shuttle-graph-host.elf" \
-  --program "$COMPILED/program.bin" \
-  --dump mailbox.bin --inputs inputs.bin --expected DIR/expected.bin \
-  --request-id 1 --out "$RUN/mailbox-check.json"
-```
-
-`--inputs` is the six f32 tiles the runner wrote, concatenated (24,576 bytes).
-The checker compares request/response IDs, status, inputs, both guards, and
-every output byte. It exits 0 with `reported_match_unqualified` on a match and
-2 otherwise.
 
 ## Baremetal IDE
 
