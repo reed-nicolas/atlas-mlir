@@ -36,7 +36,7 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
                 or encoding.get("word_count") != len(image.code) // 4):
             raise ValueError("Atlas image exceeds its instruction memory contract")
         mappings = _mappings(image.record)
-    _check_operands(mappings, image.abi, arguments)
+    _check_operands(mappings, image.abi, arguments, design)
     preloads, poisoned, guards = _frame(image.abi, arguments, [bytes(b ^ 255 for b in data) for data in goldens])
     _, outputs, _ = _frame(image.abi, arguments, goldens)
     base = min(address for address, _ in [*preloads, *poisoned, *guards])

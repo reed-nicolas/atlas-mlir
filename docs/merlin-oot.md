@@ -2,15 +2,15 @@
 
 Merlin passes a `merlin.placed` entry with outlined dispatches. The Atlas compiler consumes its input, output
 and intermediate SSA values. Each image selects one pinned K32 contract.
-MXU0 consumes raw finite FP8 tiles and rounds the partial to BF16 after each
-reduction step. The model47 MXU1 contract accepts an optional BF16 partial
+MXU0 consumes raw finite FP8 tiles in the spec's declared operand domain and rounds the
+partial to BF16 after each reduction step. The model47 MXU1 contract accepts an optional BF16 partial
 for an ordered K32 continuation. The host owns input encoding, signed exponent
 restoration, bias and other surrounding work.
 
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `1f0e21cce`, model2MLIR `1a5a7b6`, xDSL 0.75.0,
+The OOT extra pins Merlin `0d091097`, model2MLIR `1a5a7b6`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
@@ -129,7 +129,11 @@ python tools/compile.py interface.mlir --context context.json --out compiled
 `tile.mlir`, `virtual.mlir`, `optimized.mlir` and `machine.mlir`
 show the successive stages. `atlas-emit --raw-le32` writes `program.bin` as a sequence of
 little-endian 32-bit device words. `abi.json` gives the address, size,
-order and layout of each argument and result. FP8 arguments are row-major
+order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
+declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
+refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack
+whose codes can leave the domain. The checkers refuse an MXU0 image whose ABI has no
+`mxu0_operands`, so recompile MXU0 images built before it was added. FP8 arguments are row-major
 A[M,K] and W[N,K]. BF16 tensors place each 16-column half in its own
 1024-byte register image. `compile.json` records the pass order, input and
 image digests, and the number of words. Before publication the driver decodes
