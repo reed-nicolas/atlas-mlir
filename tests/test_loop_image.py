@@ -132,6 +132,18 @@ def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options,
     assert Counter((event["op"], event["addr"], event["bytes"]) for event in timing["dma"]) == expected
 
 
+@pytest.mark.parametrize("shape, options, loops", [
+    ((1, 40, 5), {}, False),               # 245 ports, more than the indexed slots, and all of them in one frame
+    ((1, 40, 5), {"pack": 121}, False),
+    ((2, 40, 5), {}, True),                # two held lines use each streamed tile twice
+    ((1, 60, 8), {}, True),                # 548 ports, more than the 511 slots of a frame with its guard
+    ((1, 50, 2), {"bias": True}, True),    # the 50 bias rows end past the 128 indexed slots
+])
+def test_one_held_line_is_a_loop_only_where_straight_code_does_not_fit(tmp_path, shape, options, loops):
+    virtual, abi = lower(tmp_path, rectangle(*shape, **options))
+    assert ("loop" in abi) == loops and image(tmp_path, virtual)
+
+
 @pytest.mark.parametrize("held, bias", [*((held, True) for held in range(1, 9)), (8, "tile")])
 def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias):
     # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots. The planner (`_held` in
