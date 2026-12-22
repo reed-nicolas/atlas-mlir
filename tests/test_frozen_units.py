@@ -870,10 +870,10 @@ def _reshaped(y, z):
 
 
 @pytest.mark.parametrize("use, joined", [
-    (_alone, {"mul": True, "add": True, "relu": True}), (_read_twice, {"mul": True, "add": False}),
-    (_packed, {"mul": True, "relu": False}), (_reshaped, {"mul": False})])
+    (_alone, {"mul": True, "add": True, "relu": True}), (_read_twice, {"mul": True, "add": True}),
+    (_packed, {"mul": True, "relu": True}), (_reshaped, {"mul": True})])
 def test_a_lane_reads_the_panels_before_it(tmp_path, use, joined):
-    """A second reader, a PACK that needs zero padding, and a site that is layout alone keep the host join."""
+    """Also beside a second reader, before a PACK that needs zero padding, and after a site that is layout alone."""
     source = _export(tmp_path / "source", module=partial(_Joined, use), shapes=[(1, 5, 40), (1, 5, 50)])
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
@@ -916,6 +916,97 @@ def test_a_wrong_panel_in_a_joined_chain_names_its_site(tmp_path, monkeypatch, s
     monkeypatch.setattr(window_panels, "panelize", faulty)
     with pytest.raises(ValueError, match=rf"source sites \[{named}"):
         capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "placed", panels=True)
+
+
+class _Heads(torch.nn.Module):
+    def __init__(self, use):
+        super().__init__()
+        self.linear, self.use = torch.nn.Linear(40, 128), use
+
+    def forward(self, x, cos, sin):
+        return self.use(self.linear(x), cos, sin)
+
+
+def _rotary(y, cos, sin):
+    heads = y.view(1, -1, 2, 64).transpose(1, 2)
+    return heads * cos + torch.cat([-heads[..., 32:], heads[..., :32]], -1) * sin
+
+
+def _capture_heads(tmp_path, use, rows=5):
+    shapes = [(1, rows, 40), (1, 1, rows, 64), (1, 1, rows, 64)]
+    source = _export(tmp_path / "source", module=partial(_Heads, use), shapes=shapes)
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    nodes = {n.name: n for n in torch.export.load(out / "deployed.pt2").graph.nodes}
+    origins = json.loads((out / "source.json").read_text())["lineage"]
+    return origins, lambda site: [nodes[name] for name in origins[site] if not str(nodes[name].target).startswith("aten.")]
+
+
+@pytest.mark.parametrize("rows, tall", [(5, 1), (64, 2)])
+def test_a_lane_runs_on_the_panels_that_hold_its_operand(tmp_path, rows, tall):
+    """The linear cuts two heads into panels of 32 columns, and their readers would cut each head on its own."""
+    origins, lanes = _capture_heads(tmp_path, _rotary, rows)
+    count = {site: len(lanes(site)) // tall for site in ("neg", "mul", "mul_1", "add")}
+    assert count == {"neg": 2, "mul": 4, "mul_1": 4, "add": 4}
+    for site in ("neg", "mul", "mul_1", "add"):
+        assert all(not str(call.args[0].target).startswith("aten.") for call in lanes(site)), site
+    # A sum takes the panel that holds the same lanes, and each half of a table is cut once for both heads.
+    assert all(not str(call.args[1].target).startswith("aten.") for call in lanes("add"))
+    assert len({call.args[1] for call in lanes("mul")}) == 2 * tall
+    # The layout between the sites is folded. Its values are still compared on the panels.
+    assert [origins[site] for site in ("view", "transpose", "slice_1", "slice_2", "cat")] == [[]] * 5
+
+
+@pytest.mark.parametrize("use, layout", [
+    (lambda y, cos, sin: -torch.cat([y.view(1, 1, 10, 64), cos], 2), "cat"),  # lanes that no panel holds
+    (lambda y, cos, sin: -torch.cat([y, y], 1), "cat"),  # each lane twice
+    (lambda y, cos, sin: -y.transpose(1, 2), "transpose")])  # elements that move within their lanes
+def test_a_lane_keeps_its_grid_unless_panels_hold_each_lane_once(tmp_path, use, layout):
+    origins, lanes = _capture_heads(tmp_path, use)
+    assert origins[layout] and all(str(call.args[0].target).startswith("aten.") for call in lanes("neg"))
+
+
+@pytest.mark.parametrize("use", [
+    lambda y, cos, sin: torch.nn.functional.pad(y.view(1, 2, 5, 64)[..., :60], (0, 4)) * cos,
+    lambda y, cos, sin: torch.nn.functional.pad(y.view(1, 2, 5, 64)[..., 4:], (4, 0)) + sin])
+def test_a_lane_reads_the_lanes_that_a_model_pads(tmp_path, use):
+    """They are values, unlike the padding of a tile."""
+    _capture_heads(tmp_path, use)  # EXACT or raises
+
+
+def _swap(program, origins, joined, site, slot):
+    first, second = [n for n in program.graph.nodes if n.name in origins[site] and n.target in _lane_targets()][:2]
+    assert first.args[slot] is not second.args[slot]
+    second.args = (*second.args[:slot], first.args[slot], *second.args[slot + 1:])
+
+
+def _turn(program, origins, joined, site, slot):
+    names, number = joined[site]
+    joined[site] = names, number.flip(-1)
+
+
+def _lane_targets():
+    from atlas_mlir_native import window_panels
+
+    return window_panels._LANES
+
+
+@pytest.mark.parametrize("fault, site, slot", [(_swap, "mul", 1), (_swap, "neg", 0), (_turn, "transpose", None)])
+def test_a_wrong_tile_on_another_grid_names_its_site(tmp_path, monkeypatch, fault, site, slot):
+    """A table tile of the other head, the panel of the other head, and a folded layout read backwards."""
+    from atlas_mlir_native import window_panels
+
+    panelize = window_panels.panelize
+
+    def faulty(program, origins):
+        joined = panelize(program, origins)
+        fault(program, origins, joined, site, slot)
+        program.graph_module.recompile()
+        return joined
+
+    monkeypatch.setattr(window_panels, "panelize", faulty)
+    with pytest.raises(ValueError, match=rf"source sites \['{site}'"):
+        _capture_heads(tmp_path, _rotary)
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):
