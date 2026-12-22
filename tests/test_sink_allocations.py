@@ -4,7 +4,7 @@ from merlin.compiler.frontend import ir
 import pytest
 
 from atlas_mlir import image_graph
-from atlas_mlir.image_graph import host_sites, localize_splats, order_by_dependency, rewrite, sink_allocations
+from atlas_mlir.image_graph import host_sites, localize_scalars, order_by_dependency, rewrite, sink_allocations
 
 TEXT = '''"builtin.module"() ({
   "func.func"() <{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
@@ -76,9 +76,39 @@ def test_each_separated_host_consumer_gets_its_own_fill():
     %1 = "tensor.splat"(%c) {prov.original_sites = ["pad", "pad_1"]} : (f32) -> tensor<2xf32>"""
     text = SHARED.replace("@NEXT", "@device").replace(
         '    %1 = "tensor.empty"() {prov.original_sites = ["mul"]} : () -> tensor<2xf32>', fill)
-    assert _entry(rewrite(text, sink_allocations, localize_splats)) == [
+    assert _entry(rewrite(text, sink_allocations, localize_scalars)) == [
         ("arith.constant", None), ("tensor.splat", None), ("func.call", "host"), ("func.call", "device"),
         ("arith.constant", None), ("tensor.splat", None), ("func.call", "host"), ("func.return", None)]
+
+
+def test_a_scalar_constant_is_made_in_each_host_region_that_reads_it():
+    inner = """"linalg.generic"(%s) <{indexing_maps = [affine_map<(d0) -> (d0)>],
+      iterator_types = [#linalg.iterator_type<parallel>], operandSegmentSizes = array<i32: 0, 1>}> ({
+    ^bb0(%%out: f32):
+      %%v = "tensor.extract"(%s, %%c) : (tensor<2xf32>, index) -> f32
+      "linalg.yield"(%%v) : (f32) -> ()
+    }) : (tensor<2xf32>) -> tensor<2xf32>"""
+    text = f'''"builtin.module"() ({{
+      "func.func"() <{{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}}> ({{
+      ^bb0(%0: tensor<2xf32>):
+        %c = "arith.constant"() <{{value = 0 : index}}> : () -> index
+        %1 = {inner % ("%0", "%0")}
+        %2 = "func.call"(%1) <{{callee = @device}}> : (tensor<2xf32>) -> tensor<2xf32>
+        %3 = {inner % ("%2", "%2")}
+        %4 = {inner % ("%3", "%3")}
+        "func.return"(%4) : (tensor<2xf32>) -> ()
+      }}) : () -> ()
+      "func.func"() <{{sym_name = "device", function_type = (tensor<2xf32>) -> tensor<2xf32>, sym_visibility = "private"}}> ({{
+      }}) {{merlin.placement = {{}}}} : () -> ()
+    }}) : () -> ()'''
+    result = rewrite(text, localize_scalars)
+    *ops, _ = ir.entry_function(ir.parse(result)).body.block.ops
+    assert [ir.op_name(op) for op in ops] == [
+        "arith.constant", "linalg.generic", "func.call", "arith.constant", "linalg.generic", "linalg.generic"]
+    first, before, _, second, *after = ops
+    assert [next(op for op in g.walk() if ir.op_name(op) == "tensor.extract").operands[1].owner
+            for g in (before, *after)] == [first, second, second]
+    assert rewrite(result, localize_scalars) == result
 
 
 def test_a_shared_constant_names_no_site_of_another_region():
@@ -106,9 +136,9 @@ def test_both_rewrites_on_one_parse_equal_two_separate_passes():
         '    %5 = "func.call"(%3, %fill) <{callee = @host}> : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>\n'
         '    %4 = "func.call"(%5, %1)')
     first = rewrite(text, sink_allocations)
-    second = rewrite(first, localize_splats)
-    assert len({text, first, second, rewrite(text, localize_splats)}) == 4  # each pass changes this program
-    assert rewrite(text, sink_allocations, localize_splats) == second
+    second = rewrite(first, localize_scalars)
+    assert len({text, first, second, rewrite(text, localize_scalars)}) == 4  # each pass changes this program
+    assert rewrite(text, sink_allocations, localize_scalars) == second
 
 
 GENERIC = '''"linalg.generic"(%s) <{indexing_maps = [%s], iterator_types = [#linalg.iterator_type<parallel>],
