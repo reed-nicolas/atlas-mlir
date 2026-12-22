@@ -45,6 +45,7 @@ The build also needs CMake, Ninja
 
 ```sh
 python -m pip install -e '.[oot,test]' -r tools/requirements-virtual-evaluator.txt
+python -c 'from atlas_mlir.torchao import setup; setup()'
 export ATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel
 python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"
 cmake -S . -B build -G Ninja \
