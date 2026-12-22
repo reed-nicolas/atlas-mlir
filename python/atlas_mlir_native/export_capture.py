@@ -830,11 +830,13 @@ def quantizer(design, source, bundle, bindings, selected=None):
         bindings[node.name] = dict(site=name, unit=unit, product="pv" if pv else "qk")
         return HeadProduct(_tile_identity(design, unit))
 
+    from atlas_mlir.image_graph import image_capacity
     from . import row_capture
 
     return row_capture.quantizer(design, row_capture.design_rows(), quantizer_type=_ExportQuantizer, extra_rules=[
+        # The tiles that one image reads are the row window of the native compiler.
         pack_rule(scale, design.software["programming"]["scaled_pack_headroom"],
-                  design.software["programming"]["image_capacity"]["input_slots"]),
+                  image_capacity(design)["row_input_slots"]),
         AuthoredRule(torch.ops.atlas.qk_matmul.default, None, _head_check, "atlas.qk_matmul", bind=bind_product),
         AuthoredRule(torch.ops.atlas.pv_matmul.default, None, _head_check, "atlas.pv_matmul", bind=bind_product),
         AuthoredRule(torch.ops.atlas.qconv2d.default, None, check_conv, "atlas.qconv2d", bind=bind),
