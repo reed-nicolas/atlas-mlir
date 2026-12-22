@@ -451,6 +451,8 @@ def _object_paths(build):
 
 
 _CALL_RELOCATION = r"R_RISCV_CALL(?:_PLT)?\b"
+# Merlin evaluates an FP32 exponential in FP64, so a host phase calls exp where it called expf.
+PHASE_CALLS = ("expf", "exp")
 
 
 def phase_library_calls(code, *, admitted):
@@ -547,7 +549,7 @@ def objects(context, *, directory='objects'):
         source = safe_path(application / 'handoff' / member)
         target = generated / member
         target.write_bytes(source.read_bytes())
-        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=('expf',))
+        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=PHASE_CALLS)
         if target in phases:
             raise Refusal('duplicate merlin.c host phase')
         phases.append(target)
