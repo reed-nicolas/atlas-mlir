@@ -464,7 +464,7 @@ class SmolVLMWithExpertModel(torch.nn.Module):
 
     def eager_attention_forward(self, mask, batch, width, *states):
         q, k, v = (state.transpose(1, 2) for state in states)
-        return (torch.softmax(q @ k.mT * width ** -.5, -1) @ v).transpose(1, 2).reshape(batch, -1, width)
+        return (torch.softmax(q @ k.mT * width ** -.5, -1) @ v).transpose(1, 2).reshape(batch, q.shape[2], -1)
 
 
 class _SharedAttention(torch.nn.Module):
@@ -486,6 +486,66 @@ def test_an_attention_site_that_two_layers_call_is_named_by_its_packs(tmp_path):
     reports = json.loads((tmp_path / "capture/source.json").read_text())["reports"]
     assert [r["overload"] for r in reports].count("atlas.qk_matmul.default") == 2
     assert [r["overload"] for r in reports].count("atlas.pv_matmul.default") == 2
+
+
+def _chains(path, module, shapes):
+    """Return the exponent calls of a captured module and their tiles, once its lowered program has no split chain."""
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    source = _export(path / "source", module=module, shapes=shapes)
+    bundle = capture(ROOT, design, source.root, path / "capture", panels=True)
+    hooks.lower(ROOT, bundle, [design], path / "lowered", check_level="final", elements=frozenset({"bf16", "f8E4M3FN"}))
+    program = PlacedProgram((path / "lowered/forward/interface.mlir").read_text(), design)
+    calls = [d.call for d in program.dispatches if d.mapping == "peak_exponent"]
+    seeds = [call.operands[1] for call in calls if len(call.operands) > 1]
+    assert seeds and len(seeds) == len(set(seeds))  # An image runs each chain straight.
+    graph = torch.export.load(path / "capture/deployed.pt2").graph
+    tiles = [n.args[0] for n in graph.nodes if n.target is torch.ops.atlas_contract.peak_exponent.default]
+    return tiles, set(tiles)
+
+
+class _SharedKey(torch.nn.Module):
+    """Two query heads on one key head whose cached rows end inside a tile."""
+
+    def __init__(self):
+        super().__init__()
+        self.attn = SmolVLMWithExpertModel()
+        self.attn.num_attention_heads = 2
+        self.linear = torch.nn.Linear(32, 64, bias=False)
+        self.key, self.value = torch.nn.Linear(32, 32, bias=False), torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, past):
+        q, k, v = (layer(x).view(1, 64, -1, 32) for layer in (self.linear, self.key, self.value))
+        k, v = (torch.cat((rows[:, :, None], live), dim=1) for rows, live in zip(past.unbind(1), (k, v)))
+        return self.attn.eager_attention_forward(None, 1, 32, q, k, v)
+
+
+def test_heads_that_share_a_key_share_all_its_tiles(tmp_path):
+    """Heads that share only the first tile would split one exponent chain, and an image runs each chain straight."""
+    calls, tiles = _chains(tmp_path, _SharedKey, [(1, 64, 32), (1, 2, 17, 32)])
+    # Two heads of two query tiles, and of three tiles of one key and one value.
+    assert len(calls) == 16 and len(tiles) == 10
+
+
+class _SharedRows(torch.nn.Module):
+    """Three key heads. The last two have the same cached rows, a whole tile, and live rows of their own."""
+
+    def __init__(self):
+        super().__init__()
+        self.attn = SmolVLMWithExpertModel()
+        self.attn.num_attention_heads = self.attn.num_key_value_heads = 3
+        self.linear, self.key, self.value = (torch.nn.Linear(32, 96, bias=False) for _ in range(3))
+
+    def forward(self, x, past):
+        q, k, v = (layer(x).view(1, 64, 3, 32) for layer in (self.linear, self.key, self.value))
+        past = past.view(1, 2, 32, 2, 32)
+        k, v = (torch.cat((torch.cat((rows, rows[:, :, 1:]), dim=2), live), dim=1)
+                for rows, live in zip(past.unbind(1), (k, v)))
+        return self.attn.eager_attention_forward(None, 1, 32, q, k, v)
+
+
+def test_heads_that_share_only_some_rows_keep_their_own_tiles(tmp_path):
+    calls, tiles = _chains(tmp_path, _SharedRows, [(1, 64, 32), (1, 2, 32, 64)])
+    assert len(calls) == len(tiles) == 24
 
 
 class _InPlace(torch.nn.Module):
