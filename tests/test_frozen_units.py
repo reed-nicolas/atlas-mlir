@@ -950,8 +950,8 @@ def test_a_wrong_panel_in_a_joined_chain_names_its_site(tmp_path, monkeypatch, s
 
     panelize = window_panels.panelize
 
-    def faulty(program, origins):
-        joined = panelize(program, origins)
+    def faulty(program, *args):
+        origins, joined = args[0], panelize(program, *args)
         assert set(joined) == {"qlinear", "mul", "add", "relu"}
         first, second = (n for n in program.graph.nodes if n.name in origins[site] and n.target in window_panels._LANES)
         second.args = (first.args[0], *second.args[1:])
@@ -1203,6 +1203,156 @@ def test_a_cast_keeps_the_number_of_a_lane_that_a_bf16_panel_holds_and_of_no_oth
         assert not window_panels._moves(cast(panel, other)) and not same(cast(panel, other, bf16), panel)
 
 
+_WORDS = torch.tensor([0x7fc0, 0xff81, 0x7f80, 0xff80, 0x7f7f, 0xff7f, 0x8000, 0x0001], dtype=torch.int32)
+
+
+class _Tail(torch.nn.Module):
+    """A product by one makes a tile, and a site reads its first 24 rows over padding."""
+    def __init__(self, use, design):
+        super().__init__()
+        from atlas_mlir_native import mxu1_capture, row_capture
+
+        self.use, self.pin = use, row_capture.register_rows(design, rows)
+        self.identity = mxu1_capture.register_tile(design)
+
+    def forward(self, x, y, scale):
+        held = torch.nn.functional.pad(torch.ops.atlas_contract.mul_bf16(x, None, 0x3f80)[:24], (0, 0, 0, 8))
+        return self.use(self, held, y, scale)
+
+
+def _product(m, left, right, *partial):
+    codes = [torch.ops.atlas_contract.pack_fp8(x, 127) for x in (left, right)]
+    return torch.ops.merlin_contract.tile(*codes, *m.identity, *partial)
+
+
+_call = torch.ops.atlas_contract
+
+
+@pytest.mark.parametrize("use, alone", [
+    (lambda m, x, y, s: _call.mul_bf16(x, y)[:24], True),
+    (lambda m, x, y, s: _call.sub_bf16(y, x)[:24], True),
+    (lambda m, x, y, s: _call.pack_scaled(x, s)[:24], True),
+    (lambda m, x, y, s: _call.bias_bf16(y, x)[:24], True),
+    (lambda m, x, y, s: _call.unary(x, "gelu_tanh", m.pin)[:24], True),
+    (lambda m, x, y, s: _call.unary(x, "silu", m.pin)[:24], True),
+    (lambda m, x, y, s: _call.unary(x, "sigmoid", m.pin)[:24], True),
+    (lambda m, x, y, s: _call.softmax(x, m.pin)[:24], True),
+    (lambda m, x, y, s: _call.rms_norm(x, 1e-6, m.pin)[:24], True),
+    (lambda m, x, y, s: _call.layer_norm(x, 1e-6, m.pin)[:24], True),
+    (lambda m, x, y, s: _call.bias_bf16(_product(m, x, y) * 2.0 ** 120, y)[:24], True),
+    (lambda m, x, y, s: (_product(m, y, x) * 0.5)[:24], False),
+    (lambda m, x, y, s: _call.peak_exponent(x), False),
+    (lambda m, x, y, s: (_call.pack_scaled(z := _call.unary(x, "silu", m.pin), s)[:24], _call.peak_exponent(z)), False),
+    (lambda m, x, y, s: _call.transpose_fp8(_call.pack_scaled(x, s))[:, :24], False),
+    (lambda m, x, y, s: torch.exp(_call.unary(x, "silu", m.pin).reshape(16, 64))[:12], False),
+    (lambda m, x, y, s: (x * 0.5)[:24], False),
+    (lambda m, x, y, s: _call.unary(torch.cat(((z := _call.unary(x, "sigmoid", m.pin))[16:], z[:16])), "silu", m.pin)[:16], False),
+    (lambda m, x, y, s: _call.unary(torch.cat((x[:24], y[:8])), "silu", m.pin), False),
+    (lambda m, x, y, s: _call.softmax(torch.nn.functional.pad(x[:24, :20], (0, 12, 0, 8)), m.pin)[:24, :20], False),
+    (lambda m, x, y, s: (_product(m, x, y) * 0.5)[24:25], False),
+    (lambda m, x, y, s: _product(m, y, y, x)[:24], False),
+    (lambda m, x, y, s: _call.transpose_fp8(_call.pack_scaled(x, s))[:24], False),
+], ids="mul sub pack add gelu silu sigmoid softmax rms layer product right peak both turn host scale moved "
+       "joined columns returned partial turned".split())
+def test_a_reader_of_each_row_alone_takes_a_tile_with_rows_of_padding(use, alone):
+    """No word in the rows below reaches a real row, or a call that reads the whole tile keeps the padding."""
+    from atlas_mlir_native import window_panels
+    from atlas_mlir_native.export_capture import _Reference
+
+    activate()
+    model = _Tail(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    draw = torch.Generator().manual_seed(3)
+    x, y = (torch.randn(32, 32, generator=draw).bfloat16() for _ in range(2))
+    inputs = x, y, torch.ones(1, 1, dtype=torch.int32)
+    program = torch.export.export(model, inputs)
+    expected = torch.utils._pytree.tree_leaves(program.module()(*inputs))
+    first, *site = [n.name for n in program.graph.nodes if n.op == "call_function"]
+    window_panels.panelize(program, {"first": [first], "site": site})
+    held = next(n for n in program.graph.nodes if n.name == first)
+    assert any(user.target not in window_panels._LAYOUT for user in held.users) == alone
+    x[24:] = _WORDS.to(torch.uint16).view(torch.bfloat16)[:, None]
+    for kept, value in zip(expected, torch.utils._pytree.tree_leaves(_Reference(program.module(), garbage_collect_values=False).run(*inputs)), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+    if any(n.target == _call.pack_fp8.default for n in program.graph.nodes) and alone:
+        x[23, 0] = torch.nan  # The last real row keeps the whole check.
+        with pytest.raises(ValueError, match="pack requires finite"):
+            _Reference(program.module(), garbage_collect_values=False).run(*inputs)
+
+
+def _tail_graph(use, shape=None, tiles=3):
+    """Export use over tiles, with a site for the products by one that make its operands, and panelize it."""
+    from atlas_mlir_native import window_panels
+
+    activate()
+
+    class Made(_Tail):
+        def forward(self, *tiles):
+            return self.use(self, *(_call.mul_bf16(x, None, 0x3f80) for x in tiles))
+
+    model = Made(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    program = torch.export.export(model, tuple(torch.zeros(32, 32, dtype=torch.bfloat16) for _ in range(tiles)))
+    names = [n.name for n in program.graph.nodes if n.op == "call_function"]
+    window_panels.panelize(program, {"first": names[:tiles], "site": names[tiles:]}, *[shape] * bool(shape))
+    return program
+
+
+def _first(x, rows):
+    return torch.nn.functional.pad(x[:rows], (0, 0, 0, 32 - rows))
+
+
+@pytest.mark.parametrize("rows, shape, alone", [(24, (1, 24, 32), True), (24, (28, 32), False), (24, (56, 32), False),
+                                                (24, None, False)])
+def test_a_returned_panel_may_hold_padding_that_its_crop_drops(rows, shape, alone):
+    program = _tail_graph(lambda m, x, *_: (_call.unary(_first(x, rows), "silu", m.pin),), shape, 1)
+    reader, = (n for n in program.graph.nodes if n.target == _call.unary.default)
+    assert (reader.args[0].target == _call.mul_bf16.default) == alone
+
+
+def test_a_product_in_place_reads_codes_of_a_pack():
+    """The codes of another call would need their own proof that a product admits each of them."""
+    def use(m, x, y, s):
+        turned = _call.transpose_fp8(_call.pack_scaled(x, s))
+        return (torch.ops.merlin_contract.tile(_first(turned, 24), _call.pack_fp8(y, 127), *m.identity) * 0.5)[:24]
+
+    product, = (n for n in _tail_graph(use).graph.nodes if n.target == torch.ops.merlin_contract.tile.default)
+    assert product.args[0].target == torch.ops.aten.pad.default
+
+
+def test_a_restore_is_checked_on_the_fewest_rows_that_are_real():
+    """The first product has 16 real rows and the second, which goes on from it, has 24."""
+    from atlas_mlir_native.export_capture import _Reference
+
+    def use(m, x, y, s):
+        partial = _product(m, _first(x, 16), s)
+        return (_product(m, _first(y, 24), s, partial) * 2.0 ** 120)[:16]
+
+    program = _tail_graph(use)
+    x, y, s = torch.zeros(3, 32, 32, dtype=torch.bfloat16)
+    x[16:], s[:] = 448, 448
+    result = _Reference(program.module(), garbage_collect_values=False).run(x, y, s)
+    assert not result.any()
+    packs = [n for n in program.graph.nodes if n.target == _call.pack_fp8.default]
+    assert all(n.args[0].target == _call.mul_bf16.default for n in packs)
+
+
+def test_rows_of_two_tiles_are_followed_once(monkeypatch):
+    """Both tiles of each softmax read both tiles of the one before it."""
+    from atlas_mlir_native import window_panels
+
+    seen, alone = [], window_panels._alone
+    monkeypatch.setattr(window_panels, "_alone", lambda *args: seen.append(args) or alone(*args))
+
+    def use(m, *tiles):
+        tiles = [_first(x, 24) for x in tiles]
+        for _ in range(10):
+            tiles = [_call.row_span(tiles, "softmax", 64, None, i, m.pin) for i in range(2)]
+        return tiles[0][:24], tiles[1][:24]
+
+    program = _tail_graph(use, tiles=2)
+    assert not any(n.target == torch.ops.aten.pad.default for n in program.graph.nodes)
+    assert len(seen) < 200
+
+
 def _swap(program, origins, joined, site, slot):
     first, second = [n for n in program.graph.nodes
                      if n.name in origins[site] and not str(n.target).startswith("aten.")][:2]
@@ -1225,8 +1375,8 @@ def test_a_wrong_tile_on_another_grid_names_its_site(tmp_path, monkeypatch, faul
 
     panelize = window_panels.panelize
 
-    def faulty(program, origins):
-        joined = panelize(program, origins)
+    def faulty(program, *args):
+        origins, joined = args[0], panelize(program, *args)
         fault(program, origins, joined, site, slot)
         program.graph_module.recompile()
         return joined

@@ -673,8 +673,8 @@ def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):
         relu.replace_all_uses_with(relu.args[0])
 
     for fault in (swap, crop, drop):
-        def faulty(program, origins):
-            joined = panelize(program, origins)
+        def faulty(program, *args):
+            joined = panelize(program, *args)
             graph = program.graph
             slices = [n for n in graph.nodes if n.target == torch.ops.aten.slice.Tensor]
             fault(*next(pair for pair in zip(slices, slices[1:]) if pair[0].args[0] is pair[1].args[0]),
