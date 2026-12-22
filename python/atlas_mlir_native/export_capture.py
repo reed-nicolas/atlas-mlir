@@ -3,7 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import wraps
+from functools import reduce, wraps
 import itertools
 import json
 import math
@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
+import typing
 
 import torch
 from safetensors.torch import load_file
@@ -261,7 +262,8 @@ def _check_angle(node, fixed=()):
 # A refused site of these stays on the host as exported, and its receipt gives the reason.
 _HOSTED = {**dict.fromkeys(_LANES, _check_lanes), **dict.fromkeys(_ANGLES, _check_angle),
            torch.ops.aten.transpose.int: _check_transpose,
-           torch.ops.aten.cumsum.default: cumulative}
+           torch.ops.aten.cumsum.default: cumulative,
+           torch.ops.aten.max_pool2d.default: lambda node, fixed=(): _check_pool(node)}
 
 
 def _lanes(operation, x, y):
@@ -414,10 +416,129 @@ class FrozenLinear(torch.nn.Module):
         return _cast(result, getattr(torch, dtype))
 
 
+class _Pool(typing.NamedTuple):
+    """How a maximum over windows reads whole tiles of the convolution before it.
+
+    A tile holds down by across results that lie a period apart. So each step of the window reads the same lanes of
+    another tile, and the convolution computes a position again where two results of one tile would share it.
+    """
+    batch: int
+    size: tuple  # of the convolution's result
+    kernel: tuple
+    stride: tuple
+    result: tuple
+    count: tuple  # the results of one tile, down and across
+    period: tuple
+
+    def reads(self, axis):
+        """The first position of each convolution tile along one axis."""
+        return sorted({self.stride[axis] * i + k for i in range(self.period[axis]) for k in range(self.kernel[axis])})
+
+
+def _pool(node):
+    """Plan a pool that alone reads a convolution, or say why it stays on the host.
+
+    Every word of a convolution is a finite number but -0, an infinity, or the NaN 0x7fc0. On those the VPU maximum is the pool's.
+    """
+    source = node.args[0]
+    if (source.target is not torch.ops.atlas.qconv2d.default and _rule(source) != "atlas.qconv2d"
+            or len(source.users) != 1 or node.kwargs):
+        return "requires a convolution that nothing else reads"
+    kernel, stride, padding, dilation, ceil = (
+        *node.args[1:], *(None, [0], [1], False)[len(node.args) - 2:])
+    if any(v != 0 for v in padding) or any(v != 1 for v in dilation) or ceil:
+        return "requires a pool without padding, dilation, or partial windows"
+    kernel, stride = (tuple(v) * (2 // len(v)) for v in (kernel, stride or kernel))
+    if kernel == (1, 1):
+        return "requires a window of more than one result"
+    batch, _, *size = source.meta["val"].shape
+    result = node.meta["val"].shape[2:]
+    plans = []
+    for down in range(1, min(32, result[0]) + 1):
+        count = (down, min(32 // down, result[1]))
+        period = tuple(-(-n // c) for n, c in zip(result, count))
+        plans.append(_Pool(batch, tuple(size), kernel, stride, tuple(result), count, period))
+    plan = min(plans, key=lambda p: (len(p.reads(0)) * len(p.reads(1)), math.prod(p.period)))
+    # Large windows on a small field compute most positions again.
+    tiles, alone = batch * len(plan.reads(0)) * len(plan.reads(1)), -(-batch * math.prod(size) // 32)
+    if tiles > 2 * alone:
+        return f"requires at most twice the {alone} tiles of the convolution alone, not {tiles}"
+    return plan
+
+
+def _check_pool(node):
+    plan = _pool(node)
+    return plan if isinstance(plan, str) else None
+
+
+def _gather(windows, pool):
+    """Cut a matrix with one row for each position of a convolution into the tiles that a pool reads."""
+    (height, width), depth, tiles = pool.size, windows.shape[-1], []
+    cut = torch.ops.aten.slice.Tensor
+    field = windows.reshape(-1, width, depth)
+    steps = [s * p for s, p in zip(pool.stride, pool.period)]
+    for top in range(0, pool.batch * height, height):
+        for y in pool.reads(0):
+            lines = cut(field, 0, top + y, min(top + y + steps[0] * pool.count[0], top + height), steps[0])
+            for x in pool.reads(1):
+                part = cut(lines, 1, x, min(x + steps[1] * pool.count[1], width), steps[1])
+                missing = [n - have for n, have in zip(pool.count, part.shape)]
+                if any(missing) or depth % 32:
+                    part = torch.nn.functional.pad(part, (0, -depth % 32, 0, missing[1], 0, missing[0]))
+                part = part.reshape(math.prod(pool.count), -1)
+                if len(part) != 32:
+                    part = torch.nn.functional.pad(part, (0, 0, 0, 32 - len(part)))
+                tiles += [part if part.shape[1] == 32 else cut(part, 1, k, k + 32) for k in range(0, part.shape[1], 32)]
+    return tuple(tiles)
+
+
+def _scatter(tiles, channels, pool):
+    """Put the result tiles of a pool, ordered by batch, place in the period, and channel, back into NCHW."""
+    count, cut = -(-channels // 32), torch.ops.aten.slice.Tensor
+    parts = []
+    for i in range(0, len(tiles), count):
+        part = _join(tiles[i:i + count], 1)
+        for dim, size in ((0, math.prod(pool.count)), (1, channels)):
+            part = part if part.shape[dim] == size else cut(part, dim, 0, size)
+        parts.append(part)
+    value = _join(parts, 0).reshape(pool.batch, *pool.period, *pool.count, channels).permute(0, 5, 3, 1, 4, 2)
+    value = value.reshape(pool.batch, channels, *(p * c for p, c in zip(pool.period, pool.count)))
+    for dim, size in enumerate(pool.result, 2):
+        value = value if value.shape[dim] == size else cut(value, dim, 0, size)
+    return value
+
+
+class _MaxPool(torch.nn.Module):
+    def __init__(self, pool, channels):
+        super().__init__()
+        self.pool, self.channels = pool, channels
+
+    def forward(self, tiles, *args):
+        pool, count, columns, results = self.pool, -(-self.channels // 32), {}, []
+        if isinstance(tiles, torch.Tensor):  # until _host_panels lets the convolution compute these tiles
+            tiles = _gather(tiles.permute(0, 2, 3, 1).reshape(-1, self.channels), pool)
+        keys = itertools.product(range(pool.batch), pool.reads(0), pool.reads(1), range(count))
+        held = dict(zip(keys, tiles, strict=True))
+        for b, i, j, c in itertools.product(range(pool.batch), *map(range, pool.period), range(count)):
+            for x in range(pool.stride[1] * j, pool.stride[1] * j + pool.kernel[1]):
+                if (b, i, x, c) not in columns:
+                    top = pool.stride[0] * i
+                    columns[b, i, x, c] = reduce(
+                        vector_capture.max_bf16, (held[b, y, x, c] for y in range(top, top + pool.kernel[0])))
+            left = pool.stride[1] * j
+            results.append(reduce(
+                vector_capture.max_bf16, (columns[b, i, x, c] for x in range(left, left + pool.kernel[1]))))
+        return _scatter(results, self.channels, pool)
+
+
 class FrozenConv2d(FrozenLinear):
     """The exporter already unfolded NCHW to a matrix of windows before PACK."""
 
+    pool = None
+
     def forward(self, codes, exp, weight, weight_exp, bias, dtype, fmt, batch, height, width):
+        if self.pool:
+            return super().forward(_gather(codes, self.pool), exp, weight, weight_exp, None, dtype, fmt)
         rows, depth = codes.shape
         if rows % 32 or depth % 32:
             codes = torch.nn.functional.pad(codes, (0, -depth % 32, 0, -rows % 32))
@@ -664,6 +785,9 @@ def _host_panels(model, tiled, digest):
                 node.target = _panel_relu
                 split.add(node.meta["m2m_authored_annotation"]["site"])
             continue
+        if _rule(node) == "atlas.max_bf16":
+            conv = model.get_submodule(node.args[0].target)
+            conv.pool, conv.output_panels = model.get_submodule(node.target).pool, True
         if node.op != "call_module" or _rule(node) not in _panel_rows():
             continue
         value = node.args[0].meta["val"]
@@ -846,6 +970,8 @@ def quantizer(design, source, bundle, bindings, selected=None):
         AuthoredRule(torch.ops.aten.transpose.int, _transpose, _check_transpose, "atlas.transpose_fp8", FP8),
         # _host_panels spells each of these over its panels in place of the copy.
         AuthoredRule(torch.ops.aten.cumsum.default, LastAxis(torch.clone), cumulative, "cumsum"),
+        AuthoredRule(torch.ops.aten.max_pool2d.default, None, _check_pool, "atlas.max_bf16",
+                     bind=lambda node: _MaxPool(_pool(node), node.meta["val"].shape[1])),
     ])
 
 
@@ -899,6 +1025,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             spelled=()):
     """Walk both graphs from the actual return operands to the user inputs, then check labels."""
     from .row_capture import ACTIVATIONS, _epsilon, _reference, claim_row
+    from .window_panels import _LAYOUT
 
     native = [n for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem]
     hosts = {row["site"] for row in _host_operations(source, reports)}
@@ -969,6 +1096,48 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         dtype = (operand or site.args[0]).meta["val"].dtype
         node = uncast(node, BF16) if dtype in (torch.float32, torch.int64) else node
         return uncast(node, torch.float32) if dtype == torch.int64 else node
+
+    def laid_out(value, target, expected):
+        """Claim the layout calls from value back to the calls of target, and compare the source of each element.
+
+        Each element of those calls has a number, in the order in which value reads them, and padding is 0.
+        """
+        sources, numbers = [], {}
+
+        def number(node):
+            if node not in numbers:
+                shape = node.meta["val"].shape
+                if node.target == target:
+                    numbers[node] = torch.arange(1, shape.numel() + 1).reshape(shape) + len(sources) * shape.numel()
+                    sources.append(node)
+                else:
+                    _require(node.target in _LAYOUT, f"{site.name}: changed layout")
+                    numbers[node] = node.target(*torch.fx.node.map_arg(claim(node, node.target), number))
+            return numbers[node]
+
+        actual = [number(node) for node in value]
+        want = expected(sources, [numbers[node] for node in sources])
+        _require(len(actual) == len(want) and all(map(torch.equal, actual, want)), f"{site.name}: changed layout")
+        return sources
+
+    def pooled(node):
+        """Claim a pool's result and the maxima of each tile. Return the convolution's tiles that it reads."""
+        pool, channels = _pool(site), site.meta["val"].shape[1]
+        largest = torch.ops.atlas_contract.max_bf16.default
+        results = laid_out([node], largest, lambda _, numbers: [_scatter(numbers, channels, pool)])
+        held = {}
+
+        def operands(node):
+            return [v for arg in claim(node, largest) for v in operands(arg)] if node.target == largest else [node]
+
+        places = itertools.product(range(pool.batch), *map(range, pool.period), range(-(-channels // 32)))
+        for result, (b, i, j, c) in zip(results, places, strict=True):
+            window = [(b, pool.stride[0] * i + y, pool.stride[1] * j + x, c)
+                      for x in range(pool.kernel[1]) for y in range(pool.kernel[0])]
+            reads = operands(result)
+            _require(len(reads) == len(window) and all(held.setdefault(k, v) is v for k, v in zip(window, reads)),
+                     f"{site.name}: changed pool window")
+        return tuple(held[key] for key in sorted(held))
 
     def product(node, binding):
         left, sl, right, sr = site.args[:4]
@@ -1061,8 +1230,9 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         channels = weight.shape[0]
         conv = site.target is torch.ops.atlas.qconv2d.default
         single = not conv and _single(site.args[0].meta["val"].shape, channels)
-        terminal = site.name in panelled
-        if conv:
+        pool = _pool(next(iter(site.users))) if conv and isinstance(node, tuple) else None
+        terminal = site.name in panelled or pool is not None
+        if conv and not pool:
             node, order = claim(node, torch.ops.aten.permute.default)
             node, shape = claim(node, torch.ops.aten.reshape.default)
             _require(order == [0, 3, 1, 2] and shape == [*site.args[7:], channels], "changed output layout")
@@ -1092,7 +1262,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             origin = origin.args[0]
         panel_input = ports and origin.name in inputs or producer.args[0].name in kept or producer.name in kept
         packs = {}
-        height, width = -(-rows // 32), len(shifts)
+        height, width = len(node) // len(shifts) if pool else -(-rows // 32), len(shifts)
         if terminal:
             flat = node if isinstance(node, tuple) else (node,)
             _require(len(flat) == height * width, "changed output panels")
@@ -1117,11 +1287,17 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                     key = bound[w.name]
                     _require(key == f"_m2m_authored_{site.name}.w_{32 * j}_{k}"
                              and _bytes(deployed.state_dict[key]) == _bytes(panel), "changed tile codes")
-                    panel = x if panel_input else unslice(unslice(x, depth, 1, k), rows, 0, 32 * i)
-                    _require(packs.setdefault((i, k) if panel_input else 0, panel) is panel,
+                    whole = panel_input or pool
+                    panel = x if whole else unslice(unslice(x, depth, 1, k), rows, 0, 32 * i)
+                    _require(packs.setdefault((i, k) if whole else 0, panel) is panel,
                              "changed activation panel producer")
         if panel_input:
             return producer, tuple(packs[i, k] for i in range(height) for k in range(0, depth, 32))
+        if pool:
+            tiles = [packs[i, k] for i in range(height) for k in range(0, depth, 32)]
+            pack, = laid_out(tiles, torch.ops.atlas_contract.pack_fp8.default,
+                             lambda _, numbers: _gather(*numbers, pool))
+            return producer, pack
         pack = packs[0]
         if rows % 32 or depth % 32:
             pack, padding = claim(pack, torch.ops.aten.pad.default)
@@ -1248,6 +1424,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 node, layout = claim(node, torch.ops.aten.reshape.default)
                 _require(layout == [-1, shape[-1]], "changed ReLU layout")
             pending.append((site.args[0], node))
+        elif site.target is torch.ops.aten.max_pool2d.default and site.name not in hosts:
+            pending.append((site.args[0], pooled(node)))
         elif site.target is operator.getitem:
             producer, index = site.args
             site = producer  # a projection belongs to the operation with several results

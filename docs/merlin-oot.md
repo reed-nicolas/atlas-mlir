@@ -8,6 +8,7 @@ for an ordered K32 continuation, which the image stores and reloads. For placed 
 Each scale call restores its own BF16 literal with VLI_ALL and VMUL_BF16.
 VADD_BF16 then adds a tile or a 32-element row with truncation.
 BF16 products and negations also run on VMUL_BF16, and BF16 sums on VADD_BF16. Every NaN result is 0x7fc0.
+A max pool runs on VMAX_BF16 over whole tiles. VMAX orders the words by sign and magnitude, so -0 is below +0, a positive NaN is above +inf, a negative NaN is below -inf, and the greater word comes out unchanged. PyTorch differs on -0 and on a negative NaN. A convolution gives neither, so its 0x7fc0 comes out as in the export, and only a pool that alone reads a convolution runs on Atlas. A pool behind a ReLU stays on the host.
 A constant operand is rounded to BF16 and loaded with VLI_ALL.
 An FP32 operand of a sum, product, or negation is rounded once to BF16 on the host, and the result is widened again for an FP32 reader. Between two Atlas sites both casts are dropped where the value holds no NaN but 0x7fc0, the only one that a BF16 sum or product writes.
 A BF16 tile that the model widens to FP32 and rounds again is the same tile, through any layout between the two casts, so its reader takes the panel that made it. The cast may write another NaN word, so this holds only for packs, exponents, and BF16 sums and products, which give every NaN word one result.

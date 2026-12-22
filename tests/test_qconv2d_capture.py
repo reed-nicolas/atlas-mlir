@@ -1,6 +1,7 @@
 """Check frozen convolution sites through reload, window gathering, and MXU1 placement."""
 
 from collections import Counter
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -776,7 +777,7 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     def build():
         layers = [torch.nn.Conv2d(1, 32, 3, padding=1)]
         if pool:
-            layers.append(torch.nn.MaxPool2d(3, stride=2))
+            layers.append(torch.nn.MaxPool2d(3, stride=2, padding=1))  # A padded pool stays on the host.
         return torch.nn.Sequential(*layers).bfloat16()
 
     out = _deploy(tmp_path, monkeypatch, build, (1, 1, 6, 6))
@@ -805,3 +806,107 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     frame = 6 * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
     assert list(plan_images(program, dict(capacity, frame_bytes=frame))) == [tuple(range(8))]
     assert list(plan_images(program, dict(capacity, frame_bytes=frame - 1))) == [tuple(range(4)), tuple(range(4, 8))]
+
+
+class _Pooled(torch.nn.Module):
+    """A convolution with a partial channel panel, and overlapping pool windows with more results than a tile."""
+
+    def __init__(self, padding=0, shared=False, window=(3, 2)):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(3, 35, 3, padding=1)
+        self.padding, self.shared, self.window = padding, shared, window
+        with torch.no_grad():
+            self.conv.weight[32:].mul_(4)
+
+    def forward(self, x):
+        y = self.conv(x)
+        z = torch.nn.functional.max_pool2d(y, *self.window, self.padding)
+        return (z, y) if self.shared else z
+
+
+@pytest.fixture(scope="module")
+def pooled(design, tmp_path_factory):
+    root = tmp_path_factory.mktemp("pool")
+    with pytest.MonkeyPatch.context() as patch:
+        source = _export(root, patch, lambda: _Pooled().bfloat16(), (2, 3, 15, 31))
+    for index in (0, 1):
+        capture.capture(ROOT, design, source, root / str(index), fixture=index, panels=True)
+    capture.capture(ROOT, design, source, root / "whole")
+    return source, root
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_a_pool_takes_the_maximum_of_its_convolution_tiles(pooled, index):
+    source, root = pooled
+    receipt = json.loads((root / str(index) / "source.json").read_text())
+    counts = Counter(row["target"] for row in receipt["occurrences"].values())
+    assert counts["atlas_contract.max_bf16.default"] and not counts["aten.max_pool2d.default"]
+    actual = load_file(root / str(index) / "bundle/forward/outputs.safetensors")["out0"]
+    golden = load_file(source / "hw/fixtures_hw_mxu1.safetensors")[f"case_{index}.output_0"]
+    assert torch.equal(actual.view(torch.int16), golden.view(torch.int16))
+
+
+def test_a_pool_reads_each_tile_soon_after_it_is_made(pooled):
+    nodes = list(torch.export.load(pooled[1] / "0/deployed.pt2").graph.nodes)
+    place = {node: i for i, node in enumerate(nodes)}
+    spans = [(place[n], max(place[user] for user in n.users)) for n in nodes
+             if n.target == torch.ops.atlas_contract.bias_bf16.default]
+    held = max(sum(first <= i < last for first, last in spans) for i in range(len(nodes)))
+    assert 8 * held < len(spans)  # The host's cuts come first, and each tile just before its first maximum.
+
+
+@pytest.mark.parametrize("fault, reason", [
+    (None, None), ("operand", "changed activation panel producer"), ("window", "changed layout"),
+    ("result", "changed layout"), ("padding", "changed layout"), ("swap", "changed pool window")])
+def test_a_changed_pool_is_refused(pooled, design, fault, reason):
+    source, root = pooled
+    program, _ = load_saved_program(capture.load_export(source))
+    receipt = json.loads((root / "whole/source.json").read_text())
+    deployed = torch.export.load(root / "whole/deployed.pt2")
+    nodes = list(deployed.graph.nodes)
+    largest = [n for n in nodes if n.target == torch.ops.atlas_contract.max_bf16.default]
+    cuts = [n for n in nodes if n.target == torch.ops.aten.slice.Tensor]
+    pads = [n for n in nodes if n.target == torch.ops.aten.pad.default]
+    if fault == "operand":
+        largest[0].update_arg(1, largest[0].args[0])
+    elif fault == "window":
+        cut = next(n for n in cuts if len(n.args) == 5 and n.args[4] > 1)
+        cut.update_arg(2, cut.args[2] + 1)
+    elif fault == "result":
+        order = [n for n in nodes if n.target == torch.ops.aten.permute.default][-1]
+        order.update_arg(1, [0, 5, 4, 1, 3, 2])
+    elif fault == "swap":
+        first, _, second, *_ = [n for n in largest if not any(user in largest for user in n.users)]
+        readers = [(first, second, list(first.users)), (second, first, list(second.users))]
+        for old, new, users in readers:
+            for user in users:
+                user.replace_input_with(old, new)
+    elif fault == "padding":
+        pads[0].update_arg(1, [1, pads[0].args[1][1] - 1, *pads[0].args[1][2:]])
+    with pytest.raises(ValueError, match=reason) if fault else nullcontext():
+        capture.lineage(program, deployed, receipt["reports"], receipt["bindings"], design)
+
+
+@pytest.mark.parametrize("options, reason", [
+    ({"padding": 1}, "without padding"), ({"shared": True}, "nothing else reads"),
+    ({"window": (1, 1)}, "more than one result"), ({"window": (1, 2)}, "more than one result"),
+    ({"window": (7, 1)}, "at most twice the 2 tiles of the convolution alone, not 49")])
+def test_another_pool_stays_on_the_host(design, tmp_path, monkeypatch, options, reason):
+    source = _export(tmp_path, monkeypatch, lambda: _Pooled(**options).bfloat16(), (1, 3, 7, 7))
+    program, _ = load_saved_program(capture.load_export(source))
+    site, = [n for n in program.graph.nodes if n.target == torch.ops.aten.max_pool2d.default]
+    assert reason in capture._check_pool(site)
+    capture.capture(ROOT, design, source, tmp_path / "capture", panels=True)  # EXACT or raises
+    hosts = json.loads((tmp_path / "capture/source.json").read_text())["host_operations"]
+    assert [reason in host["reason"] for host in hosts if host["site"] == site.name] == [True]
+
+
+def test_the_maximum_orders_words_as_the_vpu_does():
+    from atlas_mlir_native.vector_capture import max_bf16
+
+    words = torch.tensor([0, -0x8000, 1, -0x7fff, 0x7f80, -0x80, 0x7fc0, -0x40, 0x3f80, -0x4080], dtype=torch.int16)
+    x, y = (w.contiguous().view(torch.bfloat16) for w in torch.meshgrid(words, words, indexing="ij"))
+    signed = [w.view(torch.int16).int() for w in (x, y)]
+    keys = [torch.where(w < 0, -(w & 0x7fff) - 1, w) for w in signed]  # sign and magnitude, -0 below +0
+    expected = torch.where(keys[0] >= keys[1], signed[0], signed[1])
+    assert torch.equal(max_bf16(x, y).view(torch.int16).int(), expected)
