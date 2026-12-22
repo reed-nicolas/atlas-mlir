@@ -3,12 +3,16 @@
 By default the placed dispatches are cut into images that fit the
 image capacity declared in the Atlas spec, and an image with a PACK keeps its
 BF16 rows below the native compiler's PACK scratch. A caller can pass its own selection.
+Calls move where neighbouring chains can share operand tiles, and placed.mlir keeps the program in the order of its
+images.
 Merlin checks either one, and the OOT compiler still refuses an emitted image
 that exceeds instruction memory. Each host span is compiled twice. The RV64
 object from this repository's host profile is the deployed build. Merlin's
 native loader builds the verification library.
 """
 
+from collections import Counter
+from itertools import chain, zip_longest
 import json
 import math
 from pathlib import Path
@@ -19,6 +23,7 @@ import numpy as np
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
+from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
@@ -99,8 +104,88 @@ def _separate(row, capacity):
     return any(str(t.element_type) in capacity["separate_port_types"] for t in (*signature.inputs, *signature.outputs))
 
 
+def _split(program, images, capacity):
+    """Walk K outermost over blocks of chains where that moves fewer bytes and needs no more images.
+
+    Neighbouring chains read the same operand tiles step by step, and an image that holds one whole chain makes the next
+    image load them again. A split image holds some steps of many chains, so only their partials cross it. A producer
+    such as a PACK runs with its first reader, and what a chain feeds runs with its last step. Inside an image each
+    chain stays in one piece.
+    """
+    rows, run = program.dispatches, range(images[0][0], images[-1][-1] + 1)
+    index = {rows[i].call: i for i in run}
+    needs = {i: [index[v.owner] for v in rows[i].call.operands if v.owner in index] for i in run}
+    feeds = {i: [index[use.operation] for v in rows[i].call.results for use in v.uses if use.operation in index]
+             for i in run}
+    chains = []
+    for i in run:
+        if i - 1 in needs[i] and all(v.has_one_use() for v in rows[i - 1].call.results):
+            chains[-1].append(i)
+        else:
+            chains.append([i])
+    reads = [{v for i in steps for v in rows[i].call.operands} for steps in chains]
+    readers = Counter(chain.from_iterable(reads))
+    chains = [steps for steps, values in zip(chains, reads)
+              if len(steps) > 1 and any(readers[v] > 1 for v in values)]
+    stepped = set(chain.from_iterable(chains))
+
+    def traffic(image):
+        ports = (v.type for side in program.image_ports([rows[i] for i in image]) for v in side)
+        return sum(math.prod(t.get_shape()) * t.element_type.bitwidth // 8 for t in ports)
+
+    def split(width, best):
+        done, units = set(), []
+        steps = (step for n in range(0, len(chains), width) for step in zip_longest(*chains[n:n + width]))
+        # Each dispatch also follows on its own, for what no chain needs or feeds.
+        for step in chain(steps, zip(run)):
+            unit, pending = [], [i for i in step if i is not None]
+            while pending:
+                if (i := pending.pop()) not in done:
+                    done.add(i)
+                    unit.append(i)
+                    pending += needs[i]
+            for i in unit:  # The unit grows here, so what a follower feeds joins too.
+                ready = [j for j in dict.fromkeys(feeds[i])
+                         if j not in stepped and j not in done and done.issuperset(needs[j])]
+                done.update(ready)
+                unit += ready
+            if unit:
+                units.append(unit)
+
+        def image(first, size):
+            return sorted(chain.from_iterable(units[first:first + size]))
+
+        def fits(first, size):
+            return _fits(program, [rows[i] for i in image(first, size)], capacity)
+
+        # Neighbouring images hold about as many steps, so the search starts from the size of the last one.
+        plan, moved, first, size = [], 0, 0, 1
+        while first < len(units):
+            while first + size < len(units) and fits(first, size + 1):
+                size += 1
+            while size and not fits(first, size):
+                size -= 1
+            if not size or len(plan) == len(images):
+                return best
+            plan.append(image(first, size))
+            moved += traffic(plan[-1])
+            if moved > best[0]:
+                return best
+            first += size
+        return min(best, (moved, len(plan), plan), key=lambda choice: choice[:2])
+
+    best = sum(map(traffic, images)), len(images), images
+    for width in sorted({-(-len(chains) // n) for n in range(1, len(chains) + 1)}):
+        best = split(width, best)
+    return best[2]
+
+
 def plan_images(program, capacity):
-    """Pack adjacent dispatches up to each host or unit boundary."""
+    """Pack adjacent dispatches up to each host or unit boundary, and put their calls in the order of the images.
+
+    This moves calls inside the given program, so the selection holds only for that program or its printed text. The
+    dispatches of the program follow the new order, and its schedule, which nothing here reads, keeps the old one.
+    """
     rows = program.dispatches
     selection, first = {}, 0
     for end, row in enumerate(rows, 1):
@@ -109,9 +194,15 @@ def plan_images(program, capacity):
                      or not (_separate(row, capacity) or _separate(rows[end], capacity)))):
             continue
         cuts = _cuts(program, rows[first:end], capacity)
-        for a, b in zip(cuts, cuts[1:]):
-            selection[tuple(range(first + a, first + b))] = f"atlas_image_{len(selection)}"
-        first = end
+        images = [range(first + a, first + b) for a, b in zip(cuts, cuts[1:])]
+        after = row.call.next_op
+        for image in _split(program, images, capacity):
+            for i in image:
+                rows[i].call.detach()
+                after.parent.insert_op_before(rows[i].call, after)
+            selection[tuple(range(first, first + len(image)))] = f"atlas_image_{len(selection)}"
+            first += len(image)
+    program.dispatches = tuple(dispatches(program.module))
     return selection
 
 
@@ -202,7 +293,10 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     program = PlacedProgram(text, design)
     capacity = image_capacity(design)
     if selection is None:
+        rows = program.dispatches
         selection = plan_images(program, capacity)
+        if program.dispatches != rows:
+            text = ir.print_generic(program.module)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     graph, slices, hosts = program.image_graph(selection)
@@ -237,10 +331,12 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
                            "native_library": verifier["library"].relative_to(out).as_posix(),
                            "native_sha256": sha256_file(verifier["library"]),
                            "arguments": verifier["arguments"], "results": verifier["results"]}
+    (out / "placed.mlir").write_text(text)
     link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
     record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
+    # The digest and the dispatch indices name the program in the order of the images.
     record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
-                  host_regions=regions)
+                  source="placed.mlir", host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)
     return record
 

@@ -1,6 +1,6 @@
 """Deploy two MLP images around a host cumsum and grade the linked program on Penguin."""
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -123,6 +123,8 @@ def deployed(cumsum, tmp_path_factory):
         # Before linking, check the host region natively on independently captured boundary values.
         program = PlacedProgram(source.read_text(), design)
         selection = plan_images(program, image_capacity(design))
+        source = source.with_name("planned.mlir")
+        source.write_text(ir.print_generic(program.module))
         _, _, hosts = program.image_graph(selection)
         (symbol, region), = hosts.items()
         compiled = native.compile_program(region, root / "boundary", name=symbol)
@@ -136,7 +138,7 @@ def deployed(cumsum, tmp_path_factory):
                 (host,), _ = native.execute(compiled, [np.frombuffer(value, dtype=storage_dtype(element))
                                                        .reshape(32, 32)], repeats=1)
                 assert (host.tobytes() == total) is agrees  # A wrong boundary value changes the result.
-        record = link(source, root / "linked", design=design, design_path=SPEC,
+        record = link(source, root / "linked", design=design, design_path=SPEC, selection=selection,
                       context=source.with_name("context.json"))
         cases[case.index] = dict(root=root, record=record, arguments=arguments, live=live, expected=expected,
                                  captured=captured, selection=selection, source=source)
@@ -471,7 +473,7 @@ def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, mo
     assert [group["indices"] for group in record["groups"]] == [list(range(5)), list(range(5, 10))]
 
 
-def test_linear_over_one_image_is_cut_inside_k(tmp_path):
+def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path):
     from atlas_mlir.image_graph import CapacityError, image_capacity, link
     from atlas_mlir_native.export_capture import capture, panels
     from merlin.oot.repository import hooks
@@ -480,9 +482,9 @@ def test_linear_over_one_image_is_cut_inside_k(tmp_path):
 
     design = load_design(SPEC)
     capacity = image_capacity(design)
-    # One column reads 65 activation and 65 weight tiles, so no image holds its whole chain.
+    # Two columns read the same 65 activation tiles and 65 weight tiles each, so no image holds even one whole chain.
     source = _export(tmp_path / "source", shapes=[(32, 2080)], module=lambda: torch.nn.Sequential(
-        OrderedDict(linear=torch.nn.Linear(2080, 32))))
+        OrderedDict(linear=torch.nn.Linear(2080, 64))))
     bundle = capture(ROOT, design, source.root, tmp_path / "placed")
     report = hooks.lower(ROOT, bundle, [design], tmp_path / "lowered", check_level="final",
                          elements=frozenset({"bf16", "f8E4M3FN"}))
@@ -499,7 +501,11 @@ def test_linear_over_one_image_is_cut_inside_k(tmp_path):
 
     out = tmp_path / "linked"
     record = link(interface, out, **options)
+    # The calls move, so the record names the dispatches of the program saved beside the linked graph.
     assert [i for group in record["groups"] for i in group["indices"]] == list(whole) and not record["hosts"]
+    planned = (out / record["source"]).read_text()
+    assert sha256(planned.encode()).hexdigest() == record["source_sha256"] and planned != interface.read_text()
+    program = PlacedProgram(planned, design)
     image = {}
     for n, group in enumerate(record["groups"]):
         rows = [program.dispatches[i] for i in group["indices"]]
@@ -515,11 +521,18 @@ def test_linear_over_one_image_is_cut_inside_k(tmp_path):
     tiles = [row.call for row in program.dispatches if row.is_tile]
     seeds = [(image[v.owner], image[call]) for call in tiles for v in call.arguments if v.owner in tiles]
     cuts = [(a, b) for a, b in seeds if a != b]
-    assert len(seeds) == len(tiles) - 1 == 64 and cuts and all(a < b for a, b in cuts)
+    assert len(seeds) == len(tiles) - 2 == 128 and cuts and all(a < b for a, b in cuts)
     assert all("bf16" in [v.type.element_type.name for v in calls[b].arguments if v.owner is calls[a]] for a, b in cuts)
 
-    invoke = link_image_calls(out / "linked.mlir", design=design, bind=image_binder(
-        ROOT, design=design, penguin=Path(os.environ["MERLIN_PENGUIN_PERFMODEL"]), max_cycles=2_000_000))
+    # Both chains cross the one cut in K together, and each activation is packed and read by both in one image.
+    assert Counter(cuts) == {(0, 1): 2}
+    packs = [row.call for row in program.dispatches if row.mapping == "pack_fp8"]
+    assert len(packs) == 65 and all(image[use.operation] == image[call] for call in packs
+                                    for value in call.results for use in value.uses)
+
+    penguin = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
+    binder = image_binder(ROOT, design=design, penguin=penguin, max_cycles=2_000_000)
+    invoke = link_image_calls(out / "linked.mlir", design=design, bind=binder)
     arguments = [a.tobytes() for a in load_program(bundle, "forward", io_only=True).arguments]
     manifest, = json.loads((bundle / "bundle.json").read_text())["programs"]
     live = [a["index"] for a in manifest["arguments"] if a["kind"] == "input"]
@@ -531,11 +544,11 @@ def test_linear_over_one_image_is_cut_inside_k(tmp_path):
             for i, panel in zip(live, panels(x), strict=True):
                 arguments[i] = _bytes(panel)
             timings = []
-            actual, = invoke(list(arguments), timings.append)
-            assert actual == _bytes(replay.run(x))
-            assert len(timings) == len(calls)
+            actual = invoke(list(arguments), timings.append)
+            assert list(actual) == [_bytes(panel) for panel in panels(replay.run(x))]
+            assert len(timings) == len(record["groups"])
             assert all(t["halt"] == "ecall" and t["numerics"] == "rtl" for t in timings)
-            outputs.append(actual)
+            outputs.append(tuple(actual))
     assert len(set(outputs)) == 4  # Each flipped sign changes its fixture's result.
 
 
@@ -581,6 +594,63 @@ def test_balance_independent_chains_with_a_shared_weight():
     assert list(plan_images(program, dict(capacity, input_slots=4))) == [(0, 1), (2, 3)]
 
 
+def test_neighbouring_chains_split_k_to_load_each_tile_once():
+    from atlas_mlir.image_graph import _cuts, image_capacity, plan_images
+    from merlin.compiler.interface.tiles import PINS, tile_program
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    row, = outlined.dispatches(module)
+    pins, output, ret = {key: row.attributes[key] for key in PINS}, row.call.results[0].type, block.last_op
+    rows, columns, depth = 2, 2, 16
+    activations, weights = ([[block.insert_arg(block.args[side].type, len(block.args)) for _ in range(depth)]
+                             for _ in range(count)] for side, count in enumerate((rows, columns)))
+    outputs, shared = [], {}
+    for column in weights:
+        for panel in activations:
+            partial = []
+            for operands in zip(panel, column):
+                call = outlined.insert_tile(module, design, row.mapping, [*operands, *partial], output, pins, shared=shared)
+                block.insert_op_before(call, ret)
+                partial = call.results
+            outputs.extend(partial)
+    ret.operands = outputs
+    block.erase_op(row.call)
+    module.body.block.erase_op(row.function)
+    entry.update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+
+    def traffic(calls, plan):
+        ports = [program.image_ports([calls[i] for i in image]) for image in plan]
+        return [[sum(v.type.element_type.bitwidth * 128 for v in side) for side in image] for image in ports]
+
+    # One chain fills an image, so the plan in the order of capture loads each of the 64 operand tiles twice.
+    capacity = dict(image_capacity(design), input_slots=2 * depth)
+    cuts = _cuts(program, program.dispatches, capacity)
+    assert traffic(program.dispatches, [range(a, b) for a, b in zip(cuts, cuts[1:])]) == [[32 * 1024, 2048]] * 4
+    chains = {call: n // depth for n, call in enumerate(row.call for row in program.dispatches)}
+    plan = plan_images(program, capacity)
+    calls = program.dispatches
+    assert calls == tuple(outlined.dispatches(program.module))
+    assert [i for image in plan for i in image] == list(range(len(chains)))
+    # Eight steps of all four chains, then seven, then one. Each tile is loaded once, and two cuts carry four partials.
+    assert [len(image) for image in plan] == [32, 28, 4]
+    assert traffic(calls, plan) == [[32 * 1024, 4 * 2048], [28 * 1024 + 4 * 2048, 4 * 2048], [4 * 1024 + 4 * 2048, 4 * 2048]]
+    # Inside an image a chain stays in one piece, so its partial stays in the accumulator.
+    for image in plan:
+        order = [chains[calls[i].call] for i in image]
+        assert order == sorted(order)
+    program.module.verify()
+    program.image_graph(plan)
+    # Chains that share an image already stay in the order of capture.
+    whole = PlacedProgram(ir.print_generic(module), design)
+    assert list(plan_images(whole, image_capacity(design))) == [tuple(range(len(chains)))]
+    assert ir.print_generic(whole.module) == ir.print_generic(module)
+
+
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
     from atlas_mlir.image_graph import image_capacity, link, plan_images
     from merlin.compiler.placement import outlined
@@ -604,10 +674,10 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
         outputs.append(mapped[ret.operands[0]])
     ret.operands = outputs
     entry.update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+    selection = plan_images(program, dict(image_capacity(design), input_slots=15))
     source = tmp_path / "chains.mlir"
-    source.write_text(ir.print_generic(module))
-    capacity = dict(image_capacity(design), input_slots=15)
-    selection = plan_images(PlacedProgram(source.read_text(), design), capacity)
+    source.write_text(ir.print_generic(program.module))
     assert list(map(len, selection)) == [13 * len(chain), 8 * len(chain)]
     link(source, tmp_path, design=design, design_path=SPEC, selection=selection,
          context=row["source"].with_name("context.json"))
