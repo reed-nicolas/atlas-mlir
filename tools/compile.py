@@ -139,9 +139,9 @@ def checked_input(source: Path, context: dict):
     if generated:
         if len(identity) != 1:
             raise ValueError("a lane with a separate port type takes its own image")
-        # An integer result is one counted loop: both extrema by row and by tile, and one zero fill of its cell.
+        # An integer result takes both extrema of its tile by row and by tile, and the image zeroes one cell.
         expected = (Counter(dict.fromkeys(
-            ("VREDMAX_ROW_BF16", "VREDMAX_BF16", "VREDMIN_ROW_BF16", "VREDMIN_BF16", "VFP8PACK"), 1))
+            ("VREDMAX_ROW_BF16", "VREDMAX_BF16", "VREDMIN_ROW_BF16", "VREDMIN_BF16"), len(vectors)), VFP8PACK=1)
             if vectors[0].call.results[0].type.element_type == i32 else Counter(VFP8PACK=len(vectors)))
         pack_scales = binary_sites = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
@@ -377,7 +377,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
 
 
 def lower_live(text, base):
-    """Generate the counted exponent image or the straight-line live pack image."""
+    """Generate the exponent image or the live pack image."""
     from merlin.compiler.frontend.ir import entry_function
     from atlas_mlir_native import virtual_quantizer
 
