@@ -1308,6 +1308,19 @@ def test_a_returned_panel_may_hold_padding_that_its_crop_drops(rows, shape, alon
     assert (reader.args[0].target == _call.mul_bf16.default) == alone
 
 
+@pytest.mark.parametrize("use, taken", [
+    # A unary call may tell the NaN word that the cast writes in a real row from the word of the panel.
+    (lambda m, x, s: _call.unary(x, "silu", m.pin)[:24], False),
+    # A PACK gives every NaN word one result, but the rows of padding are returned.
+    (lambda m, x, s: _call.pack_scaled(x, s), False),
+    (lambda m, x, s: _call.pack_scaled(x, s)[:24], True)], ids=["nan", "padding", "neither"])
+def test_a_padded_tile_that_a_cast_rounds_meets_both_rules(use, taken):
+    program = _tail_graph(lambda m, x, y: use(m, _first(x.float(), 24).to(torch.bfloat16), _call.peak_exponent(y)), tiles=2)
+    panel = next(n for n in program.graph.nodes if n.target == _call.mul_bf16.default)
+    reader, = (n for n in program.graph.nodes if n.target in (_call.unary.default, _call.pack_scaled.default))
+    assert (reader.args[0] is panel) == taken
+
+
 def test_a_product_in_place_reads_codes_of_a_pack():
     """The codes of another call would need their own proof that a product admits each of them."""
     def use(m, x, y, s):
