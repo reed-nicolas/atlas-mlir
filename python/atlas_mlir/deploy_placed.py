@@ -355,23 +355,27 @@ class PlacedStages:
         from merlin.compiler.placement import outlined
 
         separate = self.design.software['programming']['separate_port_types']
-        ports, chains = {}, {}
+        ports, known = {}, {}
         for index, group in enumerate(self.groups):
-            _, receipt = self.images[group['symbol']]
-            module = ir.parse(receipt.with_name('input.mlir').read_text())
-            entry = ir.entry_function(module).body.block
-            for dispatch in outlined.dispatches(module):
-                types = [str(v.type.element_type) for v in (*dispatch.call.operands, *dispatch.call.results)]
-                if set(types) & set(separate):
-                    # Each call of such a lane reads launch arguments, or the result of the call before it in
-                    # the same image as its seed. The last call of such a chain returns one launch result.
-                    result, = dispatch.call.results
-                    operands = dispatch.call.operands
-                    chains[result] = [*(a for v in operands if v in chains for a in chains[v]),
-                                      *(entry.args.index(v) for v in operands if v not in chains)]
-                    if result in entry.last_op.operands:
-                        ports.setdefault(index, []).append((
-                            chains[result], list(entry.last_op.operands).index(result), types[-1] in separate))
+            image, receipt = self.images[group['symbol']]
+            if image.record['input_sha256'] not in known:  # equal images are read once
+                found, chains = known.setdefault(image.record['input_sha256'], []), {}
+                module = ir.parse(receipt.with_name('input.mlir').read_text())
+                entry = ir.entry_function(module).body.block
+                for dispatch in outlined.dispatches(module):
+                    types = [str(v.type.element_type) for v in (*dispatch.call.operands, *dispatch.call.results)]
+                    if set(types) & set(separate):
+                        # Each call of such a lane reads launch arguments, or the result of the call before it in
+                        # the same image as its seed. The last call of such a chain returns one launch result.
+                        result, = dispatch.call.results
+                        operands = dispatch.call.operands
+                        chains[result] = [*(a for v in operands if v in chains for a in chains[v]),
+                                          *(entry.args.index(v) for v in operands if v not in chains)]
+                        if result in entry.last_op.operands:
+                            found.append((chains[result], list(entry.last_op.operands).index(result),
+                                          types[-1] in separate))
+            if known[image.record['input_sha256']]:
+                ports[index] = known[image.record['input_sha256']]
         return ports
 
     def measure(self, context, out):
@@ -532,7 +536,7 @@ class PlacedStages:
         def raw(t):
             return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
-        runs, scaled, exponents = {}, None, None
+        runs, scaled, exponents, deployed = {}, None, None, None
         arguments = list(self.arguments)
         # A third input scales every floating input by four, so that exponents computed at run time move.
         for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
@@ -559,9 +563,11 @@ class PlacedStages:
             actual = self.invoke(arguments, (trace, hosts))
             if hosts or self.folded:
                 # The captured program must itself reproduce the independent replay.
-                program = torch.export.load(context['out'] / 'capture/deployed.pt2')
-                live = [n.meta['val'] for n in program.graph.nodes if n.name in program.graph_signature.user_inputs]
-                engine = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+                if deployed is None:
+                    deployed = torch.export.load(context['out'] / 'capture/deployed.pt2')
+                    names = set(deployed.graph_signature.user_inputs)  # torch builds this list again on every read
+                    live = [n.meta['val'] for n in deployed.graph.nodes if n.name in names]
+                engine = torch.fx.Interpreter(deployed.module(), garbage_collect_values=False)
                 captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
                                         for i, v in zip(self.live, live, strict=True)))
                 launched = [(tuple(trace[i][2][a] for a in operands), trace[i][3][result])
