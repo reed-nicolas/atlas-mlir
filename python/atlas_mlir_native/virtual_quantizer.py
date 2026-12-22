@@ -149,7 +149,10 @@ def peaks(entry, base, chains):
 
 
 def packs(entry, base, inputs, calls):
-    """Pack each (tile port, exponent port) pair of `calls`; `inputs` names the type of every port."""
+    """Pack each (tile port, exponent port) pair of `calls`; `inputs` names the type of every port.
+
+    Heads that share a tile have a scale each, so their packs follow the one load of that tile.
+    """
     abi = _abi(entry, base, inputs, ["fp8_e4m3fn"] * len(calls))
     b = Builder()
     c = b.constant
@@ -164,12 +167,17 @@ def packs(entry, base, inputs, calls):
         value = b.select(c(-127), value, b.compare('slt', value, c(-127)))
         value = b.select(c(127), value, b.compare('slt', c(127), value))
         scales[port] = b.binary('add', value, c(127))
-    for n, (source, port) in enumerate(calls):
+    order = list(dict.fromkeys(source for source, _ in calls))
+    loaded = None
+    for n, (source, port) in sorted(enumerate(calls), key=lambda row: order.index(row[1][0])):
         # Each raw pack materializes its scratch address in its own block.
         b.emit(f'cf.br ^pack{n}({state} : {STATE})')
         b.emit(f'^pack{n}(%ps{n}: {STATE}):')
-        state, tile = b.op('virtual_dma_load_bf16', [f'%ps{n}', c(abi["inputs"][source]["address"]), c(PORT)],
-                           [STATE, 'i32', 'i32'], [STATE, BF16])
+        state = f'%ps{n}'
+        if source != loaded:
+            state, tile = b.op('virtual_dma_load_bf16', [state, c(abi["inputs"][source]["address"]), c(PORT)],
+                               [STATE, 'i32', 'i32'], [STATE, BF16])
+            loaded = source
         codes = b.op('virtual_raw_pack_fp8', [tile, scales[port]], [BF16, 'i32'], [FP8])
         state = b.op('virtual_dma_store_fp8', [state, codes, c(abi["outputs"][n]["address"]), c(PORT // 2)],
                      [STATE, FP8, 'i32', 'i32'], [STATE])

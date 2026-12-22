@@ -738,11 +738,11 @@ def test_lane_launches_must_equal_the_captured_calls():
         scale = exponent - 8
         return [((raw(x),), raw(exponent)), ((raw(x), raw(scale)), raw(vector_capture.pack_scaled(x, scale)))]
 
-    assert lanes_match(launches(peak), engine, raw)
+    assert lanes_match(launches(peak), engine, raw, {})
     # One exponent too high keeps the codes and their scale consistent, and usually keeps the model output.
-    assert not lanes_match(launches(peak + 1), engine, raw)
-    assert not lanes_match(launches(peak)[1:], engine, raw)
-    assert not lanes_match(launches(peak) + launches(peak)[:1], engine, raw)
+    assert not lanes_match(launches(peak + 1), engine, raw, {})
+    assert not lanes_match(launches(peak)[1:], engine, raw, {})
+    assert not lanes_match(launches(peak) + launches(peak)[:1], engine, raw, {})
 
     class Chain(torch.nn.Module):
         def forward(self, x, y):
@@ -753,7 +753,22 @@ def test_lane_launches_must_equal_the_captured_calls():
     both = engine.run(x, y)
     assert int(both) == int(peak) + 6
     # A seed stays on the device, so one launch shows both tiles in order and the result of the last call.
-    assert lanes_match([((raw(x), raw(y)), raw(both))], engine, raw)
+    assert lanes_match([((raw(x), raw(y)), raw(both))], engine, raw, {})
     for wrong in ([((raw(x), raw(y)), raw(peak))], [((raw(y), raw(x)), raw(both))], [((raw(y),), raw(both))],
                   [((raw(x),), raw(peak)), ((raw(y),), raw(both))]):
-        assert not lanes_match(wrong, engine, raw)
+        assert not lanes_match(wrong, engine, raw, {})
+
+    class Shared(torch.nn.Module):
+        def forward(self, x, y, z):
+            # Two heads of one key, the first exponent of that chain alone, and another tile that holds the same words.
+            heads = [vector_capture.peak_exponent(y, vector_capture.peak_exponent(x)) for _ in range(2)]
+            return *heads, vector_capture.peak_exponent(x), vector_capture.peak_exponent(z)
+
+    engine = torch.fx.Interpreter(torch.export.export(Shared(), (x, y, x.clone())).module(), garbage_collect_values=False)
+    engine.run(x, y, x.clone())
+    chain, tile = ((raw(x), raw(y)), raw(both)), ((raw(x),), raw(peak))
+    # Lowering keeps one of the equal calls. A stale exponent and a missing launch of any tile are refused.
+    assert lanes_match([chain, tile, tile], engine, raw, {})
+    for wrong in ([chain, tile], [tile, tile], [chain, chain, tile, tile], [(chain[0], raw(both - 1)), tile, tile],
+                  [chain, tile, (tile[0], raw(both))]):
+        assert not lanes_match(wrong, engine, raw, {})

@@ -605,6 +605,33 @@ def test_equal_calls_of_a_host_region_return_one_value():
     assert differ({"a": names[0], "b": names[1]}, [pads[0]], [pads[1]]) == []
 
 
+def test_a_host_region_reads_equal_device_calls_once():
+    from atlas_mlir.deploy_placed import region_differences
+    from atlas_mlir_native.vector_capture import peak_exponent
+
+    graph = torch.fx.Graph()
+    x, y = graph.placeholder("x"), graph.placeholder("y")
+    peaks = [graph.call_function(torch.ops.atlas_contract.peak_exponent.default, (tile,)) for tile in (x, x, y)]
+    joined = graph.call_function(torch.ops.aten.cat.default, (peaks,))
+    graph.output(joined)
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    tile = torch.ones((32, 32), dtype=torch.bfloat16)
+
+    def differ(other, *reads):
+        engine.run(tile, other)
+        call = ("host", [value.numpy().tobytes() for value in reads], [engine.env[joined].numpy().tobytes()])
+        return region_differences(list(graph.nodes), engine.env, {"host": {joined.name}}, [call],
+                                  lambda value: value.contiguous().numpy().tobytes())
+
+    one, eight = peak_exponent(tile), peak_exponent(tile * 8)
+    assert differ(tile * 8, one, eight) == []
+    # A stale exponent, one read for each equal call, and a missing exponent of another tile are refused, also when
+    # that tile holds the same words.
+    for reads in ((one + 1, eight), (one, one), (one, one, eight), (one,), (eight, one)):
+        assert differ(tile * 8, *reads) == ["host"]
+    assert differ(tile, one, one) == [] and differ(tile, one) == ["host"]
+
+
 def test_equal_calls_of_a_host_region_look_through_an_absent_call():
     from atlas_mlir.deploy_placed import region_differences
 
