@@ -522,6 +522,62 @@ def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
     assert differences(*turned, aten.mul.Scalar, ([-x], [-x * 0])) == ["host"]
 
 
+def test_equal_calls_of_a_host_region_return_one_value():
+    from atlas_mlir.deploy_placed import region_differences
+
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    pads = [graph.call_function(aten.pad.default, (graph.call_function(aten.to.dtype, (x, dtype)), [0, 1]))
+            for dtype in (torch.float32, torch.float32, torch.float64)]
+    graph.output([graph.call_function(aten.neg.default, (pad,)) for pad in pads])
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(torch.arange(4, dtype=torch.bfloat16).reshape(2, 2))
+
+    def differ(regions, *results):
+        call = [(symbol, [raw(x)], [raw(v) for v in values]) for symbol, values in zip(regions, results, strict=True)]
+        return region_differences(list(graph.nodes), engine.env, regions, call, raw)
+
+    def raw(node):
+        value = engine.env[node] if isinstance(node, torch.fx.Node) else node
+        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    names = [{pad.name, pad.args[0].name} for pad in pads]
+    one = {"host": set().union(*names)}
+    assert differ(one, [pads[0], pads[2]]) == []
+    # A call with another argument, or in another region, keeps its own value.
+    assert differ(one, pads) == differ(one, [pads[0]]) == ["host"]
+    assert differ({"a": names[0], "b": names[1]}, [pads[0]], [pads[1]]) == []
+
+
+def test_equal_calls_of_a_host_region_look_through_an_absent_call():
+    from atlas_mlir.deploy_placed import region_differences
+
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    same, turned, flat = (graph.call_function(*call) for call in (
+        (aten.reshape.default, (x, [2, 2])), (aten.transpose.int, (x, 0, 1)), (aten.reshape.default, (x, [1, 4]))))
+    pads = [graph.call_function(aten.pad.default, (value, [0, 1])) for value in (x, same, turned, flat)]
+    graph.output([graph.call_function(aten.neg.default, (pad,)) for pad in pads])
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(torch.arange(4.).reshape(2, 2))
+
+    def differ(names, reads, results):
+        call = ("host", *([engine.env[n].contiguous().numpy().tobytes() for n in nodes] for nodes in (reads, results)))
+        return region_differences(list(graph.nodes), engine.env, {"host": {n.name for n in names}}, [call],
+                                  lambda value: value.contiguous().numpy().tobytes())
+
+    # The reshape left no operation, so both pads read x and are one value. The transpose moves elements.
+    assert differ(pads[:2], [x], pads[:1]) == []
+    assert differ(pads[:2], [x], pads[:2]) == differ(pads[:2], [x, same], pads[:1]) == ["host"]
+    assert differ(pads[:3:2], [x, turned], pads[:3:2]) == []
+    assert differ(pads[:3:2], [x], pads[:1]) == ["host"]
+    # The other shape hands on the bytes of x too, but its pad is another value.
+    assert differ(pads[::3], [x], pads[::3]) == []
+    assert differ(pads[::3], [x], pads[:1]) == ["host"]
+
+
 def test_site_check_refuses_a_value_of_another_shape():
     from types import SimpleNamespace
 

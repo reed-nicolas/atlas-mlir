@@ -117,26 +117,39 @@ def region_differences(nodes, env, regions, hosts, raw):
 
     A region reads the values it first uses and returns those used outside it, as
     captured. A boundary looks through a call that no region holds only when it hands
-    on its input's bytes, because such a call left no operation.
+    on its input's bytes, because such a call left no operation. Lowering keeps one of
+    the equal calls of a region, which read the same value in the same shape.
     """
-    linked = set().union(*regions.values())
-    folded = {n.name for n in nodes if n.op == 'call_function' and n.name not in linked and passes_through(n, env)}
+    from torch.fx.node import map_arg
+
+    owners, first, kept = {}, {}, {}
+    for symbol, names in regions.items():
+        for name in names:
+            owners.setdefault(name, []).append(symbol)
+    folded = {n.name for n in nodes if n.op == 'call_function' and n.name not in owners and passes_through(n, env)}
 
     def source(node):
         while node.name in folded:
             node = node.args[0]
-        return node
+        return first.get(node, node)
 
     def readers(node):
         for user in node.users:
             yield from readers(user) if user.name in folded else (user,)
+
+    for node in nodes:
+        if node.op == 'call_function' and node.name in owners:
+            args = map_arg((node.args, node.kwargs), lambda arg: (source(arg), getattr(env[arg], 'shape', None)))
+            call = tuple(owners[node.name]), node.target, repr(args)
+            first[node] = kept.setdefault(call, node)
 
     differ = []
     for symbol, args, results in hosts:
         names = regions[symbol]
         inside = [n for n in nodes if n.name in names]
         reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes) if a.name not in names)
-        leaves = [n for n in inside if any(u.name not in names for u in readers(n))]
+        returned = {first.get(n, n) for n in inside if any(u.name not in names for u in readers(n))}
+        leaves = [n for n in inside if n in returned]
         if [raw(env[n]) for n in reads] != list(args) or [raw(env[n]) for n in leaves] != list(results):
             differ.append(symbol)
     return differ
