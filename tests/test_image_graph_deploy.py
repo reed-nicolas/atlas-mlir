@@ -495,7 +495,8 @@ def test_capture_refuses_changed_host_operation(cumsum, deployed, fault, error):
 
 
 def _framed(capacity, slots):
-    return dict(capacity, frame_bytes=slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"])
+    return dict(capacity, **dict.fromkeys(("frame_bytes", "loop_frame_bytes"),
+                                          slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"]))
 
 
 def _host_only(row):
@@ -781,7 +782,7 @@ def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeyp
     entry.update_function_type()
     program = PlacedProgram(ir.print_generic(module), design)
     # The frame holds two columns and not three, so one loop takes two columns and the next one the third.
-    capacity = dict(image_capacity(design), frame_bytes=18000)
+    capacity = dict(image_capacity(design), frame_bytes=18000, loop_frame_bytes=18000)
     text = ir.print_generic(module)
     assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
     # With no line to hold, the images are cut by size and across the rectangle.
@@ -1057,9 +1058,33 @@ def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypat
              selection={tuple(range(128)): "whole"})
     # A window that starts at such a multiple leaves room for a whole frame. An on-chip launch still holds one image.
     monkeypatch.setattr(image_graph, "SOC", SimpleNamespace(memory_region=lambda _: SimpleNamespace(base=3 << 20)))
-    assert image_capacity(design, True) == image_capacity(design) | {"imem_bytes": 0}
+    # Its loops keep to the frame and the spill window of straight code, since the data takes the VMEM banks above.
+    capacity = image_capacity(design)
+    assert image_capacity(design, True) == capacity | {
+        "imem_bytes": 0, "loop_spill_bytes": capacity["spill_bytes"], "loop_frame_bytes": capacity["frame_bytes"]}
+    assert capacity["loop_spill_bytes"] > capacity["spill_bytes"] and capacity["loop_frame_bytes"] > 1 << 30
     program, images = PlacedProgram(source.read_text(), design), [range(64), range(64, 128)]
     assert [_launches(program, images, image_capacity(design, onchip)) for onchip in (False, True)] == [1, 2]
+
+
+def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
+    from atlas_mlir.image_graph import BLOCK_WORDS, _looped, image_capacity
+
+    design = load_design(SPEC)
+    ddr = image_capacity(design)
+
+    def looped(rows, columns, steps, **bounds):
+        program = PlacedProgram(_grid(design, rows, columns, steps), design)
+        return _looped(program, program.dispatches, ddr | bounds) is not None
+
+    # Two held lines of 150 tiles need more than the spill window of straight code.
+    assert looped(2, 2, 150) and not looped(2, 2, 150, loop_spill_bytes=ddr["spill_bytes"])
+    # Ten lines of 110 tiles are more than one frame, of which two lines are held.
+    assert looped(2, 8, 110) and not looped(2, 8, 110, loop_frame_bytes=ddr["frame_bytes"])
+    # The words of the loop fit one launch, and its blocks the work limit of the timing check.
+    assert not looped(2, 2, 150, imem_bytes=16384) and looped(2, 2, 150, imem_bytes=0)
+    most = BLOCK_WORDS // 28
+    assert looped(2, 2, most) and not looped(2, 2, most + 1)
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):

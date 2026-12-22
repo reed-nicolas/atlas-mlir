@@ -51,10 +51,11 @@ TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reac
                        "|insufficient non-spillable working registers"
                        "|input or output tile index exceeds its VMEM bank"
                        "|Atlas work budget exhausted: stream-timing-verification")
-# The most held lines that a loop is planned with. A held line keeps a partial and a bias in the VMEM slots that hold
-# its tiles. This and the bound of `_held` are fitted to what the native compiler took, and they only save compiles:
-# an image that it refuses is cut again.
-HELD_LINES = 8
+# The most held lines that a loop is planned with, and the most words of its two long blocks, the loads of the held tiles
+# and one round. A held line keeps a partial and a bias in the VMEM slots that hold its tiles, and the compiler checks
+# the timing of a block pair by pair within a work limit. These and the bounds of `_held` are fitted to what the native
+# compiler took, and they only save compiles: an image that it refuses is cut again.
+HELD_LINES, BLOCK_WORDS = 12, 10000
 
 
 class CapacityError(ValueError):
@@ -71,12 +72,16 @@ def image_capacity(design, onchip=False):
     if onchip:  # No frame may cross a multiple of its largest size, and the data window can start inside such a span.
         span = capacity["frame_bytes"]
         capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span, "imem_bytes": 0}
+        loop = {"loop_spill_bytes": abi["spill_window_bytes"], "loop_frame_bytes": capacity["frame_bytes"]}
+    else:  # A loop in DDR also holds tiles in VMEM banks 3 to 5, and its ports only have to end below 4 GiB.
+        loop = {"loop_spill_bytes": abi["loop_spill_window_bytes"],
+                "loop_frame_bytes": (1 << 32) - abi["tile_input_base"]}
     return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
             "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
             "output_slots": abi["output_window_bytes"] // capacity["slot_bytes"],
             "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
             "held_bytes": abi["register_bytes"] * abi["fp8_register_count"],
-            "separate_port_types": programming["separate_port_types"]}
+            "separate_port_types": programming["separate_port_types"], **loop}
 
 
 def _slots(types, capacity):
@@ -227,7 +232,8 @@ def _held(program, rows, chains, capacity):
 
     Its tiles and biases come from outside the image, or from a pack in it that alone reads such a tile. Its results
     are the only values that leave. The smaller operand fits the VMEM slots with a partial and a bias for each held
-    line, the bias rows fit the indexed input window, and every port fits the frame at its own size.
+    line, the bias rows fit the indexed input window, every port fits the frame of a loop at its own size, and the
+    words fit the instruction memory, where a launch joins images.
     """
     inside = {row.call: row.mapping == "pack_fp8" for row in rows}
     held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])
@@ -243,9 +249,19 @@ def _held(program, rows, chains, capacity):
             and len({v.owner in inside for c in chains for v in c["row"]}) == 1
             and not any(v.owner in inside for c in chains for v in (*c["column"], *c["biases"]))
             and len(outputs) == len(chains)
-            and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["spill_bytes"]
+            and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
+            and (11 * held + 6) * steps <= BLOCK_WORDS
+            and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
-            and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["frame_bytes"])
+            and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"])
+
+
+def _loop_words(rows, chains):
+    """The most words that a loop takes, fitted to compiled loops: 25 for each K step of a held line, 53 for a pack, and
+    for each round 30 and 16 for each held line, which end its chains."""
+    lines = sorted(len({c[side] for c in chains}) for side in ("row", "column"))
+    packs = sum(row.mapping == "pack_fp8" for row in rows)
+    return 100 + 25 * lines[0] * len(chains[0]["row"]) + 53 * packs + lines[1] * (30 + 16 * lines[0])
 
 
 def _loops(program, rows, capacity):
@@ -276,19 +292,18 @@ def _launches(program, images, capacity):
     """An estimate of the launches that the images of one device run take.
 
     A launch ends where the next image no longer fits the instruction memory. The words of an image are fitted to
-    compiled images: 8 for a call, 7 for an input port, 14 for an output port, and 60 for a pack, or for a loop 27
-    for each K step of a held line. They only choose between two right plans, so a wrong estimate costs a launch and
-    never a result.
+    compiled images: 8 for a call, 7 for an input port, 14 for an output port, and 60 for a pack, or `_loop_words` for
+    a loop. They only choose between two right plans, so a wrong estimate costs a launch and never a result.
     """
     launches, room = 0, 0
     for image in images:
         rows = [program.dispatches[i] for i in image]
-        words = 60 * sum(row.mapping == "pack_fp8" for row in rows)
         if chains := _looped(program, rows, capacity):
-            words += 100 + 27 * len(chains[0]["row"]) * min(len({c[side] for c in chains}) for side in ("row", "column"))
+            words = _loop_words(rows, chains)
         else:
             inputs, outputs = program.image_ports(rows)
-            words += 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
+            packs = sum(row.mapping == "pack_fp8" for row in rows)
+            words = 60 * packs + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
         if 4 * words > room:
             launches, room = launches + 1, capacity["imem_bytes"]
         room -= 4 * words
@@ -428,25 +443,32 @@ def plan_images(program, capacity):
     """
     rows = program.dispatches
     selection, first = {}, 0
+
+    def images(start, cuts):
+        return [range(start + a, start + b) for a, b in zip(cuts, cuts[1:])]
+
+    def straight(start, end):
+        return _split(program, images(start, _cuts(program, rows[start:end], capacity)), capacity)
+
+    def cost(plan):
+        return (_launches(program, plan, capacity),
+                sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image])))
+
     for end, row in enumerate(rows, 1):
         if (end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call
                 and (row.mapping == rows[end].mapping
                      or not (_separate(row, capacity) or _separate(rows[end], capacity)))):
             continue
-        run = rows[first:end]
-        cuts, looped = _cuts(program, run, capacity), [0]
-        for a, b, chains in _products(run):
-            part = (chains and _loop_cuts(program, run[a:b], chains, capacity)) or _cuts(program, run[a:b], capacity)
-            looped.extend(a + cut for cut in part[1:])
-        images, loops = ([range(first + a, first + b) for a, b in zip(plan, plan[1:])] for plan in (cuts, looped))
-        images = _split(program, images, capacity)
-        # Loops are cut in the given order of the calls. They are taken where they need fewer launches than the
-        # straight-line images, or as many and fewer bytes.
-        moved = [sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image]))
-                 for plan in (images, loops)]
-        if (_launches(program, loops, capacity), moved[1]) < (_launches(program, images, capacity), moved[0]):
-            images = loops
-        for image in images:
+        # Each product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
+        # bytes. Loops are cut in the given order of the calls. The products do not show which launches they share, so
+        # the straight-line images of the whole run are compared too.
+        plan = []
+        for a, b, chains in _products(rows[first:end]):
+            a, b = first + a, first + b
+            cuts = chains and _loop_cuts(program, rows[a:b], chains, capacity)
+            plan += min([straight(a, b), *([images(a, cuts)] if cuts else [])], key=cost)
+        plan = min(straight(first, end), plan, key=cost)
+        for image in plan:
             selection[tuple(image)] = f"atlas_image_{len(selection)}"
         first = end
     return selection
