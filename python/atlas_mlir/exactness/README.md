@@ -23,7 +23,7 @@ MXU0 rounds after every product (`sa_linear_bits`), and MXU1 uses `numba` short-
 The policy's `allowed_mxu` authorizes units, MXU1 alone when absent, and a site's own list may only narrow it.
 A site with more than one authorized unit needs `--unit SITE=UNIT` with the unit the compiler selected, and any other choice is refused.
 BF16 ReLU clears every sign-set word to zero and preserves all other bits.
-An FP32 activation or RMSNorm rounds its input to BF16 once, runs the BF16 row program, and widens the result. Its row in `seal.json` gives the decision, its date, and the difference from the exported operation.
+An FP32 activation, RMSNorm, or softmax rounds its input to BF16 once, runs the BF16 row program, and widens the result. Its row in `seal.json` gives the decision, its date, and the difference from the exported operation.
 Every sum of BF16 tensors truncates like VADD_BF16, also where the export policy asks for nearest rounding (`chip_vadd` is `rn` on residual adds).
 A constant in a BF16 sum or product is rounded once to BF16 first, where FX uses its FP32 value.
 An FP32 operand of a sum or product is rounded the same way, and the result is widened. The row gives the rule, its date, and `input_cast`.

@@ -255,7 +255,7 @@ def test_fp32_silu_preserves_the_exported_dtype():
     (torch.nn.Softmax(-1), (32, 32), torch.float32),
     (torch.nn.Softmax(-1), (32, 1), torch.bfloat16),
 ])
-def test_deployment_refuses_rows_it_cannot_panel(op, shape, dtype):
+def test_deployment_panels_rows_or_refuses_them(op, shape, dtype):
     from atlas_mlir_native.export_capture import CaptureRefusal, _ExportQuantizer
 
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
