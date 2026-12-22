@@ -873,7 +873,7 @@ def _hardware_outputs(bundle, case, target, units):
     record = seal["cases"][case.index]
     _require(record["inputs"] == {t.name: t.sha256() for t in case.inputs}, "hardware fixture inputs differ")
     tensors = load_file(path)
-    return [_bytes(tensors[t.name]) for t in case.outputs]
+    return [_bytes(tensors[t.name]) for t in case.outputs], record["bf16_vpu_rows"]
 
 
 def _input_panels(model, inputs, tiled):
@@ -981,13 +981,16 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         panelize(deployed, lowered)
     with torch.no_grad():
         outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
-    expected = _hardware_outputs(bundle, case, output / "goldens", units)
+    expected, rows = _hardware_outputs(bundle, case, output / "goldens", units)
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
     _require([_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference")
     evidence = {}
-    if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
+    # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
+    # That replay has no vector rows, so a golden with rows is left to the row checks.
+    conv = any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes)
+    if set(units.values()) == {"mxu1"} and (conv or not rows and "hw/fixtures_hw.json" in bundle.inventory):
         reference, evidence = _mxu1_outputs(bundle, case)
         _require(expected == [t.read_bytes() for t in reference], "inconsistent MXU1 fixture replay")
     from . import row_capture
