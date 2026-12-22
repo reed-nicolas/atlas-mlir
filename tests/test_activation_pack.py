@@ -747,7 +747,7 @@ def test_lane_launches_must_equal_the_captured_calls():
     engine = torch.fx.Interpreter(torch.export.export(Live(), (x,)).module(), garbage_collect_values=False)
     codes, peak = engine.run(x)
 
-    def launches(exponent):
+    def launches(exponent, x=x):
         scale = exponent - 8
         return [((raw(x),), raw(exponent)), ((raw(x), raw(scale)), raw(vector_capture.pack_scaled(x, scale)))]
 
@@ -756,6 +756,11 @@ def test_lane_launches_must_equal_the_captured_calls():
     assert not lanes_match(launches(peak + 1), engine, raw, {})
     assert not lanes_match(launches(peak)[1:], engine, raw, {})
     assert not lanes_match(launches(peak) + launches(peak)[:1], engine, raw, {})
+    # An exponent that stays fixed is wrong on an input of another magnitude.
+    engine.run(x * 4)
+    (tile, moved), pack = launches(peak + 2, x * 4)
+    assert lanes_match([(tile, moved), pack], engine, raw, {})
+    assert not lanes_match([(tile, raw(peak)), pack], engine, raw, {})
 
     class Chain(torch.nn.Module):
         def forward(self, x, y):
