@@ -530,39 +530,16 @@ def test_compiled_tiles_give_the_words_of_the_eager_reference(unit):
     assert torch.equal(eager, compiled) and len(eager.unique()) > 100
 
 
-def _site(*shapes, value=0):
+@pytest.mark.parametrize(('rows', 'compiler', 'compiled'), [
+    (1 << 11, 'c++', False), ((1 << 11) + 32, 'c++', True), ((1 << 11) + 32, None, False)])
+def test_only_a_large_graph_on_a_host_with_a_compiler_compiles_its_tiles(rows, compiler, compiled, monkeypatch):
     class Site(torch.nn.Module):
         def forward(self, x, scale, weight, exponent):
             return torch.ops.atlas.qlinear.default(x, scale, weight, exponent, None, 'bfloat16', 'atlas_e4m3')
 
-    codes = [torch.full(shape, value, dtype=torch.uint8).view(torch.float8_e4m3fn) for shape in shapes]
+    hw = goldens.hardware()  # registers the call of the site
+    monkeypatch.setattr(goldens.shutil, 'which', {goldens.inductor.cpp.cxx[1]: compiler}.get)
+    codes = [torch.zeros(size, dtype=torch.uint8).view(torch.float8_e4m3fn) for size in ((rows, 512), (256, 512))]
     exponents = [torch.zeros((), dtype=torch.int32)] * 2
-    args = codes[0], exponents[0], codes[1], exponents[1]
-    return torch.export.export(Site(), args).module(), args
-
-
-@pytest.mark.parametrize(('rows', 'compiled'), [(1 << 11, False), ((1 << 11) + 32, True)])
-def test_only_a_large_graph_compiles_its_tiles(rows, compiled):
-    graph, _ = _site((rows, 512), (256, 512))
-    assert goldens.replay(goldens.hardware(), graph).compile is compiled
-
-
-def test_a_host_without_a_cpp_compiler_replays_eagerly_and_says_so(tmp_path, monkeypatch, capfd):
-    from mxu import accum_torch
-    from torch._inductor import config
-
-    graph, args = _site((33, 70), (47, 70), value=0x3a)
-    eager = goldens.replay(goldens.hardware(), graph)
-    expected = eager.run(*args)
-    torch.compiler.reset()
-    monkeypatch.setattr(accum_torch, '_ipt_tile_compiled', None)
-    monkeypatch.setenv('TORCHINDUCTOR_CACHE_DIR', str(tmp_path))
-    monkeypatch.setattr(config.cpp, 'cxx', (None, str(tmp_path / 'missing')))
-    engine = goldens.replay(goldens.hardware(), graph)
-    engine.compile = True
-    value = engine.run(*args)
-    assert not engine.compile and engine.calls == eager.calls and torch.equal(value, expected) and value.any()
-    assert capfd.readouterr().err.count('so the hardware replay runs eagerly') == 1
-    engine.compile = True
-    with pytest.raises(ValueError, match='forbidden E4M3'):  # An error of the reference itself is not hidden.
-        engine.run(args[0].view(torch.uint8).fill_(1).view(torch.float8_e4m3fn), *args[1:])
+    graph = torch.export.export(Site(), (codes[0], exponents[0], codes[1], exponents[1])).module()
+    assert goldens.replay(hw, graph).compile is compiled

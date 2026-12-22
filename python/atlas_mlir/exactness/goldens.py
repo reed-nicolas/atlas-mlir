@@ -6,11 +6,13 @@ import json
 import operator
 import os
 from pathlib import Path
+import shutil
 import sys
 
 import numpy as np
 from safetensors.torch import load_file, save_file
 import torch
+from torch._inductor import config as inductor
 from torch.utils._pytree import tree_leaves
 
 
@@ -423,18 +425,6 @@ def replay(hw, graph, units=None, *, depart=True):
             self.steps = {}
 
         def run_node(self, n):
-            if not self.compile or n.target not in hw.CONTRACTIONS:
-                return self.replay_node(n)
-            try:
-                return self.replay_node(n)
-            except Exception as error:  # A host without a working C++ compiler. Any other error returns below.
-                self.compile = False
-                self.calls[hw.CONTRACTIONS[n.target]] -= 1
-                value = self.replay_node(n)
-                print(f'torch.compile failed ({type(error).__name__}), so the hardware replay runs eagerly', file=sys.stderr)
-                return value
-
-        def replay_node(self, n):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             if not depart:
@@ -514,7 +504,8 @@ def replay(hw, graph, units=None, *, depart=True):
     # torch.compile of the reference's own tiles takes about 20 s once, which only a large graph earns back.
     products = sum(node.meta['val'].numel() * node.args[2].meta['val'].shape[-1]
                    for node in graph.graph.nodes if node.target in hw.CONTRACTIONS)
-    return Hardware(graph, unit='mxu1', compile=products > 1 << 28, ipt_variant=VARIANT)
+    compiler = shutil.which(inductor.cpp.cxx[1])  # a host without one runs the same tiles eagerly
+    return Hardware(graph, unit='mxu1', compile=products > 1 << 28 and compiler is not None, ipt_variant=VARIANT)
 
 
 def tensor_digest(value):
