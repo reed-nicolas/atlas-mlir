@@ -7,7 +7,7 @@ import warnings
 
 import torch
 
-from . import vector_capture  # registers the lane calls
+from . import row_capture, vector_capture  # register the row and lane calls
 
 _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.relu_bf16.default)
@@ -15,7 +15,6 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
            torch.ops.aten.pad.default, torch.ops.aten.slice.Tensor, torch.ops.aten.cat.default,
            torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default,
            torch.ops.aten.unsqueeze.default, torch.ops.aten.select.int)
-_TURN = torch.ops.atlas_contract.transpose_fp8.default
 _PEAK = torch.ops.atlas_contract.peak_exponent.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
 # Beside the lanes, the calls that work on each row of a tile alone, and that Atlas defines for every word. A live
@@ -23,12 +22,11 @@ _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default
 _ROWS = (*_PACKS, *(f"atlas_contract.{name}.default" for name in (
     "unary", "row_span", "softmax", "rms_norm", "layer_norm")))
 _PRODUCT = "merlin_contract.tile.default"
+# A PACK gives code 0 for a zero of either sign and for a NaN, and an exponent ignores them.
+_MASKED = (torch.ops.atlas_contract.pack_fp8.default, torch.ops.atlas_contract.pack_scaled.default, _PEAK)
 # Every NaN word gives these readers one result.
 _ANY_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
-            torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.pack_fp8.default,
-            torch.ops.atlas_contract.pack_scaled.default, _PEAK)
-
-
+            torch.ops.atlas_contract.sub_bf16.default, *_MASKED)
 # These give every NaN as 0x7fc0, whatever NaN goes in.
 _ONE_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default)
 
@@ -51,6 +49,21 @@ def _moves(node):
     return node.target in _LAYOUT or _casts(node)
 
 
+def _reduces(node):
+    """Whether a device call reads each row of one tile alone, and more than one lane of it at a time."""
+    return str(node.target) in _ROWS[3:] and (not isinstance(node.args[0], (list, tuple)) or node.args[2] <= 32)
+
+
+def _read(call, slot):
+    """Return an operand of a lane call, or the one tile of values that a row call reads."""
+    return call.args[slot][0] if isinstance(call.args[slot], (list, tuple)) else call.args[slot]
+
+
+def _writes(node, values):
+    """Whether a pad call writes lanes of the model, by its name or by a mode or word of its own, and no padding."""
+    return node.target == torch.ops.aten.pad.default and (node.name in values or len(node.args) > 2)
+
+
 def _same_nans(tiles, readers):
     """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel."""
     return all(reader.target in _ANY_NAN for reader in readers) or not any(map(_rounds, _layout(tiles)))
@@ -61,6 +74,55 @@ def _one_nan(value):
     layout = _layout([value])
     made = [v for node in layout for v in node.all_input_nodes if v not in layout] if layout else [value]
     return all(v.target in _ONE_NAN for v in made) and not any(map(_rounds, layout))
+
+
+def _words(values):
+    """Return the grades of the values met so far, and a function that grades the word that may stand on each lane.
+
+    0 is a zero of either sign, 1 a zero or a NaN, and 2 any word. A layout call moves the grades of its operand.
+    """
+    grades = {}
+
+    def device(node, held):
+        target = str(node.target).removeprefix("atlas_contract.").removesuffix(".default")
+        if target == "transpose_fp8":
+            return held[0].t()
+        if target in ("pack_fp8", "pack_scaled"):
+            return held[0] // 2 * 2
+        if target == "mul_bf16" and len(held) == 2:  # Zero times an infinity is a NaN.
+            low, high = torch.minimum(*held), torch.maximum(*held)
+            return torch.where(low < 2, high.clamp(max=1), 2)
+        if target in ("bias_bf16", "sub_bf16") and len(held) == 2:
+            return torch.maximum(*held)
+        if str(node.target) == _PRODUCT:  # Lane (i, j) sums row i of the left codes times row j of the right ones.
+            grade = 2 * (held[0].int() @ held[1].int().t() > 0).to(torch.uint8)
+            return torch.maximum(grade, held[2]) if len(held) == 3 else grade
+        if (target == "aten.mul.Tensor" and str(getattr(node.args[0], "target", "")) == _PRODUCT
+                or target == "mul_bf16" and node.args[2] & 0x7f80 != 0x7f80):  # a finite literal
+            return held[0]
+        return torch.full((32, 32), 2, dtype=torch.uint8)
+
+    def words(node):
+        if node not in grades:
+            shape = getattr(node.meta["val"], "shape", ())  # a call may return a list
+            if _casts(node):
+                grade = words(node.args[0]).contiguous()
+            elif _moves(node) and not _writes(node, values):
+                grade = node.target(*torch.fx.node.map_arg(node.args, words), **node.kwargs)
+            elif node.op == "call_function" and shape == (32, 32):
+                grade = device(node, [words(arg) for arg in node.args if isinstance(arg, torch.fx.Node)])
+            else:
+                grade = torch.tensor(2, dtype=torch.uint8).expand(shape)
+            grades[node] = grade
+        return grades[node]
+
+    return grades, words
+
+
+def _masks(reader, grade, rows, columns):
+    """Whether a row call masks the padding beside the lanes of a tile. It sees a NaN there."""
+    return (_reduces(reader) and isinstance(reader.args[0], (list, tuple)) and reader.args[2] <= columns
+            and not grade[:rows, columns:].any())
 
 
 def _alone(reader, tile, panel):
@@ -109,7 +171,7 @@ def _replace(signature, old, new):
         signature.replace_all_uses(old.name, new.name)
 
 
-def _numbers(values):
+def _numbers(values, words=None):
     """Return the producing panels met so far, and a function that numbers the elements of a value.
 
     Each element of each producing panel has a number of its own from 1. The padding of a tile gives 0. Each
@@ -131,17 +193,16 @@ def _numbers(values):
         if _moves(node):
             args = torch.fx.node.map_arg(node.args, number)
             value = args[0].contiguous() if _casts(node) else node.target(*args, **node.kwargs)
-            if node.name in values and node.target == torch.ops.aten.pad.default:
+            if _writes(node, values):
                 value = torch.where(node.target(torch.ones_like(args[0]), args[1]) > 0, value, other(node))
             elif _casts(node) and node.meta["val"].dtype != node.args[0].meta["val"].dtype == torch.float32:
                 narrow = torch.tensor([False] + [panel.meta["val"].dtype == torch.bfloat16 for panel in panels])
                 kept = (value == 0) | narrow[(value.clamp(min=0) + 1023) // 1024]
                 value = torch.where(kept, value, other(node))
         elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
-            # The padding of a transposed tile stays padding.
-            kept = number(node.args[0]).t() != 0 if node.target == _TURN else True
             panels.append(node)
-            value = (torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023) * kept
+            value = torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
+            value = value * (words(node) == 2) if words else value
         else:
             value = other(node)
         numbered[node] = value
@@ -222,7 +283,7 @@ class _Plan(typing.NamedTuple):
     cuts: bool  # whether the host cuts a tile for it
 
 
-def _plan(owners, values, calls):
+def _plan(owners, values, words, calls):
     """Decide whether one site's sums, products, or ReLUs run on the panels that hold an operand.
 
     The site cut its operands into tiles of its own. When each lane of one operand lies on a producing panel,
@@ -231,21 +292,31 @@ def _plan(owners, values, calls):
     permutation, when an operand comes after the first call, or when a value would lose its last reader.
     """
     own = owners[calls[0].name]
-    panels, number = _numbers(values)
-    operands = sum(isinstance(arg, torch.fx.Node) for arg in calls[0].args[:2])
+    panels, number = _numbers(values, words)
+    reduces = _reduces(calls[0])
+    operands = 1 if reduces else sum(isinstance(arg, torch.fx.Node) for arg in calls[0].args[:2])
     for slot in range(operands):
-        firsts = [call.args[slot] for call in calls]
+        firsts = [_read(call, slot) for call in calls]
         held = torch.stack([number(node) for node in firsts]).reshape(-1)
         lanes = held[held > 0]
+        used = ((lanes - 1) // 1024).unique().tolist()
         if (any(_moves(node) for node in firsts) and held.min() >= 0 and len(lanes)
                 and len(lanes.unique()) == len(lanes) and _same_nans(firsts, calls)):
             break
     else:
         return None
     seconds = [call.args[1 - slot] for call in calls] if operands == 2 else []
-    used = ((lanes - 1) // 1024).unique().tolist()
     place = torch.zeros(1024 * len(panels) + 1, dtype=torch.long)
     place[lanes] = torch.nonzero(held > 0).reshape(-1) + 1  # for each panel lane, where it lies in the old tiles
+    if reduces:  # Each row of a panel must be one whole row of an old tile, over padding that the reduction masks.
+        width = calls[0].args[2] if isinstance(calls[0].args[0], (list, tuple)) else 32
+        for k in used:
+            tile, panel = place[1024 * k + 1:1024 * k + 1025].reshape(32, 32), panels[k]
+            rows = tile[:, 0] > 0
+            whole = (tile[:, :1] + torch.arange(32)) * (torch.arange(32) < width)
+            if (tile[~rows].any() or (tile[rows, 0] % 32 != 1).any() or not torch.equal(tile[rows], whole[rows])
+                    or words(panel)[rows, width:].any()):
+                return None
     rank = torch.zeros(len(panels), dtype=torch.long)
     rank[used] = torch.arange(len(used))  # for each panel, which new call runs on it
     # For each lane of the old tiles, where it lies in the new results.
@@ -311,7 +382,9 @@ def _retile(graph, signature, owners, calls, plan, start):
             if isinstance(other, tuple) and other:
                 key, blocks = other
                 other = shared.get(key) or shared.setdefault(key, gather(blocks, plan.seconds))
-            args = (panel, *([other] if plan.others else []))[::-1 if plan.slot else 1]
+            first = calls[0].args[0]
+            args = ([panel, *first[1:]],) if isinstance(first, (list, tuple)) else (
+                panel, *([other] if plan.others else []))[::-1 if plan.slot else 1]
             fresh.append(graph.call_function(calls[0].target, (*args, *calls[0].args[len(args):])))
             fresh[-1].meta = dict(calls[0].meta)
         results = [gather(blocks, fresh) for blocks in plan.results]
@@ -424,11 +497,15 @@ def _panelize(graph, signature, origins, cut, shape):
 
     for node in list(graph.nodes):
         # A BF16 value that one site widens to FP32 and the next rounds again needs neither cast when its words hold
-        # no NaN but 0x7fc0, the word that the reference rounding writes. A torch cast alone can write 0xffff.
-        if (node.target == aten._to_copy.default and node.meta["val"].dtype == torch.bfloat16
-                and (inner := node.args[0]).target == node.target and inner.meta["val"].dtype == torch.float32
-                and _one_nan(inner.args[0])):
-            cancel(node)
+        # no NaN but 0x7fc0, the word that the reference rounding writes. A torch cast alone can write 0xffff. Casts of
+        # the model between the two change nothing else.
+        if node.target == aten._to_copy.default and _rounds(node):
+            inner = node.args[0]
+            while _casts(inner) and _casts(inner.args[0]):
+                inner = inner.args[0]
+            if inner.target == node.target and inner.meta["val"].dtype == torch.float32 and _one_nan(inner.args[0]):
+                node.replace_input_with(node.args[0], inner)
+                cancel(node)
     for op in list(graph.nodes):
         if op.target == pack:
             # One static exponent means every slice uses the same scale. Zero packs to zero.
@@ -460,33 +537,73 @@ def _panelize(graph, signature, origins, cut, shape):
     lanes, joined = {}, {}
     start = [node for node in graph.nodes if node.op == "placeholder"][-1]
     for node in graph.nodes:
-        if node.target in _LANES:
-            lanes.setdefault(id(owners[node.name]), []).append(node)
-    names, cutting = {id(calls): site for site, calls in origins.items()}, []
-    for site, calls in lanes.items():
-        plan = _plan(owners, values, calls)
+        if node.target in _LANES or _reduces(node):
+            lanes.setdefault((id(owners[node.name]), _reduces(node)), []).append(node)
+    names, cutting, (grades, words) = {id(calls): site for site, calls in origins.items()}, [], _words(values)
+    for node in graph.nodes:
+        if node.op == "call_function" and isinstance(node.meta["val"], torch.Tensor):
+            words(node)  # in program order, so that no call waits for a long chain before it
+    for (site, _), calls in lanes.items():
+        plan = _plan(owners, values, words, calls)
         if plan and plan.cuts:
             cutting.append(names[site])
         # A plan that cuts no tile gives the host no call, so it needs no comparison.
         if plan and (cut or not plan.cuts):
             _retile(graph, signature, owners, calls, plan, start)
-    # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows over
-    # padding, when no value holds what the panel has below them. That only takes calls away.
-    panels, number = _numbers(values)
+    # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows and
+    # columns over padding, when no reader can tell the padding of the panel. Atlas clears it for a PACK or an exponent.
+    panels, number = _numbers(values, words)
     # The rows of each returned panel that the result keeps, the most where one is returned twice.
     returned = graph.output_node().args[0] if shape else ()
     kept = {node: math.prod(shape[:-1]) - i // -(-shape[-1] // 32) * 32 for i, node in reversed([*enumerate(returned)])}
+    cleared, ones, (_, plain) = {}, {}, _numbers(values)
+
+    def clear(tile, panel, size):
+        """Multiply a panel by one on its first rows and columns and by zero elsewhere, as its reader needs it."""
+        own = owners[tile.name]
+
+        def call(where, target, *args, **kwargs):
+            with graph.inserting_after(where):
+                node = graph.call_function(target, args, kwargs)
+            shape = size if target == aten.full.default else (32, 32)
+            node.meta = dict(tile.meta, val=panel.meta["val"].new_empty(shape))
+            own.append(node.name)
+            owners[node.name] = own
+            return node
+
+        if size not in ones:
+            whole = call(start, aten.full.default, [*size], 1.0, dtype=torch.bfloat16)
+            ones[size] = call(whole, aten.pad.default, whole, [0, 32 - size[1], 0, 32 - size[0]])
+        if (panel, size) not in cleared:
+            cleared[panel, size] = call(panel, torch.ops.atlas_contract.mul_bf16.default, panel, ones[size])
+        return cleared[panel, size]
+
     for node in list(graph.nodes):
         if _moves(node) and node.meta["val"].shape == (32, 32) and (first := int(number(node)[0, 0])) > 0:
             panel, tile = panels[(first - 1) // 1024], number(node)
-            whole, rows = torch.equal(tile, number(panel)), int((tile[:, 0] > 0).sum())
-            if (torch.equal(tile, number(panel) * (torch.arange(32)[:, None] < rows))
+            size = int((tile[:, 0] > 0).sum()), int((tile[0] > 0).sum())
+            real = (torch.arange(32)[:, None] < size[0]) & (torch.arange(32) < size[1])
+            if (torch.equal(tile, number(panel) * real) and torch.equal(tile > 0, real)
                     and node.meta["val"].dtype == panel.meta["val"].dtype and _same_nans([node], node.users)
-                    and (reached := [] if whole else _padded(node, panel, rows, number, kept)) is not None
                     and not _stranded(_layout([node]), {node}, [panel], number)):
+                readers, reached, (rows, columns) = list(node.users), [], size
+                if not real.all():
+                    grade = words(panel)
+                    if not (grade[~real] == 2).any() and (node.meta["val"].dtype == torch.float8_e4m3fn or all(
+                            user.target in _MASKED for user in readers)):
+                        pass  # The padding of FP8 codes is code 0.
+                    elif (columns == 32 or all(_masks(user, grade, rows, columns) for user in readers)) and (
+                            reached := [] if rows == 32 else _padded(node, panel, rows, plain, kept)) is not None:
+                        for reader in reached:  # Any word may stand in these rows now.
+                            grades[reader] = torch.where(torch.arange(32)[:, None] < rows, words(reader), 2)
+                    elif all(user.target in _MASKED for user in readers):
+                        reached, panel = [], clear(node, panel, size)
+                    else:
+                        continue
                 _replace(signature, node, panel)
-                for reader in reached:  # The reference checks the domain of the real rows.
-                    reader.meta["real_rows"] = min(rows, reader.meta.get("real_rows", rows))
+                for reader in reached or readers:  # The reference checks the domain of the real lanes.
+                    real = rows, 32 if reached else columns
+                    reader.meta["real"] = [*map(min, real, reader.meta.get("real", real))]
     # A layout call that nothing reads any more is folded. check_sites puts the value of its site together
     # from the panels and the element numbers returned here.
     final = {id(owners[node.name]): node for node in graph.nodes if node.name in owners}
@@ -494,10 +611,12 @@ def _panelize(graph, signature, origins, cut, shape):
         if _moves(node) and not node.users:
             site = owners[node.name]
             if final[id(site)] is node:
-                panels, number = _numbers(values)
+                panels, number = _numbers(values, words)
                 if number(node).min() <= 0:
                     continue
-                joined[id(site)] = ([panel.name for panel in panels], number(node))
+                lanes = number(node) - 1
+                used, index = (lanes // 1024).unique(return_inverse=True)
+                joined[id(site)] = ([panels[k].name for k in used.tolist()], 1024 * index + lanes % 1024 + 1)
             site.remove(node.name)
             graph.erase_node(node)
     layouts, repeated, chains, signs, whole, (_, number) = {}, {}, {}, {}, {}, _numbers(values)
