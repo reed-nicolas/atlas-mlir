@@ -171,7 +171,8 @@ def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
                      "qlinear_1": 1}
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["silu"]
-        assert row["input_cast"] == "bfloat16" and row["words"] == 2500 and row["approved_departure"]
+        assert row["input_cast"] == "bfloat16" and row["words"] == 2500
+        assert row["departure"] == goldens.ENTRY[False] and not row["approved_departure"]
         assert 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
         output, = case["outputs_against_export"].values()
         assert output["words"] == 1600 and output["words_changed"] > 0
@@ -203,15 +204,26 @@ class _Fp32Norm(torch.nn.Module):
         return self.linear(self.norm(x))
 
 
-def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path):
-    source = _export(tmp_path / "source", module=_Fp32Norm, shapes=[(1, 5, 40)], dtype=torch.float32)
+class _Fp32NormSum(_Fp32Norm):
+    def forward(self, x):
+        y = self.norm(x)
+        return self.linear(y), y + 1
+
+
+@pytest.mark.parametrize("module,expected", [
+    (_Fp32Norm, {"rms_norm": 1, "quantize_act_default": 0, "qlinear": 1}),
+    # A host reader takes the result in the exported type.
+    (_Fp32NormSum, {"rms_norm": 2, "quantize_act_default": 1, "qlinear": 1, "add": 0})])
+def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path, module, expected):
+    source = _export(tmp_path / "source", module=module, shapes=[(1, 5, 40)], dtype=torch.float32)
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture")
     record = json.loads((tmp_path / "capture/source.json").read_text())
     casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
-    assert casts == {"rms_norm": 1, "quantize_act_default": 0, "qlinear": 1}
+    assert casts == expected
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["rms_norm"]
         assert row["input_cast"] == "bfloat16" and row["words"] == 200
+        assert row["departure"] == goldens.ENTRY[True] and row["approved_departure"]
         assert 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
 
 
