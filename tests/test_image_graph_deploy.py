@@ -553,7 +553,8 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, mon
     # The calls move, so the record names the dispatches of the program saved beside the linked graph.
     assert [i for group in record["groups"] for i in group["indices"]] == list(whole) and not record["hosts"]
     planned = (out / record["source"]).read_text()
-    assert sha256(planned.encode()).hexdigest() == record["source_sha256"] and planned != interface.read_text()
+    assert sha256(planned.encode()).hexdigest() == record["source_sha256"]
+    assert looped or planned != interface.read_text()
     program = PlacedProgram(planned, design)
     image, ports = {}, []
     for n, group in enumerate(record["groups"]):
@@ -644,6 +645,44 @@ def test_balance_independent_chains_with_a_shared_weight():
     assert list(plan_images(program, _framed(capacity, 9))) == [(0, 1, 2, 3)]
     # Three chains fit, but two equal images avoid a smaller tail.
     assert list(plan_images(program, _framed(capacity, 7))) == [(0, 1), (2, 3)]
+
+
+def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles():
+    from atlas_mlir.image_graph import image_capacity, plan_images
+    from merlin.compiler.interface.tiles import PINS, tile_program
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    first, ret = block.ops
+    row, = outlined.dispatches(module)
+    pins = {key: row.attributes[key] for key in PINS}
+    tile, partial = block.args[0].type, first.results[0].type
+
+    def port(kind):
+        return block.insert_arg(kind, len(block.args))
+
+    def call(operands, before=ret):
+        op = outlined.insert_tile(module, design, row.mapping, operands, partial, pins)
+        block.insert_op_before(op, before)
+        return op.results[0]
+
+    # Two rows meet three columns, the rows inside the columns. A product on a partial of its own stands
+    # before and behind them in the same run.
+    rows, columns = [block.args[0], port(tile)], [block.args[1], port(tile), port(tile)]
+    outputs = [call([port(tile), port(tile), port(partial)], before=first), first.results[0]]
+    outputs += [call([rows[r], columns[c]]) for c in range(3) for r in range(2) if r or c]
+    outputs.append(call([port(tile), port(tile), port(partial)]))
+    ret.operands = outputs
+    entry.update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+    capacity = dict(image_capacity(design), input_slots=3)
+    assert len(plan_images(program, dict(capacity, held_tiles=0))) == 5
+    assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4, 5, 6), (7,)]
+    # The frame holds two columns and not three, so one loop takes two columns and the next one the third.
+    assert list(plan_images(program, dict(capacity, frame_bytes=18000))) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
 
 
 def _grid(design, rows, columns, depth):

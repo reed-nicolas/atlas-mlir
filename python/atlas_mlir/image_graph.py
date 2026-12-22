@@ -26,6 +26,7 @@ import numpy as np
 from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
+from merlin.compiler.interface.elementwise import Binary
 from merlin.compiler.normalize.canonical import PURE_DIALECTS
 from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
@@ -46,6 +47,10 @@ from .toolchain import bin_dir, data_root
 ROOT = data_root()
 # How the OOT compiler refuses an image that a smaller one can avoid.
 TOO_LARGE = re.compile("exhausted|limit (reached|exceeded)|emitted image exceeds")
+# The most held lines that a loop is planned with. A held line keeps a partial and a bias in the VMEM slots that hold
+# its tiles. This and the bound of `_held` are fitted to what the native compiler took, and they only save compiles:
+# an image that it refuses is cut again.
+HELD_LINES = 8
 
 
 class CapacityError(ValueError):
@@ -126,6 +131,115 @@ def _sinks(rows):
     calls = {row.call for row in rows}
     return [i + 1 for i, row in enumerate(rows)
             if not any(use.operation in calls for v in row.call.results for use in v.uses)]
+
+
+def _chains(rows):
+    """The MXU1 chains that open a run, one after the other behind their packs. The last one ends the product.
+
+    A chain is what the native loop takes: products, then immediate scales, biases, and ReLU, each reading alone
+    what the one before it made. A scale or a bias that the native compiler gets as a binary lane ends the chains.
+    """
+    chains, ends = [], {}
+    for index, row in enumerate(rows):
+        operands = row.call.operands
+        if row.mapping == "pack_fp8" and not chains:
+            continue
+        if row.mapping == "mxu1_matmul" and len(operands) == 2:
+            chain = {"first": index, "row": (), "column": (), "tail": (), "biases": ()}
+            chains.append(chain)
+        else:
+            lane = row.elementwise() if row.is_elementwise and row.mapping in ("scale", "bias", "relu") else None
+            binary = isinstance(lane, Binary) and not (
+                row.mapping == "bias" and lane.immediate_bits is None and len(operands) == 2)
+            value = operands[2 if row.mapping == "mxu1_matmul" else 0]
+            follows = (row.mapping == "mxu1_matmul" or lane is not None and not binary) and value.has_one_use()
+            chain = ends.pop(value, None) if follows else None
+            if chain is None or chain is not chains[-1]:
+                break
+        if row.mapping == "mxu1_matmul":
+            chain["row"], chain["column"] = (*chain["row"], operands[0]), (*chain["column"], operands[1])
+        else:
+            chain["tail"], chain["biases"] = (*chain["tail"], row.mapping), (*chain["biases"], *operands[1:])
+        chain["end"] = index + 1
+        ends[row.call.results[0]] = chain
+    return chains
+
+
+def _products(rows):
+    """Cut a run where a product of MXU1 chains begins, behind its packs, and where it ends."""
+    first = 0
+    while first < len(rows):
+        start = next((i for i in range(first, len(rows))
+                      if rows[i].mapping == "mxu1_matmul" and len(rows[i].call.operands) == 2), None)
+        if start is None:
+            break
+        while start > first and rows[start - 1].mapping == "pack_fp8":
+            start -= 1
+        if start > first:
+            yield first, start, None
+        chains = _chains(rows[start:])
+        first = start + chains[-1]["end"]
+        yield start, first, chains
+    if first < len(rows):
+        yield first, len(rows), None
+
+
+def _rectangle(chains):
+    """Whether every row of these chains meets every column once, with the same K steps and the same tail, and no
+    tile stands in two places."""
+    lines = {c["row"] for c in chains}, {c["column"] for c in chains}
+    tiles = [v for side in lines for line in side for v in line]
+    return (len({(c["row"], c["column"]) for c in chains}) == len(chains) == len(lines[0]) * len(lines[1])
+            and len({(len(c["row"]), c["tail"]) for c in chains}) == 1 and len(set(tiles)) == len(tiles))
+
+
+def _held(program, rows, chains, capacity):
+    """Whether the native loop holds a rectangle as the image of these rows.
+
+    Its tiles and biases come from outside the image, or from a pack in it that alone reads its input. Its results
+    are the only values that leave. The smaller operand fits the VMEM slots with a partial and a bias for each held
+    line, the bias rows fit the indexed input window, and every port fits the frame at its own size.
+    """
+    inside = {row.call: row.mapping == "pack_fp8" and row.call.operands[0].has_one_use() for row in rows}
+    held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])
+    inputs, outputs = program.image_ports(rows)
+    biases = sum(len(v.type.get_shape()) == 1 for v in inputs)
+    packed = any(row.mapping == "pack_fp8" for row in rows)
+    # An FP8 tile takes 1 KiB. A BF16 tile and a bias row take a slot each, and each range may start a new slot.
+    tiles = sum(v.type.element_type.bitwidth == 8 for v in inputs)
+    slots = len(inputs) - tiles + tiles // 2 + 2 + len(outputs)
+    return (all(inside.get(v.owner, True) for c in chains for v in c["row"])
+            and not any(v.owner in inside for c in chains for v in (*c["column"], *c["biases"]))
+            and len(outputs) == len(chains)
+            and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["spill_bytes"]
+            and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
+            and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["frame_bytes"])
+
+
+def _loop_cuts(program, rows, chains, capacity):
+    """Cut a product into rectangles for the native loop, or return None.
+
+    One image takes the packs with the whole rectangle. Otherwise the packs keep their own images, and each
+    further image takes the largest rectangle of following chains that the loop holds.
+    """
+    if _rectangle(chains) and _held(program, rows, chains, capacity):
+        return [0, len(rows)]
+    start = chains[0]["first"]
+    cuts, first = list(_cuts(program, rows[:start], capacity)) if start else [0], 0
+    while first < len(chains):
+        best = None
+        for last in range(first, len(chains)):
+            group = chains[first:last + 1]
+            if not _rectangle(group):
+                continue
+            if not _held(program, rows[group[0]["first"]:group[-1]["end"]], group, capacity):
+                break
+            best = last + 1
+        if best is None:
+            return None
+        cuts.append(chains[best - 1]["end"])
+        first = best
+    return cuts
 
 
 def _cuts(program, rows, capacity):
@@ -242,10 +356,21 @@ def plan_images(program, capacity):
                 and (row.mapping == rows[end].mapping
                      or not (_separate(row, capacity) or _separate(rows[end], capacity)))):
             continue
-        cuts = _cuts(program, rows[first:end], capacity)
-        images = [range(first + a, first + b) for a, b in zip(cuts, cuts[1:])]
+        run = rows[first:end]
+        cuts, looped = _cuts(program, run, capacity), [0]
+        for a, b, chains in _products(run):
+            part = (chains and _loop_cuts(program, run[a:b], chains, capacity)) or _cuts(program, run[a:b], capacity)
+            looped.extend(a + cut for cut in part[1:])
+        images, loops = ([range(first + a, first + b) for a, b in zip(plan, plan[1:])] for plan in (cuts, looped))
+        images = _split(program, images, capacity)
+        # Loops are cut in the given order of the calls. They are taken only where they move fewer bytes than
+        # the straight-line images, in no more launches.
+        moved = [sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image]))
+                 for plan in (images, loops)]
+        if len(loops) <= len(images) and moved[1] < moved[0]:
+            images = loops
         after = row.call.next_op
-        for image in _split(program, images, capacity):
+        for image in images:
             for i in image:
                 rows[i].call.detach()
                 after.parent.insert_op_before(rows[i].call, after)
@@ -421,7 +546,10 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
-        if not _fits(program, [program.dispatches[i] for i in indices], capacity):
+        rows = [program.dispatches[i] for i in indices]
+        chains = _chains(rows)
+        if not _fits(program, rows, capacity) and not (chains and chains[-1]["end"] == len(rows) and _rectangle(
+                chains) and _held(program, rows, chains, capacity)):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
 
     out.mkdir(parents=True, exist_ok=True)
