@@ -184,7 +184,8 @@ def test_mxu0_field_15_image_follows_the_declared_domain(tmp_path):
                 grade(f"nan-{index}-{code:02x}", arguments, serialize(expected))
 
 
-def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("turned", [False, True])
+def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch, turned):
     design_path, runner = selected()
     import torch
     from xdsl.dialects import builtin, func
@@ -213,11 +214,18 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch):
              "resident": builtin.DenseArrayBase.from_list(builtin.i64, []),
              "resident_results": builtin.DenseArrayBase.from_list(builtin.i64, [])}
     packed = outlined.insert(module, [entry.args[0]], [fp8], Region(block), attrs)
+    steps = [packed]
+    if turned:  # The product reads the pack through a tile transpose in its own image.
+        body = Block(arg_types=[fp8])
+        empty, turn = emit(body.args[0], "transpose_e4m3")
+        body.add_ops([empty, turn, func.ReturnOp(turn.results[0])])
+        steps.append(outlined.insert(module, [packed.results[0]], [fp8], Region(body),
+                                     attrs | {"mapping": builtin.StringAttr("transpose")}))
     recipe = reference_recipe(design, "mxu0_matmul")
     pins = {key: builtin.StringAttr(recipe[key] if key != "unit" else design.name)
             for key in ("unit", "mapping", "design_sha256", "contract_sha256")}
-    product = outlined.insert_tile(module, design, "mxu0_matmul", [packed.results[0], entry.args[1]], bf16, pins)
-    entry.body.block.add_ops((packed, product, func.ReturnOp(*product.results)))
+    product = outlined.insert_tile(module, design, "mxu0_matmul", [steps[-1].results[0], entry.args[1]], bf16, pins)
+    entry.body.block.add_ops((*steps, product, func.ReturnOp(*product.results)))
     outlined.verify(module, [design])
     source = tmp_path / "input.mlir"
     source.write_text(ir.print_generic(module))
@@ -241,7 +249,7 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch):
     compiled = tmp_path / "compiled"
     record = compile_oot(ROOT, source, compiled, context=context, design=design_path)
     counts = record["device_image"]["instruction_counts"]
-    assert counts["VFP8PACK"] == counts["VMATMUL_MXU0"] == 1
+    assert counts["VFP8PACK"] == counts["VMATMUL_MXU0"] == 1 and counts.get("VTRPOSE_XLU", 0) == turned
     abi = json.loads((compiled / "abi.json").read_text())
     assert abi["mxu0_operands"] == {"exponent_range": [1, 15], "signed_zero": True, "subnormal_flush": True,
                                     "inputs": [1], "packs": list(record["physical_pack_scales"])}
@@ -257,7 +265,10 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch):
 
     def replay(changed):
         changed = torch.frombuffer(bytearray(changed), dtype=torch.bfloat16).reshape(32, 32)
-        return serialize((ordered_fp8_tile(pack_fp8(changed, 127), weight),))
+        packed = pack_fp8(changed, 127)
+        if turned:
+            packed = packed.view(torch.uint8).t().contiguous().view(torch.float8_e4m3fn)
+        return serialize((ordered_fp8_tile(packed, weight),))
 
     arguments = serialize((x, weight))
     expected = replay(arguments[0])
@@ -688,7 +699,8 @@ def test_standalone_witness(tmp_path, mapping):
 UNPLACED = {"phase": "phase needs a timestep column"}
 # The two live pack lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py
 # runs their operators on every BF16 word and their images on heads of four tiles.
-SEPARATE = {"peak_exponent", "pack_scaled"}
+# The transpose reads E4M3 codes and no BF16 word. test_activation_pack.py runs its image on every code.
+SEPARATE = {"peak_exponent", "pack_scaled", "transpose"}
 EPSILON, SCALE = 1e-5, 1.125
 # One softmax row of 50 lanes, a whole tile and 18 lanes of a second, goes through capture's spelled branch.
 SPELLED, WIDTH = ("softmax over 50 lanes, tile 0", "softmax over 50 lanes, tile 1"), 50

@@ -99,4 +99,12 @@ def AtlasTile_PackFP8Op : AtlasTile_Op<"pack_fp8", [Pure]> {
                        ConfinedAttr<I32Attr, [IntMinValue<0>, IntMaxValue<255>]>:$scale_code);
   let results = (outs AtlasTileTensor<F8E4M3FN>:$result);
 }
+
+def AtlasTile_TransposeOp : AtlasTile_Op<"transpose", [Pure]> {
+  let summary = "Transpose the E4M3FN codes of a tile on the XLU";
+  let description = [{Element (j, i) of the result is element (i, j) of the
+    input. No code changes.}];
+  let arguments = (ins AtlasTileTensor<F8E4M3FN>:$input);
+  let results = (outs AtlasTileTensor<F8E4M3FN>:$result);
+}
 #endif

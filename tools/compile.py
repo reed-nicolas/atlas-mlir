@@ -99,6 +99,7 @@ def checked_input(source: Path, context: dict):
     expected = Counter()
     vector_bindings = design.software.get("elementwise_mappings", {})
     pack_scales, binary_sites, biases = {}, {}, {}
+    transposes = {row.function.sym_name.data for row in vectors if row.mapping == "transpose"}
     scales, load_sites = {}, {}
     for vector in vectors:
         instruction = vector_bindings[vector.mapping]["instruction"]["id"]
@@ -146,16 +147,19 @@ def checked_input(source: Path, context: dict):
         pack_scales = binary_sites = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
     return (text, design, policy, mappings, identity, expected, residency, placed,
-            pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated)
+            pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated, transposes)
 
 
 def mxu0_operands(module, tiles, vectors, design):
-    """Name the host inputs and in-image packs that each MXU0 contraction multiplies."""
+    """Name the host inputs and in-image packs that each MXU0 contraction multiplies.
+
+    A transposed tile holds the codes of its source in another order."""
     from merlin.compiler.frontend.ir import entry_function
 
     domain = mxu0_operand_domain(design)
     entry = entry_function(module).body.block
     packs = {row.call: row.function.sym_name.data for row in vectors if row.mapping == "pack_fp8"}
+    transposes = {row.call for row in vectors if row.mapping == "transpose"}
     inputs, sources = set(), set()
     for tile, attrs in tiles:
         if attrs["mapping"].data != "mxu0_matmul":
@@ -163,6 +167,8 @@ def mxu0_operands(module, tiles, vectors, design):
         for value in tile.operands:
             if not isinstance(value.type.element_type, Float8E4M3FNType):
                 continue
+            while value.owner in transposes:
+                value = value.owner.operands[0]
             if isinstance(value, BlockArgument) and value.block is entry:
                 inputs.add(value.index)
             elif value.owner in packs:
@@ -253,13 +259,13 @@ def vector_sites(word_map, image):
     for pc, (entry, (word,)) in enumerate(zip(entries, struct.iter_unpack("<I", image), strict=True)):
         if entry["word_index"] != pc or int(entry["word_hex"], 16) != word:
             raise ValueError(f"native word map differs from emitted word {pc}")
-        if entry["operation"] in ("atlas.vpu_pack", "atlas.vli", "atlas.vpu_binary"):
+        if entry["operation"] in ("atlas.vpu_pack", "atlas.vli", "atlas.vpu_binary", "atlas.xlu_transpose"):
             sites[pc] = entry.get("source_name")
     return sites
 
 
 def check_image(design, image, products, *, mappings, residency, pack_scales=None,
-                binary_sites=None, load_sites=None, biases=(), sites=None):
+                binary_sites=None, load_sites=None, biases=(), sites=None, transposes=()):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
@@ -268,6 +274,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
     mxu0_weights, mxu0_products = {}, []
     scales = {}
     packed, loaded, spilled, binary_words = {}, {}, {}, {}
+    turned = set()
     rows = {row["id"]: row for row in modes}
     words = [isa.decode(modes, word) for word, in struct.iter_unpack("<I", image)]
     ranges = _vmem_ranges(design, words) if binary_sites else None
@@ -301,6 +308,11 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
                 if source not in pack_scales or source in packed or scale != pack_scales[source]:
                     raise ValueError(f"word {pc}: VFP8PACK scale differs from verified source {source}")
                 packed[source] = {"word": pc, "scale_code": scale}
+        elif name == "VTRPOSE_XLU":
+            source = (sites or {}).get(pc)
+            if source not in transposes or source in turned:
+                raise ValueError(f"word {pc}: VTRPOSE_XLU differs from verified source {source}")
+            turned.add(source)
         if binary_sites is not None:
             source = (sites or {}).get(pc)
             if name in ("VMUL_BF16", "VADD_BF16", "VSUB_BF16", "VMAX_BF16"):
@@ -413,7 +425,7 @@ def lower_live(text, base):
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
-     binary_sites, load_sites, biases, operands, generated) = checked_input(source, context)
+     binary_sites, load_sites, biases, operands, generated, transposes) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -433,7 +445,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         passes = []
 
         def lower(src, dest, names, flags=()):
-            debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites else []
+            debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
             subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                             src, "-o", dest], cwd=work, check=True)
             passes.extend(name.partition("=")[0] for name in names)
@@ -472,12 +484,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if not image:
             raise ValueError("native emitter returned no instructions")
         sites = None
-        if pack_scales or binary_sites:
+        if pack_scales or binary_sites or transposes:
             word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
             sites = vector_sites(word_map, image)
         counts, acknowledged, packed, binary_words = check_image(
             design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales,
             binary_sites=binary_sites, load_sites=load_sites, biases=biases, sites=sites,
+            transposes=transposes,
         )
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")

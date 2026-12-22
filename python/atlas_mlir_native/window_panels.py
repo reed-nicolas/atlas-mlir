@@ -12,6 +12,7 @@ _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.m
 _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default,
            torch.ops.aten.pad.default, torch.ops.aten.slice.Tensor, torch.ops.aten.cat.default,
            torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default)
+_TURN = torch.ops.atlas_contract.transpose_fp8.default
 
 
 def _moves(node):
@@ -42,8 +43,10 @@ def _numbers(values):
             if node.name in values and node.target == torch.ops.aten.pad.default:
                 value = torch.where(node.target(torch.ones_like(args[0]), args[1]) > 0, value, other(node))
         elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
+            # The padding of a transposed tile stays padding.
+            kept = number(node.args[0]).t() != 0 if node.target == _TURN else True
             panels.append(node)
-            value = torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
+            value = (torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023) * kept
         else:
             value = other(node)
         numbered[node] = value

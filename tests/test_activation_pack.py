@@ -76,6 +76,11 @@ def _lane_image(design, tmp_path, name, tiles, chain=1):
             ops.append(emit(arg, "finite_peak_exponent", exponent=None if n in first else ops[-1][1].results[0]))
         results = [ops[n - 1][1].results[0] for n in sorted(first | {tiles})[1:]]
         name = f"{name}_{'_'.join(map(str, lengths))}"
+    elif name == "transpose":
+        codes = builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))
+        body = func.FuncOp("forward", ([codes] * tiles, [codes] * tiles))
+        ops = [emit(arg, "transpose_e4m3") for arg in body.args]
+        results = [pair[1].results[0] for pair in ops]
     else:
         codes = builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))
         body = func.FuncOp("forward", ([*[source] * tiles, scale], [codes] * tiles))
@@ -446,6 +451,228 @@ def test_product_scale_is_bound_to_both_exponents_of_its_own_site(tmp_path):
             assert capture._bytes(program.module()(*inputs)) != expected
         with pytest.raises(ValueError, match=refusal):
             capture.lineage(source, program, reports, bindings, design)
+
+
+class LiveValue(torch.nn.Module):
+    def __init__(self, shown=True):
+        super().__init__()
+        self.shown = shown
+
+    def forward(self, p, v):
+        quantize = torch.ops.atlas.quantize_act.default
+        (a, sa), (b, sb) = (quantize(x, "dynamic", "head", "ref", None, "uint8") for x in (p, v))
+        turned = b.transpose(-1, -2)
+        product = torch.ops.atlas.pv_matmul.default(a, sa, turned, sb)
+        return (product, turned) if self.shown else product
+
+
+def _saved_value(tmp_path, queries, keys, depth, shown=True):
+    """Rewrite a product of transposed live codes, and return what its lineage needs."""
+    from m2m.quantize.authored import AuthoredRule
+    from merlin.contracts import load_design
+
+    activate()
+    import exporter.atlas_fx_ops  # noqa: F401
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    identity = capture._tile_identity(design, "mxu1")
+    bindings = {}
+
+    def bind(node):
+        bindings[node.name] = dict(site="attention", unit="mxu1", product="pv")
+        return capture.HeadProduct(identity)
+
+    rng = torch.Generator().manual_seed(29)
+    inputs = tuple(torch.randn(shape, generator=rng).to(torch.bfloat16)
+                   for shape in ((1, 2, queries, keys), (1, 2, keys, depth)))
+    source = torch.export.export(LiveValue(shown), inputs)
+    aten = torch.ops.aten
+    programming = design.software["programming"]
+    rules = [capture.pack_rule({}, programming["scaled_pack_headroom"], programming["image_capacity"]["input_slots"]),
+             AuthoredRule(aten.transpose.int, capture._transpose, capture._check_transpose, "atlas.transpose_fp8",
+                          capture.FP8),
+             AuthoredRule(torch.ops.atlas.pv_matmul.default, None, capture._head_check, "atlas.pv_matmul", bind=bind)]
+    model, reports = rewrite(source, AuthoredQuantizer(rules))
+    path = tmp_path / "value.pt2"
+    torch.export.save(torch.export.export(model, inputs), path)
+    return design, inputs, source, path, reports, bindings
+
+
+@pytest.mark.parametrize("queries,keys,depth", [(32, 64, 96), (20, 40, 24)])
+def test_a_code_transpose_turns_each_tile_once_and_swaps_whole_tiles(tmp_path, queries, keys, depth):
+    design, inputs, source, path, reports, bindings = _saved_value(tmp_path, queries, keys, depth)
+    aten, turn = torch.ops.aten, torch.ops.atlas_contract.transpose_fp8.default
+    deployed = torch.export.load(path)
+    capture.lineage(source, deployed, reports, bindings, design)
+    expected = capture._bytes(LiveValue()(*inputs)[1])
+    assert capture._bytes(deployed.module()(*inputs)[1]) == expected
+    assert sum(n.target is turn for n in deployed.graph.nodes) == 2 * -(-keys // 32) * -(-depth // 32)
+    assert not any(n.target is aten.transpose.int for n in deployed.graph.nodes)
+
+    def skipped(first, second):
+        first.replace_all_uses_with(first.args[0])
+
+    def twice(first, second):
+        with first.graph.inserting_after(first):
+            again = first.graph.call_function(turn, (first,))
+        first.replace_all_uses_with(again, delete_user_cb=lambda user: user is not again)
+
+    def swapped(first, second):
+        a, b = first.args[0], second.args[0]
+        first.update_arg(0, b)
+        second.update_arg(0, a)
+
+    for edit in (skipped, twice, swapped):
+        program = torch.export.load(path)
+        edit(*[n for n in program.graph.nodes if n.target is turn][:2])
+        assert capture._bytes(program.module()(*inputs)[1]) != expected
+        with pytest.raises(ValueError, match="^transpose: changed"):
+            capture.lineage(source, program, reports, bindings, design)
+    # A host reader of the transposed value keeps its join, and the product still reads the tiles in place.
+    from atlas_mlir_native import window_panels
+
+    assert window_panels.panelize(deployed, capture.lineage(source, deployed, reports, bindings, design)) == {}
+    product = torch.ops.merlin_contract.tile.default
+    assert all({user.target for user in n.users} == {product, aten.cat.default}
+               for n in deployed.graph.nodes if n.target is turn)
+    assert capture._bytes(deployed.module()(*inputs)[1]) == expected
+
+
+@pytest.mark.parametrize("queries,keys,depth", [(32, 64, 96), (20, 40, 24)])
+def test_a_swapped_tile_is_named_after_its_product_reads_it_in_place(tmp_path, queries, keys, depth):
+    """No host step holds the transposed value once the product reads its tiles, so it is put together from them."""
+    from atlas_mlir.exactness import goldens
+    from atlas_mlir_native import window_panels
+
+    design, inputs, source, path, reports, bindings = _saved_value(tmp_path, queries, keys, depth, shown=False)
+    deployed = torch.export.load(path)
+    origins = capture.lineage(source, deployed, reports, bindings, design)
+    turn, product = torch.ops.atlas_contract.transpose_fp8.default, torch.ops.merlin_contract.tile.default
+    assert any(user.target is not product for n in deployed.graph.nodes if n.target is turn for user in n.users)
+    joined = window_panels.panelize(deployed, origins)
+    turns = [n for n in deployed.graph.nodes if n.target is turn]
+    assert len(turns) == 2 * -(-keys // 32) * -(-depth // 32)
+    assert all(user.target is product for tile in turns for user in tile.users)
+    assert list(joined) == ["transpose"]
+
+    def wrong():
+        deployed.graph_module.recompile()
+        export = goldens.replay(goldens.hardware(), source.module(), {"pv_matmul": ("attention", "mxu1")})
+        placed = torch.fx.Interpreter(deployed.module(), garbage_collect_values=False)
+        export.garbage_collect_values = False
+        with torch.no_grad():
+            export.run(*inputs)
+            placed.run(*inputs)
+        return window_panels.check_sites(export, placed, origins, joined)
+
+    assert wrong() == []
+    first, second = turns[0].args[0], turns[1].args[0]
+    turns[0].update_arg(0, second)
+    turns[1].update_arg(0, first)
+    assert wrong() == ["transpose", "pv_matmul"]
+
+
+def test_tile_transposes_run_on_atlas_and_each_word_is_bound_to_its_source(tmp_path):
+    import struct
+
+    from merlin.contracts import isa, load_design
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    turn = _lane_image(design, tmp_path, "transpose", 3)
+    rng = torch.Generator().manual_seed(31)
+    # Every code four times in the first tile, and random codes in the other two.
+    tiles = [torch.arange(1024).reshape(32, 32).to(torch.uint8),
+             *(torch.randint(256, (32, 32), dtype=torch.uint8, generator=rng) for _ in range(2))]
+    assert turn(*map(capture._bytes, tiles)) == [capture._bytes(tile.t()) for tile in tiles]
+
+    from tools.compile import check_image, checked_input
+
+    checked = checked_input(tmp_path / "transpose.mlir", json.loads((tmp_path / "context.json").read_text()))
+    products, sources = checked[5], sorted(checked[-1])
+    assert products["VTRPOSE_XLU"] == len(sources) == 3
+    image = (tmp_path / "transpose/program.bin").read_bytes()
+    modes = design.isa["instructions"]
+    words = [pc for pc, (word,) in enumerate(struct.iter_unpack("<I", image))
+             if isa.decode(modes, word)[0] == "VTRPOSE_XLU"]
+
+    def check(names, code=image):
+        check_image(design, code, products, mappings=(), residency=[], sites=dict(zip(words, names)),
+                    transposes=sources)
+
+    check(sources)
+    for names in ([sources[0], sources[0], sources[2]], [sources[0], "other", sources[2]], sources[:2]):
+        with pytest.raises(ValueError, match="VTRPOSE_XLU differs from verified source"):
+            check(names)
+    code = bytearray(image)
+    struct.pack_into("<I", code, 4 * words[1], isa.encode(modes, "DELAY", {"cycles": 1}))
+    with pytest.raises(ValueError, match="requires 3 occurrences of VTRPOSE_XLU, emitted 2"):
+        check(sources, bytes(code))
+
+
+def test_capture_places_the_code_transpose_and_keeps_the_head_transpose(tmp_path):
+    """Capture's own quantizer binds a PV product over the rewritten transpose, and a refused one stays as exported."""
+    from types import SimpleNamespace
+
+    from merlin.contracts import load_design
+    from safetensors.torch import save_file
+
+    class Head(torch.nn.Module):
+        def forward(self, p, v):
+            quantize = torch.ops.atlas.quantize_act.default
+            (a, sa), (b, sb) = (quantize(x, "dynamic", "head", "ref", None, "uint8", f"attention:{role}")
+                                for x, role in ((p, "p"), (v, "v")))
+            return torch.ops.atlas.pv_matmul.default(a, sa, b.transpose(-1, -2), sb)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention = Head()
+
+        def forward(self, p, v):
+            return self.attention(p, v).transpose(1, 2)
+
+    activate()
+    import exporter.atlas_fx_ops  # noqa: F401
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    operand = dict(dtype="f8E4M3", finite_max=448, rounding="rne", subnormal_flush=True, saturate=True,
+                   signed_zero=False)
+    site = dict(kind="attention", status="quantized", operands=dict.fromkeys("pv", {"mode": "dynamic"}))
+    policy = dict(operand=operand, scale={"encoding": "e8m0_exponent_int32"}, accumulate={"readout": "bf16"},
+                  sites={"attention": site})
+    save_file({}, tmp_path / "model.safetensors")
+    bundle = SimpleNamespace(metadata={"policy": policy, "fx_policy": policy}, export_dir=tmp_path)
+    rng = torch.Generator().manual_seed(37)
+    inputs = tuple(torch.randn(shape, generator=rng).to(torch.bfloat16) for shape in ((1, 2, 32, 64), (1, 2, 64, 32)))
+    source = torch.export.export(Model(), inputs)
+    source._atlas_export_prefix = ""
+    bindings = {}
+    model, reports = rewrite(source, capture.quantizer(design, source, bundle, bindings))
+    assert bindings == {"pv_matmul": dict(site="attention", unit="mxu1", product="pv")}
+    status = {row["site"]: (row["rule"], row["status"]) for row in reports}
+    assert status["transpose"] == ("atlas.transpose_fp8", "replaced") and "transpose_1" not in status
+    targets = [n.target for n in torch.export.export(model, inputs).graph.nodes]
+    assert targets.count(torch.ops.atlas_contract.transpose_fp8.default) == 4
+    assert targets.count(torch.ops.aten.transpose.int) == 1
+    hosts = {row["site"]: row for row in capture._host_operations(source, reports)}
+    assert "transpose" not in hosts and hosts["transpose_1"] == {
+        "site": "transpose_1", "target": "aten.transpose.int",
+        "reason": "requires nonempty CPU E4M3 codes and their last two dimensions"}
+
+
+def test_a_transpose_of_other_values_stays_on_the_host():
+    class Other(torch.nn.Module):
+        def forward(self, x):
+            codes, _ = torch.ops.atlas.quantize_act.default(x, "dynamic", "head", "ref", None, "uint8")
+            return x.transpose(-1, -2), codes.transpose(1, 2), codes.flip(-1).transpose(-1, -2)
+
+    activate()
+    import exporter.atlas_fx_ops  # noqa: F401
+
+    graph = torch.export.export(Other(), (torch.randn(1, 2, 32, 32).to(torch.bfloat16),)).graph
+    reasons = [capture._check_transpose(n) for n in graph.nodes if n.target is torch.ops.aten.transpose.int]
+    assert reasons == ["requires nonempty CPU E4M3 codes and their last two dimensions"] * 2 + [
+        "requires the codes of a quantizer"]
 
 
 def test_lane_launches_must_equal_the_captured_calls():

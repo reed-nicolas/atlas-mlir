@@ -114,7 +114,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     SmallVector<Operation *> tiles, contractions;
     for (Operation &operation : source.front().without_terminator()) {
       if (!isa<MXU0MatmulOp, MXU1MatmulOp, ReluOp, PackFP8Op, ScaleOp, BiasOp,
-               SplatOp, BinaryOp, UnaryOp, ReduceOp>(operation)) {
+               SplatOp, BinaryOp, UnaryOp, ReduceOp, TransposeOp>(operation)) {
         operation.emitError("unexpected operation in physical tile graph");
         return signalPassFailure();
       }
@@ -213,6 +213,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         auto lowered = VirtualPackFP8Op::create(b, loc, fp8, valueOf(pack.getInput()),
                                                  pack.getScaleCodeAttr());
         results[pack.getResult()] = lowered.getResult();
+        continue;
+      }
+      if (auto transpose = dyn_cast<TransposeOp>(tile)) {
+        results[transpose.getResult()] = VirtualXLUTransposeOp::create(
+            b, loc, fp8, valueOf(transpose.getInput())).getDst();
         continue;
       }
       if (auto splat = dyn_cast<SplatOp>(tile)) {

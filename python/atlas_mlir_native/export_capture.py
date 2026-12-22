@@ -227,6 +227,35 @@ def _check_lanes(node):
         return "requires nonempty CPU BF16 or FP32 tensors or constants and a result of rank two or more"
 
 
+def _check_transpose(node):
+    codes, *dims = node.args
+    value = codes.meta["val"]
+    if (node.kwargs or value.ndim < 2 or sorted(d % value.ndim for d in dims) != [value.ndim - 2, value.ndim - 1]
+            or value.dtype not in (torch.uint8, FP8) or value.device.type != "cpu" or not value.numel()):
+        return "requires nonempty CPU E4M3 codes and their last two dimensions"
+    if not (codes.target is operator.getitem and codes.args[1] == 0 and (
+            codes.args[0].target is torch.ops.atlas.quantize_act.default or _is_pack(codes.args[0]))):
+        return "requires the codes of a quantizer"
+
+
+def _transpose(x, *dims):
+    """Transpose each tile of the last two dimensions. A whole tile only changes its place."""
+    *leading, m, k = x.shape
+    whole = x if m % 32 == k % 32 == 0 else torch.nn.functional.pad(x, (0, -k % 32, 0, -m % 32))
+    rows, columns, tiles = whole.shape[-2] // 32, whole.shape[-1] // 32, _split(whole)
+    turned = _crop([vector_capture.transpose_fp8(tiles[(head * rows + j) * columns + i])
+                    for head in range(math.prod(leading)) for i in range(columns) for j in range(rows)],
+                   (*leading, columns * 32, rows * 32))
+    for dim, size in ((len(leading), k), (len(leading) + 1, m)):
+        if size != turned.shape[dim]:
+            turned = torch.ops.aten.slice.Tensor(turned, dim, 0, size)
+    return turned
+
+
+# A refused site of these stays on the host as exported, and its receipt gives the reason.
+_HOSTED = {**dict.fromkeys(_LANES, _check_lanes), torch.ops.aten.transpose.int: _check_transpose}
+
+
 def _lanes(operation, x, y):
     """Run a lane operation on the padded panels of logical host values.
 
@@ -585,8 +614,7 @@ class _ExportQuantizer(RowQuantizer):
         for node in model.graph.nodes:
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
-                if node.target in _LANES:
-                    # The site stays on the host as exported, and the receipt gives the reason.
+                if node.target in _HOSTED:
                     del node.meta["m2m_authored_annotation"]
                     continue
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
@@ -765,11 +793,11 @@ def quantizer(design, source, bundle, bindings, selected=None):
         pv = node.target == torch.ops.atlas.pv_matmul.default
         left, sl, right, sr = node.args[:4]
         if pv:
-            _require(right.target == torch.ops.aten.transpose.int and right.args[1:] == (-1, -2),
+            _require(right.target in (torch.ops.aten.transpose.int, _transpose) and right.args[1:] == (-1, -2),
                      "PV requires transposed V codes")
             right = right.args[0]
         packs = (_producer(left, sl), _producer(right, sr))
-        name, stack = product_site(node), node.meta.get("nn_module_stack")
+        name, stack = product_site(node, (torch.ops.aten.transpose.int, _transpose)), node.meta.get("nn_module_stack")
         if name is None:
             _require(stack, "missing attention site")
             name = list(stack.values())[-1][0].removeprefix(prefix)
@@ -801,6 +829,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
         AuthoredRule(torch.ops.aten.neg.default, _product, _check_lanes, "atlas.mul_bf16"),
         AuthoredRule(torch.ops.aten.add.Tensor, _sum, _check_lanes, "atlas.add_bf16"),
         AuthoredRule(torch.ops.aten.sub.Tensor, _difference, _check_lanes, "atlas.sub_bf16"),
+        AuthoredRule(torch.ops.aten.transpose.int, _transpose, _check_transpose, "atlas.transpose_fp8", FP8),
     ])
 
 
@@ -835,8 +864,9 @@ def _host_operations(source, reports):
     chains = _rms_chains(source.graph)
     absorbed = {*chains, *(n for _, _, calls in chains.values() for n in calls)}
     sites, overloads = ({r[key] for r in reports} for key in ("site", "overload"))
-    overloads -= {str(target) for target in _LANES}  # only these run on both sides
-    return [{"site": n.name, "target": str(n.target)} | ({"reason": _check_lanes(n)} if n.target in _LANES else {})
+    overloads -= {str(target) for target in _HOSTED}  # only these run on both sides
+    return [{"site": n.name, "target": str(n.target)}
+            | ({"reason": _HOSTED[n.target](n)} if n.target in _HOSTED else {})
             for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem
             and n not in absorbed and n.name not in sites and str(n.target) not in overloads]
 
@@ -1222,6 +1252,25 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                     value, size = claim(value, torch.ops.aten.expand.default)
                     _require(size == list(shape), "changed lane broadcast")
                 pending.append((operand, value))
+        elif site.target is torch.ops.aten.transpose.int and site.name not in hosts:
+            try:
+                *leading, m, k = site.args[0].meta["val"].shape
+                rows, columns = -(-m // 32), -(-k // 32)
+                for dim, size, whole in ((len(leading) + 1, m, rows * 32), (len(leading), k, columns * 32)):
+                    if size != whole:
+                        node, *window = claim(node, torch.ops.aten.slice.Tensor)
+                        _require(window == [dim, 0, size], "changed transpose crop")
+                turned = [claim(tile, torch.ops.atlas_contract.transpose_fp8.default)[0]
+                          for tile in uncrop(node, (*leading, columns * 32, rows * 32))]
+                # Result tile (head, i, j) is operand tile (head, j, i).
+                value = unsplit([turned[(head * columns + i) * rows + j] for head in range(math.prod(leading))
+                                 for j in range(rows) for i in range(columns)], (*leading, rows * 32, columns * 32))
+                if m % 32 or k % 32:
+                    value, padding = claim(value, torch.ops.aten.pad.default)
+                    _require(padding == [0, -k % 32, 0, -m % 32], "changed transpose padding")
+                pending.append((site.args[0], value))
+            except ValueError as error:  # the layout steps carry no site name of their own
+                raise ValueError(str(error) if str(error).startswith(site.name) else f"{site.name}: {error}") from None
         elif site.name in spelled:
             shape = tuple(site.args[0].meta["val"].shape)
             if not isinstance(node, tuple):

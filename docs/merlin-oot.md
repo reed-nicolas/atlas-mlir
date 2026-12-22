@@ -29,10 +29,16 @@ A product of two packed operands restores its tiles with the sum of the two oper
 A host operation of the export may leave no operation after lowering. Placed execution accepts that only for a view or a cast to the same type, and only when, on every input it runs, the call's captured output has the type and bytes of its input. A host region boundary looks through such a call.
 Each port owns one 2,048-byte slot, and an i32 travels in one 32-byte DMA unit.
 
+The `transpose` lane transposes the E4M3FN codes of one tile on the transpose unit and changes no code.
+A transpose of a quantizer's codes over their last two dimensions becomes one such step for each tile, and whole tiles only change place.
+Any other transpose stays on the host.
+When a product reads a transposed tile, it takes it inside its own image, and the step then adds no image and no port.
+Placed execution does not compare these calls one by one. Capture compares the transposed value with the export, and the image check requires one `VTRPOSE_XLU` word for each placed step.
+
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `289e07f85`, model2MLIR `21050bf`, xDSL 0.75.0,
+The OOT extra pins Merlin `a98b2bbdc`, model2MLIR `21050bf`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.

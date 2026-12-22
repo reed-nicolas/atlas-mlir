@@ -89,7 +89,7 @@ def resolve_unit(policy, site, selected=None):
     return unit
 
 
-def product_site(node):
+def product_site(node, turns=(torch.ops.aten.transpose.int,)):
     """Return the policy site that both packs of an attention product name, or None when neither names one.
 
     The exporter tags each pack "<site>:<operand>" and matches by the tag. The module path is no name there,
@@ -98,7 +98,7 @@ def product_site(node):
     atlas, tags = torch.ops.atlas, []
     roles = {atlas.qk_matmul.default: 'qk', atlas.pv_matmul.default: 'pv'}.get(node.target, '')
     for codes, role in zip((node.args[0], node.args[2]), roles):
-        if codes.target == torch.ops.aten.transpose.int:
+        if codes.target in turns:
             codes = codes.args[0]
         tag = (codes.args[0] if codes.target == operator.getitem else codes).args[6:7]
         tags.append(tag[0].rpartition(':')[::2] if tag and tag[0] else (None, role))

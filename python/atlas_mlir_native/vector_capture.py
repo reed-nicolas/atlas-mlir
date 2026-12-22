@@ -40,6 +40,19 @@ def _pack_fake(value, scale_code):
     return torch.empty_like(value, dtype=torch.float8_e4m3fn)
 
 
+@torch.library.custom_op("atlas_contract::transpose_fp8", mutates_args=())
+def transpose_fp8(codes: torch.Tensor) -> torch.Tensor:
+    """Element (j, i) of one E4M3 tile is source (i, j). Every code keeps its byte."""
+    if codes.dtype != torch.float8_e4m3fn or codes.shape != (32, 32):
+        raise ValueError("expected one E4M3 tile")
+    return codes.view(torch.uint8).t().contiguous().view(torch.float8_e4m3fn)
+
+
+@transpose_fp8.register_fake
+def _transpose_fake(codes):
+    return torch.empty_like(codes)
+
+
 def bf16_word(number):
     """Round an FP32 constant to the nearest BF16, as Atlas takes every vector input."""
     bits = int(np.float32(number).view(np.uint32))
@@ -168,4 +181,5 @@ def decompositions(design):
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
         "atlas_contract.peak_exponent.default": peak,
         "atlas_contract.pack_scaled.default": scaled,
+        "atlas_contract.transpose_fp8.default": partial(lower, "transpose_e4m3"),
     }
