@@ -11,9 +11,6 @@ from merlin.compiler.semantic.codegen import (
 NATIVE_PIPELINES = ("mandatory", "optimized")
 STAGING_STORAGE = ("dram", "vmem", "vmem-inputs")
 LOOPED_OPERAND_REUSE = ("ordered", "resident-a")
-QUANTIZED_OPERAND_REUSE = (
-    "ordered", "row-cache", "prefix-cache", "wide-cache", "paired-cache", "panel-cache",
-)
 
 
 @dataclass(frozen=True)
@@ -26,7 +23,6 @@ class CodegenOptions(GenericCodegenOptions):
     exponent_page_cache: bool = False
     staging_storage: str = "dram"
     looped_operand_reuse: str = "ordered"
-    quantized_operand_reuse: str = "ordered"
     exact_binary_lane_groups: bool = False
     exact_binary_vector_preflight: bool = False
     exact_cast_vector_preflight: bool = False
@@ -44,7 +40,6 @@ class CodegenOptions(GenericCodegenOptions):
             ("native_pipeline", NATIVE_PIPELINES),
             ("staging_storage", STAGING_STORAGE),
             ("looped_operand_reuse", LOOPED_OPERAND_REUSE),
-            ("quantized_operand_reuse", QUANTIZED_OPERAND_REUSE),
         ):
             if getattr(self, name) not in choices:
                 raise ValueError(f"{name} must be one of {', '.join(choices)}")
@@ -66,7 +61,7 @@ class CodegenOptions(GenericCodegenOptions):
             del record["application_deployment"]
         for name in (
             "native_pipeline", "adjacent_patterns", "exponent_page_cache", "staging_storage",
-            "looped_operand_reuse", "quantized_operand_reuse", "exact_binary_lane_groups",
+            "looped_operand_reuse", "exact_binary_lane_groups",
             "exact_binary_vector_preflight", "exact_cast_vector_preflight", "static_quantizer_sizing",
             "exact_binary_routes", "capture_postspill", "kernel_library",
         ):
@@ -102,7 +97,6 @@ def configure_codegen_parser(parser):
     for name, choices in (
         ("native_pipeline", NATIVE_PIPELINES), ("staging_storage", STAGING_STORAGE),
         ("looped_operand_reuse", LOOPED_OPERAND_REUSE),
-        ("quantized_operand_reuse", QUANTIZED_OPERAND_REUSE),
     ):
         parser.add_argument("--" + name.replace("_", "-"), choices=choices, default=None)
 
