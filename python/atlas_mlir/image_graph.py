@@ -49,7 +49,8 @@ ROOT = data_root()
 # The words with which the OOT compiler refuses an image for its size. Any other failure ends a deploy.
 TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reached|spill work limit exceeded"
                        "|entry control buffer limit exceeded|emitted image exceeds selected instruction memory"
-                       "|insufficient non-spillable working registers")
+                       "|insufficient non-spillable working registers"
+                       "|input or output tile index exceeds its VMEM bank")
 # The most held lines that a loop is planned with. A held line keeps a partial and a bias in the VMEM slots that hold
 # its tiles. This and the bound of `_held` are fitted to what the native compiler took, and they only save compiles:
 # an image that it refuses is cut again.

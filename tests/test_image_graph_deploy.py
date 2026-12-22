@@ -1003,6 +1003,34 @@ def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deplo
         assert "loop" not in load_image(tmp_path / "mixed" / group["symbol"] / "compiled/compile.json", design).abi
 
 
+def test_a_loop_whose_words_differ_from_its_tiles_ends_its_compile(deployed, tmp_path, monkeypatch):
+    """The words of a loop have no static proof, so the image compiler runs them against a replay of the tiles."""
+    import sys
+
+    from atlas_mlir.toolchain import bin_dir
+    sys.path.insert(0, str(ROOT / "tools"))
+    import compile as image_compiler
+
+    design, cases = deployed
+    program = PlacedProgram(_grid(design, 2, 40, 4), design)
+    _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
+    (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
+    context, replay, replays = cases[0]["source"].with_name("context.json"), image_compiler.replay_tiles, []
+
+    def replayed(tile_ir, wrong=0):
+        operands, (first, *rest) = replay(tile_ir)
+        replays.append(wrong)
+        return operands, [bytes([first[0] ^ wrong]) + first[1:], *rest]
+
+    monkeypatch.setattr(image_compiler, "replay_tiles", replayed)
+    image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "right", bin_dir())
+    assert replays == [0]  # the image is a loop, and it is run once
+    monkeypatch.setattr(image_compiler, "replay_tiles", lambda tile_ir: replayed(tile_ir, 1))
+    with pytest.raises(ValueError, match="result 0 of the looped image differs from a replay of its placed tiles"):
+        image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "wrong", bin_dir())
+    assert replays == [0, 1]
+
+
 @pytest.mark.parametrize("reason", (
     "atlas-opt died with <Signals.SIGSEGV: 11>", "timed out after 600s",
     "result 0 of the looped image differs from a replay of its placed tiles",
