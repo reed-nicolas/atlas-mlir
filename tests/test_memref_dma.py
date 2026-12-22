@@ -20,7 +20,8 @@ OUTPUT_OFFSET = 0x2000
 
 
 @unittest.skipUnless(DESIGN and FACTS and (BIN / "atlas-emit").is_file(),
-                     "set MERLIN_OOT_DESIGN and MERLIN_ATLAS_FACTS and build Atlas native tools")
+                     "set MERLIN_OOT_DESIGN, build the native tools, and set MERLIN_ATLAS_FACTS to the output of "
+                     "merlin circt extract (docs/merlin-oot.md)")
 class AtlasMemRefDMA(unittest.TestCase):
     def setUp(self):
         helper = tempfile.TemporaryDirectory()
