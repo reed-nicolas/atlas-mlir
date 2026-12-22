@@ -237,7 +237,7 @@ class PlacedStages:
         else:
             # The host may also run the panel layout of an authored site, and its FP32 casts.
             actual_host = actual_host - {name for name, call in source['occurrences'].items()
-                                         if call['target'] in _LAYOUT}
+                                         if call['site'] in sites and call['target'] in _LAYOUT}
         if actual_host != expected_host:
             raise Refusal('outlined host operations differ from capture')
         accounted = sites + [op['site'] for op in self.host_ops]
