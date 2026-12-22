@@ -166,7 +166,8 @@ def decompositions(design):
                             pattern_hint="unary_lane")
 
     def scaled(operands, metadata, _):
-        init, body = emit(operands[0], "exponent_scaled_e4m3_rne", exponent=operands[1])
+        init, body = emit(operands[0], "exponent_scaled_e4m3_rne", exponent=operands[1],
+                          limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
 
     def binary(semantics, hint, operands, metadata, _):

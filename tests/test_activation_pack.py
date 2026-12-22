@@ -85,7 +85,8 @@ def _lane_image(design, tmp_path, name, tiles, chain=1):
     else:
         codes = builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))
         body = func.FuncOp("forward", ([*[source] * tiles, scale], [codes] * tiles))
-        ops = [emit(arg, "exponent_scaled_e4m3_rne", exponent=body.args[-1]) for arg in body.args[:-1]]
+        limits = design.numerics["elementwise"]["pack_scaled"]["exponent"]
+        ops = [emit(arg, "exponent_scaled_e4m3_rne", exponent=body.args[-1], limits=limits) for arg in body.args[:-1]]
         results = [pair[1].results[0] for pair in ops]
     body.body.block.add_ops([*(op for pair in ops for op in pair if op is not None), func.ReturnOp(*results)])
     program = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([body])))

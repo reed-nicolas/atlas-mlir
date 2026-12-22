@@ -23,7 +23,7 @@ from m2m.bundle import write_manifest, write_program
 from m2m.contract_tile import tile
 from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
 from m2m.quantize.authored import AuthoredRule, rewrite
-from merlin.compiler.quantization.rows import RowQuantizer, _rms_chain
+from merlin.compiler.quantization.rows import RowQuantizer, rms_chain
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.compiler.interface.tiles import RECIPE_SET, reference_recipe, source_tiles
 from merlin.oot.repository import hooks
@@ -597,7 +597,7 @@ def _rms_chains(graph):
         return node.target is aten.to.dtype and node.args[1:] == (dtype,)
 
     for exit in graph.nodes:
-        if (match := _rms_chain(exit)) is None:
+        if (match := rms_chain(exit)) is None:
             continue
         (source, _, _, eps), chain = match
         calls = [*reversed(chain)]
