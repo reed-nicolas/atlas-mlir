@@ -6,14 +6,15 @@ Python only; the installed command always uses the fail-closed adapters below.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import json
-from multiprocessing import get_context
+from multiprocessing import active_children, get_context
 import os
 from pathlib import Path
-import shutil
+import signal
 import sys
 
 from .chiprunner.kit_manifest import system_path
@@ -159,6 +160,28 @@ def same_program(first, other, fixture):
         raise Refusal(f'fixture {fixture} compiles to another program than fixture 0: ' + ', '.join(differing))
 
 
+# More than the largest peak of one fixture so far, 46 GB. Its own peak is not known before its capture.
+FIXTURE_BYTES = 48 << 30
+
+
+def available_memory():
+    line, = (line for line in Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
+    return int(line.split()[1]) * 1024
+
+
+def stop(workers):
+    """Kill processes with everything they started. Each is stopped before its children are read, so none is missed."""
+    pending = [worker.pid for worker in workers]
+    for pid in pending:
+        with suppress(OSError):
+            os.kill(pid, signal.SIGSTOP)
+            for thread in Path(f'/proc/{pid}/task').glob('*/children'):
+                pending += map(int, thread.read_text().split())
+    for pid in pending:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
            runner_tools: Mapping[str, Path] | None = None, allow_retained=False) -> Path:
     from .deployment_pmu import export_profile
@@ -191,6 +214,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         status['host_vector_qualification'] = HOST_VECTOR_UNCHECKED
 
     def step(name, action):
+        if failed:
+            raise failed[0]
         if profile_hashes:
             check_hashes(profile_hashes)
         result = action()
@@ -220,11 +245,15 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             return stages.admit(context['export'], out, start)
         return stages.admit(context['export'], out)
 
-    pool, others = None, []
+    pool, others, failed, before = None, [], [], active_children()
 
-    def start(placed):
+    def start(placed, early=True):
+        """Start the other fixtures, before the first capture only when the free memory holds all of them."""
         nonlocal pool, others
-        if placed.fixture == 0 and len(placed.source.fixtures) > 1:
+        count = len(placed.source.fixtures)
+        if early and available_memory() < count * FIXTURE_BYTES:
+            return
+        if pool is None and placed.fixture == 0 and count > 1:
             from .deployment_link import step_workers
 
             # Every fixture is a complete deploy in its own folder. Processes, because most of the work holds the GIL.
@@ -232,12 +261,13 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             others = [pool.submit(deploy, export, out=out / 'fixtures' / str(case.index), jtag=jtag,
                                   allow_host_vector=allow_host_vector, runner_tools=runner_tools,
                                   stages=placed.for_fixture(case.index)) for case in placed.source.fixtures[1:]]
+            for other in others:
+                other.add_done_callback(lambda done: done.cancelled() or done.exception() and failed.append(done.exception()))
 
     try:
         arguments = step('admit', admit)
-        if pool is not None and status['provider'] != 'placed':
-            pool.shutdown()  # The first capture was refused later, and the retained provider has no other fixtures.
-            shutil.rmtree(out / 'fixtures', ignore_errors=True)
+        if status['provider'] == 'placed':
+            start(stages, early=False)
         step('compile Atlas OOT application', lambda: stages.build(arguments))
         bound = step('measure', lambda: stages.measure(context, arguments))
         if bound is not None:
@@ -278,6 +308,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             verify_placed_kit(out / 'kit', status)
             if stages.fixture == 0:
                 status['fixtures'] = len(stages.source.fixtures)
+                for other in wait(others, return_when=FIRST_EXCEPTION).done:
+                    other.result()
                 for case, other in zip(stages.source.fixtures[1:], others, strict=True):
                     same_program(out, other.result(), case.index)
             gate.verify()
@@ -285,11 +317,15 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
         if context.get('blocked'):
             # Blocked steps keep their step applications: the kit simulates, and live runs refuse.
             status.update(status='PACKAGED_BLOCKED', blocked=context['blocked'])
-    except Exception as error:
-        status['error'] = str(error)
-        raise
+    except BaseException as error:
+        first = failed[0] if failed else error
+        status['error'] = str(first) or type(first).__name__
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+            stop(set(active_children()) - set(before))
+        raise first
     finally:
         (out / 'deploy-status.json').write_text(json.dumps(status, indent=2) + '\n')
         if pool is not None:
-            pool.shutdown()  # Let every started fixture finish, so a failed deploy keeps all statuses.
+            pool.shutdown()
     return out

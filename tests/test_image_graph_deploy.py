@@ -9,6 +9,8 @@ import os
 import re
 from pathlib import Path
 import shutil
+import subprocess
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -357,17 +359,67 @@ class OneBrokenFixture(PlacedStages):
 
 
 @pytest.mark.parametrize("broken", (0, 1))
-def test_deploy_fails_with_either_fixture_and_keeps_both(cumsum, tmp_path, broken):
+def test_deploy_reports_the_first_broken_fixture(cumsum, tmp_path, broken):
     from atlas_mlir.deploy import deploy
 
     out = tmp_path / "deployment"
     with pytest.raises(ValueError, match=f"fixture {broken} is broken"):
         deploy(cumsum.root, out=out, stages=OneBrokenFixture(load_design(SPEC), cumsum, False, broken=broken))
-    first, second = (json.loads((root / "deploy-status.json").read_text()) for root in (out, out / "fixtures/1"))
+    first = json.loads((out / "deploy-status.json").read_text())
     assert first["status"] == "INCOMPLETE" and first["error"] == f"fixture {broken} is broken"
-    assert ("package" in first["completed"]) == (broken == 1)
-    assert second["status"] == ("PACKAGED" if broken == 0 else "INCOMPLETE")
-    assert second.get("error") == (None if broken == 0 else "fixture 1 is broken")
+
+
+@dataclass
+class InterruptedFixture(PlacedStages):
+    pid: Path = None
+
+    def build(self, out):
+        if self.fixture:
+            child = subprocess.Popen(["sleep", "600"], start_new_session=True)
+            self.pid.with_suffix(".new").write_text(str(child.pid))
+            self.pid.with_suffix(".new").rename(self.pid)
+            child.wait()
+        while not self.pid.exists():
+            time.sleep(0.1)
+        raise KeyboardInterrupt
+
+
+def test_an_interrupt_stops_the_other_fixture_and_its_children(cumsum, tmp_path):
+    from atlas_mlir.deploy import deploy
+
+    pid = tmp_path / "pid"
+    with pytest.raises(KeyboardInterrupt):
+        deploy(cumsum.root, out=tmp_path / "deployment", stages=InterruptedFixture(load_design(SPEC), cumsum, False, pid=pid))
+    status = Path(f"/proc/{pid.read_text()}/status")
+    for _ in range(50):
+        if not status.exists() or "State:\tZ" in status.read_text():
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the child of the other fixture still runs")
+    assert json.loads((tmp_path / "deployment/deploy-status.json").read_text())["error"] == "KeyboardInterrupt"
+
+
+@dataclass
+class RefusedCapture(PlacedStages):
+    def admit(self, export, out, start=None):
+        start(self)
+        raise ValueError("the capture is refused")
+
+
+@pytest.mark.parametrize("memory, stages, error", [
+    (2 * 48 << 30, RefusedCapture, "the others start"), ((2 * 48 << 30) - 1, RefusedCapture, "the capture is refused"),
+    (0, PlacedStages, "the others start")], ids=["early", "not-early", "after-the-capture"])
+def test_the_other_fixtures_start_early_only_when_the_memory_holds_all(cumsum, tmp_path, monkeypatch, memory, stages, error):
+    from atlas_mlir import deploy
+
+    def pool(*args, **kwargs):
+        raise ValueError("the others start")
+
+    monkeypatch.setattr(deploy, "available_memory", lambda: memory)
+    monkeypatch.setattr(deploy, "ProcessPoolExecutor", pool)
+    with pytest.raises(ValueError, match=error):
+        deploy.deploy(cumsum.root, out=tmp_path / "deployment", stages=stages(load_design(SPEC), cumsum, False))
 
 
 def _rewrite(path, old, new):
@@ -931,8 +983,9 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
     compiled, reason, most = [], "spill rewrite work limit reached (limit=256, used=256)", 4
 
     def compiler(root, path, *args, **kwargs):
-        compiled.append(len(PlacedProgram(path.read_text(), design).dispatches))
-        if compiled[-1] > most:
+        size = len(PlacedProgram(path.read_text(), design).dispatches)
+        compiled.append(size)
+        if size > most:
             raise RuntimeError(reason)
         return compile_oot(root, path, *args, **kwargs)
 

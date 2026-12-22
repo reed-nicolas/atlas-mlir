@@ -424,40 +424,6 @@ def test_deploy_reports_rule_refusal_and_requires_explicit_alternative(two_mlp, 
         deploy(two_mlp.root, out=tmp_path / "drift", allow_retained=True)
 
 
-def test_retained_deploy_keeps_no_fixture_of_a_capture_refused_after_its_goldens(two_mlp, tmp_path, monkeypatch):
-    from atlas_mlir import deploy
-    from atlas_mlir.deploy_authored import AuthoredStages
-    from atlas_mlir_native import export_capture
-
-    started = []
-
-    class Pool:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def submit(self, function, export, *, out, **kwargs):
-            out.mkdir(parents=True)
-            started.append(out)
-
-        def shutdown(self):
-            started.append("finished")
-
-    def refuse(*args):
-        raise export_capture.CaptureRefusal("late refusal")
-
-    def build(self, arguments):
-        assert started == [out / "fixtures/1", "finished"] and not (out / "fixtures").exists()
-        raise deploy.Refusal("reached retained build")
-
-    out = tmp_path / "deployment"
-    monkeypatch.setattr(deploy, "ProcessPoolExecutor", Pool)
-    monkeypatch.setattr(export_capture, "_save", refuse)
-    monkeypatch.setattr(AuthoredStages, "admit", lambda *args: None)
-    monkeypatch.setattr(AuthoredStages, "build", build)
-    with pytest.raises(deploy.Refusal, match="reached retained build"):
-        deploy.deploy(two_mlp.root, out=out, allow_retained=True)
-
-
 def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
     from atlas_mlir.deploy import deploy, digest
     from frozen_image import _compile
