@@ -42,6 +42,10 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
+# An image is one line of megabytes, and GCC's indentation warning reads the file again for every guarded statement.
+WARNINGS = ("-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation")
+
+
 def build_library(bundle, output):
     handoff = bundle / "application/handoff"
     source = output / "model-shim.c"
@@ -78,7 +82,7 @@ uint64_t model_counter(unsigned which) {
         if Path(name).name != name or name != f"{row['entry']}.native.o":
             raise ValueError("invalid native host phase member")
         native.append(handoff / name)
-    command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+    command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", *WARNINGS,
                "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native),
                "-Wl,--no-undefined", "-lm", "-o", str(library)]
     completed = subprocess.run(command, capture_output=True, text=True)
