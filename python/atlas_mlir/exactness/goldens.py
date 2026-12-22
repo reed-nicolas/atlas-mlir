@@ -499,7 +499,10 @@ def replay(hw, graph, units=None, *, depart=True):
                     return words.clamp_min(0).view(torch.bfloat16)
             return super().call_function(target, args, kwargs)
 
-    return Hardware(graph, unit='mxu1', compile=False, ipt_variant=VARIANT)
+    # torch.compile of the reference's own tiles takes about 20 s once, which only a large graph earns back.
+    products = sum(node.meta['val'].numel() * node.args[2].meta['val'].shape[-1]
+                   for node in graph.graph.nodes if node.target in hw.CONTRACTIONS)
+    return Hardware(graph, unit='mxu1', compile=products > 1 << 28, ipt_variant=VARIANT)
 
 
 def tensor_digest(value):
