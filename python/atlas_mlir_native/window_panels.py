@@ -40,6 +40,14 @@ def _same_nans(tiles, readers):
         for node in _layout(tiles))
 
 
+def _replace(signature, old, new):
+    """Let every reader of a call read another one. The signature names a call only when the program returns it."""
+    returned = any(user.op == "output" for user in old.users)
+    old.replace_all_uses_with(new)
+    if returned:  # A search of the signature costs as much as the model has weights.
+        signature.replace_all_uses(old.name, new.name)
+
+
 def _numbers(values):
     """Return the producing panels met so far, and a function that numbers the elements of a value.
 
@@ -238,8 +246,7 @@ def _retile(graph, signature, owners, calls, plan, start):
         results = [gather(blocks, fresh) for blocks in plan.results]
     gone = {old.name for old in calls}
     for old, node in zip(calls, results):
-        old.replace_all_uses_with(node)
-        signature.replace_all_uses(old.name, node.name)
+        _replace(signature, old, node)
         graph.erase_node(old)
     for node in reversed(plan.prepared):
         if owners[node.name] is own and not node.users:
@@ -330,8 +337,7 @@ def _panelize(graph, signature, origins, retile):
         source = inner.args[0]
         if any(getattr(node.meta["val"], key) != getattr(source.meta["val"], key) for key in ("shape", "dtype")):
             return
-        node.replace_all_uses_with(source)
-        signature.replace_all_uses(node.name, source.name)
+        _replace(signature, node, source)
         for dead in (node, inner):
             if not dead.users:
                 owners[dead.name].remove(dead.name)
@@ -384,8 +390,7 @@ def _panelize(graph, signature, origins, retile):
             panel = panels[(first - 1) // 1024]
             if (torch.equal(number(node), number(panel)) and node.meta["val"].dtype == panel.meta["val"].dtype
                     and _same_nans([node], node.users) and not _stranded(_layout([node]), {node}, [panel], number)):
-                node.replace_all_uses_with(panel)
-                signature.replace_all_uses(node.name, panel.name)
+                _replace(signature, node, panel)
     # A layout call that nothing reads any more is folded. check_sites puts the value of its site together
     # from the panels and the element numbers returned here.
     final = {id(owners[node.name]): node for node in graph.nodes if node.name in owners}
@@ -413,8 +418,7 @@ def _panelize(graph, signature, origins, retile):
         if node.target in (aten.reshape.default, aten.expand.default, aten.pad.default, aten.slice.Tensor):
             shared = layouts.setdefault((node.target, str(node.args), str(node.kwargs)), node)
             if shared is not node and len(owners[node.name]) > 1:
-                node.replace_all_uses_with(shared)
-                signature.replace_all_uses(node.name, shared.name)
+                _replace(signature, node, shared)
                 owners[node.name].remove(node.name)
                 graph.erase_node(node)
     for node in list(graph.nodes):
