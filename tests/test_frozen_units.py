@@ -457,6 +457,36 @@ def test_fp32_rms_chain_without_casts_rounds_its_input_once(tmp_path):
         assert row["words"] == 200 and 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
 
 
+class SmolVLMWithExpertModel(torch.nn.Module):
+    """An attention routine that several layers call. The exporter finds it by this name, and it never runs forward."""
+    num_attention_heads = num_key_value_heads = 1
+
+    def eager_attention_forward(self, mask, batch, width, *states):
+        q, k, v = (state.transpose(1, 2) for state in states)
+        return (torch.softmax(q @ k.mT * width ** -.5, -1) @ v).transpose(1, 2).reshape(batch, -1, width)
+
+
+class _SharedAttention(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn = SmolVLMWithExpertModel()
+        self.linear, self.second = torch.nn.Linear(32, 32, bias=False), torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x):
+        for layer in (self.linear, self.second):
+            x = layer(x).view(1, 32, 1, 32)
+            x = self.attn.eager_attention_forward(None, 1, 32, x, x, x)
+        return x
+
+
+def test_an_attention_site_that_two_layers_call_is_named_by_its_packs(tmp_path):
+    source = _export(tmp_path / "source", module=_SharedAttention, shapes=[(1, 32, 32)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    reports = json.loads((tmp_path / "capture/source.json").read_text())["reports"]
+    assert [r["overload"] for r in reports].count("atlas.qk_matmul.default") == 2
+    assert [r["overload"] for r in reports].count("atlas.pv_matmul.default") == 2
+
+
 class _InPlace(torch.nn.Module):
     """Operations that overwrite a linear's result, and a buffer filled slice by slice."""
 

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import operator
 import os
 from pathlib import Path
 import sys
@@ -84,14 +85,35 @@ def resolve_unit(policy, site, selected=None):
     return unit
 
 
+def product_site(node):
+    """Return the policy site that both packs of an attention product name, or None when neither names one.
+
+    The exporter tags each pack "<site>:<operand>" and matches by the tag. The module path is no name there,
+    because a module called through its forward carries the path of its caller.
+    """
+    atlas, tags = torch.ops.atlas, []
+    roles = {atlas.qk_matmul.default: 'qk', atlas.pv_matmul.default: 'pv'}.get(node.target, '')
+    for codes, role in zip((node.args[0], node.args[2]), roles):
+        if codes.target == torch.ops.aten.transpose.int:
+            codes = codes.args[0]
+        tag = (codes.args[0] if codes.target == operator.getitem else codes).args[6:7]
+        tags.append(tag[0].rpartition(':')[::2] if tag and tag[0] else (None, role))
+    if len({site for site, _ in tags}) > 1 or [role for _, role in tags] != list(roles):
+        raise ValueError(f'{node.name}: operands do not name one attention site: {tags}')
+    return tags[0][0] if tags else None
+
+
 def select_units(hw, graph, policy, selected=None):
     """Bind each contraction to its export site and the unit selected for that site."""
     selected = dict(selected or {})
     if not set(selected) <= set(policy['sites']):
         raise ValueError('selected units name unknown sites')
-    units, names = {}, {}
+    units, names, sites = {}, {}, {}
     for node in graph.graph.nodes:
         if node.op == 'call_function' and node.target in hw.CONTRACTIONS:
+            sites[node] = product_site(node)
+            if sites[node] is not None:
+                continue
             stack = node.meta.get('nn_module_stack')
             if not stack:
                 raise ValueError(f'{node.name} has no export site')
@@ -104,9 +126,9 @@ def select_units(hw, graph, policy, selected=None):
     if len(prefixes) != 1:
         raise ValueError(f'FX native sites do not determine one export wrapper prefix: {sorted(prefixes)}')
     prefix, = prefixes
-    for node, name in names.items():
-        site = name.removeprefix(prefix)
-        codes = (policy['sites'][site].get('weight') or {}).get('codes')
+    for node, site in sites.items():
+        site = names[node].removeprefix(prefix) if site is None else site
+        codes = (policy['sites'].get(site, {}).get('weight') or {}).get('codes')
         if codes is not None and (node.args[2].op, node.args[2].target) != ('get_attr', prefix + codes):
             raise ValueError(f'{node.name} does not read the weight codes of site {site}')
         unit = resolve_unit(policy, site, selected.get(site))

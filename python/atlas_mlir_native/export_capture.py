@@ -29,7 +29,7 @@ from merlin.oot.repository import hooks
 from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
-from atlas_mlir.exactness.goldens import hardware, replay, resolve_unit, select_units
+from atlas_mlir.exactness.goldens import hardware, product_site, replay, resolve_unit, select_units
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -749,9 +749,10 @@ def quantizer(design, source, bundle, bindings, selected=None):
                      "PV requires transposed V codes")
             right = right.args[0]
         packs = (_producer(left, sl), _producer(right, sr))
-        stack = node.meta.get("nn_module_stack")
-        _require(stack, "missing attention site")
-        name = list(stack.values())[-1][0].removeprefix(prefix)
+        name, stack = product_site(node), node.meta.get("nn_module_stack")
+        if name is None:
+            _require(stack, "missing attention site")
+            name = list(stack.values())[-1][0].removeprefix(prefix)
         site, other = policy["sites"].get(name, {}), fx["sites"].get(name, {})
         _require(site.get("kind") == "attention" and site["status"] == "quantized"
                  and {k: v for k, v in site.items() if k != "pack_plans"} ==
@@ -1463,7 +1464,8 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         site = bundle.metadata["policy"]["sites"][name]
         if site["kind"] == "attention":
             products = Counter(b.get("product") for b in bindings.values() if b["site"] == name)
-            _require(not products or products == Counter(("qk", "pv")), "incomplete attention product pair")
+            # A site that is called several times has one pair for each call.
+            _require(products == Counter(("qk", "pv") * products["qk"]), "incomplete attention product pair")
             expected[name] = products.total()
         elif site["kind"] != "embedding":
             expected[name] = int(site["weight"]["codes"] in carried)

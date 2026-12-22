@@ -38,6 +38,37 @@ def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
         goldens._row(aten.layer_norm.default, (x, [32], x[0]), {})
 
 
+@pytest.mark.parametrize("tags, expected", [
+    (("attn:q", "attn:k"), "attn"), (("", ""), "caller"), ((), "caller"),
+    (("attn:q", "other:k"), "one attention site"), (("attn:k", "attn:q"), "one attention site"),
+    (("attn:q", ""), "one attention site"), (("ghost:q", "ghost:k"), "ghost: missing policy"),
+])
+def test_a_product_takes_the_site_that_both_of_its_packs_name(tags, expected):
+    hw, graph, atlas = goldens.hardware(), torch.fx.Graph(), torch.ops.atlas
+    x, codes = graph.placeholder("x"), []
+    for tag in tags or (None, None):
+        pack = graph.call_function(atlas.quantize_act.default, (
+            x, "dynamic", "head", "ref", None, "uint8", *([] if tag is None else [tag])))
+        codes.append(graph.call_function(goldens.operator.getitem, (pack, 0)))
+    calls = [graph.call_function(atlas.qk_matmul.default, (codes[0], 0, codes[1], 0))]
+    if tags == ("attn:q", "attn:k"):
+        p, v = (graph.call_function(goldens.operator.getitem, (graph.call_function(atlas.quantize_act.default, (
+            x, "dynamic", "head", "ref", None, "uint8", tag)), 0)) for tag in ("attn:p", "attn:v"))
+        v = graph.call_function(torch.ops.aten.transpose.int, (v, -1, -2))
+        calls.append(graph.call_function(atlas.pv_matmul.default, (p, 0, v, 0)))
+    if not any(tags):  # and no pack at all
+        calls.append(graph.call_function(atlas.qk_matmul.default, (x, 0, x, 0)))
+    for node in calls:  # the path of the caller
+        node.meta["nn_module_stack"] = {"": ("caller", "")}
+    policy = {"accumulate": {}, "sites": {name: {} for name in ("attn", "other", "caller")}}
+    module = SimpleNamespace(graph=graph)
+    if expected in policy["sites"]:
+        assert {site for site, _ in goldens.select_units(hw, module, policy).values()} == {expected}
+    else:
+        with pytest.raises(ValueError, match=expected):
+            goldens.select_units(hw, module, policy)
+
+
 def test_units_are_named_without_the_export_wrapper():
     hw, graph = goldens.hardware(), torch.fx.Graph()
     call = torch.ops.atlas.qlinear.default
