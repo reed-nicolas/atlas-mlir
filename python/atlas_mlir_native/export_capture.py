@@ -995,7 +995,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     checked = {r["site"] for r in reports} | {n.name for n in original.graph.nodes if n.target in _WINDOWS}
     device = {site: calls for site, calls in lowered.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
-    row_capture.expand_rows(converted, design)
+    row_programs = row_capture.expand_rows(converted, design)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
                           outputs=outputs)
@@ -1012,7 +1012,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "golden_seal_sha256": sha256_file(output / "goldens/seal.json"),
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
-        "host_operations": _host_operations(original, reports),
+        "host_operations": _host_operations(original, reports), "row_programs": row_programs,
         # Live ports carry row-major 32 by 32 panels of these logical tensors (see panels and assemble).
         "panels": {"input": layout and list(layout), "output": list(shapes[0]) if panelled else None},
     })

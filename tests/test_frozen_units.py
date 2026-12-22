@@ -4,18 +4,23 @@ from functools import partial
 import json
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 from safetensors.torch import load_file
 
+from atlas_mlir.deploy import Refusal
+from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
 from atlas_mlir_native.export_capture import assemble, capture, output_ports, panels
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.row_capture import spelled
+from examples.designs.atlas.spec import rows
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
@@ -242,6 +247,27 @@ def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
                                 torch.nn.RMSNorm(20, elementwise_affine=False))
     out = tmp_path / "placed"
     _place(_export(tmp_path / "source", shape=(1, 5, 20), row=norms, before=True), out, {"1": "mxu1"})
+    # Deploy generates each recorded program again and refuses any difference.
+    source = json.loads((out / "source.json").read_text())
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    layer, rms = source["row_programs"]
+    assert [(r["program"], r["width"]) for r in (layer, rms)] == [("layer_norm", 20), ("rms_norm", 20)]
+
+    def check(records, design=design):
+        PlacedStages._check_rows(SimpleNamespace(design=design), {"row_programs": records}, out / "deployed.pt2")
+
+    check([layer, rms])
+    for records in ([layer], [], [layer, {**rms, "width": 21}], [layer, {**rms, "stages_sha256": "0" * 64}],
+                    [layer, {**rms, "design_sha256": "0" * 64}]):
+        with pytest.raises(Refusal, match="generated row programs differ"):
+            check(records)
+    first, *stages = rows.span("rms_norm", 20)["stages"]
+    changed = {**rows.span("rms_norm", 20), "stages": [[*first[:-1], 0], *stages]}
+    with patch.object(rows, "span", lambda *_: changed), pytest.raises(Refusal, match="generated row programs differ"):
+        check([layer, rms])
+    other = {k: v for k, v in design.software["row_programs"].items() if k != "silu"}
+    with pytest.raises(Refusal, match="design mismatch"):
+        check([layer, rms], replace(design, software={**design.software, "row_programs": other}))
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):

@@ -205,6 +205,18 @@ class PlacedStages:
         for name, entry in manifest['files'].items():
             self.hashes[str(bundle / 'forward' / name)] = entry['sha256']
 
+    def _check_rows(self, source, saved):
+        """Compare the recorded row programs with those generated again for the calls of the saved graph."""
+        import torch
+        from atlas_mlir_native.row_capture import row_programs
+
+        try:
+            programs = row_programs(self.design, torch.export.load(saved))
+        except ValueError as error:
+            raise Refusal(str(error)) from error
+        if source['row_programs'] != programs:
+            raise Refusal('generated row programs differ from the design')
+
     def measure(self, context, out):
         source = _read(out / 'capture/source.json')
         seal = out / 'capture/goldens/seal.json'
@@ -215,6 +227,7 @@ class PlacedStages:
         if (source['fixture'] != self.fixture or source['source_files'] != self.source.inventory
                 or source['bundle_sha256'] != digest(out / 'capture/bundle/bundle.json')):
             raise Refusal('placed capture differs from the selected source')
+        self._check_rows(source, out / 'capture/deployed.pt2')
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
         self.host_ops = source['host_operations']
         expected_host = {name for op in self.host_ops for name in source['lineage'][op['site']]}
