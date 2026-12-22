@@ -33,7 +33,7 @@ rows = design_rows()
 
 
 def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False, module=None,
-            shapes=None, dtype=torch.bfloat16):
+            shapes=None, dtype=torch.bfloat16, cases=None):
     activate()
     from exporter import quant_export
     from scripts.tile_flow.export_module import export_module
@@ -59,7 +59,7 @@ def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, b
         return torch.nn.Sequential(torch.nn.Linear(32, 32), torch.nn.ReLU(),
                                    torch.nn.Linear(32, 32), torch.nn.ReLU()).bfloat16()
 
-    cases = [tuple(torch.randn(s, dtype=dtype, generator=torch.Generator().manual_seed(seed + 10 * i))
+    cases = cases or [tuple(torch.randn(s, dtype=dtype, generator=torch.Generator().manual_seed(seed + 10 * i))
                    for i, s in enumerate(shapes or [shape or (32, width)])) for seed in (41, 42)]
     # Use the exporter's actual permission arguments, which export_module does not expose.
     export = partial(quant_export.export, allowed_mxu=allowed, site_allowed_mxu=sites)
@@ -650,6 +650,51 @@ def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, sha
     # Sigmoid sends each zero-padded lane to 0.5. A crop or a zero weight column discards it.
     matrix = assemble(rows, (32, 64))
     assert len(rows) == 2 and torch.all(matrix[5:] == 0.5) and torch.all(matrix[:, 40:] == 0.5)
+
+
+class _Timestep(torch.nn.Module):
+    """The sinusoidal embedding of live integer steps beside one of fixed positions."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(160, 50)
+        self.register_buffer("positions", torch.arange(5))
+
+    def forward(self, steps):
+        frequencies = torch.exp(torch.arange(40) * -0.2)[None]
+        angles, fixed = steps[:, None] * frequencies, self.positions[:, None] * frequencies
+        table = torch.cat([angles.sin(), angles.cos(), fixed.sin(), fixed.cos()], -1)
+        return self.linear(table.to(torch.bfloat16))
+
+
+# Penguin and atlas-torchao disagree on the sine and cosine of 100000. Only the last case lies within steps 0 to 99.
+STEPS = [(torch.tensor(steps),) for steps in ([0, 1, 97, 500, 999], [3, 40, 250, 100000, 80], [0, 25, 62, 88, 99])]
+
+
+@pytest.mark.parametrize("panels", [False, True])
+def test_a_live_timestep_takes_its_sine_and_cosine_from_the_tables(tmp_path, panels):
+    source = _export(tmp_path / "source", module=_Timestep, cases=STEPS)
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    for fixture in range(2):
+        out = tmp_path / str(fixture)
+        capture(ROOT, design, source.root, out, fixture=fixture, panels=panels)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    rules = {r["site"]: r["rule"] for r in record["reports"]}
+    assert [rules.get(site) for site in ("mul_1", "sin", "cos")] == ["atlas.mul_bf16", "sin", "cos"]
+    # No step reaches the frequencies or the fixed positions, so they stay on the host.
+    reasons = {op["site"]: op["reason"] for op in record["host_operations"] if "reason" in op}
+    assert reasons.keys() == {"mul", "mul_2", "sin_1", "cos_1"} and all(reasons.values())
+    assert "live timestep" in reasons["sin_1"]
+    cases = json.loads((out / "goldens/seal.json").read_text())["cases"]
+    for case, approved in zip(cases, (False, False, True), strict=True):
+        rows = case["bf16_vpu_rows"]
+        assert [rows[site]["program"] for site in ("mul_1", "sin", "cos")] == ["mul", "sin", "cos"]
+        assert not rows.keys() & reasons.keys()
+        for site in ("mul_1", "sin", "cos"):
+            assert rows[site]["departure"].startswith(goldens.STEP)
+            assert rows[site]["approved_departure"] is approved
+            assert rows[site]["input_cast"] == "bfloat16" and rows[site]["words"] == 200
+        assert rows["sin"]["words_changed"] and rows["cos"]["words_changed"]
 
 
 class _DivLinear(torch.nn.Module):

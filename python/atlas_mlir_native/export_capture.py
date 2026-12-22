@@ -29,7 +29,7 @@ from merlin.oot.repository import hooks
 from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
-from atlas_mlir.exactness.goldens import hardware, product_site, replay, resolve_unit, select_units
+from atlas_mlir.exactness.goldens import hardware, product_site, replay, resolve_unit, select_units, timestep
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -42,6 +42,7 @@ _LANES = {torch.ops.aten.mul.Tensor: torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.aten.neg.default: torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.aten.add.Tensor: torch.ops.atlas_contract.bias_bf16.default,
           torch.ops.aten.sub.Tensor: torch.ops.atlas_contract.sub_bf16.default}
+_ANGLES = (torch.ops.aten.sin.default, torch.ops.aten.cos.default)
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -193,7 +194,9 @@ def _join(parts, dim):
 
 
 def _split(x):
-    """The traced form of panels, for a value computed inside the program. A device panel holds no FP32."""
+    """The traced form of panels, for a value computed inside the program. A device panel holds no FP32 or integer."""
+    if x.dtype == torch.int64:
+        x = _cast(x, torch.float32)
     if x.dtype == torch.float32:
         x = _cast(x, BF16)
     if x.ndim != 2:
@@ -219,15 +222,16 @@ def _crop(parts, shape):
     return result if len(leading) == 1 else result.reshape(*leading, width)
 
 
-def _check_lanes(node):
+def _check_lanes(node, fixed=()):
     result = node.meta["val"]
+    types = (BF16, torch.float32, torch.int64) if timestep(node, fixed) else (BF16, torch.float32)
     if (node.kwargs or result.ndim < 2 or not result.numel() or result.device.type != "cpu"
-            or any(arg.meta["val"].dtype not in (BF16, torch.float32) if isinstance(arg, torch.fx.Node)
+            or any(arg.meta["val"].dtype not in types if isinstance(arg, torch.fx.Node)
                    else type(arg) not in (int, float) for arg in node.args)):
         return "requires nonempty CPU BF16 or FP32 tensors or constants and a result of rank two or more"
 
 
-def _check_transpose(node):
+def _check_transpose(node, fixed=()):
     codes, *dims = node.args
     value = codes.meta["val"]
     if (node.kwargs or value.ndim < 2 or sorted(d % value.ndim for d in dims) != [value.ndim - 2, value.ndim - 1]
@@ -252,15 +256,24 @@ def _transpose(x, *dims):
     return turned
 
 
+def _check_angle(node, fixed=()):
+    product = node.args[0]
+    # The rewrite checks again after it placed the product. No other placed product takes an integer.
+    if not timestep(product, fixed) and not (product.target is _product and any(
+            arg.meta["val"].dtype == torch.int64 for arg in product.all_input_nodes)):
+        return "requires the product of a live timestep and its frequencies"
+
+
 # A refused site of these stays on the host as exported, and its receipt gives the reason.
-_HOSTED = {**dict.fromkeys(_LANES, _check_lanes), torch.ops.aten.transpose.int: _check_transpose}
+_HOSTED = {**dict.fromkeys(_LANES, _check_lanes), **dict.fromkeys(_ANGLES, _check_angle),
+           torch.ops.aten.transpose.int: _check_transpose}
 
 
 def _lanes(operation, x, y):
     """Run a lane operation on the padded panels of logical host values.
 
-    Each FP32 operand is rounded once to BF16, and the result returns in the exported type, which a scalar
-    tensor does not widen.
+    Each FP32 or integer operand is rounded once to BF16, and the result returns in the exported type, which a
+    scalar tensor does not widen.
     """
     if not isinstance(y, torch.Tensor):
         parts = [operation(tile, None, vector_capture.bf16_word(y)) for tile in _split(x)]
@@ -865,8 +878,9 @@ def _host_operations(source, reports):
     absorbed = {*chains, *(n for _, _, calls in chains.values() for n in calls)}
     sites, overloads = ({r[key] for r in reports} for key in ("site", "overload"))
     overloads -= {str(target) for target in _HOSTED}  # only these run on both sides
+    fixed = {s.arg.name for s in source.graph_signature.input_specs} - set(source.graph_signature.user_inputs)
     return [{"site": n.name, "target": str(n.target)}
-            | ({"reason": _HOSTED[n.target](n)} if n.target in _HOSTED else {})
+            | ({"reason": _HOSTED[n.target](n, fixed)} if n.target in _HOSTED else {})
             for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem
             and n not in absorbed and n.name not in sites and str(n.target) not in overloads]
 
@@ -950,7 +964,9 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         if len(leading) != 1:
             node, layout = claim(node, torch.ops.aten.reshape.default)
             _require(layout == [-1, width], "changed activation layout")
-        return uncast(node, BF16) if (operand or site.args[0]).meta["val"].dtype == torch.float32 else node
+        dtype = (operand or site.args[0]).meta["val"].dtype
+        node = uncast(node, BF16) if dtype in (torch.float32, torch.int64) else node
+        return uncast(node, torch.float32) if dtype == torch.int64 else node
 
     def product(node, binding):
         left, sl, right, sr = site.args[:4]

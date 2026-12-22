@@ -4,7 +4,7 @@ Codes use signless i8 MLIR storage with code_dtype=uint8. Exponents use i32
 storage with exponent_dtype=int32; they are data, not integer scale attributes.
 """
 from xdsl.dialects.builtin import (BFloat16Type, Float16Type, Float32Type, Float64Type,
-                                   FloatAttr, IntegerAttr, IntegerType, StringAttr, TensorType, bf16, f32, i64)
+                                   FloatAttr, IntegerAttr, IntegerType, StringAttr, TensorType, bf16, f32)
 from xdsl.ir import Dialect
 from xdsl.irdl import (IRDLOperation, attr_def, irdl_op_definition, operand_def, opt_attr_def,
                        opt_operand_def, result_def, traits_def, var_operand_def)
@@ -135,12 +135,7 @@ class RowOp(IRDLOperation):
         y = self.rhs.type if self.rhs is not None else None
         if (self.epsilon is not None) != (self.program.data in ("rms_norm", "layer_norm")):
             raise VerifyException("incorrect row epsilon binding")
-        if self.program.data == "phase":
-            if (y is None or x.element_type != i64 or y.element_type != f32
-                    or x.get_shape()[1:] != (1,) or y.get_shape()[:-1] != (1,)
-                    or out != TensorType(f32, (x.get_shape()[0], y.get_shape()[1]))):
-                raise VerifyException("phase needs a timestep column and a frequency row")
-        elif x != out or x.element_type not in (bf16, f32):
+        if x != out or x.element_type not in (bf16, f32):
             raise VerifyException("row program must preserve BF16 or FP32 input type")
         elif self.program.data == "residual_add":
             if x != y or x.element_type != bf16 or len(x.get_shape()) < 2:
