@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from math import prod
+from pathlib import Path
 import runpy
 
 from . import deployment_gate, deployment_kit, deployment_link
@@ -194,6 +195,7 @@ class PlacedStages:
     jtag: bool
     fixture: int = 0
     selection: dict | None = None
+    sealed: Path | None = None  # The goldens folder of the first capture, for the captures after it.
 
     objects = staticmethod(deployment_link.with_simulation_objects)
     bind = staticmethod(deployment_gate.bind)
@@ -207,11 +209,12 @@ class PlacedStages:
         from atlas_mlir_native.export_capture import capture
 
         self.source.verify_unchanged()
-        capture(data_root(), self.design, export, out / 'capture', fixture=self.fixture, panels=True)
+        capture(data_root(), self.design, export, out / 'capture', fixture=self.fixture, panels=True,
+                sealed=self.sealed)
+        self.sealed = out / 'capture/goldens'
         return out
 
     def _compile(self, interface, compiled):
-        from pathlib import Path
         from merlin.runtime.device_image import load_image
         from . import image_graph
 
