@@ -9,6 +9,7 @@ import sys
 import tracemalloc
 
 import pytest
+from atlas_mlir.image_graph import BLOCK_WORDS, HELD_LINES
 from atlas_mlir.toolchain import bin_dir
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,12 +147,13 @@ def test_one_held_line_is_a_loop_only_where_straight_code_does_not_fit(tmp_path,
     assert ("loop" in abi) == loops and image(tmp_path, virtual)
 
 
-@pytest.mark.parametrize("held, bias", [*((held, True) for held in range(1, 9)), (8, "tile")])
+@pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True)])
 def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias):
-    # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots. The planner (`_held` in
-    # atlas_mlir.image_graph) takes up to 8 held lines with K + 5 slots each, and this is that edge.
-    abi = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
-    steps = abi["spill_window_bytes"] // abi["register_bytes"] // held - 5
+    # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots, and a round has a product for each
+    # held tile. The planner (`_held` in atlas_mlir.image_graph) takes up to 12 held lines, and this is that edge.
+    limits = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
+    steps = BLOCK_WORDS // (11 * held + 6)
+    assert held <= HELD_LINES and held * (steps + 5) * limits["register_bytes"] <= limits["loop_spill_window_bytes"]
     virtual, abi = lower(tmp_path, rectangle(held + 1, held, steps, bias=bias, relu=True))
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
 
