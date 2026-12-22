@@ -404,6 +404,10 @@ def test_capture_refuses_changed_host_operation(cumsum, deployed, fault, error):
         capture.lineage(original, changed, receipt["reports"], receipt["bindings"], design)
 
 
+def _framed(capacity, slots):
+    return dict(capacity, frame_bytes=slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"])
+
+
 def _host_only(row):
     """The cumsum host region alone, placed with the source program's unit table."""
     source = ir.parse(row["source"].read_text())
@@ -446,16 +450,19 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     chain.write_text(_chain(row))
     program = PlacedProgram(chain.read_text(), design)
     assert list(plan_images(program, capacity)) == [tuple(range(10))]
-    split = plan_images(program, dict(capacity, input_slots=3))
+    split = plan_images(program, _framed(capacity, 4))
     assert len(split) == 2 and [i for group in split for i in group] == list(range(10))
     program.image_graph(split)
     with pytest.raises(ValueError, match="placement must split"):
-        plan_images(program, dict(capacity, input_slots=0))
+        plan_images(program, _framed(capacity, 1))
     # Only a BF16 row at or above the PACK scratch splits an image with a PACK. A tile above it loads through DMA.
     first, last = [i for i, v in enumerate(program.image_ports(program.dispatches)[0]) if len(v.type.get_shape()) == 1]
     assert len(plan_images(program, dict(capacity, pack_input_slots=last + 1))) == 1
     low = plan_images(program, dict(capacity, pack_input_slots=first + 1))
     assert len(low) == 2 and len(program.image_ports(program.dispatches[:len(next(iter(low)))])[0]) > first + 1
+    # An image without a PACK keeps its rows in the whole input window.
+    assert [len(image) for image in split] == [6, 4]
+    assert [len(image) for image in plan_images(program, dict(_framed(capacity, 4), row_input_slots=2))] == [6, 2, 2]
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
@@ -500,7 +507,9 @@ def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, mo
     assert [group["indices"] for group in record["groups"]] == [list(range(5)), list(range(5, 10))]
 
 
-def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path):
+@pytest.mark.parametrize("slots, most", ((None, None), (130, None), (None, 130)))
+def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, monkeypatch, slots, most):
+    from atlas_mlir import image_graph
     from atlas_mlir.image_graph import CapacityError, image_capacity, link
     from atlas_mlir_native.export_capture import capture, panels
     from merlin.oot.repository import hooks
@@ -509,7 +518,20 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path):
 
     design = load_design(SPEC)
     capacity = image_capacity(design)
-    # Two columns read the same 65 activation tiles and 65 weight tiles each, so no image holds even one whole chain.
+    if slots:  # A frame that holds no whole chain with its operand tiles.
+        capacity = _framed(capacity, slots)
+        monkeypatch.setattr(image_graph, "image_capacity", lambda *_: capacity)
+    if most:  # A compiler that refuses the whole program and takes its halves.
+        compile_oot = image_graph.compile_oot
+
+        def compiler(root, path, *args, **kwargs):
+            if len(PlacedProgram(path.read_text(), design).dispatches) > most:
+                raise RuntimeError("spill rewrite work limit reached")
+            return compile_oot(root, path, *args, **kwargs)
+
+        monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    # Two columns read the same 65 activation tiles and 65 weight tiles each. Their bias rows come after those tiles, above
+    # the PACK scratch, so no image holds the whole program.
     source = _export(tmp_path / "source", shapes=[(32, 2080)], module=lambda: torch.nn.Sequential(
         OrderedDict(linear=torch.nn.Linear(2080, 64))))
     bundle = capture(ROOT, design, source.root, tmp_path / "placed")
@@ -522,7 +544,7 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path):
     program = PlacedProgram(interface.read_text(), design)
     whole = tuple(range(len(program.dispatches)))
     entry = ir.entry_function(program.module).body.block.args
-    assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["input_slots"]
+    assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["row_input_slots"]
     with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
         link(interface, tmp_path / "whole", selection={whole: "whole"}, **options)
 
@@ -533,26 +555,29 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path):
     planned = (out / record["source"]).read_text()
     assert sha256(planned.encode()).hexdigest() == record["source_sha256"] and planned != interface.read_text()
     program = PlacedProgram(planned, design)
-    image = {}
+    image, ports = {}, []
     for n, group in enumerate(record["groups"]):
         rows = [program.dispatches[i] for i in group["indices"]]
         image.update((row.call, n) for row in rows)
         abi = load_image(out / group["symbol"] / "compiled/compile.json", design).abi
-        assert all(len(abi[f"{side}s"]) <= capacity[f"{side}_slots"] for side in ("input", "output"))
+        ports.append(len(abi["inputs"]))
         if any(row.mapping == "pack_fp8" for row in rows):
             assert all(port["index"] < capacity["pack_input_slots"]
                        for port in abi["inputs"] if port["layout"] == "bf16_row")
+    # The tiles of one image go through DMA staging past the end of the native input window.
+    assert (max(ports) > capacity["row_input_slots"]) == (slots is None)
+    assert not most or max(len(group["indices"]) for group in record["groups"]) <= most
     calls = [op for op in ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops
              if isinstance(op, CallOp)]
     # Each matmul after the first is seeded by the partial of the one before it, and a cut hands it to a later image.
     tiles = [row.call for row in program.dispatches if row.is_tile]
     seeds = [(image[v.owner], image[call]) for call in tiles for v in call.arguments if v.owner in tiles]
     cuts = [(a, b) for a, b in seeds if a != b]
-    assert len(seeds) == len(tiles) - 2 == 128 and cuts and all(a < b for a, b in cuts)
+    assert len(seeds) == len(tiles) - 2 == 128 and all(a < b for a, b in cuts)
     assert all("bf16" in [v.type.element_type.name for v in calls[b].arguments if v.owner is calls[a]] for a, b in cuts)
 
-    # Both chains cross the one cut in K together, and each activation is packed and read by both in one image.
-    assert Counter(cuts) == {(0, 1): 2}
+    # Both chains cross each cut in K together, and each activation is packed and read by both in one image.
+    assert set(Counter(cuts).values()) == ({2} if slots else set())
     packs = [row.call for row in program.dispatches if row.mapping == "pack_fp8"]
     assert len(packs) == 65 and all(image[use.operation] == image[call] for call in packs
                                     for value in call.results for use in value.uses)
@@ -616,23 +641,21 @@ def test_balance_independent_chains_with_a_shared_weight():
     entry.update_function_type()
     program = PlacedProgram(ir.print_generic(module), design)
     capacity = image_capacity(design)
-    assert list(plan_images(program, dict(capacity, input_slots=5))) == [(0, 1, 2, 3)]
+    assert list(plan_images(program, _framed(capacity, 9))) == [(0, 1, 2, 3)]
     # Three chains fit, but two equal images avoid a smaller tail.
-    assert list(plan_images(program, dict(capacity, input_slots=4))) == [(0, 1), (2, 3)]
+    assert list(plan_images(program, _framed(capacity, 7))) == [(0, 1), (2, 3)]
 
 
-def test_neighbouring_chains_split_k_to_load_each_tile_once():
-    from atlas_mlir.image_graph import _cuts, image_capacity, plan_images
+def _grid(design, rows, columns, depth):
+    """Chains of MXU1 steps, one for each pair of a row of activations and a column of weights."""
     from merlin.compiler.interface.tiles import PINS, tile_program
     from merlin.compiler.placement import outlined
 
-    design = load_design(SPEC)
     module = ir.parse(tile_program(design, "mxu1_matmul", outlined=True))
     entry = ir.entry_function(module)
     block = entry.body.block
     row, = outlined.dispatches(module)
     pins, output, ret = {key: row.attributes[key] for key in PINS}, row.call.results[0].type, block.last_op
-    rows, columns, depth = 2, 2, 16
     activations, weights = ([[block.insert_arg(block.args[side].type, len(block.args)) for _ in range(depth)]
                              for _ in range(count)] for side, count in enumerate((rows, columns)))
     outputs, shared = [], {}
@@ -648,14 +671,24 @@ def test_neighbouring_chains_split_k_to_load_each_tile_once():
     block.erase_op(row.call)
     module.body.block.erase_op(row.function)
     entry.update_function_type()
-    program = PlacedProgram(ir.print_generic(module), design)
+    return ir.print_generic(module)
+
+
+def test_neighbouring_chains_split_k_to_load_each_tile_once():
+    from atlas_mlir.image_graph import _cuts, image_capacity, plan_images
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    depth = 16
+    text = _grid(design, 2, 2, depth)
+    program = PlacedProgram(text, design)
 
     def traffic(calls, plan):
         ports = [program.image_ports([calls[i] for i in image]) for image in plan]
         return [[sum(v.type.element_type.bitwidth * 128 for v in side) for side in image] for image in ports]
 
     # One chain fills an image, so the plan in the order of capture loads each of the 64 operand tiles twice.
-    capacity = dict(image_capacity(design), input_slots=2 * depth)
+    capacity = _framed(image_capacity(design), 2 * depth + 4)
     cuts = _cuts(program, program.dispatches, capacity)
     assert traffic(program.dispatches, [range(a, b) for a, b in zip(cuts, cuts[1:])]) == [[32 * 1024, 2048]] * 4
     chains = {call: n // depth for n, call in enumerate(row.call for row in program.dispatches)}
@@ -673,9 +706,94 @@ def test_neighbouring_chains_split_k_to_load_each_tile_once():
     program.module.verify()
     program.image_graph(plan)
     # Chains that share an image already stay in the order of capture.
-    whole = PlacedProgram(ir.print_generic(module), design)
+    whole = PlacedProgram(text, design)
     assert list(plan_images(whole, image_capacity(design))) == [tuple(range(len(chains)))]
-    assert ir.print_generic(whole.module) == ir.print_generic(module)
+    assert ir.print_generic(whole.module) == text
+
+
+def test_an_image_holds_only_what_the_compiler_can_spill(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    # Four chains read 100 activation tiles in each of two rows and 100 weight tiles in each of two columns. The ports fit
+    # one frame, but 300 tiles wait for a later chain, more than the registers and the spill window hold.
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 2, 100))
+    options = dict(design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
+    whole = {tuple(range(400)): "whole"}
+    with pytest.raises(image_graph.CapacityError, match="selected image whole exceeds image capacity"):
+        image_graph.link(source, tmp_path / "selected", selection=whole, **options)
+    with monkeypatch.context() as unchecked:
+        unchecked.setattr(image_graph, "_holds", lambda *_: True)
+        with pytest.raises(RuntimeError, match="limit reached|exhausted"):
+            image_graph.link(source, tmp_path / "unchecked", selection=whole, **options)
+
+    # The compiler takes each planned image at once. The split in K loads each of the 400 tiles once.
+    compiled, compile_oot = [], image_graph.compile_oot
+    monkeypatch.setattr(image_graph, "compile_oot", lambda *a, **k: compiled.append(a[1]) or compile_oot(*a, **k))
+    record = image_graph.link(source, tmp_path / "linked", **options)
+    program = PlacedProgram((tmp_path / "linked/placed.mlir").read_text(), design)
+    ports = [program.image_ports([program.dispatches[i] for i in group["indices"]])[0] for group in record["groups"]]
+    assert len(compiled) == len(ports) == 2 and max(map(len, ports)) > image_graph.image_capacity(design)["row_input_slots"]
+    assert sum(v.type.element_type.bitwidth == 8 for side in ports for v in side) == 400
+
+
+def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    row = cases[0]
+    chain = tmp_path / "chain.mlir"
+    chain.write_text(_chain(row))
+    options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
+    capacity, compile_oot = image_graph.image_capacity(design), image_graph.compile_oot
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *_: _framed(capacity, 4))
+    compiled, reason, most = [], "spill rewrite work limit reached (limit=256, used=256)", 4
+
+    def compiler(root, path, *args, **kwargs):
+        compiled.append(len(PlacedProgram(path.read_text(), design).dispatches))
+        if compiled[-1] > most:
+            raise RuntimeError(reason)
+        return compile_oot(root, path, *args, **kwargs)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    record = image_graph.link(chain, tmp_path / "linked", **options)
+    sizes = [len(group["indices"]) for group in record["groups"]]
+    # The plan is an image of six and one of four. The one of four compiles once.
+    assert sorted(compiled[:2]) == [4, 6] and sizes[-1] == 4 and sum(sizes) == 10
+    assert sorted(compiled[2:]) == sorted(sizes[:-1]) and len(sizes) > 2
+    assert sorted(path.name for path in (tmp_path / "linked").iterdir() if path.is_dir()) == [
+        group["symbol"] for group in record["groups"]]
+
+    # A selection of the caller, one dispatch, and any other failure keep the reason of the compiler.
+    compiled.clear()
+    with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
+        image_graph.link(chain, tmp_path / "own", selection={tuple(range(6)): "first", tuple(range(6, 10)): "last"}, **options)
+    assert len(compiled) == 2
+    most = 0
+    with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
+        image_graph.link(chain, tmp_path / "single", **options)
+    assert compiled[-1] == 1
+    compiled.clear()
+    reason = "the record differs from its program"
+    with pytest.raises(RuntimeError, match="the record differs"):
+        image_graph.link(chain, tmp_path / "other", **options)
+    assert len(compiled) <= 2
+
+
+def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path):
+    from atlas_mlir.image_graph import CapacityError, image_capacity, link
+
+    design, cases = deployed
+    # The data window starts 256 KiB before the next MiB, which no frame may cross.
+    assert image_capacity(design)["frame_bytes"] == 1 << 20 and image_capacity(design, True)["frame_bytes"] == 256 << 10
+    context = json.loads(cases[0]["source"].with_name("context.json").read_text())
+    (tmp_path / "context.json").write_text(json.dumps(context | {"atlas_placement": "onchip"}))
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 2, 32))
+    with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
+        link(source, tmp_path / "linked", design=design, design_path=SPEC, context=tmp_path / "context.json",
+             selection={tuple(range(128)): "whole"})
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
@@ -702,7 +820,7 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
     ret.operands = outputs
     entry.update_function_type()
     program = PlacedProgram(ir.print_generic(module), design)
-    selection = plan_images(program, dict(image_capacity(design), input_slots=15))
+    selection = plan_images(program, _framed(image_capacity(design), 28))
     source = tmp_path / "chains.mlir"
     source.write_text(ir.print_generic(program.module))
     assert list(map(len, selection)) == [13 * len(chain), 8 * len(chain)]

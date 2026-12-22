@@ -36,6 +36,9 @@ struct DMATransferPlacement {
 // layout, not a parameter: lowerPack's loop is written for exactly this row.
 constexpr unsigned kPackRelayoutRowWords = 8;
 
+// A function with FP8 values keeps m0..m31 for them and puts BF16 pairs above.
+constexpr unsigned kFP8Registers = 32;
+
 struct FixedResourcePlacement {
   unsigned tensorTemporary;
   unsigned scalarTemporary;
