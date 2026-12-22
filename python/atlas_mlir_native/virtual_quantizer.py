@@ -20,17 +20,17 @@ CELL = 32          # the DMA unit that carries one i32
 ABSENT = -1 << 31  # a tile with no finite nonzero value
 
 
-def _port(index, address, dtype):
+def _port(index, address, dtype, layout="row_major"):
     size = {"bf16": dict(bytes=PORT), "fp8_e4m3fn": dict(bytes=PORT // 2), "i32": dict(bytes=CELL, logical_bytes=4)}
-    return dict(index=index, address=address, dtype=dtype, layout="row_major", **size[dtype])
+    return dict(index=index, address=address, dtype=dtype, layout=layout, **size[dtype])
 
 
-def _abi(entry, base, inputs, outputs):
+def _abi(entry, base, inputs, outputs, layout="row_major"):
     from .memory_windows import dma_span_in_window
 
     if base % PORT or not dma_span_in_window(base, PORT * (len(inputs) + len(outputs))):
         raise ValueError("live quantization requires an aligned DMA window")
-    ports = [_port(n, base + PORT * n, dtype) for n, dtype in enumerate(inputs)]
+    ports = [_port(n, base + PORT * n, dtype, layout) for n, dtype in enumerate(inputs)]
     results = [_port(n, base + PORT * (len(inputs) + n), dtype) for n, dtype in enumerate(outputs)]
     return {"schema": "atlas.oot.tile-abi.v1", "entry": entry, "inputs": ports, "outputs": results}
 
@@ -97,9 +97,10 @@ def peaks(entry, base, chains):
     """Store the exponent of the largest finite magnitude of each chain of BF16 tiles, one tile after another.
 
     `chains` gives the number of tiles in each chain, in port order. A chain keeps its largest magnitude in a
-    register and stores the exponent after its last tile.
+    register and stores the exponent after its last tile. The largest magnitude does not depend on the order of
+    the words, so each tile is read as a product or a lane stores it, and the host does not turn it between them.
     """
-    abi = _abi(entry, base, ["bf16"] * sum(chains), ["i32"] * len(chains))
+    abi = _abi(entry, base, ["bf16"] * sum(chains), ["i32"] * len(chains), "bf16_column_halves")
     b = Builder()
     c, add = b.constant, lambda lhs, rhs: b.binary('add', lhs, rhs)
     state = b.op('virtual_start', [], [], [STATE])
