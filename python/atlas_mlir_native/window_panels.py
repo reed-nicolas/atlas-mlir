@@ -116,5 +116,10 @@ def check_sites(replay, captured, lineage):
         for operand in node.all_input_nodes:
             if (operand.name, node.name) in moved:
                 sites[operand] = value
-    return [n.name for n, v in sites.items() if find[n] is not None and not torch.equal(
-        find[n].contiguous().reshape(-1).view(torch.uint8), v.contiguous().reshape(-1).view(torch.uint8))]
+
+    def differs(node, value):
+        if find[node] is None:  # Only a value left on whole panels has nothing to compare.
+            return any(v.shape != (32, 32) for v in held.get(node.name, {}).values())
+        return not torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (find[node], value)))
+
+    return [n.name for n, v in sites.items() if differs(n, v)]

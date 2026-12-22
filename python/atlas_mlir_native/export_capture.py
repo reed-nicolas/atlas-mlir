@@ -1019,7 +1019,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     saved = output / "deployed.pt2"
     tiled = _panel_paths(model)
     split, kept, spelled = _host_panels(model, tiled, design.sha256)
-    logical, (inputs, layout) = inputs, _input_panels(model, inputs, tiled)
+    exported, (inputs, layout) = inputs, _input_panels(model, inputs, tiled)
     panelled = _save(model, inputs, saved, tiled)
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
@@ -1033,7 +1033,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     placed = _Reference(deployed.module(), garbage_collect_values=False)
     export.garbage_collect_values = False
     with torch.no_grad():
-        export.run(*logical)
+        export.run(*exported)
         outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
     expected = _hardware_outputs(bundle, case, output / "goldens", units)
     shapes = [tuple(t.shape) for t in case.outputs]
