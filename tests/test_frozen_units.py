@@ -12,13 +12,14 @@ from unittest.mock import patch
 import pytest
 import torch
 from safetensors.torch import load_file
+from torch.nn.functional import dropout, silu
 
 from atlas_mlir.deploy import Refusal
 from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
-from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, output_ports,
-                                                panels)
+from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, output_ports, panels,
+                                                pure_program)
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.row_capture import design_rows, spelled
 from merlin.contracts import load_design
@@ -430,6 +431,131 @@ def test_fp32_rms_chain_without_casts_rounds_its_input_once(tmp_path):
         assert row["words"] == 200 and 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
 
 
+class _InPlace(torch.nn.Module):
+    """Operations that overwrite a linear's result, and a buffer filled slice by slice."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.out = torch.nn.Linear(40, 40, bias=False), torch.nn.Linear(40, 40, bias=False)
+        with torch.no_grad():
+            self.out.weight[32:] *= 16
+
+    def forward(self, x, wide):
+        y = self.linear(x)
+        y += x
+        y *= 1.7
+        z = self.out(silu(y, inplace=True))
+        z += wide
+        whole = torch.empty_like(z)
+        whole[..., :8] = z[..., 32:]
+        whole[..., 8:] = z[..., :32]
+        return whole
+
+
+def test_in_place_sums_and_slice_writes_become_pure_operations(tmp_path):
+    source = _export(tmp_path / "source", module=_InPlace, shapes=[(1, 5, 40), (1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert [r["overload"] for r in record["reports"]].count("aten.add.Tensor") == 2
+    assert [op["target"] for op in record["host_operations"]] == [
+        "aten.full_like.default", "aten.slice.Tensor", "aten.slice_scatter.default", "aten.slice.Tensor",
+        "aten.slice_scatter.default"]
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        rows = case["bf16_vpu_rows"]
+        assert rows["add_"]["departure"] == goldens.NAMED and rows["add_"]["words_changed"] > 0
+        assert [rows[name]["program"] for name in ("add_", "mul_", "silu_")] == ["add", "mul", "silu"]
+
+
+def test_a_golden_splits_each_write_once_and_keeps_its_aliases():
+    class Body(torch.nn.Module):
+        def forward(self, x):
+            z = x * 2
+            view = z.view(8, 4)
+            silu(z, inplace=True).add_(1)
+            return view, z
+
+    x = torch.randn(4, 8)
+    graph = torch.export.export(Body(), (x,)).module()
+    expected = graph(x)
+    for _ in range(2):  # one graph serves several replays
+        goldens._split_writes(graph.graph)
+        assert [str(n.target) for n in graph.graph.nodes if n.op == "call_function"][-5:] == [
+            "aten.view.default", "aten.silu.default", "aten.copy_.default", "aten.add.Tensor", "aten.copy_.default"]
+        assert all(map(torch.equal, torch.fx.Interpreter(graph).run(x), expected))
+
+
+@pytest.mark.parametrize("name, write", [
+    ("pow_.Scalar", lambda z: z.pow_(2)),  # pow.Scalar takes a number first
+    ("t_.default", lambda z: z.t_()), ("fill_diagonal_.default", lambda z: z.fill_diagonal_(3)),
+])
+def test_a_golden_refuses_a_write_without_a_pure_call_of_its_arguments(name, write):
+    class Body(torch.nn.Module):
+        def forward(self, x):
+            return write(x * 2)
+
+    graph = torch.export.export(Body(), (torch.randn(4, 8),)).module()
+    with pytest.raises(ValueError, match=rf"aten\.{name} has no pure call"):
+        goldens._split_writes(graph.graph)
+
+
+@pytest.mark.parametrize("body", [
+    lambda x, y, b: (x * 2).add_(y),
+    lambda x, y, b: (x.bfloat16() * 2).add_(y),  # formed in FP32, stored in BF16
+    lambda x, y, b: [z := x * 2, v := z.view(8, 4), z.add_(y), v][2:],  # a view also sees the write
+    lambda x, y, b: [z := x * 2, h := dropout(z, 0.1, False), h.add_(y), z + 1][2:],  # h is z
+    lambda x, y, b: [z := x * 2, h := dropout(z, 0.0, True), h.add_(y), z + 1][2:],
+    lambda x, y, b: [z := x * 2, h := torch.ops.aten.data.default(z), h.add_(y), z + 1][2:],
+    lambda x, y, b: [z := y * 2, b[:, :3].copy_(z[:, 5:]), b[:, 3:].copy_(z[:, :5]), z.mul_(3), b + 1][3:],
+    lambda x, y, b: [b[:, 5:].copy_(x[:, 5:]), b[:, :5].copy_(y[:, :5]), b][-1],
+    lambda x, y, b: [b[:, :5].copy_(x[:, :5]), b[:, 3:].copy_(y[:, 3:]), b][-1],  # an overlap
+    lambda x, y, b: [b[:, :4].copy_(x[:, :1]), b[:, 4:].copy_(y[:, 4:]), b.view(8, 4).add_(1), b][-1],
+    lambda x, y, b: [b[:, :4].copy_(x[:, :4].double()), b[:, 4:].copy_(y[:, 4:]), b][-1],
+    lambda x, y, b: [b.copy_(x.double() / 3), b + 1][1:],  # the buffer rounds
+    lambda x, y, b: [x.t().reshape(4, 8), (x * 2).add_(y)],
+    lambda x, y, b: [p + q for p, q in zip(x.split(3, -1), y.chunk(3, 1))],
+    lambda x, y, b: torch.ops.aten.alias.default(x.clone()).to(torch.float32) + y,
+    lambda x, y, b: (x + y).clone(),
+    lambda x, y, b: x.view(8, 4).add_(y.view(8, 4)),  # the target is a view of an input
+    lambda x, y, b: [y[:, :4].copy_(x[:, :4]), x + y][-1:],
+])
+def test_a_pure_program_has_the_values_of_its_export(body):
+    class Body(torch.nn.Module):
+        def forward(self, x, y):
+            return body(x, y, torch.empty_like(x))
+
+    inputs = tuple(torch.randn(4, 8, generator=torch.Generator().manual_seed(k)) for k in (1, 2))
+    program = torch.export.export(Body(), inputs)
+    changed = tuple(v.clone() for v in inputs)
+    expected = program.module()(*changed)
+    if not all(map(torch.equal, changed, inputs)):
+        with pytest.raises(ValueError, match=r"in-place operations \['(add|copy)_'\] write an input"):
+            pure_program(program)
+        return
+    program = pure_program(program)
+    program.validate()
+    calls = [n for n in program.graph.nodes if n.op == "call_function"]
+    assert not any(n.target._schema.is_mutable for n in calls)
+    returned = {spec.arg.name for spec in program.graph_signature.output_specs}
+    assert not {str(n.target) for n in calls if n.name not in returned} & {
+        "aten.alias.default", "aten.clone.default", "aten.split.Tensor", "aten.chunk.default", "aten._to_copy.default",
+        "aten._unsafe_view.default"}
+    assert not any(str(n.target) == "aten.to.dtype" and n.args[1] == n.args[0].meta["val"].dtype for n in calls)
+    actual, expected = (v if isinstance(v, (list, tuple)) else [v] for v in (program.module()(*inputs), expected))
+    assert len(actual) == len(expected) and all(map(torch.equal, actual, expected))
+
+
+def test_a_pure_program_refuses_a_write_that_is_left_and_keeps_an_active_dropout():
+    class Body(torch.nn.Module):
+        def forward(self, x):
+            return (x * 2).add_(dropout(x, 0.5, True))
+
+    program = torch.export.export(Body(), (torch.randn(4, 8),))
+    with patch.object(torch.export.ExportedProgram, "run_decompositions", lambda self, table: self):
+        with pytest.raises(ValueError, match=r"in-place operations \['add_'\]"):
+            pure_program(program)
+    assert any("dropout" in str(n.target) or "bernoulli" in str(n.target) for n in pure_program(program).graph.nodes)
+
+
 class _HostSigmoid(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -552,7 +678,7 @@ def test_projections_of_a_host_operation_keep_their_index(tmp_path):
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
-    assert [op["target"] for op in record["host_operations"]] == ["aten.chunk.default"]
+    assert [op["target"] for op in record["host_operations"]] == ["aten.slice.Tensor"] * 2
 
 
 class _SelfLanes(torch.nn.Module):

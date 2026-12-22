@@ -469,6 +469,58 @@ def discharge_metadata_checks(program):
     program.graph_module.recompile()
 
 
+def pure_program(program):
+    """Return the export with one call for each value, so that a host region can name what it reads and returns.
+
+    torch.export makes in-place operations pure and follows their aliases and order. It cannot keep a cast or a
+    reshape, because each may return its operand, so they come back under other names and get their own here. No
+    call writes a value then, so a clone, an alias, or a cast to the same type is its operand, and each result
+    of a split or chunk is a slice.
+    """
+    aten = torch.ops.aten
+
+    def writes(program):
+        return [node.name for node in program.graph.nodes if isinstance(node.target, torch._ops.OpOverload)
+                and node.target._schema.is_mutable]
+
+    if names := writes(program):
+        # These return their operand, and torch.export would take the result for a new value.
+        for node in list(program.graph.nodes):
+            if node.target is aten.data.default or node.target is aten.dropout.default and (
+                    node.args[1] == 0 or node.args[2] is False):
+                node.replace_all_uses_with(node.args[0])
+                program.graph.erase_node(node)
+        source, program = program, program.run_decompositions({})
+        _require(not writes(program) and all(spec.kind is torch.export.graph_signature.OutputKind.USER_OUTPUT
+                                             for spec in program.graph_signature.output_specs),
+                 f"in-place operations {names} write an input or a buffer")
+        vars(program).update({key: value for key, value in vars(source).items() if key.startswith("_atlas_")})
+        for node in program.graph.nodes:
+            if node.target is aten.empty_like.default:  # Any content stands for an unwritten buffer.
+                node.target, node.args = aten.full_like.default, (*node.args, 0)
+            elif node.target is aten._to_copy.default:
+                node.target, node.args, node.kwargs = aten.to.dtype, (*node.args, node.kwargs["dtype"]), {}
+            elif node.target is aten._unsafe_view.default:
+                node.target = aten.reshape.default
+            elif node.target is aten.copy.default and node.args[1].meta["val"].shape == node.meta["val"].shape:
+                node.target, node.args = aten.to.dtype, (node.args[1], node.meta["val"].dtype)
+        program.graph.eliminate_dead_code()
+    graph = program.graph
+    for node in list(graph.nodes):
+        if (node.target in (aten.clone.default, aten.alias.default) or node.target is aten.to.dtype
+                and node.args[1:] == (node.args[0].meta["val"].dtype,)) and all(u.op != "output" for u in node.users):
+            node.replace_all_uses_with(node.args[0])
+            graph.erase_node(node)
+        elif node.target in (aten.split.Tensor, aten.chunk.default):
+            operand, dim = node.args[0], [*node.args, 0][2]
+            ends = [0, *itertools.accumulate(value.shape[dim] for value in node.meta["val"])]
+            for user in list(node.users):
+                index = user.args[1]
+                user.target, user.args = aten.slice.Tensor, (operand, dim, ends[index], ends[index + 1])
+            graph.erase_node(node)
+    return program
+
+
 def _rms_chains(graph):
     """Find each FP32 RMS chain that Merlin recovers.
 
@@ -1392,6 +1444,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     case = bundle.fixtures[fixture]
     original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
     discharge_metadata_checks(original)
+    original = pure_program(original)
     _require(set(selected or {}) <= set(bundle.metadata["quantized_sites"]), "unknown unit selection site")
     bindings = {}
     model, reports = rewrite(original, quantizer(design, original, bundle, bindings, selected))

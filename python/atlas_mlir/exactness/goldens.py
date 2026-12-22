@@ -314,8 +314,32 @@ def _rms_chains(graph):
     return chains
 
 
+def _split_writes(graph):
+    """Write each in-place call as its pure call and a copy into the operand, so that one set of rules covers both."""
+    aten = torch.ops.aten
+
+    def types(call):
+        return [str(arg.type) for arg in call._schema.arguments]
+
+    for node in list(graph.nodes):
+        if (not isinstance(node.target, torch._ops.OpOverload) or not node.target._schema.is_mutable
+                or node.target == aten.copy_.default):
+            continue
+        name = node.target._schema.name.removeprefix("aten::")
+        pure = getattr(getattr(aten, name[:-1], None), node.target._overloadname, None)
+        # A pure call that returns a view, as transpose does, is not the value that the write leaves.
+        if pure is None or types(pure) != types(node.target) or any(r.alias_info for r in pure._schema.returns):
+            raise ValueError(f"{node.name}: {node.target} has no pure call of the same arguments")
+        with graph.inserting_after(node):
+            write = graph.call_function(aten.copy_.default, (node.args[0], node))
+        write.meta = dict(node.meta)
+        node.replace_all_uses_with(write, delete_user_cb=lambda user: user is not write)
+        node.target = pure
+
+
 def replay(hw, graph, units=None, *, depart=True):
     """Replay the captured graph with the authorized matrix and vector arithmetic."""
+    _split_writes(graph.graph)
     named = named_adds(graph.graph)
 
     class Hardware(hw.Replay):
