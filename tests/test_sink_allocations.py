@@ -1,7 +1,10 @@
-"""Check that a shared allocation stays inside each consumer's host region."""
+"""Check the order of host and device calls, and that an allocation stays inside each consumer's host region."""
 from merlin.compiler.frontend import ir
 
-from atlas_mlir.image_graph import host_sites, localize_splats, rewrite, sink_allocations
+import pytest
+
+from atlas_mlir import image_graph
+from atlas_mlir.image_graph import host_sites, localize_splats, order_by_dependency, rewrite, sink_allocations
 
 TEXT = '''"builtin.module"() ({
   "func.func"() <{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
@@ -106,3 +109,106 @@ def test_both_rewrites_on_one_parse_equal_two_separate_passes():
     second = rewrite(first, localize_splats)
     assert len({text, first, second, rewrite(text, localize_splats)}) == 4  # each pass changes this program
     assert rewrite(text, sink_allocations, localize_splats) == second
+
+
+GENERIC = '''"linalg.generic"(%s) <{indexing_maps = [%s], iterator_types = [#linalg.iterator_type<parallel>],
+  operandSegmentSizes = array<i32: %d, 1>}> ({
+^bb0(%s):
+  %%i = "linalg.index"() <{dim = 0 : i64}> : () -> index
+  %%v = "tensor.extract"(%s, %%i) : (tensor<2xf32>, index) -> f32
+  "linalg.yield"(%%v) : (f32) -> ()
+})'''
+MAP = "affine_map<(d0) -> (d0)>"
+STEPS = {  # Each step takes its operands as %0 and %1. Only dev and pair are placed calls.
+    "dev": '"func.call"(%0) <{callee = @dev}>', "pair": '"func.call"(%0, %1) <{callee = @pair}>',
+    "neg": '"arith.negf"(%0) <{fastmath = #arith.fastmath<none>}>',
+    "join": '"tensor.concat"(%0, %1) <{dim = 0 : i64}>',
+    "half": '"tensor.extract_slice"(%0) <{static_offsets = array<i64: 0>, static_sizes = array<i64: 2>, '
+            'static_strides = array<i64: 1>, operandSegmentSizes = array<i32: 1, 0, 0, 0>}>',
+    "inner": GENERIC % ("%0", MAP, 0, "%out: f32", "%1"),
+    "write": GENERIC % ("%m", MAP, 0, "%out: f32", "%0"),
+    "print": '"test.print"(%0)'}
+STEPS["nested"] = STEPS["inner"].replace('"linalg.yield"', '"test.print"(%v) : (f32) -> ()\n  "linalg.yield"')
+
+
+def _program(program, returned):
+    """Parse a program over the tensor arguments x and y, given as "result kind operands" steps."""
+    small, large = "tensor<2xf32>", "tensor<4xf32>"
+    types, lines = {"x": small, "y": small, "m": "memref<2xf32>"}, []
+    for name, kind, *operands in map(str.split, program.split(";")):
+        text = STEPS[kind]
+        for index, value in enumerate(operands):
+            text = text.replace(f"%{index}", f"%{value}")
+        reads = {"inner": operands[:1], "nested": operands[:1], "write": ["m"]}.get(kind, operands)
+        types[name] = large if kind == "join" else small if kind == "half" else types[operands[0]]
+        result, typed = ("", "()") if kind == "write" else (f"%{name} = ", types[name])
+        lines.append(f'{result}{text} {{tag = "{name}"}} : ({", ".join(types[v] for v in reads)}) -> {typed}')
+    results = ", ".join(types[v] for v in returned.split())
+    placed = "\n".join(f'''"func.func"() <{{sym_name = "{name}", function_type = ({inputs}) -> {small},
+      sym_visibility = "private"}}> ({{}}) {{merlin.placement = {{}}}} : () -> ()'''
+                       for name, inputs in (("dev", small), ("pair", f"{small}, {small}")))
+    body = "\n".join(lines)
+    return ir.parse(f'''"builtin.module"() ({{
+      "func.func"() <{{sym_name = "forward", function_type = ({small}, {small}, memref<2xf32>) -> ({results})}}> ({{
+      ^bb0(%x: {small}, %y: {small}, %m: memref<2xf32>):
+        {body}
+        "func.return"({", ".join(f"%{v}" for v in returned.split())}) : ({results}) -> ()
+      }}) : () -> ()
+      {placed}
+    }}) : () -> ()''')
+
+
+def _steps(module):
+    return " ".join(op.attributes["tag"].data for op in list(ir.entry_function(module).body.block.ops)[:-1])
+
+
+def _order(program, returned):
+    """Order a program and name its steps."""
+    module = _program(program, returned)
+    changed = order_by_dependency(module)
+    module.verify()
+    order = _steps(module)
+    assert changed == (order != " ".join(step.split()[0] for step in program.split(";")))
+    return order
+
+
+def test_independent_chains_share_their_device_steps():
+    # Two device steps instead of four, and the calls of one step keep their order.
+    assert _order("a dev x; b neg a; c dev b; d dev y; e neg d; f dev e", "c f") == "a d b e c f"
+    assert _order("a dev x; b neg a; c dev b", "c") == "a b c"
+
+
+def test_a_value_read_inside_a_region_is_computed_first():
+    assert _order("a dev x; b neg a; c dev b; d inner x c; e dev d", "e") == "a b c d e"
+
+
+def test_an_operation_waits_for_its_reader_when_that_holds_no_more():
+    # The host makes w from an argument alone. A placed call of one tile goes to the step of the call that reads it.
+    assert _order("w neg x; a dev x; b neg a; c dev b; d join c w", "d") == "a b c w d"
+    assert _order("t dev x; a dev x; b neg a; c pair b t", "c") == "a b t c"
+    # The slice s costs nothing to put off when its tensor comes from the arguments, or is read later anyway.
+    assert _order("g join x y; s half g; a dev x; b neg a; c dev b; d join c s", "d") == "a b c g s d"
+    assert _order("a dev x; g join a a; s half g; k neg g; b neg a; c dev b; d join c s", "d k") == "a b c g s k d"
+    # Otherwise the slice would keep the whole tensor in host memory, and a call of two tiles would load both later to return one.
+    assert _order("a dev x; g join a a; s half g; b neg a; c dev b; d join c s", "d") == "a g s b c d"
+    assert _order("t pair x y; a dev x; b neg a; c pair b t", "c") == "t a b c"
+
+
+def test_an_operation_that_is_not_pure_keeps_the_order():
+    chains = "a dev x; b neg a; c dev b; d %s c; e dev y; f neg e"
+    assert _order(chains % "neg", "c f") == "a b c e d f"
+    assert _order(chains % "print", "c f") == "a b c d e f"
+    assert _order(chains % "write", "c f") == "a b c d e f"
+    assert _order(chains % "inner x", "c f") == "a b c e d f"
+    assert _order(chains % "nested x", "c f") == "a b c d e f"
+
+
+def test_the_linked_graph_uses_the_order(tmp_path, monkeypatch):
+    def read(text, design):
+        raise LookupError(_steps(ir.parse(text)))
+
+    monkeypatch.setattr(image_graph, "PlacedProgram", read)
+    source = tmp_path / "interface.mlir"
+    source.write_text(ir.print_generic(_program("a dev x; b neg a; c dev b; d dev y; e neg d; f dev e", "c f")))
+    with pytest.raises(LookupError, match="^a d b e c f$"):
+        image_graph.link(source, tmp_path / "out", design=None, design_path=None, context=None)

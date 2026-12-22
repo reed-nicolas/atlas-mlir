@@ -476,15 +476,50 @@ def test_absent_host_call_must_hand_on_its_input():
     def raw(value):
         return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
-    # The region holds the cast, the row select, and the reshape. The calls between and after them left no operation.
+    # The region holds the cast, the row select, and the reshape. The views between and after them left no operation.
     regions = {"host": {wide.name, row.name, flat.name}}
-    folded = {node.name for node in (same, lead, one, dense)}
     call = ("host", [raw(engine.env[x])], [raw(engine.env[flat])])
     order = list(graph.nodes)
-    assert region_differences(order, engine.env, regions, folded, [call], raw) == []
-    assert region_differences(order, engine.env, regions, set(), [call], raw) == ["host"]
+    assert region_differences(order, engine.env, regions, [call], raw) == []
     wrong = ("host", call[1], [raw(engine.env[one])])
-    assert region_differences(order, engine.env, regions, folded, [wrong], raw) == ["host"]
+    assert region_differences(order, engine.env, regions, [wrong], raw) == ["host"]
+
+
+def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
+    from atlas_mlir.deploy_placed import region_differences
+
+    aten = torch.ops.aten
+    x, y = torch.arange(1.0, 5).reshape(2, 2), torch.arange(5.0, 9).reshape(2, 2)
+
+    def raw(value):
+        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    def differences(view, args, last, linked):
+        """Check a region that holds two calls, or only the last one, around a call that left no operation."""
+        graph = torch.fx.Graph()
+        inputs = graph.placeholder("x"), graph.placeholder("y")
+        first = graph.call_function(aten.neg.default, inputs[:1])
+        between = graph.call_function(view, (first, *args))
+        end = graph.call_function(last, (between, 0) if last is aten.mul.Scalar else (between, inputs[1]))
+        graph.output(end)
+        engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+        engine.run(x, y)
+        names = {end.name} if last is aten.mul.Scalar else {first.name, end.name}
+        call = ("host", *([raw(value) for value in values] for values in linked))
+        return region_differences(list(graph.nodes), engine.env, {"host": names}, [call], raw)
+
+    same, turned, sub = (aten.reshape.default, ([2, 2],)), (aten.transpose.int, (0, 1)), aten.sub.Tensor
+    assert differences(*same, sub, ([x, y], [-x - y])) == []
+    # Swapped operands, a wrong port, a view that moves elements or changes the type, and a call that is no view are refused.
+    assert differences(*same, sub, ([y, x], [-x - y])) == ["host"]
+    assert differences(*same, sub, ([x, x], [-x - y])) == ["host"]
+    assert differences(*turned, sub, ([x, y], [-x - y])) == ["host"]
+    ints = (-x).view(torch.int32)
+    assert differences(aten.view.dtype, (torch.int32,), sub, ([x, y], [ints - y])) == ["host"]
+    assert differences(aten.clone.default, (), sub, ([x, y], [-x - y])) == ["host"]
+    # So is a read in another element order that does not show in the result.
+    assert differences(*same, aten.mul.Scalar, ([-x], [-x * 0])) == []
+    assert differences(*turned, aten.mul.Scalar, ([-x], [-x * 0])) == ["host"]
 
 
 def test_site_check_refuses_a_value_of_another_shape():

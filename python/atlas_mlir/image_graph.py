@@ -11,7 +11,7 @@ object from this repository's host profile is the deployed build. Merlin's
 native loader builds the verification library.
 """
 
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import chain, zip_longest
 import json
 import math
@@ -23,6 +23,7 @@ import numpy as np
 from merlin.common.digest import sha256_file, write_pretty_json
 from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
+from merlin.compiler.normalize.canonical import PURE_DIALECTS
 from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
@@ -32,6 +33,7 @@ from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
+from xdsl.dialects.builtin import TensorType
 
 from atlas_mlir_native.authored_host import compile_static_host
 from .deployment_link import _parallel
@@ -57,6 +59,11 @@ def _slots(types, capacity):
     # Each port takes whole slots, and an FP8 port reserves the slot of a BF16 tile.
     return sum(-(-math.prod(t.get_shape()) * max(t.element_type.bitwidth, 16) // 8 // capacity["slot_bytes"])
                for t in types)
+
+
+def _bytes(values):
+    types = [v.type for v in values if isinstance(v.type, TensorType)]
+    return sum(math.prod(t.get_shape()) * getattr(t.element_type, "bitwidth", 64) // 8 for t in types)
 
 
 def _fits(program, rows, capacity):
@@ -130,8 +137,7 @@ def _split(program, images, capacity):
     stepped = set(chain.from_iterable(chains))
 
     def traffic(image):
-        ports = (v.type for side in program.image_ports([rows[i] for i in image]) for v in side)
-        return sum(math.prod(t.get_shape()) * t.element_type.bitwidth // 8 for t in ports)
+        return sum(map(_bytes, program.image_ports([rows[i] for i in image])))
 
     def split(width, best):
         done, units = set(), []
@@ -213,6 +219,60 @@ def rewrite(text, *edits):
     return ir.print_generic(module) if any(changed) else text
 
 
+def order_by_dependency(module):
+    """Run each operation of the entry block in the earliest host or device step that its operands allow.
+
+    Calls that wait for the same step become neighbours, so they can share images. An operation that is first read in
+    a later step waits for its reader when that holds no more bytes, which compares the values that only it still reads
+    with its results. What the host makes from arguments and constants alone costs it nothing to put off.
+
+    Every value stays the same, because a placed call or a pure operation depends only on the SSA values it reads, and
+    each still runs after what it reads. A program with any other operation in its entry block keeps its order.
+    """
+    block = ir.entry_function(module).body.block
+    *ops, end = block.ops
+    placed = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
+    device = {op for op in ops if ir.op_name(op) == "func.call" and op.callee.string_value() in placed}
+    if not all(op in device or _pure(op) for op in ops):
+        return False
+
+    # Host steps are even, and device steps are odd.
+    step, reads, readers, free = {}, {}, defaultdict(list), set(block.args)
+    for op in block.ops:
+        reads[op] = {v for inner in op.walk() for v in inner.operands if v.owner is block or v.owner in step}
+        for value in reads[op]:
+            readers[value].append(op)
+        first = max((step[v.owner] for v in reads[op] if v.owner is not block), default=0)
+        step[op] = first + (first % 2 != (op in device))
+        if op not in device and reads[op] <= free:
+            free.update(op.results)
+    step[end] = max(step.values())
+    for op in reversed(ops):
+        last = min((step[reader] for v in op.results for reader in readers[v]), default=0)
+        last -= last % 2 != (op in device)
+        if last > step[op]:
+            held = [v for v in reads[op] if (op in device or v not in free)
+                    and all(step[reader] < last for reader in readers[v] if reader is not op)]
+            if _bytes(held) <= _bytes(op.results):
+                step[op] = last
+
+    order = sorted(ops, key=step.__getitem__)
+    if order == ops:
+        return False
+    for op in order:
+        op.detach()
+        block.insert_op_before(op, end)
+    return True
+
+
+def _pure(op):
+    """Whether an operation only computes results from the tensors and scalars that it reads.
+
+    A linalg operation on buffers writes memory and has no result.
+    """
+    return bool(op.results) and all(ir.op_name(inner).startswith(PURE_DIALECTS) for inner in op.walk())
+
+
 def sink_allocations(module):
     """Give each host consumer of a tensor.empty or a constant fill its own copy in its host span.
 
@@ -289,7 +349,8 @@ def host_sites(region):
 
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
-    text, out = rewrite(Path(source).read_text(), sink_allocations, localize_splats), Path(out).resolve()
+    out = Path(out).resolve()
+    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_splats)
     program = PlacedProgram(text, design)
     capacity = image_capacity(design)
     if selection is None:
