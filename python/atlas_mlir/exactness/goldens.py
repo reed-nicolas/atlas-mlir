@@ -23,6 +23,10 @@ SOURCES = {
 }
 VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
+# The basis for rounding an FP32 row input once to BF16, by whether the row is an RMSNorm.
+ENTRY = {True: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
+         False: 'FP32 activation input rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
+                'and its difference is measured'}
 
 
 def digest(path):
@@ -267,7 +271,8 @@ def replay(hw, graph, units=None):
                         aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.rms_norm.default):
                     # A row program takes the FP32 input rounded to BF16.
                     args = args[0].to(torch.bfloat16), *args[1:]
-                    row["input_cast"] = "bfloat16"
+                    norm = n.target == aten.rms_norm.default
+                    row.update(input_cast="bfloat16", approved_departure=norm, departure=ENTRY[norm])
                 value = _row(n.target, args, kwargs).to(dtype)
                 self.rows[n.name] = row | difference(value, super().run_node(n))
                 return value

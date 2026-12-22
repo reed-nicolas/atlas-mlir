@@ -23,6 +23,7 @@ MXU0 rounds after every product (`sa_linear_bits`), and MXU1 uses `numba` short-
 The policy's `allowed_mxu` authorizes units, MXU1 alone when absent, and a site's own list may only narrow it.
 A site with more than one authorized unit needs `--unit SITE=UNIT` with the unit the compiler selected, and any other choice is refused.
 BF16 ReLU clears every sign-set word to zero and preserves all other bits.
+An FP32 activation or RMSNorm rounds its input to BF16 once, runs the BF16 row program, and widens the result. Its row in `seal.json` gives the decision, its date, and the difference from the exported operation.
 Other operations retain their captured semantics.
 Use these goldens only when the selected units and arithmetic agree with that scope.
 
