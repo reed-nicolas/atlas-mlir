@@ -460,6 +460,8 @@ def quantizer(design, source, bundle, bindings, selected=None):
             _require(torch.all((weight == 0) | ((magnitude >= 8) & (magnitude < 127))), "invalid E4M3 weight")
         _require((bias is None) == (site.get("bias") is None), f"{name}: missing bias evidence")
         bias_value = None if bias is None else operand(bias, site["bias"]["tensor"], BF16, (n,))
+        # A negative NaN bias word leaves the lane as 0xff80 where the VPU adder gives 0x7fc0.
+        _require(bias_value is None or not bias_value.isnan().any(), f"{name}: bias row holds a NaN word")
         shifts = [shift + x for x in scales[::32].tolist()]
         code_range = {"min": min(shifts) - shift + 127, "max": max(shifts) - shift + 127}
         low, high = scale["exponent"]
