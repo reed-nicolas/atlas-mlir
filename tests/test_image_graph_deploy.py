@@ -577,3 +577,21 @@ def test_padding_constant_stays_in_each_host_region():
     assert lhs.operands[0].owner is first and rhs.operands[0].owner is second
     assert first.properties == second.properties
     assert localize_splats(result) == result
+
+
+def test_fixtures_must_compile_to_one_program(tmp_path):
+    from atlas_mlir.deploy import Refusal, same_program
+
+    def kit(name, image, host):
+        path = tmp_path / name / "kit/application"
+        path.mkdir(parents=True)
+        graph = {"images": [{"symbol": "atlas_image_0", "compile_sha256": image, "input_sha256": "input"}],
+                 "host_regions": {"__merlin_host_0": {"rv64_sha256": host, "native_sha256": name}}}
+        (path / "image-graph.json").write_text(json.dumps(graph))
+        return tmp_path / name
+
+    same_program(kit("first", "image", "host"), kit("same", "image", "host"), 1)
+    with pytest.raises(Refusal, match="fixture 1 compiles to another program than fixture 0: image atlas_image_0"):
+        same_program(tmp_path / "first", kit("baked image", "other", "host"), 1)
+    with pytest.raises(Refusal, match="fixture 1 .* fixture 0: host object __merlin_host_0"):
+        same_program(tmp_path / "first", kit("baked host", "image", "other"), 1)
