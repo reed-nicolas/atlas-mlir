@@ -234,7 +234,7 @@ def test_a_result_that_is_read_too_soon_at_a_seam_is_refused(design, linked):
     calls, images, _ = linked
     images["a"] = program(design, 1, late=[("LW", dict(rd=5, rs1=0, immediate=0))]), None
     images["b"] = program(design, 2, first=[("ADDI", dict(rd=6, rs1=5, immediate=0))]), None
-    with pytest.raises(ValueError, match="floor|distance|issue"):
+    with pytest.raises(ValueError, match="floor violation in the launch of a, b: "):
         link_launch(calls[:2], images, design)
 
 

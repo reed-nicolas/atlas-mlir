@@ -531,7 +531,7 @@ def main() -> None:
     try:
         compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Atlas compile error: {error}")
+        sys.exit(f"Atlas compile error in {args.input}: {error}")
 
 
 if __name__ == "__main__":

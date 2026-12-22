@@ -1,11 +1,13 @@
 """Exercise issue distances using real Atlas encodings."""
 import os
 from pathlib import Path
+import runpy
 import struct
+import sys
 
 import pytest
 from merlin.contracts import isa, load_design
-from tools.atlas_issue_rules_table import OUTPUT, read_table, render
+from tools.atlas_issue_rules_table import OUTPUT, RELEASES, check_releases, read_table, render, verify
 from tools.check_delay_floors import check_floors, floors
 
 
@@ -101,12 +103,60 @@ def test_mreg(design, unit):
         boundary(design, (f"VMATPOP_{form}_MXU{unit}", {"destination": 2}), MOVE, MXU[unit][0][1])
 
 
+@pytest.mark.parametrize("reader, distance", [("VSTORE", 35), ("VTRPOSE_XLU", 34), ("VMOV", 64), ("VFP8UNPACK", 32)])
+@pytest.mark.parametrize("writer", ["VMATPOP_BF16_MXU1", "VADD_BF16", "VREDMIN_BF16", "VFP8PACK", "VFP8UNPACK", "VLI_ALL", "VLI_ONE"])
+def test_a_register_is_not_written_while_the_rtl_reports_it_as_read(design, reader, distance, writer):
+    """The distances are plain numbers from the RTL lines that RELEASES names, and not from the table."""
+    destination = {} if reader == "VSTORE" else {"destination": 8}
+    boundary(design, (reader, {"source": 2} | destination), (writer, {"destination": 2}), distance)
+    assert not check_floors(design, pair(design, (reader, {"source": 2} | destination), (writer, {"destination": 4}), 1))
+
+
+@pytest.mark.parametrize("first, distance", [("VLOAD", 35), ("VTRPOSE_XLU", 66), ("VMOV", 66), ("VFP8UNPACK", 67),
+                                             ("VREDMIN_BF16", 130), ("VLI_ONE", 33), ("VMATPOP_BF16_MXU1", 33)])
+@pytest.mark.parametrize("second", ["VLOAD", "VMATPOP_FP8_MXU0", "VFP8PACK", "VLI_ALL"])
+def test_a_register_is_not_written_twice_at_once(design, first, distance, second):
+    boundary(design, (first, {"destination": 2}), (second, {"destination": 2}), distance)
+    # Two loads share the path to memory, so they cannot be close together in any case.
+    other = pair(design, (first, {"destination": 2}), (second, {"destination": 4}), 1)
+    assert first == second or not check_floors(design, other)
+
+
+def test_a_load_may_replace_a_register_that_is_still_read(design):
+    boundary(design, ("VTRPOSE_XLU", {"source": 2, "destination": 8}), ("VLOAD", {"destination": 2}), 1)
+
+
+def test_a_scalar_register_may_be_written_again_at_once(design):
+    boundary(design, ("LW", {"rd": 1}), ("ADDI", {"rd": 1}), 1)
+
+
+def test_every_release_is_the_one_of_the_rtl():
+    check_releases(TABLE)
+    for name, ages in RELEASES.items():
+        for at in range(2, 2 + len(ages)):
+            wrong = (*TABLE[name][:at], TABLE[name][at] - 1, *TABLE[name][at + 1:])
+            with pytest.raises(SystemExit, match=name):
+                verify(TABLE | {name: wrong})
+    (first, popped), age, release, *rest = MXU[1]
+    for wrong in (((first, popped - 1), age, release, *rest), ((first, popped), age, release - 1, *rest)):
+        with pytest.raises(SystemExit, match="kMxuTiming.1."):
+            check_releases(TABLE | {"kMxuTiming": (MXU[0], wrong)})
+
+
+def test_a_refused_image_is_named(monkeypatch, tmp_path):
+    source = tmp_path / "atlas_image_3/slice.mlir"
+    monkeypatch.syspath_prepend(str(OUTPUT.parents[1] / "tools"))
+    monkeypatch.setattr(sys, "argv", ["compile.py", str(source), "--context", str(source), "--out", str(tmp_path / "out")])
+    with pytest.raises(SystemExit, match=f"Atlas compile error in {source}: "):
+        runpy.run_path(str(OUTPUT.parents[1] / "tools/compile.py"), run_name="__main__")
+
+
 def test_mxu_specific_hazards(design):
     ports, results, _, read = MXU[0][-1]
     boundary(design, ("VMATPUSH_W_MXU0", {}), ("VMATMUL_MXU0", {}), ports[1] + 1)
     boundary(design, ("VMATMUL_MXU0", {}), ("VMATPUSH_W_MXU0", {}), MXU[0][4])
     pop = ("VMATPOP_BF16_MXU0", {"destination": 4})
-    boundary(design, pop, pop, results[1] - results[0] + 1)
+    boundary(design, pop, ("VMATPOP_BF16_MXU0", {"destination": 6}), results[1] - results[0] + 1)
     boundary(design, pop, ("VMATMUL_ACC_MXU0", {}), read[1] + 1)
     boundary(design, ("VMATPUSH_AFP8_MXU1", {}), ("VMATMUL_MXU1", {}), TABLE["kMxu1AccumulatorUseAfterPush"])
 

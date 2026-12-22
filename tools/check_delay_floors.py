@@ -39,9 +39,15 @@ def floors(table, design):
     if table["geometry"] != {"line_bytes": cfg["vmem_line_bytes"], "bank_bytes": cfg["vmem_bank_bytes"]}:
         raise ValueError("Atlas issue table and design disagree on VMEM")
     _, _, load_latency, load_path, load_bank = table["kVloadTiming"]
-    _, _, _, store_path, store_bank = table["kVstoreTiming"]
-    _, _, _, transpose, xlu_path = table["kXluTiming"]
+    _, _, store_release, store_path, store_bank = table["kVstoreTiming"]
+    _, _, transpose_release, transpose, xlu_path = table["kXluTiming"]
     _, scalar_access, _, scalar_load, _, _ = table["kScalarLsuTiming"]
+    rules = {}
+
+    def pair(producers, users, resource, distance):
+        for name in producers:
+            rules.setdefault(name, []).append((users, resource, distance))
+
     uses = dict.fromkeys(_SCALAR_LOADS, scalar_load)
     uses.update(VLOAD=load_latency, VSTORE=store_bank[1] + 1, VTRPOSE_XLU=transpose)
     for family, names in {
@@ -52,16 +58,14 @@ def floors(table, design):
         "RowMinMax": ("VREDMIN_ROW_BF16", "VREDMAX_ROW_BF16"), "ColReduce": _COL_REDUCTIONS,
         "LoadImmPair": ("VLI_ALL", "VLI_ROW"), "LoadImmSingle": ("VLI_COL", "VLI_ONE"),
     }.items():
-        uses.update(dict.fromkeys(names, table[f"kVpu{family}Timing"][3]))
+        _, _, release, result = table[f"kVpu{family}Timing"]
+        uses.update(dict.fromkeys(names, result))
+        pair(names, None, "source_mreg", release + 1)
     banks = {"VLOAD": load_bank[1], "VSTORE": store_bank[1]}
     paths = {"VLOAD": load_path[1] + 1, "VSTORE": store_path[1] + 1, "VTRPOSE_XLU": xlu_path[1] + 1,
              **{name: uses[name] - 1 for name in _COL_REDUCTIONS}}
-    rules = {}
-
-    def pair(producers, users, resource, distance):
-        for name in producers:
-            rules.setdefault(name, []).append((users, resource, distance))
-
+    pair({"VSTORE"}, None, "source_mreg", store_release + 1)
+    pair({"VTRPOSE_XLU"}, None, "source_mreg", transpose_release + 1)
     push_age = table["kMxuPushResultAge"]
     for unit, ((row0, popped), weight_age, release, _, overwrite, windows) in enumerate(table["kMxuTiming"]):
         source, result, stream, read = windows
@@ -324,7 +328,8 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
             else:
                 reads = _registers(rows[reader], reader_operands, "read")
                 writes = _registers(rows[reader], reader_operands, "write")
-                hit = bool(live & reads)
+                # The RTL also refuses a second write of a tensor register that is still being written.
+                hit = bool(live & reads) or any(file == "mreg" for file, _ in live & writes)
                 live -= writes
             if hit:
                 if store:
@@ -391,7 +396,7 @@ def check_floors(design, image, table=None):
                 halt_fallthrough=end < len(words) and words[end][0] in _HALTS)]
 
 
-def require_floors(design, image):
+def require_floors(design, image, name="the image"):
     violations = check_floors(design, image)
     if violations:
-        raise ValueError(f"Atlas issue floor violation: {violations[0]}")
+        raise ValueError(f"Atlas issue floor violation in {name}: {violations[0]}")

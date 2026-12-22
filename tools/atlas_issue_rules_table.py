@@ -21,6 +21,24 @@ from pathlib import Path
 OUTPUT = Path(__file__).resolve().parents[1] / "lib/AtlasIssueRulesTable.inc"
 SOURCES = ["src/configs/atlas.rs", "src/hardware/alu.rs", "src/hardware/lsu.rs", "src/hardware/mxu.rs",
            "src/hardware/vpu.rs", "src/hardware/xlu.rs"]
+# The last cycle in which the RTL reports a source register as read, and the first in which a result register is free.
+# The scheduler, its verifier, and check_delay_floors.py all read the table, so only these numbers catch a wrong release.
+RELEASES = {
+    "kVloadTiming": (35,),  # lsu/LSU.scala:193,324, no source register
+    "kVstoreTiming": (34,),  # lsu/LSU.scala:194,322, no result register
+    "kXluTiming": (33, 66),  # xlu/XLU.scala:124,127,163,187
+    # vector/VectorFSM.scala:200,204,216 count the rows and :461,473 report the registers. A lane box adds its latency.
+    "kVpuElementwiseTiming": (63, 66),
+    "kVpuPackTiming": (63, 66),
+    "kVpuUnpackTiming": (31, 67),  # laneBoxes/FP8Unpack.scala
+    "kVpuRowSumTiming": (31, 39),  # laneBoxes/SumRedu.scala:50
+    "kVpuRowMinMaxTiming": (31, 34),
+    "kVpuColReduceTiming": (127, 130),
+    "kVpuLoadImmPairTiming": (0, 65),
+    "kVpuLoadImmSingleTiming": (0, 33),
+}
+# mxu/sa/SystolicArraySequencer.scala:207,209,665,670 and mxu/ipt/InnerProductTreesSequencer.scala:198,200,692,697.
+MXU_RELEASE = 32, 33
 
 
 def fail(message: str):
@@ -176,7 +194,16 @@ def derive(texts) -> dict:
     return t
 
 
+def check_releases(t) -> None:
+    ages = {name: t[name][2:2 + len(RELEASES[name])] for name in RELEASES}
+    ages |= {f"kMxuTiming[{unit}]": (m[2], m[0][1]) for unit, m in enumerate(t["kMxuTiming"])}
+    for name, age in ages.items():
+        rtl = RELEASES.get(name, MXU_RELEASE)
+        expect(age == rtl, f"{name} releases its registers at {age} and the RTL at {rtl}")
+
+
 def verify(t) -> None:
+    check_releases(t)
     expect(t["geometry"]["rows"] == 32, "the compiler assumes 32-row tensor registers")
     expect(all(m[3] >= 1 for m in t["kMxuTiming"]) and t["kVpuIssueSlots"] >= 1, "capacities must be positive")
     expect(all(m[5][0][0] == 0 for m in t["kMxuTiming"]), "MXU source ports must be taken from issue")

@@ -218,7 +218,7 @@ def join_images(images, addresses, design):
     code = struct.pack(f"<{len(joined)}I", *joined)
     if [address for _, address in _dma_addresses(_decode(code, design)).values()] != expected:
         raise ValueError("a DMA of the joined images does not use its slot")
-    _tool("check_delay_floors").require_floors(design, code)
+    _tool("check_delay_floors").require_floors(design, code, "the launch of " + ", ".join(name for name, *_ in images))
     return code
 
 
