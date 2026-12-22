@@ -24,6 +24,8 @@ The required two-MLP test compares both packaged images with independent OOT bui
 Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
 Each placed kit includes a compile record per image in `kit/application/tiles/<index>/compile.json` and the placed checks in `kit/qualification/check.json`.
 Every placed kit includes `kit/application/image-graph.json` with the ordered groups and host builds.
+Equal images are compiled once, and each keeps its own copy of the compile record.
+A dispatch name in an image's `compile.json` or `abi.json` is a position in that image, and `indices` in the group gives its dispatch in the program.
 Use `atlascc run OUT --simulate` for fixture zero and `atlascc run OUT/fixtures/1 --simulate` for the second fixture.
 A failed placement or check stops deployment.
 
