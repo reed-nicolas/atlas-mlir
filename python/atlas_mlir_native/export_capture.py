@@ -470,10 +470,10 @@ def discharge_metadata_checks(program):
 
 
 def _rms_chains(graph):
-    """Find each FP32 RMS chain that Merlin recovers between a cast from BF16 and a cast back to BF16.
+    """Find each FP32 RMS chain that Merlin recovers.
 
-    The BF16 rms_norm program replaces it, casts included. Return each exit cast with its BF16
-    source, epsilon, and the calls it absorbs.
+    The BF16 rms_norm program replaces it. Return the call that keeps the result, with its source, epsilon,
+    and the calls it absorbs. Between a cast from BF16 and a cast back to BF16 the chain takes both casts along.
     """
     aten, chains = torch.ops.aten, {}
 
@@ -481,12 +481,15 @@ def _rms_chains(graph):
         return node.target is aten.to.dtype and node.args[1:] == (dtype,)
 
     for exit in graph.nodes:
-        match = _rms_chain(exit.args[0]) if exit.op == "call_function" and cast(exit, BF16) else None
-        if match is None or not cast(entry := match[0][0], torch.float32) or entry.args[0].meta["val"].dtype != BF16:
+        if (match := _rms_chain(exit)) is None:
             continue
-        source, calls = entry.args[0], [entry, *reversed(match[1]), exit.args[0]]
-        if all(set(node.users) <= {*calls, exit} for node in calls):
-            chains[exit] = (source, match[0][-1], calls)
+        (source, _, _, eps), chain = match
+        calls = [*reversed(chain)]
+        after = next(iter(exit.users), None)
+        if (cast(source, torch.float32) and source.args[0].meta["val"].dtype == BF16
+                and set(source.users) <= {*calls, exit} and len(exit.users) == 1 and cast(after, BF16)):
+            source, calls, exit = source.args[0], [source, *calls, exit], after
+        chains[exit] = (source, eps, calls)
     return chains
 
 

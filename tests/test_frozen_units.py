@@ -404,6 +404,32 @@ def test_fp32_softmax_casts_around_its_bf16_rows(tmp_path):
         assert row["input_cast"] == "bfloat16" and row["departure"] == goldens.ENTRY["softmax"]
 
 
+class _Fp32Chain(torch.nn.Module):
+    """An FP32 RMSNorm body whose result meets an FP32 weight and whose input has another reader."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+        self.weight = torch.nn.Parameter(torch.randn(40))
+
+    def forward(self, x):
+        y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5)
+        return self.linear(self.weight * y), x + 1.0
+
+
+def test_fp32_rms_chain_without_casts_rounds_its_input_once(tmp_path):
+    source = _export(tmp_path / "source", module=_Fp32Chain, shapes=[(1, 5, 40)], dtype=torch.float32)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    report, = (r for r in record["reports"] if r["overload"] == "aten.rms_norm.default")
+    assert not record["host_operations"]
+    assert not any("pow" in name or "rsqrt" in name for name in record["lineage"])
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        row = case["bf16_vpu_rows"][report["site"]]
+        assert row["target"] == "fp32_rms_chain" and row["input_cast"] == "bfloat16" and not row["approved_departure"]
+        assert row["words"] == 200 and 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
+
+
 class _HostSigmoid(torch.nn.Module):
     def __init__(self):
         super().__init__()

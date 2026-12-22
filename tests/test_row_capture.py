@@ -192,8 +192,8 @@ class _EntryCast(torch.nn.Module):
 
 @pytest.mark.parametrize("model,dtype,count", [
     (_EntryCast(), torch.bfloat16, 1), (_EntryCast(shared=True), torch.bfloat16, 0),
-    (_EntryCast(leave=False), torch.bfloat16, 0), (_EntryCast(entry=False), torch.float32, 0),
-    (_EntryCast(), torch.float16, 0), (_EntryCast(eps=-1e-5), torch.bfloat16, 0)])
+    (_EntryCast(leave=False), torch.bfloat16, 1), (_EntryCast(entry=False), torch.float32, 1),
+    (_EntryCast(), torch.float16, 1), (_EntryCast(eps=-1e-5), torch.bfloat16, 0)])
 def test_entry_cast_rms_chain_is_matched_by_structure(model, dtype, count):
     from atlas_mlir.exactness.goldens import _rms_chains as sealed
     from atlas_mlir_native.export_capture import _rms_chains, discharge_metadata_checks
@@ -201,7 +201,12 @@ def test_entry_cast_rms_chain_is_matched_by_structure(model, dtype, count):
     program = torch.export.export(model, (torch.ones((32, 40), dtype=dtype),))
     chains = sealed(program.graph)  # the golden replay reads the export with its metadata checks
     discharge_metadata_checks(program)
-    assert len(_rms_chains(program.graph)) == len(chains) == count
+    found = {exit.name: sorted({exit.name, *(n.name for n in calls)})
+             for exit, (_, _, calls) in _rms_chains(program.graph).items()}
+    assert found == {name: calls for name, (_, _, calls) in chains.items()} and len(found) == count
+    # The casts belong to the chain only when both are there and nothing else reads between them.
+    assert all((len(calls) == 7) == (model.entry and model.leave and dtype == torch.bfloat16)
+               for calls in found.values())
 
 
 @pytest.mark.parametrize("model", [_Decomposed(axis=0), _Decomposed(power=3), _Decomposed(shared=True),

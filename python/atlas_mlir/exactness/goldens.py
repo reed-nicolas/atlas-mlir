@@ -270,9 +270,10 @@ def _row(target, args, kwargs):
 
 
 def _rms_chains(graph):
-    """Map the exit cast of each FP32 RMS chain on a BF16 value to its entry cast, epsilon, and calls.
+    """Map the call that ends each FP32 RMS chain to its entry cast, epsilon, and calls.
 
-    The chain is x = b.to(float32), x * rsqrt(mean(x ** 2, -1, keepdim=True) + eps), then .to(bfloat16).
+    The chain is x * rsqrt(mean(x ** 2, -1, keepdim=True) + eps) on an FP32 x. When x is a cast from BF16 and the
+    only reader casts the result to BF16, both casts belong to the chain. Any other chain has no entry cast.
     Its golden is the BF16 rms_norm sequence, and the seal records how far that departs from the FP32 chain.
     """
     aten = torch.ops.aten
@@ -280,14 +281,16 @@ def _rms_chains(graph):
     def call(node, target):
         return isinstance(node, torch.fx.Node) and node.op == "call_function" and node.target == target
 
+    def readers(node):
+        return {u for u in node.users if not call(u, aten._assert_tensor_metadata.default)}
+
     chains = {}
-    for node in graph.nodes:
-        mul = node.args[0] if call(node, aten.to.dtype) and node.args[1:] == (torch.bfloat16,) else None
-        if not call(mul, aten.mul.Tensor):
+    for mul in graph.nodes:
+        if not call(mul, aten.mul.Tensor) or mul.kwargs:
             continue
         x, inv = mul.args
-        if not (call(x, aten.to.dtype) and x.args[1:] == (torch.float32,) and call(inv, aten.rsqrt.default)
-                and x.args[0].meta["val"].dtype == torch.bfloat16):
+        if not (isinstance(x, torch.fx.Node) and x.meta["val"].dtype == torch.float32
+                and call(inv, aten.rsqrt.default)):
             continue
         add = inv.args[0]
         mean = (add.args[0] if call(add, aten.add.Tensor) and isinstance(add.args[1], float)
@@ -296,11 +299,18 @@ def _rms_chains(graph):
                 and mean.args[1][0] in (-1, x.meta["val"].ndim - 1)):
             continue
         square = mean.args[0]
-        if not (call(square, aten.pow.Tensor_Scalar) and square.args == (x, 2)) or node.kwargs or mul.kwargs:
+        if not (call(square, aten.pow.Tensor_Scalar) and square.args == (x, 2)):
             continue
-        inside = {x, square, mean, add, inv, mul, node}
-        if all(u in inside or call(u, aten._assert_tensor_metadata.default) for n in inside - {node} for u in n.users):
-            chains[node.name] = (x.name, add.args[1], sorted(n.name for n in inside))
+        inside, eps = {square, mean, add, inv, mul}, add.args[1]
+        if any(not readers(n) <= inside for n in inside - {mul}):
+            continue
+        exit, = after if len(after := readers(mul)) == 1 else (None,)
+        if (call(x, aten.to.dtype) and x.args[1:] == (torch.float32,) and x.args[0].meta["val"].dtype == torch.bfloat16
+                and readers(x) <= inside and call(exit, aten.to.dtype) and exit.args[1:] == (torch.bfloat16,)
+                and not exit.kwargs):
+            chains[exit.name] = (x.name, eps, sorted(n.name for n in inside | {x, exit}))
+        else:
+            chains[mul.name] = (None, eps, sorted(n.name for n in inside))
     return chains
 
 
@@ -355,14 +365,16 @@ def replay(hw, graph, units=None, *, depart=True):
                 self.rows[n.name] = row | difference(value, super().run_node(n))
                 return value
             if n.name in self.chains:
-                _, eps, calls = self.chains[n.name]
-                x = self.held.pop(n.name)
+                entry, eps, calls = self.chains[n.name]
+                x = self.held.pop(n.name) if entry else self.env[n.args[0]]
                 self.rows[n.name] = {"target": "fp32_rms_chain", "calls": calls,
                                      "penguin_rtl": _penguin()[0].PENGUIN_PIN,
                                      "approved_departure": False, "program": "rms_norm",
                                      "departure": "BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14 for "
                                                   "aten.rms_norm and applied to this chain 2026-12-21"}
-                value = _row(aten.rms_norm.default, (x, [x.shape[-1]], None, eps), {})
+                if not entry:
+                    self.rows[n.name]["input_cast"] = "bfloat16"
+                value = _row(aten.rms_norm.default, (x.to(torch.bfloat16), [x.shape[-1]], None, eps), {}).to(x.dtype)
                 self.rows[n.name] |= difference(value, super().run_node(n))
                 return value
             return super().run_node(n)
