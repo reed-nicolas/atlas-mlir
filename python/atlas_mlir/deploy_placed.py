@@ -145,9 +145,12 @@ def region_differences(nodes, env, regions, hosts, raw):
     """Return the host regions whose reads or results differ from the captured program.
 
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
-    take the reads in another order, so they are compared as a multiset, and the results in order.
+    take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
+    region names is not read, because lowering writes it inside each region that uses it. The results show its value.
     """
     folded, source = _lowered_values(nodes, env, regions)
+    named = set().union(*regions.values())
+    constants = {n for n in nodes if n.op == 'call_function' and not n.all_input_nodes and n.name not in named}
 
     def readers(node):
         for user in node.users:
@@ -157,7 +160,8 @@ def region_differences(nodes, env, regions, hosts, raw):
     for symbol, args, results in hosts:
         names = regions[symbol]
         inside = [n for n in nodes if n.name in names]
-        reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes) if a.name not in names)
+        reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
+                              if a.name not in names and a not in constants)
         returned = {source(n) for n in inside if any(u.name not in names for u in readers(n))}
         leaves = [n for n in inside if n in returned]
         if Counter(raw(env[n]) for n in reads) != Counter(args) or [raw(env[n]) for n in leaves] != list(results):
