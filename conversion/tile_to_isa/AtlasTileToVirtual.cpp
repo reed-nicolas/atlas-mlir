@@ -469,11 +469,6 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     return success();
   }
 
-  // Lower a product rectangle as one loop. The smaller operand is held in VMEM slots and the other one is
-  // streamed, one tile at a time, along the loop. Each streamed tile meets every held line before the next one
-  // loads, so each port is loaded once. Every chain keeps its own BF16 partial, read out and seeded again at
-  // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
-  // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results.
   // Where a product rectangle lies in the frame, and what each round of its loop reads.
   struct LoopLayout {
     unsigned steps = 0, held = 0, streamed = 0;
@@ -660,6 +655,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     return value;
   }
 
+  // Lower a product rectangle as one loop. The smaller operand is held in VMEM slots and the other one is
+  // streamed, one tile at a time, along the loop. Each streamed tile meets every held line before the next one
+  // loads, so each port is loaded once. Every chain keeps its own BF16 partial, read out and seeded again at
+  // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
+  // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results.
   LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
                           const llvm::DenseMap<Value, unsigned> &ends, const LoopLayout &at) {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
