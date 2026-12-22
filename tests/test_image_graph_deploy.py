@@ -968,6 +968,12 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
             image_graph.link(chain, tmp_path / f"other-{n}", **options)
         assert len(compiled) <= 2
 
+    # The verifier of the timing visits each word, so its budget is a limit on the size of the image.
+    most = 4
+    reason = "Atlas work budget exhausted: stream-timing-verification (used=99999999, requested=2, limit=100000000)"
+    record = image_graph.link(chain, tmp_path / "timing", **options)
+    assert [len(group["indices"]) for group in record["groups"]] == sizes
+
 
 def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypatch, straight):
     from atlas_mlir import image_graph
