@@ -24,20 +24,24 @@ SOURCES = {
 }
 VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
-# The basis for rounding an FP32 row input once to BF16, by whether the row is an RMSNorm, or for a softmax.
-ENTRY = {True: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
-         'softmax': 'BF16 softmax with an FP32 entry cast, decided 2026-12-14',
-         False: 'FP32 activation input rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
-                'and its difference is measured'}
+# The decision that covers each row program, by its content and date. A row without one takes RULE.
+SOFTMAX = 'BF16 softmax with an FP32 entry cast, decided 2026-12-14'
+TABLES = 'SiLU, sigmoid, and GELU on the Atlas tables, with erf GELU in tanh form, decided 2026-12-20'
+DECIDED = {torch.ops.aten.rms_norm.default: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
+           torch.ops.aten.softmax.int: SOFTMAX, torch.ops.aten._softmax.default: SOFTMAX,
+           torch.ops.aten.gelu.default: TABLES, torch.ops.aten.silu.default: TABLES,
+           torch.ops.aten.sigmoid.default: TABLES}
+RULE = 'under the rule of 2026-12-21 that work goes on Atlas and its difference is measured'
+NORM = f'BF16 LayerNorm on the Atlas tables, {RULE}'
+ENTRY = f'FP32 activation input rounded once to BF16, {RULE}'
 NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
 LANES = {torch.ops.aten.add.Tensor: 'add', torch.ops.aten.sub.Tensor: 'sub',
          torch.ops.aten.mul.Tensor: 'mul', torch.ops.aten.neg.default: 'mul'}
 RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
-SUBTRACTED = ('BF16 differences truncate as the sums do, under the rule of 2026-12-21 that work goes on Atlas '
-              'and its difference is measured')
-WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, under the rule of 2026-12-21 that work '
-        'goes on Atlas and its difference is measured, here and in outputs_against_export')
-STEP = 'DiT timestep on VMUL, VSIN, and VCOS with BF16 angles, decided 2026-12-20 for steps 0 to 99'
+SUBTRACTED = f'BF16 differences truncate as the sums do, {RULE}'
+WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, '
+        f'{RULE}, here and in outputs_against_export')
+STEP = 'timestep on VMUL, VSIN, and VCOS with BF16 angles'
 EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
 
@@ -194,14 +198,12 @@ def timestep(node, fixed=()):
     return live(operands[torch.int64]) and not live(operands[torch.float32])
 
 
-def _step_row(steps):
-    """Give the seal's basis for these live steps. The decision covers steps 0 to 99 alone."""
-    for last, most in ((99, 0.371), (399, 1.854), (999, 1.997)):
-        if 0 <= steps.min() and steps.max() <= last:
-            reach = f'over steps 0 to {last} and 128 frequencies, a sine or cosine differs from FX by up to {most}'
-            return {'approved_departure': last == 99, 'departure': f'{STEP}, measured {reach}'}
-    return {'approved_departure': False,
-            'departure': f'{STEP}, not measured outside steps 0 to 999, where a sine or cosine can be off by up to 2'}
+def _step_row(steps, frequencies):
+    """Give the seal's basis for a timestep. The decision covers these steps and frequencies alone."""
+    covered = bool(0 <= steps.min() and steps.max() <= 99 and 0 < frequencies.min() and frequencies.max() <= 1)
+    domain = 'decided 2026-12-20 for steps 0 to 99 and frequencies above 0 and at most 1, the range that was measured'
+    return {'approved_departure': covered,
+            'departure': f'{STEP}, {domain}' if covered else f'{STEP}, {RULE}, outside what was {domain}'}
 
 
 def _lane(node):
@@ -365,7 +367,7 @@ def _rms_chains(graph):
         if not (call(square, aten.pow.Tensor_Scalar) and square.args == (x, 2)):
             continue
         inside, eps = {square, mean, add, inv, mul}, add.args[1]
-        if any(not readers(n) <= inside for n in inside - {mul}):
+        if any(n.kwargs or not readers(n) <= inside for n in inside - {mul}):
             continue
         exit, = after if len(after := readers(mul)) == 1 else (None,)
         if (call(x, aten.to.dtype) and x.args[1:] == (torch.float32,) and x.args[0].meta["val"].dtype == torch.bfloat16
@@ -401,7 +403,10 @@ def _split_writes(graph):
 
 
 def replay(hw, graph, units=None, *, depart=True):
-    """Replay the captured graph with the authorized matrix and vector arithmetic."""
+    """Replay the captured graph with the authorized matrix and vector arithmetic.
+
+    Without depart, every vector operation runs as exported, also ReLU.
+    """
     _split_writes(graph.graph)
     named = named_adds(graph.graph)
 
@@ -418,26 +423,31 @@ def replay(hw, graph, units=None, *, depart=True):
             self.steps = {}
 
         def run_node(self, n):
-            if n.name in self.entries:  # the interpreter frees the BF16 value after its cast
-                self.held[self.entries[n.name]] = self.env[n.args[0]]
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
+            if not depart:
+                return super().run_node(n)
+            if n.name in self.entries:  # the interpreter frees the BF16 value after its cast
+                self.held[self.entries[n.name]] = self.env[n.args[0]]
             aten = torch.ops.aten
             # A chain runs as one rms_norm, so its own sums and products stay as exported.
-            lane = _lane(n) if depart and n.name not in self.inside else None
+            lane = _lane(n) if n.name not in self.inside else None
             if timestep(n):
-                self.steps[n] = _step_row(next(self.env[v] for v in n.args if v.meta["val"].dtype == torch.int64))
+                steps, frequencies = sorted((self.env[v] for v in n.args), key=torch.is_floating_point)
+                self.steps[n] = _step_row(steps, frequencies), steps * frequencies
             angle = n.target in (aten.sin.default, aten.cos.default) and n.args[0] in self.steps
             if lane or angle or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
-                row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN, "approved_departure": True,
+                row = {"target": str(n.target), "penguin_rtl": _penguin()[0].PENGUIN_PIN,
+                       "approved_departure": n.target in DECIDED, "departure": DECIDED.get(n.target, NORM),
                        "program": n.target._schema.name.removeprefix("aten::").lstrip("_")}
                 if lane:
                     program, basis = lane
                     row.update(program=program, approved_departure=n.name in named,
                                departure=NAMED if n.name in named else basis)
-                row |= self.steps.get(n.args[0] if angle else n, {})
+                step, angles = self.steps.get(n.args[0] if angle else n, ({}, None))
+                row |= step
                 if n.target == aten.gelu.default:
                     row.update(approximate=n.kwargs.get("approximate", "none"), program="gelu_tanh")
                 args, kwargs = self.fetch_args_kwargs_from_env(n)
@@ -452,12 +462,18 @@ def replay(hw, graph, units=None, *, depart=True):
                         aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.rms_norm.default):
                     # A row program takes the FP32 input rounded to BF16.
                     args = args[0].to(torch.bfloat16), *args[1:]
-                    norm = n.target == aten.rms_norm.default
-                    row.update(input_cast="bfloat16", approved_departure=norm, departure=ENTRY[norm])
+                    row["input_cast"] = "bfloat16"
+                    if n.target != aten.rms_norm.default:
+                        row.update(approved_departure=False, departure=ENTRY)
                 elif dtype == torch.float32 and row["program"] == "softmax":
-                    row.update(input_cast="bfloat16", departure=ENTRY["softmax"])
+                    row["input_cast"] = "bfloat16"
                 value = _row(n.target, args, kwargs).to(dtype)
-                self.rows[n.name] = row | difference(value, super().run_node(n))
+                # The angle is rounded too, so measure its sine or cosine from the exported angle.
+                exported = n.target(angles) if angle else super().run_node(n)
+                self.rows[n.name] = row | difference(value, exported)
+                if angle:
+                    gaps = (value - exported)[value.isfinite() & exported.isfinite()].abs()
+                    self.rows[n.name]["largest_difference"] = float(gaps.max()) if len(gaps) else None
                 return value
             if n.name in self.chains:
                 entry, eps, calls = self.chains[n.name]
@@ -475,7 +491,7 @@ def replay(hw, graph, units=None, *, depart=True):
             return super().run_node(n)
 
         def call_function(self, target, args, kwargs):
-            if target == torch.ops.aten.relu.default:
+            if depart and target == torch.ops.aten.relu.default:
                 value = args[0] if args else kwargs['self']
                 if value.dtype == torch.bfloat16:
                     self.clamps += 1
@@ -516,24 +532,27 @@ def produce(fx, out, selected=None):
         for role, names in (('input', inputs), ('output', outputs)):
             if not names or names != [f'case_{index}.{role}_{i}' for i in range(len(names))]:
                 raise ValueError(f'invalid {role} keys for case {index}')
-        args = [fixtures[k] for k in inputs]
-        baseline = tree_leaves(hw.Replay(graph).run(*args))
+
+        def run(engine):
+            # An export may write to an input and return it, so no replay shares storage with another.
+            values = tree_leaves(engine.run(*(fixtures[k].clone() for k in inputs)))
+            return [v.clone(memory_format=torch.contiguous_format) for v in values]
+
+        baseline = run(hw.Replay(graph))
         for name, base in zip(outputs, baseline, strict=True):
             saved = fixtures[name]
             if (base.shape != saved.shape or base.dtype != saved.dtype
                     or tensor_digest(base) != tensor_digest(saved)):
                 raise ValueError(f'unchanged graph differs from {name}')
         engine = replay(hw, graph, units)
-        values = tree_leaves(engine.run(*args))
+        values = run(engine)
         for name, value in zip(outputs, values, strict=True):
             saved = fixtures[name]
             if value.shape != saved.shape or value.dtype != saved.dtype:
                 raise ValueError(f'{name} changed shape or dtype')
-            goldens[name] = value.contiguous()
-        # The export's own MXU1 fixtures round these adds.
-        rounded = values
-        if any(row['program'] in LANES.values() for row in engine.rows.values()):
-            rounded = tree_leaves(replay(hw, graph, units, depart=False).run(*args))
+            goldens[name] = value
+        # The export's own MXU1 fixtures run every vector operation as exported.
+        rounded = run(replay(hw, graph, units, depart=False)) if engine.rows or engine.clamps else values
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
                         'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
@@ -554,7 +573,7 @@ def produce(fx, out, selected=None):
                                       'decided 2026-12-12 for bias and residual adds. Every other sum and every '
                                       'rounded constant names its own basis in bf16_vpu_rows.'},
             'baseline_exact': True, 'goldens_sha256': digest(target), 'cases': records}
-    (out / 'seal.json').write_text(json.dumps(seal, indent=2, sort_keys=True) + '\n')
+    (out / 'seal.json').write_text(json.dumps(seal, indent=2, sort_keys=True, allow_nan=False) + '\n')
     return seal
 
 

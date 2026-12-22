@@ -141,14 +141,15 @@ def test_rms_norm_recognizes_the_whole_chain_and_the_direct_call(tmp_path):
 
 
 class _EntryCast(torch.nn.Module):
-    def __init__(self, entry=True, leave=True, shared=False, eps=1e-5):
+    def __init__(self, entry=True, leave=True, shared=False, eps=1e-5, **options):
         super().__init__()
+        self.options = options
         self.entry, self.leave, self.shared, self.eps = entry, leave, shared, eps
 
     def forward(self, x):
         h = x.to(torch.float32) if self.entry else x
         mean = h.pow(2).mean(-1, keepdim=True)
-        y = h * torch.rsqrt(mean + self.eps)
+        y = h * torch.rsqrt(torch.add(mean, self.eps, **self.options))
         y = y.to(torch.bfloat16) if self.leave else y
         return (y, mean) if self.shared else y
 
@@ -156,7 +157,8 @@ class _EntryCast(torch.nn.Module):
 @pytest.mark.parametrize("model,dtype,count", [
     (_EntryCast(), torch.bfloat16, 1), (_EntryCast(shared=True), torch.bfloat16, 0),
     (_EntryCast(leave=False), torch.bfloat16, 1), (_EntryCast(entry=False), torch.float32, 1),
-    (_EntryCast(), torch.float16, 1), (_EntryCast(eps=-1e-5), torch.bfloat16, 0)])
+    (_EntryCast(), torch.float16, 1), (_EntryCast(eps=-1e-5), torch.bfloat16, 0),
+    (_EntryCast(alpha=2), torch.bfloat16, 0)])
 def test_entry_cast_rms_chain_is_matched_by_structure(model, dtype, count):
     from atlas_mlir.exactness.goldens import _rms_chains as sealed
     from atlas_mlir_native.export_capture import _rms_chains, discharge_metadata_checks

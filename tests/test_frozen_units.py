@@ -247,7 +247,7 @@ def test_fp32_activation_rounds_once_and_seals_its_difference(tmp_path):
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["silu"]
         assert row["input_cast"] == "bfloat16" and row["words"] == 2500
-        assert row["departure"] == goldens.ENTRY[False] and not row["approved_departure"]
+        assert row["departure"] == goldens.ENTRY and not row["approved_departure"]
         assert 0 < row["words_changed"] < 2500 and 0 < row["relative_rms_error"] < 0.01
         output, = case["outputs_against_export"].values()
         assert output["words"] == 1600 and output["words_changed"] > 0
@@ -298,7 +298,7 @@ def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path, module, exp
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["rms_norm"]
         assert row["input_cast"] == "bfloat16" and row["words"] == 200
-        assert row["departure"] == goldens.ENTRY[True] and row["approved_departure"]
+        assert row["departure"] == goldens.DECIDED[torch.ops.aten.rms_norm.default] and row["approved_departure"]
         assert 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
 
 
@@ -428,7 +428,7 @@ def test_fp32_softmax_casts_around_its_bf16_rows(tmp_path):
     assert {op["target"] for op in record["host_operations"]} == {"aten.to.dtype"}
     for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
         row = case["bf16_vpu_rows"]["softmax"]
-        assert row["input_cast"] == "bfloat16" and row["departure"] == goldens.ENTRY["softmax"]
+        assert row["input_cast"] == "bfloat16" and row["departure"] == goldens.SOFTMAX and row["approved_departure"]
 
 
 class _Fp32Chain(torch.nn.Module):
@@ -1201,7 +1201,12 @@ def test_export_places_declared_rows(tmp_path, row, program):
     assert not json.loads((out / "source.json").read_text())["host_operations"]
     for case in json.loads((out / "goldens/seal.json").read_text())["cases"]:
         entry, = case["bf16_vpu_rows"].values()
-        assert entry["approved_departure"] and entry["program"] == program
+        assert entry["program"] == program
+        # No decision covers LayerNorm. Every other row names its own.
+        assert entry["approved_departure"] is (program != "layer_norm")
+        decided = {"softmax": "2026-12-14", "rms_norm": "2026-12-14", "layer_norm": "the rule of 2026-12-21"}
+        assert decided.get(program, "decided 2026-12-20") in entry["departure"]
+        assert case["outputs_with_exported_rounding"] != case["outputs"]
         if isinstance(row, torch.nn.GELU):
             assert entry["approximate"] == row.approximate
     design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
