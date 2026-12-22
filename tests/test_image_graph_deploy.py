@@ -475,10 +475,9 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     assert len(plan_images(program, dict(capacity, pack_input_slots=last + 1))) == 1
     low = plan_images(program, dict(capacity, pack_input_slots=first + 1))
     assert len(low) == 2 and len(program.image_ports(program.dispatches[:len(next(iter(low)))])[0]) > first + 1
-    # An image without a PACK keeps its rows in the whole input window. With a smaller window the cut at the end of the
-    # product needs one image less than the cut by size.
+    # An image without a PACK keeps its rows in the whole input window. With a smaller window the second product is cut.
     assert [len(image) for image in split] == [6, 4]
-    assert [len(image) for image in plan_images(program, dict(_framed(capacity, 4), row_input_slots=2))] == [5, 5]
+    assert [len(image) for image in plan_images(program, dict(_framed(capacity, 4), row_input_slots=2))] == [6, 2, 2]
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
@@ -792,6 +791,31 @@ def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, mo
     with pytest.raises(LookupError) as found:
         image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
     assert found.value.args[0] == [1, 8]
+
+
+def test_a_pack_stays_with_what_makes_its_input(deployed):
+    """Four packs lead a product of two rows and two columns. The input of the first two is made by a scale in front."""
+    from atlas_mlir.image_graph import _products
+    from merlin.compiler.placement import outlined
+
+    design, cases = deployed
+    rows = {row.mapping: row for row in PlacedProgram(_chain(cases[0]), design).dispatches}
+    pack, scale = rows["pack_fp8"], rows["scale"]
+    module = ir.parse(_grid(design, 2, 2, 2, pack=pack))
+
+    def cuts():
+        return [(first, end) for first, end, _ in _products(PlacedProgram(ir.print_generic(module), design).dispatches)]
+
+    assert cuts() == [(0, 12)]
+    first, second, *_ = [row.call for row in outlined.dispatches(module)]
+    block = first.parent
+    for call in (first, second):
+        made = outlined.insert(module, [call.operands[0]], [call.operands[0].type], scale.function.body.clone(),
+                               scale.attributes)
+        block.insert_op_before(made, first)
+        call.operands[0] = made.results[0]
+    # The scales and their packs are one image, and the product takes the other two packs.
+    assert cuts() == [(0, 4), (4, 14)]
 
 
 def test_neighbouring_chains_split_k_to_load_each_tile_once():

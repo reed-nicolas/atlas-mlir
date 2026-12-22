@@ -192,13 +192,15 @@ def _chains(rows):
 
 def _products(rows):
     """Cut a run where a product of MXU1 chains begins, behind its packs, and where it ends."""
-    first = 0
+    first, made = 0, {row.call for row in rows}
     while first < len(rows):
         start = next((i for i in range(first, len(rows))
                       if rows[i].mapping == "mxu1_matmul" and len(rows[i].call.operands) == 2), None)
         if start is None:
             break
-        while start > first and rows[start - 1].mapping == "pack_fp8":
+        # A pack halves its tile, so one whose input this run makes stays with what makes it.
+        while (start > first and rows[start - 1].mapping == "pack_fp8"
+               and rows[start - 1].call.operands[0].owner not in made):
             start -= 1
         if start > first:
             yield first, start, None
