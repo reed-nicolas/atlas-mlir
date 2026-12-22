@@ -419,6 +419,7 @@ PANEL = "tensor<32x32xbf16>"
 LOOPS = f"""
 func.func private @loop({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})
 func.func private @one({PANEL}) -> {PANEL}
+func.func private @two({PANEL}, {PANEL}) -> {PANEL}
 func.func @main(%x: {PANEL}, %y: {PANEL}, %z: {PANEL}) -> ({PANEL}, {PANEL}) {{
   %a, %b = func.call @loop(%x, %y) : ({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})
   NEXT
@@ -454,7 +455,7 @@ def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SI
 
 def loops(design, following, **form):
     calls = list(ir.entry_function(ir.parse(LOOPS.replace("NEXT", following))).body.block.ops)[:-1]
-    return calls, {"loop": (looped(design, **form), None), "one": (program(design, 1), None)}
+    return calls, {"loop": (looped(design, **form), None), "one": (program(design, 1), None), "two": (program(design, 2), None)}
 
 
 def then(names):
@@ -463,6 +464,10 @@ def then(names):
 
 def ones(name):
     return f"%c = func.call @one({name}) : ({PANEL}) -> {PANEL}\n  %d = func.call @one(%c) : ({PANEL}) -> {PANEL}"
+
+
+def both(names):
+    return f"%c = func.call @two({names}) : ({PANEL}, {PANEL}) -> {PANEL}\n  %d = func.call @one(%c) : ({PANEL}) -> {PANEL}"
 
 
 def executed(code, memory=bytes(1 << 16)):
@@ -491,13 +496,71 @@ def test_a_looped_image_joins_its_neighbors(design, following, first, second):
         assert places[6:] == [first + SIZE, second + SIZE] and after[second:second + 2 * SIZE] == tiles
 
 
-@pytest.mark.parametrize("following, groups", [
-    (then("%b, %a"), [1, 1]), (then("%y, %x"), [1, 1]), (then("%a, %x"), [1, 1]), (ones("%b"), [1, 2]), (ones("%x"), [1, 2])])
-def test_a_tensor_in_another_piece_starts_the_next_launch(design, following, groups):
+@pytest.mark.parametrize("following", [then("%b, %a"), then("%y, %x"), then("%a, %x")])
+def test_a_tensor_in_another_piece_starts_the_next_launch(design, following):
     calls, images = loops(design, following)
-    assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == groups
+    assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 1]
     with pytest.raises(ValueError, match="needs a tensor of the launch in another place"):
         link_launch(calls, images, design)
+
+
+@pytest.mark.parametrize("following, loads", [
+    (both("%a, %b"), [4096, 6144]), (both("%x, %y"), [0, 2048]), (both("%a, %y"), [4096, 2048]), (ones("%x"), [0])])
+def test_a_port_uses_its_place_inside_an_earlier_range(design, following, loads):
+    calls, images = loops(design, following)
+    assert launch_groups(calls, images, 1 << 17, design) == [calls]
+    launch = link_launch(calls, images, design)
+    tiles = b"".join(bytes([n]) * SIZE for n in (1, 2))
+    places, after, _ = executed(launch.code, tiles.ljust(1 << 16, b"\0"))
+    assert places[4:] == [*loads, 8192, 8192, 12288]
+    # The image without a loop stores the last tile that it loaded, and the host writes each tile once.
+    last = tiles[loads[-1] % 4096:][:SIZE]
+    assert after[8192:8192 + SIZE] == after[12288:12288 + SIZE] == last
+    assert [port["address"] - BASE for _, port in launch.inputs] == [0, 2048]
+
+
+@pytest.mark.parametrize("following", [both("%b, %a"), ones("%b"), ones("%y")])
+def test_a_port_without_an_addi_needs_a_whole_slot(design, following):
+    calls, images = loops(design, following)
+    assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 2]
+    with pytest.raises(ValueError, match="does not use its slot"):
+        link_launch(calls, images, design)
+
+
+def test_equal_code_with_other_ranges_is_followed_again(design):
+    # Three loads at 0, 2048, and 4096. In one range only the first address needs a whole slot, and as ports the third too.
+    calls = list(ir.entry_function(ir.parse(f"""
+func.func private @range({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
+func.func private @loop({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})
+func.func private @ports({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
+func.func @main(%x: {PANEL}, %y: {PANEL}, %z: {PANEL}) -> ({PANEL}, {PANEL}) {{
+  %c = func.call @range(%x, %y, %z) : ({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
+  %a, %b = func.call @loop(%x, %y) : ({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})
+  %d = func.call @ports(%a, %z, %b) : ({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
+  func.return %c, %d : {PANEL}, {PANEL}
+}}
+""")).body.block.ops)[:-1]
+    images = {"range": (program(design, 3), None), "loop": (looped(design), None), "ports": (program(design, 3), None)}
+    images["range"][0].abi["loop"] = dict(streamed_base=BASE, streamed_bytes=3 * SIZE)
+    assert images["range"][0].code == images["ports"][0].code
+    assert launch_groups(calls, images, 1 << 17, design) == [[call] for call in calls]
+
+
+def test_a_port_inside_a_padded_range_needs_a_whole_slot_at_the_base_of_the_range():
+    port = dict(bytes=SIZE, dtype="bf16", layout="bf16_column_halves")
+    abi = dict(inputs=[dict(port, address=BASE), dict(port, address=BASE + SIZE)], outputs=[],
+               loop=dict(streamed_base=BASE, streamed_bytes=2 * SIZE))
+    padded = SimpleNamespace(abi=dict(abi, inputs=abi["inputs"][1:]))
+    places = launch_link._Places(BASE)
+    assert places.add(SimpleNamespace(arguments=["a", "b"], results=[]), SimpleNamespace(abi=abi)) == [BASE, BASE + SIZE]
+    assert places.add(SimpleNamespace(arguments=["b"], results=[]), padded, {BASE}) == [BASE + SIZE]
+    assert places.add(SimpleNamespace(arguments=["a"], results=[]), padded, {BASE}) is None
+
+
+def test_a_range_does_not_take_the_place_of_an_earlier_port(design):
+    calls, images = loops(design, both("%a, %b"))
+    first, second, _ = calls
+    assert [len(group) for group in launch_groups([second, first], images, 1 << 17, design)] == [1, 1]
 
 
 def test_places_that_overlap_are_refused(design, monkeypatch):
