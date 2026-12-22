@@ -1,0 +1,190 @@
+"""A product rectangle beyond the indexed port windows becomes one loop, judged by a run on random operands."""
+
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pytest
+from atlas_mlir.toolchain import bin_dir
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import check_compiled_tile  # noqa: E402
+import compile as native  # noqa: E402
+
+F8, BF16, ROW = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>", "tensor<32xbf16>"
+SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
+
+
+def rectangle(rows, columns, steps, *, pack=None, bias=False, relu=False, order=None):
+    """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
+
+    A bias is a row for each column, or with "tile" a whole tile for each column. `order` gives the K steps of
+    every chain in another order over the same ports."""
+    types, body, results = [], [], []
+
+    def port(kind):
+        types.append(kind)
+        return f"%{len(types) - 1}"
+
+    activations = [[port(BF16 if pack else F8) for _ in range(steps)] for _ in range(rows)]
+    weights = [[port(F8) for _ in range(steps)] for _ in range(columns)]
+    biases = [port(BF16 if bias == "tile" else ROW) for _ in range(columns)] if bias else []
+    ports = len(types)
+
+    def op(name, operands, kinds, result, attributes=""):
+        body.append(f'    %{ports + len(body)} = "atlas_tile.{name}"({", ".join(operands)}){attributes} : '
+                    f'({", ".join(kinds)}) -> {result}')
+        return f"%{ports + len(body) - 1}"
+
+    if pack:
+        activations = [[op("pack_fp8", [tile], [BF16], F8, f" {{scale_code = {pack} : i32}}") for tile in row]
+                       for row in activations]
+    for column in range(columns):
+        for row in range(rows):
+            value = None
+            for k in order or range(steps):
+                seed = [value] if value else []
+                value = op("mxu1_matmul", [activations[row][k], weights[column][k], *seed],
+                           [F8, F8, *[BF16] * len(seed)], BF16)
+            value = op("scale", [value], [BF16], BF16, f" {{immediate_bits = {SCALES[column % 3]} : i32}}")
+            if bias:
+                value = op("bias", [value, biases[column]], [BF16, BF16 if bias == "tile" else ROW], BF16)
+            if relu:
+                value = op("relu", [value], [BF16], BF16)
+            results.append(value)
+    returned = ", ".join([BF16] * len(results))
+    return "\n".join([
+        '"builtin.module"() ({',
+        f'  "func.func"() <{{sym_name = "forward", function_type = ({", ".join(types)}) -> ({returned})}}> ({{',
+        f'  ^bb0({", ".join(f"%{i}: {kind}" for i, kind in enumerate(types))}):', *body,
+        f'    "func.return"({", ".join(results)}) : ({returned}) -> ()', "  }) : () -> ()", "}) : () -> ()", ""])
+
+
+def lower(directory, tile_ir):
+    (directory / "tile.mlir").write_text(tile_ir)
+    subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
+                    "--lower-atlas-tile-to-virtual=abi-report=abi.json share-inputs=true"], cwd=directory, check=True)
+    return (directory / "virtual.mlir").read_text(), json.loads((directory / "abi.json").read_text())
+
+
+def image(directory, virtual):
+    (directory / "loop.mlir").write_text(virtual)
+    subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile", "-o", "machine.mlir"],
+                   cwd=directory, check=True)
+    return subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--raw-le32", "machine.mlir"], cwd=directory)
+
+
+@pytest.mark.parametrize("shape, options, held, fixed", [
+    ((2, 3, 30), {}, 2, False),                        # the two rows are held, and the scale changes along the columns
+    ((3, 2, 30), {"bias": True, "relu": True}, 2, True),  # the two columns are held with their bias rows
+    ((1, 2, 70), {"pack": 121, "bias": True}, 1, False),  # the packs are in the image
+    ((3, 2, 30), {"bias": "tile", "relu": True}, 2, True),  # each held column adds a whole tile, from its port
+    ((2, 3, 30), {"bias": "tile"}, 2, False),  # the tile changes along the columns
+])
+def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options, held, fixed):
+    rows, columns, steps = shape
+    tile_ir = rectangle(*shape, **options)
+    virtual, abi = lower(tmp_path, tile_ir)
+    loop = abi["loop"]
+    assert (loop["held_lines"], loop["rounds"], loop["steps"]) == (held, rows * columns // held, steps)
+    assert ("cf.cond_br" in virtual.split("virtual_mxu_readout_bf16")[-1]) != fixed
+    # Every range is contiguous, and no port lies in another.
+    spans = sorted((port["address"], port["address"] + port["bytes"]) for port in (*abi["inputs"], *abi["outputs"]))
+    assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:]))
+    # The loop names the ranges that it walks: the streamed tiles, the bias tiles, and the results.
+    tiles = [port["address"] for port in abi["inputs"] if port["layout"] != "bf16_row"]
+    walked = sorted(at for at in tiles if at >= loop["streamed_base"])
+    assert len(tiles) - len(walked) == held * steps
+    assert loop["streamed_base"] + loop["streamed_bytes"] <= loop["bias_base"]
+    assert walked[-1] < loop["bias_base"] + loop["bias_bytes"] == loop["output_base"] == min(
+        port["address"] for port in abi["outputs"]) and loop["output_bytes"] == 2048 * rows * columns
+    assert len(abi["inputs"]) > 128 and len(abi["outputs"]) == rows * columns
+    timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    # Each port is loaded once and each result stored once. A bias row loads as its two halves.
+    expected = Counter()
+    for kind, group in (("load", "inputs"), ("store", "outputs")):
+        for port in abi[group]:
+            size = 32 if port["layout"] == "bf16_row" else port["bytes"]
+            expected.update((kind, port["address"] + at, size) for at in range(0, port["bytes"], size))
+    assert Counter((event["op"], event["addr"], event["bytes"]) for event in timing["dma"]) == expected
+
+
+@pytest.mark.parametrize("held, bias", [*((held, True) for held in range(1, 9)), (8, "tile")])
+def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias):
+    # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots. The planner (`_held` in
+    # atlas_mlir.image_graph) takes up to 8 held lines with K + 5 slots each, and this is that edge.
+    abi = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
+    steps = abi["spill_window_bytes"] // abi["register_bytes"] // held - 5
+    virtual, abi = lower(tmp_path, rectangle(held + 1, held, steps, bias=bias, relu=True))
+    assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
+
+
+def swap(text, pattern, first, second):
+    """Exchange the first group of two matches of a pattern."""
+    matches = list(re.finditer(pattern, text))
+    a, b = matches[first], matches[second]
+    assert a.group(1) != b.group(1)
+    return (text[:a.start(1)] + b.group(1) + text[a.end(1):b.start(1)] + a.group(1) + text[b.end(1):])
+
+
+def test_a_wrong_loop_differs_from_its_tiles(tmp_path):
+    tile_ir = rectangle(2, 3, 30, bias=True)
+    virtual, abi = lower(tmp_path, tile_ir)
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    restore = r'"atlas.virtual_restore"\(%\w+, (%\w+)\)'
+    # With K steps 1 and 2 exchanged in every chain, the ports of those steps change their addresses. The right image
+    # with these addresses then takes the two steps in the wrong order.
+    _, exchanged = lower(tmp_path, rectangle(2, 3, 30, bias=True, order=[0, 2, 1, *range(3, 30)]))
+    assert exchanged != abi
+    wrong = {
+        "two slots read for each other": swap(virtual, restore, 0, 1),
+        "two scale immediates exchanged": swap(virtual, r"virtual_vpu_splat\"\(\) <\{bits = (\d+) : i32\}>", 0, 1),
+        "two bias rows exchanged": swap(virtual, r"virtual_input_bf16_row\"\(%\w+\) <\{index = (\d+) : i32\}>", 0, 1),
+    }
+    for fault, text in (*wrong.items(), ("two K steps exchanged", virtual)):
+        with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
+            native.check_loop(tile_ir, image(tmp_path, text), exchanged if text is virtual else abi)
+        print("refused:", fault)
+
+
+@pytest.mark.parametrize("shape, options", [
+    ((1, 1, 65), {"bias": True}),
+    ((1, 1, 65), {"bias": True, "relu": True}),
+    ((2, 3, 30), {"bias": True}),
+    ((2, 3, 30), {"bias": "tile"}),
+    ((2, 3, 30), {}),
+])
+def test_the_random_operands_tell_every_exchange_of_two_k_steps(shape, options):
+    # A bias far above its scaled sum would round the sum away and hide the order of K.
+    steps = list(range(shape[2]))
+    _, right = native.replay_tiles(rectangle(*shape, **options))
+    for k in steps[:-1]:
+        order = [*steps[:k], k + 1, k, *steps[k + 2:]]
+        operands, wrong = native.replay_tiles(rectangle(*shape, **options, order=order))
+        assert wrong != right, f"K steps {k} and {k + 1}"
+
+
+def frame(ports):
+    abi = {"schema": "atlas.oot.tile-abi.v1", "outputs": [
+        {"index": 0, "address": 0x90000000 + 8192, "bytes": 2048, "dtype": "bf16", "layout": "bf16_column_halves"}],
+        "inputs": [{"index": i, "address": address, "bytes": size, "dtype": "bf16" if size == 2048 else "fp8_e4m3fn",
+                    "layout": "bf16_column_halves" if size == 2048 else "row_major"}
+                   for i, (address, size) in enumerate(ports)]}
+    return check_compiled_tile._frame(abi, [bytes(size) for _, size in ports], [bytes(2048)])
+
+
+def test_frame_takes_fp8_ports_at_their_own_size():
+    base = 0x90000000
+    # Two FP8 tiles share one BF16 slot, with no guard between them. Alone in its slot, a tile keeps its guard.
+    _, _, guards = frame([(base, 1024), (base + 1024, 1024), (base + 2048, 1024), (base + 4096, 2048)])
+    assert [(at - base, len(data)) for at, data in guards] == [(3072, 1024), (10240, 32)]
+    with pytest.raises(ValueError, match="overlap"):
+        frame([(base, 2048), (base + 1024, 1024)])  # an FP8 port inside a BF16 tile
+    with pytest.raises(ValueError, match="byte extent or device slot"):
+        frame([(base + 1024, 2048)])  # a BF16 tile starts a slot
+    with pytest.raises(ValueError, match="aperture"):
+        frame([(base - 1024, 1024)])
