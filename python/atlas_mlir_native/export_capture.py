@@ -1,6 +1,7 @@
 """Bind a frozen atlas-torchao export to authored tiles and vector operations."""
 
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
 import itertools
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import torch
 from safetensors.torch import load_file
@@ -858,9 +860,32 @@ def check_recipe(oot, design, recipe, units=("mxu1",)):
     _require(recipe == _recipe(design, units), "stale tile recipe")
 
 
+@contextmanager
+def _signature_tables_once():
+    """Decomposition copies buffer metadata to each placeholder and rebuilds both signature tables for each one.
+
+    A capture lifts one buffer per weight tile, so that is quadratic. The tables do not change meanwhile, and the
+    copy reads nothing else of the signature.
+    """
+    from torch.export import exported_program as owner
+
+    copy = owner._populate_param_buffer_metadata_to_new_gm
+
+    def once(metadata, module, signature):
+        return copy(metadata, module, SimpleNamespace(inputs_to_parameters=signature.inputs_to_parameters,
+                                                      inputs_to_buffers=signature.inputs_to_buffers))
+
+    owner._populate_param_buffer_metadata_to_new_gm = once
+    try:
+        yield
+    finally:
+        owner._populate_param_buffer_metadata_to_new_gm = copy
+
+
 def convert_checked(deployed, inputs, origins, design, rules, *, recipe=None):
     """Import the reloaded program and verify its authored operand edges."""
-    converted = convert(deployed, inputs, decompositions=rules)
+    with _signature_tables_once():
+        converted = convert(deployed, inputs, decompositions=rules)
     converted.module.verify()
     _require(not converted.opaque_calls, f"opaque call in authored export: {converted.opaque_calls}")
     return converted, _occurrences(deployed, origins, converted, design, recipe)
