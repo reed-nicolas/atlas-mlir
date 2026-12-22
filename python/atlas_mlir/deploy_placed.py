@@ -445,9 +445,7 @@ class PlacedStages:
                     or mismatch and summary['actual_memory_sha256'] != mismatch['expected_memory_sha256']):
                 raise Refusal(f'placed {label} failed frame verification')
             path = directory / 'verification.json'
-            hashes[str(path)] = digest(path)
-            checks.setdefault(label, []).append(hashes[str(path)])
-            return summary
+            return summary, (label, str(path), digest(path))
 
         def joined(label, launch, calls):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone."""
@@ -480,11 +478,23 @@ class PlacedStages:
             return (run.cycles, sha256(actual).hexdigest(),
                     [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
 
+        def frames(i):
+            call = trace[i]
+            results = call[3]
+            frame, row = check(label, i, call, results)
+            rows = [row]
+            if label == 'positive':
+                rows.append(check('strict', i, call, results)[1])
+                wrong = (bytes([results[0][0] ^ 1]) + results[0][1:], *results[1:])
+                rows.append(check('corrupt', i, call, wrong, mismatch=frame)[1])
+            elif results != original[i]:
+                rows.append(check('mismatch', i, call, original[i], mismatch=frame)[1])
+            return rows
+
         def raw(t):
             return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
         runs, scaled, exponents = {}, None, None
-        original = []
         arguments = list(self.arguments)
         # A third input scales every floating input by four, so that exponents computed at run time move.
         for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
@@ -549,7 +559,7 @@ class PlacedStages:
                 raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
             timings, sequence = [], sha256()
             for i, (image, call) in enumerate(zip(images, trace, strict=True)):
-                bound, _, _, results, run = call
+                bound, _, _, _, run = call
                 if (bound.compile_sha256 != image.compile_sha256 or run['executable_sha256'] != runner_sha
                         or run['image_sha256'] != image.record['device_image']['sha256']):
                     raise Refusal(f'placed {label} launch differs from the deployed image')
@@ -562,14 +572,12 @@ class PlacedStages:
                 if Counter((d['op'], d['addr'], d['bytes']) for d in run['dma']) != expected_dma:
                     raise Refusal('placed DMA traffic differs from the bound ports')
                 timings.append(run)
-                frame = check(label, i, call, results)
-                if label == 'positive':
-                    original.append(results)
-                    check('strict', i, call, results)
-                    wrong = (bytes([results[0][0] ^ 1]) + results[0][1:], *results[1:])
-                    check('corrupt', i, call, wrong, mismatch=frame)
-                elif results != original[i]:
-                    check('mismatch', i, call, original[i], mismatch=frame)
+            for rows in deployment_link._parallel(frames, range(len(trace))).values():
+                for name, path, sha in rows:
+                    hashes[path] = sha
+                    checks.setdefault(name, []).append(sha)
+            if label == 'positive':
+                original = [call[3] for call in trace]
             calls, events = iter(trace), []
             for i, launch in enumerate(self.launches):
                 cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols])
