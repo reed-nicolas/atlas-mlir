@@ -86,7 +86,7 @@ LogicalResult selectedReuse(ModuleOp module, ArrayRef<Operation *> tiles,
   return success();
 }
 
-// One MXU1 chain: its operand tiles in ascending K, then its scale, bias and ReLU.
+// One MXU1 chain: its operand tiles in ascending K, then its scales, biases and ReLU.
 struct Chain {
   SmallVector<Value> activations, weights;
   SmallVector<Operation *> tail;
@@ -102,6 +102,15 @@ Value portOf(Value tile) {
 // What a bias adds to its chain: a row or a tile from a port. The chain may be either operand of the sum.
 Value addendOf(BiasOp bias) { return isa<BlockArgument>(bias.getBias()) ? bias.getBias() : bias.getInput(); }
 
+// The splat that a product with a literal factor multiplies by, which is how a placed scale arrives.
+SplatOp factorOf(Operation *tile) {
+  auto binary = dyn_cast<BinaryOp>(tile);
+  if (!binary || binary.getKind() != "mul")
+    return {};
+  auto lhs = binary.getLhs().getDefiningOp<SplatOp>(), rhs = binary.getRhs().getDefiningOp<SplatOp>();
+  return lhs && rhs ? SplatOp() : lhs ? lhs : rhs;
+}
+
 // Recover a product rectangle: every chain multiplies one row of activation tiles with one column of weight
 // tiles, all chains have the same K and the same kind of epilogue, and each row meets each column once.
 // `ends` maps each returned value to its chain.
@@ -113,15 +122,24 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
         return false;
       continue;
     }
+    if (isa<SplatOp>(tile)) {
+      // A literal belongs to the tails that multiply by it.
+      if (!llvm::all_of(tile->getUsers(), [&](Operation *user) { return factorOf(user) == tile; }))
+        return false;
+      continue;
+    }
     unsigned index = chains.size();
+    SplatOp factor = factorOf(tile);
     if (isa<MXU1MatmulOp>(tile) && tile->getNumOperands() == 2) {
       chains.emplace_back();
-    } else if (!isa<MXU1MatmulOp, ScaleOp, BiasOp, ReluOp>(tile)) {
+    } else if (!isa<MXU1MatmulOp, ScaleOp, BiasOp, ReluOp>(tile) && !factor) {
       return false;
     } else {
       // A further product, or a tail operation, continues the chain whose end it alone reads.
       auto bias = dyn_cast<BiasOp>(tile);
-      Value previous = tile->getOperand(isa<MXU1MatmulOp>(tile) ? 2 : bias && addendOf(bias) == bias.getInput());
+      Value previous = tile->getOperand(isa<MXU1MatmulOp>(tile) ? 2
+                                        : bias ? addendOf(bias) == bias.getInput()
+                                               : factor && tile->getOperand(0) == factor.getResult());
       auto end = ends.find(previous);
       if (end == ends.end() || !previous.hasOneUse())
         return false;
@@ -509,9 +527,12 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     auto sameTail = [](const Chain *a, const Chain *b) {
       return llvm::equal(a->tail, b->tail, [](Operation *x, Operation *y) {
         auto one = dyn_cast<BiasOp>(x), other = dyn_cast<BiasOp>(y);
+        SplatOp factor = factorOf(x), with = factorOf(y);
         return x->getAttrDictionary() == y->getAttrDictionary() &&
                (!one || (addendOf(one) == addendOf(other) &&
-                         (addendOf(one) == one.getInput()) == (addendOf(other) == other.getInput())));
+                         (addendOf(one) == one.getInput()) == (addendOf(other) == other.getInput()))) &&
+               (!factor || (factor.getBitsAttr() == with.getBitsAttr() &&
+                            (x->getOperand(0) == factor.getResult()) == (y->getOperand(0) == with.getResult())));
       });
     };
     for (unsigned h = 0; h < at.held; ++h)
@@ -604,6 +625,14 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         if (!factor)
           factor = VirtualVPUSplatOp::create(c.b, op->getLoc(), c.bf16, scale.getImmediateBitsAttr()).getDst();
         value = VirtualVPUBinaryOp::create(c.b, op->getLoc(), c.bf16, value, factor, "mul").getDst();
+      } else if (SplatOp splat = factorOf(op)) {
+        Value &factor = factors[splat.getBitsAttr()];
+        if (!factor)
+          factor = VirtualVPUSplatOp::create(c.b, splat->getLoc(), c.bf16, splat.getBitsAttr()).getDst();
+        // The product keeps the order of its operands.
+        bool first = op->getOperand(0) == splat.getResult();
+        value = VirtualVPUBinaryOp::create(c.b, op->getLoc(), c.bf16, first ? factor : value, first ? value : factor, "mul")
+                    .getDst();
       } else if (auto bias = dyn_cast<BiasOp>(op)) {
         Value &row = biases[addendOf(bias)];
         if (!row)

@@ -390,13 +390,17 @@ def replay_tiles(tile_ir):
     random = np.random.default_rng(0)
     packs = {op.operands[0]: op.attributes["scale_code"].value.data for op in block.ops
              if op_name(op) == "atlas_tile.pack_fp8"}
-    # A bias row gets the exponents of the sum that it meets, which are those of the chain's scale and above.
-    scaled = {}
+    # A bias row gets the exponents of the sum that it meets, which are those of the chain's scale and above. A scale
+    # is a product with an immediate, or with a literal tile.
+    scaled, literals = {}, {op.results[0]: op.attributes["bits"].value.data for op in block.ops
+                            if op_name(op) == "atlas_tile.splat"}
     for op in block.ops:
         if op_name(op) == "atlas_tile.bias":
             made, port = sorted(op.operands, key=block.args.__contains__)  # the chain is either operand of the sum
-            scale = made not in block.args and op_name(made.owner) == "atlas_tile.scale"
-            scaled[port] = made.owner.attributes["immediate_bits"].value.data >> 7 & 0xFF if scale else 127
+            bits = [] if made in block.args else [
+                literals[v] for v in made.owner.operands if v in literals] or [
+                attr.value.data for key, attr in made.owner.attributes.items() if key == "immediate_bits"]
+            scaled[port] = bits[0] >> 7 & 0xFF if bits else 127
     values = {}
     for port in block.args:
         shape = port.type.get_shape()
@@ -410,12 +414,16 @@ def replay_tiles(tile_ir):
             values[port] = (sign << 15 | exponent << 7 | fraction).astype(np.uint16)
     for op in block.ops:
         name, operands = op_name(op), [values[v] for v in op.operands]
-        if name == "atlas_tile.pack_fp8":
+        if name == "atlas_tile.splat":
+            result = np.full(op.results[0].type.get_shape(), literals[op.results[0]], np.uint16)
+        elif name == "atlas_tile.pack_fp8":
             result = numerics.to_fp8(operands[0], packs[op.operands[0]])
         elif name == "atlas_tile.mxu1_matmul":
             result = numerics.matmul("mxu1", operands[0], operands[1].T, *operands[2:])
         elif name == "atlas_tile.scale":
             result = numerics.binary("mul", operands[0], np.uint16(op.attributes["immediate_bits"].value.data))
+        elif name == "atlas_tile.binary":
+            result = numerics.binary(op.attributes["kind"].data, operands[0], operands[1])
         elif name == "atlas_tile.bias":
             result = numerics.binary("add", operands[0], operands[1])
         elif name == "atlas_tile.relu":
