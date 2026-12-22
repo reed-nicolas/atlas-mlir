@@ -144,6 +144,20 @@ def _mul_fake(x, y, literal=None):
     return torch.empty_like(x)
 
 
+@torch.library.custom_op("atlas_contract::max_bf16", mutates_args=())
+def max_bf16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Keep the larger word of each lane. As the VPU orders them, -0 is below +0 and a NaN lies beyond its infinity."""
+    if x.dtype != torch.bfloat16 or y.dtype != x.dtype or x.shape != y.shape:
+        raise ValueError("Atlas maximum requires matching BF16 lanes")
+    keys = [torch.where(bits < 0, bits ^ 0x7fff, bits) for bits in (x.view(torch.int16), y.view(torch.int16))]
+    return torch.where(keys[0] > keys[1], x, y)
+
+
+@max_bf16.register_fake
+def _max_fake(x, y):
+    return torch.empty_like(x)
+
+
 def decompositions(design):
     from m2m.ir.decompositions import DecompResult
 
@@ -178,6 +192,7 @@ def decompositions(design):
         "atlas_contract.mul_bf16.default": partial(binary, "scale", "mul"),
         "atlas_contract.sub_bf16.default": partial(binary, "subtract", "sub"),
         "atlas_contract.bias_bf16.default": partial(binary, "bias", "bias"),
+        "atlas_contract.max_bf16.default": partial(binary, "maximum", "max"),
         "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
         "atlas_contract.peak_exponent.default": peak,

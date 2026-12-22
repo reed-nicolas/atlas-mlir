@@ -17,6 +17,7 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
            torch.ops.aten.unsqueeze.default, torch.ops.aten.select.int)
 _TURN = torch.ops.atlas_contract.transpose_fp8.default
 _PEAK = torch.ops.atlas_contract.peak_exponent.default
+_LARGEST = torch.ops.atlas_contract.max_bf16.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
 # Beside the lanes, the calls that work on each row of a tile alone, and that Atlas defines for every word. A live
 # exponent reads the whole tile, and a transpose turns rows into columns, so neither is here.
@@ -342,6 +343,21 @@ def _retile(graph, signature, owners, calls, plan, start):
             last = node if where is last else last
 
 
+def _sink_pooled(graph, owners):
+    """Make each tile of a pooled convolution just before the first maximum that reads it, so that few are held."""
+    pooled, names = set(), {}
+    for node in reversed(list(graph.nodes)):
+        if (node.op == "call_function" and not _moves(node) and node.users and node.target != _LARGEST
+                and all(user.target == _LARGEST or user in pooled for user in node.users)):
+            names.setdefault((id(owners[node.name]), node.target), []).append(node.name)
+            min(node.users).prepend(node)
+            pooled.add(node)
+    # Decomposition numbers the calls of one target in their order, so they take their names again in the new one.
+    ordered = [(node, names[id(owners[node.name]), node.target]) for node in graph.nodes if node in pooled]
+    for node, left in ordered:
+        node.name = left.pop()
+
+
 def panelize(program, origins, shape=None):
     """Move each PACK and ReLU onto its panels, and let each sum, product, and ReLU run on the panels before it.
 
@@ -530,6 +546,7 @@ def _panelize(graph, signature, origins, cut, shape):
         # Lowering cancels a reshape that the next one undoes, so no host region can return it.
         if node.target == aten.reshape.default:
             cancel(node)
+    _sink_pooled(graph, owners)
     graph.lint()
     calls = [n.name for n in graph.nodes if n.op == "call_function"]
     if (any(not names and id(names) not in joined for names in origins.values())
