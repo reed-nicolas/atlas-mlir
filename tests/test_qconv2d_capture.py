@@ -231,8 +231,8 @@ def test_window_relu_after_host_arithmetic(conv, design, tmp_path):
             self.layer = source.module()
 
         def forward(self, x):
-            y = self.layer(torch.relu(x - 1))
-            return torch.relu(y - 1)
+            y = self.layer(torch.relu(x / 2))
+            return torch.relu(y / 2)
 
     program = torch.export.export(Window(), inputs)
     program._atlas_export_prefix = "layer." + source._atlas_export_prefix

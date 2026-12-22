@@ -100,6 +100,17 @@ def _bias_fake(value, bias, literal=None):
     return torch.empty_like(value)
 
 
+@torch.library.custom_op("atlas_contract::sub_bf16", mutates_args=())
+def sub_bf16(x: torch.Tensor, y: torch.Tensor | None, literal: int | None = None) -> torch.Tensor:
+    """Subtract a BF16 tile, or a constant given as its BF16 word, with the truncation of the sum."""
+    return bias_bf16(x, -_operand(y, literal))
+
+
+@sub_bf16.register_fake
+def _sub_fake(x, y, literal=None):
+    return torch.empty_like(x)
+
+
 @torch.library.custom_op("atlas_contract::mul_bf16", mutates_args=())
 def mul_bf16(x: torch.Tensor, y: torch.Tensor | None, literal: int | None = None) -> torch.Tensor:
     """Multiply by a matching BF16 tile, or by a constant given as its BF16 word."""
@@ -139,14 +150,15 @@ def decompositions():
         init, body = emit_add(*operands, *metadata["_fx_args"][2:], rounding="truncate")
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="bias")
 
-    def multiply(operands, metadata, name):
+    def binary(operation, hint, operands, metadata, name):
         from merlin.compiler.interface.elementwise import emit_binary
 
-        init, body = emit_binary("multiply", *operands, *metadata["_fx_args"][2:])
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="mul")
+        init, body = emit_binary(operation, *operands, *metadata["_fx_args"][2:])
+        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint=hint)
 
     return {
-        "atlas_contract.mul_bf16.default": multiply,
+        "atlas_contract.mul_bf16.default": partial(binary, "multiply", "mul"),
+        "atlas_contract.sub_bf16.default": partial(binary, "subtract", "sub"),
         "atlas_contract.bias_bf16.default": add,
         "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),

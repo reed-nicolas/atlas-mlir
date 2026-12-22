@@ -129,19 +129,26 @@ def test_bf16_sums_and_constants_use_penguin_arithmetic():
     class Adds(torch.nn.Module):
         def forward(self, x, y, shift):
             return (x + y, shift[0] + x, x * y + x, x + 1, x * 1.702, torch.add(x, y, alpha=2), x.float() + y.float(),
-                    shift[0, 0] + shift[0, 1], -x, x * shift)
+                    shift[0, 0] + shift[0, 1], -x, x * shift, x - y, x.float() - y.float(), x - 3,
+                    torch.sub(x, y, alpha=2))
 
     args = tuple(torch.randn(n, 32, 32, generator=rng).bfloat16() for n in (2, 2, 1))
     graph = torch.export.export(Adds(), args).module()
     adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
     engine = goldens.replay(hw, graph)
     actual, exported = engine.run(*args), Adds()(*args)
-    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 5 + [True, False] + [True] * 3
+    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 5 + [True, False] + [True] * 3 + [False] * 3 + [True]
     equal = {name: engine.rows.pop(name) for name in ("mul", "neg", "mul_2")}
     wide = engine.rows.pop(adds[5])
     assert wide["departure"] == goldens.WIDE and wide["input_cast"] == "bfloat16" and not wide["approved_departure"]
     assert wide["words_changed"] == int((actual[6].bfloat16() != exported[6].bfloat16()).sum()) > 0
     assert torch.equal(actual[6], actual[0].float())
+    for name, index, basis in (("sub", 10, goldens.SUBTRACTED), ("sub_1", 11, goldens.WIDE),
+                               ("sub_2", 12, goldens.SUBTRACTED)):
+        row = engine.rows.pop(name)
+        assert row["program"] == "sub" and row["departure"] == basis and not row["approved_departure"]
+        changed = int((actual[index].bfloat16() != exported[index].bfloat16()).sum())
+        assert row["words_changed"] == changed > 0 and row["relative_rms_error"] < .01
     assert list(engine.rows) == [*adds[:4], "mul_1"]
     for row, a, b in zip(engine.rows.values(), actual, exported):
         assert not row["approved_departure"] and row["largest_bf16_steps"] == 1
@@ -176,6 +183,15 @@ def test_an_fp32_operand_is_rounded_also_for_a_bf16_result():
     assert actual.dtype == torch.bfloat16 and torch.equal(actual, args[0] * args[1].bfloat16())
     row = engine.rows["mul"]
     assert row["departure"] == goldens.WIDE and row["input_cast"] == "bfloat16" and row["words_changed"] > 0
+
+
+def test_a_difference_truncates_the_same_way_in_capture_and_goldens():
+    from atlas_mlir_native.vector_capture import sub_bf16
+
+    words = torch.arange(1 << 16).to(torch.uint16).view(torch.bfloat16).reshape(-1, 32)
+    for other in (words.flip(0), words.roll(1, 1), -words, torch.full_like(words, 1.5), torch.full_like(words, math.inf)):
+        golden = goldens._row(torch.ops.aten.sub.Tensor, (words, other), {})
+        assert torch.equal(golden.view(torch.uint16).int(), sub_bf16(words, other).view(torch.uint16).int())
 
 
 def test_a_row_shows_a_finite_value_that_atlas_makes_infinite():

@@ -40,7 +40,8 @@ BF16 = torch.bfloat16
 _WINDOWS = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
 _LANES = {torch.ops.aten.mul.Tensor: torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.aten.neg.default: torch.ops.atlas_contract.mul_bf16.default,
-          torch.ops.aten.add.Tensor: torch.ops.atlas_contract.bias_bf16.default}
+          torch.ops.aten.add.Tensor: torch.ops.atlas_contract.bias_bf16.default,
+          torch.ops.aten.sub.Tensor: torch.ops.atlas_contract.sub_bf16.default}
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -236,6 +237,10 @@ def _product(x, y=-1):  # A negation multiplies by -1, which keeps signed zeros.
 
 def _sum(x, y):
     return _lanes(vector_capture.bias_bf16, x, y)
+
+
+def _difference(x, y):
+    return _lanes(vector_capture.sub_bf16, x, y)
 
 
 class _HostPanels(torch.nn.Module):
@@ -603,7 +608,7 @@ def _host_panels(model, tiled, digest):
             # After reload, panelize moves a clamp onto the panels of its private producer or its only PACK.
             x, user = node.args[0], next(iter(node.users))
             if not (len(x.users) == 1 and _rule(x) in (
-                    "atlas.qconv2d", "atlas.qlinear", "atlas.add_bf16", "atlas.mul_bf16")
+                    "atlas.qconv2d", "atlas.qlinear", "atlas.add_bf16", "atlas.mul_bf16", "atlas.sub_bf16")
                     or len(node.users) == 1 and _rule(user) == "atlas.pack_fp8"):
                 node.target = _panel_relu
                 split.add(node.meta["m2m_authored_annotation"]["site"])
@@ -782,6 +787,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
         AuthoredRule(torch.ops.aten.mul.Tensor, _product, _check_lanes, "atlas.mul_bf16"),
         AuthoredRule(torch.ops.aten.neg.default, _product, _check_lanes, "atlas.mul_bf16"),
         AuthoredRule(torch.ops.aten.add.Tensor, _sum, _check_lanes, "atlas.add_bf16"),
+        AuthoredRule(torch.ops.aten.sub.Tensor, _difference, _check_lanes, "atlas.sub_bf16"),
     ])
 
 

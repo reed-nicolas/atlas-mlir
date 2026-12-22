@@ -5,7 +5,7 @@ import torch
 from . import vector_capture  # registers the lane calls
 
 _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
-          torch.ops.atlas_contract.relu_bf16.default)
+          torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.relu_bf16.default)
 _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default,
            torch.ops.aten.pad.default, torch.ops.aten.slice.Tensor, torch.ops.aten.cat.default)
 
@@ -57,7 +57,7 @@ def panelize(program, origins):
             children = [results(v) for v in value.args[0]]
             return [panel for row in children for panel in row] if all(children) else []
         contract = torch.ops.atlas_contract
-        if value.target in (contract.bias_bf16.default, contract.mul_bf16.default) or (
+        if value.target in (contract.bias_bf16.default, contract.mul_bf16.default, contract.sub_bf16.default) or (
                 value.target == aten.mul.Tensor and value.args[0].target == tile):
             return [value]
         return []

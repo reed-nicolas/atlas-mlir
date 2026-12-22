@@ -30,9 +30,13 @@ ENTRY = {True: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
          False: 'FP32 activation input rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
                 'and its difference is measured'}
 NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
+LANES = {torch.ops.aten.add.Tensor: 'add', torch.ops.aten.sub.Tensor: 'sub',
+         torch.ops.aten.mul.Tensor: 'mul', torch.ops.aten.neg.default: 'mul'}
 RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
-WIDE = ('FP32 operands of a sum or product rounded once to BF16, under the rule of 2026-12-21 that work goes on Atlas '
-        'and its difference is measured, here and in outputs_against_export')
+SUBTRACTED = ('BF16 differences truncate as the sums do, under the rule of 2026-12-21 that work goes on Atlas '
+              'and its difference is measured')
+WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, under the rule of 2026-12-21 that work '
+        'goes on Atlas and its difference is measured, here and in outputs_against_export')
 EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
 
@@ -167,21 +171,20 @@ def named_adds(graph):
 
 
 def _lane(node):
-    """Return a sum's or product's Penguin operation and the basis for its difference from FX, or None.
+    """Return a sum's, difference's, or product's Penguin operation and the basis for its departure from FX, or None.
 
-    VADD_BF16 truncates each sum, and a constant or an FP32 operand is rounded to BF16 first. A negation
+    VADD_BF16 and VSUB_BF16 truncate, and a constant or an FP32 operand is rounded to BF16 first. A negation
     multiplies by -1.
     """
-    aten = torch.ops.aten
-    if (node.target not in (aten.add.Tensor, aten.mul.Tensor, aten.neg.default) or node.kwargs
-            or node.meta['val'].ndim < 2):
+    program = LANES.get(node.target)
+    if program is None or node.kwargs or node.meta['val'].ndim < 2:
         return None
     tensors = [arg for arg in node.args if isinstance(arg, torch.fx.Node)]
     if any(arg.meta['val'].dtype not in (torch.bfloat16, torch.float32) for arg in tensors):
         return None
-    add = node.target == aten.add.Tensor
     wide = any(arg.meta['val'].dtype == torch.float32 for arg in tensors)
-    return 'add' if add else 'mul', WIDE if wide else RULED if add or len(tensors) < len(node.args) else EQUAL
+    return program, (WIDE if wide else SUBTRACTED if program == 'sub' else
+                     RULED if program == 'add' or len(tensors) < len(node.args) else EQUAL)
 
 
 def difference(value, exported):
@@ -225,10 +228,10 @@ def _row(target, args, kwargs):
     _, rtl = _penguin()
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
-    if target in (aten.add.Tensor, aten.mul.Tensor, aten.neg.default):
+    if target in LANES:
         x, y = (v if isinstance(v, torch.Tensor) else torch.tensor(v, dtype=torch.float32).bfloat16()
                 for v in (*args, -1)[:2])
-        words = binary("add" if target == aten.add.Tensor else "mul", *(v.view(torch.uint16).numpy() for v in (x, y)))
+        words = binary(LANES[target], *(v.view(torch.uint16).numpy() for v in (x, y)))
         return torch.from_numpy(words).view(torch.bfloat16)
     value = args[0]
     if target in (aten.softmax.int, aten._softmax.default) and value.dtype == torch.float32:
@@ -483,7 +486,7 @@ def produce(fx, out, selected=None):
             goldens[name] = value.contiguous()
         # The export's own MXU1 fixtures round these adds.
         rounded = values
-        if any(row['program'] in ('add', 'mul') for row in engine.rows.values()):
+        if any(row['program'] in LANES.values() for row in engine.rows.values()):
             rounded = tree_leaves(replay(hw, graph, units, depart=False).run(*args))
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
                         'bf16_vpu_rows': engine.rows,

@@ -619,7 +619,7 @@ class _HostSigmoid(torch.nn.Module):
 
     def forward(self, x):
         y = self.linear(x)
-        return y * torch.sigmoid(y - 1.702)
+        return y * torch.sigmoid(y / 1.702)
 
 
 class _CatSigmoid(torch.nn.Module):
@@ -632,7 +632,7 @@ class _CatSigmoid(torch.nn.Module):
 
 
 @pytest.mark.parametrize("module,shapes,host", [
-    (_HostSigmoid, [(1, 5, 32)], ["sub"]),
+    (_HostSigmoid, [(1, 5, 32)], ["div"]),
     (_CatSigmoid, [(5, 24), (5, 16)], ["cat"]),
 ])
 def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, shapes, host):
@@ -652,21 +652,21 @@ def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, sha
     assert len(rows) == 2 and torch.all(matrix[5:] == 0.5) and torch.all(matrix[:, 40:] == 0.5)
 
 
-class _SubLinear(torch.nn.Module):
+class _DivLinear(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.linear = torch.nn.Linear(40, 50)
 
     def forward(self, x, y):
-        return self.linear(x - y)
+        return self.linear(x / y)
 
 
 def test_pack_of_a_host_value_takes_padded_panels(tmp_path):
-    source = _export(tmp_path / "source", module=_SubLinear, shapes=[(1, 5, 40), (1, 5, 40)])
+    source = _export(tmp_path / "source", module=_DivLinear, shapes=[(1, 5, 40), (1, 5, 40)])
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
-    assert [op["site"] for op in record["host_operations"]] == ["sub"]
+    assert [op["site"] for op in record["host_operations"]] == ["div"]
     program = torch.export.load(out / "deployed.pt2")
     packs = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.pack_fp8.default]
     assert [tuple(n.args[0].meta["val"].shape) for n in packs] == [(32, 32)] * 2
@@ -680,7 +680,7 @@ class _HostNorm(torch.nn.Module):
 
     def forward(self, x):
         y = self.linear(x)
-        return y - self.norm(y)
+        return y / self.norm(y)
 
 
 def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
@@ -688,7 +688,7 @@ def test_norm_at_a_host_boundary_takes_padded_panels(tmp_path):
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
-    assert [op["site"] for op in record["host_operations"]] == ["sub"]
+    assert [op["site"] for op in record["host_operations"]] == ["div"]
 
 
 def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
@@ -744,7 +744,7 @@ class _SelfLanes(torch.nn.Module):
 
     def forward(self, x):
         y = x + x
-        return self.linear(y * y)
+        return self.linear(y * y - x)
 
 
 def test_a_tensor_combined_with_itself_is_placed(tmp_path):
@@ -757,8 +757,9 @@ def test_a_tensor_combined_with_itself_is_placed(tmp_path):
     lowered = tmp_path / "lowered"
     assert hooks.lower(ROOT, bundle, [design], lowered, check_level="final", elements=frozenset({"bf16", "f8E4M3FN"}))["ok"]
     placed = PlacedProgram((lowered / "forward/interface.mlir").read_text(), design)
-    # Two column panels each, for the sum, the product, and the linear's restore and bias.
-    assert Counter(d.mapping for d in placed.dispatches) == {"bias": 4, "scale": 4, "pack_fp8": 2, "mxu1_matmul": 4}
+    # Two column panels each, for the sum, the product, the difference, and the linear's restore and bias.
+    assert Counter(d.mapping for d in placed.dispatches) == {
+        "bias": 4, "scale": 4, "subtract": 2, "pack_fp8": 2, "mxu1_matmul": 4}
 
 
 
@@ -768,7 +769,7 @@ class _LaneRelu(torch.nn.Module):
         self.linear = torch.nn.Linear(40, 50)
 
     def forward(self, x, z):
-        return torch.relu(torch.relu(self.linear(x) * z) + z)
+        return torch.relu(torch.relu(torch.relu(self.linear(x) * z) + z) - 0.25 * z)
 
 
 def test_a_relu_stays_on_the_panels_of_the_lane_before_it(tmp_path):
@@ -778,7 +779,30 @@ def test_a_relu_stays_on_the_panels_of_the_lane_before_it(tmp_path):
     program = torch.export.load(out / "deployed.pt2")
     relus = [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.relu_bf16.default]
     contract = torch.ops.atlas_contract
-    assert [n.args[0].target for n in relus] == [contract.mul_bf16.default, contract.bias_bf16.default] * 2
+    assert [n.args[0].target for n in relus] == [
+        contract.mul_bf16.default, contract.bias_bf16.default] * 2 + [contract.sub_bf16.default] * 2
+    differences = [n for n in program.graph.nodes if n.target is contract.sub_bf16.default]
+    assert [n.args[0].target for n in differences] == [contract.relu_bf16.default] * 2
+
+
+class _Difference(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50, bias=False)
+
+    def forward(self, x, y):
+        z = self.linear(x)
+        return z, torch.relu(z - y)
+
+
+def test_a_seal_has_the_exported_rounding_of_a_difference(tmp_path):
+    source = _export(tmp_path / "source", module=_Difference, shapes=[(1, 5, 40), (1, 5, 50)])
+    # The clamp reads the panels of the difference, or capture refuses it.
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        assert case["bf16_vpu_rows"]["sub"]["words_changed"] > 0
+        pairs = zip(case["outputs"].values(), case["outputs_with_exported_rounding"].values(), strict=True)
+        assert [sealed == exported for sealed, exported in pairs] == [True, False]
 
 
 class _RowSum(torch.nn.Module):

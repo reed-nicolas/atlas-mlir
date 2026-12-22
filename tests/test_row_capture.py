@@ -294,7 +294,8 @@ def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):
 
     class Scales(torch.nn.Module):
         def forward(self, x, y, z, scale):
-            return -(x * y) * x, y[0, 0] * x, x * 1.702, x + 3, z * y, y + z, (z > 0) * y, scale * x
+            return (-(x * y) * x, y[0, 0] * x, x * 1.702, x + 3, z * y, y + z, (z > 0) * y, scale * x,
+                    x - y, y - z, x - 3)
 
     generator = torch.Generator().manual_seed(7)
     z, y = (torch.randn(n, 35, 33, generator=generator) for n in (2, 1))
@@ -303,9 +304,10 @@ def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):
     source = torch.export.export(Scales(), inputs)
     rules = [AuthoredRule(target, body, export_capture._check_lanes, "atlas.lanes") for target, body in (
         (torch.ops.aten.mul.Tensor, export_capture._product), (torch.ops.aten.neg.default, export_capture._product),
-        (torch.ops.aten.add.Tensor, export_capture._sum))]
+        (torch.ops.aten.add.Tensor, export_capture._sum), (torch.ops.aten.sub.Tensor, export_capture._difference))]
     model, reports = rewrite(source, export_capture._ExportQuantizer(None, None, extra_rules=rules))
-    assert [r["site"] for r in reports] == ["mul", "neg", "mul_1", "mul_2", "mul_3", "add", "mul_4", "add_1", "mul_6"]
+    assert [r["site"] for r in reports] == ["mul", "neg", "mul_1", "mul_2", "mul_3", "add", "mul_4", "add_1", "mul_6",
+                                           "sub", "sub_1", "sub_2"]
     path = tmp_path / "products.pt2"
     torch.export.save(torch.export.export(model, inputs), path)
     deployed = torch.export.load(path)
@@ -317,6 +319,10 @@ def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):
     expected[4] = (rounded * inputs[1]).float()
     expected[5] = vector_capture.bias_bf16(rounded, inputs[1].expand_as(z)).float()
     expected[7] = inputs[3].bfloat16() * inputs[0]  # a 0-d FP32 operand leaves a BF16 result
+    # A difference is the truncating sum with the negated operand.
+    for index, x, y in ((8, inputs[0], inputs[1].expand_as(z)), (9, inputs[1].expand_as(z), rounded),
+                        (10, inputs[0], torch.tensor(3.).bfloat16())):
+        expected[index] = vector_capture.bias_bf16(x, -y).to(expected[index].dtype)
     for actual, expected in zip(deployed.module()(*inputs), expected, strict=True):
         assert export_capture._bytes(actual) == export_capture._bytes(expected)
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
