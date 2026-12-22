@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from check_delay_floors import require_floors
 from check_dma_ring import check_binary, launch_window
 from check_program_decode import INVENTORY, decode_binary
 
@@ -128,6 +129,7 @@ def compile_image(source, bindings, design, out, binaries, *, facts, commands):
         ring = check_binary(code, window=window, inventory=inventory)
         if ring["status"] != "PASS":
             raise ValueError(f"Atlas DMA ring rejected word {ring['word']}: {ring['reason']}")
+        require_floors(design, code)
         decoded = decode_binary(inventory, code)
         modes = design.isa["instructions"]
         disallowed = forbidden(design)

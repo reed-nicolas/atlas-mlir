@@ -59,6 +59,9 @@ def _compiler_inputs():
         ROOT / "tools/compile.py",
         ROOT / "merlin-oot.json",
         ROOT / "dialect/transforms/pipeline.json",
+        ROOT / "tools/check_delay_floors.py",
+        ROOT / "tools/atlas_issue_rules_table.py",
+        ROOT / "lib/AtlasIssueRulesTable.inc",
         *sorted(_source_files(ROOT / "global-opt", ".json")),
     ]
     for path in sources:

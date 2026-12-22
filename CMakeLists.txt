@@ -101,6 +101,7 @@ if(SKBUILD)
   install(FILES test/examples/virtual_fp8_two_layer_mlp.mlir DESTINATION ${share}/test/examples ${wheel})
   install(FILES merlin-oot.json DESTINATION ${share} ${wheel})
   install(FILES dialect/transforms/pipeline.json DESTINATION ${share}/dialect/transforms ${wheel})
+  install(FILES lib/AtlasIssueRulesTable.inc DESTINATION ${share}/lib ${wheel})
   install(DIRECTORY global-opt DESTINATION ${share} ${wheel}
     FILES_MATCHING PATTERN "*.json" PATTERN "*.py")
   install(DIRECTORY tools/ DESTINATION ${share}/tools ${wheel}
