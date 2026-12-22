@@ -670,6 +670,8 @@ def test_standalone_witness(tmp_path, mapping):
 
 
 # Capture places a phase from an integer column, and the native compiler has no 32 by 1 row result.
+# A phase is one VMUL_BF16, which the scale and silu lanes sweep, and test_row_capture checks its capture.
+# The row sum and row maximum run below as stages of rms_norm, layer_norm, and softmax.
 UNPLACED = {"phase": "phase needs a timestep column", "row_sum": "atlas_tile.row_sum", "row_max": "atlas_tile.row_max"}
 EPSILON, SCALE = 1e-5, 1.125
 
@@ -831,6 +833,7 @@ def test_placed_lanes_match_the_vpu_on_every_bf16_word(tmp_path):
     """Every lane reads all 65,536 words as its first operand, and a row reduction reads 32 adjacent words a row.
 
     A second operand is the word times 0x9e37 modulo 65,536, and a bias row is the first row of that operand's tile.
+    The table lanes' references read the design's sealed Penguin tables, so a wrong table word is not seen here.
     """
     design_path, runner = selected()
     import numpy as np
