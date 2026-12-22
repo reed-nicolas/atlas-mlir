@@ -98,18 +98,26 @@ def verify_placed(receipt, compile_sha256, fixture):
     placed = record.get('placed', {})
     images = record.get('instruction_images', [])
     checks = placed.get('checks', {})
+    launches = placed.get('launches', [])
     if (not compile_sha256 or type(fixture) is not int or not images or not placed
             or placed.get('compile_sha256') != compile_sha256 or placed.get('fixture') != fixture
-            or placed.get('launch_ceiling') != len(images)
+            or placed.get('launch_ceiling') != len(images) or len(launches) != len(images)
+            or any(not launch['images'] or len(launch['strict_memory_sha256']) != 2 for launch in launches)
             or any(record.get(label, {}).get('launch_count') != len(images) for label in ('positive', 'negative'))
             or set(checks) != {'positive', 'strict', 'negative', 'mismatch', 'corrupt'}
             or any(not isinstance(rows, list) or not rows or not all(rows)
-                   or (label != 'mismatch' and len(rows) != len(images)) for label, rows in checks.items())):
+                   or (label != 'mismatch' and len(rows) != sum(len(launch['images']) for launch in launches))
+                   for label, rows in checks.items())):
         raise Refusal('missing or inconsistent placed verification')
-    return images
+    return images, launches
 
 
 def verify_placed_kit(kit, status):
+    from merlin.runtime.device_image import load_image
+
+    from atlas_mlir_native.launch_link import join_images
+    from .deploy_authored import deployment_design
+
     check = kit / 'qualification/check.json'
     application = kit / 'application'
     graph = application / 'image-graph.json'
@@ -117,15 +125,21 @@ def verify_placed_kit(kit, status):
     if (not identity or not status.get('placed_check_sha256') or not check.is_file() or not graph.is_file()
             or digest(check) != status['placed_check_sha256'] or digest(graph) != identity):
         raise Refusal('placed deployment changed since qualification')
-    programs = verify_placed(check, identity, status.get('fixture'))
-    images = json.loads(graph.read_bytes())['images']
-    if len(images) != len(programs):
+    programs, launches = verify_placed(check, identity, status.get('fixture'))
+    images = {image['symbol']: image for image in json.loads(graph.read_bytes())['images']}
+    if sorted(images) != sorted(symbol for launch in launches for symbol in launch['images']):
         raise Refusal('placed image inventory differs from qualification')
-    for i, (image, program) in enumerate(zip(images, programs, strict=True)):
+    design = deployment_design(None)
+    for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
         tile = application / 'tiles' / str(i)
-        if (digest(tile / 'compile.json') != image['compile_sha256']
-                or digest(tile / 'program.bin') != program['sha256']):
-            raise Refusal('placed image changed since qualification')
+        try:
+            members = [(symbol, load_image(tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']))
+                       for k, symbol in enumerate(launch['images'])]
+            code = join_images([(symbol, image.code, image.abi) for symbol, image in members], launch['addresses'], design)
+        except (OSError, ValueError) as error:
+            raise Refusal(f'placed image changed since qualification: {error}') from None
+        if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:
+            raise Refusal('placed launch differs from its images')
 
 
 def same_program(first, other, fixture):

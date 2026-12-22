@@ -565,7 +565,7 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     assert check["byte_flip"]["changed_byte_count"] == 1
     assert any(op["target"] == "aten.max_pool2d.default" for op in check["placed"]["host_ops"]) == pool
     assert [g["indices"] for g in check["placed"]["groups"]] == [list(range(8))]
-    image = kit / "application/tiles/0"
+    image = kit / "application/tiles/0/0"
     assert set(json.loads((image / "compile.json").read_text())["mappings"]) == {
         "pack_fp8", "mxu1_matmul", "scale", "bias"}
     abi = json.loads((image / "abi.json").read_text())
