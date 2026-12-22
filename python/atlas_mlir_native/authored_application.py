@@ -566,15 +566,17 @@ _TRANSFER = """
 typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
 static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, int write,
                     unsigned rows, unsigned half_bytes) {
+  static uint8_t staged[%d];
+  size_t bytes = 2u * rows * half_bytes;
+  if (!write && ctx->io.read(ctx->io.context, base, staged, bytes)) return -2;
   for (unsigned half = 0; half < 2; ++half) {
     for (unsigned row = 0; row < rows; ++row) {
-      uintptr_t at = base + (half * rows + row) * half_bytes;
-      uint8_t *part = tile + (row * 2 + half) * half_bytes;
-      if (write ? ctx->io.write(ctx->io.context, at, part, half_bytes)
-                : ctx->io.read(ctx->io.context, at, part, half_bytes)) return -2;
+      uint8_t *device = staged + (half * rows + row) * half_bytes;
+      uint8_t *host = tile + (row * 2 + half) * half_bytes;
+      memcpy(write ? device : host, write ? host : device, half_bytes);
     }
   }
-  return 0;
+  return write && ctx->io.write(ctx->io.context, base, staged, bytes) ? -2 : 0;
 }
 """
 
@@ -645,7 +647,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     live = [arg["name"] for arg in arguments if arg["kind"] == "input"]
     types = {}
     steps, entries, calls, phases, members = [], [], [], [], {}
-    binaries, ports, sources = [], [], [_TRANSFER]
+    staged = max((g["register_bytes"] * g["result_registers"] for g in (image.abi["geometry"] for image, _ in images.values())),
+                 default=1)
+    binaries, ports, sources = [], [], [_TRANSFER % staged]
     temporaries = {}
     members["image-graph.json"] = linked.with_name("image-graph.json").read_bytes()
 
