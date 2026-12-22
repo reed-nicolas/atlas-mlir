@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -797,6 +798,25 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
         with pytest.raises(RuntimeError, match=reason):
             image_graph.link(chain, tmp_path / f"other-{n}", **options)
         assert len(compiled) <= 2
+
+
+def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+    from atlas_mlir.image_graph import CapacityError, image_capacity, link
+
+    design, cases = deployed
+    # The data window starts 256 KiB before the next MiB, which no frame may cross.
+    assert image_capacity(design)["frame_bytes"] == 1 << 20 and image_capacity(design, True)["frame_bytes"] == 256 << 10
+    context = json.loads(cases[0]["source"].with_name("context.json").read_text())
+    (tmp_path / "context.json").write_text(json.dumps(context | {"atlas_placement": "onchip"}))
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 2, 32))
+    with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
+        link(source, tmp_path / "linked", design=design, design_path=SPEC, context=tmp_path / "context.json",
+             selection={tuple(range(128)): "whole"})
+    # A window that starts at such a multiple leaves room for a whole frame.
+    monkeypatch.setattr(image_graph, "SOC", SimpleNamespace(memory_region=lambda _: SimpleNamespace(base=3 << 20)))
+    assert image_capacity(design, True) == image_capacity(design)
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
