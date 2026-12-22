@@ -575,10 +575,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             binary_sites=binary_sites, load_sites=load_sites, biases=biases, sites=sites,
             transposes=transposes,
         )
-        if looped:
-            check_loop((work / "tile.mlir").read_text(), image, abi)
+        # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
+        if looped:
+            check_loop((work / "tile.mlir").read_text(), image, abi)
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
