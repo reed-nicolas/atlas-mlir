@@ -488,7 +488,24 @@ def test_an_attention_site_that_two_layers_call_is_named_by_its_packs(tmp_path):
     assert [r["overload"] for r in reports].count("atlas.pv_matmul.default") == 2
 
 
+def _chains(path, module, shapes):
+    """Return the exponent calls of a captured module, its tiles, and the seeds that more than one call reads."""
+    source = _export(path / "source", module=module, shapes=shapes)
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, path / "capture", panels=True)
+    graph = torch.export.load(path / "capture/deployed.pt2").graph
+    calls = [n for n in graph.nodes if n.target is torch.ops.atlas_contract.peak_exponent.default]
+    merged, readers = {}, {}
+    for call in calls:  # Lowering merges the calls that read one tile after one seed.
+        tile, *seed = call.args
+        merged[call] = tile, *(merged[node] for node in seed)
+        for node in seed:
+            readers.setdefault(merged[node], set()).add(merged[call])
+    return calls, {call.args[0] for call in calls}, [seed for seed, found in readers.items() if len(found) > 1]
+
+
 class _SharedKey(torch.nn.Module):
+    """Two query heads on one key head whose cached rows end inside a tile."""
+
     def __init__(self):
         super().__init__()
         self.attn = SmolVLMWithExpertModel()
@@ -504,12 +521,31 @@ class _SharedKey(torch.nn.Module):
 
 def test_heads_that_share_a_key_share_all_its_tiles(tmp_path):
     """Heads that share only the first tile would split one exponent chain, and an image runs each chain straight."""
-    source = _export(tmp_path / "source", module=_SharedKey, shapes=[(1, 64, 32), (1, 2, 17, 32)])
-    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
-    graph = torch.export.load(tmp_path / "capture/deployed.pt2").graph
-    tiles = [n.args[0] for n in graph.nodes if n.target is torch.ops.atlas_contract.peak_exponent.default]
-    # Two heads of two query tiles, and of three tiles of one key and one value, whose cached rows end inside a tile.
-    assert len(tiles) == 16 and len(set(tiles)) == 10
+    calls, tiles, split = _chains(tmp_path, _SharedKey, [(1, 64, 32), (1, 2, 17, 32)])
+    # Two heads of two query tiles, and of three tiles of one key and one value.
+    assert len(calls) == 16 and len(tiles) == 10 and not split
+
+
+class _SharedRows(torch.nn.Module):
+    """Three key heads. The last two have the same cached rows, a whole tile, and live rows of their own."""
+
+    def __init__(self):
+        super().__init__()
+        self.attn = SmolVLMWithExpertModel()
+        self.attn.num_attention_heads = self.attn.num_key_value_heads = 3
+        self.linear, self.key, self.value = (torch.nn.Linear(32, 96, bias=False) for _ in range(3))
+
+    def forward(self, x, past):
+        q, k, v = (layer(x).view(1, 64, 3, 32) for layer in (self.linear, self.key, self.value))
+        past = past.view(1, 2, 32, 2, 32)
+        k, v = (torch.cat((torch.cat((rows, rows[:, :, 1:]), dim=2), live), dim=1)
+                for rows, live in zip(past.unbind(1), (k, v)))
+        return self.attn.eager_attention_forward(None, 1, 32, q, k, v)
+
+
+def test_heads_that_share_only_some_rows_keep_their_own_tiles(tmp_path):
+    calls, tiles, split = _chains(tmp_path, _SharedRows, [(1, 64, 32), (1, 2, 32, 64)])
+    assert len(calls) == len(tiles) == 24 and not split
 
 
 class _InPlace(torch.nn.Module):
