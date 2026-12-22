@@ -1,5 +1,8 @@
 """Distribute each static pack and ReLU over the checked panel edges around it, and keep lanes on the panels before them."""
 
+import copy
+import typing
+
 import torch
 
 from . import vector_capture  # registers the lane calls
@@ -17,31 +20,12 @@ def _moves(node):
                                       and node.meta["val"].dtype == node.args[0].meta["val"].dtype)
 
 
-def _number(node, numbered, leaf, padded=None):
-    """Run the layout calls that make a value on element numbers.
-
-    leaf numbers the elements of any other value. padded numbers the lanes that a pad call adds, when they
-    are values and not the padding of a tile.
-    """
-    if node not in numbered:
-        if not _moves(node):
-            numbered[node] = leaf(node)
-        else:
-            args = torch.fx.node.map_arg(node.args, lambda arg: _number(arg, numbered, leaf, padded))
-            value = args[0] if node.target == torch.ops.aten.to.dtype else node.target(*args, **node.kwargs)
-            lanes = padded(node) if padded and node.target == torch.ops.aten.pad.default else None
-            if lanes is not None:
-                value = torch.where(torch.ops.aten.pad.default(torch.ones_like(args[0]), args[1]) > 0, value, lanes)
-            numbered[node] = value
-    return numbered[node]
-
-
 def _numbers(values):
     """Return the producing panels met so far, and a function that numbers the elements of a value.
 
     Each element of each producing panel has a number of its own from 1. The padding of a tile gives 0. Each
     element of any other value has a negative number of its own, and so has each lane that a pad call named
-    in values adds, since the model wrote it.
+    in values adds, since the model wrote it. The layout calls run on the numbers.
     """
     numbered, panels = {}, []
 
@@ -49,13 +33,23 @@ def _numbers(values):
         shape = node.meta["val"].shape
         return -torch.arange(1, shape.numel() + 1).reshape(shape) - (len(numbered) << 32)
 
-    def leaf(node):
-        if node.op != "call_function" or node.meta["val"].shape != (32, 32):
-            return other(node)
-        panels.append(node)
-        return torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
+    def number(node):
+        if node in numbered:
+            return numbered[node]
+        if _moves(node):
+            args = torch.fx.node.map_arg(node.args, number)
+            value = args[0] if node.target == torch.ops.aten.to.dtype else node.target(*args, **node.kwargs)
+            if node.name in values and node.target == torch.ops.aten.pad.default:
+                value = torch.where(node.target(torch.ones_like(args[0]), args[1]) > 0, value, other(node))
+        elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
+            panels.append(node)
+            value = torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
+        else:
+            value = other(node)
+        numbered[node] = value
+        return value
 
-    return panels, lambda node: _number(node, numbered, leaf, lambda pad: other(pad) if pad.name in values else None)
+    return panels, number
 
 
 def _layout(nodes):
@@ -67,11 +61,6 @@ def _layout(nodes):
             found.add(node)
             pending += node.all_input_nodes
     return sorted(found)
-
-
-def _cropped(node):
-    """Whether the host crops every reader of a tile, so that its padding reaches no contraction."""
-    return all(_moves(user) or user.target in _LANES and _cropped(user) for user in node.users)
 
 
 def _blocks(lanes):
@@ -87,25 +76,55 @@ def _blocks(lanes):
     rows = [r for r in range(height) if not r or first[r, 0] - first[r - 1, 0] != 32
             or first[r, 0] // 1024 != first[r - 1, 0] // 1024] + [height]
     columns = [c for c in range(width) if not c or first[0, c] - first[0, c - 1] != 1 or not first[0, c] % 32] + [width]
-    if len(rows) > 3 or len(columns) > 3:  # Two grids of 32 by 32 overlap in two bands each way. More is a permutation.
-        return None
     blocks = [[(int(first[r, c]), below - r, right - c) for c, right in zip(columns, columns[1:])]
               for r, below in zip(rows, rows[1:])]
+    read = [block[0] // 1024 for row in blocks for block in row]
+    if len(set(read)) != len(read):  # A tile takes one box of each panel that it reads. More is a permutation.
+        return None
     spelled = torch.cat([torch.cat([lane + 32 * torch.arange(tall)[:, None] + torch.arange(wide)
                                     for lane, tall, wide in row], 1) for row in blocks])
     return blocks if torch.equal(spelled, first) else None
 
 
-def _retile(program, owners, values, calls, start):
-    """Let one site's sums, products, or ReLUs run on the panels that hold an operand.
+def _stranded(nodes, dead, kept, number, own=()):
+    """Whether the layout calls in nodes, once the readers in dead are gone, leave a value without a reader.
+
+    Lowering drops a call that nothing reads. So each producing panel outside kept, and each layout value of
+    a site outside own with lanes that no panel holds, keeps a reader.
+    """
+    def gone(node):
+        # A layout call goes with its last reader.
+        if node not in dead and _moves(node) and all(gone(user) for user in node.users):
+            dead.add(node)
+        return node in dead
+
+    for node in reversed(nodes):
+        if gone(node) and (node.name not in own and number(node).min() < 0 or any(
+                arg.op == "call_function" and not _moves(arg) and arg.meta["val"].shape == (32, 32)
+                and arg not in kept and all(gone(user) for user in arg.users) for arg in node.all_input_nodes)):
+            return True
+    return False
+
+
+class _Plan(typing.NamedTuple):
+    """How the calls of one lane site run on the panels that hold one operand."""
+    slot: int  # the operand that lies on panels
+    panels: list  # the panels that hold it, with one new call each
+    others: list  # for each of them the other operand, a panel, or the (elements, blocks) of a tile to put together
+    seconds: list  # the old tiles of the other operand
+    results: list  # for each old call the blocks of the new results that hold its value
+    prepared: list  # the layout calls that made the old operands
+
+
+def _plan(owners, values, calls):
+    """Decide whether one site's sums, products, or ReLUs run on the panels that hold an operand.
 
     The site cut its operands into tiles of its own. When each lane of one operand lies on a producing panel,
-    and once, the site runs on those panels, whatever layout lies between. The other operand is the panel
-    that already holds the same lanes, or it is put together from its tiles as early as its value exists.
-    Each call moves next to the panel that feeds it, so no host step stays between them. Each old result is
-    put together from the new ones, so every reader keeps its value, with zero padding unless the host crops it.
+    and once, the site can run on those panels, whatever layout lies between. The other operand is the panel
+    that already holds the same lanes, or it is put together from its tiles. Return None when a tile would be a
+    permutation, when an operand comes after the first call, or when a value would lose its last reader.
     """
-    graph, aten, own = program.graph, torch.ops.aten, owners[calls[0].name]
+    own = owners[calls[0].name]
     panels, number = _numbers(values)
     operands = sum(isinstance(arg, torch.fx.Node) for arg in calls[0].args[:2])
     for slot in range(operands):
@@ -116,31 +135,43 @@ def _retile(program, owners, values, calls, start):
                 and len(lanes.unique()) == len(lanes)):
             break
     else:
-        return
+        return None
     seconds = [call.args[1 - slot] for call in calls] if operands == 2 else []
-    prepared = _layout(firsts + seconds)
     used = ((lanes - 1) // 1024).unique().tolist()
     place = torch.zeros(1024 * len(panels) + 1, dtype=torch.long)
     place[lanes] = torch.nonzero(held > 0).reshape(-1) + 1  # where each panel lane lies in the old tiles
     rank = torch.zeros(len(panels), dtype=torch.long)
     rank[used] = torch.arange(len(used))
     back = torch.where(held > 0, 1024 * rank[(held - 1).clamp(min=0) // 1024] + (held - 1) % 1024 + 1, 0)
-    results = [(_blocks(tile), _cropped(call)) for tile, call in zip(back.reshape(-1, 32, 32), calls)]
-    tiles = [(panels[k],) for k in used]
+    results = [_blocks(tile) for tile in back.reshape(-1, 32, 32)]
+    others = []
     if seconds:
         other = torch.stack([number(node) for node in seconds]).reshape(-1)
-        for i, k in enumerate(used):
+        for k in used:
             tile = place[1024 * k + 1:1024 * k + 1025].reshape(32, 32)
-            values = other[tile[tile > 0] - 1]
-            panel = panels[(int(values.max()) - 1) // 1024] if values.max() > 0 else None
-            if panel is not None and torch.equal(values, number(panel)[tile > 0]):
-                tiles[i] += (panel,)
+            wanted = other[tile[tile > 0] - 1]
+            panel = panels[(int(wanted.max()) - 1) // 1024] if wanted.max() > 0 else None
+            if panel is not None and torch.equal(wanted, number(panel)[tile > 0]):
+                others.append(panel)
             else:  # The same elements on the same lanes are one tile.
-                tiles[i] += ((tuple(values.tolist()), tuple((tile > 0).reshape(-1).tolist())), _blocks(tile))
+                others.append(((tuple(wanted.tolist()), tuple((tile > 0).reshape(-1).tolist())), _blocks(tile)))
+    gathered = [other for other in others if isinstance(other, tuple)]
     if (any(calls[0] < node for node in firsts + seconds)
-            or any(blocks is None for blocks in [r[0] for r in results] + [tile[-1] for tile in tiles if len(tile) == 3])):
-        return
-    made = []
+            or any(blocks is None for blocks in results) or any(blocks is None for _, blocks in gathered)):
+        return None
+    kept = [panels[k] for k in used] + [other for other in others if not isinstance(other, tuple)]
+    if _stranded(_layout(firsts if gathered else firsts + seconds), set(calls), kept, number, own):
+        return None
+    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds))
+
+
+def _retile(graph, signature, owners, calls, plan, start):
+    """Run one site's calls on the panels of its plan.
+
+    Each call moves next to the panel that feeds it, so no host step stays between them. Each old result is
+    put together from the new ones, so every reader keeps its value.
+    """
+    aten, own, made = torch.ops.aten, owners[calls[0].name], []
 
     def call(target, *args):
         node = graph.call_function(target, args)
@@ -148,8 +179,9 @@ def _retile(program, owners, values, calls, start):
         made.append(node)
         return node
 
-    def gather(blocks, sources, loose):
-        if loose and len(blocks) == len(blocks[0]) == 1 and not blocks[0][0][0] % 1024:
+    def gather(blocks, sources):
+        # A site crops the padding of its tiles, so the top left box of a tile is that tile.
+        if len(blocks) == len(blocks[0]) == 1 and not blocks[0][0][0] % 1024:
             return sources[blocks[0][0][0] // 1024]
         rows = []
         for row in blocks:
@@ -167,19 +199,20 @@ def _retile(program, owners, values, calls, start):
 
     with graph.inserting_before(calls[0]):
         shared, fresh = {}, []
-        for tile in tiles:
-            if len(tile) == 3:
-                tile = (tile[0], shared.get(tile[1]) or shared.setdefault(tile[1], gather(tile[2], seconds, True)))
-            args = tile[::-1] if slot else tile
+        for panel, other in zip(plan.panels, plan.others or [()] * len(plan.panels)):
+            if isinstance(other, tuple) and other:
+                key, blocks = other
+                other = shared.get(key) or shared.setdefault(key, gather(blocks, plan.seconds))
+            args = (panel, *([other] if plan.others else []))[::-1 if plan.slot else 1]
             fresh.append(graph.call_function(calls[0].target, (*args, *calls[0].args[len(args):])))
             fresh[-1].meta = dict(calls[0].meta)
-        results = [gather(blocks, fresh, loose) for blocks, loose in results]
+        results = [gather(blocks, fresh) for blocks in plan.results]
     gone = {old.name for old in calls}
     for old, node in zip(calls, results):
         old.replace_all_uses_with(node)
-        program.graph_signature.replace_all_uses(old.name, node.name)
+        signature.replace_all_uses(old.name, node.name)
         graph.erase_node(old)
-    for node in reversed(prepared):
+    for node in reversed(plan.prepared):
         if owners[node.name] is own and not node.users:
             gone.add(node.name)
             graph.erase_node(node)
@@ -207,7 +240,20 @@ def panelize(program, origins):
     original and distributed graphs have the same user arguments and results.
     Return where each element of a value that no longer has a join is on its panels, for check_sites.
     """
-    graph = program.graph
+    def host(retile):
+        # Count the host calls that a copy of the graph keeps.
+        graph, sites = copy.deepcopy(program.graph), {site: list(calls) for site, calls in origins.items()}
+        _panelize(graph, copy.deepcopy(program.graph_signature), sites, retile)
+        return sum(node.op == "call_function" and node.target not in _LANES for node in graph.nodes)
+
+    # The lanes move to the panels before them only when the host gets no more calls for it.
+    joined = _panelize(program.graph, program.graph_signature, origins, host(True) <= host(False))
+    program.graph_module.recompile()
+    return joined
+
+
+def _panelize(graph, signature, origins, retile):
+    """Rewrite one graph for panelize. retile says whether a lane site may run on the panels before it."""
     aten = torch.ops.aten
     pack = torch.ops.atlas_contract.pack_fp8.default
     relu = torch.ops.atlas_contract.relu_bf16.default
@@ -256,7 +302,7 @@ def panelize(program, origins):
         if any(getattr(node.meta["val"], key) != getattr(source.meta["val"], key) for key in ("shape", "dtype")):
             return
         node.replace_all_uses_with(source)
-        program.graph_signature.replace_all_uses(node.name, source.name)
+        signature.replace_all_uses(node.name, source.name)
         for dead in (node, inner):
             if not dead.users:
                 owners[dead.name].remove(dead.name)
@@ -299,16 +345,18 @@ def panelize(program, origins):
     for node in graph.nodes:
         if node.target in _LANES:
             lanes.setdefault(id(owners[node.name]), []).append(node)
-    for calls in lanes.values():
-        _retile(program, owners, values, calls, start)
+    for calls in lanes.values() if retile else ():
+        if plan := _plan(owners, values, calls):
+            _retile(graph, signature, owners, calls, plan, start)
     # A tile that is one whole producing panel is that panel, whoever reads it.
     panels, number = _numbers(values)
-    for node in list(graph.nodes):
+    for node in list(graph.nodes) if retile else ():
         if _moves(node) and node.meta["val"].shape == (32, 32) and (first := int(number(node)[0, 0])) > 0:
             panel = panels[(first - 1) // 1024]
-            if torch.equal(number(node), number(panel)) and node.meta["val"].dtype == panel.meta["val"].dtype:
+            if (torch.equal(number(node), number(panel)) and node.meta["val"].dtype == panel.meta["val"].dtype
+                    and not _stranded(_layout([node]), {node}, [panel], number)):
                 node.replace_all_uses_with(panel)
-                program.graph_signature.replace_all_uses(node.name, panel.name)
+                signature.replace_all_uses(node.name, panel.name)
     # A layout call that nothing reads any more is folded. check_sites puts the value of its site together
     # from the panels and the element numbers returned here.
     final = {id(owners[node.name]): node for node in graph.nodes if node.name in owners}
@@ -322,18 +370,14 @@ def panelize(program, origins):
                 joined[id(site)] = ([panel.name for panel in panels], number(node))
             site.remove(node.name)
             graph.erase_node(node)
-    layouts, numbered = {}, {}
-
-    def unique(node):
-        shape = node.meta["val"].shape
-        return torch.arange(shape.numel()).reshape(shape) + (len(numbered) + 1 << 32)
+    layouts, (_, number) = {}, _numbers(values)
 
     for node in list(graph.nodes):
         if (node.target == aten.slice.Tensor and len(node.args) == 4 and node.args[1] == 0
                 and 0 < node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[0]):
             # One row repeated over all rows gives each row of panels the same tiles.
             source, _, first, stop = node.args
-            value = _number(source, numbered, unique)
+            value = number(source)
             if torch.equal(value[first:stop], value[:stop - first]):
                 node.args = (source, 0, 0, stop - first)
         # Lowering shares equal layout calls, for example when two lanes split one operand.
@@ -341,7 +385,7 @@ def panelize(program, origins):
             shared = layouts.setdefault((node.target, str(node.args), str(node.kwargs)), node)
             if shared is not node and len(owners[node.name]) > 1:
                 node.replace_all_uses_with(shared)
-                program.graph_signature.replace_all_uses(node.name, shared.name)
+                signature.replace_all_uses(node.name, shared.name)
                 owners[node.name].remove(node.name)
                 graph.erase_node(node)
     for node in list(graph.nodes):
@@ -349,7 +393,6 @@ def panelize(program, origins):
         if node.target == aten.reshape.default:
             cancel(node)
     graph.lint()
-    program.graph_module.recompile()
     calls = [n.name for n in graph.nodes if n.op == "call_function"]
     if (any(not names and id(names) not in joined for names in origins.values())
             or sorted(calls) != sorted(name for names in origins.values() for name in names)):

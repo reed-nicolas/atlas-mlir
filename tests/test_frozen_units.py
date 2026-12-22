@@ -873,7 +873,7 @@ def _reshaped(y, z):
     (_alone, {"mul": True, "add": True, "relu": True}), (_read_twice, {"mul": True, "add": True}),
     (_packed, {"mul": True, "relu": True}), (_reshaped, {"mul": True})])
 def test_a_lane_reads_the_panels_before_it(tmp_path, use, joined):
-    """Also beside a second reader, before a PACK that needs zero padding, and after a site that is layout alone."""
+    """Also beside a second reader, before a PACK, and after a site that is layout alone."""
     source = _export(tmp_path / "source", module=partial(_Joined, use), shapes=[(1, 5, 40), (1, 5, 50)])
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
@@ -919,22 +919,27 @@ def test_a_wrong_panel_in_a_joined_chain_names_its_site(tmp_path, monkeypatch, s
 
 
 class _Heads(torch.nn.Module):
-    def __init__(self, use):
+    def __init__(self, use, width=128, last=None):
         super().__init__()
-        self.linear, self.use = torch.nn.Linear(40, 128), use
+        self.linear, self.use = torch.nn.Linear(40, width), use
+        self.last = torch.nn.Linear(last, 40) if last else torch.nn.Identity()
 
     def forward(self, x, cos, sin):
-        return self.use(self.linear(x), cos, sin)
+        return self.last(self.use(self.linear(x), cos, sin))
 
 
-def _rotary(y, cos, sin):
-    heads = y.view(1, -1, 2, 64).transpose(1, 2)
+def _heads(y, count=2):
+    return y.view(1, -1, count, 64).transpose(1, 2)
+
+
+def _rotary(y, cos, sin, count=2):
+    heads = _heads(y, count)
     return heads * cos + torch.cat([-heads[..., 32:], heads[..., :32]], -1) * sin
 
 
-def _capture_heads(tmp_path, use, rows=5):
-    shapes = [(1, rows, 40), (1, 1, rows, 64), (1, 1, rows, 64)]
-    source = _export(tmp_path / "source", module=partial(_Heads, use), shapes=shapes)
+def _capture_heads(tmp_path, use, rows=5, table=None, **module):
+    shapes = [(1, rows, 40), *[table or (1, 1, rows, 64)] * 2]
+    source = _export(tmp_path / "source", module=partial(_Heads, use, **module), shapes=shapes)
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
     nodes = {n.name: n for n in torch.export.load(out / "deployed.pt2").graph.nodes}
@@ -966,12 +971,59 @@ def test_a_lane_keeps_its_grid_unless_panels_hold_each_lane_once(tmp_path, use, 
     assert origins[layout] and all(str(call.args[0].target).startswith("aten.") for call in lanes("neg"))
 
 
-@pytest.mark.parametrize("use", [
-    lambda y, cos, sin: torch.nn.functional.pad(y.view(1, 2, 5, 64)[..., :60], (0, 4)) * cos,
-    lambda y, cos, sin: torch.nn.functional.pad(y.view(1, 2, 5, 64)[..., 4:], (4, 0)) + sin])
-def test_a_lane_reads_the_lanes_that_a_model_pads(tmp_path, use):
-    """They are values, unlike the padding of a tile."""
-    _capture_heads(tmp_path, use)  # EXACT or raises
+@pytest.mark.parametrize("heads", [2, 3, 4, 8])
+def test_a_lane_runs_on_the_panels_of_any_number_of_heads(tmp_path, heads):
+    """A tile of 32 rows takes rows of 40 from up to eight heads, one box of each panel."""
+    _, lanes = _capture_heads(tmp_path, partial(_rotary, count=heads), 40, width=64 * heads)
+    for site in ("neg", "mul", "mul_1", "add"):
+        assert all(not str(call.args[0].target).startswith("aten.") for call in lanes(site)), site
+
+
+def test_a_lane_reads_the_lanes_that_a_model_pads(tmp_path):
+    """They are values, unlike the padding of a tile. Eight rows under 24 fill the panels of the linear."""
+    use = lambda y, z, _: torch.nn.functional.pad(y, (0, 0, 0, 8)) * z  # noqa: E731
+    _capture_heads(tmp_path, use, 24, (1, 32, 64), width=64)  # EXACT or raises
+
+
+def _beside(y, z, _):
+    rows = torch.cat((_heads(y)[:, :1], z), 2)
+    return rows * 2.0 + rows
+
+
+def test_a_lane_reads_the_lanes_that_the_host_joins(tmp_path):
+    """Rows of the host under one head are on no panel, so the product keeps its grid."""
+    origins, lanes = _capture_heads(tmp_path, _beside, 24, (1, 1, 8, 64))
+    assert origins["cat"] and all(str(call.args[0].target).startswith("aten.") for call in lanes("mul"))
+
+
+def _halves(y, cos, sin):
+    for _ in range(2):
+        y = torch.cat((-y[..., 100:], y[..., :100]), -1)
+    return y
+
+
+def test_a_lane_keeps_its_grid_when_the_host_would_get_more_calls(tmp_path):
+    """Halves of 100 columns lie across the panels, so the host would put each negated tile together from parts."""
+    _, lanes = _capture_heads(tmp_path, _halves, 20, width=200)
+    assert all(str(call.args[0].target).startswith("aten.") for site in ("neg", "neg_1") for call in lanes(site))
+
+
+def test_a_cast_that_changes_the_type_is_no_layout(tmp_path):
+    """The whole numbers of a head are not on its panels, so the negation keeps its grid."""
+    _, lanes = _capture_heads(tmp_path, lambda y, cos, sin: -_heads(y).to(torch.int32).to(torch.bfloat16))
+    assert all(str(call.args[0].target).startswith("aten.") for call in lanes("neg"))
+
+
+@pytest.mark.parametrize("use, rows, table, width", [
+    (lambda y, z, _: y[..., :32] * z, 24, (1, 24, 32), 128),
+    (lambda y, z, _: y[:, 32:] * z, 64, (1, 32, 64), 64),
+    (lambda y, z, _: (y * z)[..., 32:64] + 1.0, 24, (1, 24, 128), 128),
+    (lambda y, z, _: torch.cat((z, y), 1)[:, 32:] * 2.0 + y, 24, (1, 32, 64), 64),
+    (lambda y, z, _: torch.nn.functional.pad(y.view(1, 24, 2, 32), (0, 0, 0, 0, 0, 8))[:, :24].transpose(1, 2) * z,
+     24, (1, 2, 24, 32), 64)])
+def test_a_panel_that_a_model_drops_keeps_its_reader(tmp_path, use, rows, table, width):
+    """Columns, rows, a part of a product, rows of the host, and rows that a model pads and takes away again."""
+    _capture_heads(tmp_path, use, rows, table, width=width)  # EXACT or raises
 
 
 def _squash(y, cos, sin):
