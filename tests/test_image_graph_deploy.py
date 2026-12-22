@@ -23,6 +23,7 @@ from merlin.verification import native
 from merlin.verification.numerical import load_program
 from merlin.verification.reference import storage_dtype
 from safetensors.torch import load_file
+from xdsl.dialects import arith
 from xdsl.dialects.func import CallOp, FuncOp
 
 from test_hardware_goldens import goldens
@@ -752,6 +753,44 @@ def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False):
     module.body.block.erase_op(row.function)
     entry.update_function_type()
     return ir.print_generic(module)
+
+
+def test_the_order_of_the_lowering_keeps_a_product_in_one_loop(tmp_path, monkeypatch):
+    """Two rows meet two columns, and a tile of the second row waits for the host. By dependency the first row runs a
+    device step early, and each step loads both columns."""
+    from atlas_mlir import image_graph
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    module = ir.parse(_grid(design, 2, 2, 2))
+    block = ir.entry_function(module).body.block
+    chains = outlined.dispatches(module)
+    early, tile = chains[0].call, chains[2].call.operands[0]
+    first = early.clone()
+    block.insert_op_before(first, early)
+    host = arith.TruncFOp(first.results[0], tile.type)
+    block.insert_op_before(host, early)
+    tile.replace_all_uses_with(host.results[0])
+    block.erase_arg(tile)
+    ret = block.last_op
+    ret.operands = [*ret.operands, *first.results]
+    ir.entry_function(module).update_function_type()
+    source, context = tmp_path / "interface.mlir", tmp_path / "context.json"
+    source.write_text(ir.print_generic(module))
+    context.write_text("{}")
+
+    def linked():
+        def stop(_, slices):
+            raise LookupError(sorted(sliced.count('"func.call"') for sliced in slices))
+        monkeypatch.setattr(image_graph, "_parallel", stop)
+        with pytest.raises(LookupError) as found:
+            image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
+        return found.value.args[0]
+
+    assert linked() == [1, 8]
+    # A program that is written step by step already keeps the dependency order.
+    source.write_text(image_graph.rewrite(source.read_text(), image_graph.order_by_dependency))
+    assert linked() == [4, 5]
 
 
 def test_neighbouring_chains_split_k_to_load_each_tile_once():
