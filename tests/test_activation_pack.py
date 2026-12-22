@@ -200,6 +200,18 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
         capture.lineage(source, deployed, reports, {}, design)
 
 
+def test_a_live_pack_with_another_exponent_range_is_refused(tmp_path, capfd):
+    import copy
+
+    from merlin.contracts import load_design
+
+    design = copy.deepcopy(load_design(os.environ["MERLIN_OOT_DESIGN"]))
+    design.numerics["elementwise"]["pack_scaled"]["exponent"] = [-4, 4]
+    with pytest.raises(subprocess.CalledProcessError):
+        _lane_image(design, tmp_path, "pack_scaled", 1)
+    assert "a live pack clamps its exponent to -127 and 127" in capfd.readouterr().err
+
+
 def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_path):
     from merlin.contracts import load_design
 

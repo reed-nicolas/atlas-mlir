@@ -586,7 +586,7 @@ def pure_program(program):
 
 
 def _rms_chains(graph):
-    """Find each FP32 RMS chain that Merlin recovers.
+    """Find each FP32 RMS chain that RowQuantizer recovers.
 
     The BF16 rms_norm program replaces it. Return the call that keeps the result, with its source, epsilon,
     and the calls it absorbs. Between a cast from BF16 and a cast back to BF16 the chain takes both casts along.
@@ -613,7 +613,7 @@ class _ExportQuantizer(RowQuantizer):
     def annotate(self, model):
         from m2m.coverage import carry_lineage
 
-        # Run before Merlin's own FP32 chain recovery, which would keep the FP32 entry.
+        # Run before RowQuantizer's own FP32 chain recovery, which would keep the FP32 entry.
         for exit, (source, eps, calls) in _rms_chains(model.graph).items():
             width = source.meta["val"].shape[-1]
             exit.target, exit.args = torch.ops.aten.rms_norm.default, (source, [width], None, eps)

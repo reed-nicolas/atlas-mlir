@@ -106,6 +106,8 @@ def checked_input(source: Path, context: dict):
         expected[instruction] += 1
         operation = vector.elementwise()
         site = vector.function.sym_name.data
+        if vector.mapping == "pack_scaled" and operation.exponent != (-127, 127):
+            raise ValueError("a live pack clamps its exponent to -127 and 127, and the design declares another range")
         if isinstance(operation, Binary):
             index = operation.immediate_index
             binary_sites[site] = instruction, index, operation.immediate_bits
