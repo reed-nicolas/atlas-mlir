@@ -196,10 +196,12 @@ class _EntryCast(torch.nn.Module):
     (_EntryCast(), torch.float16, 0), (_EntryCast(eps=-1e-5), torch.bfloat16, 0)])
 def test_entry_cast_rms_chain_is_matched_by_structure(model, dtype, count):
     from atlas_mlir.exactness.goldens import _rms_chains as sealed
-    from atlas_mlir_native.export_capture import _rms_chains
+    from atlas_mlir_native.export_capture import _rms_chains, discharge_metadata_checks
 
     program = torch.export.export(model, (torch.ones((32, 40), dtype=dtype),))
-    assert len(_rms_chains(program.graph)) == len(sealed(program.graph)) == count
+    chains = sealed(program.graph)  # the golden replay reads the export with its metadata checks
+    discharge_metadata_checks(program)
+    assert len(_rms_chains(program.graph)) == len(chains) == count
 
 
 @pytest.mark.parametrize("model", [_Decomposed(axis=0), _Decomposed(power=3), _Decomposed(shared=True),

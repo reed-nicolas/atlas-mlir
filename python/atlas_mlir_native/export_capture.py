@@ -348,11 +348,31 @@ def _panel_paths(model):
     return tiled
 
 
+def discharge_metadata_checks(program):
+    """Remove the metadata check that export adds beside each cast, once its input is known to satisfy it.
+
+    The check returns nothing, so no site owns it and no host region reads a value for it.
+    """
+    for node in list(program.graph.nodes):
+        if node.target is not torch.ops.aten._assert_tensor_metadata.default:
+            continue
+        declared = dict(zip(("a", "size", "stride", "dtype"), node.args)) | node.kwargs
+        checked = declared.pop("a")
+        value = checked.meta["val"]
+        actual = dict(size=value.shape, stride=value.stride(), dtype=value.dtype, device=value.device,
+                      layout=value.layout)
+        for key, want in declared.items():
+            _require(want is None or (tuple(want) if isinstance(want, (list, tuple)) else want) == actual[key],
+                     f"{node.name}: {checked} does not have the declared {key}")
+        program.graph.erase_node(node)
+    program.graph_module.recompile()
+
+
 def _rms_chains(graph):
     """Find each FP32 RMS chain that Merlin recovers between a cast from BF16 and a cast back to BF16.
 
     The BF16 rms_norm program replaces it, casts included. Return each exit cast with its BF16
-    source, epsilon, the calls it absorbs, and their metadata checks.
+    source, epsilon, and the calls it absorbs.
     """
     aten, chains = torch.ops.aten, {}
 
@@ -364,11 +384,8 @@ def _rms_chains(graph):
         if match is None or not cast(entry := match[0][0], torch.float32) or entry.args[0].meta["val"].dtype != BF16:
             continue
         source, calls = entry.args[0], [entry, *reversed(match[1]), exit.args[0]]
-        # Each cast checks its input's metadata first. Those checks belong to the chain's casts.
-        checks = list(dict.fromkeys(u for node in (source, *calls) for u in node.users
-                                    if u.target is aten._assert_tensor_metadata.default))
-        if all(set(node.users) <= {*calls, *checks, exit} for node in calls):
-            chains[exit] = (source, match[0][-1], calls, checks)
+        if all(set(node.users) <= {*calls, exit} for node in calls):
+            chains[exit] = (source, match[0][-1], calls)
     return chains
 
 
@@ -377,11 +394,11 @@ class _ExportQuantizer(RowQuantizer):
         from m2m.coverage import carry_lineage
 
         # Run before Merlin's own FP32 chain recovery, which would keep the FP32 entry.
-        for exit, (source, eps, calls, checks) in _rms_chains(model.graph).items():
+        for exit, (source, eps, calls) in _rms_chains(model.graph).items():
             width = source.meta["val"].shape[-1]
             exit.target, exit.args = torch.ops.aten.rms_norm.default, (source, [width], None, eps)
             carry_lineage(exit, *calls)
-            for node in [*checks, *reversed(calls)]:
+            for node in reversed(calls):
                 model.graph.erase_node(node)
         return super().annotate(model)
 
@@ -601,7 +618,7 @@ class _Reference(torch.fx.Interpreter):
 def _host_operations(source, reports):
     """Name each exported operation that no authored rule annotated. Capture keeps it on the host unchanged."""
     chains = _rms_chains(source.graph)
-    absorbed = {*chains, *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
+    absorbed = {*chains, *(n for _, _, calls in chains.values() for n in calls)}
     sites, overloads = ({r[key] for r in reports} for key in ("site", "overload"))
     overloads -= {str(target) for target in _LANES}  # only these run on both sides
     return [{"site": n.name, "target": str(n.target)} | ({"reason": _check_lanes(n)} if n.target in _LANES else {})
@@ -626,8 +643,8 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
     hosts = {row["site"] for row in _host_operations(source, reports)}
     # An FP32 RMS chain is one rms_norm site named by its exit cast, which absorbs the chain's calls.
     chains = _rms_chains(source.graph)
-    absorbed = {n for _, _, calls, checks in chains.values() for n in calls + checks}
-    labels = {exit.name: sorted({exit.name, *(n.name for n in calls)}) for exit, (_, _, calls, _) in chains.items()}
+    absorbed = {n for _, _, calls in chains.values() for n in calls}
+    labels = {exit.name: sorted({exit.name, *(n.name for n in calls)}) for exit, (_, _, calls) in chains.items()}
     expected = Counter((n.name, "aten.rms_norm.default" if n in chains else str(n.target), "replaced")
                        for n in native if n.name not in hosts and n not in absorbed)
     _require(Counter((r["site"], r["overload"], r["status"]) for r in reports) == expected,
@@ -811,7 +828,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             continue
         seen[site] = node
         if site in chains:
-            source_node, eps, _, _ = chains[site]
+            source_node, eps, _ = chains[site]
             site = _ChainSite(site.name, (source_node, [source_node.meta["val"].shape[-1]], None, eps))
         if site.name in inputs:
             names = tuple(v.name for v in node) if isinstance(node, tuple) else node.name
@@ -1084,7 +1101,7 @@ def _save(model, inputs, saved, tiled=()):
         return node.is_impure() or node.target is torch.ops.aten.full.default
 
     program.graph.eliminate_dead_code(keep)
-    program.graph_module.recompile()
+    discharge_metadata_checks(program)
     torch.export.save(program, saved)
     return panelled
 
@@ -1115,6 +1132,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     bundle = load_export(source)
     case = bundle.fixtures[fixture]
     original, inputs = load_saved_program(replace(bundle, fixtures=(case,)))
+    discharge_metadata_checks(original)
     _require(set(selected or {}) <= set(bundle.metadata["quantized_sites"]), "unknown unit selection site")
     bindings = {}
     model, reports = rewrite(original, quantizer(design, original, bundle, bindings, selected))

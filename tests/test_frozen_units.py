@@ -17,7 +17,8 @@ from atlas_mlir.deploy import Refusal
 from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
-from atlas_mlir_native.export_capture import assemble, capture, output_ports, panels
+from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, output_ports,
+                                                panels)
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.row_capture import design_rows, spelled
 from merlin.contracts import load_design
@@ -225,6 +226,46 @@ def test_fp32_rms_norm_rounds_once_before_its_spelled_rows(tmp_path, module, exp
         assert row["input_cast"] == "bfloat16" and row["words"] == 200
         assert row["departure"] == goldens.ENTRY[True] and row["approved_departure"]
         assert 0 < row["words_changed"] <= 200 and 0 < row["relative_rms_error"] < 0.01
+
+
+class _CastNorm(_Fp32Norm):
+    def forward(self, x):
+        return self.linear(self.norm(x.float()).to(torch.bfloat16))
+
+
+class _CastResult(_Fp32Norm):
+    def forward(self, x):
+        y = self.linear(x)
+        return y, y.float()
+
+
+@pytest.mark.parametrize("module,hosts", [(_CastNorm, ["to", "to_1"]), (_CastResult, ["to"])])
+def test_exported_casts_stay_on_the_host_beside_atlas_sites(tmp_path, module, hosts):
+    source = _export(tmp_path / "source", module=module, shapes=[(1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert record["host_operations"] == [{"site": site, "target": "aten.to.dtype"} for site in hosts]
+    calls = [n for n in torch.export.load(tmp_path / "capture/deployed.pt2").graph.nodes if n.op == "call_function"]
+    assert sorted(n.name for n in calls) == sorted(name for names in record["lineage"].values() for name in names)
+
+
+def test_a_metadata_check_is_removed_only_when_its_input_satisfies_it():
+    check = torch.ops.aten._assert_tensor_metadata.default
+
+    def discharge(*args, **kwargs):
+        program = torch.export.export(torch.nn.Identity(), (torch.zeros(2, 3, dtype=torch.bfloat16),))
+        x, = (n for n in program.graph.nodes if n.op == "placeholder")
+        with program.graph.inserting_after(x):
+            node = program.graph.call_function(check, (x, *args), kwargs)
+        discharge_metadata_checks(program)
+        return node not in program.graph.nodes
+
+    assert discharge([2, 3], [3, 1], torch.bfloat16, device=torch.device("cpu"), layout=torch.strided)
+    assert discharge(None, None, torch.bfloat16) and discharge(dtype=torch.bfloat16)
+    for key, wrong in (("dtype", torch.float32), ("size", [3, 2]), ("stride", [1, 2]),
+                       ("device", torch.device("meta")), ("layout", torch.sparse_coo)):
+        with pytest.raises(ValueError, match=f"does not have the declared {key}"):
+            discharge(**{key: wrong})
 
 
 @pytest.mark.parametrize("before", [False, True])
