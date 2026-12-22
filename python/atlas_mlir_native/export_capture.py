@@ -925,7 +925,7 @@ def _hardware_outputs(bundle, case, target, units):
     record = seal["cases"][case.index]
     _require(record["inputs"] == {t.name: t.sha256() for t in case.inputs}, "hardware fixture inputs differ")
     tensors = load_file(path)
-    return [_bytes(tensors[t.name]) for t in case.outputs]
+    return [_bytes(tensors[t.name]) for t in case.outputs], record["bf16_vpu_rows"]
 
 
 def _input_panels(model, inputs, tiled):
@@ -1037,14 +1037,18 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     with torch.no_grad():
         export.run(*exported)
         outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
-    expected = _hardware_outputs(bundle, case, output / "goldens", units)
+    expected, rows = _hardware_outputs(bundle, case, output / "goldens", units)
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
     wrong = check_sites(export, placed, origins)
     _require(not wrong and [_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference (source sites {wrong})")
-    evidence = {}
-    if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
+    # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
+    # That replay has no vector rows, so a golden with rows is left to the row checks. The source record says which.
+    conv = any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes)
+    evidence, compared = {}, ("other unit" if set(units.values()) != {"mxu1"} else "vector rows" if rows and not conv
+                              else "no file" if not conv and "hw/fixtures_hw.json" not in bundle.inventory else "equal")
+    if compared == "equal":
         reference, evidence = _mxu1_outputs(bundle, case)
         _require(expected == [t.read_bytes() for t in reference], "inconsistent MXU1 fixture replay")
     from . import row_capture
@@ -1068,7 +1072,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     check_recipe(oot, design, (hooks.recipe_of(root) or {}).get("recipe"), units.values())
     write_pretty_json(output / "source.json", {
         "fixture": fixture, "source_files": bundle.inventory | evidence, "deployed_sha256": sha256_file(saved),
-        "golden_seal_sha256": sha256_file(output / "goldens/seal.json"),
+        "golden_seal_sha256": sha256_file(output / "goldens/seal.json"), "mxu1_replay": compared,
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
         "host_operations": _host_operations(original, reports), "row_programs": row_programs,

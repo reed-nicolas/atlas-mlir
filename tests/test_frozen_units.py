@@ -342,6 +342,38 @@ def test_seed_and_restore_match_the_selected_hardware_golden(tmp_path):
         load_export(source.root)
 
 
+@pytest.mark.parametrize("row,compared", [(None, "equal"), (torch.nn.SiLU(), "vector rows")])
+def test_linear_golden_is_compared_with_the_hardware_file(tmp_path, row, compared):
+    from hashlib import sha256
+    from safetensors.torch import save_file
+    from scripts.tile_flow import hw_fixtures
+
+    def replay(out):
+        capture(ROOT, design, source.root, tmp_path / out)
+        return json.loads((tmp_path / out / "source.json").read_text())["mxu1_replay"]
+
+    source = _export(tmp_path / "source", row=row)
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    assert replay("before") == "no file"
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("CUDA_VISIBLE_DEVICES", "")
+        hw_fixtures.main(["--bundle", str(source.root), "--out", str(source.root / "hw"), "--units", "mxu1",
+                          "--threads", "1", "--no-compile"])
+    assert replay("same") == compared
+    path = source.root / "hw/fixtures_hw_mxu1.safetensors"
+    tensors = load_file(path)
+    tensors[source.fixtures[0].outputs[0].name].view(torch.int16).flatten()[0] ^= 1
+    save_file(tensors, path)
+    seal = json.loads((path.parent / "fixtures_hw.json").read_text())
+    seal["files"][path.name]["sha256"] = sha256(path.read_bytes()).hexdigest()
+    (path.parent / "fixtures_hw.json").write_text(json.dumps(seal))
+    if row is not None:
+        assert replay("changed") == compared
+        return
+    with pytest.raises(ValueError, match="inconsistent MXU1 fixture replay"):
+        replay("changed")
+
+
 @pytest.mark.parametrize("row,program", [
     (torch.nn.GELU(), "gelu_tanh"),
     (torch.nn.GELU(approximate="tanh"), "gelu_tanh"),
