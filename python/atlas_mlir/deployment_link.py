@@ -94,6 +94,10 @@ int main(void) {
   else number((uint64_t)result);
   emit(" CYCLES "); number(elapsed); emit("\n");
   if(result) return 1; fence();
+  emit(RECORD_TAG " TICKS LOAD "); number(host.timings.load_ticks);
+  emit(" START "); number(host.timings.start_ticks);
+  emit(" WAIT "); number(host.timings.wait_ticks);
+  emit(" CALLS "); number(host.timings.call_ticks); emit("\n");
 #ifdef ATLAS_F2_PMU
   for(unsigned i=0;i<TILE_PMU_COUNTER_COUNT;i++) {
     emit(RECORD_TAG " PMU "); emit(atlas_pmu_events[i]); emit(" "); number(tile_pmu_read_counter(TILE_PMU_BASE,i)); emit("\n");
@@ -447,6 +451,8 @@ def _object_paths(build):
 
 
 _CALL_RELOCATION = r"R_RISCV_CALL(?:_PLT)?\b"
+# Merlin evaluates an FP32 exponential in FP64, so a host phase calls exp where it called expf.
+PHASE_CALLS = ("expf", "exp")
 
 
 def phase_library_calls(code, *, admitted):
@@ -497,6 +503,12 @@ def phase_stack_usage(object_path, entry, *, admitted):
     return int(frames[0][1], 16), libraries
 
 
+# An image is one line of megabytes, and GCC's indentation warning reads the file again for every guarded statement.
+OBJECT_OPTIONS = ('-Os', '-ffunction-sections', '-fdata-sections', '-fstack-usage', '-fcallgraph-info=su',
+                  '-Wno-misleading-indentation', '-fno-fast-math', '-ffp-contract=off', '-frounding-math',
+                  '-DATLAS_IMAGE_SECTIONS')
+
+
 def objects(context, *, directory='objects'):
     """Compile application, checker, startup and drivers without an ELF link."""
     from atlas_mlir_native.elf_build.sections import measure
@@ -543,7 +555,7 @@ def objects(context, *, directory='objects'):
         source = safe_path(application / 'handoff' / member)
         target = generated / member
         target.write_bytes(source.read_bytes())
-        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=('expf',))
+        stack_bytes, libraries = phase_stack_usage(target, entry, admitted=PHASE_CALLS)
         if target in phases:
             raise Refusal('duplicate merlin.c host phase')
         phases.append(target)
@@ -603,8 +615,7 @@ set_directory_properties(PROPERTIES LINK_OPTIONS "${deployment_link_options}")
 add_library(atlas_deployment_objects OBJECT
 ''' + '\n'.join(_quoted(p) for p in sources) + ''')
 target_include_directories(atlas_deployment_objects PRIVATE ''' + _quoted(generated) + ''')
-target_compile_options(atlas_deployment_objects PRIVATE -Os -ffunction-sections -fdata-sections -fstack-usage -fcallgraph-info=su
-  -fno-fast-math -ffp-contract=off -frounding-math -DATLAS_IMAGE_SECTIONS)
+target_compile_options(atlas_deployment_objects PRIVATE ''' + ' '.join(OBJECT_OPTIONS) + ''')
 target_compile_options(atlas_deployment_objects PRIVATE "$<$<COMPILE_LANGUAGE:ASM>:-Wa,-I,'''
                      + str(generated).replace('\\', '/').replace('"', '\\"') + '''>")
 target_link_libraries(atlas_deployment_objects PRIVATE glossy)

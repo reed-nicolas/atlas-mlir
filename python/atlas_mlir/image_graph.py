@@ -1,0 +1,737 @@
+"""Link Atlas group images with compiled host regions, as Merlin tutorial 08 does.
+
+By default the placed dispatches are cut into images that fit the frame
+declared in the Atlas spec, keep their BF16 rows in the native compiler's input
+window, and hold no more tiles than it can spill. Only that compiler knows how many
+words an image takes, so an image that it finds too large is cut in two and compiled again.
+A caller can pass its own selection.
+Calls move where neighbouring chains can share operand tiles, and placed.mlir keeps the program in the order of its
+images.
+Merlin checks either one. Each host span is compiled twice. The RV64
+object from this repository's host profile is the deployed build. Merlin's
+native loader builds the verification library.
+"""
+
+from collections import Counter, defaultdict
+from itertools import accumulate, chain, count, islice, zip_longest
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
+from merlin.common.placed_ir import PLACEMENT
+from merlin.compiler.frontend import ir
+from merlin.compiler.normalize.canonical import PURE_DIALECTS
+from merlin.compiler.placement.outlined import dispatches
+from merlin.oot.grading.probe import compile as compile_oot
+from merlin.oot.placement import PlacedProgram
+from merlin.oot.repository.dispatch_checks import verify_image_graph
+from merlin.runtime.device_image import link_runtime_calls
+from merlin.runtime.host_phase import HostProfile
+from merlin.verification import native
+from merlin.verification.reference import storage_dtype
+from xdsl.dialects import func
+from xdsl.dialects.builtin import TensorType
+
+from atlas_mlir_native.authored_host import compile_static_host
+from atlas_mlir_native.soc import SOC
+from .deployment_link import _parallel
+from .toolchain import bin_dir, data_root
+
+ROOT = data_root()
+# The words with which the OOT compiler refuses an image for its size. Any other failure ends a deploy.
+TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reached|spill work limit exceeded"
+                       "|entry control buffer limit exceeded|emitted image exceeds selected instruction memory"
+                       "|insufficient non-spillable working registers"
+                       "|input or output tile index exceeds its VMEM bank"
+                       "|Atlas work budget exhausted: stream-timing-verification")
+# The most held lines that a loop is planned with. A held line keeps a partial and a bias in the VMEM slots that hold
+# its tiles. This and the bound of `_held` are fitted to what the native compiler took, and they only save compiles:
+# an image that it refuses is cut again.
+HELD_LINES = 8
+
+
+class CapacityError(ValueError):
+    """One placed dispatch needs more than an Atlas image holds."""
+
+
+def image_capacity(design, onchip=False):
+    """The design's image capacity and separate port types, and what the native compiler has for rows and spilled tiles."""
+    programming = design.software["programming"]
+    capacity = programming["image_capacity"]
+    abi = json.loads(subprocess.check_output([bin_dir() / "atlas-emit", "--tile-abi"], text=True))
+    if onchip:  # No frame may cross a multiple of its largest size, and the data window can start inside such a span.
+        span = capacity["frame_bytes"]
+        capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span, "imem_bytes": 0}
+    return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
+            "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
+            "output_slots": abi["output_window_bytes"] // capacity["slot_bytes"],
+            "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
+            "held_bytes": abi["register_bytes"] * abi["fp8_register_count"],
+            "separate_port_types": programming["separate_port_types"]}
+
+
+def _slots(types, capacity):
+    # Each port takes whole slots, and an FP8 port reserves the slot of a BF16 tile.
+    return sum(-(-math.prod(t.get_shape()) * max(t.element_type.bitwidth, 16) // 8 // capacity["slot_bytes"])
+               for t in types)
+
+
+def _bytes(values):
+    types = [v.type for v in values if isinstance(v.type, TensorType)]
+    return sum(math.prod(t.get_shape()) * getattr(t.element_type, "bitwidth", 64) // 8 for t in types)
+
+
+def _holds(rows, capacity):
+    """Estimate whether the compiler can hold every tile that a later call of the image reads.
+
+    It spills the tiles that live longest until the others fit the registers, so the longest ones that fill its spill
+    window have to be enough. This counts FP8 and BF16 tiles in one pool and shares no spill slot, so the compiler can
+    still refuse an image that passes, or take one that does not.
+    """
+    first, last = {}, {}
+    for n, row in enumerate(rows):
+        for value in chain(row.call.operands, row.call.results):
+            first.setdefault(value, n)
+            last[value] = n
+    spilled, held = 0, Counter()
+    for value in sorted(first, key=lambda v: first[v] - last[v]):
+        size = -(-_bytes([value]) // capacity["tile_bytes"]) * capacity["tile_bytes"]
+        spilled += size
+        if spilled > capacity["spill_bytes"]:
+            held[first[value]] += size
+            held[last[value]] -= size
+    return max(accumulate(held[n] for n in range(len(rows))), default=0) <= capacity["held_bytes"]
+
+
+def _row_above(rows, inputs, capacity):
+    """Whether a BF16 row lies past the input window. Tiles load through DMA staging, and the PACK scratch splits it."""
+    window = capacity["pack_input_slots" if any(row.mapping == "pack_fp8" for row in rows) else "row_input_slots"]
+    return any(len(v.type.get_shape()) == 1 for v in inputs[window:])
+
+
+def _placeable(program, rows, capacity):
+    """Whether the ports of an image fit its frame, and its BF16 rows the input window of the compiler."""
+    inputs, outputs = program.image_ports(rows)
+    frame = _slots((v.type for v in (*inputs, *outputs)), capacity) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+    return frame <= capacity["frame_bytes"] and not _row_above(rows, inputs, capacity)
+
+
+def _fits(program, rows, capacity):
+    return _placeable(program, rows, capacity) and _holds(rows, capacity)
+
+
+def _largest(fits, size, most):
+    """The largest size up to most that fits, or 0, given that whatever holds a size that does not fit does not fit.
+
+    The search doubles its steps from a likely size and then halves.
+    """
+    low, high, step = 0, most + 1, 1
+    while high - low > 1:
+        size = min(max(size, low + 1), high - 1)
+        if fits(size):
+            low = size
+        else:
+            high = size
+        if high > most:
+            size = low + step
+        elif not low:
+            size = high - step
+        else:
+            size = (low + high) // 2
+        step *= 2
+    return low
+
+
+def _sinks(rows):
+    """The ends of the chains, whose results no other row reads."""
+    calls = {row.call for row in rows}
+    return [i + 1 for i, row in enumerate(rows)
+            if not any(use.operation in calls for v in row.call.results for use in v.uses)]
+
+
+def _chains(rows):
+    """The MXU1 chains that open a run, one after the other behind their packs. The last one ends the product.
+
+    A chain is what the native loop takes: products, then immediate scales, biases, and ReLU, each reading alone
+    what the one before it made, a bias as either operand of its sum. Any other binary lane ends the chains.
+    """
+    chains, ends = [], {}
+    for index, row in enumerate(rows):
+        operands = row.call.operands
+        if row.mapping == "pack_fp8" and not chains:
+            continue
+        if row.mapping == "mxu1_matmul" and len(operands) == 2:
+            chain = {"first": index, "row": (), "column": (), "tail": (), "biases": ()}
+            chains.append(chain)
+        else:
+            takes = row.mapping == "relu" or row.mapping == "bias" and len(operands) == 2 or (
+                row.mapping == "scale" and len(operands) == 1 and row.elementwise().immediate_bits is not None)
+            # A bias adds to its chain as either operand of the sum.
+            second = row.mapping == "bias" and len(operands) == 2 and operands[0] not in ends
+            value = operands[2 if row.mapping == "mxu1_matmul" else second]
+            follows = (row.mapping == "mxu1_matmul" or takes) and value.has_one_use()
+            chain = ends.pop(value, None) if follows else None
+            if chain is None or chain is not chains[-1]:
+                break
+        if row.mapping == "mxu1_matmul":
+            chain["row"], chain["column"] = (*chain["row"], operands[0]), (*chain["column"], operands[1])
+        else:
+            added = [v for v in operands if v is not value]
+            chain["tail"], chain["biases"] = (*chain["tail"], row.mapping), (*chain["biases"], *added)
+        chain["end"] = index + 1
+        ends[row.call.results[0]] = chain
+    return chains
+
+
+def _products(rows):
+    """Cut a run where a product of MXU1 chains begins, behind its packs, and where it ends."""
+    first, made = 0, {row.call for row in rows}
+    while first < len(rows):
+        start = next((i for i in range(first, len(rows))
+                      if rows[i].mapping == "mxu1_matmul" and len(rows[i].call.operands) == 2), None)
+        if start is None:
+            break
+        # A pack halves its tile, so one whose input this run makes stays with what makes it.
+        while (start > first and rows[start - 1].mapping == "pack_fp8"
+               and rows[start - 1].call.operands[0].owner not in made):
+            start -= 1
+        if start > first:
+            yield first, start, None
+        chains = _chains(rows[start:])
+        first = start + chains[-1]["end"]
+        yield start, first, chains
+    if first < len(rows):
+        yield first, len(rows), None
+
+
+def _rectangle(chains):
+    """Whether every row of these chains meets every column once, with the same K steps and the same tail, and no
+    tile stands in two places."""
+    lines = {c["row"] for c in chains}, {c["column"] for c in chains}
+    tiles = [v for side in lines for line in side for v in line]
+    return (len({(c["row"], c["column"]) for c in chains}) == len(chains) == len(lines[0]) * len(lines[1])
+            and len({(len(c["row"]), c["tail"]) for c in chains}) == 1 and len(set(tiles)) == len(tiles))
+
+
+def _held(program, rows, chains, capacity):
+    """Whether the native loop holds a rectangle as the image of these rows.
+
+    Its tiles and biases come from outside the image, or from a pack in it that alone reads such a tile. Its results
+    are the only values that leave. The smaller operand fits the VMEM slots with a partial and a bias for each held
+    line, the bias rows fit the indexed input window, and every port fits the frame at its own size.
+    """
+    inside = {row.call: row.mapping == "pack_fp8" for row in rows}
+    held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])
+    inputs, outputs = program.image_ports(rows)
+    biases = sum(len(v.type.get_shape()) == 1 for v in inputs)
+    packed = any(row.mapping == "pack_fp8" for row in rows)
+    # An FP8 tile takes 1 KiB. A BF16 tile and a bias row take a slot each, and each range may start a new slot.
+    tiles = sum(v.type.element_type.bitwidth == 8 for v in inputs)
+    slots = len(inputs) - tiles + tiles // 2 + 2 + len(outputs)
+    return (all(value.has_one_use() and value.owner not in inside
+                for value in (call.operands[0] for call, pack in inside.items() if pack))
+            and all(inside.get(v.owner, True) for c in chains for v in c["row"])
+            and len({v.owner in inside for c in chains for v in c["row"]}) == 1
+            and not any(v.owner in inside for c in chains for v in (*c["column"], *c["biases"]))
+            and len(outputs) == len(chains)
+            and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["spill_bytes"]
+            and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
+            and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["frame_bytes"])
+
+
+def _loops(program, rows, capacity):
+    """The chains of an image that the compiler lowers as a loop if its layout holds them, or None.
+
+    An image inside the indexed windows is straight code. Past them a rectangle is a loop. One held line shares no tile
+    with another line, so it is a loop only where straight code cannot place the ports.
+    """
+    # The compiler takes a pack wherever it stands.
+    chains = _chains(sorted(rows, key=lambda row: row.mapping != "pack_fp8"))
+    if not chains or chains[-1]["end"] != len(rows) or not _rectangle(chains):
+        return None
+    inputs, outputs = program.image_ports(rows)
+    beyond = len(inputs) > capacity["row_input_slots"] or len(outputs) > capacity["output_slots"]
+    several = min(len({c[side] for c in chains}) for side in ("row", "column")) > 1
+    if _row_above(rows, inputs, capacity) or beyond and (several or not _placeable(program, rows, capacity)):
+        return chains
+    return None
+
+
+def _looped(program, rows, capacity):
+    """The chains of an image that is a loop with a layout that the planner counts on, or None."""
+    chains = _loops(program, rows, capacity)
+    return chains if chains and _held(program, rows, chains, capacity) else None
+
+
+def _launches(program, images, capacity):
+    """An estimate of the launches that the images of one device run take.
+
+    A launch ends where the next image no longer fits the instruction memory. The words of an image are fitted to
+    compiled images: 8 for a call, 7 for an input port, 14 for an output port, and 60 for a pack, or for a loop 27
+    for each K step of a held line. They only choose between two right plans, so a wrong estimate costs a launch and
+    never a result.
+    """
+    launches, room = 0, 0
+    for image in images:
+        rows = [program.dispatches[i] for i in image]
+        words = 60 * sum(row.mapping == "pack_fp8" for row in rows)
+        if chains := _looped(program, rows, capacity):
+            words += 100 + 27 * len(chains[0]["row"]) * min(len({c[side] for c in chains}) for side in ("row", "column"))
+        else:
+            inputs, outputs = program.image_ports(rows)
+            words += 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
+        if 4 * words > room:
+            launches, room = launches + 1, capacity["imem_bytes"]
+        room -= 4 * words
+    return launches
+
+
+def _loop_cuts(program, rows, chains, capacity):
+    """Cut a product into rectangles for the native loop, or return None.
+
+    One image takes the packs with the whole rectangle. Otherwise the packs keep their own images, and each
+    further image takes the largest rectangle of following chains that the loop holds.
+    """
+    if _rectangle(chains) and _held(program, rows, chains, capacity):
+        return [0, len(rows)]
+    start = chains[0]["first"]
+    cuts, first = list(_cuts(program, rows[:start], capacity)) if start else [0], 0
+    while first < len(chains):
+        best = None
+        for last in range(first, len(chains)):
+            group = chains[first:last + 1]
+            if not _rectangle(group):
+                continue
+            if not _held(program, rows[group[0]["first"]:group[-1]["end"]], group, capacity):
+                break
+            best = last + 1
+        if best is None:
+            return None
+        cuts.append(chains[best - 1]["end"])
+        first = best
+    return cuts
+
+
+def _cuts(program, rows, capacity, fits=_fits):
+    """Prefer complete chains and equal slices for binary reuse."""
+    sinks, cuts, count = _sinks(rows), [0], 1
+    while (first := cuts[-1]) < len(rows):
+        for ends in [end for end in sinks if end > first], range(first + 1, len(rows) + 1):
+            size = _largest(lambda n: fits(program, rows[first:ends[n - 1]], capacity), count, len(ends))
+            if size:
+                break
+        else:
+            raise CapacityError(f"placed dispatch {rows[first].function.sym_name.data} exceeds image capacity, "
+                                "so placement must split it")
+        cuts.append(ends[size - 1])
+        count = size
+
+    # Equal slices can also reuse the same binary. Keep the greedy image count.
+    width, tail = divmod(len(rows), len(cuts) - 1)
+    if not tail and len(cuts) > 2:
+        equal = range(0, len(rows) + 1, width)
+        if all(b in sinks and fits(program, rows[a:b], capacity) for a, b in zip(equal, equal[1:])):
+            return equal
+    return cuts
+
+
+def _separate(row, capacity):
+    """Whether a dispatch has a port of a type whose lanes the design gives images of their own."""
+    signature = row.function.function_type
+    return any(str(t.element_type) in capacity["separate_port_types"] for t in (*signature.inputs, *signature.outputs))
+
+
+def _split(program, images, capacity, fits=_fits):
+    """Walk K outermost over blocks of chains where that moves fewer bytes and needs no more images.
+
+    Neighbouring chains read the same operand tiles step by step, and an image that holds one whole chain makes the next
+    image load them again. A split image holds some steps of many chains, so only their partials cross it. A producer
+    such as a PACK runs with its first reader, and what a chain feeds runs with its last step. Inside an image each
+    chain stays in one piece.
+    """
+    rows, run = program.dispatches, range(images[0][0], images[-1][-1] + 1)
+    index = {rows[i].call: i for i in run}
+    needs = {i: [index[v.owner] for v in rows[i].call.operands if v.owner in index] for i in run}
+    feeds = {i: [index[use.operation] for v in rows[i].call.results for use in v.uses if use.operation in index]
+             for i in run}
+    chains = []
+    for i in run:
+        if i - 1 in needs[i] and all(v.has_one_use() for v in rows[i - 1].call.results):
+            chains[-1].append(i)
+        else:
+            chains.append([i])
+    reads = [{v for i in steps for v in rows[i].call.operands} for steps in chains]
+    readers = Counter(chain.from_iterable(reads))
+    chains = [steps for steps, values in zip(chains, reads)
+              if len(steps) > 1 and any(readers[v] > 1 for v in values)]
+    stepped = set(chain.from_iterable(chains))
+
+    def traffic(image):
+        return sum(map(_bytes, program.image_ports([rows[i] for i in image])))
+
+    def split(width, best):
+        done, units = set(), []
+        steps = (step for n in range(0, len(chains), width) for step in zip_longest(*chains[n:n + width]))
+        # Each dispatch also follows on its own, for what no chain needs or feeds.
+        for step in chain(steps, zip(run)):
+            unit, pending = [], [i for i in step if i is not None]
+            while pending:
+                if (i := pending.pop()) not in done:
+                    done.add(i)
+                    unit.append(i)
+                    pending += needs[i]
+            for i in unit:  # The unit grows here, so what a follower feeds joins too.
+                ready = [j for j in dict.fromkeys(feeds[i])
+                         if j not in stepped and j not in done and done.issuperset(needs[j])]
+                done.update(ready)
+                unit += ready
+            if unit:
+                units.append(unit)
+
+        def image(first, size):
+            return sorted(chain.from_iterable(units[first:first + size]))
+
+        # Neighbouring images hold about as many steps, so the search starts from the size of the last one.
+        plan, moved, first, size = [], 0, 0, len(units) // len(images)
+        while first < len(units):
+            size = _largest(lambda n: fits(program, [rows[i] for i in image(first, n)], capacity),
+                            size, len(units) - first)
+            if not size or len(plan) == len(images):
+                return best
+            plan.append(image(first, size))
+            moved += traffic(plan[-1])
+            if moved > best[0]:
+                return best
+            first += size
+        return min(best, (moved, len(plan), plan), key=lambda choice: choice[:2])
+
+    best = sum(map(traffic, images)), len(images), images
+    for width in sorted({-(-len(chains) // n) for n in range(1, len(chains) + 1)}):
+        best = split(width, best)
+    return best[2]
+
+
+def plan_images(program, capacity):
+    """Pack adjacent dispatches up to each host or unit boundary.
+
+    The program stays as it is. A split along K can give an image dispatches that are not adjacent yet, and the images
+    then list them in the order in which order_by_plan has to place their calls.
+    """
+    rows = program.dispatches
+    selection, first = {}, 0
+    for end, row in enumerate(rows, 1):
+        if (end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call
+                and (row.mapping == rows[end].mapping
+                     or not (_separate(row, capacity) or _separate(rows[end], capacity)))):
+            continue
+        run = rows[first:end]
+        cuts, looped = _cuts(program, run, capacity), [0]
+        for a, b, chains in _products(run):
+            part = (chains and _loop_cuts(program, run[a:b], chains, capacity)) or _cuts(program, run[a:b], capacity)
+            looped.extend(a + cut for cut in part[1:])
+        images, loops = ([range(first + a, first + b) for a, b in zip(plan, plan[1:])] for plan in (cuts, looped))
+        images = _split(program, images, capacity)
+        # Loops are cut in the given order of the calls. They are taken where they need fewer launches than the
+        # straight-line images, or as many and fewer bytes.
+        moved = [sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image]))
+                 for plan in (images, loops)]
+        if (_launches(program, loops, capacity), moved[1]) < (_launches(program, images, capacity), moved[0]):
+            images = loops
+        for image in images:
+            selection[tuple(image)] = f"atlas_image_{len(selection)}"
+        first = end
+    return selection
+
+
+def order_by_plan(module, plan):
+    """Put the placed calls in the order of a plan. Each run of adjacent calls keeps its place between host operations."""
+    calls = [row.call for row in dispatches(module)]
+    order = [calls[i] for i in chain.from_iterable(plan)]
+    after = [call.next_op for call in calls]
+    for n in reversed(range(len(calls))):
+        before = order[n + 1] if after[n] in calls[n + 1:n + 2] else after[n]
+        order[n].detach()
+        before.parent.insert_op_before(order[n], before)
+    return order != calls
+
+
+def _ordered(text, program, plan, design):
+    """The program with its calls in the order of a plan, and the images of the plan by their new places."""
+    if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
+        text = rewrite(text, lambda module: order_by_plan(module, plan))
+        program = PlacedProgram(text, design)
+    place = count()
+    return text, program, {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
+
+
+def _recut(program, selection, refused, capacity):
+    """Cut each refused image in two at the chain end nearest its middle. A loop becomes images that the compiler lowers
+    as straight code. They can list their dispatches in another order, as those of plan_images do."""
+    def straight(*image):
+        return _fits(*image) and not _loops(*image)
+
+    groups = []
+    for indices, symbol in sorted(selection.items()):
+        if symbol not in refused:
+            groups.append(indices)
+            continue
+        rows = [program.dispatches[i] for i in indices]
+        if _loops(program, rows, capacity):
+            cuts = _cuts(program, rows, capacity, straight)
+            images = [indices[a:b] for a, b in zip(cuts, cuts[1:])]
+            groups += map(tuple, _split(program, images, capacity, straight))
+            continue
+        middle = min(_sinks(rows)[:-1] or range(1, len(rows)), key=lambda end: abs(2 * end - len(rows)))
+        for first, half in (0, rows[:middle]), (middle, rows[middle:]):
+            # A cut can add ports, so each half is planned again.
+            cuts = _cuts(program, half, capacity)
+            groups += [indices[first + a:first + b] for a, b in zip(cuts, cuts[1:])]
+    return {indices: f"atlas_image_{n}" for n, indices in enumerate(groups)}
+
+
+def rewrite(text, *edits):
+    """Apply each edit to one parse of a placed program. A program no edit changes keeps its text."""
+    module = ir.parse(text)
+    changed = [edit(module) for edit in edits]
+    return ir.print_generic(module) if any(changed) else text
+
+
+def order_by_dependency(module):
+    """Run each operation of the entry block in the earliest host or device step that its operands allow.
+
+    Calls that wait for the same step become neighbours, so they can share images. An operation that is first read in
+    a later step waits for its reader when that holds no more bytes, which compares the values that only it still reads
+    with its results and with what the later step loads too. So the calls of a product tend to share a step, which loads
+    its weights once. What the host makes from arguments and constants alone costs it nothing to put off.
+
+    Every value stays the same, because a placed call or a pure operation depends only on the SSA values it reads, and
+    each still runs after what it reads. A program with any other operation in its entry block keeps its order.
+    """
+    block = ir.entry_function(module).body.block
+    *ops, end = block.ops
+    placed = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
+    device = {op for op in ops if ir.op_name(op) == "func.call" and op.callee.string_value() in placed}
+    if not all(op in device or _pure(op) for op in ops):
+        return False
+
+    # Host steps are even, and device steps are odd.
+    step, reads, readers, free = {}, {}, defaultdict(list), set(block.args)
+    for op in block.ops:
+        reads[op] = {v for inner in op.walk() for v in inner.operands if v.owner is block or v.owner in step}
+        for value in reads[op]:
+            readers[value].append(op)
+        first = max((step[v.owner] for v in reads[op] if v.owner is not block), default=0)
+        step[op] = first + (first % 2 != (op in device))
+        if op not in device and reads[op] <= free:
+            free.update(op.results)
+    step[end] = max(step.values())
+    latest = {value: max(step[reader] for reader in users) for value, users in readers.items()}
+    loads = Counter((value, step[op]) for op in device for value in reads[op])
+    for op in reversed(ops):
+        last = min((step[reader] for v in op.results for reader in readers[v]), default=0)
+        last -= last % 2 != (op in device)
+        if last > step[op]:
+            held = [v for v in reads[op] if (op in device or v not in free) and latest[v] < last]
+            # The calls of the later step load their operands. A call that waits for them shares those loads.
+            shared = [v for v in reads[op] if op in device and step.get(v.owner, 0) < step[op] and loads[v, last]]
+            if _bytes(held) <= _bytes(op.results) + _bytes(shared):
+                for value in reads[op]:
+                    latest[value] = max(latest[value], last)
+                    if op in device:
+                        loads[value, step[op]] -= 1
+                        loads[value, last] += 1
+                step[op] = last
+
+    order = sorted(ops, key=step.__getitem__)
+    if order == ops:
+        return False
+    for op in order:
+        op.detach()
+        block.insert_op_before(op, end)
+    return True
+
+
+def _pure(op):
+    """Whether an operation only computes results from the tensors and scalars that it reads.
+
+    A linalg operation on buffers writes memory and has no result.
+    """
+    return bool(op.results) and all(ir.op_name(inner).startswith(PURE_DIALECTS) for inner in op.walk())
+
+
+def sink_allocations(module):
+    """Give each host consumer of a tensor.empty or a constant fill its own copy in its host span.
+
+    CSE can share one empty between operations that a placed dispatch separates.
+    Left in place it becomes a host region of its own, or one region hands the
+    uninitialized buffer to another as an extra port. A consumer that a placed
+    call separates from the allocation gets a copy just before it. Contiguous
+    host spans stay as they are.
+    """
+    block = ir.entry_function(module).body.block
+    ops = list(block.ops)
+    order = {op: n for n, op in enumerate(ops)}
+    constants = {op for op in ops if ir.op_name(op) == "arith.constant"}
+    placed = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
+
+    def top(op):
+        while op.parent_block() is not block:
+            op = op.parent_op()
+        return op
+
+    cuts = {op for op in ops if ir.op_name(op) == "func.call" and op.callee.string_value() in placed}
+
+    changed = False
+    for empty in ops:
+        if (ir.op_name(empty) not in ("tensor.empty", "tensor.splat") or not empty.results[0].uses
+                or any(value.owner not in constants for value in empty.operands)):
+            continue
+        current, position = empty, order[empty] + 1
+        hosts = {top(use.operation) for use in empty.results[0].uses} - cuts
+        for user in sorted(hosts, key=order.__getitem__):
+            if not cuts.isdisjoint(ops[position:order[user]]):
+                copy = empty.clone()
+                block.insert_op_before(copy, user)
+                current.results[0].replace_uses_with_if(
+                    copy.results[0], lambda use: top(use.operation) in hosts)
+                current, changed = copy, True
+            hosts.remove(user)
+            position = order[user] + 1
+        if not empty.results[0].uses:
+            block.erase_op(empty)
+    return changed
+
+
+def localize_scalars(module):
+    """Make a scalar constant again in each host region that reads it, since the host call ABI carries only tensors."""
+    block = ir.entry_function(module).body.block
+    region, constants, local = 0, {}, {}
+    for top in list(block.ops):
+        if ir.op_name(top) == "func.call":
+            region += 1
+        elif ir.op_name(top) == "arith.constant" and not isinstance(top.results[0].type, TensorType):
+            constants[top.results[0]] = region
+        for op in top.walk():
+            for index, value in enumerate(op.operands):
+                if constants.get(value, region) != region:
+                    if (value, region) not in local:
+                        local[value, region] = value.owner.clone()
+                        block.insert_op_before(local[value, region], top)
+                    op.operands[index] = local[value, region].results[0]
+    for value in {value for value, _ in local}:
+        if not value.uses:
+            block.erase_op(value.owner)
+    return bool(local)
+
+
+def host_sites(region):
+    """Name the captured operations that one host region computes.
+
+    An allocation computes nothing, and after CSE it or a shared constant may name another region's site.
+    """
+    return sorted({site.data for op in ir.parse(region).walk() if ir.op_name(op) != "tensor.empty"
+                   for names in [op.attributes.get("prov.original_sites", ())]
+                   if len(names) == 1 or ir.op_name(op) not in ("arith.constant", "tensor.splat")
+                   for site in names})
+
+
+def link(source, out, *, design, design_path, context, selection=None, timeout=600):
+    """Compile every image and host region of a placed program and check the linked graph."""
+    out = Path(out).resolve()
+    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_scalars)
+    program = PlacedProgram(text, design)
+    capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
+    planned = selection is None
+    if planned:
+        plan = plan_images(program, capacity)
+        text, program, selection = _ordered(text, program, plan, design)
+    if not selection:
+        raise ValueError("an Atlas deploy requires at least one placed image")
+    for indices in selection:
+        rows = [program.dispatches[i] for i in indices]
+        if not _placeable(program, rows, capacity) and not _looped(program, rows, capacity):
+            raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
+
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out) as work:
+        def compile_image(sliced):
+            folder = Path(work, sha256_text(sliced))
+            folder.mkdir()
+            (folder / "slice.mlir").write_text(sliced)
+            try:
+                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path)
+            except RuntimeError as refusal:
+                if not planned or not TOO_LARGE.search(str(refusal)):
+                    raise
+                return refusal
+            return folder
+
+        # Equal slices are one compiler input, also after a cut. Each image still gets its own folder, which the link checks.
+        compiled = {}
+        while True:
+            graph, slices, hosts = program.image_graph(selection)
+            fresh = [sliced for sliced in dict.fromkeys(slices.values()) if sliced not in compiled]
+            compiled.update(_parallel(compile_image, fresh))
+            refused = {symbol: compiled[sliced] for symbol, sliced in slices.items()
+                       if isinstance(compiled[sliced], RuntimeError)}
+            if not refused:
+                break
+            for indices, symbol in selection.items():
+                if symbol in refused and len(indices) == 1:
+                    raise refused[symbol]
+            for symbol, refusal in refused.items():
+                reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
+                print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
+            text, program, selection = _ordered(text, program, _recut(program, selection, refused, capacity), design)
+        for symbol, sliced in slices.items():
+            shutil.copytree(compiled[sliced], out / symbol)
+    images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
+    regions = {}
+    profile = HostProfile.load(ROOT)
+    for symbol, region in hosts.items():
+        path = out / symbol / "host.mlir"
+        (path.parent / "rv64").mkdir(parents=True)
+        path.write_text(region)
+        deployed, _, temporary = compile_static_host(path, path.parent / "rv64", profile, timeout)
+        verifier = native.compile_program(region, path.parent / "native", name=symbol)
+        regions[symbol] = {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
+                           "target_triple": profile.target_triple, "temporary_bytes": temporary, "sites": host_sites(region),
+                           "native_library": verifier["library"].relative_to(out).as_posix(),
+                           "native_sha256": sha256_file(verifier["library"]),
+                           "arguments": verifier["arguments"], "results": verifier["results"]}
+    (out / "placed.mlir").write_text(text)
+    link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
+    record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
+    # The digest and the dispatch indices name the program in the order of the images.
+    record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
+                  source="placed.mlir", host_regions=regions)
+    write_pretty_json(out / "image-graph.json", record)
+    return record
+
+
+def native_host_binder(out, record):
+    """Bind each host declaration to its natively compiled region for verification."""
+    def bind(symbol, signature):
+        region = record["host_regions"][symbol]
+        compiled = {"library": Path(out) / region["native_library"], "arguments": region["arguments"],
+                    "results": [(element, tuple(shape)) for element, shape in region["results"]]}
+        if sha256_file(compiled["library"]) != region["native_sha256"]:
+            raise ValueError(f"the native build of @{symbol} differs from the link record")
+        shapes = [tuple(t.get_shape()) for t in signature.inputs]
+
+        def run(arguments, _context=None):
+            arrays = [np.frombuffer(value, dtype=storage_dtype(element)).reshape(shape) for value, element, shape
+                      in zip(arguments, compiled["arguments"], shapes, strict=True)]
+            outputs, _ = native.execute(compiled, arrays, repeats=1)
+            return [output.tobytes() for output in outputs]
+
+        return run
+
+    return bind
