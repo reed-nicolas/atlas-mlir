@@ -16,4 +16,4 @@ def test_parser_has_no_optimized_pipeline_switches():
 
 def test_generic_options_do_not_contain_atlas_choices():
     atlas = {field.name for field in fields(CodegenOptions)} - {field.name for field in fields(GenericOptions)}
-    assert {"native_pipeline", "adjacent_patterns", "quantized_operand_reuse", "device_kv_quantizer"} <= atlas
+    assert {"native_pipeline", "adjacent_patterns", "looped_operand_reuse", "device_kv_quantizer"} <= atlas

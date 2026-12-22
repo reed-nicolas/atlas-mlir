@@ -19,7 +19,6 @@ RECIPE_DEFAULTS = {
     "exponent_page_cache": False,
     "staging_storage": "dram",
     "looped_operand_reuse": "ordered",
-    "quantized_operand_reuse": "ordered",
     "exact_binary_lane_groups": False,
     "exact_binary_vector_preflight": False,
     "exact_cast_vector_preflight": False,
@@ -41,9 +40,6 @@ RECIPE_VARIANTS = [
     ("staging_storage", "vmem"),
     ("staging_storage", "vmem-inputs"),
     ("looped_operand_reuse", "resident-a"),
-    *[("quantized_operand_reuse", policy) for policy in (
-        "row-cache", "prefix-cache", "wide-cache", "paired-cache", "panel-cache",
-    )],
     ("exact_binary_lane_groups", True),
     ("exact_binary_vector_preflight", True),
     ("exact_cast_vector_preflight", True),
@@ -119,7 +115,7 @@ def test_recipe_booleans_reject_non_boolean_values(name, value):
 
 
 @pytest.mark.parametrize("name", [
-    "native_pipeline", "staging_storage", "looped_operand_reuse", "quantized_operand_reuse",
+    "native_pipeline", "staging_storage", "looped_operand_reuse",
 ])
 @pytest.mark.parametrize("value", ["", "unknown", None, True, 1])
 def test_recipe_enums_reject_unknown_values(name, value):
