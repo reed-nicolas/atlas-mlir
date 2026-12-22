@@ -97,8 +97,20 @@ def panelize(program, origins):
             lanes.setdefault(id(owners[node.name]), []).append(node)
     for calls in lanes.values():
         joined |= _join(graph, owners, calls, start)
-    layouts = {}
+    layouts, numbered = {}, {}
+
+    def unique(node):
+        shape = node.meta["val"].shape
+        return torch.arange(shape.numel()).reshape(shape) + (len(numbered) + 1 << 32)
+
     for node in list(graph.nodes):
+        if (node.target == aten.slice.Tensor and len(node.args) == 4 and node.args[1] == 0
+                and 0 < node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[0]):
+            # One row repeated over all rows gives each row of panels the same tiles.
+            source, _, first, stop = node.args
+            value = _number(source, numbered, unique)
+            if torch.equal(value[first:stop], value[:stop - first]):
+                node.args = (source, 0, 0, stop - first)
         # Lowering shares equal layout calls, for example when two lanes split one operand.
         if node.target in (aten.reshape.default, aten.expand.default, aten.pad.default, aten.slice.Tensor):
             shared = layouts.setdefault((node.target, str(node.args), str(node.kwargs)), node)

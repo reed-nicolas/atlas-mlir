@@ -464,6 +464,44 @@ def test_a_relu_stays_on_the_panels_of_the_lane_before_it(tmp_path):
     assert [n.args[0].target for n in relus] == [contract.mul_bf16.default, contract.bias_bf16.default] * 2
 
 
+class _RowSum(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x, z):
+        return self.linear(x) + z
+
+
+def test_a_row_repeated_over_all_rows_is_split_once(tmp_path):
+    source = _export(tmp_path / "source", module=_RowSum, shapes=[(1, 64, 40), (50,)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
+    graph = torch.export.load(out / "deployed.pt2").graph
+    rows = [n.args[1] for n in graph.nodes if n.target is torch.ops.atlas_contract.bias_bf16.default]
+    rows = [row for row in rows if row.op == "call_function"]  # The linear's own bias is a parameter.
+    assert len(rows) == 4 and len(set(rows)) == 2
+
+
+class _SlicedSum(torch.nn.Module):
+    def __init__(self, rows):
+        super().__init__()
+        self.linear, self.rows = torch.nn.Linear(40, 50), rows
+
+    def forward(self, x, z):
+        return self.linear(x)[self.rows] + z
+
+
+@pytest.mark.parametrize("rows, kept", [(slice(1, None, 2), 35), (slice(1, None), 69), (slice(-40, None), 40)])
+def test_a_slice_of_the_model_is_not_a_row_of_panels(tmp_path, rows, kept):
+    source = _export(tmp_path / "source", module=partial(_SlicedSum, rows), shapes=[(70, 40), (50,)])
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    capture(ROOT, design, source.root, tmp_path / "placed", panels=True)  # EXACT or raises
+    graph = torch.export.load(tmp_path / "placed/deployed.pt2").graph
+    result, = next(node for node in graph.nodes if node.op == "output").args[0]
+    assert result.meta["val"].shape == (kept, 50)
+
+
 class _Joined(torch.nn.Module):
     def __init__(self, use):
         super().__init__()
