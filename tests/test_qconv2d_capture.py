@@ -577,6 +577,41 @@ def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
     assert differences(*turned, aten.mul.Scalar, ([-x], [-x * 0])) == ["host"]
 
 
+def test_constant_shared_by_host_regions_is_not_read():
+    from atlas_mlir.deploy_placed import region_differences
+
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    fills = [graph.call_function(aten.full.default, ([], -8), {"dtype": torch.int32}) for _ in range(2)]
+    adds = [graph.call_function(aten.add.Tensor, (value, fill))
+            for value, fill in zip((x, graph.call_function(aten.neg.default, (x,))), fills, strict=True)]
+    graph.output(adds)
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(torch.arange(4, dtype=torch.int32))
+
+    def raw(value):
+        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    def differ(regions, *hosts):
+        calls = [(symbol, *([raw(value) for value in values] for values in host))
+                 for symbol, host in zip(regions, hosts, strict=True)]
+        return region_differences(list(graph.nodes), engine.env, regions, calls, raw)
+
+    # Lowering merges the two equal constants, so that neither region names one, and writes the constant in both.
+    regions = {"first": {adds[0].name}, "second": {adds[1].name}}
+    value, minus, fill = (engine.env[n] for n in (x, adds[1].args[0], fills[0]))
+    assert differ(regions, ([value], [value - 8]), ([minus], [minus - 8])) == []
+    # A wrong constant shows in the result. A constant that is passed, or a missing or wrong read, is refused.
+    assert differ(regions, ([value], [value - 7]), ([minus], [minus - 8])) == ["first"]
+    assert differ(regions, ([value, fill], [value - 8]), ([], [minus - 8])) == ["first", "second"]
+    assert differ(regions, ([minus], [value - 8]), ([minus], [minus - 8])) == ["first"]
+    # A constant that one region names is returned there and read by the other region.
+    regions["first"] |= {fill.name for fill in fills}
+    assert differ(regions, ([value], [fill, value - 8]), ([minus, fill], [minus - 8])) == []
+    assert differ(regions, ([value], [fill, value - 8]), ([minus], [minus - 8])) == ["second"]
+
+
 def test_equal_calls_of_a_host_region_return_one_value():
     from atlas_mlir.deploy_placed import region_differences
 
