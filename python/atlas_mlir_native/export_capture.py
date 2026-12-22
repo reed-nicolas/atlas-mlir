@@ -847,16 +847,15 @@ def _multiply(operands, meta, name):
 class _Reference(torch.fx.Interpreter):
     def run_node(self, n):
         result = super().run_node(n)
+        # No value holds the rows below these, and Atlas defines both calls for every word there.
+        rows = slice(n.meta.get("real_rows"))
+        if n.target == torch.ops.atlas_contract.pack_fp8.default:
+            _require(torch.isfinite(self.env[n.args[0]][rows]).all(), "pack requires finite BF16 source operands")
         # Only a tile readout's restore is authored. Host multiplies stay as exported.
         if n.target is torch.ops.aten.mul.Tensor and n.args[0].target is torch.ops.merlin_contract.tile.default:
-            expected = mxu1_capture._restore(self.env[n.args[0]], int(math.log2(n.args[1])))
-            _require(_bytes(result) == expected.tobytes(), "restore differs from the checked BF16 readout")
+            expected = mxu1_capture._restore(self.env[n.args[0]][rows], int(math.log2(n.args[1])))
+            _require(_bytes(result[rows]) == expected.tobytes(), "restore differs from the checked BF16 readout")
         return result
-
-    def call_function(self, target, args, kwargs):
-        if target == torch.ops.atlas_contract.pack_fp8.default:
-            _require(torch.isfinite(args[0]).all(), "pack requires finite BF16 source operands")
-        return super().call_function(target, args, kwargs)
 
 
 def _host_operations(source, reports):
@@ -1567,7 +1566,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     from .window_panels import check_sites, panelize
     joined = {}
     if panels:
-        joined = panelize(deployed, origins)
+        joined = panelize(deployed, origins, case.outputs[0].shape if panelled else None)
         torch.export.save(deployed, saved)
     hw, graph = hardware(), original.module()
     export = replay(hw, graph, select_units(hw, graph, bundle.metadata["fx_policy"], units))

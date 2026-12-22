@@ -1,6 +1,7 @@
 """Distribute each static pack and ReLU over the checked panel edges around it, and keep lanes on the panels before them."""
 
 import copy
+import math
 import typing
 import warnings
 
@@ -14,12 +15,56 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
            torch.ops.aten.pad.default, torch.ops.aten.slice.Tensor, torch.ops.aten.cat.default,
            torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default)
 _TURN = torch.ops.atlas_contract.transpose_fp8.default
+_PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
+# Beside the lanes, the calls that work on each row of a tile alone, and that Atlas defines for every word. A live
+# exponent reads the whole tile, and a transpose turns rows into columns, so neither is here.
+_ROWS = (*_PACKS, *(f"atlas_contract.{name}.default" for name in (
+    "residual_add", "unary", "row_span", "softmax", "rms_norm", "layer_norm")))
+_PRODUCT = "merlin_contract.tile.default"
 
 
 def _moves(node):
     """Whether a call only moves elements. A cast to the type that its operand has changes no bit."""
     return node.target in _LAYOUT or (node.target == torch.ops.aten.to.dtype
                                       and node.meta["val"].dtype == node.args[0].meta["val"].dtype)
+
+
+def _alone(reader, tile, panel):
+    """Whether a device call works on each row of an operand alone, whatever words the panel in its place holds.
+
+    A call that is not named here does not.
+    """
+    if str(reader.target) == _PRODUCT:
+        # Row i reads row i of the left codes and of the partial. A PACK and a product write only words that it admits.
+        made = {0: _PACKS, 6: (_PRODUCT,)}
+        return all(str(panel.target) in made.get(i, ()) for i, arg in enumerate(reader.args) if arg is tile)
+    if reader.target == torch.ops.aten.mul.Tensor:  # the literal that restores a product
+        return str(tile.target) == _PRODUCT and not isinstance(reader.args[1], torch.fx.Node)
+    return reader.target in _LANES or str(reader.target) in _ROWS
+
+
+def _padded(node, panel, rows, number, kept):
+    """Return the device calls that the rows of panel below the first ones reach through node, or None.
+
+    A device call that works on each row alone keeps them in the same rows, and the host crops them on every other
+    path. None says that a value holds one. A panel that the program returns has the rows in kept.
+    """
+    reached, values, seen = [], [(node, node)], set()
+    for value, tile in values:
+        if (value, tile) in seen:
+            continue
+        seen.add((value, tile))
+        low, high = number(tile)[rows:].aminmax()
+        for user in value.users:
+            if _moves(user):
+                if ((low <= number(user)) & (number(user) <= high)).any():
+                    values.append((user, tile))
+            elif value is tile and _alone(user, tile, panel if tile is node else tile):
+                reached.append(user)
+                values.append((user, user))
+            elif user.op != "output" or value is not tile or kept.get(tile, 32) > rows:
+                return None
+    return reached
 
 
 def _replace(signature, old, new):
@@ -256,17 +301,18 @@ def _retile(graph, signature, owners, calls, plan, start):
             last = node if where is last else last
 
 
-def panelize(program, origins):
+def panelize(program, origins, shape=None):
     """Move each PACK and ReLU onto its panels, and let each sum, product, and ReLU run on the panels before it.
 
     Run after the reload walk has checked the slices, zeros, and bias. The
-    original and distributed graphs have the same user arguments and results.
+    original and distributed graphs have the same user arguments and results. A shape says that the program returns
+    the panels of one result of that shape.
     Return where each element of a value that no longer has a join is on its panels, for check_sites.
     """
     def host(cut):
         # Count the host calls that a copy of the graph keeps, and name the sites for which the host cuts tiles.
         graph, sites = copy.deepcopy(program.graph), {site: list(calls) for site, calls in origins.items()}
-        _, cutting = _panelize(graph, copy.deepcopy(program.graph_signature), sites, cut)
+        _, cutting = _panelize(graph, copy.deepcopy(program.graph_signature), sites, cut, shape)
         return sum(node.op == "call_function" and node.target not in _LANES for node in graph.nodes), cutting
 
     # The host cuts tiles for a lane site only when it gets no more calls for it in the whole program.
@@ -275,12 +321,12 @@ def panelize(program, origins):
     if more > less:
         warnings.warn(f"sites {cutting} keep their tiles, since on the panels before them the host would make "
                       f"{more} calls for {less}")
-    joined, _ = _panelize(program.graph, program.graph_signature, origins, more <= less)
+    joined, _ = _panelize(program.graph, program.graph_signature, origins, more <= less, shape)
     program.graph_module.recompile()
     return joined
 
 
-def _panelize(graph, signature, origins, cut):
+def _panelize(graph, signature, origins, cut, shape):
     """Rewrite one graph for panelize, and name the lane sites for which the host cuts tiles. cut allows them."""
     aten = torch.ops.aten
     pack = torch.ops.atlas_contract.pack_fp8.default
@@ -380,14 +426,23 @@ def _panelize(graph, signature, origins, cut):
         # A plan that cuts no tile gives the host no call, so it needs no comparison.
         if plan and (cut or not plan.cuts):
             _retile(graph, signature, owners, calls, plan, start)
-    # A tile that is one whole producing panel is that panel, whoever reads it. That only takes calls away.
+    # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows over
+    # padding, when no value holds what the panel has below them. That only takes calls away.
     panels, number = _numbers(values)
+    # The rows of each returned panel that the result keeps, the most where one is returned twice.
+    returned = graph.output_node().args[0] if shape else ()
+    kept = {node: math.prod(shape[:-1]) - i // -(-shape[-1] // 32) * 32 for i, node in reversed([*enumerate(returned)])}
     for node in list(graph.nodes):
         if _moves(node) and node.meta["val"].shape == (32, 32) and (first := int(number(node)[0, 0])) > 0:
-            panel = panels[(first - 1) // 1024]
-            if (torch.equal(number(node), number(panel)) and node.meta["val"].dtype == panel.meta["val"].dtype
+            panel, tile = panels[(first - 1) // 1024], number(node)
+            whole, rows = torch.equal(tile, number(panel)), int((tile[:, 0] > 0).sum())
+            if (torch.equal(tile, number(panel) * (torch.arange(32)[:, None] < rows))
+                    and node.meta["val"].dtype == panel.meta["val"].dtype
+                    and (reached := [] if whole else _padded(node, panel, rows, number, kept)) is not None
                     and not _stranded(_layout([node]), {node}, [panel], number)):
                 _replace(signature, node, panel)
+                for reader in reached:  # The reference checks the domain of the real rows.
+                    reader.meta["real_rows"] = min(rows, reader.meta.get("real_rows", rows))
     # A layout call that nothing reads any more is folded. check_sites puts the value of its site together
     # from the panels and the element numbers returned here.
     final = {id(owners[node.name]): node for node in graph.nodes if node.name in owners}
