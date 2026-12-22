@@ -391,9 +391,12 @@ def replay_tiles(tile_ir):
     packs = {op.operands[0]: op.attributes["scale_code"].value.data for op in block.ops
              if op_name(op) == "atlas_tile.pack_fp8"}
     # A bias row gets the exponents of the sum that it meets, which are those of the chain's scale and above.
-    scaled = {op.operands[1]: op.operands[0].owner.attributes["immediate_bits"].value.data >> 7 & 0xFF
-              if op_name(op.operands[0].owner) == "atlas_tile.scale" else 127
-              for op in block.ops if op_name(op) == "atlas_tile.bias"}
+    scaled = {}
+    for op in block.ops:
+        if op_name(op) == "atlas_tile.bias":
+            made, port = sorted(op.operands, key=block.args.__contains__)  # the chain is either operand of the sum
+            scale = made not in block.args and op_name(made.owner) == "atlas_tile.scale"
+            scaled[port] = made.owner.attributes["immediate_bits"].value.data >> 7 & 0xFF if scale else 127
     values = {}
     for port in block.args:
         shape = port.type.get_shape()

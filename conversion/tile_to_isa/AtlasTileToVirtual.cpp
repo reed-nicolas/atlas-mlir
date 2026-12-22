@@ -99,6 +99,9 @@ Value portOf(Value tile) {
   return pack ? pack.getInput() : tile;
 }
 
+// What a bias adds to its chain: a row or a tile from a port. The chain may be either operand of the sum.
+Value addendOf(BiasOp bias) { return isa<BlockArgument>(bias.getBias()) ? bias.getBias() : bias.getInput(); }
+
 // Recover a product rectangle: every chain multiplies one row of activation tiles with one column of weight
 // tiles, all chains have the same K and the same kind of epilogue, and each row meets each column once.
 // `ends` maps each returned value to its chain.
@@ -117,7 +120,8 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
       return false;
     } else {
       // A further product, or a tail operation, continues the chain whose end it alone reads.
-      Value previous = tile->getOperand(isa<MXU1MatmulOp>(tile) ? 2 : 0);
+      auto bias = dyn_cast<BiasOp>(tile);
+      Value previous = tile->getOperand(isa<MXU1MatmulOp>(tile) ? 2 : bias && addendOf(bias) == bias.getInput());
       auto end = ends.find(previous);
       if (end == ends.end() || !previous.hasOneUse())
         return false;
@@ -133,7 +137,7 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
       chain.weights.push_back(weight);
     } else {
       auto bias = dyn_cast<BiasOp>(tile);
-      if (bias && !isa<BlockArgument>(bias.getBias()))
+      if (bias && !isa<BlockArgument>(addendOf(bias)))
         return false;
       chain.tail.push_back(tile);
     }
@@ -469,8 +473,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // The epilogue is fixed when no chain's immediate or bias row changes along the stream.
     auto sameTail = [](const Chain *a, const Chain *b) {
       return llvm::equal(a->tail, b->tail, [](Operation *x, Operation *y) {
+        auto one = dyn_cast<BiasOp>(x), other = dyn_cast<BiasOp>(y);
         return x->getAttrDictionary() == y->getAttrDictionary() &&
-               (!isa<BiasOp>(x) || x->getOperand(1) == y->getOperand(1));
+               (!one || (addendOf(one) == addendOf(other) &&
+                         (addendOf(one) == one.getInput()) == (addendOf(other) == other.getInput())));
       });
     };
     bool fixed = true;
@@ -482,10 +488,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     for (const Chain &chain : chains)
       for (Operation *op : chain.tail)
         if (auto bias = dyn_cast<BiasOp>(op)) {
-          if (!isRow(bias.getBias().getType()))
-            tileSlot.try_emplace(bias.getBias(), tileSlot.size());
-          else if (rowSlot.try_emplace(bias.getBias(), rowSlot.size()).second)
-            address[cast<BlockArgument>(bias.getBias()).getArgNumber()] =
+          if (!isRow(addendOf(bias).getType()))
+            tileSlot.try_emplace(addendOf(bias), tileSlot.size());
+          else if (rowSlot.try_emplace(addendOf(bias), rowSlot.size()).second)
+            address[cast<BlockArgument>(addendOf(bias)).getArgNumber()] =
                 windowBase + (rowSlot.size() - 1) * kAtlasBF16TileBytes;
         }
     uint64_t heldBase = windowBase + rowSlot.size() * kAtlasBF16TileBytes;
@@ -574,13 +580,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                   .getNext();
     // A bias row comes from its indexed slot, and a bias tile from its port.
     auto loadBias = [&](BiasOp bias) -> Value {
-      if (isRow(bias.getBias().getType())) {
+      if (isRow(addendOf(bias).getType())) {
         auto load =
-            VirtualInputBF16RowOp::create(b, bias.getLoc(), token, bf16, state, rowSlot.lookup(bias.getBias()));
+            VirtualInputBF16RowOp::create(b, bias.getLoc(), token, bf16, state, rowSlot.lookup(addendOf(bias)));
         state = load.getNext();
         return load.getValue();
       }
-      Value at = offset(biasAt, tileSlot.lookup(bias.getBias()) * uint64_t(kAtlasBF16TileBytes));
+      Value at = offset(biasAt, tileSlot.lookup(addendOf(bias)) * uint64_t(kAtlasBF16TileBytes));
       auto load = VirtualDMALoadBF16Op::create(b, bias.getLoc(), token, bf16, state, at, constant(kAtlasBF16TileBytes));
       state = load.getNext();
       return load.getValue();
@@ -595,10 +601,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
             factor = VirtualVPUSplatOp::create(b, op->getLoc(), bf16, scale.getImmediateBitsAttr()).getDst();
           value = VirtualVPUBinaryOp::create(b, op->getLoc(), bf16, value, factor, "mul").getDst();
         } else if (auto bias = dyn_cast<BiasOp>(op)) {
-          Value &row = biasRows[bias.getBias()];
+          Value &row = biasRows[addendOf(bias)];
           if (!row)
             row = loadBias(bias);
-          value = VirtualVPUBinaryOp::create(b, op->getLoc(), bf16, value, row, "add").getDst();
+          // The sum keeps the order of its operands.
+          bool first = addendOf(bias) == bias.getInput();
+          value = VirtualVPUBinaryOp::create(b, op->getLoc(), bf16, first ? row : value, first ? value : row, "add")
+                      .getDst();
         } else {
           value = VirtualVPUUnaryOp::create(b, op->getLoc(), bf16, value, b.getStringAttr("relu")).getDst();
         }
@@ -610,8 +619,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       llvm::DenseMap<Attribute, Value> unused;
       for (unsigned h = 0; h < held; ++h)
         for (Operation *op : grid[h * streamed]->tail)
-          if (auto bias = dyn_cast<BiasOp>(op); bias && !fixedRows.count(bias.getBias()))
-            fixedRows[bias.getBias()] = loadBias(bias);
+          if (auto bias = dyn_cast<BiasOp>(op); bias && !fixedRows.count(addendOf(bias)))
+            fixedRows[addendOf(bias)] = loadBias(bias);
     }
     cf::BranchOp::create(b, loc, header, ValueRange{state, constant(0), constant(streamedBase), constant(outputBase)});
 

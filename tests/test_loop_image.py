@@ -22,8 +22,9 @@ SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
 def rectangle(rows, columns, steps, *, pack=None, bias=False, relu=False, order=None):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
-    A bias is a row for each column, or with "tile" a whole tile for each column. `order` gives the K steps of
-    every chain in another order over the same ports."""
+    A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is
+    the second operand of a sum with a tile of its own, and with "products" each second chain adds the chain before
+    it. `order` gives the K steps of every chain in another order over the same ports."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -32,7 +33,8 @@ def rectangle(rows, columns, steps, *, pack=None, bias=False, relu=False, order=
 
     activations = [[port(BF16 if pack else F8) for _ in range(steps)] for _ in range(rows)]
     weights = [[port(F8) for _ in range(steps)] for _ in range(columns)]
-    biases = [port(BF16 if bias == "tile" else ROW) for _ in range(columns)] if bias else []
+    biases = [port(BF16 if bias == "tile" else ROW) for _ in range(columns)] if bias in (True, "tile") else []
+    residuals = [port(BF16) for _ in range(rows * columns)] if bias == "residual" else []
     ports = len(types)
 
     def op(name, operands, kinds, result, attributes=""):
@@ -51,7 +53,11 @@ def rectangle(rows, columns, steps, *, pack=None, bias=False, relu=False, order=
                 value = op("mxu1_matmul", [activations[row][k], weights[column][k], *seed],
                            [F8, F8, *[BF16] * len(seed)], BF16)
             value = op("scale", [value], [BF16], BF16, f" {{immediate_bits = {SCALES[column % 3]} : i32}}")
-            if bias:
+            if bias == "residual":
+                value = op("bias", [residuals[len(results)], value], [BF16, BF16], BF16)
+            elif bias == "products" and len(results) % 2:
+                value = op("bias", [results.pop(), value], [BF16, BF16], BF16)
+            elif bias in (True, "tile"):
                 value = op("bias", [value, biases[column]], [BF16, BF16 if bias == "tile" else ROW], BF16)
             if relu:
                 value = op("relu", [value], [BF16], BF16)
@@ -84,6 +90,7 @@ def image(directory, virtual):
     ((1, 2, 70), {"pack": 121, "bias": True}, 1, False),  # the packs are in the image
     ((3, 2, 30), {"bias": "tile", "relu": True}, 2, True),  # each held column adds a whole tile, from its port
     ((2, 3, 30), {"bias": "tile"}, 2, False),  # the tile changes along the columns
+    ((2, 3, 30), {"bias": "residual"}, 2, False),  # each chain is the second operand of a sum with its own tile
 ])
 def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options, held, fixed):
     rows, columns, steps = shape
@@ -123,6 +130,14 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
 
 
+def test_a_sum_of_two_chains_is_no_loop(tmp_path):
+    # Both operands of the sum are products, so neither is a port. Beyond the port windows that is refused by name.
+    (tmp_path / "tile.mlir").write_text(rectangle(2, 1, 70, bias="products"))
+    run = subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
+                          "--lower-atlas-tile-to-virtual"], cwd=tmp_path, capture_output=True, text=True)
+    assert run.returncode == 1 and "must be one rectangle of MXU1 chains" in run.stderr
+
+
 def swap(text, pattern, first, second):
     """Exchange the first group of two matches of a pattern."""
     matches = list(re.finditer(pattern, text))
@@ -156,6 +171,7 @@ def test_a_wrong_loop_differs_from_its_tiles(tmp_path):
     ((1, 1, 65), {"bias": True, "relu": True}),
     ((2, 3, 30), {"bias": True}),
     ((2, 3, 30), {"bias": "tile"}),
+    ((2, 3, 30), {"bias": "residual"}),
     ((2, 3, 30), {}),
 ])
 def test_the_random_operands_tell_every_exchange_of_two_k_steps(shape, options):
