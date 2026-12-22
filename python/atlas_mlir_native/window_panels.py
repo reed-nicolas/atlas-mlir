@@ -1,30 +1,10 @@
-"""Distribute static pack and ReLU over a checked convolution's panel edges."""
-
-import operator
+"""Distribute each static pack and ReLU over the checked panel edges around it."""
 
 import torch
 
-from atlas_mlir.deploy import Refusal
-
-
-def window_layout_sites(source, forms):
-    """Check window lane coverage and return the layout calls left on the host."""
-    if not any(r["overload"] == "atlas.qconv2d.default" for r in source["reports"]):
-        return None
-    lanes = {"atlas_contract.pack_fp8.default", "aten.mul.Tensor", "atlas_contract.bias_bf16.default",
-             "atlas_contract.relu_bf16.default"}
-    layout = {"aten.pad.default", "aten.slice.Tensor", "aten.cat.default",
-              "aten.reshape.default", "aten.permute.default"}
-    calls = source["occurrences"]
-    required = sum(op["target"] in lanes for op in calls.values())
-    placed = forms.get("dispatch_elementwise", 0)
-    if placed != required:
-        raise Refusal(f"placed {placed} of {required} window lane operations")
-    return {name for name, op in calls.items() if op["target"] in layout}
-
 
 def panelize(program, origins):
-    """Move lane operations through zero padding, slicing, and row assembly.
+    """Move each PACK and ReLU through zero padding, slicing, and row assembly onto its panels.
 
     Run after the reload walk has checked the slices, zeros, and bias. The
     original and distributed graphs have the same user arguments and results.
@@ -67,14 +47,14 @@ def panelize(program, origins):
     for op in list(graph.nodes):
         if op.target == pack:
             # One static exponent means every slice uses the same scale. Zero packs to zero.
-            source = op.args[0]
-            if source.target not in (aten.reshape.default, relu) or all(user.target == tile for user in op.users):
+            if all(user.target == tile for user in op.users):
                 continue
+            source = op.args[0]
             layout, panels = set(), []
             pending = list(op.users)
             while pending:
                 node = pending.pop()
-                if node.target not in (aten.pad.default, aten.slice.Tensor):
+                if node.target not in (aten.pad.default, aten.slice.Tensor, aten.reshape.default):
                     raise ValueError("expected padding and slices before window tiles")
                 layout.add(node)
                 if all(user.target == tile for user in node.users):
@@ -86,84 +66,55 @@ def panelize(program, origins):
                     node.meta["val"] = node.meta["val"].to(torch.bfloat16)
                     op.prepend(node)
             distribute(op, panels, before=True)
+            while source.target == aten.reshape.default and all(user in layout for user in source.users):
+                layout, source = {source}, source.args[0]
             if source.target == relu and all(user in layout for user in source.users):
                 distribute(source, panels, before=True)
-        elif op.target == relu and (panels := results(op.args[0])):
-            calls = owners[op.name]
-            matrix = op.args[0]
+        elif op.target == relu and (panels := results(op.args[0])) not in ([], [op.args[0]]):
             distribute(op, panels)
-            # The rank adapter around a moved ReLU is now an identity.
-            if matrix.target == aten.reshape.default and matrix.name in calls and len(matrix.users) == 1:
-                restored, = matrix.users
-                source = matrix.args[0]
-                if (restored.target == aten.reshape.default and restored.name in calls
-                        and restored.meta["val"].shape == source.meta["val"].shape):
-                    restored.replace_all_uses_with(source)
-                    program.graph_signature.replace_all_uses(restored.name, source.name)
-                    for node in (restored, matrix):
-                        calls.remove(node.name)
-                        graph.erase_node(node)
+    for node in list(graph.nodes):
+        # Lowering cancels a reshape that the next one undoes, so no host region can return it.
+        inner = node.args[0] if node.target == aten.reshape.default else node
+        if (inner is not node and inner.target == node.target and min(len(owners[n.name]) for n in (inner, node)) > 1
+                and node.meta["val"].shape == inner.args[0].meta["val"].shape):
+            node.replace_all_uses_with(inner.args[0])
+            program.graph_signature.replace_all_uses(node.name, inner.args[0].name)
+            for dead in (node, inner):
+                if not dead.users:
+                    owners[dead.name].remove(dead.name)
+                    graph.erase_node(dead)
     graph.lint()
     program.graph_module.recompile()
+    calls = [n.name for n in graph.nodes if n.op == "call_function"]
+    if not all(origins.values()) or sorted(calls) != sorted(name for names in origins.values() for name in names):
+        raise ValueError("each source site must keep its own calls")
 
 
-def check_boundaries(engine, hosts, raw):
-    """Match the gather, uncropped tile results, and output layout to independent FX replay."""
-    convs = [n for n in engine.env if n.target == torch.ops.atlas.qconv2d.default]
-    if len(convs) != 1:
-        raise Refusal(f"window replay requires one qconv2d, found {len(convs)}")
-    if len(hosts) < 2:
-        raise Refusal("window replay requires a host gather and a host result region")
-    conv = convs[0]
-    codes = conv.args[0]
-    if codes.target is not operator.getitem or codes.args[0].target != torch.ops.atlas.quantize_act.default:
-        raise Refusal("window replay requires quantized window codes")
-    quantizer = codes.args[0]
-    if quantizer.args[0].target != torch.ops.aten.reshape.default:
-        raise Refusal("window replay requires a flattened gather before quantization")
+def check_sites(replay, captured, lineage):
+    """Return the source sites whose logical value differs between the captured program and the untouched export.
 
-    def panels(matrix):
-        matrix = matrix.reshape(-1, matrix.shape[-1])
-        padded = torch.nn.functional.pad(matrix, (0, -matrix.shape[1] % 32, 0, -matrix.shape[0] % 32))
-        return [raw(panel) for row in padded.split(32) for panel in row.split(32, 1)]
+    A PACK, or a value kept on panels, has no logical value of its own. Its reader shows an error in it.
+    """
+    def key(value):
+        return value.numel(), value.shape[-1:], value.dtype  # Leading dimensions are layout.
 
-    def readouts(layer):
-        output = engine.env[layer]
-        if layer is conv:
-            output = output.permute(0, 2, 3, 1)
-        rows = output.reshape(-1, output.shape[-1])
-        # Padded activation rows produce zero before the per-column bias.
-        if tail := -len(rows) % 32:
-            bias = layer.args[4]
-            fill = engine.env[bias] if bias is not None else rows.new_zeros(rows.shape[1])
-            rows = torch.cat((rows, fill.expand(tail, -1)))
-        if len(layer.users) == 1 and next(iter(layer.users)).target == torch.ops.aten.relu.default:
-            rows = rows.view(torch.int16).clamp_min(0).view(torch.bfloat16)
-        return panels(rows)
-
-    # Host inputs follow first use. A residual or affine operand may first
-    # appear after a device run, and a later PACK starts another run.
-    expected, inputs, operands = [], [], {}
-    for node in engine.env:
-        if node.target in (torch.ops.atlas.qconv2d.default, torch.ops.atlas.qlinear.default):
-            inputs = readouts(node)
-            operands.clear()
-        elif node.target == torch.ops.atlas.quantize_act.default:
-            activation = node.args[0]
-            if activation.target == torch.ops.aten.relu.default:
-                activation = activation.args[0]
-            expected.append((inputs + list(operands.values()), panels(engine.env[activation])))
-        elif (node.target == torch.ops.aten.relu.default
-              and node.args[0].target not in (torch.ops.atlas.qconv2d.default, torch.ops.atlas.qlinear.default)
-              and not (len(node.users) == 1 and next(iter(node.users)).target == torch.ops.atlas.quantize_act.default)):
-            expected.append((inputs + list(operands.values()), panels(engine.env[node.args[0]])))
-            inputs = panels(engine.env[node])
-            operands.clear()
-        elif node.op == "output":
-            values = [raw(t) for t in torch.utils._pytree.tree_leaves(engine.env[node])]
-            expected.append((inputs + list(operands.values()), values))
-        elif node.op == "call_function":
-            for source in node.all_input_nodes:
-                if source.op in ("placeholder", "get_attr"):
-                    operands[source] = raw(engine.env[source])
-    return [(list(args), list(values)) for args, values in hosts] == expected
+    owners = {name: site for site, calls in lineage.items() for name in calls}
+    held, clamped, moved = {}, {}, set()
+    for node, value in captured.env.items():
+        if isinstance(value, torch.Tensor) and node.name in owners:
+            site = owners[node.name]
+            values = held.setdefault(site, {})
+            if not str(node.target).startswith("aten."):
+                values.clear()  # Only layout after the last contract call holds the result.
+            values[key(value)] = value
+            moved.add((site, clamped.get(site)))  # A site that goes on after a clamp reads it is clamped.
+            if node.target == torch.ops.atlas_contract.relu_bf16.default:
+                clamped[owners.get(node.args[0].name)] = site
+    sites = {n: v for n, v in replay.env.items() if n.name in lineage and isinstance(v, torch.Tensor)}
+    find = {n: held.get(n.name, {}).get(key(v)) for n, v in sites.items()}
+    for node, value in sites.items():
+        for operand in node.all_input_nodes:
+            if (operand.name, node.name) in moved:
+                sites[operand] = value
+    return [n.name for n, v in sites.items() if find[n] is not None and not torch.equal(
+        find[n].contiguous().reshape(-1).view(torch.uint8), v.contiguous().reshape(-1).view(torch.uint8))]

@@ -60,7 +60,21 @@ def _join(buffers, tensors, ports):
     return (matrix[:rows, :width].tobytes(),)
 
 
-_LAYOUT = ('aten.cat.default', 'aten.pad.default', 'aten.reshape.default', 'aten.slice.Tensor')
+_LAYOUT = ('aten._to_copy.default', 'aten.cat.default', 'aten.expand.default', 'aten.pad.default',
+           'aten.permute.default', 'aten.reshape.default', 'aten.slice.Tensor')
+
+
+def unplanned_host_calls(source, host):
+    """Return the calls whose host placement differs from the capture receipt.
+
+    The host runs every call of a host operation. It may also run the panel
+    layout and the casts that capture added to an authored site.
+    """
+    planned = {name for op in source['host_operations'] for name in source['lineage'][op['site']]}
+    authored = {r['site'] for r in source['reports'] if r['status'] == 'replaced'}
+    layout = {name for name, call in source['occurrences'].items()
+              if call['site'] in authored and call['target'] in _LAYOUT}
+    return (host - layout) ^ planned
 
 
 def _read(path):
@@ -167,7 +181,6 @@ class PlacedStages:
 
     def build(self, out):
         from atlas_mlir_native.authored_application import publish_placed
-        from atlas_mlir_native.window_panels import window_layout_sites
         from merlin.oot.repository import hooks
         from merlin.runtime.abi import signature
         from merlin.verification.numerical import load_program
@@ -179,8 +192,6 @@ class PlacedStages:
                              elements=frozenset({'bf16', 'f8E4M3FN'}))
         if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
             raise Refusal('authored placement did not pass final verification')
-        source = _read(out / 'capture/source.json')
-        self.window_sites = window_layout_sites(source, report['programs']['forward']['forms'])
         interface = lowered / 'forward/interface.mlir'
         linked, regions = self._compile(interface, compiled)
         self.invoke = self._bind(linked, regions)
@@ -230,15 +241,7 @@ class PlacedStages:
         self._check_rows(source, out / 'capture/deployed.pt2')
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
         self.host_ops = source['host_operations']
-        expected_host = {name for op in self.host_ops for name in source['lineage'][op['site']]}
-        actual_host = self.host_sites
-        if self.window_sites is not None:
-            expected_host.update(self.window_sites)
-        else:
-            # The host may also run the panel layout of an authored site.
-            actual_host = actual_host - {name for name, call in source['occurrences'].items()
-                                         if call['target'] in _LAYOUT}
-        if actual_host != expected_host:
+        if unplanned_host_calls(source, self.host_sites):
             raise Refusal('outlined host operations differ from capture')
         accounted = sites + [op['site'] for op in self.host_ops]
         if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
@@ -349,17 +352,12 @@ class PlacedStages:
                 for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
                     arguments[port] = panel
             engine = replay(hw, graph, units)
-            engine.garbage_collect_values = self.window_sites is None
             expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
             if (expected == self.expected) != (label == 'positive'):
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
-            if self.window_sites is not None:
-                from atlas_mlir_native.window_panels import check_boundaries
-                if not check_boundaries(engine, [(args, results) for _, args, results in hosts], raw):
-                    raise Refusal('linked window boundaries differ from independent replay')
-            elif hosts:
+            if hosts:
                 # A region reads the values it first uses and returns those used outside it, as
                 # captured. The captured program must itself reproduce the independent replay.
                 program = torch.export.load(context['out'] / 'capture/deployed.pt2')
