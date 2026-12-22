@@ -1648,7 +1648,6 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "quantization": {"recipe": {"path": path.name, "schema": recipe["schema"], "sha256": sha256_file(path)}},
     })
     check_recipe(oot, design, (hooks.recipe_of(root) or {}).get("recipe"), units.values())
-    owners = {name: site for site, calls in origins.items() for name in calls}
     write_pretty_json(output / "source.json", {
         "fixture": fixture, "source_files": bundle.inventory | evidence, "deployed_sha256": sha256_file(saved),
         "golden_seal_sha256": sha256_file(output / "goldens/seal.json"), "mxu1_replay": compared,
