@@ -436,6 +436,41 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     assert [image["symbol"] for image in record["images"]] == ["first", "second"] and record["hosts"] == []
 
 
+@pytest.mark.parametrize("planted", (False, True))
+def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, monkeypatch, planted):
+    from atlas_mlir import image_graph
+    from merlin.compiler.placement import outlined
+    from xdsl.dialects.builtin import ArrayAttr, FloatAttr, StringAttr
+
+    design, cases = deployed
+    row = cases[0]
+    module = ir.parse(_chain(row))
+    rows = outlined.dispatches(module)
+    # The second layer computes the first one again under its own names and sites, with one constant planted.
+    for first, second in zip(rows[:5], rows[5:], strict=True):
+        body = first.function.body.clone()
+        for op in body.walk():
+            if sites := op.attributes.get("prov.original_sites"):
+                op.attributes["prov.original_sites"] = ArrayAttr(StringAttr(f"{site.data}_again") for site in sites)
+            if planted and first.mapping == "scale" and op.name == "arith.constant":
+                op.value = FloatAttr(2 * op.value.value.data, op.value.type)
+        second.function.detach_region(second.function.body)
+        second.function.add_region(body)
+    source = tmp_path / "chain.mlir"
+    source.write_text(ir.print_generic(module))
+
+    compiled, compile_oot = [], image_graph.compile_oot
+    monkeypatch.setattr(image_graph, "compile_oot", lambda *a, **k: compiled.append(a[1]) or compile_oot(*a, **k))
+    out = tmp_path / "linked"
+    record = image_graph.link(source, out, design=design, design_path=SPEC,
+                              selection={tuple(range(5)): "first", tuple(range(5, 10)): "second"},
+                              context=row["source"].with_name("context.json"))
+    first, second = ((out / symbol / "compiled/program.bin").read_bytes() for symbol in ("first", "second"))
+    assert len(compiled) == 1 + planted and (first != second) == planted
+    assert [image["symbol"] for image in record["images"]] == ["first", "second"]
+    assert [group["indices"] for group in record["groups"]] == [list(range(5)), list(range(5, 10))]
+
+
 def test_linear_over_one_image_is_cut_inside_k(tmp_path):
     from atlas_mlir.image_graph import CapacityError, image_capacity, link
     from atlas_mlir_native.export_capture import capture, panels

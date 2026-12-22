@@ -12,6 +12,7 @@ native loader builds the verification library.
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 
 import numpy as np
@@ -199,14 +200,21 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         if not _fits(program, [program.dispatches[i] for i in indices], capacity):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
 
-    def compile_image(symbol):
-        path = out / symbol / "slice.mlir"
-        path.parent.mkdir(parents=True)
-        path.write_text(slices[symbol])
-        compile_oot(ROOT, path, path.parent / "compiled", context=context, design=design_path)
-        return path, path.parent / "compiled/compile.json"
+    # Equal slices are one compiler input. Each image still gets its own folder, which the link checks.
+    shared, regions = {}, {}
+    for symbol, sliced in slices.items():
+        shared.setdefault(sliced, []).append(out / symbol)
 
-    images, regions = _parallel(compile_image, list(slices)), {}
+    def compile_image(sliced):
+        first, *others = shared[sliced]
+        first.mkdir(parents=True)
+        (first / "slice.mlir").write_text(sliced)
+        compile_oot(ROOT, first / "slice.mlir", first / "compiled", context=context, design=design_path)
+        for other in others:
+            shutil.copytree(first, other)
+
+    _parallel(compile_image, list(shared))
+    images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
     profile = HostProfile.load(ROOT)
     for symbol, region in hosts.items():
         path = out / symbol / "host.mlir"
