@@ -94,6 +94,10 @@ int main(void) {
   else number((uint64_t)result);
   emit(" CYCLES "); number(elapsed); emit("\n");
   if(result) return 1; fence();
+  emit(RECORD_TAG " TICKS LOAD "); number(host.timings.load_ticks);
+  emit(" START "); number(host.timings.start_ticks);
+  emit(" WAIT "); number(host.timings.wait_ticks);
+  emit(" CALLS "); number(host.timings.call_ticks); emit("\n");
 #ifdef ATLAS_F2_PMU
   for(unsigned i=0;i<TILE_PMU_COUNTER_COUNT;i++) {
     emit(RECORD_TAG " PMU "); emit(atlas_pmu_events[i]); emit(" "); number(tile_pmu_read_counter(TILE_PMU_BASE,i)); emit("\n");

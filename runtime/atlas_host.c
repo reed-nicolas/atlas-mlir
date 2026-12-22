@@ -71,7 +71,7 @@ atlas_host_result atlas_host_set_clock(atlas_host *host,
   return ATLAS_HOST_OK;
 }
 
-static uint64_t clock_now(atlas_host *host) {
+uint64_t atlas_host_now(const atlas_host *host) {
   return host && host->clock ? host->clock(host->clock_context) : 0;
 }
 
@@ -197,9 +197,9 @@ static atlas_host_result load_program(atlas_host *host, const uint32_t *words,
 
 atlas_host_result atlas_host_load(atlas_host *host, const uint32_t *words,
                                   size_t word_count) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = load_program(host, words, word_count);
-  if (host && host->clock) host->timings.load_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.load_ticks += atlas_host_now(host) - begin;
   return result;
 }
 
@@ -277,9 +277,9 @@ static atlas_host_result load_raw_program(atlas_host *host, const uint32_t *word
 
 atlas_host_result atlas_host_load_raw(atlas_host *host, const uint32_t *words,
                                       size_t word_count) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = load_raw_program(host, words, word_count);
-  if (host && host->clock) host->timings.load_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.load_ticks += atlas_host_now(host) - begin;
   return result;
 }
 
@@ -353,9 +353,9 @@ static atlas_host_result start_program(atlas_host *host,
 atlas_host_result atlas_host_start(atlas_host *host,
                                    const atlas_host_buffer *buffers,
                                    size_t buffer_count) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = start_program(host, buffers, buffer_count);
-  if (host && host->clock) host->timings.start_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.start_ticks += atlas_host_now(host) - begin;
   return result;
 }
 
@@ -427,8 +427,8 @@ static atlas_host_result wait_program(atlas_host *host, size_t max_polls) {
 }
 
 atlas_host_result atlas_host_wait(atlas_host *host, size_t max_polls) {
-  uint64_t begin = clock_now(host);
+  uint64_t begin = atlas_host_now(host);
   atlas_host_result result = wait_program(host, max_polls);
-  if (host && host->clock) host->timings.wait_ticks += clock_now(host) - begin;
+  if (host && host->clock) host->timings.wait_ticks += atlas_host_now(host) - begin;
   return result;
 }
