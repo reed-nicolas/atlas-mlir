@@ -50,6 +50,9 @@ constexpr int kAtlasRegisterBytes = kAtlasTileSide * kAtlasTileSide;
 constexpr int kAtlasRegisterWords = kAtlasRegisterBytes / 4;
 constexpr int kAtlasBF16RowBytes = 2 * kAtlasTileSide;
 constexpr int kAtlasBF16TileBytes = 2 * kAtlasRegisterBytes;
+// The ports of an image and the guard behind them lie in one aligned DRAM frame.
+constexpr int kAtlasFrameBytes = 1 << 20;
+constexpr int kAtlasFrameGuardBytes = 32;
 constexpr int kAtlasBF16TileWords = kAtlasBF16TileBytes / 4;
 
 } // namespace mlir::atlas

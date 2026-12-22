@@ -241,10 +241,14 @@ def _held(program, rows, chains, capacity):
 
 
 def _looped(program, rows, capacity):
-    """The chains of an image that is one rectangle which the native loop holds, or None."""
+    """The chains of an image that is one rectangle which the native loop holds, or None.
+
+    One held line shares no tile with another line, so the compiler takes straight code for it where that fits.
+    """
     chains = _chains(rows)
     if chains and chains[-1]["end"] == len(rows) and _rectangle(chains) and _held(program, rows, chains, capacity):
-        return chains
+        if min(len({c[side] for c in chains}) for side in ("row", "column")) > 1 or not _fits(program, rows, capacity):
+            return chains
     return None
 
 

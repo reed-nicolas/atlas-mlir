@@ -238,22 +238,29 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       retainedPartials.insert(entry.second);
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     // A product rectangle with more ports than the indexed windows hold is lowered as a loop where its layout
-    // allows one. So is a rectangle with a bias row in the slots that the PACK scratch takes, since a loop puts its
-    // bias rows first. Every other image is straight code.
+    // allows one. With one held line no tile is used again across lines, and straight code overlaps what the rounds
+    // of a loop run one after another, so such a loop is only for ports that straight code cannot place in one frame.
+    // A rectangle with a bias row past the indexed slots, or in those that the PACK scratch takes, is a loop too,
+    // since a loop puts its bias rows first. Every other image is straight code.
     VirtualAllocationPlan plan;
     uint64_t slotWords = kAtlasBF16TileBytes / (kAtlasRegisterBytes / kAtlasRegisterWords);
-    size_t packSlots = (plan.fixed().packWord - plan.fixed().inputWord) / slotWords;
-    bool beyond = source.getNumArguments() > plan.fixed().inputWindowWords / slotWords ||
+    size_t inputSlots = plan.fixed().inputWindowWords / slotWords, rowSlots = inputSlots;
+    if (llvm::any_of(tiles, [](Operation *op) { return isa<PackFP8Op>(op); }))
+      rowSlots = (plan.fixed().packWord - plan.fixed().inputWord) / slotWords;
+    bool beyond = source.getNumArguments() > inputSlots ||
                   source.getNumResults() > plan.fixed().outputWindowWords / slotWords;
-    auto above = source.getArguments().drop_front(std::min<size_t>(packSlots, source.getNumArguments()));
-    bool rowInScratch = llvm::any_of(tiles, [](Operation *op) { return isa<PackFP8Op>(op); }) &&
-                        llvm::any_of(above, [](Value v) { return isRow(v.getType()); });
-    if (beyond || rowInScratch) {
+    auto above = source.getArguments().drop_front(std::min<size_t>(rowSlots, source.getNumArguments()));
+    bool rowAbove = llvm::any_of(above, [](Value v) { return isRow(v.getType()); });
+    uint64_t last = windowBase + uint64_t(source.getNumArguments() + source.getNumResults()) * kAtlasBF16TileBytes +
+                    kAtlasFrameGuardBytes - 1;
+    bool placed = last / kAtlasFrameBytes == windowBase / kAtlasFrameBytes;
+    if (beyond || rowAbove) {
       SmallVector<Chain> chains;
       llvm::DenseMap<Value, unsigned> ends;
       unsigned rows = 0, columns = 0;
       LoopLayout at;
-      if (productRectangle(tiles, ret, chains, ends, rows, columns) && layoutLoop(source, chains, rows, columns, at)) {
+      if (productRectangle(tiles, ret, chains, ends, rows, columns) &&
+          (rowAbove || !placed || std::min(rows, columns) > 1) && layoutLoop(source, chains, rows, columns, at)) {
         if (failed(lowerLoop(module, source, chains, ends, at)))
           signalPassFailure();
         return;
