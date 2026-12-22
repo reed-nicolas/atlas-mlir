@@ -44,7 +44,17 @@ before use. Rebuild with the same command after changing toolchains.
 
 Set `Python3_EXECUTABLE` to the Python 3.12 compiler environment and
 `ATLAS_PENGUIN_ROOT` to the clean Penguin checkout when configuring CMake.
-CTest selects its `target/release/npu-model-rs` for the compiler suites.
+CTest selects its `target/release/npu-model-rs`. `ctest -C Suites` also runs `tests`,
+`tests/oot`, and `adapter/tests`, where a skipped test fails. These suites need `MERLIN_NATIVE_ROOT`, `MERLIN_OOT_DESIGN`, a RISC-V toolchain,
+Spike with RVV, and Merlin's CIRCT facts for Atlas. Extract the facts from the
+elaborated FIRRTL and its source tree.
+
+```sh
+export MERLIN_ATLAS_FACTS="$PWD/out/circt/atlas"
+merlin circt extract --design "$MERLIN/examples/designs/atlas" --fir "$ATLAS_FIR" \
+  --source-root "$ATLAS_SOURCE_ROOT" --out "$MERLIN_ATLAS_FACTS"
+ctest --test-dir build -C Suites --output-on-failure -R '^atlas-suite-'
+```
 
 ## Build the native tools
 

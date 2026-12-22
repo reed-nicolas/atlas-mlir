@@ -179,3 +179,23 @@ endforeach()
 add_test(NAME atlas-python-imports COMMAND "${Python3_EXECUTABLE}"
   "${PROJECT_SOURCE_DIR}/test/check_python_imports.py")
 set_tests_properties(atlas-python-imports PROPERTIES ENVIRONMENT_MODIFICATION "${atlas_python_paths}")
+
+# These suites also need Merlin's Atlas spec, a RISC-V toolchain, Spike, and CIRCT facts (docs/merlin-oot.md), so
+# only `ctest -C Suites` runs them, and there a skipped test fails.
+foreach(suite tests tests/oot adapter/tests)
+  file(GLOB modules CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/${suite}/test_*.py")
+  if(NOT modules)
+    message(FATAL_ERROR "No Python tests found in ${suite}")
+  endif()
+  foreach(module IN LISTS modules)
+    get_filename_component(name "${module}" NAME_WE)
+    add_test(NAME atlas-suite-${name}
+      COMMAND "${Python3_EXECUTABLE}" -m pytest -v -rs -p no:cacheprovider "${module}"
+      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" CONFIGURATIONS Suites)
+    set_tests_properties(atlas-suite-${name} PROPERTIES
+      ENVIRONMENT "ATLAS_OOT_BIN_DIR=$<TARGET_FILE_DIR:atlas-opt>"
+      ENVIRONMENT_MODIFICATION
+        "${atlas_python_paths};PYTHONPATH=path_list_prepend:${PROJECT_SOURCE_DIR}/adapter;ATEN_CPU_CAPABILITY=set:default"
+      FAIL_REGULAR_EXPRESSION "[0-9]+ skipped")
+  endforeach()
+endforeach()
