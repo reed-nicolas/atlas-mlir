@@ -19,13 +19,15 @@ F8, BF16, ROW = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>", "tensor<32xbf16>
 SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
 
 
-def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None, literal=False):
+def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None, literal=False,
+              turned=False):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
     A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is
     the second operand of a sum with a tile of its own, and with "products" each second chain adds the chain before
     it. `order` gives the K steps of every chain in another order over the same ports. With `literal` the scale is a
-    product with a literal tile, as a placed scale arrives."""
+    product with a literal tile, as a placed scale arrives. With `turned` every weight tile is transposed on the device
+    before its product."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -47,6 +49,8 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
     if pack:
         activations = [[op("pack_fp8", [tile], [BF16], F8, f" {{scale_code = {pack} : i32}}") if k < steps - plain
                         else tile for k, tile in enumerate(row)] for row in activations]
+    if turned:
+        weights = [[op("transpose", [tile], [F8], F8) for tile in column] for column in weights]
     for column in range(columns):
         for row in range(rows):
             value = None
@@ -141,6 +145,7 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
 @pytest.mark.parametrize("tile_ir", [
     lambda: rectangle(2, 1, 70, bias="products"),  # both operands of the sum are products, so neither is a port
     lambda: rectangle(1, 2, 70, pack=121, plain=1),  # a packed row with one plain tile has no single stride
+    lambda: rectangle(1, 2, 70, turned=True),  # a transposed tile is made on the device, so it is no port of a chain
 ])
 def test_an_image_that_the_loop_does_not_take_is_straight_code(tmp_path, tile_ir):
     _, abi = lower(tmp_path, tile_ir())
