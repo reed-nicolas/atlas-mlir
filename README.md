@@ -26,14 +26,16 @@ The [design page](docs/design.md) explains how a model reaches Atlas.
 
 ## Merlin OOT compiler
 
-The migration branch exposes a second entry through `merlin-oot.json`. The
-current Merlin environment verifies a placed tile program and calls this
+Merlin finds this compiler through `merlin-oot.json`. Merlin verifies a placed tile program and calls this
 repository's native compiler. The returned directory contains functional
 tile SSA, virtual resources, timed instructions, `program.bin` and its DRAM
 ABI. Build, replay and contract details are in the
 [Merlin OOT guide](docs/merlin-oot.md).
 
 ## Build
+
+To compile and run a model, use the `setup.sh` of [atlascc](https://github.com/ucb-bar/atlascc). It installs
+this compiler with its pinned toolchain. The steps below build this repository alone and run its tests.
 
 Use MLIR and LLVM from one installation (tested with LLVM/MLIR 23.1.2).
 The build also needs CMake, Ninja
