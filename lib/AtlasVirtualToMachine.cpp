@@ -250,6 +250,8 @@ public:
     (*emitted)->setAttr("atlas.output_dram_base", builder.getI64IntegerAttr(abi.outputBase));
     if (auto bytes = function->getAttr("atlas.output_dram_bytes"))
       (*emitted)->setAttr("atlas.output_dram_bytes", bytes);
+    if (auto loop = function->getAttr(kAtlasProductLoop))
+      (*emitted)->setAttr(kAtlasProductLoop, loop);
     (*emitted)->setAttr("atlas.scalar_arg_regs", builder.getDenseI32ArrayAttr(allocation.scalarArguments()));
     if (controlBase)
       (*emitted)->setAttr("atlas.control_dram_base", builder.getI64IntegerAttr(*controlBase));

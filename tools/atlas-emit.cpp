@@ -56,6 +56,7 @@ int main(int argc, char **argv) {
          (placement.packWord - placement.inputWord) * wordBytes},
         {"output_window_bytes", placement.outputWindowWords * wordBytes},
         {"spill_window_bytes", placement.spillWindowWords * wordBytes},
+        {"loop_spill_window_bytes", placement.loopSpillWindowWords * wordBytes},
         {"fp8_register_count", kFP8Registers}};
     llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(limits)));
     return 0;

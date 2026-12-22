@@ -117,21 +117,22 @@ LogicalResult mlir::atlas::verifyAtlasSlotOperation(Operation *op) {
     StringRef kind = slot.getKind();
     int64_t words = slot.getWordsAttr().getInt();
     auto fixed = VirtualAllocationPlan().fixed();
+    auto function = op->getParentOfType<func::FuncOp>();
+    uint32_t window = function ? atlasSpillFrameWords(function) : 0;
     if ((kind == "bf16" ? words != kAtlasBF16TileWords : kind == "fp8" ? words != kAtlasRegisterWords :
          kind == "i1" || kind == "i32" ? words != 1 :
          kind != "raw" || words <= 0 || words % kAtlasRegisterWords) ||
-        words > fixed.spillWindowWords ||
+        words > window ||
         (slot.getPurpose() != "spill" && slot.getPurpose() != "edge" &&
          slot.getPurpose() != "scratch"))
       return op->emitOpError("invalid VMEM slot kind, extent or purpose");
     int64_t word = slot.getSlotWordAttr().getInt();
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
     if (word != -1 && (word < fixed.spillWord || word % alignment ||
-        uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords))
+        uint64_t(word) + words > uint64_t(fixed.spillWord) + window))
       return op->emitOpError("VMEM slot is unaligned or outside the temporary pool");
     if (slot.getPinned() && word == -1)
       return op->emitOpError("pinned VMEM slot needs an address");
-    auto function = op->getParentOfType<func::FuncOp>();
     if (!function || op->getBlock() != &function.front())
       return op->emitOpError("VMEM slots must be declared in the entry block");
     return success();
@@ -172,8 +173,9 @@ LogicalResult mlir::atlas::verifyAtlasSpillOperation(Operation *op) {
     auto slot = op->getAttrOfType<IntegerAttr>("slot_word");
     auto fixed = VirtualAllocationPlan().fixed();
     unsigned words = atlasSpillWords(op);
-    if (!slot || slot.getInt() < fixed.spillWord ||
-        uint64_t(slot.getInt()) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords ||
+    auto function = op->getParentOfType<func::FuncOp>();
+    if (!slot || !function || slot.getInt() < fixed.spillWord ||
+        uint64_t(slot.getInt()) + words > uint64_t(fixed.spillWord) + atlasSpillFrameWords(function) ||
         slot.getInt() % kAtlasRegisterWords)
       return op->emitOpError("spill slot is unaligned or outside the reserved VMEM frame");
   } else {
@@ -649,8 +651,9 @@ struct SpillAtlasVirtualPass
     }
     auto function = *functions.begin();
     auto fixed = VirtualAllocationPlan().fixed();
-    unsigned limit = frameWords ? unsigned(frameWords) : fixed.spillWindowWords;
-    if (limit > fixed.spillWindowWords || limit % kAtlasRegisterWords) {
+    unsigned window = atlasSpillFrameWords(function);
+    unsigned limit = frameWords ? unsigned(frameWords) : window;
+    if (limit > window || limit % kAtlasRegisterWords) {
       function.emitError("spill budget must be aligned and fit the reserved VMEM frame");
       return signalPassFailure();
     }

@@ -70,6 +70,7 @@ FixedResourcePlacement selectedResources() {
   // boundary windows and PACK scratch use banks 0 and 1.
   resources.spillWord = resources.stagingWord + kAtlasDMAChannels * kStagingWindowWords;
   resources.spillWindowWords = 65536 - kAtlasDMAChannels * kStagingWindowWords;
+  resources.loopSpillWindowWords = kAtlasVmemBytes / 4 - resources.spillWord;
   resources.scaleReg = 3;
   resources.packSourceRegs = {10, 11};
   resources.packDestinationReg = 12;
@@ -177,6 +178,14 @@ std::optional<RegisterKind> mlir::atlas::registerKindOf(Value value) {
       !isAtlasMemoryControl(value))
     return RegisterKind::Scalar;
   return std::nullopt;
+}
+
+uint32_t mlir::atlas::atlasSpillFrameWords(Operation *program) {
+  FixedResourcePlacement fixed = selectedResources();
+  auto ports = program->getAttrOfType<IntegerAttr>("atlas.input_dram_base");
+  if (!program->hasAttr(kAtlasProductLoop) || !ports || atlasVmemBusSpan(ports.getInt(), 1))
+    return fixed.spillWindowWords;
+  return fixed.loopSpillWindowWords;
 }
 
 RegisterCapacities mlir::atlas::registerCapacities(func::FuncOp function) {

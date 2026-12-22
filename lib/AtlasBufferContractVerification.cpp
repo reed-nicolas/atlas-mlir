@@ -174,7 +174,7 @@ void deriveCountedInitializations(DictionaryAttr cfg, Derived &d) {
 // not against RTL.
 uint32_t packWord(uint32_t word) { return (word % 8) / 4 * 128 + word / 8 * 4 + word % 4; }
 
-FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
+FailureOr<Derived> derive(Operation *program, DictionaryAttr cfg, ArrayAttr records) {
   auto operations = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
   if (!operations || !records) return failure();
   Derived d;
@@ -195,13 +195,14 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
   std::map<int32_t, unsigned> spillWidths;
   std::set<int32_t> spillReads;
   auto fixed = VirtualAllocationPlan().fixed();
+  uint32_t spillFrameWords = atlasSpillFrameWords(program);
   std::set<int32_t> slotReads;
   std::map<uint32_t, std::pair<uint32_t, StringRef>> slots;
   auto values = cfg.getAs<ArrayAttr>("values");
   auto declareSlot = [&](uint32_t word, uint32_t words, StringRef kind) {
     unsigned alignment = words == 1 ? 1 : kAtlasRegisterWords;
     if (word < fixed.spillWord || word % alignment ||
-        uint64_t(word) + words > uint64_t(fixed.spillWord) + fixed.spillWindowWords)
+        uint64_t(word) + words > uint64_t(fixed.spillWord) + spillFrameWords)
       return false;
     for (auto [address, geometry] : slots) {
       if (address == word) return geometry == std::make_pair(words, kind);
@@ -316,7 +317,7 @@ FailureOr<Derived> derive(DictionaryAttr cfg, ArrayAttr records) {
           t.vmem != base + half * kAtlasRegisterBytes ||
           base % kAtlasRegisterBytes || base < fixed.spillWord * 4 ||
           uint64_t(base) + halves * kAtlasRegisterBytes >
-              uint64_t(fixed.spillWord + fixed.spillWindowWords) * 4 ||
+              uint64_t(fixed.spillWord + spillFrameWords) * 4 ||
           !spillWriters.emplace(id, std::make_pair(*source, half)).second) return failure();
       for (auto [word, geometry] : slots)
         if (uint64_t(t.vmem) < uint64_t(word + geometry.first) * 4 &&
@@ -533,7 +534,7 @@ bool merge(State &to, const State &from) {
 
 FailureOr<DictionaryAttr> mlir::atlas::buildAtlasBufferContract(
     func::FuncOp function, DictionaryAttr cfgContract, ArrayAttr tileContract) {
-  auto derived = derive(cfgContract, tileContract);
+  auto derived = derive(function, cfgContract, tileContract);
   if (failed(derived))
     return function.emitOpError("buffer contract cannot derive tile readers and PACK endpoints");
   // CFG operation ids number every source operation in block order.
@@ -564,7 +565,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
   auto contract = module->getAttrOfType<DictionaryAttr>(kAtlasBufferContract);
   auto bad = [&]() -> LogicalResult { return module.emitOpError("buffer contract has malformed or inconsistent source records"); };
   auto retained = contract ? contract.getAs<ArrayAttr>("packs") : ArrayAttr{};
-  auto derived = derive(module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract), module->getAttrOfType<ArrayAttr>(kAtlasTileContract));
+  auto derived = derive(module, module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract), module->getAttrOfType<ArrayAttr>(kAtlasTileContract));
   if (!contract || !retained || failed(derived) || retained.size() != derived->packs.size()) return bad();
   for (auto [record, pack] : llvm::zip(retained, derived->packs)) {
     auto d = dyn_cast<DictionaryAttr>(record);
