@@ -115,7 +115,7 @@ def test_only_a_bias_or_a_residual_add_is_marked_approved():
     assert goldens.named_adds(graph.graph) == {adds[0]: 'bias', adds[1]: 'residual_add'}
     engine = goldens.replay(hw, graph)
     engine.run(*args)
-    # The 2026-12-12 decision covers only these two. A sum with a separate input is no residual.
+    # Truncation is approved for these two alone. A sum with a separate input is no residual.
     sums = {name: row for name, row in engine.rows.items() if row['program'] == 'add'}
     assert {name for name, row in engine.rows.items() if row['approved_departure']} == set(adds[:2])
     assert len(sums) == 13 and all(
@@ -185,10 +185,10 @@ def test_a_timestep_is_a_live_integer_step_times_fixed_frequencies(last, edge, c
     actual, exported = engine.run(*args), model(*args)
     taken = {name: row for name, row in engine.rows.items() if row['departure'].startswith(goldens.STEP)}
     assert taken.keys() == {'mul', 'mul_1', 'sin', 'sin_1', 'cos'}
-    # Only a fixture whose steps and frequencies all lie in the domain of the decision is approved.
+    # Only a fixture whose steps and frequencies all lie in the measured range is approved.
     for name, row in taken.items():
         assert row['approved_departure'] is covered and (goldens.RULE in row['departure']) is not covered
-        assert ('decided 2026-12-20 for steps 0 to 99 and frequencies above 0 and at most 1, the range that was '
+        assert ('approved for steps 0 to 99 and frequencies above 0 and at most 1, the range that was '
                 'measured') in row['departure']
     # The rounding of the angle counts as well.
     for name, index in (('sin', 0), ('sin_1', 1), ('cos', 9)):
