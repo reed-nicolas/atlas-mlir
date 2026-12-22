@@ -158,16 +158,21 @@ def derive(texts) -> dict:
     t["kXluTiming"] = (xr, xout, xr + R - 1, xout + R, (first_in, xout + R - 1))
     # atlas-npu eee27e2 issue rules; each only adds delay to penguin's timing.
     expect(all(t[k][3][1] <= 34 for k in ("kVloadTiming", "kVstoreTiming")) and t["kXluTiming"][4][1] <= 65 and
-           t["kVpuColReduceTiming"][3] <= 130, "an RTL floor is looser than penguin")
+           t["kVpuColReduceTiming"][3] <= 130 and t["kVstoreTiming"][2] <= 34 and t["kXluTiming"][2] <= 33,
+           "an RTL floor is looser than penguin")
     # LSU.scala:193-194: a vector path is busy from issue through +34, so the next same-path command issues at +35.
     for k in ("kVloadTiming", "kVstoreTiming"):
         t[k] = (*t[k][:3], (0, 34), t[k][4])
+    # LSU.scala:194,322-323: a vstore reports its source register as read while its path is busy, and ScalarCore.scala:
+    # 150-171 asserts that no pop, transpose, or VPU op that writes the register issues before +35.
+    t["kVstoreTiming"] = (*t["kVstoreTiming"][:2], 34, *t["kVstoreTiming"][3:])
     # vector/VectorFSM.scala:200-205,410-414: a column reduction reads its source twice and writes rows +66 to +129;
     # its slot takes no two-input or same-box op before +129 (:223-235).
     t["kVpuColReduceTiming"] = ((0, R, 1), (66, 66 + R, 1), 4 * R - 1, 130)
     t["kVpuColReducePassInterval"] = 2 * R
     # xlu/XLU.scala:137-188: the XLU takes a command only when idle, busy from issue through +65.
-    t["kXluTiming"] = (*t["kXluTiming"][:4], (0, 65))
+    # XLU.scala:124,163-166: it reports its source register as read until the last row has arrived at +33.
+    t["kXluTiming"] = (*t["kXluTiming"][:2], 33, t["kXluTiming"][3], (0, 65))
     return t
 
 
