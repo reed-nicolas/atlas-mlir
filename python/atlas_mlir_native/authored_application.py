@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from merlin.runtime.abi import Param
+from merlin.runtime.abi import POINTER_LIST_ABI, Param
 from merlin.runtime.artifact import llvm_tool, link_input
 from merlin.runtime.host_phase import HostProfile
 from merlin.runtime.native import rename_phase
@@ -453,7 +453,8 @@ int merlin_deployment_run(void) {{
 """
 
 
-def _host_objects(directory, rv64, entry, params, phases, members, *, temporary_bytes=0, ops=()):
+def _host_objects(directory, rv64, entry, phases, members, *, temporary_bytes=0, ops=()):
+    """Publish both objects of a host region and return the ABI that its compile recorded."""
     objcopy = llvm_tool("llvm-objcopy")
     rv64 = rename_phase(rv64, directory, entry, objcopy)
 
@@ -463,13 +464,14 @@ def _host_objects(directory, rv64, entry, params, phases, members, *, temporary_
     record = json.loads((directory / "compile.json").read_text())
     compiler = shlex.split(os.environ.get("ATLAS_AUTHORED_HOST_CC", "cc"))
     triple = subprocess.check_output([*compiler, "-dumpmachine"], text=True).strip()
-    native = link_input(native_dir, record, parameter_count=len(params) + bool(temporary_bytes),
+    native = link_input(native_dir, record, parameter_count=2 + bool(temporary_bytes), abi=POINTER_LIST_ABI,
                         target_triple=triple, object_flags=_native_object_flags(triple, ops))
     native = rename_phase(native, native_dir, entry, objcopy)
     phase = dict(entry=entry, rv64=f"{entry}.rv64.o", native=f"{entry}.native.o")
     phases.append(phase)
     members[f"handoff/{phase['rv64']}"] = rv64.read_bytes()
     members[f"handoff/{phase['native']}"] = native.read_bytes()
+    return record["abi"]
 
 
 def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=False, target_memory=None):
@@ -481,7 +483,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     types = {slot: Param(slot, str(value.type.element_type), value.type.get_shape())
              for slot, value in adapter.slots.items() if hasattr(value.type, "get_shape")}
     phases, entries, sources, members, tiles = [], [], [], {}, {}
-    host_temporaries = {}
+    host_temporaries, host_abis = {}, {}
     calls = [dict(placement="accelerator" if step.target == "device" else "host") for step in mixed.graph.steps]
     for index, (region, step) in enumerate(zip(manifest["regions"], mixed.graph.steps, strict=True)):
         ops = [adapter.nodes[key] for key in region["operations"]]
@@ -523,7 +525,8 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
             directory = out.parent / f"host-{index}"
             rv64, params, temporary_bytes = compile_region(
                 directory, entry, reads, writes, ops, HostProfile.load(runtime.parent))
-            _host_objects(directory, rv64, entry, params, phases, members, temporary_bytes=temporary_bytes, ops=ops)
+            host_abis[entry] = _host_objects(directory, rv64, entry, phases, members,
+                                             temporary_bytes=temporary_bytes, ops=ops)
             entries.append((entry, params))
             if temporary_bytes:
                 host_temporaries[entry] = temporary_bytes
@@ -531,7 +534,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         raise ValueError("the authored deployment needs an Atlas device contraction")
     _, images, ports = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
-                           host_temporaries=host_temporaries)
+                           host_temporaries=host_temporaries, host_abis=host_abis)
     _publish(out, runtime, adapter.inputs, adapter.returns, adapter.constants, types, inputs, driver, images,
              [(args, [result]) for args, result in ports], clock=clock, onchip=onchip, target_memory=target_memory,
              calls=calls, phases=phases, members=members,
@@ -664,7 +667,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     staged = max((g["register_bytes"] * g["result_registers"] for g in (image.abi["geometry"] for image, _ in images.values())),
                  default=1)
     binaries, ports, sources = [], [], [_TRANSFER % staged]
-    temporaries = {}
+    temporaries, host_abis = {}, {}
     members["image-graph.json"] = linked.with_name("image-graph.json").read_bytes()
 
     def parameter(name, value):
@@ -700,7 +703,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             params = signature((root / "host.mlir").read_text())
             rv64 = linked.parent / regions[symbol]["rv64_object"]
             temporaries[entry] = regions[symbol]["temporary_bytes"]
-            _host_objects(root / "rv64", rv64, entry, params, phases, members, temporary_bytes=temporaries[entry])
+            host_abis[entry] = _host_objects(root / "rv64", rv64, entry, phases, members,
+                                             temporary_bytes=temporaries[entry])
             entries.append((entry, params))
             calls.append(dict(placement="host"))
         else:
@@ -716,7 +720,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     inputs = [*constants, *public]
     graph = link_calls(steps, inputs=inputs, returns=returns)
     driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
-                           host_temporaries=temporaries)
+                           host_temporaries=temporaries, host_abis=host_abis)
     _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
              binaries, ports, clock=clock, onchip=onchip, target_memory=None,
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),

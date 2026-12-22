@@ -5,9 +5,9 @@ from dataclasses import replace
 from m2m.ir.text import module_to_text, parse_module
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.processes import run
-from merlin.runtime.abi import signature
+from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
-from merlin.runtime.host_phase import compile_host, outline_host, place_host_temporaries
+from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
 from xdsl.dialects.arith import ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
 from xdsl.dialects.builtin import bf16, f32
 from xdsl.dialects.func import FuncOp
@@ -30,6 +30,7 @@ def static_host_ir(ir):
     globals_ = [line for line in lines if line.startswith('  "memref.global"()')]
     mod = parse_module("\n".join(line for line in lines if line not in globals_), dialects=(MemRef,))
     function, = (op for op in mod.body.block.ops if isinstance(op, FuncOp) and op.body.blocks)
+    list_pointers(function)
     temporary_bytes = place_host_temporaries(function)
     for op in list(mod.walk()):
         if isinstance(op, CopyOp):
@@ -56,5 +57,5 @@ def compile_static_host(source, directory, profile, timeout=120):
     params = signature(source.read_text())
     profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
     buffered, temporary_bytes = static_host_ir(source)
-    artifact = compile_host(buffered, directory, len(params) + bool(temporary_bytes), timeout, profile=profile)
+    artifact = compile_host(buffered, directory, 2 + bool(temporary_bytes), timeout, profile=profile, abi=POINTER_LIST_ABI)
     return artifact, params, temporary_bytes
