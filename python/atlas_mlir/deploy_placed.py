@@ -113,6 +113,22 @@ def passes_through(node, env):
             and torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (result, value))))
 
 
+def unnamed_constants(nodes, regions):
+    """Return the constants that no host region names.
+
+    Lowering merges equal constants, and writes a constant inside each region that uses it. The results of those
+    regions show its value.
+    """
+    named = set().union(*regions.values())
+    return {n for n in nodes if n.op == 'call_function' and not n.all_input_nodes and n.name not in named}
+
+
+def changed_calls(nodes, env, regions, folded):
+    """Return the calls that left no operation, and are neither an unnamed constant nor hand on their input."""
+    constants = unnamed_constants(nodes, regions)
+    return [n.name for n in nodes if n.name in folded and n not in constants and not passes_through(n, env)]
+
+
 def _lowered_values(nodes, env, regions):
     """Return the calls that left no operation, and a function that gives the call which a value comes from.
 
@@ -149,8 +165,7 @@ def region_differences(nodes, env, regions, hosts, raw):
     region names is not read, because lowering writes it inside each region that uses it. The results show its value.
     """
     folded, source = _lowered_values(nodes, env, regions)
-    named = set().union(*regions.values())
-    constants = {n for n in nodes if n.op == 'call_function' and not n.all_input_nodes and n.name not in named}
+    constants = unnamed_constants(nodes, regions)
 
     def readers(node):
         for user in node.users:
@@ -575,7 +590,7 @@ class PlacedStages:
                 if not lanes_match(launched, engine, raw, self.regions):
                     raise Refusal('placed lane launches differ from the captured operands or results')
                 nodes = list(engine.module.graph.nodes)
-                changed = [n.name for n in nodes if n.name in self.folded and not passes_through(n, engine.env)]
+                changed = changed_calls(nodes, engine.env, self.regions, self.folded)
                 if changed:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
                 differ = region_differences(nodes, engine.env, self.regions, hosts, raw)
