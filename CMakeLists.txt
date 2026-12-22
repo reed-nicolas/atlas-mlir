@@ -175,3 +175,7 @@ foreach(test_file IN LISTS atlas_python_tests)
     ENVIRONMENT_MODIFICATION
       "${atlas_python_paths}")
 endforeach()
+
+add_test(NAME atlas-python-imports COMMAND "${Python3_EXECUTABLE}"
+  "${PROJECT_SOURCE_DIR}/test/check_python_imports.py")
+set_tests_properties(atlas-python-imports PROPERTIES ENVIRONMENT_MODIFICATION "${atlas_python_paths}")
