@@ -575,24 +575,26 @@ def sink_allocations(module):
     return changed
 
 
-def localize_splats(module):
-    """Keep shared padding constants out of the tensor-only host call ABI."""
+def localize_scalars(module):
+    """Make a scalar constant again in each host region that reads it, since the host call ABI carries only tensors."""
     block = ir.entry_function(module).body.block
-    region, constants, changed = 0, {}, False
-    for op in list(block.ops):
-        if ir.op_name(op) == "func.call":
+    region, constants, local = 0, {}, {}
+    for top in list(block.ops):
+        if ir.op_name(top) == "func.call":
             region += 1
-        elif ir.op_name(op) == "arith.constant":
-            constants[op.results[0]] = region
-        elif ir.op_name(op) == "tensor.splat" and constants.get(op.operands[0], region) != region:
-            value = op.operands[0]
-            local = value.owner.clone()
-            block.insert_op_before(local, op)
-            op.operands[0] = local.results[0]
-            if not value.uses:
-                block.erase_op(value.owner)
-            changed = True
-    return changed
+        elif ir.op_name(top) == "arith.constant" and not isinstance(top.results[0].type, TensorType):
+            constants[top.results[0]] = region
+        for op in top.walk():
+            for index, value in enumerate(op.operands):
+                if constants.get(value, region) != region:
+                    if (value, region) not in local:
+                        local[value, region] = value.owner.clone()
+                        block.insert_op_before(local[value, region], top)
+                    op.operands[index] = local[value, region].results[0]
+    for value in {value for value, _ in local}:
+        if not value.uses:
+            block.erase_op(value.owner)
+    return bool(local)
 
 
 def host_sites(region):
@@ -609,7 +611,7 @@ def host_sites(region):
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
-    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_splats)
+    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_scalars)
     program = PlacedProgram(text, design)
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
