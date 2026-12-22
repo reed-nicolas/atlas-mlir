@@ -19,7 +19,7 @@ F8, BF16, ROW = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>", "tensor<32xbf16>
 SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
 
 
-def rectangle(rows, columns, steps, *, pack=None, bias=False, relu=False, order=None):
+def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
     A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is
@@ -31,7 +31,8 @@ def rectangle(rows, columns, steps, *, pack=None, bias=False, relu=False, order=
         types.append(kind)
         return f"%{len(types) - 1}"
 
-    activations = [[port(BF16 if pack else F8) for _ in range(steps)] for _ in range(rows)]
+    # With packs in the image, the last `plain` activations of each row still come as FP8 tiles.
+    activations = [[port(BF16 if pack and k < steps - plain else F8) for k in range(steps)] for _ in range(rows)]
     weights = [[port(F8) for _ in range(steps)] for _ in range(columns)]
     biases = [port(BF16 if bias == "tile" else ROW) for _ in range(columns)] if bias in (True, "tile") else []
     residuals = [port(BF16) for _ in range(rows * columns)] if bias == "residual" else []
@@ -43,8 +44,8 @@ def rectangle(rows, columns, steps, *, pack=None, bias=False, relu=False, order=
         return f"%{ports + len(body) - 1}"
 
     if pack:
-        activations = [[op("pack_fp8", [tile], [BF16], F8, f" {{scale_code = {pack} : i32}}") for tile in row]
-                       for row in activations]
+        activations = [[op("pack_fp8", [tile], [BF16], F8, f" {{scale_code = {pack} : i32}}") if k < steps - plain
+                        else tile for k, tile in enumerate(row)] for row in activations]
     for column in range(columns):
         for row in range(rows):
             value = None
@@ -130,12 +131,13 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
 
 
-def test_a_sum_of_two_chains_is_no_loop(tmp_path):
-    # Both operands of the sum are products, so neither is a port. Beyond the port windows that is refused by name.
-    (tmp_path / "tile.mlir").write_text(rectangle(2, 1, 70, bias="products"))
-    run = subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
-                          "--lower-atlas-tile-to-virtual"], cwd=tmp_path, capture_output=True, text=True)
-    assert run.returncode == 1 and "must be one rectangle of MXU1 chains" in run.stderr
+@pytest.mark.parametrize("tile_ir", [
+    lambda: rectangle(2, 1, 70, bias="products"),  # both operands of the sum are products, so neither is a port
+    lambda: rectangle(1, 2, 70, pack=121, plain=1),  # a packed row with one plain tile has no single stride
+])
+def test_an_image_that_the_loop_does_not_take_is_straight_code(tmp_path, tile_ir):
+    _, abi = lower(tmp_path, tile_ir())
+    assert "loop" not in abi and len(abi["inputs"]) > 128
 
 
 def swap(text, pattern, first, second):
