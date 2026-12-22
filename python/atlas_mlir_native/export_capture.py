@@ -1196,7 +1196,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
                  "inconsistent MXU1 fixture replay")
     from . import row_capture
 
-    rules = {**row_capture.decompositions(design), **vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
+    rules = {**row_capture.decompositions(design), **vector_capture.decompositions(design), "aten.mul.Tensor": _multiply}
     # Unchanged host spans are verified separately from authored and window operations.
     checked = {r["site"] for r in reports} | {n.name for n in original.graph.nodes if n.target in _WINDOWS}
     device = {site: calls for site, calls in origins.items() if site in checked}

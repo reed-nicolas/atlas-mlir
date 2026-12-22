@@ -80,9 +80,10 @@ def _mul_fake(x, y, literal=None):
     return torch.empty_like(x)
 
 
-def decompositions():
+def decompositions(design):
     from m2m.ir.decompositions import DecompResult
 
+    from merlin.compiler.interface.elementwise import emit_binary
     from merlin.compiler.interface.unary import emit
 
     def lower(operation, operands, metadata, _):
@@ -94,21 +95,13 @@ def decompositions():
         init, body = emit(source, operation, scale_code=scale)
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
 
-    def add(operands, metadata, name):
-        from merlin.compiler.interface.elementwise import emit_add
-
-        init, body = emit_add(*operands, *metadata["_fx_args"][2:], rounding="truncate")
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="bias")
-
-    def multiply(operands, metadata, name):
-        from merlin.compiler.interface.elementwise import emit_binary
-
-        init, body = emit_binary("multiply", *operands, *metadata["_fx_args"][2:])
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="mul")
+    def binary(semantics, hint, operands, metadata, _):
+        init, body = emit_binary(design.numerics["elementwise"][semantics], *operands, *metadata["_fx_args"][2:])
+        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint=hint)
 
     return {
-        "atlas_contract.mul_bf16.default": multiply,
-        "atlas_contract.bias_bf16.default": add,
+        "atlas_contract.mul_bf16.default": partial(binary, "scale", "mul"),
+        "atlas_contract.bias_bf16.default": partial(binary, "bias", "bias"),
         "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
     }

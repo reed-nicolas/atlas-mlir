@@ -17,7 +17,7 @@ from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
-from merlin.compiler.interface.elementwise import Binary, Scalar
+from merlin.compiler.interface.elementwise import Binary
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
 from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
@@ -105,8 +105,8 @@ def checked_input(source: Path, context: dict):
         expected[instruction] += 1
         operation = vector.elementwise()
         site = vector.function.sym_name.data
-        if isinstance(operation, (Binary, Scalar)):
-            index = operation.immediate_index if isinstance(operation, Binary) else 1
+        if isinstance(operation, Binary):
+            index = operation.immediate_index
             binary_sites[site] = instruction, index, operation.immediate_bits
             if index is not None:
                 # Equal scale factors and binary literals share the first load of their bits.
@@ -211,9 +211,8 @@ def lower_placed_tiles(text, mappings):
                     inputs.insert(lane.immediate_index, splat.results[0])
                 elif len(inputs) == 1:
                     inputs *= 2
-            elif tile in ("pack_fp8", "scale"):
-                field = "scale_code" if tile == "pack_fp8" else "immediate_bits"
-                attrs[field] = IntegerAttr(getattr(lane, field), i32)
+            elif tile == "pack_fp8":
+                attrs["scale_code"] = IntegerAttr(lane.scale_code, i32)
             elif lane.operation in ("row_max_total_broadcast", "row_sum_f32_tree_broadcast"):
                 attrs["kind"] = StringAttr("row_max" if lane.operation == "row_max_total_broadcast" else "row_sum")
                 tile = "reduce"
