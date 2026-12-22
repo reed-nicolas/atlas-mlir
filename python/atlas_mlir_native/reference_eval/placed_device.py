@@ -27,8 +27,7 @@ _BINARY = {f"aten.{op}.{overload}": op for op in ("add", "sub", "mul", "div")
 _UNARY = {f"aten.{op}.default": op for op in
           ("square", "rsqrt", "sqrt", "reciprocal", "exp", "neg", "abs", "relu", "silu")}
 _SOFTMAX = {"aten.softmax.int", "aten._softmax.default"}
-# Row-softmax policies, score domains, and the mask encoding implemented here, named as
-# the compiler declares them per selected region (atlas-mlir row_softmax.py and softmax_c_source.py).
+# Row-softmax policies, score domains, and the mask encoding implemented here.
 _SOFTMAX_POLICIES = {"source_softmax": "bf16-tiled-row-softmax-ltr-fp32-rne-chop-rcp-lut-v1",
                      "source_masked_softmax": "bf16-tiled-masked-row-softmax-zero-neginf-v1"}
 ABSOLUTE32_DOMAIN = "bf16-signed-zero-or-normal-exp8-to132-abs-at-most32-v1"

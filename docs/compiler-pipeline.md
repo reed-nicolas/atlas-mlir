@@ -13,8 +13,7 @@ Hardware facts refer to the pinned RTL (`ucb-bar/atlas-npu`
 
 `atlas-opt --atlas-compile` runs steps 1 to 5 as one registered pipeline, with
 every verifier; each step is also registered on its own
-(`--atlas-compile-verify`, `-schedule`, `-spill`, `-lower`, `-time`). The native binding's optimized pipeline and the captured Linalg
-build both use it, and `--atlas-compile --dump-pass-pipeline` prints its exact
+(`--atlas-compile-verify`, `-schedule`, `-spill`, `-lower`, `-time`). The captured Linalg build uses it, and `--atlas-compile --dump-pass-pipeline` prints its exact
 passes. It takes one function with explicit `atlas.input_dram_base` and
 `atlas.output_dram_base`.
 

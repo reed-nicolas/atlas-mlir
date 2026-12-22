@@ -4,7 +4,9 @@ Reviewed `handwritten-implementation` at `22de8eb` (after PRs #29 and #30), on
 branch `review/code-quality`. Scope: `lib/` and `include/` (15k lines of C++),
 `tools/` and `python/` (12k lines of Python), `runtime/`, and the test and
 build setup. Each finding below was checked against the code; line numbers
-refer to `22de8eb`.
+refer to `22de8eb`. The native binding and its pipeline switches described
+below have since been retired. See [the compiler pipeline](compiler-pipeline.md)
+for the current pass order.
 
 Severity:
 
@@ -41,8 +43,6 @@ The order of passes from virtual IR to machine code is spelled out by hand in fo
 
 | Where | Boundary→DMA | MXU spill | Schedule | Spill | Notes |
 |---|---|---|---|---|---|
-| `python/atlas_mlir_native/binding.py:151-165` "mandatory" | no | no | no | yes | **the default** |
-| `python/atlas_mlir_native/binding.py:156-163` "optimized" | yes | yes | yes | yes | only with `--native-pipeline optimized` |
 | `tools/compile_atlas_linalg_tile.py:811-816` | yes | no | yes | yes | |
 | `tools/lower_atlas_program.py:40-63` | **no** | opt-in | yes | opt-in (`--spill`) | stage-preserving driver |
 | `tools/export_llvm_handoff.py:73` | no | no | no | no | |
@@ -212,15 +212,9 @@ could share one utility or use `mlir::Liveness` with a value filter (from
 
 ### 1.8 Python duplication (Medium)
 
-- `_sha` is defined **10 times** across `tools/`, for example `atlas_check_mailbox_dump.py:24`
-  and `atlas_graph_model_bridge.py:13`.
-- The BF16 round-to-nearest-even helper `_bf16_rne` is in both
-  `python/atlas_mlir_native/exp_lane.py:29` and `graph_precision.py:103`.
-  `_pow2` is in `exp_lane.py:25` and `reference.py:382`, and five more test
-  modules. Numerics code should exist once.
-- The nine `tools/atlas_*_host_data.py` and `*_bridge.py` scripts share about
-  25–30% boilerplate pairwise (manifest reading, hashing, JSON I/O).
-  **Fix:** a `tools/atlas_host_common.py`.
+- `_sha` is defined **several times** across `tools/`, for example in `atlas_check_mailbox_dump.py`.
+- `_pow2` is in `python/atlas_mlir_native/exp_lane.py:25` and `reference.py:382`,
+  and five more test modules. Numerics code should exist once.
 
 ---
 

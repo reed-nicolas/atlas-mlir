@@ -29,7 +29,7 @@ No schedule on this page changes arithmetic. Each one changes only where operand
 
 ## Pipelines
 
-`--native-pipeline mandatory` is the default and the only pipeline deploy uses. `--native-pipeline optimized` reschedules the program; only the compiler verifiers and encoding checks examine the rescheduled program, while the native semantic checks run on the mandatory lowering of the same virtual program. See [native binding](native-merlin-binding.md) for the full option list.
+`--native-pipeline mandatory` is the default and the only pipeline deploy uses. `--native-pipeline optimized` reschedules the program; only the compiler verifiers and encoding checks examine the rescheduled program, while the native semantic checks run on the mandatory lowering of the same virtual program. See [Merlin OOT guide](merlin-oot.md) for the full option list.
 
 ## Optional schedules
 
