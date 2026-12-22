@@ -24,6 +24,8 @@ def test_relu_clamps_only_bf16_sign_bits():
     assert torch.equal(actual[:32768], words[:32768])
     assert not actual[32768:].any()
     assert not torch.equal(torch.relu(x).view(torch.int16), actual)
+    exported = goldens.replay(goldens.hardware(), graph, depart=False).run(x).view(torch.int16)
+    assert torch.equal(torch.relu(x).view(torch.int16), exported)
 
 
 def test_row_replay_preserves_the_hardware_overflow_and_rejects_changed_axes():
@@ -159,39 +161,62 @@ def test_bf16_sums_and_constants_use_penguin_arithmetic():
         assert torch.equal(a, b)
 
 
-@pytest.mark.parametrize('steps,reach', [
-    ([0, 1, 50, 97, 99], 'steps 0 to 99 and 128 frequencies, a sine or cosine differs from FX by up to 0.371'),
-    ([0, 1, 50, 97, 100], 'steps 0 to 399 and 128 frequencies, a sine or cosine differs from FX by up to 1.854'),
-    ([0, 1, 50, 400, 999], 'steps 0 to 999 and 128 frequencies, a sine or cosine differs from FX by up to 1.997'),
-    ([0, 1, 50, 97, 1000], 'not measured outside steps 0 to 999'),
-    ([0, 1, 50, 97, -1], 'not measured outside steps 0 to 999')])
-def test_a_timestep_is_a_live_integer_step_times_fixed_frequencies(steps, reach):
+@pytest.mark.parametrize('last,edge,covered', [
+    (99, 1., True), (100, 1., False), (-1, 1., False), (99, 1.5, False), (99, 0., False), (99, -.5, False)])
+def test_a_timestep_is_a_live_integer_step_times_fixed_frequencies(last, edge, covered):
     class Forms(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.register_buffer('fixed', torch.rand(1, 40))
+            self.register_buffer('fixed', torch.tensor([[edge, *torch.linspace(.1, 1, 39)]]))
 
         def forward(self, steps, live):
-            column, fixed = steps[:, None], self.fixed.exp()
+            column, fixed = steps[:, None], self.fixed.clone()
             angles = [column * fixed, fixed * column, column * live, column.float() * fixed, column * fixed,
                       torch.arange(5)[:, None] * fixed, column * fixed[:, :1], column * 2,
                       steps * fixed[0, :5]]
             return *(a.sin() for a in angles), angles[1].cos(), angles[4] + 1
 
-    args = torch.tensor(steps), torch.rand(1, 40)
-    graph = torch.export.export(Forms(), args).module()
+    model, args = Forms(), (torch.tensor([0, 1, 50, 97, last]), torch.rand(1, 40))
+    graph = torch.export.export(model, args).module()
     products = [n for n in graph.graph.nodes if n.target == torch.ops.aten.mul.Tensor]
     assert len(products) == 9
     assert [goldens.timestep(n) for n in products] == [True, True] + [False] * 7
     engine = goldens.replay(goldens.hardware(), graph)
-    engine.run(*args)
+    actual, exported = engine.run(*args), model(*args)
     taken = {name: row for name, row in engine.rows.items() if row['departure'].startswith(goldens.STEP)}
     assert taken.keys() == {'mul', 'mul_1', 'sin', 'sin_1', 'cos'}
-    # The decision covers steps 0 to 99, so only a fixture within them is approved.
-    assert {row['approved_departure'] for row in taken.values()} == {steps[-1] == 99}
-    assert all(reach in row['departure'] for row in taken.values())
+    # Only a fixture whose steps and frequencies all lie in the domain of the decision is approved.
+    for name, row in taken.items():
+        assert row['approved_departure'] is covered and (goldens.RULE in row['departure']) is not covered
+        assert ('decided 2026-12-20 for steps 0 to 99 and frequencies above 0 and at most 1, the range that was '
+                'measured') in row['departure']
+    # The rounding of the angle counts as well.
+    for name, index in (('sin', 0), ('sin_1', 1), ('cos', 9)):
+        assert taken[name]['largest_difference'] == float((actual[index] - exported[index]).abs().max()) > 0
+    replayed = goldens.replay(goldens.hardware(), graph, depart=False).run(*args)
+    assert all(torch.equal(a, b) for a, b in zip(replayed, exported, strict=True))
     assert not any(row['approved_departure'] for name, row in engine.rows.items() if name not in taken)
     assert not engine.rows.keys() & {f'sin_{n}' for n in range(2, 9)}
+
+
+@pytest.mark.parametrize('fixed', [(.5, math.inf), (.5, math.nan), (math.inf, math.nan)])
+def test_a_timestep_measures_its_finite_pairs(fixed):
+    class Embedding(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('fixed', torch.tensor([fixed]))
+
+        def forward(self, steps):
+            angles = steps[:, None] * self.fixed
+            return angles.sin(), angles.cos()
+
+    steps = torch.tensor([99])
+    engine = goldens.replay(goldens.hardware(), torch.export.export(Embedding(), (steps,)).module())
+    for name, value, exported in zip(('sin', 'cos'), engine.run(steps), Embedding()(steps), strict=True):
+        row = engine.rows[name]
+        gap = (value - exported)[0, 0].abs().item()
+        assert row['largest_difference'] == (gap if math.isfinite(fixed[0]) else None)
+        assert not row['approved_departure'] and json.dumps(row, allow_nan=False)
 
 
 def test_sine_and_cosine_goldens_are_the_words_of_penguin():
@@ -340,13 +365,61 @@ def export(fx, model, inputs, sites, allowed=None):
     for index, x in enumerate(inputs):
         src, dst = f'case_{index}.input_0', f'case_{index}.output_0'
         cases.append({'inputs': [src], 'outputs': [dst]})
-        tensors[src], tensors[dst] = x, model(x)
+        tensors[src], tensors[dst] = x.clone(), model(x)
     accumulate = {'mxu': 'ipt'} | ({} if allowed is None else {'allowed_mxu': allowed})
     (fx / 'parity.json').write_text(json.dumps({'cases': cases}))
     (fx / 'policy.json').write_text(json.dumps({'accumulate': accumulate, 'sites': sites}))
     save_file(tensors, fx / 'fixtures.safetensors')
     seal_files(fx)
     return tensors
+
+
+def test_a_written_input_starts_every_replay_unchanged(tmp_path, monkeypatch):
+    class Written(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('codes', torch.zeros(1, 32, dtype=torch.uint8))
+            self.register_buffer('exponent', torch.zeros(32, 1, dtype=torch.int32))
+
+        def forward(self, x):
+            zero = torch.ops.atlas.qlinear.default(self.codes, self.exponent[0], self.codes.expand(32, 32),
+                                                   self.exponent, None, 'bfloat16', 'atlas_e4m3')
+            return torch.nn.functional.silu(x.add_(zero), inplace=True)
+
+    goldens.hardware()  # registers the operators
+    x = torch.linspace(-4, 4, 32)[None].bfloat16()
+    golden = goldens._row(torch.ops.aten.silu.default, (x.clone(),), {})
+    tensors = export(tmp_path / 'fx', torch.nn.Sequential(Written()), (x.clone(),), {'0': {}})
+    case, = goldens.produce(tmp_path / 'fx', tmp_path / 'out')['cases']
+    assert torch.equal(load_file(tmp_path / 'out/goldens.safetensors')['case_0.output_0'], golden)
+    assert case['inputs'] == {'case_0.input_0': goldens.tensor_digest(x)}
+    exported = {'case_0.output_0': goldens.tensor_digest(tensors['case_0.output_0'])}
+    assert case['outputs_with_exported_rounding'] == exported != case['outputs']
+    # The seal is strict JSON.
+    monkeypatch.setattr(goldens, 'difference', lambda *_: {'relative_rms_error': math.nan})
+    with pytest.raises(ValueError, match='not JSON compliant'):
+        goldens.produce(tmp_path / 'fx', tmp_path / 'nan')
+
+
+def test_an_export_without_a_departure_has_no_third_replay(tmp_path):
+    class Counted(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('codes', torch.zeros(1, 32, dtype=torch.uint8))
+            self.register_buffer('exponent', torch.zeros(1, 1, dtype=torch.int32))
+            self.register_buffer('counter', torch.zeros(1, dtype=torch.int64))
+
+        def forward(self, x):
+            self.counter.add_(x)
+            zero = torch.ops.atlas.qlinear.default(self.codes, self.exponent[0], self.codes, self.exponent, None,
+                                                   'bfloat16', 'atlas_e4m3')
+            return zero.masked_fill(self.counter == 5, 1)
+
+    goldens.hardware()  # registers the operators
+    export(tmp_path / 'fx', torch.nn.Sequential(Counted()), (torch.tensor([1]), torch.tensor([2])), {'0': {}})
+    # Two replays leave the counter at 2, and the second case reads 4. A third replay would make it 5.
+    for case in goldens.produce(tmp_path / 'fx', tmp_path / 'out')['cases']:
+        assert not case['bf16_vpu_rows'] and case['outputs_with_exported_rounding'] == case['outputs']
 
 
 def test_each_site_replays_on_its_authorized_unit(tmp_path):

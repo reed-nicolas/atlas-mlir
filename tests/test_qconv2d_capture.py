@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import activate
@@ -336,7 +336,8 @@ def _export(tmp_path, monkeypatch, build, *shapes):
     source = tmp_path / "source"
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(17)
-        cases = [tuple(torch.randn(s, dtype=torch.bfloat16) for s in shapes) for _ in range(2)]
+        cases = [tuple(s.clone() if isinstance(s, torch.Tensor) else torch.randn(s, dtype=torch.bfloat16) for s in shapes)
+                 for _ in range(2)]
         assert export_module(build, cases, cases, algo="atlas_v1_awq_tile_static", out_dir=source)["ok"]
         make_bundle_manifest(source)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
@@ -374,6 +375,58 @@ class _Beside(torch.nn.Module):
 
     def forward(self, x, y):
         return self.conv(x), torch.relu(self.linear(torch.relu(y.transpose(1, 2))))
+
+
+class _Embedded(torch.nn.Module):
+    """A convolution beside the activation of a live timestep's embedding."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 32, 3, padding=1)
+        self.linear = torch.nn.Linear(80, 32)
+
+    def forward(self, x, steps):
+        angles = steps[:, None] * torch.exp(torch.arange(40) * -0.2)[None]
+        table = torch.cat([angles.sin(), angles.cos()], -1).to(torch.bfloat16)
+        return self.conv(x), torch.nn.functional.silu(self.linear(table))
+
+
+def test_a_convolution_beside_a_timestep_keeps_the_exported_replay(design, tmp_path, monkeypatch):
+    source = _export(tmp_path, monkeypatch, lambda: _Embedded().bfloat16(), (1, 1, 6, 6), torch.tensor([0, 25, 99]))
+    capture.capture(ROOT, design, source, tmp_path / "capture", panels=True)
+    assert json.loads((tmp_path / "capture/source.json").read_text())["mxu1_replay"] == "equal"
+    for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
+        assert {"sin", "cos", "silu"} <= case["bf16_vpu_rows"].keys()
+        assert case["outputs_with_exported_rounding"] != case["outputs"]
+
+
+class _Clamped(torch.nn.Module):
+    """A convolution beside a ReLU, whose signed zero a quotient may read."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 32, 3, padding=1)
+
+    def forward(self, x, z, w=None):
+        y = torch.relu(z)
+        return self.conv(x), y if w is None else y / (torch.sigmoid(w) - 0.5)
+
+
+@pytest.mark.parametrize("others", [[-0.], [-0., -88.5]])
+def test_the_exported_replay_keeps_the_sign_of_a_zero(design, tmp_path, monkeypatch, others):
+    source = _export(tmp_path, monkeypatch, lambda: _Clamped().bfloat16(), (1, 1, 6, 6),
+                     *(torch.full((1, 32), v, dtype=torch.bfloat16) for v in others))
+    capture.capture(ROOT, design, source, tmp_path / "same", panels=True)
+    assert json.loads((tmp_path / "same/source.json").read_text())["mxu1_replay"] == "equal"
+    path = source / "hw/fixtures_hw_mxu1.safetensors"
+    tensors = load_file(path)
+    tensors["case_0.output_1"].view(torch.int16).bitwise_xor_(-0x8000)
+    save_file(tensors, path)
+    seal = json.loads((source / "hw/fixtures_hw.json").read_text())
+    seal["files"][path.name]["sha256"] = capture.sha256_file(path)
+    (source / "hw/fixtures_hw.json").write_text(json.dumps(seal))
+    with pytest.raises(ValueError, match="inconsistent MXU1 fixture replay"):
+        capture.capture(ROOT, design, source, tmp_path / "changed", panels=True)
 
 
 @pytest.mark.parametrize("module, shapes, relus", [
