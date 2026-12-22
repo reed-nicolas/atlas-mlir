@@ -289,6 +289,51 @@ def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+def test_two_query_heads_share_one_key_and_value_head(tmp_path):
+    """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale."""
+    from atlas_mlir.deploy import deploy
+    from atlas_mlir.torchao import activate
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from transformers import LlamaConfig
+    from transformers.models.llama.modeling_llama import LlamaAttention
+
+    activate()
+    from scripts.tile_flow.export_module import export_module
+
+    class Attention(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            config = LlamaConfig(hidden_size=64, num_attention_heads=2, num_key_value_heads=1, head_dim=32)
+            config._attn_implementation = "eager"
+            self.attn = LlamaAttention(config, layer_idx=0)
+            with torch.no_grad():
+                for linear in (self.attn.q_proj, self.attn.o_proj):
+                    linear.weight[32:] *= 16  # a distinct exponent for the second panel
+
+        def forward(self, x, cos, sin, mask):
+            return self.attn(x, (cos, sin), mask)[0]
+
+    def sample(seed):
+        x = torch.randn((1, 32, 64), generator=torch.Generator().manual_seed(seed))
+        angle = torch.outer(torch.arange(32.), 10000. ** (-torch.arange(16.) / 16)).repeat(1, 2)[None]
+        mask = torch.full((1, 1, 32, 32), torch.finfo(torch.bfloat16).min).triu(1)
+        return tuple(value.bfloat16() for value in (x, angle.cos(), angle.sin(), mask))
+
+    samples = [sample(seed) for seed in (41, 42)]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        assert export_module(lambda: Attention().bfloat16(), samples, samples, algo="atlas_v1_awq_tile_static",
+                             out_dir=tmp_path / "source")["ok"]
+    make_bundle_manifest(tmp_path / "source")
+    out = deploy(tmp_path / "source", out=tmp_path / "deployment")
+    lowered = (out / "lowered/forward/interface.mlir").read_text()
+    # Two of the six exponent calls repeat another. No pack repeats one.
+    assert [lowered.count(f'mapping = "{name}"') for name in ("peak_exponent", "pack_scaled")] == [4, 6]
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 @dataclass
 class OneBrokenFixture(PlacedStages):
     broken: int = 0

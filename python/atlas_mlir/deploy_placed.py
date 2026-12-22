@@ -113,13 +113,12 @@ def passes_through(node, env):
             and torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (result, value))))
 
 
-def region_differences(nodes, env, regions, hosts, raw):
-    """Return the host regions whose reads or results differ from the captured program.
+def _lowered_values(nodes, env, regions):
+    """Return the calls that left no operation, and a function that gives the call which a value comes from.
 
-    A region reads the values it first uses and returns those used outside it, as
-    captured. A boundary looks through a call that no region holds only when it hands
-    on its input's bytes, because such a call left no operation. Lowering keeps one of
-    the equal calls of a region, which read the same value in the same shape.
+    It looks through a call that no region holds only when that call hands on its input's bytes, because such a
+    call left no operation. Lowering keeps one of the equal calls of a region or of the device, which read the
+    same value in the same shape.
     """
     from torch.fx.node import map_arg
 
@@ -134,29 +133,38 @@ def region_differences(nodes, env, regions, hosts, raw):
             node = node.args[0]
         return first.get(node, node)
 
+    for node in nodes:
+        if node.op == 'call_function' and node.name not in folded:
+            args = map_arg((node.args, node.kwargs), lambda arg: (source(arg), getattr(env[arg], 'shape', None)))
+            call = tuple(owners.get(node.name, ())), node.target, repr(args)
+            first[node] = kept.setdefault(call, node)
+    return folded, source
+
+
+def region_differences(nodes, env, regions, hosts, raw):
+    """Return the host regions whose reads or results differ from the captured program.
+
+    A region reads the values it first uses and returns those used outside it, as captured.
+    """
+    folded, source = _lowered_values(nodes, env, regions)
+
     def readers(node):
         for user in node.users:
             yield from readers(user) if user.name in folded else (user,)
-
-    for node in nodes:
-        if node.op == 'call_function' and node.name in owners:
-            args = map_arg((node.args, node.kwargs), lambda arg: (source(arg), getattr(env[arg], 'shape', None)))
-            call = tuple(owners[node.name]), node.target, repr(args)
-            first[node] = kept.setdefault(call, node)
 
     differ = []
     for symbol, args, results in hosts:
         names = regions[symbol]
         inside = [n for n in nodes if n.name in names]
         reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes) if a.name not in names)
-        returned = {first.get(n, n) for n in inside if any(u.name not in names for u in readers(n))}
+        returned = {source(n) for n in inside if any(u.name not in names for u in readers(n))}
         leaves = [n for n in inside if n in returned]
         if [raw(env[n]) for n in reads] != list(args) or [raw(env[n]) for n in leaves] != list(results):
             differ.append(symbol)
     return differ
 
 
-def lanes_match(launched, engine, raw):
+def lanes_match(launched, engine, raw, regions):
     """Compare each launched call of a lane with an integer port against the captured calls on the same input.
 
     The captured program computes every live exponent again, so a stale or shifted exponent differs
@@ -164,8 +172,10 @@ def lanes_match(launched, engine, raw):
     """
     import torch
 
-    captured, chains = Counter(), {}
-    for node in engine.module.graph.nodes:
+    nodes = list(engine.module.graph.nodes)
+    _, source = _lowered_values(nodes, engine.env, regions)
+    captured, chains = {}, {}
+    for node in nodes:
         if node.op == 'call_function' and getattr(node.target, 'namespace', None) == 'atlas_contract':
             operands = [v for v in node.args if isinstance(v, torch.fx.Node)]
             if any(engine.env[v].dtype == torch.int32 for v in (*operands, node)):
@@ -174,9 +184,9 @@ def lanes_match(launched, engine, raw):
                 seeded = [v for v in operands[1:] if v.target is node.target]
                 chains[node] = (*(tile for v in seeded for tile in chains[v]),
                                 *(raw(engine.env[v]) for v in operands if v not in seeded))
-                if not any(user.target is node.target and node in user.args[1:] for user in node.users):
-                    captured[chains[node], raw(engine.env[node])] += 1
-    return Counter(launched) == captured
+                if any(user.target is not node.target or node not in user.args[1:] for user in node.users):
+                    captured[source(node)] = chains[node], raw(engine.env[node])
+    return Counter(launched) == Counter(captured.values())
 
 
 def _read(path):
@@ -551,7 +561,7 @@ class PlacedStages:
                                         for i, v in zip(self.live, live, strict=True)))
                 launched = [(tuple(trace[i][2][a] for a in operands), trace[i][3][result])
                             for i, ports in self.lane_ports.items() for operands, result, _ in ports]
-                if not lanes_match(launched, engine, raw):
+                if not lanes_match(launched, engine, raw, self.regions):
                     raise Refusal('placed lane launches differ from the captured operands or results')
                 nodes = list(engine.module.graph.nodes)
                 changed = [n.name for n in nodes if n.name in self.folded and not passes_through(n, engine.env)]
