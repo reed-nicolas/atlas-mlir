@@ -1,6 +1,7 @@
 """Exercise the independent producer on saved native FX, without a compiler or image."""
 import importlib.util
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -84,8 +85,9 @@ def test_only_a_bias_or_a_residual_add_is_marked_approved():
     # The 2026-12-12 decision covers only these two. A sum with a separate input is no residual.
     sums = {name: row for name, row in engine.rows.items() if row['program'] == 'add'}
     assert {name for name, row in engine.rows.items() if row['approved_departure']} == set(adds[:2])
-    assert len(sums) == 12 and all(row['departure'] == (goldens.NAMED if name in adds[:2] else goldens.RULED)
-                                   for name, row in sums.items())
+    assert len(sums) == 13 and all(
+        row['departure'] == (goldens.NAMED if name in adds[:2] else goldens.WIDE if name == adds[-1] else goldens.RULED)
+        for name, row in sums.items())
     assert {row['departure'] for name, row in engine.rows.items() if name not in sums} == {goldens.EQUAL}
 
 
@@ -103,8 +105,12 @@ def test_bf16_sums_and_constants_use_penguin_arithmetic():
     adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
     engine = goldens.replay(hw, graph)
     actual, exported = engine.run(*args), Adds()(*args)
-    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 5 + [True] * 5
+    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 5 + [True, False] + [True] * 3
     equal = {name: engine.rows.pop(name) for name in ("mul", "neg", "mul_2")}
+    wide = engine.rows.pop(adds[5])
+    assert wide["departure"] == goldens.WIDE and wide["input_cast"] == "bfloat16" and not wide["approved_departure"]
+    assert wide["words_changed"] == int((actual[6].bfloat16() != exported[6].bfloat16()).sum()) > 0
+    assert torch.equal(actual[6], actual[0].float())
     assert list(engine.rows) == [*adds[:4], "mul_1"]
     for row, a, b in zip(engine.rows.values(), actual, exported):
         assert not row["approved_departure"] and row["largest_bf16_steps"] == 1
@@ -113,6 +119,50 @@ def test_bf16_sums_and_constants_use_penguin_arithmetic():
                for row in equal.values())
     for a, b in zip(goldens.replay(hw, graph, depart=False).run(*args), exported, strict=True):
         assert torch.equal(a, b)
+
+
+def test_an_additive_mask_equals_the_reference_on_every_score():
+    from atlas_mlir_native.vector_capture import bias_bf16
+
+    words = torch.arange(1 << 16).to(torch.uint16).view(torch.bfloat16).reshape(-1, 32)
+    for value in (0., -0., -math.inf):
+        mask = torch.full_like(words, value)
+        exact = words.float() + mask
+        # An infinite score of the other sign and a NaN score give a NaN, which Atlas writes as 0x7fc0.
+        expected = exact.bfloat16().view(torch.uint16).int().masked_fill(exact.isnan(), 0x7fc0)
+        for result in (goldens._row(torch.ops.aten.add.Tensor, (words, mask), {}), bias_bf16(words, mask)):
+            assert torch.equal(result.view(torch.uint16).int(), expected)
+
+
+def test_an_fp32_operand_is_rounded_also_for_a_bf16_result():
+    class Scale(torch.nn.Module):
+        def forward(self, x, scale):
+            return x * scale
+
+    args = torch.randn(4, 8, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(3)), torch.tensor(1.702)
+    engine = goldens.replay(goldens.hardware(), torch.export.export(Scale(), args).module())
+    actual = engine.run(*args)
+    assert actual.dtype == torch.bfloat16 and torch.equal(actual, args[0] * args[1].bfloat16())
+    row = engine.rows["mul"]
+    assert row["departure"] == goldens.WIDE and row["input_cast"] == "bfloat16" and row["words_changed"] > 0
+
+
+def test_a_row_shows_a_finite_value_that_atlas_makes_infinite():
+    class Masked(torch.nn.Module):
+        def forward(self, scores, mask):
+            return torch.softmax(scores + mask, -1)
+
+    mask = torch.zeros(3, 8)
+    mask[0], mask[1, 5:] = torch.finfo(torch.float32).min, torch.finfo(torch.float32).min  # one row has no other score
+    args = torch.arange(24.).reshape(3, 8) / 8, mask
+    graph = torch.export.export(Masked(), args).module()
+    engine = goldens.replay(goldens.hardware(), graph)
+    actual, exported = engine.run(*args), Masked()(*args)
+    assert exported.isfinite().all() and actual[0].isnan().all() and actual[1:].isfinite().all()
+    # BF16 has no word for the mask's value, so all 11 masked sums become minus infinity here and not in FX.
+    row = engine.rows["add"]
+    assert (row["words"], row["words_changed"], row["finiteness_changed"]) == (24, 11, 11)
+    assert goldens.difference(mask, mask)["words_changed"] == 0
 
 
 def test_a_product_gives_the_atlas_nan():

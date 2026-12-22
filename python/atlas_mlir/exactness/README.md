@@ -26,6 +26,7 @@ BF16 ReLU clears every sign-set word to zero and preserves all other bits.
 An FP32 activation or RMSNorm rounds its input to BF16 once, runs the BF16 row program, and widens the result. Its row in `seal.json` gives the decision, its date, and the difference from the exported operation.
 Every sum of BF16 tensors truncates like VADD_BF16, also where the export policy asks for nearest rounding (`chip_vadd` is `rn` on residual adds).
 A constant in a BF16 sum or product is rounded once to BF16 first, where FX uses its FP32 value.
+An FP32 operand of a sum or product is rounded the same way, and the result is widened. The row gives the rule, its date, and `input_cast`.
 Truncating bias and residual adds was decided on 2026-12-12, and among sums and products only those rows have `approved_departure` true.
 A residual adds a contraction to a value it was computed from. The other sums and constants have it false and give their basis under `departure`.
 A product of two tensors and a negation take Penguin's product too. It equals the FX product except in the bytes of a NaN, and their row says so.

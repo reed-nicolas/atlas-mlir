@@ -265,6 +265,24 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
             verify_placed_kit(kit, status)
 
 
+def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
+    from atlas_mlir.deploy import deploy
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export, _Fp32Head
+
+    source = _export(tmp_path / "source", module=_Fp32Head, shapes=[(1, 5, 40)], dtype=torch.float32)
+    bias = torch.export.load(source.graph_path).state_dict["bias"]
+    words = bias.contiguous().view(torch.int32)
+    # Some words round up, so a host that truncates them fails the comparison below.
+    assert (bias.bfloat16().view(torch.int16) != words >> 16).any() and (words & 0xffff).any()
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert "add" in record["placed"]["sites_on_atlas"]
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 @dataclass
 class OneBrokenFixture(PlacedStages):
     broken: int = 0

@@ -209,18 +209,25 @@ def _crop(parts, shape):
 def _check_lanes(node):
     result = node.meta["val"]
     if (node.kwargs or result.ndim < 2 or not result.numel() or result.device.type != "cpu"
-            or any(arg.meta["val"].dtype != BF16 if isinstance(arg, torch.fx.Node) else type(arg) not in (int, float)
-                   for arg in node.args)):
-        return "requires nonempty CPU BF16 tensors or constants and a result of rank two or more"
+            or any(arg.meta["val"].dtype not in (BF16, torch.float32) if isinstance(arg, torch.fx.Node)
+                   else type(arg) not in (int, float) for arg in node.args)):
+        return "requires nonempty CPU BF16 or FP32 tensors or constants and a result of rank two or more"
 
 
 def _lanes(operation, x, y):
-    """Run a lane operation on the padded panels of logical host values."""
+    """Run a lane operation on the padded panels of logical host values.
+
+    Each FP32 operand is rounded once to BF16, and the result returns in the exported type, which a scalar
+    tensor does not widen.
+    """
     if not isinstance(y, torch.Tensor):
-        return _crop([operation(tile, None, vector_capture.bf16_word(y)) for tile in _split(x)], x.shape)
+        parts = [operation(tile, None, vector_capture.bf16_word(y)) for tile in _split(x)]
+        return _cast(_crop(parts, x.shape), x.dtype)
     shape = torch.broadcast_shapes(x.shape, y.shape)
     lhs, rhs = (_split(v if v.shape == shape else v.expand(shape)) for v in (x, y))
-    return _crop([operation(*tiles) for tiles in zip(lhs, rhs, strict=True)], shape)
+    parts = [operation(*tiles) for tiles in zip(lhs, rhs, strict=True)]
+    wide = any(v.ndim and v.dtype != BF16 for v in (x, y))
+    return _cast(_crop(parts, shape), torch.float32 if wide else BF16)
 
 
 def _product(x, y=-1):  # A negation multiplies by -1, which keeps signed zeros.
@@ -814,7 +821,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 _require(window == [dim, 0, size], "changed activation crop")
         return tuple(tile for row in parts(node, -(-rows // 32), 0) for tile in parts(row, -(-width // 32), 1))
 
-    def unsplit(tiles, shape):
+    def unsplit(tiles, shape, operand=None):
         *leading, width = shape
         rows, count = math.prod(leading), -(-width // 32)
         _require(len(tiles) == -(-rows // 32) * count, "changed activation panels")
@@ -828,7 +835,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         if len(leading) != 1:
             node, layout = claim(node, torch.ops.aten.reshape.default)
             _require(layout == [-1, width], "changed activation layout")
-        return uncast(node, BF16) if site.args[0].meta["val"].dtype == torch.float32 else node
+        return uncast(node, BF16) if (operand or site.args[0]).meta["val"].dtype == torch.float32 else node
 
     def product(node, binding):
         left, sl, right, sr = site.args[:4]
@@ -1113,12 +1120,13 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             pending.append(contraction(node, bindings[site.name]))
         elif site.target in _LANES and site.name not in hosts:
             shape = tuple(site.meta["val"].shape)
+            node = uncast(node, torch.float32) if site.meta["val"].dtype == torch.float32 else node
             tiles = [claim(tile, _LANES[site.target]) for tile in uncrop(node, shape)]
             operands = [arg for arg in site.args if isinstance(arg, torch.fx.Node)]
             constant = () if len(operands) == 2 else (None, vector_capture.bf16_word((*site.args, -1)[1]))
             _require(all(tuple(tile[len(operands):]) == constant for tile in tiles), "changed lane constant")
             for operand, column in zip(operands, zip(*tiles)):
-                value = unsplit(column, shape)
+                value = unsplit(column, shape, operand)
                 if tuple(operand.meta["val"].shape) != shape:
                     value, size = claim(value, torch.ops.aten.expand.default)
                     _require(size == list(shape), "changed lane broadcast")
