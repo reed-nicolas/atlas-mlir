@@ -156,12 +156,17 @@ class DMAContractVerificationTest(BoundaryChecks, unittest.TestCase):
 
     def test_captured_registers_are_free_after_launch_but_not_before(self) -> None:
         machine = lower(copy())
+        # Later instructions read the same registers, so each case writes the source value back.
+        restore = {4: [("upper", 'kind = "lui", dst = 4 : i32, immediate = 32 : i32')],
+                   7: [("upper", 'kind = "lui", dst = 7 : i32, immediate = 524288 : i32')],
+                   9: [("upper", 'kind = "lui", dst = 9 : i32, immediate = 1 : i32'),
+                       ("alu_imm", 'kind = "addi", dst = 9 : i32, src = 9 : i32, immediate = -2048 : i32')]}
         for direction, register, kind in product(("load", "store"), (4, 7, 9), ("alu_reg", "alu_imm", "upper")):
             fields = {"alu_reg": f'kind = "add", dst = {register} : i32, lhs = 0 : i32, rhs = 0 : i32',
                       "alu_imm": f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = 1 : i32',
                       "upper": f'kind = "lui", dst = {register} : i32, immediate = 33 : i32'}[kind]
             with self.subTest(direction=direction, register=register, kind=kind):
-                self.accepted(insert_after(machine, launch(machine, direction), [(kind, fields)]))
+                self.accepted(insert_after(machine, launch(machine, direction), [(kind, fields), *restore[register]]))
         for register, field, value in ((4, "staging word", 1), (7, "DRAM byte address", 1), (9, "byte length", 32)):
             with self.subTest(before=register):
                 clobber = ("alu_imm", f'kind = "addi", dst = {register} : i32, src = 0 : i32, immediate = {value} : i32')
