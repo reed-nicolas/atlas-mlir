@@ -199,6 +199,32 @@ def test_an_fp32_value_added_in_place_keeps_the_bf16_result(tmp_path):
         assert output["words"] == 200 and output["relative_rms_error"] < 0.02
 
 
+def test_fp32_linear_binds_the_bias_its_policy_records(tmp_path):
+    from exporter import quant_export
+    build = quant_export.build_policy
+
+    class Doubled(_Fp32Head):
+        def forward(self, x):
+            return torch.add(self.linear(x), self.bias, alpha=2)
+
+    def recorded(name, module=_Fp32Head):
+        def policy(*args, **kwargs):
+            result = build(*args, **kwargs)
+            result["sites"]["linear"]["bias"] = {"tensor": name, "dtype": "float32"}
+            return result
+        with patch.object(quant_export, "build_policy", policy):
+            return _export(tmp_path / module.__name__ / name, module=module, shapes=[(1, 50, 40)], dtype=torch.float32)
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    capture(ROOT, design, recorded("bias").root, tmp_path / "capture", panels=True)
+    record = json.loads((tmp_path / "capture/source.json").read_text())
+    assert "atlas.qlinear.default" in {r["overload"] for r in record["reports"]}
+    with pytest.raises(ValueError, match="linear: "):
+        capture(ROOT, design, recorded("linear.weight").root, tmp_path / "other", panels=True)
+    with pytest.raises(ValueError, match="linear: missing bias evidence"):  # twice the bias is not the recorded one
+        capture(ROOT, design, recorded("bias", Doubled).root, tmp_path / "doubled", panels=True)
+
+
 class _Fp32Silu(torch.nn.Module):
     def __init__(self):
         super().__init__()

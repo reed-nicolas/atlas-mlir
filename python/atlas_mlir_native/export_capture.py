@@ -713,7 +713,14 @@ def quantizer(design, source, bundle, bindings, selected=None):
         if conv:
             magnitude = weight & 127
             _require(torch.all((weight == 0) | ((magnitude >= 8) & (magnitude < 127))), "invalid E4M3 weight")
-        _require((bias is None) == (site.get("bias") is None), f"{name}: missing bias evidence")
+        evidence, readers = site.get("bias"), list(node.users)
+        if bias is None and evidence and [(r.target, r.kwargs) for r in readers] == [(torch.ops.aten.add.Tensor, {})]:
+            # An FP32 linear adds its own bias in the next operation.
+            row = [arg for arg in readers[0].args if isinstance(arg, torch.fx.Node) and arg.op == "get_attr"]
+            if row:
+                operand(row[0], evidence["tensor"], torch.float32, (n,))
+                evidence = None
+        _require((bias is None) == (evidence is None), f"{name}: missing bias evidence")
         bias_value = None if bias is None else operand(bias, site["bias"]["tensor"], BF16, (n,))
         # A negative NaN bias word leaves the lane as 0xff80 where the VPU adder gives 0x7fc0.
         _require(bias_value is None or not bias_value.isnan().any(), f"{name}: bias row holds a NaN word")
