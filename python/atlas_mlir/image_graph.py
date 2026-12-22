@@ -39,6 +39,7 @@ from xdsl.dialects import func
 from xdsl.dialects.builtin import TensorType
 
 from atlas_mlir_native.authored_host import compile_static_host
+from atlas_mlir_native.soc import SOC
 from .deployment_link import _parallel
 from .toolchain import bin_dir, data_root
 
@@ -52,11 +53,14 @@ class CapacityError(ValueError):
     """One placed dispatch needs more than an Atlas image holds."""
 
 
-def image_capacity(design):
+def image_capacity(design, onchip=False):
     """The design's image capacity and separate port types, and what the native compiler has for rows and spilled tiles."""
     programming = design.software["programming"]
     capacity = programming["image_capacity"]
     abi = json.loads(subprocess.check_output([bin_dir() / "atlas-emit", "--tile-abi"], text=True))
+    if onchip:  # No frame may cross a multiple of its largest size, and the data window can start inside such a span.
+        span = capacity["frame_bytes"]
+        capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span}
     return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
             "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
             "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
@@ -422,7 +426,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     out = Path(out).resolve()
     text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_splats)
     program = PlacedProgram(text, design)
-    capacity = image_capacity(design)
+    capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
         rows = program.dispatches
