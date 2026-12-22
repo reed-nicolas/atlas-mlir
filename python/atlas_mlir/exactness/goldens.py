@@ -24,20 +24,20 @@ SOURCES = {
 }
 VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
-# The decision that covers each row program, by its content and date. A row without one takes RULE.
-SOFTMAX = 'BF16 softmax with an FP32 entry cast, decided 2026-12-14'
-TABLES = 'SiLU, sigmoid, and GELU on the Atlas tables, with erf GELU in tanh form, decided 2026-12-20'
-DECIDED = {torch.ops.aten.rms_norm.default: 'BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14',
+# The departure that is approved for each row program. A row without one takes RULE.
+SOFTMAX = 'BF16 softmax with an FP32 entry cast'
+TABLES = 'SiLU, sigmoid, and GELU on the Atlas tables, with erf GELU in tanh form'
+DECIDED = {torch.ops.aten.rms_norm.default: 'BF16 RMSNorm with an FP32 entry cast',
            torch.ops.aten.softmax.int: SOFTMAX, torch.ops.aten._softmax.default: SOFTMAX,
            torch.ops.aten.gelu.default: TABLES, torch.ops.aten.silu.default: TABLES,
            torch.ops.aten.sigmoid.default: TABLES}
-RULE = 'under the rule of 2026-12-21 that work goes on Atlas and its difference is measured'
+RULE = 'not approved, it runs on Atlas and its difference is measured'
 NORM = f'BF16 LayerNorm on the Atlas tables, {RULE}'
 ENTRY = f'FP32 activation input rounded once to BF16, {RULE}'
-NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
+NAMED = 'BF16 adds truncate, approved for bias and residual adds'
 LANES = {torch.ops.aten.add.Tensor: 'add', torch.ops.aten.sub.Tensor: 'sub',
          torch.ops.aten.mul.Tensor: 'mul', torch.ops.aten.neg.default: 'mul'}
-RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
+RULED = f'BF16 adds truncate, here another add or a rounded constant, {RULE}'
 SUBTRACTED = f'BF16 differences truncate as the sums do, {RULE}'
 WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, '
         f'{RULE}, here and in outputs_against_export')
@@ -148,7 +148,7 @@ def select_units(hw, graph, policy, selected=None):
 
 
 def named_adds(graph):
-    """Name the adds the 2026-12-12 decision covers.
+    """Name the adds whose truncation is approved.
 
     One adds a linear's bias. The other is a residual, which adds a contraction to a value that the
     contraction was computed from, so that value skips the operations between.
@@ -199,9 +199,9 @@ def timestep(node, fixed=()):
 
 
 def _step_row(steps, frequencies):
-    """Give the seal's basis for a timestep. The decision covers these steps and frequencies alone."""
+    """Give the seal's basis for a timestep. Only these steps and frequencies are approved."""
     covered = bool(0 <= steps.min() and steps.max() <= 99 and 0 < frequencies.min() and frequencies.max() <= 1)
-    domain = 'decided 2026-12-20 for steps 0 to 99 and frequencies above 0 and at most 1, the range that was measured'
+    domain = 'approved for steps 0 to 99 and frequencies above 0 and at most 1, the range that was measured'
     return {'approved_departure': covered,
             'departure': f'{STEP}, {domain}' if covered else f'{STEP}, {RULE}, outside what was {domain}'}
 
@@ -493,8 +493,8 @@ def replay(hw, graph, units=None, *, depart=True):
                 self.rows[n.name] = {"target": "fp32_rms_chain", "calls": calls,
                                      "penguin_rtl": _penguin()[0].PENGUIN_PIN,
                                      "approved_departure": False, "program": "rms_norm",
-                                     "departure": "BF16 RMSNorm with an FP32 entry cast, decided 2026-12-14 for "
-                                                  "aten.rms_norm and applied to this chain 2026-12-21"}
+                                     "departure": "BF16 RMSNorm with an FP32 entry cast, approved for "
+                                                  f"aten.rms_norm and applied to this chain, {RULE}"}
                 if not entry:
                     self.rows[n.name]["input_cast"] = "bfloat16"
                 value = _row(aten.rms_norm.default, (x.to(torch.bfloat16), [x.shape[-1]], None, eps), {}).to(x.dtype)
@@ -584,8 +584,8 @@ def produce(fx, out, selected=None):
             'bf16_adds': {'rounding': 'trunc',
                           'export_policy': {k: v for k, v in policy.get('runtime', {}).get('chip_options', {}).items()
                                             if k.startswith('chip_vadd')},
-                          'decision': 'The export policy asks for nearest rounding on residual adds. Truncation was '
-                                      'decided 2026-12-12 for bias and residual adds. Every other sum and every '
+                          'decision': 'The export policy asks for nearest rounding on residual adds. Truncation is '
+                                      'approved for bias and residual adds. Every other sum and every '
                                       'rounded constant names its own basis in bf16_vpu_rows.'},
             'baseline_exact': True, 'goldens_sha256': digest(target), 'cases': records}
     (out / 'seal.json').write_text(json.dumps(seal, indent=2, sort_keys=True, allow_nan=False) + '\n')
