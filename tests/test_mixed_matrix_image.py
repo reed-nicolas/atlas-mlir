@@ -667,3 +667,218 @@ def test_standalone_witness(tmp_path, mapping):
         refused = check(image, inputs, wrong, tmp_path / "alternate", runner=runner,
                         runner_sha256=verify_runner(runner), interlocked=True, design=design, signature=signature)
         assert refused["completed"] and not refused["memory_exact"] and not refused["passed"]
+
+
+# Capture places a phase from an integer column, and the native compiler has no 32 by 1 row result.
+UNPLACED = {"phase": "phase needs a timestep column", "row_sum": "atlas_tile.row_sum", "row_max": "atlas_tile.row_max"}
+EPSILON, SCALE = 1e-5, 1.125
+
+
+def compile_lanes(root, design, spec, names, *, fault=None):
+    """Compile one image that runs each named row program, as capture expands it, and each mapping's witness."""
+    from types import SimpleNamespace
+
+    from merlin.compiler.frontend import FrontendProgram, ir
+    from merlin.compiler.interface.elementwise import witness
+    from merlin.compiler.pipeline import lower_prepared
+    from merlin.compiler.placement import outlined
+    from merlin.oot.grading.probe import compile as compile_oot
+    from merlin.oot.repository import hooks, manifest
+    from xdsl.dialects import builtin, func
+    from xdsl.dialects.arith import ConstantOp
+    from xdsl.dialects.builtin import FloatAttr, StringAttr, bf16, f64
+
+    from atlas_mlir_native.row_capture import expand_rows
+    from atlas_mlir_native.source_ops import RowOp
+
+    tile = builtin.TensorType(bf16, (32, 32))
+    entry = func.FuncOp("forward", ([], []))
+    block, results, ports = entry.body.block, [], []
+    for name in names:
+        first = len(block.args)
+        program = design.software["row_programs"].get(name)
+        if program:
+            attrs = {"program": StringAttr(name), "design_sha256": StringAttr(design.sha256)}
+            if "epsilon" in program["inputs"]:
+                attrs["epsilon"] = FloatAttr(EPSILON, f64)
+            operands = [block.insert_arg(tile, len(block.args)) for key in program["inputs"]
+                        if key not in ("inv_n", "epsilon")]
+            ops = [RowOp.create(operands=operands, result_types=[tile], attributes=attrs)]
+            result = ops[0].results[0]
+        else:
+            mapping = design.software["elementwise_mappings"][name]
+            operation, = design.numerics["elementwise"][mapping["semantics"]]["operations"]
+            body = outlined.dispatches(ir.parse(witness(design, name, operation, mapping["max_rows"])))[0].block
+            values = {arg: block.insert_arg(arg.type, len(block.args)) for arg in body.args}
+            ops = [op.clone(values) for op in tuple(body.ops)[:-1]]
+            for op in ops:  # only the scale witness holds a scalar immediate
+                if isinstance(op, ConstantOp) and isinstance(op.value, FloatAttr):
+                    op.properties["value"] = FloatAttr(SCALE, bf16)
+            result = values[body.last_op.operands[0]]
+        block.add_ops(ops)
+        results.append(result)
+        ports.extend((index, arg.type.get_shape()) for index, arg in enumerate(block.args[first:]))
+    block.add_op(func.ReturnOp(*results))
+    entry.update_function_type()
+    converted = SimpleNamespace(module=builtin.ModuleOp([entry]), mlir_text=None)
+    converted.module.verify()
+    expand_rows(converted, design)
+    if fault:
+        fault(converted.module)
+    source = FrontendProgram.from_prepared_ir("lanes", ir.print_generic(converted.module))
+    plan = {"schema": "merlin.plan", "placement": {"automatic": {}}}
+    lowered = lower_prepared(source, [design], plan, outlined=True).text
+    assert outlined.verify(ir.parse(lowered), [design])["host_ops"] == 0
+    root.mkdir()
+    interface = root / "interface.mlir"
+    interface.write_text(lowered)
+    context = root / "context.json"
+    cfg = hooks.context(hooks.load(ROOT, manifest.load(ROOT)))
+    cfg["designs"] = {design.name: str(spec)}
+    context.write_text(json.dumps(cfg))
+    compile_oot(ROOT, interface, root / "compiled", context=context, design=spec)
+    return interface, ports
+
+
+def lane_references(design):
+    """Each placed lane's words, from sequences written here over atlas-torchao's Torch port of the VPU.
+
+    The port's add, subtract, multiply, maximum, and row reductions share no code with Penguin or the design.
+    The unary tables are the design's sealed Penguin words, and the pack is this repository's port of the RTL lane.
+    """
+    import importlib.util
+    import math
+
+    import numpy as np
+    import torch
+    from merlin.contracts.numerics.elementwise import reference_table
+
+    from atlas_mlir_native.pack_lane import pack_bf16_lane
+
+    hardware()  # imports atlas-torchao's packages from the pinned checkout
+    path = Path(os.environ["ATLAS_TORCHAO_ROOT"]).resolve() / "src/chip/chip_ops.py"
+    assert sha256(path.read_bytes()).hexdigest() == "5daa48f9ea67350161acba310ddb4a3718b812bc2ac9b65bbf75ea6174ab0ad1"
+    spec = importlib.util.spec_from_file_location("chip_ops", path)
+    chip = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(chip)
+    vpu = chip.ChipVPU()
+
+    def words(value):
+        return (value.contiguous().view(torch.int32) >> 16) & 0xffff
+
+    def binary(name):
+        def call(a, b):
+            a, b = torch.broadcast_tensors(*(torch.as_tensor(v, dtype=torch.float32) for v in (a, b)))
+            return getattr(vpu, name)(a.contiguous(), b.contiguous())
+        return call
+
+    def table(name):
+        data = np.frombuffer(reference_table(design.numerics["elementwise"][name]), dtype="<u2")
+        data = torch.from_numpy(data.astype(np.int32))
+        return lambda x, y=None: chip.bf16_bits_to_f32(data[words(x)])
+
+    def rounded(number):
+        return float(torch.tensor(number, dtype=torch.bfloat16))
+
+    add, sub, mul, maximum = (binary(name) for name in ("add", "sub", "mul", "pairwise_max"))
+    tables = {name: table(name) for name in ("exp", "reciprocal", "square", "sqrt", "tanh", "sin", "cos")}
+    exp, reciprocal, square, sqrt, tanh = (tables[name] for name in ("exp", "reciprocal", "square", "sqrt", "tanh"))
+    packed = torch.tensor([pack_bf16_lane(word, 127) for word in range(65536)], dtype=torch.uint8)
+
+    def peak(x, y=None):
+        return vpu.rmax(x).expand_as(x)
+
+    def total(x, y=None):
+        return vpu.rsum(x).expand_as(x)
+
+    def sigmoid(x, y=None):
+        # The floor is EXP_FLOOR in atlas-torchao's chip_coverage.py.
+        return reciprocal(add(1.0, exp(maximum(sub(0.0, x), -128.0))))
+
+    def gelu(x, y):
+        inner = add(x, mul(mul(mul(x, x), x), rounded(0.044715)))
+        return mul(x, mul(add(tanh(mul(inner, rounded(math.sqrt(2 / math.pi)))), 1.0), 0.5))
+
+    def softmax(x, y):
+        e = exp(maximum(sub(x, peak(x)), -128.0))
+        return mul(e, reciprocal(total(e)))
+
+    def normalize(x, centered):
+        inverse = rounded(1 / x.shape[-1])
+        if centered:
+            x = sub(x, mul(total(x), inverse))
+        variance = mul(total(mul(x, x) if centered else square(x)), inverse)
+        return mul(x, reciprocal(sqrt(add(variance, rounded(EPSILON)))))
+
+    def bias(x, y):
+        # The image broadcasts a bias row by a column maximum over rows of -inf, so a negative NaN reads as -inf.
+        row = y[:, :1]
+        return add(x, torch.where(words(row) > 0xff80, -torch.inf, row))
+
+    lanes = {
+        "sigmoid": sigmoid, "silu": lambda x, y: mul(x, sigmoid(x)), "gelu_tanh": gelu, "residual_add": add,
+        "rms_norm": lambda x, y: normalize(x, False), "layer_norm": lambda x, y: normalize(x, True),
+        "softmax": softmax, "relu": lambda x, y: chip.bf16_bits_to_f32(torch.where(words(x) < 0x8000, words(x), 0)),
+        "peak": peak, "sum": total, "maximum": maximum, "subtract": sub, "scale": lambda x, y: mul(x, SCALE),
+        "bias": bias, **tables,
+    }
+    references = {name: lambda x, y, lane=lane: words(lane(chip.bf16_bits_to_f32(x), chip.bf16_bits_to_f32(y)))
+                  for name, lane in lanes.items()}
+    return references | {"pack_fp8": lambda x, y: packed[x]}
+
+
+def test_placed_lanes_match_the_vpu_on_every_bf16_word(tmp_path):
+    """Every lane reads all 65,536 words as its first operand, and a row reduction reads 32 adjacent words a row.
+
+    A second operand is the word times 0x9e37 modulo 65,536, and a bias row is the first row of that operand's tile.
+    """
+    design_path, runner = selected()
+    import numpy as np
+    import torch
+    from merlin.runtime.device_image import emit_image_call, image_binder, link_image_calls
+    from xdsl.dialects.arith import ConstantOp
+    from xdsl.dialects.builtin import IntegerAttr, i16
+    from xdsl.utils.exceptions import VerifyException
+
+    from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES
+
+    design = load(design_path)
+    references = lane_references(design)
+    declared = design.software["row_programs"].keys() | design.software["elementwise_mappings"].keys()
+    assert references.keys() | UNPLACED.keys() == declared and not references.keys() & UNPLACED.keys()
+    for name, reason in UNPLACED.items():
+        with pytest.raises((VerifyException, RuntimeError), match=reason):
+            compile_lanes(tmp_path / name, design, design_path, [name])
+
+    def differing(root, names, tiles, fault=None):
+        """The first operands for which a lane's image and its reference disagree."""
+        interface, ports = compile_lanes(root, design, design_path, names, fault=fault)
+        linked = root / "linked.mlir"
+        emit_image_call(interface, root / "compiled/compile.json", linked, design=design)
+        binder = image_binder(ROOT, design=design, penguin=runner, max_cycles=IMAGE_MAX_CYCLES)
+        invoke = link_image_calls(linked, design=design, bind=binder)
+        x = torch.arange(65536, dtype=torch.int32).reshape(64, 32, 32)[tiles]
+        y = x * 0x9e37 & 0xffff
+        actual = []
+        for a, b in zip(x, y, strict=True):
+            operands = [(b if index else a)[:1 if len(shape) == 1 else 32].to(torch.int16).numpy().tobytes()
+                        for index, shape in ports]
+            actual.append([np.frombuffer(data, dtype="<u2" if len(data) == 2048 else "u1")
+                           for data in invoke(operands, [].append)])
+        found = {}
+        for name, images in zip(names, zip(*actual), strict=True):
+            changed = np.stack(images) != references[name](x, y).numpy().reshape(len(x), -1)
+            if changed.any():
+                found[name] = x.numpy().reshape(len(x), -1)[changed].tolist()
+        return found
+
+    assert not differing(tmp_path / "lanes", list(references), slice(None))
+
+    def floor(module):
+        """The audit's wrong lowering: the emitted SiLU clamps the exponent at -inf where the design says -128."""
+        literal, = (op for op in module.walk() if isinstance(op, ConstantOp)
+                    and isinstance(op.value, IntegerAttr) and op.value.value.data & 0xffff == 0xc300)
+        literal.properties["value"] = ConstantOp.from_int_and_width(0xff80, i16).value
+
+    # In the tile from 2 to 510 it changes every x from 336 up.
+    assert differing(tmp_path / "floor", ["silu"], slice(16, 17), floor) == {"silu": list(range(0x43a8, 0x4400))}
