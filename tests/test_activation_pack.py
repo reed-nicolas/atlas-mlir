@@ -126,7 +126,7 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
     torch.export.save(torch.export.export(model, (x,)), path)
     deployed = torch.export.load(path)
     origins = capture.lineage(source, deployed, reports, {}, design)
-    _, sites = capture.convert_checked(deployed, (x,), origins, design, capture.vector_capture.decompositions())
+    _, sites = capture.convert_checked(deployed, (x,), origins, design, capture.vector_capture.decompositions(design))
     targets = [row["target"] for row in sites.values()]
     assert targets.count("atlas_contract.peak_exponent.default") == targets.count("atlas_contract.pack_scaled.default") == 16
     peaks, packs = (_lane_image(design, tmp_path, name, 4) for name in ("peak_exponent", "pack_scaled"))
@@ -204,7 +204,7 @@ def test_live_head_pack_pads_heads_to_whole_tiles(tmp_path):
     torch.export.save(torch.export.export(model, (x,)), path)
     deployed = torch.export.load(path)
     origins = capture.lineage(source, deployed, reports, {}, design)
-    converted, _ = capture.convert_checked(deployed, (x,), origins, design, capture.vector_capture.decompositions())
+    converted, _ = capture.convert_checked(deployed, (x,), origins, design, capture.vector_capture.decompositions(design))
     words = x.view(torch.uint16).numpy().view(reference.storage_dtype("bf16"))
     results = reference.evaluate(converted.module, [words])
     assert [value.tobytes() for value in results] == [capture._bytes(value) for value in LivePack()(x)]
