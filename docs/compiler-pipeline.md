@@ -34,12 +34,7 @@ attributes must agree. See [single-program profiling](single-program-profiling.m
 for the supported interface and tests.
 
 Native Python compilation records the actual single registered pipeline invocation in
-`compilation-pipeline.json`. The `capture_postspill` option, which has no
-command-line switch, is for audit runs that also need
-`mandatory-spilled-virtual.mlir`. Only that opt-in enables
-`--mlir-disable-threading` and the before-lowering IR dump; ordinary publication
-does not scrape diagnostic IR. Capture uses the same bounded compilation, with
-no compiler replay or extra spill budget.
+`compilation-pipeline.json`.
 
 ### Device temporaries
 

@@ -31,17 +31,6 @@ No schedule on this page changes arithmetic. Each one changes only where operand
 
 `--native-pipeline mandatory` is the default and the only pipeline deploy uses. `--native-pipeline optimized` reschedules the program; only the compiler verifiers and encoding checks examine the rescheduled program, while the native semantic checks run on the mandatory lowering of the same virtual program. See [Merlin OOT guide](merlin-oot.md) for the full option list.
 
-## Optional schedules
-
-These are off by default. Each is a field of `CodegenOptions` in `python/atlas_mlir_native/options.py`, so each enters the compilation identity and the materialization cache key. Pass the same flags to `native-verify` as to `native-compile`.
-
-| Option | What it changes |
-| --- | --- |
-| `--looped-operand-reuse resident-a` | Keeps up to 24 activation tiles in registers across the N loop; requires the mandatory pipeline. |
-| `--staging-storage vmem` or `vmem-inputs` | Moves private BF16 intermediates, and with `vmem-inputs` repeated immutable inputs, into invocation-local VMEM. |
-
-The selection rules use tensor shapes, layouts, and resource limits only. No model name, calibration value, or observed input enters a selection.
-
 ## Recipe
 
 Atlas declares no recipe. Deploy uses the mandatory pipeline and places every window in Merlin's memory budget of a declared region (see [deployment.md](deployment.md)).
