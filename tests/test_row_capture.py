@@ -386,7 +386,7 @@ def _spelled(design, x):
     from atlas_mlir_native.row_capture import Spell, register_rows
 
     digest = register_rows(design, rows)
-    return _HostPanels(Spell("softmax", digest, x.shape[-1]), tuple(x.shape), True, True)(x)
+    return _HostPanels(Spell("softmax", digest, x.shape[-1]), x, True, True)(x)
 
 
 @pytest.mark.parametrize("width", [2, 24, 32, 50, 96, 1056])
