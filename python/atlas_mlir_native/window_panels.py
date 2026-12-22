@@ -2,6 +2,7 @@
 
 import copy
 import typing
+import warnings
 
 import torch
 
@@ -90,11 +91,18 @@ def _blocks(lanes):
     blocks = [[(int(first[r, c]), below - r, right - c) for c, right in zip(columns, columns[1:])]
               for r, below in zip(rows, rows[1:])]
     read = [block[0] // 1024 for row in blocks for block in row]
-    if len(set(read)) != len(read):  # A tile takes one box of each panel that it reads. More is a permutation.
+    # A tile takes one box of each panel that it reads. Two boxes of one panel are a permutation, or two heads
+    # that lie in one panel, and both stay on the host. That is a choice of cost.
+    if len(set(read)) != len(read):
         return None
     spelled = torch.cat([torch.cat([lane + 32 * torch.arange(tall)[:, None] + torch.arange(wide)
                                     for lane, tall, wide in row], 1) for row in blocks])
     return blocks if torch.equal(spelled, first) else None
+
+
+def _whole(blocks):
+    """Whether a tile is one tile of its sources from its top left corner, so that no host call makes it."""
+    return len(blocks) == len(blocks[0]) == 1 and not blocks[0][0][0] % 1024
 
 
 def _stranded(nodes, dead, kept, number, own=()):
@@ -125,6 +133,7 @@ class _Plan(typing.NamedTuple):
     seconds: list  # the old tiles of the other operand
     results: list  # for each old call the blocks of the new results that hold its value
     prepared: list  # the layout calls that made the old operands
+    cuts: bool  # whether the host cuts a tile for it
 
 
 def _plan(owners, values, calls):
@@ -150,9 +159,10 @@ def _plan(owners, values, calls):
     seconds = [call.args[1 - slot] for call in calls] if operands == 2 else []
     used = ((lanes - 1) // 1024).unique().tolist()
     place = torch.zeros(1024 * len(panels) + 1, dtype=torch.long)
-    place[lanes] = torch.nonzero(held > 0).reshape(-1) + 1  # where each panel lane lies in the old tiles
+    place[lanes] = torch.nonzero(held > 0).reshape(-1) + 1  # for each panel lane, where it lies in the old tiles
     rank = torch.zeros(len(panels), dtype=torch.long)
-    rank[used] = torch.arange(len(used))
+    rank[used] = torch.arange(len(used))  # for each panel, which new call runs on it
+    # For each lane of the old tiles, where it lies in the new results.
     back = torch.where(held > 0, 1024 * rank[(held - 1).clamp(min=0) // 1024] + (held - 1) % 1024 + 1, 0)
     results = [_blocks(tile) for tile in back.reshape(-1, 32, 32)]
     others = []
@@ -173,7 +183,8 @@ def _plan(owners, values, calls):
     kept = [panels[k] for k in used] + [other for other in others if not isinstance(other, tuple)]
     if _stranded(_layout(firsts if gathered else firsts + seconds), set(calls), kept, number, own):
         return None
-    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds))
+    cuts = not all(map(_whole, results + [blocks for _, blocks in gathered]))
+    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds), cuts)
 
 
 def _retile(graph, signature, owners, calls, plan, start):
@@ -192,7 +203,7 @@ def _retile(graph, signature, owners, calls, plan, start):
 
     def gather(blocks, sources):
         # A site crops the padding of its tiles, so the top left box of a tile is that tile.
-        if len(blocks) == len(blocks[0]) == 1 and not blocks[0][0][0] % 1024:
+        if _whole(blocks):
             return sources[blocks[0][0][0] // 1024]
         rows = []
         for row in blocks:
@@ -228,6 +239,8 @@ def _retile(graph, signature, owners, calls, plan, start):
             graph.erase_node(node)
     own[:] = [name for name in own if name not in gone] + [node.name for node in fresh + made]
     owners.update({node.name: own for node in fresh + made})
+    # Lowering launches the device calls that follow each other. So each new call follows its panel, and the
+    # layout that the host still owes it comes as early as its operands exist.
     last = start
     for node in _layout(arg for node in fresh for arg in node.all_input_nodes):
         # A layout call of another site moves when its operands exist already.
@@ -250,20 +263,25 @@ def panelize(program, origins):
     original and distributed graphs have the same user arguments and results.
     Return where each element of a value that no longer has a join is on its panels, for check_sites.
     """
-    def host(retile):
-        # Count the host calls that a copy of the graph keeps.
+    def host(cut):
+        # Count the host calls that a copy of the graph keeps, and name the sites for which the host cuts tiles.
         graph, sites = copy.deepcopy(program.graph), {site: list(calls) for site, calls in origins.items()}
-        _panelize(graph, copy.deepcopy(program.graph_signature), sites, retile)
-        return sum(node.op == "call_function" and node.target not in _LANES for node in graph.nodes)
+        _, cutting = _panelize(graph, copy.deepcopy(program.graph_signature), sites, cut)
+        return sum(node.op == "call_function" and node.target not in _LANES for node in graph.nodes), cutting
 
-    # The lanes move to the panels before them only when the host gets no more calls for it.
-    joined = _panelize(program.graph, program.graph_signature, origins, host(True) <= host(False))
+    # The host cuts tiles for a lane site only when it gets no more calls for it in the whole program.
+    more, cutting = host(True)
+    less = host(False)[0] if cutting else more
+    if more > less:
+        warnings.warn(f"sites {cutting} keep their tiles, since on the panels before them the host would make "
+                      f"{more} calls for {less}")
+    joined, _ = _panelize(program.graph, program.graph_signature, origins, more <= less)
     program.graph_module.recompile()
     return joined
 
 
-def _panelize(graph, signature, origins, retile):
-    """Rewrite one graph for panelize. retile says whether a lane site may run on the panels before it."""
+def _panelize(graph, signature, origins, cut):
+    """Rewrite one graph for panelize, and name the lane sites for which the host cuts tiles. cut allows them."""
     aten = torch.ops.aten
     pack = torch.ops.atlas_contract.pack_fp8.default
     relu = torch.ops.atlas_contract.relu_bf16.default
@@ -354,12 +372,17 @@ def _panelize(graph, signature, origins, retile):
     for node in graph.nodes:
         if node.target in _LANES:
             lanes.setdefault(id(owners[node.name]), []).append(node)
-    for calls in lanes.values() if retile else ():
-        if plan := _plan(owners, values, calls):
+    names, cutting = {id(calls): site for site, calls in origins.items()}, []
+    for site, calls in lanes.items():
+        plan = _plan(owners, values, calls)
+        if plan and plan.cuts:
+            cutting.append(names[site])
+        # A plan that cuts no tile gives the host no call, so it needs no comparison.
+        if plan and (cut or not plan.cuts):
             _retile(graph, signature, owners, calls, plan, start)
-    # A tile that is one whole producing panel is that panel, whoever reads it.
+    # A tile that is one whole producing panel is that panel, whoever reads it. That only takes calls away.
     panels, number = _numbers(values)
-    for node in list(graph.nodes) if retile else ():
+    for node in list(graph.nodes):
         if _moves(node) and node.meta["val"].shape == (32, 32) and (first := int(number(node)[0, 0])) > 0:
             panel = panels[(first - 1) // 1024]
             if (torch.equal(number(node), number(panel)) and node.meta["val"].dtype == panel.meta["val"].dtype
@@ -404,7 +427,7 @@ def _panelize(graph, signature, origins, retile):
     if (any(not names and id(names) not in joined for names in origins.values())
             or sorted(calls) != sorted(name for names in origins.values() for name in names)):
         raise ValueError("each source site must keep its own calls")
-    return {site: joined[id(calls)] for site, calls in origins.items() if id(calls) in joined}
+    return {site: joined[id(calls)] for site, calls in origins.items() if id(calls) in joined}, cutting
 
 
 def check_sites(replay, captured, lineage, joined):

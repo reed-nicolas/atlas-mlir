@@ -21,6 +21,7 @@ from atlas_mlir.torchao import activate
 from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, output_ports, panels,
                                                 pure_program)
 from atlas_mlir_native.export_loader import load_export
+from atlas_mlir_native.window_panels import _blocks
 from atlas_mlir_native.row_capture import design_rows, spelled
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile as compile_oot
@@ -1004,8 +1005,35 @@ def _halves(y, cos, sin):
 
 def test_a_lane_keeps_its_grid_when_the_host_would_get_more_calls(tmp_path):
     """Halves of 100 columns lie across the panels, so the host would put each negated tile together from parts."""
-    _, lanes = _capture_heads(tmp_path, _halves, 20, width=200)
-    assert all(str(call.args[0].target).startswith("aten.") for site in ("neg", "neg_1") for call in lanes(site))
+    with pytest.warns(UserWarning, match=r"sites \['neg'\] keep their tiles, .* 62 calls for 51"):
+        _, lanes = _capture_heads(tmp_path, _halves, 20, width=200)
+    assert all(str(call.args[0].target).startswith("aten.") for call in lanes("neg"))
+
+
+def test_a_lane_reads_a_panel_once(tmp_path):
+    """Both halves of the rows are the same panel, and a call on it has one other operand."""
+    _capture_heads(tmp_path, lambda y, z, _: torch.cat((y, y), 1) * z, 32, (1, 64, 64), width=64)  # EXACT or raises
+
+
+@pytest.mark.parametrize("left, right, cut", [(16, 16, True), (8, 24, False)])
+def test_a_tile_is_cut_into_boxes_only_on_one_grid(left, right, cut):
+    """Two rows of two boxes from four panels. The lower boxes must meet under the place where the upper ones do."""
+    def box(panel, tall, wide):
+        return 1 + 1024 * panel + 32 * torch.arange(tall)[:, None] + torch.arange(wide)
+
+    upper, lower = (box(0, 16, 16), box(1, 16, 16)), (box(2, 16, left), box(3, 16, right))
+    tile = torch.cat((torch.cat(upper, 1), torch.cat(lower, 1)))
+    blocks = _blocks(tile)
+    assert blocks == ([[(0, 16, 16), (1024, 16, 16)], [(2048, 16, 16), (3072, 16, 16)]] if cut else None)
+
+
+def test_a_site_that_cuts_no_tile_runs_beside_one_that_keeps_its_grid(tmp_path):
+    """The product would cut tiles of 5 rows from two heads and keeps its grid. The sum joins on that grid."""
+    use = lambda y, cos, _: _heads(y) * cos + torch.sigmoid(_heads(y))  # noqa: E731
+    with pytest.warns(UserWarning, match="keep their tiles"):
+        _, lanes = _capture_heads(tmp_path, use)
+    assert all(str(call.args[0].target).startswith("aten.") for call in lanes("mul"))
+    assert not any(str(arg.target).startswith("aten.") for call in lanes("add") for arg in call.args[:2])
 
 
 def test_a_cast_that_changes_the_type_is_no_layout(tmp_path):
