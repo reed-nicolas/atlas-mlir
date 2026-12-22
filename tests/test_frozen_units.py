@@ -307,6 +307,30 @@ def test_consecutive_spelled_rows_keep_their_panels(tmp_path):
         check([layer, rms], replace(design, software={**design.software, "row_programs": other}))
 
 
+class _SelfLanes(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 50)
+
+    def forward(self, x):
+        y = x + x
+        return self.linear(y * y)
+
+
+def test_a_tensor_combined_with_itself_is_placed(tmp_path):
+    from collections import Counter
+
+    design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+    source = _export(tmp_path / "source", module=_SelfLanes, shapes=[(1, 5, 40)])
+    bundle = capture(ROOT, design, source.root, tmp_path / "placed", panels=True)
+    assert not json.loads((tmp_path / "placed/source.json").read_text())["host_operations"]
+    lowered = tmp_path / "lowered"
+    assert hooks.lower(ROOT, bundle, [design], lowered, check_level="final", elements=frozenset({"bf16", "f8E4M3FN"}))["ok"]
+    placed = PlacedProgram((lowered / "forward/interface.mlir").read_text(), design)
+    # Two column panels each, for the sum, the product, and the linear's restore and bias.
+    assert Counter(d.mapping for d in placed.dispatches) == {"bias": 4, "scale": 4, "pack_fp8": 2, "mxu1_matmul": 4}
+
+
 def test_site_permissions_reach_placed_tiles(tmp_path):
     both = ["mxu0", "mxu1"]
     mixed = {"0": "mxu0", "2": "mxu1"}
