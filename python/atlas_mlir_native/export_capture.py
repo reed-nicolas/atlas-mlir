@@ -168,16 +168,17 @@ class _HostPanels(torch.nn.Module):
 
     Padded lanes are layout, and sigmoid makes them nonzero. They never reach a
     logical lane. A crop drops them, and a contraction meets padded columns with
-    zero weight columns and crops its padded rows.
+    zero weight columns and crops its padded rows. The tables read an FP32 value
+    rounded to BF16, and a host consumer reads the result in the exported type.
     """
 
-    def __init__(self, rows, shape, split, join):
+    def __init__(self, rows, value, split, join):
         super().__init__()
-        self.rows, self.shape, self.split, self.join = rows, shape, split, join
+        self.rows, self.shape, self.dtype, self.split, self.join = rows, tuple(value.shape), value.dtype, split, join
 
     def forward(self, x, *args, **kwargs):
         y = self.rows(_split(x) if self.split else x, *args, **kwargs)
-        return _crop(y, self.shape) if self.join else y
+        return _cast(_crop(y, self.shape), self.dtype) if self.join else y
 
 
 class FrozenLinear(torch.nn.Module):
@@ -365,7 +366,8 @@ class _ExportQuantizer(RowQuantizer):
             if report and (node.target in ACTIVATIONS or report["rule"] in _REDUCTIONS):
                 # Pointwise activations take any panels, and row reductions spell their rows over panels.
                 x = node.args[0].meta["val"]
-                if x.dtype != BF16 or x.ndim < 2 or x.shape[-1] < 2:
+                if (x.dtype != BF16 and not (node.target in ACTIVATIONS and x.dtype == torch.float32)
+                        or x.ndim < 2 or x.shape[-1] < 2):
                     raise CaptureRefusal(f"{node.name} ({report['rule']}): requires BF16 of rank two or more "
                                          f"and two or more lanes, not {x.dtype} {tuple(x.shape)}")
 
@@ -396,13 +398,13 @@ def _host_panels(model, tiled, digest):
             continue
         if node.op != "call_module" or _rule(node) not in _panel_rows():
             continue
-        shape = tuple(node.args[0].meta["val"].shape)
-        if shape == (32, 32):
+        value = node.args[0].meta["val"]
+        if tuple(value.shape) == (32, 32) and value.dtype == BF16:
             continue
         site = node.meta["m2m_authored_annotation"]["site"]
         rows = model.get_submodule(node.target)
         if _rule(node) in _REDUCTIONS:
-            spell = Spell(_rule(node), digest, shape[-1])
+            spell = Spell(_rule(node), digest, value.shape[-1])
             rows = type(rows)(spell, rows.rms) if hasattr(rows, "rms") else type(rows)(spell)
             setattr(model, node.target, rows)
             spelled.add(site)
@@ -414,7 +416,7 @@ def _host_panels(model, tiled, digest):
             split.add(site)
         if keep:
             kept[node] = site
-        setattr(model, node.target, _HostPanels(rows, shape, site in split, not keep))
+        setattr(model, node.target, _HostPanels(rows, value, site in split, not keep))
     for node in list(model.graph.nodes):
         x = node.args[0] if node.target is _pack else None
         if (x is None or x in tiled or x in kept or tuple(x.meta["val"].shape) == (32, 32)
@@ -792,7 +794,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 _require(shape == [-1, depth], "changed activation layout")
             if site.name in split:
                 node = unsplit(node, tuple(site.args[0].meta["val"].shape))
-            elif site.args[0].meta["val"].dtype != BF16:
+            elif not isinstance(node, tuple) and site.args[0].meta["val"].dtype != BF16:
                 node = uncast(node, BF16)
             pending.append((site.args[0], node))
         elif site.target is torch.ops.aten.relu.default:
@@ -821,8 +823,9 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             value = spell(node if isinstance(node, tuple) else uncrop(node, shape), shape)
             pending.append((site.args[0], unsplit(value, shape) if site.name in split else value))
         elif site.name not in hosts:
-            shape = tuple(site.args[0].meta["val"].shape)
-            if site.target in ACTIVATIONS and shape != (32, 32) and not isinstance(node, tuple):
+            shape, wide = tuple(site.args[0].meta["val"].shape), site.args[0].meta["val"].dtype != BF16
+            if site.target in ACTIVATIONS and (shape != (32, 32) or wide) and not isinstance(node, tuple):
+                node = uncast(node, torch.float32) if wide else node
                 node = uncrop(node, shape)  # a host consumer reads the logical value
             x, value = claim_row(site, node, design.sha256, claim)
             pending.append((x, unsplit(value, shape) if site.name in split else value))
