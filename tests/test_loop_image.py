@@ -19,12 +19,13 @@ F8, BF16, ROW = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>", "tensor<32xbf16>
 SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
 
 
-def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None):
+def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None, literal=False):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
     A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is
     the second operand of a sum with a tile of its own, and with "products" each second chain adds the chain before
-    it. `order` gives the K steps of every chain in another order over the same ports."""
+    it. `order` gives the K steps of every chain in another order over the same ports. With `literal` the scale is a
+    product with a literal tile, as a placed scale arrives."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -53,7 +54,11 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
                 seed = [value] if value else []
                 value = op("mxu1_matmul", [activations[row][k], weights[column][k], *seed],
                            [F8, F8, *[BF16] * len(seed)], BF16)
-            value = op("scale", [value], [BF16], BF16, f" {{immediate_bits = {SCALES[column % 3]} : i32}}")
+            if literal:
+                factor = op("splat", [], [], BF16, f" {{bits = {SCALES[column % 3]} : i32}}")
+                value = op("binary", [value, factor], [BF16, BF16], BF16, ' {kind = "mul"}')
+            else:
+                value = op("scale", [value], [BF16], BF16, f" {{immediate_bits = {SCALES[column % 3]} : i32}}")
             if bias == "residual":
                 value = op("bias", [residuals[len(results)], value], [BF16, BF16], BF16)
             elif bias == "products" and len(results) % 2:
@@ -92,6 +97,8 @@ def image(directory, virtual):
     ((3, 2, 30), {"bias": "tile", "relu": True}, 2, True),  # each held column adds a whole tile, from its port
     ((2, 3, 30), {"bias": "tile"}, 2, False),  # the tile changes along the columns
     ((2, 3, 30), {"bias": "residual"}, 2, False),  # each chain is the second operand of a sum with its own tile
+    ((3, 2, 30), {"literal": True, "bias": True, "relu": True}, 2, True),  # the scale as a placed program has it
+    ((2, 3, 30), {"literal": True}, 2, False),  # and changing along the columns
 ])
 def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options, held, fixed):
     rows, columns, steps = shape
