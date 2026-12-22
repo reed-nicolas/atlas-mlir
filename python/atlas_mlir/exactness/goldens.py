@@ -12,8 +12,6 @@ from safetensors.torch import load_file, save_file
 import torch
 from torch.utils._pytree import tree_leaves
 
-from atlas_mlir.export_intake import wrapper_prefix
-
 
 # atlas-torchao eea3fae. The replay imports the FX registrations and integer accumulator by name.
 SOURCES = {
@@ -89,7 +87,13 @@ def select_units(hw, graph, policy, selected=None):
                 raise ValueError(f'{node.name} has no export site')
             names[node] = list(stack.values())[-1][0]
     # The export may wrap the model whose modules the policy names.
-    prefix = wrapper_prefix(names.values(), policy['sites']) if names else ''
+    first = next(iter(names.values()), '')
+    prefixes = {first.removesuffix(site) for site in policy['sites'] if first.endswith(site)} if names else {''}
+    prefixes = [p for p in prefixes if p[-1:] in ('', '.') and all(
+        name.startswith(p) and name.removeprefix(p) in policy['sites'] for name in names.values())]
+    if len(prefixes) != 1:
+        raise ValueError(f'FX native sites do not determine one export wrapper prefix: {sorted(prefixes)}')
+    prefix, = prefixes
     for node, name in names.items():
         site = name.removeprefix(prefix)
         codes = (policy['sites'][site].get('weight') or {}).get('codes')
