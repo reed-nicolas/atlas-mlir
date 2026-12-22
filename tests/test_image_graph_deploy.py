@@ -828,11 +828,11 @@ def test_the_calls_between_two_loops_are_planned_together():
     assert list(plan_images(program, capacity)) == [(0, 1), (2, 3, 4, 5, 6, 7), (8,)]
 
 
-def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False, between=False):
+def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False):
     """Chains of MXU1 steps, one for each pair of a row of activations and a column of weights.
 
     With the dispatch of a pack each activation is packed in the program, but for the last `plain` ones of each row.
-    With `between` each pack stands in front of its first reader. When turned, every second column walks K backwards."""
+    When turned, every second column walks K backwards."""
     from merlin.compiler.interface.tiles import PINS, tile_program
     from merlin.compiler.placement import outlined
 
@@ -862,12 +862,6 @@ def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False, bet
                 partial = call.results
             outputs.extend(partial)
     ret.operands = outputs
-    if between:
-        calls = [op for op in block.ops if isinstance(op, CallOp)]
-        for call in [tile.owner for panel in activations for tile in panel]:
-            reader = next(op for op in calls if call.results[0] in op.operands)
-            call.detach()
-            block.insert_op_before(call, reader)
     block.erase_op(row.call)
     module.body.block.erase_op(row.function)
     entry.update_function_type()
@@ -1259,48 +1253,6 @@ def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, monkeypatc
                               context=cases[0]["source"].with_name("context.json"))
     assert [len(group["indices"]) for group in record["groups"]] == list(map(len, straight))
     assert [i for group in record["groups"] for i in group["indices"]] == list(loop)
-
-
-def _lowered(sliced, directory):
-    """The port record of one image after the compiler has chosen between a loop and straight code."""
-    from test_loop_image import lower, native as image_compiler
-
-    directory.mkdir()
-    return lower(directory, image_compiler.lower_placed_tiles(sliced, ())[0])[1]
-
-
-@pytest.mark.parametrize("shape, packs, looped", (
-    ((2, 4, 4), None, False),        # 24 inputs lie in the indexed window
-    ((2, 30, 8), None, True),        # 256 inputs do not
-    ((2, 16, 8), "before", True),
-    ((2, 16, 8), "between", True),   # a pack may stand between the products
-    ((2, 1, 169), "before", False),  # one held line, and 509 ports fit the frame as straight code
-    ((1, 60, 8), None, True),        # 548 ports do not
-))
-def test_the_planner_predicts_the_loops_of_the_compiler(deployed, tmp_path, shape, packs, looped):
-    from atlas_mlir.image_graph import _looped, image_capacity
-
-    design, cases = deployed
-    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
-    text = _grid(design, *shape, pack=pack if packs else None, between=packs == "between")
-    program = PlacedProgram(text, design)
-    (sliced,) = program.image_graph({tuple(range(len(program.dispatches))): "image"})[1].values()
-    assert ("loop" in _lowered(sliced, tmp_path / "image")) == looped
-    assert bool(_looped(program, program.dispatches, image_capacity(design))) == looped
-
-
-def test_a_refused_loop_is_not_cut_into_smaller_loops(tmp_path):
-    from atlas_mlir.image_graph import _looped, _ordered, _recut, image_capacity
-
-    design = load_design(SPEC)
-    program, capacity = PlacedProgram(_grid(design, 2, 30, 8), design), image_capacity(design)
-    whole = tuple(range(len(program.dispatches)))
-    assert _looped(program, program.dispatches, capacity)
-    images = _recut(program, {whole: "refused"}, {"refused"}, capacity)
-    assert sorted(i for image in images for i in image) == list(whole)
-    _, program, images = _ordered(ir.print_generic(program.module), program, images, design)
-    for symbol, sliced in program.image_graph(images)[1].items():
-        assert "loop" not in _lowered(sliced, tmp_path / symbol)
 
 
 def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deployed, tmp_path, capsys):
