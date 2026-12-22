@@ -8,7 +8,13 @@ _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.m
           torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.relu_bf16.default)
 _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default,
            torch.ops.aten.pad.default, torch.ops.aten.slice.Tensor, torch.ops.aten.cat.default,
-           torch.ops.aten.view.default, torch.ops.aten.transpose.int)
+           torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default)
+
+
+def _moves(node):
+    """Whether a call only moves elements. A cast to the type that its operand has changes no bit."""
+    return node.target in _LAYOUT or (node.target == torch.ops.aten.to.dtype
+                                      and node.meta["val"].dtype == node.args[0].meta["val"].dtype)
 
 
 def _number(node, numbered, leaf, padded=None):
@@ -18,11 +24,11 @@ def _number(node, numbered, leaf, padded=None):
     are values and not the padding of a tile.
     """
     if node not in numbered:
-        if node.target not in _LAYOUT:
+        if not _moves(node):
             numbered[node] = leaf(node)
         else:
             args = torch.fx.node.map_arg(node.args, lambda arg: _number(arg, numbered, leaf, padded))
-            value = node.target(*args, **node.kwargs)
+            value = args[0] if node.target == torch.ops.aten.to.dtype else node.target(*args, **node.kwargs)
             lanes = padded(node) if padded and node.target == torch.ops.aten.pad.default else None
             if lanes is not None:
                 value = torch.where(torch.ops.aten.pad.default(torch.ones_like(args[0]), args[1]) > 0, value, lanes)
@@ -57,7 +63,7 @@ def _layout(nodes):
     found, pending = set(), list(nodes)
     while pending:
         node = pending.pop()
-        if node.target in _LAYOUT and node not in found:
+        if _moves(node) and node not in found:
             found.add(node)
             pending += node.all_input_nodes
     return sorted(found)
@@ -65,7 +71,7 @@ def _layout(nodes):
 
 def _cropped(node):
     """Whether the host crops every reader of a tile, so that its padding reaches no contraction."""
-    return all(user.target in _LAYOUT or user.target in _LANES and _cropped(user) for user in node.users)
+    return all(_moves(user) or user.target in _LANES and _cropped(user) for user in node.users)
 
 
 def _blocks(lanes):
@@ -106,7 +112,7 @@ def _retile(program, owners, values, calls, start):
         firsts = [call.args[slot] for call in calls]
         held = torch.stack([number(node) for node in firsts]).reshape(-1)
         lanes = held[held > 0]
-        if (any(node.target in _LAYOUT for node in firsts) and held.min() >= 0 and len(lanes)
+        if (any(_moves(node) for node in firsts) and held.min() >= 0 and len(lanes)
                 and len(lanes.unique()) == len(lanes)):
             break
     else:
@@ -295,11 +301,19 @@ def panelize(program, origins):
             lanes.setdefault(id(owners[node.name]), []).append(node)
     for calls in lanes.values():
         _retile(program, owners, values, calls, start)
+    # A tile that is one whole producing panel is that panel, whoever reads it.
+    panels, number = _numbers(values)
+    for node in list(graph.nodes):
+        if _moves(node) and node.meta["val"].shape == (32, 32) and (first := int(number(node)[0, 0])) > 0:
+            panel = panels[(first - 1) // 1024]
+            if torch.equal(number(node), number(panel)) and node.meta["val"].dtype == panel.meta["val"].dtype:
+                node.replace_all_uses_with(panel)
+                program.graph_signature.replace_all_uses(node.name, panel.name)
     # A layout call that nothing reads any more is folded. check_sites puts the value of its site together
     # from the panels and the element numbers returned here.
     final = {id(owners[node.name]): node for node in graph.nodes if node.name in owners}
     for node in reversed(list(graph.nodes)):
-        if node.target in _LAYOUT and not node.users:
+        if _moves(node) and not node.users:
             site = owners[node.name]
             if final[id(site)] is node:
                 panels, number = _numbers(values)

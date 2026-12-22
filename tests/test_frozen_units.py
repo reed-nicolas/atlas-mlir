@@ -974,8 +974,21 @@ def test_a_lane_reads_the_lanes_that_a_model_pads(tmp_path, use):
     _capture_heads(tmp_path, use)  # EXACT or raises
 
 
+def _squash(y, cos, sin):
+    return torch.sigmoid(y.view(1, -1, 2, 64).transpose(1, 2))
+
+
+@pytest.mark.parametrize("rows, whole", [(64, True), (5, False)])
+def test_a_reader_takes_a_tile_that_is_one_whole_panel(tmp_path, rows, whole):
+    """A sigmoid keeps its grid. Its tile of 64 rows is one panel of the linear, and its tile of 5 rows is padded."""
+    origins, calls = _capture_heads(tmp_path, _squash, rows)
+    assert all(str(call.args[0].target).startswith("aten.") != whole for call in calls("sigmoid"))
+    assert [bool(origins[site]) for site in ("view", "transpose")] == [not whole] * 2
+
+
 def _swap(program, origins, joined, site, slot):
-    first, second = [n for n in program.graph.nodes if n.name in origins[site] and n.target in _lane_targets()][:2]
+    first, second = [n for n in program.graph.nodes
+                     if n.name in origins[site] and not str(n.target).startswith("aten.")][:2]
     assert first.args[slot] is not second.args[slot]
     second.args = (*second.args[:slot], first.args[slot], *second.args[slot + 1:])
 
@@ -985,15 +998,12 @@ def _turn(program, origins, joined, site, slot):
     joined[site] = names, number.flip(-1)
 
 
-def _lane_targets():
-    from atlas_mlir_native import window_panels
-
-    return window_panels._LANES
-
-
-@pytest.mark.parametrize("fault, site, slot", [(_swap, "mul", 1), (_swap, "neg", 0), (_turn, "transpose", None)])
-def test_a_wrong_tile_on_another_grid_names_its_site(tmp_path, monkeypatch, fault, site, slot):
-    """A table tile of the other head, the panel of the other head, and a folded layout read backwards."""
+@pytest.mark.parametrize("fault, site, slot, use, rows", [
+    (_swap, "mul", 1, _rotary, 5), (_swap, "neg", 0, _rotary, 5), (_turn, "transpose", None, _rotary, 5),
+    (_swap, "sigmoid", 0, _squash, 64)])
+def test_a_wrong_tile_on_another_grid_names_its_site(tmp_path, monkeypatch, fault, site, slot, use, rows):
+    """A table tile of the other head, the panel of the other head, a folded layout read backwards, and the
+    panel of the other head under a reader that keeps its grid."""
     from atlas_mlir_native import window_panels
 
     panelize = window_panels.panelize
@@ -1006,7 +1016,7 @@ def test_a_wrong_tile_on_another_grid_names_its_site(tmp_path, monkeypatch, faul
 
     monkeypatch.setattr(window_panels, "panelize", faulty)
     with pytest.raises(ValueError, match=rf"source sites \['{site}'"):
-        _capture_heads(tmp_path, _rotary)
+        _capture_heads(tmp_path, use, rows)
 
 
 def test_site_permissions_reach_placed_tiles(tmp_path):
