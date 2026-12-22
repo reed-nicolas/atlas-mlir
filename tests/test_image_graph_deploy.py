@@ -978,3 +978,56 @@ def test_fixtures_must_compile_to_one_program(tmp_path):
         same_program(tmp_path / "first", kit("baked image", "other", "host"), 1)
     with pytest.raises(Refusal, match="fixture 1 .* fixture 0: host object __merlin_host_0"):
         same_program(tmp_path / "first", kit("baked host", "image", "other"), 1)
+
+
+def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deployed, tmp_path, capsys):
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
+    from merlin.runtime.device_image import load_image
+
+    design, cases = deployed
+    options = dict(design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    # Nine packed rows meet eight columns. The plan is one loop that holds the columns, and with the packs in the image
+    # the compiler has too few working registers for eight held lines.
+    source = tmp_path / "packed.mlir"
+    source.write_text(_grid(design, 9, 8, 12, pack=pack))
+    assert len(plan_images(PlacedProgram(source.read_text(), design), image_capacity(design))) == 1
+    record = link(source, tmp_path / "packed", **options)
+    assert "atlas_image_0 is cut again, the compiler refused it" in capsys.readouterr().err
+    assert len(record["groups"]) > 1
+    assert [i for group in record["groups"] for i in group["indices"]] == list(range(9 * 12 + 9 * 8 * 12))
+
+    # One plain tile at the end of each packed row leaves the row without one stride, so the image is straight-line code.
+    source = tmp_path / "mixed.mlir"
+    source.write_text(_grid(design, 1, 2, 70, pack=pack, plain=1))
+    record = link(source, tmp_path / "mixed", **options)
+    assert "cut again" not in capsys.readouterr().err
+    for group in record["groups"]:
+        assert "loop" not in load_image(tmp_path / "mixed" / group["symbol"] / "compiled/compile.json", design).abi
+
+
+@pytest.mark.parametrize("reason", (
+    "atlas-opt died with <Signals.SIGSEGV: 11>", "timed out after 600s",
+    "result 0 of the looped image differs from a replay of its placed tiles",
+    # A loop that never ends runs out of steps in the evaluator, which is no refusal of the compiler.
+    "step budget 4000000 exhausted at block 3, operation 0 (atlas_virtual.branch)"))
+def test_only_a_refusal_of_the_compiler_cuts_a_loop_again(deployed, tmp_path, monkeypatch, reason):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 40, 4))
+    program, capacity = PlacedProgram(source.read_text(), design), image_graph.image_capacity(design)
+    images = len(image_graph.plan_images(program, capacity))
+    assert image_graph._looped(program, program.dispatches, capacity)  # two held rows meet 40 columns
+    compiled = []
+
+    def compiler(root, path, *args, **kwargs):
+        compiled.append(path)
+        raise RuntimeError(reason)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    with pytest.raises(RuntimeError, match=re.escape(reason)):
+        image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                         context=cases[0]["source"].with_name("context.json"))
+    assert len(compiled) <= images
