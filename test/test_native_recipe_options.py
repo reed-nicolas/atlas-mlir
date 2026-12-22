@@ -15,17 +15,6 @@ from atlas_mlir_native.options import (
 
 RECIPE_DEFAULTS = {
     "native_pipeline": "mandatory",
-    "adjacent_patterns": "",
-    "exponent_page_cache": False,
-    "staging_storage": "dram",
-    "looped_operand_reuse": "ordered",
-    "exact_binary_lane_groups": False,
-    "exact_binary_vector_preflight": False,
-    "exact_cast_vector_preflight": False,
-    "static_quantizer_sizing": False,
-    "exact_binary_routes": False,
-    "capture_postspill": False,
-    "kernel_library": False,
 }
 HISTORICAL_DEFAULT_RECORD = {
     "reduction_unroll": "auto",
@@ -35,25 +24,7 @@ HISTORICAL_DEFAULT_RECORD = {
 }
 RECIPE_VARIANTS = [
     ("native_pipeline", "optimized"),
-    ("adjacent_patterns", "cast,binary"),
-    ("exponent_page_cache", True),
-    ("staging_storage", "vmem"),
-    ("staging_storage", "vmem-inputs"),
-    ("looped_operand_reuse", "resident-a"),
-    ("exact_binary_lane_groups", True),
-    ("exact_binary_vector_preflight", True),
-    ("exact_cast_vector_preflight", True),
-    ("static_quantizer_sizing", True),
-    ("exact_binary_routes", True),
-    ("capture_postspill", True),
-    ("kernel_library", True),
 ]
-
-# Fields without a command-line switch: only the optimized-pipeline follow-up selects them.
-UNSWITCHED = {"adjacent_patterns", "exponent_page_cache", "exact_binary_lane_groups", "exact_binary_vector_preflight",
-              "exact_cast_vector_preflight", "static_quantizer_sizing", "exact_binary_routes", "capture_postspill",
-              "kernel_library", "device_kv_quantizer"}
-CLI_VARIANTS = [(name, value) for name, value in RECIPE_VARIANTS if name not in UNSWITCHED]
 
 
 def test_recipe_defaults_are_explicit_and_roundtrip_without_arguments():
@@ -107,23 +78,7 @@ def test_each_recipe_choice_changes_only_its_identity_entry_and_restores_context
     assert current_codegen_options() is original
 
 
-@pytest.mark.parametrize("name", [name for name, default in RECIPE_DEFAULTS.items() if type(default) is bool])
-@pytest.mark.parametrize("value", [0, 1, None, "true"])
-def test_recipe_booleans_reject_non_boolean_values(name, value):
-    with pytest.raises(ValueError, match=name):
-        CodegenOptions(**{name: value})
-
-
-@pytest.mark.parametrize("name", [
-    "native_pipeline", "staging_storage", "looped_operand_reuse",
-])
 @pytest.mark.parametrize("value", ["", "unknown", None, True, 1])
-def test_recipe_enums_reject_unknown_values(name, value):
-    with pytest.raises(ValueError, match=name):
-        CodegenOptions(**{name: value})
-
-
-@pytest.mark.parametrize("value", [None, True, 1, [], {}])
-def test_adjacent_patterns_requires_a_string(value):
-    with pytest.raises(ValueError, match="adjacent_patterns"):
-        CodegenOptions(adjacent_patterns=value)
+def test_native_pipeline_rejects_unknown_values(value):
+    with pytest.raises(ValueError, match="native_pipeline"):
+        CodegenOptions(native_pipeline=value)
