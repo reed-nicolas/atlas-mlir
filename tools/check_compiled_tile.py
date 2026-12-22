@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import inspect
 import json
 import os
@@ -28,6 +28,7 @@ CHECK_DIRECTORY = "arc"
 _ARC_LOCK = Lock()
 sys.path.insert(0, str(ROOT / "python"))
 
+from atlas_mlir.exactness.penguin_model import verify_runner
 from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
 
 
@@ -52,11 +53,6 @@ def _platform(*, modelir=None, model=None, state=None, arc=None):
 
 def _sha(data):
     return sha256(data).hexdigest()
-
-
-def _executable_digest(executable):
-    with executable.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
 
 
 def _frame(abi, inputs, output_buffers):
@@ -204,21 +200,18 @@ def bind_image(
     image: DeviceImage, signature: FunctionType, *, design: Design,
     modelir: Path | None = None, model: Path | None = None, state: Path | None = None,
     arc: Path | None = None, native_bin: Path | None = None, max_cycles: int = 20000,
-    penguin: Path | None = None, penguin_sha256: str | None = None, timeout: float = 120,
+    penguin: Path | None = None, timeout: float = 120,
 ):
     """Bind one compiled image to a selected Atlas execution platform."""
     from atlas_mlir_native.tile_abi import TileABI
 
-    if (penguin is None) != (penguin_sha256 is None):
-        raise ValueError("select a Penguin executable with its expected SHA-256")
     if penguin is None:
         modelir, model, state = _platform(modelir=modelir, model=model, state=state, arc=arc)
     else:
         if any(option is not None for option in (arc, modelir, model, state)) or timeout <= 0:
             raise ValueError("select one Atlas platform and a positive timeout")
         penguin = Path(penguin).resolve(strict=True)
-        if not penguin.is_file() or _executable_digest(penguin) != penguin_sha256:
-            raise ValueError("Atlas Penguin model differs from its executable pin")
+        penguin_sha256 = verify_runner(penguin)
     native_bin = Path(native_bin or os.environ.get("ATLAS_OOT_BIN_DIR", ROOT / "build/bin"))
     mappings = _mappings(image.record)
     matrix = tuple(mapping for mapping in mappings if mapping in design.software["mappings"])
