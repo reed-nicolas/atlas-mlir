@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -46,7 +47,8 @@ from .toolchain import bin_dir, data_root
 
 ROOT = data_root()
 # How the OOT compiler refuses an image that a smaller one can avoid.
-TOO_LARGE = re.compile("exhausted|limit (reached|exceeded)|emitted image exceeds")
+TOO_LARGE = re.compile("exhausted|limit (reached|exceeded)|emitted image exceeds|"
+                       "insufficient non-spillable working registers")
 # The most held lines that a loop is planned with. A held line keeps a partial and a bias in the VMEM slots that hold
 # its tiles. This and the bound of `_held` are fitted to what the native compiler took, and they only save compiles:
 # an image that it refuses is cut again.
@@ -213,11 +215,20 @@ def _held(program, rows, chains, capacity):
     tiles = sum(v.type.element_type.bitwidth == 8 for v in inputs)
     slots = len(inputs) - tiles + tiles // 2 + 2 + len(outputs)
     return (all(inside.get(v.owner, True) for c in chains for v in c["row"])
+            and len({v.owner in inside for c in chains for v in c["row"]}) == 1
             and not any(v.owner in inside for c in chains for v in (*c["column"], *c["biases"]))
             and len(outputs) == len(chains)
             and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["spill_bytes"]
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["frame_bytes"])
+
+
+def _looped(program, rows, capacity):
+    """The chains of an image that is one rectangle which the native loop holds, or None."""
+    chains = _chains(rows)
+    if chains and chains[-1]["end"] == len(rows) and _rectangle(chains) and _held(program, rows, chains, capacity):
+        return chains
+    return None
 
 
 def _loop_cuts(program, rows, chains, capacity):
@@ -385,13 +396,18 @@ def plan_images(program, capacity):
 
 
 def _recut(program, selection, refused, capacity):
-    """Cut each refused image in two at the chain end nearest its middle."""
+    """Cut each refused image in two at the chain end nearest its middle. A loop that holds more than straight-line
+    code takes becomes straight-line images."""
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
             groups.append(indices)
             continue
         rows = [program.dispatches[i] for i in indices]
+        if not _fits(program, rows, capacity):
+            cuts = _cuts(program, rows, capacity)
+            groups += [indices[a:b] for a, b in zip(cuts, cuts[1:])]
+            continue
         middle = min(_sinks(rows)[:-1] or range(1, len(rows)), key=lambda end: abs(2 * end - len(rows)))
         for first, half in (0, rows[:middle]), (middle, rows[middle:]):
             # A cut can add ports, so each half is planned again.
@@ -551,9 +567,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
         rows = [program.dispatches[i] for i in indices]
-        chains = _chains(rows)
-        if not _fits(program, rows, capacity) and not (chains and chains[-1]["end"] == len(rows) and _rectangle(
-                chains) and _held(program, rows, chains, capacity)):
+        if not _fits(program, rows, capacity) and not _looped(program, rows, capacity):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
 
     out.mkdir(parents=True, exist_ok=True)
@@ -583,6 +597,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
             for indices, symbol in selection.items():
                 if symbol in refused and len(indices) == 1:
                     raise refused[symbol]
+            for symbol, refusal in refused.items():
+                reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
+                print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
             selection = _recut(program, selection, refused, capacity)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)

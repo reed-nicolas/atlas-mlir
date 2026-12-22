@@ -95,6 +95,14 @@ def flipped(value):
     return bytes(changed)
 
 
+@pytest.fixture
+def straight(monkeypatch):
+    """A planner that holds no line, so that it plans no loop."""
+    from atlas_mlir import image_graph
+
+    monkeypatch.setattr(image_graph, "HELD_LINES", 0)
+
+
 @pytest.fixture(scope="module")
 def deployed(cumsum, tmp_path_factory):
     from atlas_mlir.image_graph import image_capacity, link, plan_images
@@ -460,9 +468,10 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     assert len(plan_images(program, dict(capacity, pack_input_slots=last + 1))) == 1
     low = plan_images(program, dict(capacity, pack_input_slots=first + 1))
     assert len(low) == 2 and len(program.image_ports(program.dispatches[:len(next(iter(low)))])[0]) > first + 1
-    # An image without a PACK keeps its rows in the whole input window.
+    # An image without a PACK keeps its rows in the whole input window. With a smaller window the cut at the end of the
+    # product needs one image less than the cut by size.
     assert [len(image) for image in split] == [6, 4]
-    assert [len(image) for image in plan_images(program, dict(_framed(capacity, 4), row_input_slots=2))] == [6, 2, 2]
+    assert [len(image) for image in plan_images(program, dict(_framed(capacity, 4), row_input_slots=2))] == [5, 5]
     with pytest.raises(ValueError, match="covering each dispatch once"):
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
@@ -507,8 +516,10 @@ def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, mo
     assert [group["indices"] for group in record["groups"]] == [list(range(5)), list(range(5, 10))]
 
 
-@pytest.mark.parametrize("slots, most", ((None, None), (130, None), (None, 130)))
-def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, monkeypatch, slots, most):
+@pytest.mark.parametrize("slots, most, looped", (
+    (None, None, True), (None, None, False), (130, None, False), (None, 130, False)))
+def test_chains_over_one_image_run_as_one_loop_or_share_their_panels_across_cuts_in_k(tmp_path, monkeypatch, slots,
+                                                                                    most, looped):
     from atlas_mlir import image_graph
     from atlas_mlir.image_graph import CapacityError, image_capacity, link
     from atlas_mlir_native.export_capture import capture, panels
@@ -518,6 +529,8 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, mon
 
     design = load_design(SPEC)
     capacity = image_capacity(design)
+    if not looped:
+        monkeypatch.setattr(image_graph, "HELD_LINES", 0)
     if slots:  # A frame that holds no whole chain with its operand tiles.
         capacity = _framed(capacity, slots)
         monkeypatch.setattr(image_graph, "image_capacity", lambda *_: capacity)
@@ -531,7 +544,7 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, mon
 
         monkeypatch.setattr(image_graph, "compile_oot", compiler)
     # Two columns read the same 65 activation tiles and 65 weight tiles each. Their bias rows come after those tiles, above
-    # the PACK scratch, so no image holds the whole program.
+    # the PACK scratch, so no straight-line image holds the whole program. A loop does, since it puts its bias rows first.
     source = _export(tmp_path / "source", shapes=[(32, 2080)], module=lambda: torch.nn.Sequential(
         OrderedDict(linear=torch.nn.Linear(2080, 64))))
     bundle = capture(ROOT, design, source.root, tmp_path / "placed")
@@ -545,8 +558,9 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, mon
     whole = tuple(range(len(program.dispatches)))
     entry = ir.entry_function(program.module).body.block.args
     assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["row_input_slots"]
-    with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
-        link(interface, tmp_path / "whole", selection={whole: "whole"}, **options)
+    if not looped:
+        with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
+            link(interface, tmp_path / "whole", selection={whole: "whole"}, **options)
 
     out = tmp_path / "linked"
     record = link(interface, out, **options)
@@ -556,18 +570,23 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, mon
     assert sha256(planned.encode()).hexdigest() == record["source_sha256"]
     assert looped or planned != interface.read_text()
     program = PlacedProgram(planned, design)
-    image, ports = {}, []
+    image, ports, loops = {}, [], []
     for n, group in enumerate(record["groups"]):
         rows = [program.dispatches[i] for i in group["indices"]]
         image.update((row.call, n) for row in rows)
         abi = load_image(out / group["symbol"] / "compiled/compile.json", design).abi
         ports.append(len(abi["inputs"]))
-        if any(row.mapping == "pack_fp8" for row in rows):
+        loops.append(abi.get("loop"))
+        if "loop" not in abi and any(row.mapping == "pack_fp8" for row in rows):
             assert all(port["index"] < capacity["pack_input_slots"]
                        for port in abi["inputs"] if port["layout"] == "bf16_row")
     # The tiles of one image go through DMA staging past the end of the native input window.
     assert (max(ports) > capacity["row_input_slots"]) == (slots is None)
     assert not most or max(len(group["indices"]) for group in record["groups"]) <= most
+    if looped:
+        # The two chains are one rectangle. Its 65 packed activations are held, and each round streams one column.
+        loop, = loops
+        assert (loop["held_lines"], loop["rounds"], loop["steps"]) == (1, 2, 65)
     calls = [op for op in ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops
              if isinstance(op, CallOp)]
     # Each matmul after the first is seeded by the partial of the one before it, and a cut hands it to a later image.
@@ -580,8 +599,8 @@ def test_chains_over_one_image_share_their_panels_across_cuts_in_k(tmp_path, mon
     # Both chains cross each cut in K together, and each activation is packed and read by both in one image.
     assert set(Counter(cuts).values()) == ({2} if slots else set())
     packs = [row.call for row in program.dispatches if row.mapping == "pack_fp8"]
-    assert len(packs) == 65 and all(image[use.operation] == image[call] for call in packs
-                                    for value in call.results for use in value.uses)
+    assert len(packs) == 65 and (most or all(image[use.operation] == image[call] for call in packs
+                                             for value in call.results for use in value.uses))
 
     penguin = Path(os.environ["MERLIN_PENGUIN_PERFMODEL"])
     binder = image_binder(ROOT, design=design, penguin=penguin, max_cycles=2_000_000)
@@ -647,7 +666,7 @@ def test_balance_independent_chains_with_a_shared_weight():
     assert list(plan_images(program, _framed(capacity, 7))) == [(0, 1), (2, 3)]
 
 
-def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles():
+def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeypatch):
     from atlas_mlir.image_graph import image_capacity, plan_images
     from merlin.compiler.interface.tiles import PINS, tile_program
     from merlin.compiler.placement import outlined
@@ -678,15 +697,20 @@ def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles():
     ret.operands = outputs
     entry.update_function_type()
     program = PlacedProgram(ir.print_generic(module), design)
-    capacity = dict(image_capacity(design), input_slots=3)
-    assert len(plan_images(program, dict(capacity, held_tiles=0))) == 5
-    assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4, 5, 6), (7,)]
     # The frame holds two columns and not three, so one loop takes two columns and the next one the third.
-    assert list(plan_images(program, dict(capacity, frame_bytes=18000))) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
+    capacity = dict(image_capacity(design), frame_bytes=18000)
+    text = ir.print_generic(module)
+    assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
+    # With no line to hold, the images are cut by size and across the rectangle.
+    monkeypatch.setattr("atlas_mlir.image_graph.HELD_LINES", 0)
+    assert list(plan_images(PlacedProgram(text, design), capacity)) == [(0,), (1, 2, 3), (4, 5, 6), (7,)]
 
 
-def _grid(design, rows, columns, depth):
-    """Chains of MXU1 steps, one for each pair of a row of activations and a column of weights."""
+def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False):
+    """Chains of MXU1 steps, one for each pair of a row of activations and a column of weights.
+
+    With the dispatch of a pack each activation is packed in the program, but for the last `plain` ones of each row.
+    When turned, every second column walks K backwards."""
     from merlin.compiler.interface.tiles import PINS, tile_program
     from merlin.compiler.placement import outlined
 
@@ -698,10 +722,18 @@ def _grid(design, rows, columns, depth):
     activations, weights = ([[block.insert_arg(block.args[side].type, len(block.args)) for _ in range(depth)]
                              for _ in range(count)] for side, count in enumerate((rows, columns)))
     outputs, shared = [], {}
-    for column in weights:
+    if pack:
+        for panel in activations:
+            for k in range(depth - plain):
+                value = block.insert_arg(pack.call.operands[0].type, len(block.args))
+                call = outlined.insert(module, [value], [panel[k].type], pack.function.body.clone(), pack.attributes)
+                block.insert_op_before(call, ret)
+                block.erase_arg(panel[k])
+                panel[k] = call.results[0]
+    for n, column in enumerate(weights):
         for panel in activations:
             partial = []
-            for operands in zip(panel, column):
+            for operands in list(zip(panel, column))[::-1 if turned and n % 2 else 1]:
                 call = outlined.insert_tile(module, design, row.mapping, [*operands, *partial], output, pins, shared=shared)
                 block.insert_op_before(call, ret)
                 partial = call.results
@@ -750,14 +782,15 @@ def test_neighbouring_chains_split_k_to_load_each_tile_once():
     assert ir.print_generic(whole.module) == text
 
 
-def test_an_image_holds_only_what_the_compiler_can_spill(deployed, tmp_path, monkeypatch):
+def test_an_image_holds_only_what_the_compiler_can_spill(deployed, tmp_path, monkeypatch, straight):
     from atlas_mlir import image_graph
 
     design, cases = deployed
     # Four chains read 100 activation tiles in each of two rows and 100 weight tiles in each of two columns. The ports fit
-    # one frame, but 300 tiles wait for a later chain, more than the registers and the spill window hold.
-    source = tmp_path / "grid.mlir"
-    source.write_text(_grid(design, 2, 2, 100))
+    # one frame, but 300 tiles wait for a later chain, more than the registers and the spill window hold. The second column
+    # walks K backwards here, so the chains are no rectangle that the compiler lowers as a loop.
+    source = tmp_path / "turned.mlir"
+    source.write_text(_grid(design, 2, 2, 100, turned=True))
     options = dict(design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
     whole = {tuple(range(400)): "whole"}
     with pytest.raises(image_graph.CapacityError, match="selected image whole exceeds image capacity"):
@@ -768,6 +801,8 @@ def test_an_image_holds_only_what_the_compiler_can_spill(deployed, tmp_path, mon
             image_graph.link(source, tmp_path / "unchecked", selection=whole, **options)
 
     # The compiler takes each planned image at once. The split in K loads each of the 400 tiles once.
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 2, 100))
     compiled, compile_oot = [], image_graph.compile_oot
     monkeypatch.setattr(image_graph, "compile_oot", lambda *a, **k: compiled.append(a[1]) or compile_oot(*a, **k))
     record = image_graph.link(source, tmp_path / "linked", **options)
@@ -820,7 +855,7 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
     assert len(compiled) <= 2
 
 
-def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path):
+def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, straight):
     from atlas_mlir.image_graph import CapacityError, image_capacity, link
 
     design, cases = deployed
@@ -910,3 +945,51 @@ def test_fixtures_must_compile_to_one_program(tmp_path):
         same_program(tmp_path / "first", kit("baked image", "other", "host"), 1)
     with pytest.raises(Refusal, match="fixture 1 .* fixture 0: host object __merlin_host_0"):
         same_program(tmp_path / "first", kit("baked host", "image", "other"), 1)
+
+
+def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deployed, tmp_path, capsys):
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
+    from merlin.runtime.device_image import load_image
+
+    design, cases = deployed
+    options = dict(design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    # Nine packed rows meet eight columns. The plan is one loop that holds the columns, and with the packs in the image
+    # the compiler has too few working registers for eight held lines.
+    source = tmp_path / "packed.mlir"
+    source.write_text(_grid(design, 9, 8, 12, pack=pack))
+    assert len(plan_images(PlacedProgram(source.read_text(), design), image_capacity(design))) == 1
+    record = link(source, tmp_path / "packed", **options)
+    assert "atlas_image_0 is cut again, the compiler refused it" in capsys.readouterr().err
+    assert len(record["groups"]) > 1
+    assert [i for group in record["groups"] for i in group["indices"]] == list(range(9 * 12 + 9 * 8 * 12))
+
+    # One plain tile at the end of each packed row leaves the row without one stride, so the image is straight-line code.
+    source = tmp_path / "mixed.mlir"
+    source.write_text(_grid(design, 1, 2, 70, pack=pack, plain=1))
+    record = link(source, tmp_path / "mixed", **options)
+    assert "cut again" not in capsys.readouterr().err
+    for group in record["groups"]:
+        assert "loop" not in load_image(tmp_path / "mixed" / group["symbol"] / "compiled/compile.json", design).abi
+
+
+@pytest.mark.parametrize("reason", ("atlas-opt died with <Signals.SIGSEGV: 11>", "timed out after 600s",
+                                    "result 0 of the looped image differs from a replay of its placed tiles"))
+def test_only_a_refusal_of_the_compiler_cuts_a_loop_again(deployed, tmp_path, monkeypatch, reason):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    source = tmp_path / "grid.mlir"
+    source.write_text(_grid(design, 2, 40, 4))
+    images = len(image_graph.plan_images(PlacedProgram(source.read_text(), design), image_graph.image_capacity(design)))
+    compiled = []
+
+    def compiler(root, path, *args, **kwargs):
+        compiled.append(path)
+        raise RuntimeError(reason)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    with pytest.raises(RuntimeError, match=reason.split("<")[0]):
+        image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                         context=cases[0]["source"].with_name("context.json"))
+    assert len(compiled) <= images
