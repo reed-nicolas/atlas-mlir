@@ -126,6 +126,22 @@ def verify_placed_kit(kit, status):
             raise Refusal('placed image changed since qualification')
 
 
+def same_program(first, other, fixture):
+    """Each fixture is captured and compiled alone, so a value baked into one shows as another image or host object."""
+    def parts(out):
+        graph = json.loads((out / 'kit/application/image-graph.json').read_bytes())
+        images = {f"image {image['symbol']}": (image['compile_sha256'], image['input_sha256'])
+                  for image in graph['images']}
+        # The native library of a host region depends on the install, so compare the object the board runs.
+        return images | {f'host object {symbol}': region['rv64_sha256']
+                         for symbol, region in graph['host_regions'].items()}
+
+    ours, theirs = parts(first), parts(other)
+    differing = sorted(part for part in ours.keys() | theirs.keys() if ours.get(part) != theirs.get(part))
+    if differing:
+        raise Refusal(f'fixture {fixture} compiles to another program than fixture 0: ' + ', '.join(differing))
+
+
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
            runner_tools: Mapping[str, Path] | None = None, allow_retained=False) -> Path:
     from .deployment_pmu import export_profile
@@ -228,9 +244,10 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             if stages.fixture == 0:
                 status['fixtures'] = len(stages.source.fixtures)
                 for case in stages.source.fixtures[1:]:
-                    deploy(export, out=out / 'fixtures' / str(case.index), jtag=jtag,
-                           allow_host_vector=allow_host_vector, runner_tools=runner_tools,
-                           stages=stages.for_fixture(case.index))
+                    other = deploy(export, out=out / 'fixtures' / str(case.index), jtag=jtag,
+                                   allow_host_vector=allow_host_vector, runner_tools=runner_tools,
+                                   stages=stages.for_fixture(case.index))
+                    same_program(out, other, case.index)
             gate.verify()
         status['status'] = 'PACKAGED'
         if context.get('blocked'):
