@@ -3,6 +3,7 @@
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import accumulate
 import json
 import os
 from pathlib import Path
@@ -681,8 +682,7 @@ def _grid(design, rows, columns, depth):
 
 
 def test_neighbouring_chains_split_k_to_load_each_tile_once():
-    from atlas_mlir.image_graph import _cuts, image_capacity, plan_images
-    from merlin.compiler.placement import outlined
+    from atlas_mlir.image_graph import _cuts, image_capacity, order_by_plan, plan_images, rewrite
 
     design = load_design(SPEC)
     depth = 16
@@ -700,8 +700,13 @@ def test_neighbouring_chains_split_k_to_load_each_tile_once():
     chains = {call: n // depth for n, call in enumerate(row.call for row in program.dispatches)}
     plan = plan_images(program, capacity)
     calls = program.dispatches
-    assert calls == tuple(outlined.dispatches(program.module))
-    assert [i for image in plan for i in image] == list(range(len(chains)))
+    # Planning leaves the program as it is. Its text in the order of the plan is a program of its own.
+    assert ir.print_generic(program.module) == text and [row.call for row in calls] == list(chains)
+    order = [i for image in plan for i in image]
+    assert order != sorted(order) == list(range(len(chains)))
+    placed = PlacedProgram(rewrite(text, lambda module: order_by_plan(module, plan)), design)
+    reads = [[[v.index for v in row.call.operands[:2]] for row in rows] for rows in (placed.dispatches, calls)]
+    assert reads[0] == [reads[1][i] for i in order]
     # Eight steps of all four chains, then seven, then one. Each tile is loaded once, and two cuts carry four partials.
     assert [len(image) for image in plan] == [32, 28, 4]
     assert traffic(calls, plan) == [[32 * 1024, 4 * 2048], [28 * 1024 + 4 * 2048, 4 * 2048], [4 * 1024 + 4 * 2048, 4 * 2048]]
@@ -709,8 +714,8 @@ def test_neighbouring_chains_split_k_to_load_each_tile_once():
     for image in plan:
         order = [chains[calls[i].call] for i in image]
         assert order == sorted(order)
-    program.module.verify()
-    program.image_graph(plan)
+    ends = list(accumulate(map(len, plan), initial=0))
+    placed.image_graph({tuple(range(a, b)): symbol for a, b, symbol in zip(ends, ends[1:], plan.values())})
     # Chains that share an image already stay in the order of capture.
     whole = PlacedProgram(text, design)
     assert list(plan_images(whole, image_capacity(design))) == [tuple(range(len(chains)))]
