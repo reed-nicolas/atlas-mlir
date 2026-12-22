@@ -65,20 +65,20 @@ def test_only_a_bias_or_a_residual_add_is_marked_approved():
     assert goldens.named_adds(graph.graph) == {adds[0]: 'bias', adds[1]: 'residual_add'}
     engine = goldens.replay(hw, graph)
     engine.run(*args)
-    # The 2026-12-12 decision covers only these two. Every other sum gives its own basis.
+    # The 2026-12-12 decision covers only these two. Every other sum and constant gives its own basis.
     approved = {name for name, row in engine.rows.items() if row['approved_departure']}
-    assert approved == set(adds[:2]) and len(engine.rows) == 10
+    assert approved == set(adds[:2]) and len(engine.rows) == 11
     assert all(row['departure'] == (goldens.NAMED if name in approved else goldens.RULED)
                for name, row in engine.rows.items())
 
 
-def test_every_bf16_tensor_sum_truncates():
+def test_bf16_sums_and_constants_use_penguin_arithmetic():
     hw = goldens.hardware()
     rng = torch.Generator().manual_seed(3)
 
     class Adds(torch.nn.Module):
         def forward(self, x, y, shift):
-            return (x + y, shift[0] + x, x * y + x, x + 1, torch.add(x, y, alpha=2), x.float() + y.float(),
+            return (x + y, shift[0] + x, x * y + x, x + 1, x * 1.702, torch.add(x, y, alpha=2), x.float() + y.float(),
                     shift[0, 0] + shift[0, 1])
 
     args = tuple(torch.randn(n, 32, 32, generator=rng).bfloat16() for n in (2, 2, 1))
@@ -86,12 +86,12 @@ def test_every_bf16_tensor_sum_truncates():
     adds = [n.name for n in graph.graph.nodes if n.target == torch.ops.aten.add.Tensor]
     engine = goldens.replay(hw, graph)
     actual, exported = engine.run(*args), Adds()(*args)
-    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 3 + [True] * 4
-    assert list(engine.rows) == adds[:3]
+    assert [torch.equal(a, b) for a, b in zip(actual, exported, strict=True)] == [False] * 5 + [True] * 3
+    assert list(engine.rows) == [*adds[:4], "mul_1"]
     for row, a, b in zip(engine.rows.values(), actual, exported):
-        assert row["program"] == "add" and not row["approved_departure"] and row["largest_bf16_steps"] == 1
+        assert not row["approved_departure"] and row["largest_bf16_steps"] == 1
         assert row["words_changed"] == int((a != b).sum()) and row["words"] == 2048
-    for a, b in zip(goldens.replay(hw, graph, truncate=False).run(*args), exported, strict=True):
+    for a, b in zip(goldens.replay(hw, graph, depart=False).run(*args), exported, strict=True):
         assert torch.equal(a, b)
 
 

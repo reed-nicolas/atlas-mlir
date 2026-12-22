@@ -24,7 +24,7 @@ SOURCES = {
 VARIANT = 'numba'
 UNITS = ('mxu0', 'mxu1')
 NAMED = 'BF16 adds truncate, decided 2026-12-12 for bias and residual adds'
-RULED = 'applied to other BF16 adds 2026-12-21'
+RULED = 'applied to other BF16 adds and to rounded constants 2026-12-21'
 
 
 def digest(path):
@@ -121,10 +121,14 @@ def named_adds(graph):
     return sites
 
 
-def _truncates(node):
-    """VADD_BF16 truncates every sum of BF16 tensors. FX rounds it to the nearest value."""
-    return (node.target == torch.ops.aten.add.Tensor and not node.kwargs and node.meta['val'].ndim > 1 and all(
-        isinstance(arg, torch.fx.Node) and arg.meta['val'].dtype == torch.bfloat16 for arg in node.args))
+def _departs(node):
+    """VADD_BF16 truncates each BF16 sum, and a constant is rounded to BF16 before a sum or a product."""
+    aten = torch.ops.aten
+    if node.target not in (aten.add.Tensor, aten.mul.Tensor) or node.kwargs or node.meta['val'].ndim < 2:
+        return False
+    tensors = [arg for arg in node.args if isinstance(arg, torch.fx.Node)]
+    return (all(arg.meta['val'].dtype == torch.bfloat16 for arg in tensors)
+            and (node.target == aten.add.Tensor or len(tensors) == 1))
 
 
 def difference(value, exported):
@@ -152,8 +156,10 @@ def _row(target, args, kwargs):
     _, rtl = penguin()
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
-    if target == aten.add.Tensor:
-        return torch.from_numpy(binary("add", *(v.view(torch.uint16).numpy() for v in args))).view(torch.bfloat16)
+    if target in (aten.add.Tensor, aten.mul.Tensor):
+        x, y = (v if isinstance(v, torch.Tensor) else torch.tensor(v, dtype=torch.float32).bfloat16() for v in args)
+        words = binary(target._schema.name.removeprefix("aten::"), *(v.view(torch.uint16).numpy() for v in (x, y)))
+        return torch.from_numpy(words).view(torch.bfloat16)
     value = args[0]
     if value.dtype != torch.bfloat16 or value.ndim < 2:
         raise ValueError("row replay requires BF16 rows")
@@ -244,7 +250,7 @@ def _rms_chains(graph):
     return chains
 
 
-def replay(hw, graph, units=None, *, truncate=True):
+def replay(hw, graph, units=None, *, depart=True):
     """Replay the captured graph with the authorized matrix and vector arithmetic."""
     named = named_adds(graph.graph)
 
@@ -264,7 +270,7 @@ def replay(hw, graph, units=None, *, truncate=True):
             if units is not None and n.name in units:
                 self.unit = units[n.name][1]
             aten = torch.ops.aten
-            lane = truncate and _truncates(n)
+            lane = depart and _departs(n)
             if lane or n.op == "call_function" and n.target in (
                     aten.gelu.default, aten.silu.default, aten.sigmoid.default, aten.softmax.int,
                     aten._softmax.default, aten.layer_norm.default, aten.rms_norm.default):
@@ -351,15 +357,15 @@ def produce(fx, out, selected=None):
             goldens[name] = value.contiguous()
         # The export's own MXU1 fixtures round these adds.
         rounded = values
-        if any(row['program'] == 'add' for row in engine.rows.values()):
-            rounded = tree_leaves(replay(hw, graph, units, truncate=False).run(*args))
+        if any(row['program'] in ('add', 'mul') for row in engine.rows.values()):
+            rounded = tree_leaves(replay(hw, graph, units, depart=False).run(*args))
         records.append({'case': index, 'contractions': engine.calls, 'relu_clamps': engine.clamps,
                         'bf16_vpu_rows': engine.rows,
                         'inputs': {k: tensor_digest(fixtures[k]) for k in inputs},
                         'outputs': {k: tensor_digest(goldens[k]) for k in outputs},
                         'outputs_against_export': {k: difference(goldens[k], fixtures[k]) for k in outputs
                                                    if goldens[k].dtype == torch.bfloat16},
-                        'outputs_with_exported_adds': {
+                        'outputs_with_exported_rounding': {
                             k: tensor_digest(v) for k, v in zip(outputs, rounded, strict=True)}})
     out.mkdir(parents=True, exist_ok=False)
     target = out / 'goldens.safetensors'
@@ -370,8 +376,8 @@ def produce(fx, out, selected=None):
                           'export_policy': {k: v for k, v in policy.get('runtime', {}).get('chip_options', {}).items()
                                             if k.startswith('chip_vadd')},
                           'decision': 'The export policy asks for nearest rounding on residual adds. Truncation was '
-                                      'decided 2026-12-12 for bias and residual adds. Every other sum '
-                                      'names its own basis in bf16_vpu_rows.'},
+                                      'decided 2026-12-12 for bias and residual adds. Every other sum and every '
+                                      'rounded constant names its own basis in bf16_vpu_rows.'},
             'baseline_exact': True, 'goldens_sha256': digest(target), 'cases': records}
     (out / 'seal.json').write_text(json.dumps(seal, indent=2, sort_keys=True) + '\n')
     return seal

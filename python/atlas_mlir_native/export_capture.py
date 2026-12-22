@@ -162,18 +162,21 @@ def _crop(parts, shape):
 def _check_lanes(node):
     result = node.meta["val"]
     if (node.kwargs or result.ndim < 2 or not result.numel() or result.device.type != "cpu"
-            or any(not isinstance(arg, torch.fx.Node) or arg.meta["val"].dtype != BF16 for arg in node.args)):
-        return "requires nonempty CPU BF16 tensors and a result of rank two or more"
+            or any(arg.meta["val"].dtype != BF16 if isinstance(arg, torch.fx.Node) else type(arg) not in (int, float)
+                   for arg in node.args)):
+        return "requires nonempty CPU BF16 tensors or constants and a result of rank two or more"
 
 
-def _lanes(operation, x, y=None):
+def _lanes(operation, x, y):
     """Run a lane operation on the padded panels of logical host values."""
-    shape = x.shape if y is None else torch.broadcast_shapes(x.shape, y.shape)
-    lhs, rhs = (v if v is None else _split(v if v.shape == shape else v.expand(shape)) for v in (x, y))
-    return _crop([operation(*tiles) for tiles in zip(lhs, rhs or [None] * len(lhs), strict=True)], shape)
+    if not isinstance(y, torch.Tensor):
+        return _crop([operation(tile, None, vector_capture.bf16_word(y)) for tile in _split(x)], x.shape)
+    shape = torch.broadcast_shapes(x.shape, y.shape)
+    lhs, rhs = (_split(v if v.shape == shape else v.expand(shape)) for v in (x, y))
+    return _crop([operation(*tiles) for tiles in zip(lhs, rhs, strict=True)], shape)
 
 
-def _product(x, y=None):
+def _product(x, y=-1):  # A negation multiplies by -1, which keeps signed zeros.
     return _lanes(vector_capture.mul_bf16, x, y)
 
 
@@ -379,7 +382,7 @@ class _ExportQuantizer(RowQuantizer):
             report = node.meta.get("m2m_authored_annotation")
             if report and report["status"] == "refused":
                 if node.target in _LANES:
-                    # Literals and wider types stay on the host as exported.
+                    # The site stays on the host as exported, and the receipt gives the reason.
                     del node.meta["m2m_authored_annotation"]
                     continue
                 raise CaptureRefusal(f"{node.name} ({report['rule']}): {report['reason']}")
@@ -584,9 +587,9 @@ def _host_operations(source, reports):
     absorbed = {*chains, *(n for _, _, calls, checks in chains.values() for n in calls + checks)}
     sites, overloads = ({r[key] for r in reports} for key in ("site", "overload"))
     overloads -= {str(target) for target in _LANES}  # only these run on both sides
-    return [{"site": n.name, "target": str(n.target)} for n in source.graph.nodes
-            if n.op == "call_function" and n.target is not operator.getitem and n not in absorbed
-            and n.name not in sites and str(n.target) not in overloads]
+    return [{"site": n.name, "target": str(n.target)} | ({"reason": _check_lanes(n)} if n.target in _LANES else {})
+            for n in source.graph.nodes if n.op == "call_function" and n.target is not operator.getitem
+            and n not in absorbed and n.name not in sites and str(n.target) not in overloads]
 
 
 class _ChainSite:
@@ -835,10 +838,10 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         elif site.target in _LANES and site.name not in hosts:
             shape = tuple(site.meta["val"].shape)
             tiles = [claim(tile, _LANES[site.target]) for tile in uncrop(node, shape)]
-            for operand, column in zip((*site.args, None), zip(*tiles, strict=True)):
-                if operand is None:
-                    _require(not any(column), "changed negation factor")
-                    continue
+            operands = [arg for arg in site.args if isinstance(arg, torch.fx.Node)]
+            constant = () if len(operands) == 2 else (None, vector_capture.bf16_word((*site.args, -1)[1]))
+            _require(all(tuple(tile[len(operands):]) == constant for tile in tiles), "changed lane constant")
+            for operand, column in zip(operands, zip(*tiles)):
                 value = unsplit(column, shape)
                 if tuple(operand.meta["val"].shape) != shape:
                     value, size = claim(value, torch.ops.aten.expand.default)
@@ -1090,7 +1093,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
         reference, evidence = _mxu1_outputs(bundle, case)
         record = json.loads((output / "goldens/seal.json").read_text())["cases"][case.index]
-        _require(record["outputs_with_exported_adds"] == {t.name: t.sha256() for t in reference},
+        _require(record["outputs_with_exported_rounding"] == {t.name: t.sha256() for t in reference},
                  "inconsistent MXU1 fixture replay")
     from . import row_capture
 

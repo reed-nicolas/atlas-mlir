@@ -207,7 +207,7 @@ class _HostSigmoid(torch.nn.Module):
 
     def forward(self, x):
         y = self.linear(x)
-        return y * torch.sigmoid(1.702 * y)
+        return y * torch.sigmoid(y - 1.702)
 
 
 class _CatSigmoid(torch.nn.Module):
@@ -220,7 +220,7 @@ class _CatSigmoid(torch.nn.Module):
 
 
 @pytest.mark.parametrize("module,shapes,host", [
-    (_HostSigmoid, [(1, 5, 32)], ["mul"]),
+    (_HostSigmoid, [(1, 5, 32)], ["sub"]),
     (_CatSigmoid, [(5, 24), (5, 16)], ["cat"]),
 ])
 def test_activation_at_a_host_boundary_takes_padded_panels(tmp_path, module, shapes, host):

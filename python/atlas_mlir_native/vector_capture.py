@@ -36,10 +36,24 @@ def _pack_fake(value, scale_code):
     return torch.empty_like(value, dtype=torch.float8_e4m3fn)
 
 
+def bf16_word(number):
+    """Round an FP32 constant to the nearest BF16, as Atlas takes every vector input."""
+    bits = int(np.float32(number).view(np.uint32))
+    return bits + 0x7fff + (bits >> 16 & 1) >> 16
+
+
+def _operand(tile, literal):
+    if (tile is None) == (literal is None):
+        raise ValueError("an Atlas lane takes one second operand")
+    return tile if literal is None else torch.tensor(literal, dtype=torch.uint16).view(torch.bfloat16)
+
+
 @torch.library.custom_op("atlas_contract::bias_bf16", mutates_args=())
-def bias_bf16(value: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+def bias_bf16(value: torch.Tensor, bias: torch.Tensor | None, literal: int | None = None) -> torch.Tensor:
+    """Add a BF16 tile, a row, or a constant given as its BF16 word."""
     from scripts.tile_flow.hw_fixtures import vadd_trunc
 
+    bias = _operand(bias, literal)
     if value.dtype != torch.bfloat16 or bias.dtype != torch.bfloat16:
         raise ValueError("Atlas truncating bias requires BF16 lanes")
     bits = vadd_trunc(value.view(torch.uint16).int(), bias.view(torch.uint16).int())
@@ -47,20 +61,21 @@ def bias_bf16(value: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
 
 
 @bias_bf16.register_fake
-def _bias_fake(value, bias):
+def _bias_fake(value, bias, literal=None):
     return torch.empty_like(value)
 
 
 @torch.library.custom_op("atlas_contract::mul_bf16", mutates_args=())
-def mul_bf16(x: torch.Tensor, y: torch.Tensor | None) -> torch.Tensor:
-    """Multiply matching BF16 tiles, or negate one."""
-    if x.dtype != torch.bfloat16 or y is not None and (y.dtype != x.dtype or y.shape != x.shape):
+def mul_bf16(x: torch.Tensor, y: torch.Tensor | None, literal: int | None = None) -> torch.Tensor:
+    """Multiply by a matching BF16 tile, or by a constant given as its BF16 word."""
+    factor = _operand(y, literal)
+    if x.dtype != torch.bfloat16 or factor.dtype != x.dtype or y is not None and y.shape != x.shape:
         raise ValueError("Atlas products require matching BF16 lanes")
-    return -x if y is None else x * y
+    return x * factor
 
 
 @mul_bf16.register_fake
-def _mul_fake(x, y):
+def _mul_fake(x, y, literal=None):
     return torch.empty_like(x)
 
 
@@ -81,15 +96,13 @@ def decompositions():
     def add(operands, metadata, name):
         from merlin.compiler.interface.elementwise import emit_add
 
-        init, body = emit_add(*operands, rounding="truncate")
+        init, body = emit_add(*operands, *metadata["_fx_args"][2:], rounding="truncate")
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="bias")
 
     def multiply(operands, metadata, name):
         from merlin.compiler.interface.elementwise import emit_binary
 
-        # A lone operand is a negation, which multiplies by -1 to keep signed zeros.
-        x, y = operands if len(operands) == 2 else (*operands, 0xbf80)
-        init, body = emit_binary("multiply", x, y)
+        init, body = emit_binary("multiply", *operands, *metadata["_fx_args"][2:])
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="mul")
 
     return {
