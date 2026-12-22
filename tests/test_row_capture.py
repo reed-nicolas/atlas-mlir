@@ -330,7 +330,7 @@ def test_lanes_share_their_overloads_with_host_arithmetic(tmp_path):
     assert list(reasons) == ["mul_5"] and "requires nonempty CPU BF16 or FP32" in reasons["mul_5"]
     origins = export_capture.lineage(source, deployed, reports, {}, design)
     export_capture.convert_checked(deployed, inputs, {r["site"]: origins[r["site"]] for r in reports}, design,
-                                   vector_capture.decompositions())
+                                   vector_capture.decompositions(design))
     with pytest.raises(ValueError, match="changed operand edge"):
         export_capture.lineage(source, deployed, reports[:-1], {}, design)
     tile = next(n for n in deployed.graph.nodes if n.target == torch.ops.atlas_contract.mul_bf16.default
