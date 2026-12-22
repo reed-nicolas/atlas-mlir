@@ -405,3 +405,19 @@ def test_spelled_softmax_reduces_only_its_logical_row(width):
     changed = _spelled(design, x)
     assert changed[0, 0, 0, 0] != actual[0, 0, 0, 0]
     assert torch.equal(changed[0, 1], actual[0, 1])
+
+
+@pytest.mark.parametrize("model", [torch.nn.SiLU(), torch.nn.Sigmoid(), torch.nn.GELU()])
+def test_deployment_refuses_fp32_activation_panels(model):
+    from atlas_mlir.exactness.goldens import _row
+    from atlas_mlir_native import export_capture as capture
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    x = torch.randn((1, 35, 48), generator=torch.Generator().manual_seed(9))
+    source = torch.export.export(model, (x,))
+    q = quantizer(design, rows, quantizer_type=capture._ExportQuantizer)
+    with pytest.raises(capture.CaptureRefusal, match="requires BF16"):
+        rewrite(source, q)
+    target, = (n.target for n in source.graph.nodes if n.op == "call_function")
+    with pytest.raises(ValueError, match="requires BF16"):
+        _row(target, (x,), {})

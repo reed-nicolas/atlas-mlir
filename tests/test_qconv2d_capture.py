@@ -255,7 +255,7 @@ def test_window_linear_keeps_single_panel_crop():
     x = graph.placeholder("x")
     conv = graph.call_module("conv", (x,))
     conv.meta["m2m_authored_annotation"] = {"rule": "atlas.qconv2d"}
-    linear = graph.call_module("linear", (conv,))
+    linear = graph.call_module("linear", (conv, None, None, None, None, "bfloat16", "atlas_e4m3"))
     linear.meta.update(m2m_authored_annotation={"rule": "atlas.qlinear"}, val=torch.empty(1, 2))
     graph.output((linear,))
     model = torch.fx.GraphModule({"conv": torch.nn.Identity(), "linear": torch.nn.Identity()}, graph)

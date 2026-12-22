@@ -163,6 +163,24 @@ def test_row_reduction_over_a_partial_or_wide_row(tmp_path, row, shape, before):
     assert len(golden) == 2 and counts["VREDSUM_ROW_BF16"] == sum(s[1] == "VREDSUM_ROW_BF16" for s in stages)
 
 
+class _WideSoftmax(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 40)
+
+    def forward(self, x):
+        return torch.softmax(self.linear(x).to(torch.float32), -1).to(torch.bfloat16)
+
+
+def test_fp32_softmax_casts_around_its_bf16_rows(tmp_path):
+    source = _export(tmp_path / "source", module=_WideSoftmax, shapes=[(1, 5, 32)])
+    out = tmp_path / "placed"
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out)  # EXACT or raises
+    record = json.loads((out / "source.json").read_text())
+    assert {op["target"] for op in record["host_operations"]} == {
+        "aten.to.dtype", "aten._assert_tensor_metadata.default"}
+
+
 class _HostSigmoid(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -330,3 +348,20 @@ def test_export_places_declared_rows(tmp_path, row, program):
     stages = design.software["row_programs"][program]["stages"]
     expected = Counter(["VFP8PACK", "VMATMUL_MXU1", "VMUL_BF16", *(s[1] for s in stages)])
     assert {op: counts[op] for op in expected} == expected
+
+
+def test_policy_may_cover_more_than_the_exported_part(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from atlas_mlir_native import export_capture
+
+    source = _export(tmp_path / "source")
+    bundle = export_capture.load_export(source.root)
+    data = dict(bundle.metadata)
+    other = {"kind": "linear", "status": "quantized", "weight": {"codes": "other.weight_codes"}}
+    data["quantized_sites"] = [*data["quantized_sites"], "other"]
+    data["policy"] = {**data["policy"], "sites": {**data["policy"]["sites"], "other": other}}
+    monkeypatch.setattr(export_capture, "load_export", lambda root: replace(bundle, metadata=data))
+    _place(source, tmp_path / "placed", {"0": "mxu1", "2": "mxu1"})
+    data["buffer_inventory"] = {**data["buffer_inventory"], "other.weight_codes": {}}
+    with pytest.raises(ValueError, match="missing or duplicated contraction policy site"):
+        _place(source, tmp_path / "unbound", {"0": "mxu1", "2": "mxu1"})

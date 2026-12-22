@@ -105,6 +105,13 @@ def _row(target, args, kwargs):
     aten = torch.ops.aten
     binary, unary = rtl.binary, rtl.unary
     value = args[0]
+
+    if target in (aten.softmax.int, aten._softmax.default) and value.dtype == torch.float32:
+        # An FP32 softmax runs on BF16 between casts. A NaN keeps the canonical quiet word.
+        if args[2:] not in ((), (None,), (False,), (value.dtype,)):
+            raise ValueError("expected last-axis softmax without a dtype change")
+        x = np.where(np.isnan(value.numpy()), np.uint16(0x7fc0), value.to(torch.bfloat16).view(torch.uint16).numpy())
+        return _row(target, (torch.from_numpy(x).view(torch.bfloat16), args[1]), kwargs).to(value.dtype)
     if value.dtype != torch.bfloat16 or value.ndim < 2:
         raise ValueError("row replay requires BF16 rows")
     if kwargs and (target != aten.gelu.default or set(kwargs) != {"approximate"}

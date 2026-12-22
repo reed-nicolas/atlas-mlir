@@ -38,10 +38,12 @@ class CapacityError(ValueError):
 
 
 def image_capacity(design):
-    """The design's image capacity, and the input slots below the native compiler's PACK scratch."""
-    capacity = design.software["programming"]["image_capacity"]
+    """The design's image capacity and separate port types, and the input slots below the native PACK scratch."""
+    programming = design.software["programming"]
+    capacity = programming["image_capacity"]
     abi = json.loads(subprocess.check_output([bin_dir() / "atlas-emit", "--tile-abi"], text=True))
-    return {**capacity, "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"]}
+    return {**capacity, "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
+            "separate_port_types": programming["separate_port_types"]}
 
 
 def _slots(types, capacity):
@@ -89,12 +91,20 @@ def _cuts(program, rows, capacity):
     return cuts
 
 
+def _separate(row, capacity):
+    """Whether a dispatch has a port of a type whose lanes the design gives images of their own."""
+    signature = row.function.function_type
+    return any(str(t.element_type) in capacity["separate_port_types"] for t in (*signature.inputs, *signature.outputs))
+
+
 def plan_images(program, capacity):
     """Pack adjacent dispatches up to each host or unit boundary."""
     rows = program.dispatches
     selection, first = {}, 0
     for end, row in enumerate(rows, 1):
-        if end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call:
+        if (end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call
+                and (row.mapping == rows[end].mapping
+                     or not (_separate(row, capacity) or _separate(rows[end], capacity)))):
             continue
         cuts = _cuts(program, rows[first:end], capacity)
         for a, b in zip(cuts, cuts[1:]):
@@ -208,6 +218,20 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
                   host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)
     return record
+
+
+def verify_host_execution(out, calls):
+    """Check every host region including layout inside a multi-panel row program."""
+    from merlin.verification import reference
+
+    for symbol, args, results in calls:
+        module = reference.parse((out / symbol / "host.mlir").read_text())
+        params = ir.entry_function(module).function_type.inputs
+        arrays = [np.frombuffer(value, dtype=storage_dtype(str(typ.element_type))).reshape(typ.get_shape())
+                  for value, typ in zip(args, params, strict=True)]
+        expected = reference.evaluate(module, arrays)
+        if [v.tobytes() for v in expected] != list(results):
+            raise ValueError(f"native host region @{symbol} differs from its tensor program")
 
 
 def native_host_binder(out, record):

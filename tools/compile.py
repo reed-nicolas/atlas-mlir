@@ -132,9 +132,21 @@ def checked_input(source: Path, context: dict):
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
+    # The design names the port types whose lanes run as one generated program in an image of their own.
+    separate = set(design.software["programming"]["separate_port_types"])
+    generated = any(str(t.element_type) in separate for row in vectors
+                    for t in (*row.function.function_type.inputs, *row.function.function_type.outputs))
+    if generated:
+        if len(identity) != 1:
+            raise ValueError("a lane with a separate port type takes its own image")
+        # An integer result is one counted loop: both extrema by row and by tile, and one zero fill of its cell.
+        expected = (Counter(dict.fromkeys(
+            ("VREDMAX_ROW_BF16", "VREDMAX_BF16", "VREDMIN_ROW_BF16", "VREDMIN_BF16", "VFP8PACK"), 1))
+            if vectors[0].call.results[0].type.element_type == i32 else Counter(VFP8PACK=len(vectors)))
+        pack_scales = binary_sites = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
     return (text, design, policy, mappings, identity, expected, residency, placed,
-            pack_scales, binary_sites, load_sites, set(biases.values()), operands)
+            pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated)
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -364,10 +376,30 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
     return dict(sorted(counts.items())), acknowledged, packed, binary_words
 
 
+def lower_live(text, base):
+    """Generate the counted exponent image or the straight-line live pack image."""
+    from merlin.compiler.frontend.ir import entry_function
+    from atlas_mlir_native import virtual_quantizer
+
+    function = entry_function(parse(text))
+    entry = function.body.block
+    *calls, result = entry.ops
+    args, name = list(entry.args), function.sym_name.data
+    if ([v for op in calls for v in op.results] != list(result.operands)
+            or any(v not in args for op in calls for v in op.operands)):
+        raise ValueError("a live quantization image requires host operands and every result in order")
+    if calls[0].results[0].type.element_type == i32:
+        if [v for op in calls for v in op.operands] != args:
+            raise ValueError("an exponent image requires one tile per call in order")
+        return virtual_quantizer.peaks(name, base, len(calls))
+    ports = ["i32" if v.type.element_type == i32 else "bf16" for v in args]
+    return virtual_quantizer.packs(name, base, ports, [tuple(args.index(v) for v in op.operands) for op in calls])
+
+
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
-     binary_sites, load_sites, biases, operands) = checked_input(source, context)
+     binary_sites, load_sites, biases, operands, generated) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -403,9 +435,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if placed:
             options += " share-inputs=true"
-        lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
-        abi_path = work / "abi.json"
-        abi = json.loads(abi_path.read_text())
+        if generated:
+            virtual, abi = lower_live(tile_ir, geometry.input_base)
+            (work / "virtual.mlir").write_text(virtual)
+            passes.append("lower-atlas-tile-to-virtual")
+        else:
+            lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
+            abi = json.loads((work / "abi.json").read_text())
         if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)

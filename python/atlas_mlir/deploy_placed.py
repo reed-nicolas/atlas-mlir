@@ -60,6 +60,23 @@ def _join(buffers, tensors, ports):
     return (matrix[:rows, :width].tobytes(),)
 
 
+def lanes_match(launched, engine, raw):
+    """Compare each launched call of a lane with an integer port against the captured calls on the same input.
+
+    The captured program computes every live exponent again, so a stale or shifted exponent differs
+    from it even when the packed codes agree with their scale.
+    """
+    import torch
+
+    captured = Counter()
+    for node in engine.module.graph.nodes:
+        if node.op == 'call_function' and getattr(node.target, 'namespace', None) == 'atlas_contract':
+            values = [engine.env[v] for v in (*node.args, node) if isinstance(v, torch.fx.Node)]
+            if any(v.dtype == torch.int32 for v in values):
+                captured[tuple(map(raw, values[:-1])), raw(values[-1])] += 1
+    return Counter(launched) == captured
+
+
 _LAYOUT = ('aten.cat.default', 'aten.pad.default', 'aten.reshape.default', 'aten.slice.Tensor')
 
 
@@ -110,7 +127,9 @@ class PlacedStages:
         regions = graph['host_regions']
         self.identity = digest(compiled / 'image-graph.json')
         self.hashes = {str(compiled / 'image-graph.json'): self.identity}
-        for region in regions.values():
+        for symbol, region in regions.items():
+            host = compiled / symbol / 'host.mlir'
+            self.hashes[str(host)] = digest(host)
             self.hashes[str(compiled / region['rv64_object'])] = region['rv64_sha256']
             self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
@@ -217,6 +236,61 @@ class PlacedStages:
         if source['row_programs'] != programs:
             raise Refusal('generated row programs differ from the design')
 
+    def _panel_boundaries(self, source, out):
+        """Check the materialized panels and the surviving host sites after layout folding."""
+        from merlin.compiler.frontend import ir
+        from merlin.compiler.placement import outlined
+
+        calls = source['occurrences']
+        dispatches = _read(out / 'lowered/forward/context.json')['dispatches']
+        tiles = {k for k, call in calls.items() if call['target'] == 'merlin_contract.tile.default'}
+        if len(tiles) != sum(d['bound_tile'] for d in dispatches):
+            raise Refusal('incomplete placed contraction coverage')
+        covered = {}
+        separate = self.design.software['programming']['separate_port_types']
+        self.lane_ports = {}
+        for index, group in enumerate(self.groups):
+            _, receipt = self.images[group['symbol']]
+            module = ir.parse(receipt.with_name('input.mlir').read_text())
+            entry = ir.entry_function(module).body.block
+            for dispatch in outlined.dispatches(module):
+                types = [str(v.type.element_type) for v in (*dispatch.call.operands, *dispatch.call.results)]
+                if set(types) & set(separate):
+                    # Each call of such a lane reads launch arguments and returns one launch result.
+                    result, = dispatch.call.results
+                    self.lane_ports.setdefault(index, []).append((
+                        [entry.args.index(v) for v in dispatch.call.operands],
+                        list(entry.last_op.operands).index(result), types[-1] in separate))
+                covered.setdefault(dispatch.mapping, set()).update(
+                    site.data for op in dispatch.block.ops if ir.op_name(op) != "tensor.empty"
+                    for site in op.attributes.get("prov.original_sites", ()))
+        restores = {k for k, call in calls.items() if call['target'] == 'aten.mul.Tensor'
+                    and call['operands'][0] in tiles}
+        fixed = {k for k, call in calls.items() if call['target'] == 'atlas_contract.pack_fp8.default'}
+        rows = {k for k, call in calls.items() if call['target'] in (
+            'atlas_contract.softmax.default', 'atlas_contract.row_span.default')}
+        overloads = {row['site']: row['overload'] for row in source['reports']}
+        peaks = {k for k in rows if 'softmax' in overloads[calls[k]['site']]}
+        exponents = {k for k, call in calls.items() if call['target'] == 'atlas_contract.peak_exponent.default'}
+        live = {k for k, call in calls.items() if call['target'] == 'atlas_contract.pack_scaled.default'}
+        for mapping, sites in (('pack_fp8', fixed), ('scale', restores), ('peak_exponent', exponents),
+                               ('pack_scaled', live), ('peak', peaks), ('exp', peaks),
+                               ('sum', rows), ('reciprocal', rows), ('scale', rows)):
+            if not sites <= covered.get(mapping, set()):
+                raise Refusal(f'missing placed {mapping} computation')
+        layout = {k for k, call in calls.items() if call['target'] in (
+            *_LAYOUT, 'aten._to_copy.default', 'aten.expand.default', 'aten.view.dtype',
+            'aten.add.Tensor', 'aten.mul.Tensor')} - restores
+        for row in source['reports']:
+            if row['overload'] == 'atlas.quantize_act.default':
+                layout.update(source['lineage'][row['site']])
+        required = {k for op in source['host_operations'] if op['target'] not in (
+            'aten.select.int', 'aten.unsqueeze.default', 'aten._assert_tensor_metadata.default',
+            'aten.to.dtype', 'aten.contiguous.default') for k in source['lineage'][op['site']]}
+        if not required <= self.host_sites:
+            raise Refusal('missing exported host computation')
+        return layout
+
     def measure(self, context, out):
         source = _read(out / 'capture/source.json')
         seal = out / 'capture/goldens/seal.json'
@@ -228,11 +302,21 @@ class PlacedStages:
                 or source['bundle_sha256'] != digest(out / 'capture/bundle/bundle.json')):
             raise Refusal('placed capture differs from the selected source')
         self._check_rows(source, out / 'capture/deployed.pt2')
-        sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
-        self.host_ops = source['host_operations']
+        # A head of several panels takes the integer maximum of its panel exponents on the host,
+        # so its quantizer is counted as a host site.
+        maxima = source['host_maxima']
+        sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced' and r['site'] not in maxima]
+        self.host_ops = source['host_operations'] + [{'site': site, 'target': 'aten.amax.default'} for site in maxima]
         expected_host = {name for op in self.host_ops for name in source['lineage'][op['site']]}
         actual_host = self.host_sites
-        if self.window_sites is not None:
+        self.lane_ports = {}
+        self.panel_checks = any(call['target'] == 'atlas_contract.pack_scaled.default'
+                                for call in source['occurrences'].values())
+        if self.panel_checks:
+            layout = self._panel_boundaries(source, out)
+            expected_host = expected_host & actual_host
+            actual_host = actual_host - (layout - expected_host)
+        elif self.window_sites is not None:
             expected_host.update(self.window_sites)
         else:
             # The host may also run the panel layout of an authored site.
@@ -241,7 +325,7 @@ class PlacedStages:
         if actual_host != expected_host:
             raise Refusal('outlined host operations differ from capture')
         accounted = sites + [op['site'] for op in self.host_ops]
-        if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
+        if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) + len(maxima) != len(source['reports']):
             raise Refusal('placed image must cover every authored site')
         self.sites = sites
         context.update(authored_export=self.source, fixture=self.fixture, authored_hashes=self.hashes,
@@ -336,16 +420,22 @@ class PlacedStages:
         def raw(t):
             return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
-        runs = {}
+        runs, scaled, exponents = {}, None, None
         original = []
         arguments = list(self.arguments)
-        for label in ('positive', 'negative'):
-            if label == 'negative':
-                index = flip['input_index']
-                inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
+        # A third input scales every floating input by four, so that exponents computed at run time move.
+        for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
+            if label != 'positive':
+                if label == 'negative':
+                    index = flip['input_index']
+                    inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
+                    if sha256(raw(inputs[index])).hexdigest() != flip['input_after_sha256']:
+                        raise Refusal('model checker and placed invocation mutated different inputs')
+                else:
+                    for value in inputs:
+                        if value.is_floating_point():
+                            value.mul_(4)
                 changed = tuple(map(raw, inputs))
-                if sha256(changed[index]).hexdigest() != flip['input_after_sha256']:
-                    raise Refusal('model checker and placed invocation mutated different inputs')
                 for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
                     arguments[port] = panel
             engine = replay(hw, graph, units)
@@ -367,7 +457,15 @@ class PlacedStages:
                 engine = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
                 captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
                                         for i, v in zip(self.live, live, strict=True)))
-                for symbol, args, results in hosts:
+                if self.panel_checks:
+                    from .image_graph import verify_host_execution
+
+                    verify_host_execution(context['out'] / 'compiled', hosts)
+                    launched = [(tuple(trace[i][2][a] for a in operands), trace[i][3][result])
+                                for i, ports in self.lane_ports.items() for operands, result, _ in ports]
+                    if not lanes_match(launched, engine, raw):
+                        raise Refusal('placed lane launches differ from the captured operands or results')
+                for symbol, args, results in ([] if self.panel_checks else hosts):
                     names = self.regions[symbol]
                     inside = [n for n in engine.module.graph.nodes if n.name in names]
                     reads = dict.fromkeys(a for n in inside for a in n.all_input_nodes if a.name not in names)
@@ -377,6 +475,14 @@ class PlacedStages:
                 if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
                          self.outputs) != expected:
                     raise Refusal('captured program differs from independent replay')
+            if label == 'scaled':
+                if _join(actual, fixture.outputs, self.outputs) != expected:
+                    raise Refusal('placed scaled input disagrees with independent replay')
+                now = [trace[i][3][result] for i, ports in self.lane_ports.items() for _, result, live in ports if live]
+                scaled = dict(result='EXACT', lane_results=len(now), moved=sum(a != b for a, b in zip(exponents, now)))
+                continue
+            exponents = exponents or [trace[i][3][result] for i, ports in self.lane_ports.items()
+                                      for _, result, live in ports if live]
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
             if (_join(actual, fixture.outputs, self.outputs) != expected
@@ -418,6 +524,8 @@ class PlacedStages:
                       sites_on_atlas=self.sites, host_ops=self.host_ops, launch_ceiling=len(images), runs=runs,
                       units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
                       runner_sha256=runner_sha, checks=checks)
+        if scaled:
+            placed['scaled_input'] = scaled
         record['placed'] = placed
         _write(gate.receipt, record)
         hashes[str(gate.receipt)] = digest(gate.receipt)

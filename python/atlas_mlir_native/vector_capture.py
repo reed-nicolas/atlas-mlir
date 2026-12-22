@@ -21,8 +21,7 @@ def _relu_fake(value):
     return torch.empty_like(value)
 
 
-@torch.library.custom_op("atlas_contract::pack_fp8", mutates_args=())
-def pack_fp8(value: torch.Tensor, scale_code: int) -> torch.Tensor:
+def _codes(value, scale_code):
     if value.device.type != "cpu" or value.dtype != torch.bfloat16:
         raise ValueError("Atlas reference pack expects a CPU BF16 tile")
     bits = value.detach().contiguous().view(torch.uint16).numpy()
@@ -31,8 +30,44 @@ def pack_fp8(value: torch.Tensor, scale_code: int) -> torch.Tensor:
     return torch.from_numpy(codes.reshape(bits.shape)).view(torch.float8_e4m3fn)
 
 
+@torch.library.custom_op("atlas_contract::pack_fp8", mutates_args=())
+def pack_fp8(value: torch.Tensor, scale_code: int) -> torch.Tensor:
+    return _codes(value, scale_code)
+
+
 @pack_fp8.register_fake
 def _pack_fake(value, scale_code):
+    return torch.empty_like(value, dtype=torch.float8_e4m3fn)
+
+
+ABSENT = -1 << 31
+
+
+@torch.library.custom_op("atlas_contract::peak_exponent", mutates_args=())
+def peak_exponent(value: torch.Tensor) -> torch.Tensor:
+    """Floor of log2 of the largest finite magnitude of one tile, or ABSENT when it has none."""
+    if value.dtype != torch.bfloat16 or value.shape != (32, 32):
+        raise ValueError("expected one BF16 tile")
+    magnitude = value.float().abs()
+    peak = torch.where(magnitude.isfinite(), magnitude, 0).max()
+    exponent = int(torch.frexp(peak).exponent) - 1 if peak else ABSENT
+    return torch.full((1, 1), exponent, dtype=torch.int32)
+
+
+@peak_exponent.register_fake
+def _peak_fake(value):
+    return torch.empty((1, 1), dtype=torch.int32)
+
+
+@torch.library.custom_op("atlas_contract::pack_scaled", mutates_args=())
+def pack_scaled(value: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
+    if exponent.dtype != torch.int32 or exponent.shape != (1, 1):
+        raise ValueError("expected one signed tile exponent")
+    return _codes(value, min(max(int(exponent), -127), 127) + 127)
+
+
+@pack_scaled.register_fake
+def _scaled_fake(value, exponent):
     return torch.empty_like(value, dtype=torch.float8_e4m3fn)
 
 
@@ -65,6 +100,10 @@ def decompositions():
         init, body = emit(source, operation, scale_code=scale)
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
 
+    def scaled(operands, metadata, _):
+        init, body = emit(operands[0], "exponent_scaled_e4m3_rne", exponent=operands[1])
+        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
+
     def add(operands, metadata, name):
         from merlin.compiler.interface.elementwise import emit_add
 
@@ -75,4 +114,6 @@ def decompositions():
         "atlas_contract.bias_bf16.default": add,
         "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
+        "atlas_contract.peak_exponent.default": partial(lower, "finite_peak_exponent"),
+        "atlas_contract.pack_scaled.default": scaled,
     }
