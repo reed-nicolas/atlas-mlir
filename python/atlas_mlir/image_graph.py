@@ -427,7 +427,7 @@ def plan_images(program, capacity):
     then list them in the order in which order_by_plan has to place their calls.
     """
     rows = program.dispatches
-    selection, first = {}, 0
+    selection = {}
 
     def images(start, cuts):
         return [range(start + a, start + b) for a, b in zip(cuts, cuts[1:])]
@@ -440,11 +440,7 @@ def plan_images(program, capacity):
         return (_launches(program, plan, capacity),
                 sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image])))
 
-    for end, row in enumerate(rows, 1):
-        if (end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call
-                and (row.mapping == rows[end].mapping
-                     or not (_separate(row, capacity) or _separate(rows[end], capacity)))):
-            continue
+    for first, end in _runs(rows, capacity):
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
         # bytes. Loops are cut in the given order of the calls. What stands between them shares tiles, so it is cut as one
         # stretch. A product does not show which launches it shares, so the run is also compared as straight-line images
@@ -465,8 +461,42 @@ def plan_images(program, capacity):
         best = min(plans, key=cost)
         for image in best:
             selection[tuple(image)] = f"atlas_image_{len(selection)}"
-        first = end
     return selection
+
+
+def _runs(rows, capacity):
+    """Yield the bounds of each run, whose calls stand side by side and can share an image."""
+    first = 0
+    for end, row in enumerate(rows, 1):
+        if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
+                or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
+            yield first, end
+            first = end
+
+
+def gather_products(program, capacity):
+    """The order of the calls in which the chains of each product stand side by side, so that a loop can take them.
+
+    In each run a call that follows a chain and is no chain waits until a chain comes that shares no row and no column
+    with the product, or that needs it or a call that waits with it. So every call still comes after what it reads.
+    """
+    rows, order = program.dispatches, []
+    for first, end in _runs(rows, capacity):
+        waiting, held, product = [], set(), set()
+        for a, b, chains in _products(rows[first:end]):
+            a, b = first + a, first + b
+            others = range(a, a + chains[0]["first"] if chains else b)
+            waiting += others
+            held.update(rows[i].call for i in others)
+            for chained in chains or ():
+                calls, lines = range(a + chained["first"], a + chained["end"]), {chained["row"], chained["column"]}
+                if not product & lines or any(v.owner in held for i in calls for v in rows[i].call.operands):
+                    order += waiting
+                    waiting, held, product = [], set(), set()
+                product |= lines
+                order += calls
+        order += waiting
+    return order
 
 
 def order_by_plan(module, plan):
@@ -667,6 +697,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
+        text, program, _ = _ordered(text, program, {tuple(gather_products(program, capacity)): "program"}, design)
         plan = plan_images(program, capacity)
         text, program, selection = _ordered(text, program, plan, design)
     if not selection:
