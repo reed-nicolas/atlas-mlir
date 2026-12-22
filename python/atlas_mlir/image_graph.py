@@ -68,7 +68,7 @@ def image_capacity(design, onchip=False):
     abi = json.loads(subprocess.check_output([bin_dir() / "atlas-emit", "--tile-abi"], text=True))
     if onchip:  # No frame may cross a multiple of its largest size, and the data window can start inside such a span.
         span = capacity["frame_bytes"]
-        capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span}
+        capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span, "imem_bytes": 0}
     return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
             "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
             "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
@@ -404,13 +404,8 @@ def plan_images(program, capacity):
     The program stays as it is. A split along K can give an image dispatches that are not adjacent yet, and the images
     then list them in the order in which order_by_plan has to place their calls.
     """
-    return _plan(program, capacity)[1]
-
-
-def _plan(program, capacity):
-    """The launches and bytes of plan_images, and its images."""
     rows = program.dispatches
-    selection, first, launches, size = {}, 0, 0, 0
+    selection, first = {}, 0
     for end, row in enumerate(rows, 1):
         if (end < len(rows) and rows[end].unit == row.unit and rows[end].call.prev_op is row.call
                 and (row.mapping == rows[end].mapping
@@ -425,19 +420,14 @@ def _plan(program, capacity):
         images = _split(program, images, capacity)
         # Loops are cut in the given order of the calls. They are taken where they need fewer launches than the
         # straight-line images, or as many and fewer bytes.
-        cost, _, images = min((_cost(program, plan, capacity), looped, plan)
-                              for looped, plan in enumerate((images, loops)))
-        launches, size = launches + cost[0], size + cost[1]
+        moved = [sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image]))
+                 for plan in (images, loops)]
+        if (_launches(program, loops, capacity), moved[1]) < (_launches(program, images, capacity), moved[0]):
+            images = loops
         for image in images:
             selection[tuple(image)] = f"atlas_image_{len(selection)}"
         first = end
-    return (launches, size), selection
-
-
-def _cost(program, images, capacity):
-    """The launches of the images of one device run, and then the bytes that they move."""
-    return _launches(program, images, capacity), sum(
-        _bytes(ports) for image in images for ports in program.image_ports([program.dispatches[i] for i in image]))
+    return selection
 
 
 def order_by_plan(module, plan):
@@ -485,7 +475,8 @@ def order_by_dependency(module):
 
     Calls that wait for the same step become neighbours, so they can share images. An operation that is first read in
     a later step waits for its reader when that holds no more bytes, which compares the values that only it still reads
-    with its results. What the host makes from arguments and constants alone costs it nothing to put off.
+    with its results and with what the later step loads too. So a product stays in one step, and no two steps load its
+    weights. What the host makes from arguments and constants alone costs it nothing to put off.
 
     Every value stays the same, because a placed call or a pure operation depends only on the SSA values it reads, and
     each still runs after what it reads. A program with any other operation in its entry block keeps its order.
@@ -514,7 +505,10 @@ def order_by_dependency(module):
         if last > step[op]:
             held = [v for v in reads[op] if (op in device or v not in free)
                     and all(step[reader] < last for reader in readers[v] if reader is not op)]
-            if _bytes(held) <= _bytes(op.results):
+            # The calls of the later step load their operands. A call that waits for them shares those loads.
+            shared = [v for v in reads[op] if op in device and step.get(v.owner, 0) < step[op]
+                      and any(step[reader] == last for reader in readers[v] if reader in device)]
+            if _bytes(held) <= _bytes(op.results) + _bytes(shared):
                 step[op] = last
 
     order = sorted(ops, key=step.__getitem__)
@@ -611,22 +605,12 @@ def host_sites(region):
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
-    written = Path(source).read_text()
-    text = rewrite(written, order_by_dependency, sink_allocations, localize_splats)
+    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_splats)
     program = PlacedProgram(text, design)
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
-        cost, plan = _plan(program, capacity)
-        # The dependency order joins device steps, but it can also run some chains of a product a step before the
-        # others. Then no loop holds the product, and both steps load its weights. The lowering wrote those chains
-        # together, so its order is planned too, and it is taken for fewer launches, or as many and fewer bytes.
-        given = rewrite(written, sink_allocations, localize_splats)
-        if given != text:
-            other = PlacedProgram(given, design)
-            less, images = _plan(other, capacity)
-            if less < cost:
-                text, program, plan = given, other, images
+        plan = plan_images(program, capacity)
         if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
             text = rewrite(text, lambda module: order_by_plan(module, plan))
             program = PlacedProgram(text, design)

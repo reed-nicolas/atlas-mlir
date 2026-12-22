@@ -755,9 +755,9 @@ def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False):
     return ir.print_generic(module)
 
 
-def test_the_order_of_the_lowering_keeps_a_product_in_one_loop(tmp_path, monkeypatch):
-    """Two rows meet two columns, and a tile of the second row waits for the host. By dependency the first row runs a
-    device step early, and each step loads both columns."""
+def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):
+    """Two rows meet two columns, and a tile of the second row waits for the host. The first row could run a device
+    step early, but then each step loads both columns, and no loop holds the product."""
     from atlas_mlir import image_graph
     from merlin.compiler.placement import outlined
 
@@ -779,18 +779,13 @@ def test_the_order_of_the_lowering_keeps_a_product_in_one_loop(tmp_path, monkeyp
     source.write_text(ir.print_generic(module))
     context.write_text("{}")
 
-    def linked():
-        def stop(_, slices):
-            raise LookupError(sorted(sliced.count('"func.call"') for sliced in slices))
-        monkeypatch.setattr(image_graph, "_parallel", stop)
-        with pytest.raises(LookupError) as found:
-            image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
-        return found.value.args[0]
+    def stop(_, slices):
+        raise LookupError(sorted(sliced.count('"func.call"') for sliced in slices))
 
-    assert linked() == [1, 8]
-    # A program that is written step by step already keeps the dependency order.
-    source.write_text(image_graph.rewrite(source.read_text(), image_graph.order_by_dependency))
-    assert linked() == [4, 5]
+    monkeypatch.setattr(image_graph, "_parallel", stop)
+    with pytest.raises(LookupError) as found:
+        image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
+    assert found.value.args[0] == [1, 8]
 
 
 def test_neighbouring_chains_split_k_to_load_each_tile_once():
@@ -925,7 +920,7 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
 
 def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypatch, straight):
     from atlas_mlir import image_graph
-    from atlas_mlir.image_graph import CapacityError, image_capacity, link
+    from atlas_mlir.image_graph import CapacityError, _launches, image_capacity, link
 
     design, cases = deployed
     # The data window starts 256 KiB before the next MiB, which no frame may cross.
@@ -937,9 +932,11 @@ def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypat
     with pytest.raises(CapacityError, match="selected image whole exceeds image capacity"):
         link(source, tmp_path / "linked", design=design, design_path=SPEC, context=tmp_path / "context.json",
              selection={tuple(range(128)): "whole"})
-    # A window that starts at such a multiple leaves room for a whole frame.
+    # A window that starts at such a multiple leaves room for a whole frame. An on-chip launch still holds one image.
     monkeypatch.setattr(image_graph, "SOC", SimpleNamespace(memory_region=lambda _: SimpleNamespace(base=3 << 20)))
-    assert image_capacity(design, True) == image_capacity(design)
+    assert image_capacity(design, True) == image_capacity(design) | {"imem_bytes": 0}
+    program, images = PlacedProgram(source.read_text(), design), [range(64), range(64, 128)]
+    assert [_launches(program, images, image_capacity(design, onchip)) for onchip in (False, True)] == [1, 2]
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
