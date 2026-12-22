@@ -104,20 +104,24 @@ def passes_through(node, env):
     """Whether a host call that left no operation is a view or cast that hands on its input's type and bytes."""
     import torch
 
-    value, result = env[node.args[0]], env[node]
     # An operation that computes may leave its input unchanged on one run. Only a view by its schema can be absent.
-    return (getattr(node.target, 'is_view', False) and isinstance(result, torch.Tensor)
-            and result.dtype == value.dtype and result.numel() == value.numel()
+    if not getattr(node.target, 'is_view', False):
+        return False
+    value, result = env[node.args[0]], env[node]
+    return (isinstance(result, torch.Tensor) and result.dtype == value.dtype and result.numel() == value.numel()
             and torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (result, value))))
 
 
-def region_differences(nodes, env, regions, folded, hosts, raw):
+def region_differences(nodes, env, regions, hosts, raw):
     """Return the host regions whose reads or results differ from the captured program.
 
     A region reads the values it first uses and returns those used outside it, as
-    captured. A call in `folded` left no operation and hands on its input, so a
-    boundary looks through it.
+    captured. A boundary looks through a call that no region holds only when it hands
+    on its input's bytes, because such a call left no operation.
     """
+    linked = set().union(*regions.values())
+    folded = {n.name for n in nodes if n.op == 'call_function' and n.name not in linked and passes_through(n, env)}
+
     def source(node):
         while node.name in folded:
             node = node.args[0]
@@ -520,7 +524,7 @@ class PlacedStages:
                 changed = [n.name for n in nodes if n.name in self.folded and not passes_through(n, engine.env)]
                 if changed:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
-                differ = region_differences(nodes, engine.env, self.regions, self.folded, hosts, raw)
+                differ = region_differences(nodes, engine.env, self.regions, hosts, raw)
                 if differ:
                     raise Refusal(f'linked host boundaries differ from the captured program in {differ}')
                 if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
