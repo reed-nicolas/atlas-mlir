@@ -104,7 +104,7 @@ def plan_images(program, capacity):
 
 
 def sink_allocations(text):
-    """Give each host consumer of an operand-free tensor.empty an allocation in its own host span.
+    """Give each host consumer of a tensor.empty or a constant fill its own copy in its host span.
 
     CSE can share one empty between operations that a placed dispatch separates.
     Left in place it becomes a host region of its own, or one region hands the
@@ -116,6 +116,7 @@ def sink_allocations(text):
     block = ir.entry_function(module).body.block
     ops = list(block.ops)
     order = {op: n for n, op in enumerate(ops)}
+    constants = {op for op in ops if ir.op_name(op) == "arith.constant"}
     placed = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
 
     def top(op):
@@ -127,7 +128,8 @@ def sink_allocations(text):
 
     changed = False
     for empty in ops:
-        if ir.op_name(empty) != "tensor.empty" or empty.operands or not empty.results[0].uses:
+        if (ir.op_name(empty) not in ("tensor.empty", "tensor.splat") or not empty.results[0].uses
+                or any(value.owner not in constants for value in empty.operands)):
             continue
         current, position = empty, order[empty] + 1
         hosts = {top(use.operation) for use in empty.results[0].uses} - cuts
@@ -194,9 +196,11 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
         path.write_text(region)
         deployed, _, temporary = compile_static_host(path, path.parent / "rv64", profile, timeout)
         verifier = native.compile_program(region, path.parent / "native", name=symbol)
-        # An allocation computes nothing; after CSE its provenance may name another site.
+        # An allocation computes nothing; after CSE its provenance, or a shared constant's, may name another site.
         sites = sorted({site.data for op in ir.parse(region).walk() if ir.op_name(op) != "tensor.empty"
-                        for site in op.attributes.get("prov.original_sites", ())})
+                        for names in [op.attributes.get("prov.original_sites", ())]
+                        if len(names) == 1 or ir.op_name(op) not in ("arith.constant", "tensor.splat")
+                        for site in names})
         regions[symbol] = {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
                            "target_triple": profile.target_triple, "temporary_bytes": temporary, "sites": sites,
                            "native_library": verifier["library"].relative_to(out).as_posix(),
