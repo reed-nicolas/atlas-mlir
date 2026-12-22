@@ -207,6 +207,11 @@ def test_the_bus_range_of_an_image_is_checked_before_its_frame_is_made(tmp_path)
     assert peak < 1 << 24
 
 
+def test_720_held_tiles_are_placed_within_the_work_limit(tmp_path):
+    # Every tile is live through the whole loop, and each is placed below or above all others.
+    assert image(tmp_path, lower(tmp_path, rectangle(13, 12, 60, bias=True))[0])
+
+
 @pytest.mark.parametrize("tile_ir", [
     lambda: rectangle(2, 1, 70, bias="products"),  # both operands of the sum are products, so neither is a port
     lambda: rectangle(1, 2, 70, pack=121, plain=1),  # a packed row with one plain tile has no single stride
