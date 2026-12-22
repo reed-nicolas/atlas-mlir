@@ -49,6 +49,7 @@ ROOT = data_root()
 # The words with which the OOT compiler refuses an image for its size. Any other failure ends a deploy.
 TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reached|spill work limit exceeded"
                        "|entry control buffer limit exceeded|emitted image exceeds selected instruction memory"
+                       "|program exceeds the [0-9]+-word policy limit"
                        "|insufficient non-spillable working registers"
                        "|input or output tile index exceeds its VMEM bank"
                        "|Atlas work budget exhausted: stream-timing-verification")

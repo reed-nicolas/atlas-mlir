@@ -1216,7 +1216,10 @@ def test_a_refused_image_is_halved_between_chains():
     assert pieces(_framed(capacity, 9)) == [4, 4, 4, 4]
 
 
-def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", (
+    "spill rewrite work limit reached (limit=256, used=256)",
+    "'builtin.module' op program exceeds the 32768-word policy limit after branch relaxation"))
+def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_path, monkeypatch, reason):
     from atlas_mlir import image_graph
 
     design, cases = deployed
@@ -1226,7 +1229,7 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
     options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
     capacity, compile_oot = image_graph.image_capacity(design), image_graph.compile_oot
     monkeypatch.setattr(image_graph, "image_capacity", lambda *_: _framed(capacity, 4))
-    compiled, reason, most = [], "spill rewrite work limit reached (limit=256, used=256)", 4
+    compiled, most = [], 4
 
     def compiler(root, path, *args, **kwargs):
         size = len(PlacedProgram(path.read_text(), design).dispatches)  # Images of one round compile at the same time.
@@ -1246,11 +1249,11 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
 
     # A selection of the caller, one dispatch, and any other failure keep the reason of the compiler.
     compiled.clear()
-    with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
+    with pytest.raises(RuntimeError, match=re.escape(reason)):
         image_graph.link(chain, tmp_path / "own", selection={tuple(range(6)): "first", tuple(range(6, 10)): "last"}, **options)
     assert len(compiled) == 2
     most = 0
-    with pytest.raises(RuntimeError, match="spill rewrite work limit reached"):
+    with pytest.raises(RuntimeError, match=re.escape(reason)):
         image_graph.link(chain, tmp_path / "single", **options)
     assert min(compiled) == 1
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
