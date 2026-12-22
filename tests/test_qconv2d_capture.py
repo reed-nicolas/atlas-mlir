@@ -503,8 +503,25 @@ def test_scale_arithmetic_stays_on_the_host_only_for_its_own_site():
         assert unplanned_host_calls(source, host | {name}) == {name}
 
 
+def _region_check(graph, *inputs):
+    """Run a graph, and return its engine and a check of host regions by the reads and results of each."""
+    from atlas_mlir.deploy_placed import region_differences
+
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(*inputs)
+
+    def raw(value):
+        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    def differ(regions, *hosts):
+        calls = [(symbol, *([raw(engine.env[v] if isinstance(v, torch.fx.Node) else v) for v in values]
+                            for values in host)) for symbol, host in zip(regions, hosts, strict=True)]
+        return region_differences(list(graph.nodes), engine.env, regions, calls, raw)
+    return engine, differ
+
+
 def test_absent_host_call_must_hand_on_its_input():
-    from atlas_mlir.deploy_placed import passes_through, region_differences
+    from atlas_mlir.deploy_placed import passes_through
 
     aten = torch.ops.aten
 
@@ -519,8 +536,7 @@ def test_absent_host_call_must_hand_on_its_input():
     dense = graph.call_function(aten.contiguous.default, (flat,))
     idle = graph.call_function(aten.relu.default, (dense,))
     graph.output(graph.call_function(aten.add.Tensor, (idle, 1)))
-    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
-    engine.run(torch.arange(4, dtype=torch.bfloat16).reshape(2, 2))
+    engine, differ = _region_check(graph, torch.arange(4, dtype=torch.bfloat16).reshape(2, 2))
     # A cast to another type and a select of one row of two change the value. A relu computes, and no value here is
     # negative, so its bytes pass and its kind does not.
     assert torch.equal(engine.env[idle], engine.env[dense])
@@ -528,26 +544,15 @@ def test_absent_host_call_must_hand_on_its_input():
                        (idle, False)):
         assert passes_through(node, engine.env) == kept, node
 
-    def raw(value):
-        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
-
     # The region holds the cast, the row select, and the reshape. The views between and after them left no operation.
     regions = {"host": {wide.name, row.name, flat.name}}
-    call = ("host", [raw(engine.env[x])], [raw(engine.env[flat])])
-    order = list(graph.nodes)
-    assert region_differences(order, engine.env, regions, [call], raw) == []
-    wrong = ("host", call[1], [raw(engine.env[one])])
-    assert region_differences(order, engine.env, regions, [wrong], raw) == ["host"]
+    assert differ(regions, ([x], [flat])) == []
+    assert differ(regions, ([x], [one])) == ["host"]
 
 
 def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
-    from atlas_mlir.deploy_placed import region_differences
-
     aten = torch.ops.aten
     x, y = torch.arange(1.0, 5).reshape(2, 2), torch.arange(5.0, 9).reshape(2, 2)
-
-    def raw(value):
-        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
     def differences(view, args, last, linked):
         """Check a region that holds two calls, or only the last one, around a call that left no operation."""
@@ -557,11 +562,8 @@ def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
         between = graph.call_function(view, (first, *args))
         end = graph.call_function(last, (between, 0) if last is aten.mul.Scalar else (between, inputs[1]))
         graph.output(end)
-        engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
-        engine.run(x, y)
         names = {end.name} if last is aten.mul.Scalar else {first.name, end.name}
-        call = ("host", *([raw(value) for value in values] for values in linked))
-        return region_differences(list(graph.nodes), engine.env, {"host": names}, [call], raw)
+        return _region_check(graph, x, y)[1]({"host": names}, linked)
 
     same, turned, sub = (aten.reshape.default, ([2, 2],)), (aten.transpose.int, (0, 1)), aten.sub.Tensor
     assert differences(*same, sub, ([x, y], [-x - y])) == []
@@ -583,25 +585,16 @@ def test_region_check_looks_through_a_view_only_when_it_hands_on_its_bytes():
 
 
 def test_a_host_region_that_reads_the_value_of_another_region_is_refused():
-    from atlas_mlir.deploy_placed import region_differences
-
     graph = torch.fx.Graph()
     inputs = graph.placeholder("x"), graph.placeholder("y")
     calls = [graph.call_function(torch.ops.aten.neg.default, (value,)) for value in inputs]
     graph.output(calls)
-    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
-    engine.run(torch.ones(2), torch.zeros(2))
-    x, y = (engine.env[value].numpy().tobytes() for value in inputs)
-    first, second = (engine.env[call].numpy().tobytes() for call in calls)
     regions = {"first": {calls[0].name}, "second": {calls[1].name}}
-    hosts = [("first", [y], [first]), ("second", [x], [second])]
-    nodes = list(graph.nodes)
-    assert region_differences(nodes, engine.env, regions, hosts, lambda t: t.numpy().tobytes()) == ["first", "second"]
+    _, differ = _region_check(graph, torch.ones(2), torch.zeros(2))
+    assert differ(regions, (inputs[1:], calls[:1]), (inputs[:1], calls[1:])) == ["first", "second"]
 
 
 def test_constant_shared_by_host_regions_is_not_read():
-    from atlas_mlir.deploy_placed import region_differences
-
     aten = torch.ops.aten
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -609,16 +602,7 @@ def test_constant_shared_by_host_regions_is_not_read():
     adds = [graph.call_function(aten.add.Tensor, (value, fill))
             for value, fill in zip((x, graph.call_function(aten.neg.default, (x,))), fills, strict=True)]
     graph.output(adds)
-    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
-    engine.run(torch.arange(4, dtype=torch.int32))
-
-    def raw(value):
-        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
-
-    def differ(regions, *hosts):
-        calls = [(symbol, *([raw(value) for value in values] for values in host))
-                 for symbol, host in zip(regions, hosts, strict=True)]
-        return region_differences(list(graph.nodes), engine.env, regions, calls, raw)
+    engine, differ = _region_check(graph, torch.arange(4, dtype=torch.int32))
 
     # Lowering merges the two equal constants, so that neither region names one, and writes the constant in both.
     regions = {"first": {adds[0].name}, "second": {adds[1].name}}
@@ -635,35 +619,22 @@ def test_constant_shared_by_host_regions_is_not_read():
 
 
 def test_equal_calls_of_a_host_region_return_one_value():
-    from atlas_mlir.deploy_placed import region_differences
-
     aten = torch.ops.aten
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
     pads = [graph.call_function(aten.pad.default, (graph.call_function(aten.to.dtype, (x, dtype)), [0, 1]))
             for dtype in (torch.float32, torch.float32, torch.float64)]
     graph.output([graph.call_function(aten.neg.default, (pad,)) for pad in pads])
-    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
-    engine.run(torch.arange(4, dtype=torch.bfloat16).reshape(2, 2))
-
-    def differ(regions, *results):
-        call = [(symbol, [raw(x)], [raw(v) for v in values]) for symbol, values in zip(regions, results, strict=True)]
-        return region_differences(list(graph.nodes), engine.env, regions, call, raw)
-
-    def raw(node):
-        value = engine.env[node] if isinstance(node, torch.fx.Node) else node
-        return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
-
+    _, differ = _region_check(graph, torch.arange(4, dtype=torch.bfloat16).reshape(2, 2))
     names = [{pad.name, pad.args[0].name} for pad in pads]
     one = {"host": set().union(*names)}
-    assert differ(one, [pads[0], pads[2]]) == []
+    assert differ(one, ([x], [pads[0], pads[2]])) == []
     # A call with another argument, or in another region, keeps its own value.
-    assert differ(one, pads) == differ(one, [pads[0]]) == ["host"]
-    assert differ({"a": names[0], "b": names[1]}, [pads[0]], [pads[1]]) == []
+    assert differ(one, ([x], pads)) == differ(one, ([x], [pads[0]])) == ["host"]
+    assert differ({"a": names[0], "b": names[1]}, ([x], [pads[0]]), ([x], [pads[1]])) == []
 
 
 def test_a_host_region_reads_equal_device_calls_once():
-    from atlas_mlir.deploy_placed import region_differences
     from atlas_mlir_native.vector_capture import peak_exponent
 
     graph = torch.fx.Graph()
@@ -671,14 +642,10 @@ def test_a_host_region_reads_equal_device_calls_once():
     peaks = [graph.call_function(torch.ops.atlas_contract.peak_exponent.default, (tile,)) for tile in (x, x, y)]
     joined = graph.call_function(torch.ops.aten.cat.default, (peaks,))
     graph.output(joined)
-    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
     tile = torch.ones((32, 32), dtype=torch.bfloat16)
 
     def differ(other, *reads):
-        engine.run(tile, other)
-        call = ("host", [value.numpy().tobytes() for value in reads], [engine.env[joined].numpy().tobytes()])
-        return region_differences(list(graph.nodes), engine.env, {"host": {joined.name}}, [call],
-                                  lambda value: value.contiguous().numpy().tobytes())
+        return _region_check(graph, tile, other)[1]({"host": {joined.name}}, (reads, [joined]))
 
     one, eight = peak_exponent(tile), peak_exponent(tile * 8)
     assert differ(tile * 8, one, eight) == [] and differ(tile * 8, eight, one) == []
@@ -690,8 +657,6 @@ def test_a_host_region_reads_equal_device_calls_once():
 
 
 def test_equal_calls_of_a_host_region_look_through_an_absent_call():
-    from atlas_mlir.deploy_placed import region_differences
-
     aten = torch.ops.aten
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -699,13 +664,10 @@ def test_equal_calls_of_a_host_region_look_through_an_absent_call():
         (aten.reshape.default, (x, [2, 2])), (aten.transpose.int, (x, 0, 1)), (aten.reshape.default, (x, [1, 4]))))
     pads = [graph.call_function(aten.pad.default, (value, [0, 1])) for value in (x, same, turned, flat)]
     graph.output([graph.call_function(aten.neg.default, (pad,)) for pad in pads])
-    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
-    engine.run(torch.arange(4.).reshape(2, 2))
+    _, check = _region_check(graph, torch.arange(4.).reshape(2, 2))
 
     def differ(names, reads, results):
-        call = ("host", *([engine.env[n].contiguous().numpy().tobytes() for n in nodes] for nodes in (reads, results)))
-        return region_differences(list(graph.nodes), engine.env, {"host": {n.name for n in names}}, [call],
-                                  lambda value: value.contiguous().numpy().tobytes())
+        return check({"host": {n.name for n in names}}, (reads, results))
 
     # The reshape left no operation, so both pads read x and are one value. The transpose moves elements.
     assert differ(pads[:2], [x], pads[:1]) == []
