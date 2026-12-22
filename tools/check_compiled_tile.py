@@ -91,8 +91,8 @@ def _frame(abi, inputs, output_buffers, arc=False):
     crosses = base // (1 << 20) != (end + 31) // (1 << 20) and (arc or "loop" not in abi)
     if any(a[1] > b[0] for a, b in zip(spans, spans[1:])) or crosses:
         raise ValueError("compiled slots overlap or cross the Arc DRAM aperture")
-    # A guard fills the rest of a port's slot, up to the next port.
-    gaps = [(stop, min(-(-stop // 2048) * 2048, following))
+    # A guard fills the rest of a port's slot and the slot behind it, up to the next port.
+    gaps = [(stop, min(-(-stop // 2048) * 2048 + 2048, following))
             for (_, stop), (following, _) in zip(spans, [*spans[1:], (end, end)])]
     guards = [(stop, bytes([0x5a]) * (limit - stop)) for stop, limit in gaps if limit > stop]
     guards.append((end, bytes([0x5a]) * 32))

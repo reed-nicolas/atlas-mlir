@@ -896,8 +896,8 @@ def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeyp
     design = load_design(SPEC)
     text = _rectangle_in_a_run(design)
     program = PlacedProgram(text, design)
-    # The frame holds two columns and not three, so one loop takes two columns and the next one the third.
-    capacity = dict(image_capacity(design), frame_bytes=18000, loop_frame_bytes=18000)
+    # The frame of a loop holds two columns and not three, so one loop takes two columns and the next one the third.
+    capacity = dict(image_capacity(design), frame_bytes=18000, loop_frame_bytes=28000)
     assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
     # With no line to hold there is no loop, so the run is cut by size alone, into equal images.
     monkeypatch.setattr("atlas_mlir.image_graph.HELD_LINES", 0)
@@ -1250,6 +1250,9 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 2, 150) and not looped(2, 2, 150, loop_spill_bytes=ddr["spill_bytes"])
     # Ten lines of 110 tiles are more than one frame, of which two lines are held.
     assert looped(2, 8, 110) and not looped(2, 8, 110, loop_frame_bytes=ddr["frame_bytes"])
+    # Two FP8 tiles share a slot, the two ranges of tiles may start one, and each of the 16 results takes two.
+    frame = (550 + 2 + 2 * 16) * ddr["slot_bytes"] + ddr["frame_guard_bytes"]
+    assert looped(2, 8, 110, loop_frame_bytes=frame) and not looped(2, 8, 110, loop_frame_bytes=frame - 1)
     # The words of the loop fit one launch, and its blocks the work limit of the timing check.
     assert not looped(2, 2, 150, imem_bytes=16384) and looped(2, 2, 150, imem_bytes=0)
     most = BLOCK_WORDS // 28

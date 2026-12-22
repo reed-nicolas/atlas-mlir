@@ -434,22 +434,23 @@ def constant(register, value):
 
 
 def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, extra=()):
-    """Copy two tiles in a loop of two rounds. Its completion comes before its body, as the compiler places it."""
+    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand a slot of a
+    launch apart, as the compiler places them."""
     first, last = bases or (constant(18, streamed), constant(19, output))
     transfer = dict(host_address_register=7, local_address_register=4, size_register=9)
     body = [("ADDI", dict(rd=7, rs1=18, immediate=0)), ("DMA_LOAD_ANY", dict(channel=0, **transfer)),
             ("DMA_WAIT_ANY", dict(channel=0)), ("ADDI", dict(rd=7, rs1=19, immediate=0)),
             ("DMA_STORE_ANY", dict(channel=1, **transfer)), ("DMA_WAIT_ANY", dict(channel=1)), *extra,
-            ("ADD", dict(rd=18, rs1=18, rs2=22)), ("ADD", dict(rd=19, rs1=19, rs2=22)),
+            ("ADD", dict(rd=18, rs1=18, rs2=22)), ("ADD", dict(rd=19, rs1=19, rs2=23)),
             ("ADDI", dict(rd=20, rs1=20, immediate=1))]
     words = [*constant(9, SIZE), ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), *constant(4, 0x20000), *first, *last,
-             *constant(22, step), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
+             *constant(22, step), *constant(23, SLOT_BYTES), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
              ("SLTIU", dict(rd=21, rs1=20, immediate=2)), ("BNE", dict(branch(5)[1], rs1=21, rs2=0)), NOP,
              ("ADDI", dict(rd=1, rs1=0, immediate=1)), *COMPLETION, *body, jump(-len(body) - 6), NOP]
     code = b"".join(struct.pack("<I", isa.encode(design.isa["instructions"], *word)) for word in words)
-    ports = [[dict(index=i, address=base + SIZE * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
-             for base in (streamed, output)]
-    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * SIZE)
+    ports = [[dict(index=i, address=base + apart * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
+             for base, apart in ((streamed, SIZE), (output, SLOT_BYTES))]
+    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * SLOT_BYTES)
     return SimpleNamespace(code=code, abi=dict(geometry=dict(input_base=BASE), inputs=ports[0], outputs=ports[1], loop=ranges))
 
 
@@ -479,24 +480,25 @@ def executed(code, memory=bytes(1 << 16)):
 
 
 @pytest.mark.parametrize("following, first, second", [
-    # The next loop reads the range that this one stored, or the range that both read.
-    (then("%a, %b"), 4096, 8192), (then("%x, %y"), 0, 8192),
+    # The next loop reads the range that this one read.
+    (then("%x, %y"), 0, 12288),
     # An image without a loop follows, with one slot for each tensor.
-    (ones("%z"), 8192, 12288),
+    (ones("%z"), 12288, 16384),
 ])
 def test_a_looped_image_joins_its_neighbors(design, following, first, second):
     calls, images = loops(design, following)
     assert launch_groups(calls, images, 1 << 17, design) == [calls]
     tiles = b"".join(bytes([n]) * SIZE for n in (1, 2))
     places, after, _ = executed(link_launch(calls, images, design).code, tiles.ljust(1 << 16, b"\0"))
-    # Each loop loads and stores one tile a round, and the tiles of a range stay side by side.
-    assert places[:4] == [0, 4096, 2048, 6144] and after[4096:8192] == tiles
+    # Each loop loads and stores one tile a round, and the ports of a range keep their distance.
+    assert places[:4] == [0, 4096, 2048, 8192] and after[4096:][:SIZE] + after[8192:][:SIZE] == tiles
     assert places[4:6] == [first, second]
     if len(calls) == 2:
-        assert places[6:] == [first + SIZE, second + SIZE] and after[second:second + 2 * SIZE] == tiles
+        assert places[6:] == [first + SIZE, second + SLOT_BYTES]
+        assert after[second:][:SIZE] + after[second + SLOT_BYTES:][:SIZE] == tiles
 
 
-@pytest.mark.parametrize("following", [then("%b, %a"), then("%y, %x"), then("%a, %x")])
+@pytest.mark.parametrize("following", [then("%a, %b"), then("%b, %a"), then("%y, %x"), then("%a, %x")])
 def test_a_tensor_in_another_piece_starts_the_next_launch(design, following):
     calls, images = loops(design, following)
     assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 1]
@@ -505,21 +507,22 @@ def test_a_tensor_in_another_piece_starts_the_next_launch(design, following):
 
 
 @pytest.mark.parametrize("following, loads", [
-    (both("%a, %b"), [4096, 6144]), (both("%x, %y"), [0, 2048]), (both("%a, %y"), [4096, 2048]), (ones("%x"), [0])])
+    (both("%a, %b"), [4096, 8192]), (both("%b, %a"), [8192, 4096]), (both("%x, %y"), [0, 2048]),
+    (both("%a, %y"), [4096, 2048]), (ones("%x"), [0]), (ones("%b"), [8192])])
 def test_a_port_uses_its_place_inside_an_earlier_range(design, following, loads):
     calls, images = loops(design, following)
     assert launch_groups(calls, images, 1 << 17, design) == [calls]
     launch = link_launch(calls, images, design)
     tiles = b"".join(bytes([n]) * SIZE for n in (1, 2))
     places, after, _ = executed(launch.code, tiles.ljust(1 << 16, b"\0"))
-    assert places[4:] == [*loads, 8192, 8192, 12288]
+    assert places[4:] == [*loads, 12288, 12288, 16384]
     # The image without a loop stores the last tile that it loaded, and the host writes each tile once.
-    last = tiles[loads[-1] % 4096:][:SIZE]
-    assert after[8192:8192 + SIZE] == after[12288:12288 + SIZE] == last
+    last = tiles[SIZE * (loads[-1] in (2048, 8192)):][:SIZE]
+    assert after[12288:][:SIZE] == after[16384:][:SIZE] == last
     assert [port["address"] - BASE for _, port in launch.inputs] == [0, 2048]
 
 
-@pytest.mark.parametrize("following", [both("%b, %a"), ones("%b"), ones("%y")])
+@pytest.mark.parametrize("following", [both("%y, %x"), ones("%y")])
 def test_a_port_without_an_addi_needs_a_whole_slot(design, following):
     calls, images = loops(design, following)
     assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 2]
@@ -536,7 +539,7 @@ func.func private @ports({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
 func.func @main(%x: {PANEL}, %y: {PANEL}, %z: {PANEL}) -> ({PANEL}, {PANEL}) {{
   %c = func.call @range(%x, %y, %z) : ({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
   %a, %b = func.call @loop(%x, %y) : ({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})
-  %d = func.call @ports(%a, %z, %b) : ({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
+  %d = func.call @ports(%a, %z, %y) : ({PANEL}, {PANEL}, {PANEL}) -> {PANEL}
   func.return %c, %d : {PANEL}, {PANEL}
 }}
 """)).body.block.ops)[:-1]
@@ -564,12 +567,12 @@ def test_a_range_does_not_take_the_place_of_an_earlier_port(design):
 
 
 def test_places_that_overlap_are_refused(design, monkeypatch):
-    calls, images = loops(design, then("%a, %b"))
+    calls, images = loops(design, then("%x, %y"))
     add = launch_link._Places.add
 
     def close(places, call, image):
         addresses = add(places, call, image)
-        places.end -= SIZE
+        places.end -= SLOT_BYTES
         return addresses
 
     monkeypatch.setattr(launch_link._Places, "add", close)
@@ -592,7 +595,7 @@ def test_a_loop_whose_abi_names_no_range_runs_alone(design, capsys):
 
 
 def test_a_range_moves_as_one_piece(design, monkeypatch):
-    calls, images = loops(design, then("%a, %b"))
+    calls, images = loops(design, then("%x, %y"))
     members = [("loop", images["loop"][0].code, images["loop"][0].abi)] * 2
     addresses = link_launch(calls, images, design).record["addresses"]
     apart = [addresses[0], [addresses[1][0], addresses[1][1] + SLOT_BYTES, *addresses[1][2:]]]
@@ -612,16 +615,16 @@ def test_a_constant_moves_with_the_addresses_that_it_reaches(design):
                           bases=([*constant(18, streamed), upper], [NOP, lower]))
     assert launch_groups(calls, images, 1 << 17, design) == [calls]
     places, _, _ = executed(link_launch(calls, images, design).code)
-    assert places == [0, 4096, 2048, 6144, 0, 8192, 2048, 10240]
+    assert places == [0, 4096, 2048, 8192, 0, 12288, 2048, 16384]
 
 
 def test_a_loop_may_start_after_the_first_tile_of_its_range(design):
     calls, images = loops(design, then("%x, %y"), output=BASE + 5 * SIZE)
-    images["loop"][0].abi["loop"].update(output_base=BASE + 4 * SIZE, output_bytes=3 * SIZE)
+    images["loop"][0].abi["loop"].update(output_base=BASE + 4 * SIZE, output_bytes=5 * SIZE)
     images["loop"][0].abi["outputs"].insert(0, dict(images["loop"][0].abi["outputs"][0], address=BASE + 4 * SIZE))
     members = [("loop", images["loop"][0].code, images["loop"][0].abi)] * 2
-    new = [[BASE + 4096 * n, BASE + 4096 * n + SIZE, *(BASE + 4096 * (n + 1) + SIZE * i for i in range(3))] for n in (0, 3)]
-    assert executed(join_images(members, new, design))[0] == [0, 6144, 2048, 8192, 12288, 18432, 14336, 20480]
+    new = [[BASE + 4096 * n, BASE + 4096 * n + SIZE, *(BASE + 4096 * (n + 1) + SIZE * i for i in (0, 1, 3))] for n in (0, 4)]
+    assert executed(join_images(members, new, design))[0] == [0, 6144, 2048, 10240, 16384, 22528, 18432, 26624]
 
 
 LOAD = "DMA_LOAD_ANY", dict(channel=0, host_address_register=7, local_address_register=4, size_register=9)
@@ -676,4 +679,5 @@ def test_the_walk_lists_the_transfers_that_the_words_run(design, value, compare)
 def test_a_range_takes_as_many_slots_as_it_needs(design):
     calls, images = loops(design, then("%x, %y"), output=BASE + 4 * SIZE)
     images["loop"][0].abi["loop"]["streamed_bytes"] = 3 * SIZE
-    assert link_launch(calls, images, design).record["addresses"][0] == [BASE, BASE + SIZE, BASE + 8192, BASE + 8192 + SIZE]
+    assert link_launch(calls, images, design).record["addresses"][0] == [
+        BASE, BASE + SIZE, BASE + 8192, BASE + 8192 + SLOT_BYTES]

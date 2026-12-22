@@ -11,6 +11,7 @@ import tracemalloc
 import pytest
 from atlas_mlir.image_graph import BLOCK_WORDS, HELD_LINES
 from atlas_mlir.toolchain import bin_dir
+from atlas_mlir_native.launch_link import SLOT_BYTES
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -123,7 +124,9 @@ def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options,
     assert len(tiles) - len(walked) == held * steps
     assert loop["streamed_base"] + loop["streamed_bytes"] <= loop["bias_base"]
     assert walked[-1] < loop["bias_base"] + loop["bias_bytes"] == loop["output_base"] == min(
-        port["address"] for port in abi["outputs"]) and loop["output_bytes"] == 2048 * rows * columns
+        port["address"] for port in abi["outputs"]) and loop["output_bytes"] == SLOT_BYTES * rows * columns
+    # A later image of the launch may state the place of any result with one LUI.
+    assert not any((port["address"] - loop["output_base"]) % SLOT_BYTES for port in abi["outputs"])
     assert len(abi["inputs"]) > 128 and len(abi["outputs"]) == rows * columns
     timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
     # Each port is loaded once and each result stored once. A bias row loads as its two halves.
@@ -188,11 +191,11 @@ def test_the_ports_and_the_guard_of_a_loop_end_below_4_gib(tmp_path):
     _, abi = lower(tmp_path, tile_ir)
     ports = [*abi["inputs"], *abi["outputs"]]
     size = max(slot["address"] + slot["bytes"] for slot in ports) - min(slot["address"] for slot in ports)
-    _, highest = lower(tmp_path, tile_ir, f" window-base={(1 << 32) - size - 2048}")
-    assert "loop" in highest and max(slot["address"] for slot in highest["outputs"]) == (1 << 32) - 4096
+    _, highest = lower(tmp_path, tile_ir, f" window-base={(1 << 32) - size - SLOT_BYTES}")
+    assert "loop" in highest and max(slot["address"] for slot in highest["outputs"]) == (1 << 32) - 2048 - SLOT_BYTES
     # The guard behind the last output does not fit there.
     refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
-                              f"--lower-atlas-tile-to-virtual=share-inputs=true window-base={(1 << 32) - size}"],
+                              f"--lower-atlas-tile-to-virtual=share-inputs=true window-base={(1 << 32) - size - 2048}"],
                              cwd=tmp_path, capture_output=True, text=True)
     assert refused.returncode
 
@@ -281,9 +284,11 @@ def frame(ports):
 
 def test_frame_takes_fp8_ports_at_their_own_size():
     base = 0x90000000
-    # Two FP8 tiles share one BF16 slot, with no guard between them. Alone in its slot, a tile keeps its guard.
+    # Two FP8 tiles share one BF16 slot, with no guard between them. A guard fills any other gap up to the next port.
     _, _, guards = frame([(base, 1024), (base + 1024, 1024), (base + 2048, 1024), (base + 4096, 2048)])
-    assert [(at - base, len(data)) for at, data in guards] == [(3072, 1024), (10240, 32)]
+    assert [(at - base, len(data)) for at, data in guards] == [(3072, 1024), (6144, 2048), (10240, 32)]
+    _, _, guards = frame([(base + 2048, 2048), (base + 6144, 2048)])  # the first port ends at a multiple of 4,096
+    assert [(at - base, len(data)) for at, data in guards] == [(4096, 2048), (10240, 32)]
     with pytest.raises(ValueError, match="overlap"):
         frame([(base, 2048), (base + 1024, 1024)])  # an FP8 port inside a BF16 tile
     with pytest.raises(ValueError, match="byte extent or device slot"):
