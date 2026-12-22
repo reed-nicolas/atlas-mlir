@@ -443,7 +443,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         else:
             lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
             abi = json.loads((work / "abi.json").read_text())
-        if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
+        # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
+        if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
         if operands is not None:

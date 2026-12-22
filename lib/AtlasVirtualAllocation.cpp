@@ -23,8 +23,6 @@ using namespace mlir::atlas;
 
 namespace {
 constexpr unsigned kTensorPairTemporary = 62;
-// A function with FP8 values keeps m0..m31 for them and puts BF16 pairs above.
-constexpr unsigned kFP8Registers = 32;
 // BF16 pairs this far apart share both of their banks. A bank reads one register per cycle.
 constexpr unsigned kTensorBankPairs = 16;
 // Each DMA transfer in flight holds a channel and a staging window the size of
