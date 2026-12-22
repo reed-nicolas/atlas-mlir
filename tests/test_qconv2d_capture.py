@@ -235,35 +235,6 @@ def test_window_relu_after_host_arithmetic(conv, design, tmp_path):
     assert len(relus) > 2 and all(n.meta["val"].shape == (32, 32) for n in relus)
 
 
-def test_window_replay_refuses_unsupported_boundaries(conv):
-    from atlas_mlir.deploy import Refusal
-    from atlas_mlir_native.window_panels import check_boundaries
-
-    source, _ = load_saved_program(conv)
-    engine = torch.fx.Interpreter(source.module())
-    engine.env = dict.fromkeys(engine.module.graph.nodes)
-    op, = (n for n in engine.env if n.target == torch.ops.atlas.qconv2d.default)
-    with pytest.raises(Refusal, match="host gather"):
-        check_boundaries(engine, [], bytes)
-    engine.env[engine.module.graph.node_copy(op)] = None
-    with pytest.raises(Refusal, match="one qconv2d, found 2"):
-        check_boundaries(engine, [], bytes)
-
-
-def test_window_linear_keeps_single_panel_crop():
-    graph = torch.fx.Graph()
-    x = graph.placeholder("x")
-    conv = graph.call_module("conv", (x,))
-    conv.meta["m2m_authored_annotation"] = {"rule": "atlas.qconv2d"}
-    linear = graph.call_module("linear", (conv,))
-    linear.meta.update(m2m_authored_annotation={"rule": "atlas.qlinear"}, val=torch.empty(1, 2))
-    graph.output((linear,))
-    model = torch.fx.GraphModule({"conv": torch.nn.Identity(), "linear": torch.nn.Identity()}, graph)
-    assert linear not in capture._panel_paths(model)
-    conv.meta.clear()
-    assert linear in capture._panel_paths(model)
-
-
 def test_window_relu_and_pack_stay_together_for_panelize():
     graph = torch.fx.Graph()
     conv = graph.call_module("conv", (graph.placeholder("x"),))
@@ -344,13 +315,7 @@ def test_conv_bias_truncation(conv):
     assert torch.equal(capture.vector_capture.bias_bf16(words, bias).view(torch.int16), expected)
 
 
-@pytest.mark.parametrize("pool", [False, True])
-def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
-    """Cross a row boundary with a partial K panel and check the device epilogue."""
-    from atlas_mlir.deploy import deploy, verify_placed_kit
-    from atlas_mlir.image_graph import image_capacity, plan_images
-    from merlin.oot.placement import PlacedProgram
-
+def _export(tmp_path, monkeypatch, build, *shapes):
     activate()
     from scripts.tile_flow import hw_fixtures
     from scripts.tile_flow.export_module import export_module
@@ -359,20 +324,125 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     source = tmp_path / "source"
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(17)
-        cases = [(torch.randn(1, 1, 6, 6, dtype=torch.bfloat16),) for _ in range(2)]
-
-        def build():
-            layers = [torch.nn.Conv2d(1, 32, 3, padding=1)]
-            if pool:
-                layers.append(torch.nn.MaxPool2d(3, stride=2))
-            return torch.nn.Sequential(*layers).bfloat16()
-
+        cases = [tuple(torch.randn(s, dtype=torch.bfloat16) for s in shapes) for _ in range(2)]
         assert export_module(build, cases, cases, algo="atlas_v1_awq_tile_static", out_dir=source)["ok"]
         make_bundle_manifest(source)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     hw_fixtures.main(["--bundle", str(source), "--out", str(source / "hw"), "--units", "mxu1",
                       "--threads", "1", "--no-compile"])
-    out = deploy(source, out=tmp_path / "deployment")
+    return source
+
+
+def _deploy(tmp_path, monkeypatch, build, *shapes):
+    from atlas_mlir.deploy import deploy
+
+    return deploy(_export(tmp_path, monkeypatch, build, *shapes), out=tmp_path / "deployment")
+
+
+class _Windows(torch.nn.Module):
+    """Two convolutions with a ReLU on a host value, on a private readout, and on a host sum."""
+
+    def __init__(self):
+        super().__init__()
+        self.first = torch.nn.Conv2d(1, 32, 3, padding=1)
+        self.second = torch.nn.Conv2d(32, 32, 3, padding=1)
+
+    def forward(self, x):
+        y = torch.relu(self.first(torch.relu(x.transpose(2, 3))))
+        return torch.relu(self.second(y) + y)
+
+
+class _Beside(torch.nn.Module):
+    """A convolution, and a linear that reads a ReLU of its own host value."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 32, 3, padding=1)
+        self.linear = torch.nn.Linear(40, 32)
+
+    def forward(self, x, y):
+        return self.conv(x), torch.relu(self.linear(torch.relu(y.transpose(1, 2))))
+
+
+@pytest.mark.parametrize("module, shapes, relus", [
+    (_Windows, [(1, 1, 6, 6)], 1 + 2 + 6), (_Beside, [(1, 1, 6, 6), (1, 40, 5)], 2 + 1)])
+def test_deploy_places_each_window_by_its_own_edges(design, tmp_path, monkeypatch, module, shapes, relus):
+    from merlin.oot.placement import PlacedProgram
+
+    out = _deploy(tmp_path, monkeypatch, lambda: module().bfloat16(), *shapes)
+    program = PlacedProgram((out / "lowered/forward/interface.mlir").read_text(), design)
+    assert Counter(d.mapping for d in program.dispatches)["relu"] == relus
+    receipt = json.loads((out / "capture/source.json").read_text())
+    accounted = [r["site"] for r in receipt["reports"]] + [op["site"] for op in receipt["host_operations"]]
+    assert sorted(accounted) == sorted(receipt["lineage"]) and all(receipt["lineage"].values())
+    for kit in (out / "kit", out / "fixtures/1/kit"):
+        check = json.loads((kit / "qualification/check.json").read_text())
+        assert check["positive"]["result"] == "EXACT" and check["negative"]["result"] == "MISMATCH"
+        assert check["byte_flip"]["changed_byte_count"] == 1
+
+
+@pytest.mark.parametrize("target", ["aten._to_copy.default", "aten.expand.default"])
+def test_host_layout_exemption_follows_the_authored_site(target):
+    from atlas_mlir.deploy_placed import unplanned_host_calls
+
+    source = {"reports": [{"site": "linear", "status": "replaced"}],
+              "lineage": {"linear": ["tile", "added"], "user": ["kept"]},
+              "host_operations": [{"site": "user", "target": target}],
+              "occurrences": {"tile": {"site": "linear", "target": "merlin_contract.tile.default"},
+                              "added": {"site": "linear", "target": target},
+                              "kept": {"site": "user", "target": target}}}
+    assert not unplanned_host_calls(source, {"kept", "added"}) and not unplanned_host_calls(source, {"kept"})
+    assert unplanned_host_calls(source, {"added"}) == {"kept"}
+    assert unplanned_host_calls(source, {"kept", "tile"}) == {"tile"}
+    assert unplanned_host_calls(source, {"kept", "unknown"}) == {"unknown"}
+    source["host_operations"] = []
+    assert unplanned_host_calls(source, {"kept", "added"}) == {"kept"}
+
+
+def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):
+    from atlas_mlir_native import window_panels
+
+    source = _export(tmp_path, monkeypatch, lambda: _Windows().bfloat16(), (1, 1, 6, 6))
+    panelize = window_panels.panelize
+
+    def swap(first, second, relu):
+        first.args, second.args = second.args, first.args
+
+    def crop(first, second, relu):
+        first.args = (*first.args[:2], 1, 33)
+
+    def drop(first, second, relu):
+        relu.replace_all_uses_with(relu.args[0])
+
+    for fault in (swap, crop, drop):
+        def faulty(program, origins):
+            panelize(program, origins)
+            graph = program.graph
+            slices = [n for n in graph.nodes if n.target == torch.ops.aten.slice.Tensor]
+            fault(*next(pair for pair in zip(slices, slices[1:]) if pair[0].args[0] is pair[1].args[0]),
+                  next(n for n in graph.nodes if n.target == torch.ops.atlas_contract.relu_bf16.default))
+            graph.lint()
+            program.graph_module.recompile()
+
+        monkeypatch.setattr(window_panels, "panelize", faulty)
+        with pytest.raises(ValueError, match=r"source sites \['"):
+            capture.capture(ROOT, design, source, tmp_path / fault.__name__, panels=True)
+
+
+@pytest.mark.parametrize("pool", [False, True])
+def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
+    """Cross a row boundary with a partial K panel and check the device epilogue."""
+    from atlas_mlir.deploy import verify_placed_kit
+    from atlas_mlir.image_graph import image_capacity, plan_images
+    from merlin.oot.placement import PlacedProgram
+
+    def build():
+        layers = [torch.nn.Conv2d(1, 32, 3, padding=1)]
+        if pool:
+            layers.append(torch.nn.MaxPool2d(3, stride=2))
+        return torch.nn.Sequential(*layers).bfloat16()
+
+    out = _deploy(tmp_path, monkeypatch, build, (1, 1, 6, 6))
     status = json.loads((out / "deploy-status.json").read_text())
     assert status["provider"] == "placed" and status["status"] == "PACKAGED"
     receipt = json.loads((out / "capture/source.json").read_text())

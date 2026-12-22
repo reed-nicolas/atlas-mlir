@@ -26,7 +26,7 @@ from merlin.oot.repository import hooks
 from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
-from atlas_mlir.exactness.goldens import resolve_unit
+from atlas_mlir.exactness.goldens import hardware, replay, resolve_unit, select_units
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -300,15 +300,10 @@ def _panel_paths(model):
             tiled.add(arg)
             for _, chain in paths:
                 tiled.update(chain)
-    window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
         if _rule(node) == "atlas.qlinear" and len(node.users) == 1:
             end, chain = path(next(iter(node.users)))
             if end.op == "output" and len(end.args[0]) == 1:
-                # Window replay checks the logical result inside the last host region.
-                shape = node.meta["val"].shape
-                if window and math.prod(shape[:-1]) <= 32 and shape[-1] <= 32:
-                    continue
                 tiled.add(node)
                 tiled.update(chain)
     return tiled
@@ -346,11 +341,12 @@ def _host_panels(model, tiled, digest):
     from .row_capture import Spell
 
     kept, split, spelled = {}, set(), set()
-    window = any(_rule(n) == "atlas.qconv2d" for n in model.graph.nodes)
     for node in model.graph.nodes:
-        if window and node.target is _relu and _rule(node.args[0]) is None:
-            # A following PACK already distributes the clamp onto its own panels.
-            if len(node.users) != 1 or _rule(next(iter(node.users))) != "atlas.pack_fp8":
+        if node.target is _relu:
+            # After reload, panelize moves a clamp onto the panels of its private readout or its only PACK.
+            x, user = node.args[0], next(iter(node.users))
+            if not (len(x.users) == 1 and _rule(x) in ("atlas.qconv2d", "atlas.qlinear")
+                    or len(node.users) == 1 and _rule(user) == "atlas.pack_fp8"):
                 node.target = _panel_relu
                 split.add(node.meta["m2m_authored_annotation"]["site"])
             continue
@@ -380,8 +376,8 @@ def _host_panels(model, tiled, digest):
         if (x is None or x in tiled or x in kept or tuple(x.meta["val"].shape) == (32, 32)
                 or any(_rule(u) != "atlas.qlinear" for item in node.users for u in item.users)):
             continue
-        # Window panelization distributes the ReLU and its PACK together after reload.
-        if window and x.target is _relu:
+        # After reload, panelize distributes a ReLU and its PACK together.
+        if x.target is _relu:
             continue
         with model.graph.inserting_before(node):
             parts = model.graph.call_function(_split, (x,))
@@ -968,23 +964,28 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     saved = output / "deployed.pt2"
     tiled = _panel_paths(model)
     split, kept, spelled = _host_panels(model, tiled, design.sha256)
-    inputs, layout = _input_panels(model, inputs, tiled)
+    logical, (inputs, layout) = inputs, _input_panels(model, inputs, tiled)
     panelled = _save(model, inputs, saved, tiled)
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
                       split=split, kept=kept, spelled=spelled)
-    lowered = origins
-    if panels and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
-        from .window_panels import panelize
-        lowered = {site: calls.copy() for site, calls in origins.items()}
-        panelize(deployed, lowered)
+    from .window_panels import check_sites, panelize
+    if panels:
+        panelize(deployed, origins)
+        torch.export.save(deployed, saved)
+    hw, graph = hardware(), original.module()
+    export = replay(hw, graph, select_units(hw, graph, bundle.metadata["fx_policy"], units))
+    placed = _Reference(deployed.module(), garbage_collect_values=False)
+    export.garbage_collect_values = False
     with torch.no_grad():
-        outputs = torch.utils._pytree.tree_leaves(_Reference(deployed.module()).run(*inputs))
+        export.run(*logical)
+        outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
     expected = _hardware_outputs(bundle, case, output / "goldens", units)
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
-    _require([_bytes(value) for value in logical] == expected,
-             f"fixture {fixture}: authored output differs from sealed reference")
+    wrong = check_sites(export, placed, origins)
+    _require(not wrong and [_bytes(value) for value in logical] == expected,
+             f"fixture {fixture}: authored output differs from sealed reference (source sites {wrong})")
     evidence = {}
     if set(units.values()) == {"mxu1"} and any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes):
         reference, evidence = _mxu1_outputs(bundle, case)
@@ -994,7 +995,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     rules = {**row_capture.decompositions(design), **vector_capture.decompositions(), "aten.mul.Tensor": _multiply}
     # Unchanged host spans are verified separately from authored and window operations.
     checked = {r["site"] for r in reports} | {n.name for n in original.graph.nodes if n.target in _WINDOWS}
-    device = {site: calls for site, calls in lowered.items() if site in checked}
+    device = {site: calls for site, calls in origins.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     row_programs = row_capture.expand_rows(converted, design)
     root = output / "bundle"
