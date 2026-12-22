@@ -34,3 +34,26 @@ def test_reindexed_k64_operand_swap_is_refused():
     inputs[2]["address"], inputs[3]["address"] = inputs[3]["address"], inputs[2]["address"]
     with pytest.raises(ValueError, match="ordered operand"):
         _tile_ports(abi, geometry, 2, False)
+
+
+def test_fused_host_operations_round_each_bf16_result(tmp_path):
+    from atlas_mlir_native.authored_host import static_host_ir
+    from merlin.infra.processes import run
+    from merlin.runtime.artifact import llvm_tool
+
+    source, output = tmp_path / "host.mlir", tmp_path / "canonical.mlir"
+    source.write_text("""#id = affine_map<(d0) -> (d0)>
+    func.func @forward(%a: tensor<4xbf16>, %b: tensor<4xbf16>, %c: tensor<4xbf16>) -> tensor<4xbf16> {
+      %e = tensor.empty() : tensor<4xbf16>
+      %r = linalg.generic {indexing_maps = [#id, #id, #id, #id], iterator_types = ["parallel"]}
+          ins(%a, %b, %c : tensor<4xbf16>, tensor<4xbf16>, tensor<4xbf16>) outs(%e : tensor<4xbf16>) {
+      ^bb0(%x: bf16, %y: bf16, %z: bf16, %o: bf16):
+        %m = arith.mulf %x, %y : bf16
+        %s = arith.addf %m, %z : bf16
+        linalg.yield %s : bf16
+      } -> tensor<4xbf16>
+      return %r : tensor<4xbf16>
+    }""")
+    buffered, _ = static_host_ir(source)
+    run([llvm_tool("mlir-opt"), buffered, "--canonicalize", "-o", output], timeout=60, log=tmp_path / "opt.log")
+    assert output.read_text().count("arith.truncf") == 2
