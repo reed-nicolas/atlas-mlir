@@ -399,6 +399,84 @@ def chain_lengths(calls):
     return lengths
 
 
+def replay_tiles(tile_ir):
+    """Random operands for the ports of placed tiles, and the results of the tiles on them.
+
+    The operands are random, so no two tiles are equal and the order of the K steps changes the rounding.
+    """
+    import numpy as np
+    from merlin.compiler.frontend.ir import entry_function
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    _, numerics = penguin()
+    block = entry_function(parse(tile_ir)).body.block
+    random = np.random.default_rng(0)
+    packs = {op.operands[0]: op.attributes["scale_code"].value.data for op in block.ops
+             if op_name(op) == "atlas_tile.pack_fp8"}
+    # A bias row gets the exponents of the sum that it meets, which are those of the chain's scale and above. A scale
+    # is a product with an immediate, or with a literal tile.
+    scaled, literals = {}, {op.results[0]: op.attributes["bits"].value.data for op in block.ops
+                            if op_name(op) == "atlas_tile.splat"}
+    for op in block.ops:
+        if op_name(op) == "atlas_tile.bias":
+            made, port = sorted(op.operands, key=block.args.__contains__)  # the chain is either operand of the sum
+            bits = [] if made in block.args else [
+                literals[v] for v in made.owner.operands if v in literals] or [
+                attr.value.data for key, attr in made.owner.attributes.items() if key == "immediate_bits"]
+            scaled[port] = bits[0] >> 7 & 0xFF if bits else 127
+    values = {}
+    for port in block.args:
+        shape = port.type.get_shape()
+        sign, fraction = random.integers(0, 2, shape), random.integers(0, 128, shape)
+        if isinstance(port.type.element_type, Float8E4M3FNType):
+            values[port] = (sign << 7 | random.integers(5, 11, shape) << 3 | fraction & 7).astype(np.uint8)
+        else:
+            # A pack divides by its scale, so its input lands on the same FP8 exponents.
+            exponent = (packs[port] + random.integers(-2, 4, shape) if port in packs
+                        else scaled.get(port, 127) + random.integers(3, 11, shape))
+            values[port] = (sign << 15 | exponent << 7 | fraction).astype(np.uint16)
+    for op in block.ops:
+        name, operands = op_name(op), [values[v] for v in op.operands]
+        if name == "atlas_tile.splat":
+            result = np.full(op.results[0].type.get_shape(), literals[op.results[0]], np.uint16)
+        elif name == "atlas_tile.pack_fp8":
+            result = numerics.to_fp8(operands[0], packs[op.operands[0]])
+        elif name == "atlas_tile.mxu1_matmul":
+            result = numerics.matmul("mxu1", operands[0], operands[1].T, *operands[2:])
+        elif name == "atlas_tile.scale":
+            result = numerics.binary("mul", operands[0], np.uint16(op.attributes["immediate_bits"].value.data))
+        elif name == "atlas_tile.binary":
+            result = numerics.binary(op.attributes["kind"].data, operands[0], operands[1])
+        elif name == "atlas_tile.bias":
+            result = numerics.binary("add", operands[0], operands[1])
+        elif name == "atlas_tile.relu":
+            result = numerics.unary("relu", operands[0])
+        else:
+            expected = [value.tobytes() for value in operands]
+            break
+        values[op.results[0]] = result
+    return [values[port].tobytes() for port in block.args], expected
+
+
+def check_loop(tile_ir, image, abi):
+    """Run a looped image once on random operands and compare every result with a replay of its placed tiles.
+
+    One word of a loop serves many tiles, so the words are judged by what they compute. The path of a loop does
+    not depend on its data, so one run covers every round.
+    """
+    from check_compiled_tile import _execute_penguin, _logical_output
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    model, _ = penguin()
+    operands, expected = replay_tiles(tile_ir)
+    blank = [bytes(slot["bytes"]) for slot in abi["outputs"]]
+    actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+    for index, (slot, physical, tile) in enumerate(zip(abi["outputs"], actual, expected, strict=True)):
+        if _logical_output(slot, physical) != tile:
+            raise ValueError(f"result {index} of the looped image differs from a replay of its placed tiles")
+    return timing
+
+
 def lower_live(text, base):
     """Generate the exponent image or the live pack image."""
     from merlin.compiler.frontend.ir import entry_function
@@ -468,6 +546,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         else:
             lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
             abi = json.loads((work / "abi.json").read_text())
+        looped = "loop" in abi  # one product rectangle, with its ports at the addresses that its loop walks
         # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
         if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
@@ -485,6 +564,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if not image:
             raise ValueError("native emitter returned no instructions")
         sites = None
+        if looped:
+            # The static counts and sites describe straight-line words. A loop is run instead.
+            products, pack_scales, binary_sites = {}, None, None
         if pack_scales or binary_sites or transposes:
             word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
             sites = vector_sites(word_map, image)
@@ -493,6 +575,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             binary_sites=binary_sites, load_sites=load_sites, biases=biases, sites=sites,
             transposes=transposes,
         )
+        if looped:
+            check_loop((work / "tile.mlir").read_text(), image, abi)
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         dma = check_binary(image)

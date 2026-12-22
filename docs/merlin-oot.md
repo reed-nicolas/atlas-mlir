@@ -38,7 +38,7 @@ Placed execution does not compare these calls one by one. Capture compares the t
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `a98b2bbdc`, model2MLIR `21050bf`, xDSL 0.75.0,
+The OOT extra pins Merlin `c8dab9a53`, model2MLIR `21050bf`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.

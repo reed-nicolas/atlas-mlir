@@ -8,6 +8,7 @@ import pytest
 import torch
 from m2m.quantize.authored import AuthoredQuantizer, rewrite
 
+from atlas_mlir.image_graph import image_capacity
 from atlas_mlir.torchao import activate
 from atlas_mlir_native import export_capture as capture
 
@@ -140,7 +141,7 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
     x[0, 3] = torch.arange(4096).reshape(64, 64)
     source = torch.export.export(LivePack(), (x,))
     headroom = design.software["programming"]["scaled_pack_headroom"]
-    slots = design.software["programming"]["image_capacity"]["input_slots"]
+    slots = image_capacity(design)["row_input_slots"]
     model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom, slots)]))
     path = tmp_path / "live.pt2"
     torch.export.save(torch.export.export(model, (x,)), path)
@@ -206,7 +207,7 @@ def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_pat
 
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
     programming = design.software["programming"]
-    slots = programming["image_capacity"]["input_slots"]
+    slots = image_capacity(design)["row_input_slots"]
     rule = capture.pack_rule({}, programming["scaled_pack_headroom"], slots)
     # The largest head that one image reads is one chain, and its image returns the head's exponent.
     x = torch.randn((1, 32 * slots, 32), generator=torch.Generator().manual_seed(11)).bfloat16()
@@ -272,7 +273,7 @@ def test_live_head_pack_pads_heads_to_whole_tiles(tmp_path):
     x[1, 2, 16, 39] = torch.inf
     source = torch.export.export(LivePack(), (x,))
     headroom = design.software["programming"]["scaled_pack_headroom"]
-    slots = design.software["programming"]["image_capacity"]["input_slots"]
+    slots = image_capacity(design)["row_input_slots"]
     model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom, slots)]))
     path = tmp_path / "live.pt2"
     torch.export.save(torch.export.export(model, (x,)), path)
@@ -399,7 +400,7 @@ def _saved_product(tmp_path):
     inputs = tuple(torch.randn((1, 2, 32, 32), generator=rng).to(torch.bfloat16) for _ in range(2))
     source = torch.export.export(LiveProduct(), inputs)
     headroom = design.software["programming"]["scaled_pack_headroom"]
-    slots = design.software["programming"]["image_capacity"]["input_slots"]
+    slots = image_capacity(design)["row_input_slots"]
     rules = [capture.pack_rule({}, headroom, slots),
              AuthoredRule(torch.ops.atlas.qk_matmul.default, None, capture._head_check, "atlas.qk_matmul", bind=bind)]
     model, reports = rewrite(source, AuthoredQuantizer(rules))
@@ -488,7 +489,7 @@ def _saved_value(tmp_path, queries, keys, depth, shown=True):
     source = torch.export.export(LiveValue(shown), inputs)
     aten = torch.ops.aten
     programming = design.software["programming"]
-    rules = [capture.pack_rule({}, programming["scaled_pack_headroom"], programming["image_capacity"]["input_slots"]),
+    rules = [capture.pack_rule({}, programming["scaled_pack_headroom"], image_capacity(design)["row_input_slots"]),
              AuthoredRule(aten.transpose.int, capture._transpose, capture._check_transpose, "atlas.transpose_fp8",
                           capture.FP8),
              AuthoredRule(torch.ops.atlas.pv_matmul.default, None, capture._head_check, "atlas.pv_matmul", bind=bind)]
