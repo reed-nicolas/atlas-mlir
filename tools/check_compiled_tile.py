@@ -61,15 +61,17 @@ def _frame(abi, inputs, output_buffers):
         raise ValueError("expected a compiled Atlas tile ABI and explicit input and output buffers")
     if len(abi["inputs"]) != len(inputs) or len(abi["outputs"]) != len(output_buffers):
         raise ValueError("buffer counts differ from the compiled Atlas tile ABI")
-    preloads, outputs, slots = [], [], []
+    preloads, outputs, spans = [], [], []
     for group, buffers in (("inputs", inputs), ("outputs", output_buffers)):
         for index, (slot, data) in enumerate(zip(abi[group], buffers, strict=True)):
             address = slot["address"]
-            if (type(address) is not int or address % 2048 or not 0 <= address <= 2**32 - 2048
+            layout = slot["dtype"], slot["layout"], slot["bytes"]
+            # FP8 tiles can follow each other. Every other port starts a slot of one BF16 tile.
+            step = 1024 if layout == ("fp8_e4m3fn", "row_major", 1024) else 2048
+            if (type(address) is not int or address % step or not 0 <= address <= 2**32 - 2048
                     or slot["index"] != index or slot.get("logical_bytes", slot["bytes"]) != len(data)):
                 raise ValueError(f"{group}[{index}] differs from its compiled byte extent or device slot")
-            slots.append(address)
-            layout = slot["dtype"], slot["layout"], slot["bytes"]
+            spans.append((address, address + slot["bytes"]))
             data = data.ljust(slot["bytes"], b"\0")  # an i32 travels in one 32-byte DMA unit
             if layout in (("fp8_e4m3fn", "row_major", 1024), ("bf16", "row_major", 2048), ("i32", "row_major", 32)):
                 (preloads if group == "inputs" else outputs).append((address, data))
@@ -83,12 +85,15 @@ def _frame(abi, inputs, output_buffers):
                     preloads.append((address, physical))
             else:
                 raise ValueError(f"unsupported {group}[{index}] Atlas tile layout {layout}")
-    base, end = min(slots), max(slots) + 2048
+    spans.sort()
+    base, end = spans[0][0], -(-spans[-1][1] // 2048) * 2048
     # Arc models a 1 MiB wrapping DRAM aperture. Keep a single, unaliased frame.
-    if len(set(slots)) != len(slots) or base // (1 << 20) != (end + 31) // (1 << 20):
+    if any(a[1] > b[0] for a, b in zip(spans, spans[1:])) or base // (1 << 20) != (end + 31) // (1 << 20):
         raise ValueError("compiled slots overlap or cross the Arc DRAM aperture")
-    guards = [(address + len(data), bytes([0x5a]) * (2048 - len(data)))
-              for address, data in (*preloads, *outputs) if len(data) < 2048]
+    # A guard fills the rest of a port's slot, up to the next port.
+    gaps = [(stop, min(-(-stop // 2048) * 2048, following))
+            for (_, stop), (following, _) in zip(spans, [*spans[1:], (end, end)])]
+    guards = [(stop, bytes([0x5a]) * (limit - stop)) for stop, limit in gaps if limit > stop]
     guards.append((end, bytes([0x5a]) * 32))
     return preloads, outputs, guards
 
