@@ -446,19 +446,30 @@ def order_by_plan(module, plan):
     return order != calls
 
 
+def _ordered(text, program, plan, design):
+    """The program with its calls in the order of a plan, and the images of the plan by their new places."""
+    if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
+        text = rewrite(text, lambda module: order_by_plan(module, plan))
+        program = PlacedProgram(text, design)
+    place = count()
+    return text, program, {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
+
+
 def _recut(program, selection, refused, capacity):
-    """Cut each refused image in two at the chain end nearest its middle. A loop that holds more than straight-line
-    code takes becomes straight-line images."""
+    """Cut each refused image in two at the chain end nearest its middle. A loop becomes the straight-line images that
+    it was planned against, so the images can list their dispatches in another order, as those of plan_images do."""
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
             groups.append(indices)
             continue
         rows = [program.dispatches[i] for i in indices]
-        if not _fits(program, rows, capacity):
+        if _looped(program, rows, capacity):
             cuts = _cuts(program, rows, capacity)
-            groups += [indices[a:b] for a, b in zip(cuts, cuts[1:])]
-            continue
+            images = [*map(tuple, _split(program, [indices[a:b] for a, b in zip(cuts, cuts[1:])], capacity))]
+            if images != [indices]:
+                groups += images
+                continue
         middle = min(_sinks(rows)[:-1] or range(1, len(rows)), key=lambda end: abs(2 * end - len(rows)))
         for first, half in (0, rows[:middle]), (middle, rows[middle:]):
             # A cut can add ports, so each half is planned again.
@@ -503,6 +514,8 @@ def order_by_dependency(module):
         if op not in device and reads[op] <= free:
             free.update(op.results)
     step[end] = max(step.values())
+    latest = {value: max(step[reader] for reader in users) for value, users in readers.items()}
+    loads = Counter((value, step[op]) for op in device for value in reads[op])
     for op in reversed(ops):
         last = min((step[reader] for v in op.results for reader in readers[v]), default=0)
         last -= last % 2 != (op in device)
@@ -511,9 +524,12 @@ def order_by_dependency(module):
             # The calls of the later step load their operands. A call that waits for them shares those loads.
             shared = [v for v in reads[op] if op in device and step.get(v.owner, 0) < step[op] and loads[v, last]]
             if _bytes(held) <= _bytes(op.results) + _bytes(shared):
+                for value in reads[op]:
+                    latest[value] = max(latest[value], last)
+                    if op in device:
+                        loads[value, step[op]] -= 1
+                        loads[value, last] += 1
                 step[op] = last
-    latest = {value: max(step[reader] for reader in users) for value, users in readers.items()}
-    loads = Counter((value, step[op]) for op in device for value in reads[op])
 
     order = sorted(ops, key=step.__getitem__)
     if order == ops:
@@ -524,11 +540,6 @@ def order_by_dependency(module):
     return True
 
 
-                for value in reads[op]:
-                    latest[value] = max(latest[value], last)
-                    if op in device:
-                        loads[value, step[op]] -= 1
-                        loads[value, last] += 1
 def _pure(op):
     """Whether an operation only computes results from the tensors and scalars that it reads.
 
@@ -622,11 +633,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
     planned = selection is None
     if planned:
         plan = plan_images(program, capacity)
-        if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
-            text = rewrite(text, lambda module: order_by_plan(module, plan))
-            program = PlacedProgram(text, design)
-        place = count()
-        selection = {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
+        text, program, selection = _ordered(text, program, plan, design)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
@@ -664,7 +671,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
             for symbol, refusal in refused.items():
                 reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
                 print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
-            selection = _recut(program, selection, refused, capacity)
+            text, program, selection = _ordered(text, program, _recut(program, selection, refused, capacity), design)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
