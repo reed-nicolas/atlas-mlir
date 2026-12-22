@@ -22,7 +22,7 @@ from merlin.oot.repository.dispatch_checks import verify_image_graph
 from merlin.verification import native
 from merlin.verification.numerical import load_program
 from merlin.verification.reference import storage_dtype
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from xdsl.dialects import arith
 from xdsl.dialects.builtin import StringAttr, SymbolRefAttr
 from xdsl.dialects.func import CallOp, FuncOp
@@ -525,6 +525,24 @@ def test_deploy_refuses_a_live_exponent_that_does_not_move(tmp_path, monkeypatch
         monkeypatch.setattr(PlacedStages, "_check_placed", equal)
     with pytest.raises(Refusal, match=error):
         deploy(_tokens(tmp_path / "source"), out=tmp_path / "deployment")
+
+
+def _fixtures(path, *cases):
+    from atlas_mlir_native import export_loader
+
+    save_file({f"case_{i}.{kind}_{j}": value.clone() for i, inputs in enumerate(cases)
+               for kind, values in (("input", inputs), ("output", inputs[:1])) for j, value in enumerate(values)}, path)
+    return export_loader._fixtures(export_loader._tensors(path))
+
+
+def test_the_third_input_keeps_a_mask_finite(tmp_path):
+    from atlas_mlir.deploy_placed import third_inputs
+
+    scores = torch.randn((32, 32), generator=torch.Generator().manual_seed(3)).bfloat16()
+    mask = torch.full((32, 32), torch.finfo(torch.bfloat16).min, dtype=torch.bfloat16).triu()  # masks all of row 0
+    scaled, kept = third_inputs(_fixtures(tmp_path / "fixtures.safetensors", (scores, mask)), 0)
+    assert torch.equal(scaled, scores * 4) and torch.equal(kept, mask)
+    assert (scaled + kept).softmax(-1).isfinite().all()
 
 
 @dataclass

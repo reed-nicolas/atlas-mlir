@@ -210,6 +210,28 @@ def lanes_match(launched, engine, raw, regions):
     return Counter(launched) == Counter(captured.values())
 
 
+def third_inputs(fixtures, index):
+    """Return other inputs than those of one fixture, which move the exponents computed at run time.
+
+    They are the inputs of the fixture before it, or its own when there is no other, with the floating ones times four.
+    """
+    from .export_intake import load_inputs
+
+    # The lowest finite number of a mask would become -inf, and a row that is masked everywhere would become NaN.
+    return [value * 4 if value.is_floating_point() and (value * 4).isfinite().all() else value
+            for value in load_inputs(fixtures[index - 1])]
+
+
+def moved_exponents(first, now, calls):
+    """Count the live exponents that the third input moved. At least one of them must move."""
+    moved = sum(a != b for a, b in zip(first, now, strict=True))
+    if now and not moved:
+        sites = sorted({c['site'] for c in calls if c['target'] == 'atlas_contract.peak_exponent.default'})
+        raise Refusal(f'the third input moved no exponent computed at run time, so {", ".join(sites)} could hold a '
+                      'fixed one; the fixtures must differ in the magnitudes that these sites read')
+    return dict(result='EXACT', lane_results=len(now), moved=moved)
+
+
 def _read(path):
     return json.loads(path.read_bytes())
 
@@ -518,7 +540,7 @@ class PlacedStages:
                 moves = port_moves(image.abi, abi)
                 place = {old: new for old, _, new in moves}
                 for address, data in preloads:
-                    if place[address] not in host | expected.keys():
+                    if place[address] not in host and place[address] not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
@@ -557,8 +579,7 @@ class PlacedStages:
 
         runs, scaled, exponents, deployed = {}, None, None, None
         arguments = list(self.arguments)
-        # A third input moves the exponents computed at run time. It is another fixture with its floating inputs times
-        # four, or this one when there is no other, and it is compared with its own replay only.
+        # The third input is compared with its own replay only.
         for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
             if label != 'positive':
                 if label == 'negative':
@@ -567,11 +588,7 @@ class PlacedStages:
                     if sha256(raw(inputs[index])).hexdigest() != flip['input_after_sha256']:
                         raise Refusal('model checker and placed invocation mutated different inputs')
                 else:
-                    other = self.source.fixtures[self.fixture - 1]
-                    _, inputs = load_saved_program(replace(self.source, fixtures=(other,)))
-                    for value in inputs:
-                        if value.is_floating_point():
-                            value.mul_(4)
+                    inputs = third_inputs(self.source.fixtures, self.fixture)
                 changed = tuple(map(raw, inputs))
                 for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
                     arguments[port] = panel
@@ -608,12 +625,8 @@ class PlacedStages:
                 if _join(actual, fixture.outputs, self.outputs) != expected:
                     raise Refusal('placed scaled input disagrees with independent replay')
                 now = [trace[i][3][result] for i, ports in self.lane_ports.items() for _, result, live in ports if live]
-                scaled = dict(result='EXACT', lane_results=len(now), moved=sum(a != b for a, b in zip(exponents, now)))
-                if now and not scaled['moved']:
-                    calls = _read(context['out'] / 'capture/source.json')['occurrences'].values()
-                    sites = sorted({c['site'] for c in calls if c['target'] == 'atlas_contract.peak_exponent.default'})
-                    raise Refusal(f'the third input moved no exponent computed at run time, so {", ".join(sites)} could '
-                                  'hold a fixed one; the fixtures must differ in the magnitudes that these sites read')
+                scaled = moved_exponents(
+                    exponents, now, _read(context['out'] / 'capture/source.json')['occurrences'].values())
                 continue
             exponents = exponents or [trace[i][3][result] for i, ports in self.lane_ports.items()
                                       for _, result, live in ports if live]
