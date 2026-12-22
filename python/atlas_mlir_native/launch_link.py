@@ -1,20 +1,25 @@
 """Link adjacent compiled images into one launch, so the host starts Atlas once for all of them.
 
-Each image is compiled and checked alone at its own port addresses. A launch gives every tensor that crosses an image
-boundary one DRAM slot, so an image reads what an earlier one stored, and moves the port addresses to these slots.
+Each image is compiled and checked alone at its own port addresses. A launch gives every tensor one place in DRAM, so an
+image reads what an earlier one stored, and moves the port addresses to these places. A counted loop steps through its
+ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
+import operator
 import struct
 import sys
 
 from atlas_mlir.toolchain import data_root
 
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
-PORT_ALIGNMENT = 2048
-COMPLETION_CSR = 0xC10
+WALK_WORDS = 1 << 22  # About 9 times the longest walk so far, and 14 seconds of walking.
+COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
 _DMA = "DMA_LOAD", "DMA_STORE"
+# The branches and other scalar words of a counted loop, on values that are not DRAM addresses.
+_BRANCHES = {"JAL": lambda a, b: True, "BEQ": operator.eq, "BNE": operator.ne, "BLT": lambda a, b: _signed(a) < _signed(b)}
+_SCALAR = {"SLTIU": lambda a, b: int(a < _signed(b, 12) % (1 << 32)), "XORI": lambda a, b: a ^ _signed(b, 12) % (1 << 32)}
 
 
 @dataclass(frozen=True)
@@ -36,6 +41,10 @@ class Launch:
                     sha256=sha256(self.code).hexdigest())
 
 
+def _signed(value, bits=32):
+    return value - (value >> bits - 1 << bits)
+
+
 def _addresses(abi):
     return [port["address"] for role in ("inputs", "outputs") for port in abi[role]]
 
@@ -49,14 +58,47 @@ def _forms(call, image):
         ("inputs", call.arguments), ("outputs", call.results)) for value, port in zip(values, image.abi[role], strict=True)]
 
 
+class _Places:
+    """The place of each tensor in one launch. A piece is one port, or all ports of one range at their offsets."""
+
+    def __init__(self, end=0):
+        self.end, self.pieces, self.owner = end, {}, {}
+
+    def add(self, call, image):
+        """Return the addresses of the image's ports, or None if a tensor already has its place in another piece."""
+        values, addresses = [*call.arguments, *call.results], {}
+        ports = [port for role in ("inputs", "outputs") for port in image.abi[role]]
+        for start, size, members in _pieces(image.abi):
+            piece = tuple((values[i], ports[i]["address"] - start) for i in members)
+            if any(self.owner.setdefault(value, piece) != piece for value, _ in piece):
+                return None
+            if piece not in self.pieces:
+                self.pieces[piece] = self.end
+                self.end += -(-size // SLOT_BYTES) * SLOT_BYTES
+            place = self.pieces[piece]
+            addresses.update((i, place + offset) for i, (_, offset) in zip(members, piece, strict=True))
+        return [addresses[i] for i in range(len(ports))]
+
+
+def _pieces(abi):
+    """Return (address, bytes, port numbers) for each range of a loop and each other port, in the order of the ports."""
+    loop, pieces = abi.get("loop", {}), {}
+    ranges = [(loop[key], loop[key[:-4] + "bytes"]) for key in loop if key.endswith("_base")]
+    for index, port in enumerate(port for role in ("inputs", "outputs") for port in abi[role]):
+        address, size = port["address"], port["bytes"]
+        piece = next((r for r in ranges if r[0] <= address and address + size <= sum(r)), (address, size))
+        pieces.setdefault(piece, []).append(index)
+    return [(*piece, members) for piece, members in pieces.items()]
+
+
 def launch_groups(calls, images, capacity, design):
     """Keep each host call alone and fill launches with adjacent images up to CAPACITY bytes of program.
 
-    An image that needs a tensor of the launch in another layout starts the next one, since the host changes layouts.
-    One that reads the same tensor in two layouts runs alone, where each port keeps its own address. So does one whose
-    addresses cannot be followed, such as a loop that steps from port to port.
+    An image that needs a tensor of the launch in another layout or in another range starts the next one, since the host
+    carries it there. One that reads the same tensor in two layouts or places runs alone, where each port keeps its own
+    address. So does one whose addresses cannot be followed.
     """
-    groups, room, forms, moves = [], 0, {}, {}
+    groups, room, forms, moves, places = [], 0, {}, {}, _Places()
     for call in calls:
         if symbol(call) not in images:
             groups.append([call])
@@ -65,109 +107,134 @@ def launch_groups(calls, images, capacity, design):
         image = images[symbol(call)][0]
         rows = _forms(call, image)
         if image.code not in moves:
-            moves[image.code] = _can_move(symbol(call), image.code, design)
+            moves[image.code] = _can_move(symbol(call), image, design)
         alone = len(set(rows)) != len(dict(rows)) or not moves[image.code]
-        if not alone and len(image.code) <= room and all(forms.get(value, form) == form for value, form in rows):
+        if (not alone and len(image.code) <= room and all(forms.get(value, form) == form for value, form in rows)
+                and places.add(call, image)):
             groups[-1].append(call)
         else:
             groups.append([call])
-            room, forms = 0 if alone else capacity, {}
+            forms, places = {}, _Places()
+            room = 0 if alone or not places.add(call, image) else capacity
         forms.update(rows)
         room -= len(image.code)
     return groups
 
 
-class _Unfollowed(ValueError):
-    """The words have a form whose addresses the scan does not follow."""
-
-
-def _can_move(name, code, design):
+def _can_move(name, image, design):
+    pieces, constants = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}
     try:
-        _dma_addresses(_decode(code, design))
-    except _Unfollowed as error:
+        for constant, address in _walk(image.code, image.abi, design):
+            (word, *low), value = constant
+            start = next((start for start, end in pieces if start <= address < end), None)
+            if start is None or constants.setdefault(constant, start) != start:
+                raise ValueError(f"word {word}: a constant reaches {address:#x}, outside one port or range")
+            if not low and (value - start) % SLOT_BYTES:
+                raise ValueError(f"word {word}: one LUI does not state every place of its port or range")
+    except ValueError as error:
         print(f"image {name} runs alone, {error}", flush=True)
         return False
     return True
 
 
-def _decode(code, design):
-    from merlin.contracts import isa
+def _walk(code, abi, design):
+    """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
 
-    return [isa.decode(design.isa["instructions"], word) for word, in struct.iter_unpack("<I", code)]
-
-
-def _dma_addresses(decoded):
-    """Find the DRAM address of each DMA and the LUI and ADDI words that set it, as {DMA word: (words, address)}.
-
-    A constant holds only up to the next branch target, and only DMAs may read an address after a DMA took it.
-    Every other form is refused, since moving its words could change something else.
+    CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
+    constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
+    A branch on data runs both ways up to the word where they meet, without a DMA, and only what both agree on is known.
     """
-    joins, constants, held, found = set(), {}, set(), {}
-    for pc, (name, row) in enumerate(decoded):
-        if name in ("ECALL", "EBREAK") and pc != len(decoded) - 1:
-            raise _Unfollowed(f"word {pc}: {name} halts before the last word")
-        if name == "JALR" or name == "JAL" and row["rd"]:
-            raise _Unfollowed(f"word {pc}: a jump to an address in a register, or a call")
-        if name == "JAL" or "immediate_12" in row:
-            if name == "JAL":
-                sign, offset = 1 << 19, (row["immediate_20"] << 19 | row["immediate_19_12"] << 11
-                                         | row["immediate_11"] << 10 | row["immediate_10_1"])
-            else:
-                sign, offset = 1 << 11, (row["immediate_12"] << 11 | row["immediate_11"] << 10
-                                         | row["immediate_10_5"] << 4 | row["immediate_4_1"])
-            target = pc + (offset ^ sign) - sign
-            # The last two words publish completion, and the word after a branch is its delay slot.
-            if pc + 1 >= len(decoded) - 2 or not 0 <= target < len(decoded) - 2:
-                raise _Unfollowed(f"word {pc}: a branch reaches the words that publish completion")
-            joins.add(target)
-    registers = {row["host_address_register"] for name, row in decoded if name.startswith(_DMA)}
-    for pc, (name, row) in enumerate(decoded):
-        if pc in joins:
-            constants, held = {}, set(registers)
-        rd = row.get("rd")
-        if name == "ADDI" and rd == row["rs1"] and rd in constants and rd not in held:
-            at, value = constants[rd]
-            constants[rd] = (*at, pc), value + (row["immediate"] ^ 0x800) - 0x800
+    checker = _tool("check_delay_floors")
+    decoded = checker.decode_image(design, code)
+    targets = checker.branch_targets(decoded, code)
+    if (halts := [name for name, _ in decoded].count("ECALL")) != 1:
+        raise ValueError(f"the image has {halts} ECALL words and not one")
+    base, nothing = abi["geometry"]["input_base"], (None, (), False)
+    registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
+    seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
+    for _ in range(WALK_WORDS):
+        if pc == len(decoded):
+            raise ValueError(f"word {before}: the image has no word after it")
+        if seen is not None and later is None:
+            if other:
+                seen[pc] = dict(registers)
+            elif pc in seen:
+                first, seen = seen[pc], None
+                pairs = {n: (first.get(n, nothing), registers.get(n, nothing)) for n in {*first, *registers}}
+                registers = {n: (*a[:2], a[2] and b[2]) if a[:2] == b[:2] else (None, a[1] or b[1], False)
+                             for n, (a, b) in pairs.items()}
+        name, row = decoded[pc]
+        (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
+        unknown = pc in targets and name != "JAL" and None in (a, b)
+        if seen is not None and (unknown or name == "ECALL" or name.startswith(_DMA)):
+            if not other:
+                raise ValueError(f"word {pc}: {name} comes before the two ways of a branch meet")
+            (pc, registers, later, before), other = other, None
             continue
-        for field in ("rs1", "rs2", "local_address_register", "size_register", "host_base_register"):
-            if row.get(field) in held:
-                raise _Unfollowed(f"word {pc}: {name} reads register {row[field]}, which holds a DMA address")
-            constants.pop(row.get(field), None)
-        if name.startswith("DMA_CONFIG") and row["host_base_register"]:
-            raise _Unfollowed(f"word {pc}: a DMA base other than zero")
-        if name.startswith(_DMA):
-            register = row["host_address_register"]
-            if register not in constants:
-                raise _Unfollowed(f"word {pc}: a DMA address is not a constant")
-            found[pc] = constants[register]
-            held.add(register)
-        elif rd is not None:
-            held.discard(rd)
-            constants.pop(rd, None)
-            if name == "LUI":
-                constants[rd] = (pc,), row["upper_immediate"] << 12
-    return found
+        if name == "ECALL" and decoded[before][0] == "CSRRW":
+            return found
+        if name in ("ECALL", "EBREAK") or name == "CSRRW" and later is not None:
+            raise ValueError(f"word {pc}: {name} halts without its completion")
+        result, target = nothing, None
+        if name == "LUI":
+            value = row["upper_immediate"] << 12
+            result = value, ((pc,), value) if value >= base else (), True
+        elif name == "ADDI" and a is not None:
+            whole = first and fresh and row["rd"] == row["rs1"]
+            value = a + _signed(row["immediate"], 12) & 0xFFFFFFFF
+            result = value, ((*first[0], pc), value) if whole else first, False
+        elif name == "ADD" and None not in (a, b) and not (first and second):
+            result = a + b & 0xFFFFFFFF, first or second, False
+        elif first or second or any(registers.get(row.get(field), nothing)[1] for field in (
+                "local_address_register", "size_register", "host_base_register")):
+            raise ValueError(f"word {pc}: {name} reads a DRAM address")
+        elif name.startswith("DMA_CONFIG") and row["host_base_register"]:
+            raise ValueError(f"word {pc}: a DMA base other than zero")
+        elif name.startswith(_DMA):
+            address, constant, _ = registers.get(row["host_address_register"], nothing)
+            if address is None or not constant:
+                raise ValueError(f"word {pc}: a DMA address does not start from a constant")
+            if registers.get(row["size_register"], nothing)[0] is None:
+                raise ValueError(f"word {pc}: a DMA size is not known")
+            found.append((constant, address))
+        elif unknown:
+            seen, other = {}, (pc + 1, dict(registers), targets[pc], pc)
+        elif pc in targets:
+            if name not in _BRANCHES:
+                raise ValueError(f"word {pc}: {name} is a branch that the walk does not take")
+            target = targets[pc] if _BRANCHES[name](a, b) else None
+        elif name in _SCALAR and a is not None:
+            result = _SCALAR[name](a, row["immediate"]), (), False
+        for field in ("rs1", "rs2", "host_address_register"):
+            if row.get(field) in registers:
+                registers[row[field]] = (*registers[row[field]][:2], False)
+        if row.get("rd"):
+            registers[row["rd"]] = result
+        pc, later, before = pc + 1 if later is None else later, target, pc
+    raise ValueError(f"the image does not end within {WALK_WORDS} words")
 
 
-def move_ports(words, modes, moves):
-    """Rewrite in place the words that set each DMA's DRAM address, and return them with the new addresses.
+def move_ports(code, abi, moves, design):
+    """Rewrite the words that set each DMA's DRAM address, and return the words with the new addresses.
 
-    MOVES holds (address, bytes, new) for each port.
+    MOVES holds (address, bytes, new) for each port. A constant moves as far as the addresses that start from it.
     """
     from merlin.contracts import isa
 
-    words, decoded, addresses = list(words), [isa.decode(modes, word) for word in words], []
-    for pc, (at, value) in _dma_addresses(decoded).items():
-        new = next((new + value - address for address, size, new in moves if address <= value < address + size), None)
-        if new is None:
-            raise ValueError(f"word {pc}: a DMA at {value:#x} leaves the image's ports")
-        if len(at) > 2 or len(at) == 1 and new & 0xFFF:
-            raise ValueError(f"word {pc}: a DMA address does not fit its words")
-        register = decoded[at[0]][1]["rd"]
-        words[at[0]] = isa.encode(modes, "LUI", {"rd": register, "upper_immediate": (new + 0x800 >> 12) & 0xFFFFF})
-        if len(at) == 2:
-            words[at[1]] = isa.encode(modes, "ADDI", {"rd": register, "rs1": register, "immediate": new & 0xFFF})
-        addresses.append(new)
+    modes, words, addresses, distances = design.isa["instructions"], [w for w, in struct.iter_unpack("<I", code)], [], {}
+    for constant, value in _walk(code, abi, design):
+        word = constant[0][0]
+        distance = next((new - address for address, size, new in moves if address <= value < address + size), None)
+        if distance is None:
+            raise ValueError(f"word {word}: a DMA at {value:#x} leaves the image's ports")
+        if distances.setdefault(constant, distance) != distance:
+            raise ValueError(f"word {word}: the ports of one range move apart")
+        addresses.append(value + distance)
+    for ((word, *low), value), distance in distances.items():
+        new, register = value + distance, isa.decode(modes, words[word])[1]["rd"]
+        words[word] = isa.encode(modes, "LUI", {"rd": register, "upper_immediate": (new + 0x800 >> 12) & 0xFFFFF})
+        for word in low:
+            words[word] = isa.encode(modes, "ADDI", {"rd": register, "rs1": register, "immediate": new & 0xFFF})
     return words, addresses
 
 
@@ -196,45 +263,53 @@ def join_images(images, addresses, design):
 
     if len(images) == 1:
         return images[0][1]
-    modes, joined, expected = design.isa["instructions"], [], []
-    for (name, code, abi), new in zip(images, addresses, strict=True):
+    modes, joined = design.isa["instructions"], []
+    for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
         ports = [port for role in ("inputs", "outputs") for port in abi[role]]
-        if odd := next((p["address"] for p in ports if p["address"] % PORT_ALIGNMENT or p["bytes"] > SLOT_BYTES), None):
-            raise ValueError(f"image {name} has a port at {odd:#x} that does not fit a slot")
         moves = [(port["address"], port["bytes"], address) for port, address in zip(ports, new, strict=True)]
         try:
-            words, moved = move_ports([word for word, in struct.iter_unpack("<I", code)], modes, moves)
+            words, placed = move_ports(code, abi, moves, design)
+            moved = struct.pack(f"<{len(words)}I", *words)
+            if [address for _, address in _walk(moved, abi, design)] != placed:
+                raise ValueError("a DMA of the moved words does not use its slot")
         except ValueError as error:
             raise ValueError(f"image {name}, {error}") from None
-        end = [isa.decode(modes, word) for word in words[-2:]]
-        if [mode for mode, _ in end] != ["CSRRW", "ECALL"] or end[0][1]["csr"] != COMPLETION_CSR:
+        # An image may publish its completion before the body of its loop.
+        decoded = _tool("check_delay_floors").decode_image(design, moved)
+        end = [mode for mode, _ in decoded].index("ECALL") - 1
+        if decoded[end][1]["csr"] != COMPLETION_CSR:
             raise ValueError(f"image {name} does not end by publishing its completion")
         # Each image waits for its own DMAs, so the next one may load what it stored.
         if (order := _tool("check_dma_ring").check_binary(code))["status"] != "PASS":
             raise ValueError(f"image {name}, DMA order check failed at word {order['word']}: {order['reason']}")
-        joined += words[:-2]
-        expected += moved
-    joined += words[-2:]
+        if index < len(images) - 1:
+            rest = len(words) - end
+            # The completion becomes a jump to the next image and its delay slot, or nothing when that image follows.
+            words[end:end + 2] = [] if rest == 2 else [
+                isa.encode(modes, "JAL", {"rd": 0, "immediate_10_1": rest & 0x3FF, "immediate_11": rest >> 10 & 1,
+                                          "immediate_19_12": rest >> 11 & 0xFF, "immediate_20": rest >> 19}),
+                isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})]
+        joined += words
     code = struct.pack(f"<{len(joined)}I", *joined)
-    if [address for _, address in _dma_addresses(_decode(code, design)).values()] != expected:
-        raise ValueError("a DMA of the joined images does not use its slot")
     _tool("check_delay_floors").require_floors(design, code, "the launch of " + ", ".join(name for name, *_ in images))
     return code
 
 
 def link_launch(calls, images, design):
-    """Join the images of adjacent calls, and give each of their tensors one slot."""
+    """Join the images of adjacent calls, and give each of their tensors one place."""
     symbols, members = tuple(map(symbol, calls)), [images[symbol(call)][0] for call in calls]
-    slots, ports, inputs, outputs = {}, [], {}, []
-    base = members[0].abi["geometry"]["input_base"]
+    places, taken, ports, inputs, outputs = _Places(members[0].abi["geometry"]["input_base"]), {}, [], {}, []
     for call, image in zip(calls, members, strict=True):
-        abi = {}
+        abi, new = {}, None
+        if len(calls) > 1:
+            if (addresses := places.add(call, image)) is None:
+                raise ValueError(f"image {symbol(call)} needs a tensor of the launch in another place")
+            new = iter(addresses)
         for role, values in (("inputs", call.arguments), ("outputs", call.results)):
             rows = list(zip(values, image.abi[role], strict=True))
-            for value, port in rows:
-                slots.setdefault(value, base + SLOT_BYTES * len(slots))
-            if len(calls) > 1:
-                rows = [(value, dict(port, address=slots[value])) for value, port in rows]
+            if new:
+                rows = [(value, dict(port, address=address)) for (value, port), address in zip(rows, new)]
+                taken.update((value, (port["address"], port["bytes"])) for value, port in rows)
             abi[role] = [port for _, port in rows]
             if role == "inputs":
                 for value, port in rows:
@@ -243,6 +318,9 @@ def link_launch(calls, images, design):
             else:
                 outputs += [(value, port) for value, port in rows if any(use.operation not in calls for use in value.uses)]
         ports.append(abi)
+    spans = sorted(taken.values())
+    if any(start + size > after for (start, size), (after, _) in zip(spans, spans[1:])):
+        raise ValueError("two tensors of a launch overlap")
     code = join_images([(name, image.code, image.abi) for name, image in zip(symbols, members, strict=True)],
                        list(map(_addresses, ports)), design)
     return Launch(symbols, code, tuple(ports), tuple(inputs.values()), tuple(outputs))

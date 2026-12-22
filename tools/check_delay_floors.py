@@ -106,7 +106,7 @@ def _signed12(value):
     return value - 4096 if value & 2048 else value
 
 
-def _decode(design, image):
+def decode_image(design, image):
     from merlin.contracts import isa
 
     if len(image) % 4:
@@ -115,13 +115,10 @@ def _decode(design, image):
     return [isa.decode(modes, word) for (word,) in struct.iter_unpack("<I", image)]
 
 
-def _blocks(words, image):
-    """Split at block entries and mark edges that lead directly to completion."""
-    entries, slots = {0, len(words)}, set()
+def branch_targets(words, image):
+    """Return {word: target word} for each branch and jump, and refuse one without a legal delay slot or target."""
     targets = {}
     for pc, (name, _) in enumerate(words):
-        if name in _HALTS:
-            entries.add(pc + 1)
         if name not in _CONTROL:
             continue
         if name == "JALR":
@@ -132,15 +129,20 @@ def _blocks(words, image):
         else:
             offset = _operands("atlas.branch", word, {})["offset_bytes"]
         try:
-            slot = redirect_slot(pc, len(words))
-            if words[slot][0] in _CONTROL | _HALTS | {"DELAY"}:
+            if words[redirect_slot(pc, len(words))][0] in _CONTROL | _HALTS | {"DELAY"}:
                 raise ValueError("illegal redirect delay slot")
-            target = redirect_target(pc, len(words), offset)
+            targets[pc] = redirect_target(pc, len(words), offset)
         except ValueError as error:
             raise ValueError(f"word {pc}: {error}") from error
-        slots.add(slot)
-        targets[pc] = target
-        entries.update((target, pc + 2))
+    return targets
+
+
+def _blocks(words, image):
+    """Split at block entries and mark edges that lead directly to completion."""
+    targets = branch_targets(words, image)
+    slots = {pc + 1 for pc in targets}
+    entries = {0, len(words), *targets.values(), *(pc + 2 for pc in targets),
+               *(pc + 1 for pc, (name, _) in enumerate(words) if name in _HALTS)}
     if entries & slots:
         raise ValueError(f"word {min(entries & slots)}: redirect targets a delay slot")
     starts = sorted(entries)
@@ -383,7 +385,7 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
 def check_floors(design, image, table=None):
     """Return reader and block-end floor violations."""
     timing = floors(read_table() if table is None else read_table(table), design)
-    words = _decode(design, image)
+    words = decode_image(design, image)
     rows = {row["id"]: row for row in design.isa["instructions"]}
     if not any(name in _CONTROL for name, _ in words):
         halt = next((at for at, (name, _) in enumerate(words) if name in _HALTS), len(words))
