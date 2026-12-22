@@ -137,7 +137,8 @@ def _chains(rows):
     """The MXU1 chains that open a run, one after the other behind their packs. The last one ends the product.
 
     A chain is what the native loop takes: products, then immediate scales, biases, and ReLU, each reading alone
-    what the one before it made. A scale or a bias that the native compiler gets as a binary lane ends the chains.
+    what the one before it made, a bias as either operand of its sum. A scale or a bias that the native compiler gets
+    as a binary lane ends the chains.
     """
     chains, ends = [], {}
     for index, row in enumerate(rows):
@@ -151,7 +152,9 @@ def _chains(rows):
             lane = row.elementwise() if row.is_elementwise and row.mapping in ("scale", "bias", "relu") else None
             binary = isinstance(lane, Binary) and not (
                 row.mapping == "bias" and lane.immediate_bits is None and len(operands) == 2)
-            value = operands[2 if row.mapping == "mxu1_matmul" else 0]
+            # A bias adds to its chain as either operand of the sum.
+            second = row.mapping == "bias" and len(operands) == 2 and operands[0] not in ends
+            value = operands[2 if row.mapping == "mxu1_matmul" else second]
             follows = (row.mapping == "mxu1_matmul" or lane is not None and not binary) and value.has_one_use()
             chain = ends.pop(value, None) if follows else None
             if chain is None or chain is not chains[-1]:
@@ -159,7 +162,8 @@ def _chains(rows):
         if row.mapping == "mxu1_matmul":
             chain["row"], chain["column"] = (*chain["row"], operands[0]), (*chain["column"], operands[1])
         else:
-            chain["tail"], chain["biases"] = (*chain["tail"], row.mapping), (*chain["biases"], *operands[1:])
+            added = [v for v in operands if v is not value]
+            chain["tail"], chain["biases"] = (*chain["tail"], row.mapping), (*chain["biases"], *added)
         chain["end"] = index + 1
         ends[row.call.results[0]] = chain
     return chains
