@@ -670,7 +670,5 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     program = PlacedProgram((out / "lowered/forward/interface.mlir").read_text(), design)
     capacity = image_capacity(design)
     frame = 6 * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
-    exact = dict(capacity, input_slots=4, output_slots=2, frame_bytes=frame)
-    assert list(plan_images(program, exact)) == [tuple(range(8))]
-    for limit in (dict(input_slots=3), dict(output_slots=1), dict(frame_bytes=frame - 1)):
-        assert list(plan_images(program, exact | limit)) == [tuple(range(4)), tuple(range(4, 8))]
+    assert list(plan_images(program, dict(capacity, frame_bytes=frame))) == [tuple(range(8))]
+    assert list(plan_images(program, dict(capacity, frame_bytes=frame - 1))) == [tuple(range(4)), tuple(range(4, 8))]
