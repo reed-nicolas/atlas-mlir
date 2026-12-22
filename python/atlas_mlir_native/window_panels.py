@@ -11,7 +11,8 @@ _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.m
           torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.relu_bf16.default)
 _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default,
            torch.ops.aten.pad.default, torch.ops.aten.slice.Tensor, torch.ops.aten.cat.default,
-           torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default)
+           torch.ops.aten.view.default, torch.ops.aten.transpose.int, torch.ops.aten.contiguous.default,
+           torch.ops.aten.unsqueeze.default)
 _TURN = torch.ops.atlas_contract.transpose_fp8.default
 # Every NaN word gives these readers one result.
 _ANY_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
