@@ -1588,6 +1588,16 @@ def test_a_lane_moves_when_its_padding_keeps_its_words():
     assert torch.equal(program.module()(x, x, x).view(torch.uint8), use(None, x, x, x).view(torch.uint8))
 
 
+@pytest.mark.parametrize("use", [
+    lambda m, x, y, s: _call.bias_bf16(x, s[0]), lambda m, x, y, s: _call.bias_bf16(_first(x, 24), s[0])[:24],
+    lambda m, x, y, s: _call.relu_bf16(torch.cat([x, y])),
+], ids=["row-of-a-panel", "row-beside-padding", "whole-value"])
+def test_a_lane_call_on_a_value_that_is_no_tile_stays(use):
+    x, y, s = torch.randn(3, 32, 32, generator=torch.Generator().manual_seed(3)).bfloat16()
+    found, value = _tail_graph(use).module()(x, y, s), use(None, x, y, s)
+    assert torch.equal(found.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+
+
 @pytest.mark.parametrize("factor", [0x3f80, 0xbf80], ids=["positive", "negative"])
 def test_a_lane_beside_a_tile_is_no_padding_when_another_panel_holds_a_zero_there(factor):
     """A product that moved to the first panel would multiply the words of that panel there."""
