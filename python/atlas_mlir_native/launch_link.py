@@ -4,6 +4,7 @@ Each image is compiled and checked alone at its own port addresses. A launch giv
 image reads what an earlier one stored, and moves the port addresses to these places. A counted loop steps through its
 ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
+from bisect import bisect_right
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
@@ -292,6 +293,20 @@ def _walk(code, abi, design):
     raise ValueError(f"the image does not end within {WALK_WORDS} words")
 
 
+def _ports(moves):
+    """Return the function that finds the move of the port that holds a range. The ports of an image share no byte."""
+    ordered = sorted(moves)
+    starts = [address for address, _, _ in ordered]
+    if any(size < 1 or address + size > end for (address, size, _), end in zip(ordered, [*starts[1:], 1 << 64])):
+        raise ValueError("the image has an empty port, or two ports that share a byte")
+
+    def port(address, size):
+        at = bisect_right(starts, address) - 1
+        return ordered[at] if at >= 0 and address + size <= starts[at] + ordered[at][1] else None
+
+    return port
+
+
 def move_ports(code, abi, moves, design):
     """Rewrite the words that set each DMA's DRAM address, and return the words with the new addresses.
 
@@ -300,11 +315,12 @@ def move_ports(code, abi, moves, design):
     from merlin.contracts import isa
 
     modes, words, addresses, distances = design.isa["instructions"], [w for w, in struct.iter_unpack("<I", code)], [], {}
+    port = _ports(moves)
     for constant, value in _walk(code, abi, design):
         word = constant[0][0]
-        distance = next((new - address for address, size, new in moves if address <= value < address + size), None)
-        if distance is None:
+        if (found := port(value, 1)) is None:
             raise ValueError(f"word {word}: a DMA at {value:#x} leaves the image's ports")
+        distance = found[2] - found[0]
         if distances.setdefault(constant, distance) != distance:
             raise ValueError(f"word {word}: the ports of one range move apart")
         addresses.append(value + distance)
@@ -318,14 +334,12 @@ def move_ports(code, abi, moves, design):
 
 def moved_transfers(transfers, moves):
     """Return the DMAs that an image ran as (operation, address, VMEM address, bytes) at its launch addresses."""
-    moved = []
+    port, moved = _ports(moves), []
     for row in transfers:
         address, size = row["addr"], row["bytes"]
-        new = next((new + address - old for old, extent, new in moves
-                    if old <= address and address + size <= old + extent), None)
-        if new is None:
+        if (found := port(address, size)) is None:
             raise ValueError(f"a DMA of {size} bytes at {address:#x} leaves its port")
-        moved.append((row["op"], new, row["vmem"], size))
+        moved.append((row["op"], found[2] + address - found[0], row["vmem"], size))
     return moved
 
 

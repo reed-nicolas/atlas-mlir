@@ -280,6 +280,17 @@ def test_an_image_that_reads_one_tensor_in_two_layouts_runs_alone(design):
     assert launch_groups([calls[1], calls[3]], images, 1 << 17, design) == [[calls[1]], [calls[3]]]
 
 
+@pytest.mark.parametrize("ports", [
+    [(BASE, 64), (BASE, 64)], [(BASE, 128), (BASE + 32, 32)], [(BASE + 64, 64), (BASE, 65)], [(BASE, 0)],
+])
+def test_ports_that_share_a_byte_are_refused(ports):
+    row = dict(op="load", addr=BASE, bytes=32, vmem=0)
+    with pytest.raises(ValueError, match="an empty port, or two ports that share a byte"):
+        moved_transfers([row], [(address, size, BASE + 4096 * n) for n, (address, size) in enumerate(ports)])
+    # Two ports may move to one place, and neighbors share no byte.
+    assert moved_transfers([row], [(BASE, 32, BASE + 4096), (BASE + 32, 32, BASE + 4096)]) == [("load", BASE + 4096, 0, 32)]
+
+
 def test_a_transfer_longer_than_its_port_is_refused():
     moves = [(BASE, 2048, BASE + SLOT_BYTES), (BASE + 2048, 2048, BASE)]
     row = dict(op="load", addr=BASE + 1024, vmem=64, bytes=1024)
