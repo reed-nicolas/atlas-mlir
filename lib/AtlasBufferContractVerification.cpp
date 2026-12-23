@@ -585,30 +585,16 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     auto found = llvm::find_if(derived->packs, [&](const Pack &p) { return source == p.source; });
     return found == derived->packs.end() ? nullptr : &*found;
   };
-  auto registerPack = [&](Operation *op) -> DictionaryAttr {
+  auto sourceOf = [&](Operation *op) -> DictionaryAttr {
     auto source = contractTag(op, kAtlasTagCFGSource);
     auto cfg = module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract);
     auto records = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
     if (source && records) for (Attribute raw : records) {
       atlasProofRecord(AtlasProofKind::Buffer);
       auto record = dyn_cast<DictionaryAttr>(raw);
-      if (record && contractI32(record, "id") == source &&
-          (contractString(record, "name") == "atlas.virtual_pack_roundtrip_bf16" ||
-           contractString(record, "name") == "atlas.virtual_static_raw_pack_fp8")) return record;
+      if (record && contractI32(record, "id") == source) return record;
     }
     return {};
-  };
-  auto rawPack = [&](Operation *op) {
-    auto source = contractTag(op, kAtlasTagCFGSource);
-    auto cfg = module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract);
-    auto records = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
-    if (source && records) for (Attribute raw : records) {
-      atlasProofRecord(AtlasProofKind::Buffer);
-      auto record = dyn_cast<DictionaryAttr>(raw);
-      if (record && contractI32(record,"id") == source &&
-          contractString(record,"name") == "atlas.virtual_raw_pack_fp8") return true;
-    }
-    return false;
   };
 
   // The conversion's ERF entry must hold the source code when it issues.
@@ -617,11 +603,13 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     for (size_t pc = s.starts[block]; pc < s.blockEnd(block); ++pc) {
       atlasProofTransfer(AtlasProofKind::Buffer);
       if (auto conversion = dyn_cast<VPUPackOp>(s.ops[pc])) {
+        auto record = sourceOf(conversion);
+        StringRef name = record ? contractString(record, "name") : StringRef{};
         // CFG authenticates the runtime scalar store, SELD and raw PACK;
         // the buffer walk below proves SELD reads that store's current word.
-        if (rawPack(conversion)) continue;
+        if (name == "atlas.virtual_raw_pack_fp8") continue;
         // The CFG contract checks a register-only helper's fields and origins.
-        if (auto record = registerPack(conversion)) {
+        if (name == "atlas.virtual_pack_roundtrip_bf16" || name == "atlas.virtual_static_raw_pack_fp8") {
           uint32_t expected = conversion.getDirection() == "bf16_to_fp8"
               ? uint32_t(*contractI32(record, "scale_code")) : 127;
           if (scale[conversion.getScaleReg()] != expected)
