@@ -245,6 +245,11 @@ def verify_bundle_receipt(path):
     return verification
 
 
+def export_root(path: Path) -> Path:
+    """The export that PATH names, by itself or by its export/ or fx/ directory. Its own folder may have such a name too."""
+    return path.parent if path.name in ("export", "fx") and not (path / "export" / "manifest.json").is_file() else path
+
+
 def load_export(path: str | os.PathLike[str]) -> ExportBundle:
     """Read an export_module out_dir or a saved export/fx bundle.
 
@@ -252,9 +257,7 @@ def load_export(path: str | os.PathLike[str]) -> ExportBundle:
     every declared inventory member, checks cross-manifest bindings, and reads
     tensor headers. It never imports torch, runs a graph, or changes weights.
     """
-    root = _safe_path(Path(path))
-    if root.name in ("export", "fx"):
-        root = root.parent
+    root = export_root(_safe_path(Path(path)))
     export_dir, fx_dir = _member(root, "export"), _member(root, "fx")
     inventory: dict[str, dict[str, Any]] = {}
 
