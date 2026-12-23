@@ -162,11 +162,11 @@ def test_a_panel_moves_at_any_size_and_offset(tmp_path):
 static int calls;
 static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy((void *)at, from, n); return ++calls, 0; }
 static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, (const void *)at, n); return ++calls, 0; }
-int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, int direct) {
+int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, unsigned used, int direct) {
   atlas_authored_context ctx = {0, {put, get, 0}, 1};
   if (direct) ctx.io = (atlas_tile_memory_io){atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0};
   calls = 0;
-  return transfer(&ctx, (uintptr_t)port, tile, write, rows, half) ? -1 : calls;
+  return transfer(&ctx, (uintptr_t)port, tile, write, rows, half, used) ? -1 : calls;
 }
 """)
     random, room = np.random.default_rng(0), 8192 + 1024
@@ -176,9 +176,9 @@ int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, i
     shapes += [(0, size) for size in (4, 48, 63, 64, 65, 255, 256, 257, 1024, 2048 + 48)]  # as they are, without halves
     offsets = [(at, at) for at in (0, 1, 8, 56, 63, 64, 65, 248, 255, 256, 257)] + [(0, 8), (8, 0), (0, 1), (1, 0), (64, 256)]
     for rows, half in shapes:
-        size = 2 * rows * half or half
+        size, whole = 2 * rows * half or half, rows or half
         for port_at, tile_at in offsets:
-            for write in (1, 0):
+            for write, used in ((1, whole), (0, whole), (0, whole // 2)):
                 for direct in (1, 0):
                     port, tile = memory
                     port[:], tile[:] = random.integers(0, 256, (2, room), np.uint8)
@@ -188,12 +188,13 @@ int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, i
                         in_port, in_tile = in_port.reshape(2, rows, half), in_tile.reshape(rows, 2, half).transpose(1, 0, 2)
                     if write:
                         in_port[:] = in_tile
-                    else:
-                        in_tile[:] = in_port
+                    else:  # A read may leave out the last rows, or bytes.
+                        first = np.s_[:, :used] if rows else np.s_[:used]
+                        in_tile[first] = in_port[first]
                     calls = library.run(ctypes.c_void_p(port.ctypes.data + port_at), ctypes.c_void_p(tile.ctypes.data + tile_at),
-                                        write, rows, half, direct)
-                    where = (rows, half, port_at, tile_at, write, direct)
-                    assert calls == (0 if direct else 1), where
+                                        write, rows, half, used, direct)
+                    where = (rows, half, port_at, tile_at, write, used, direct)
+                    assert calls == (0 if direct else 2 if rows > used else 1), where
                     assert np.array_equal(port, want_port) and np.array_equal(tile, want_tile), where
 
 
@@ -217,7 +218,7 @@ def test_two_fences_order_the_direct_copies_of_each_launch(tmp_path):
 static void fence(void);
 #define __sync_synchronize fence
 #include "atlas_host.c"
-{_TRANSFER % 2048}{_MOVE}{_placed_source("phase", launch, 32)}
+{_TRANSFER % 2048}{_MOVE}{_placed_source("phase", launch, 32, (0, 0))}
 enum {{ BASE = {launch.inputs[0][1]["address"]}u, SIZE = 65536, PLAIN = {plain}u - BASE, HALVED = {halved}u - BASE }};
 """ + """
 static uint8_t seen[SIZE], result[2048];
@@ -286,7 +287,9 @@ _PORTS = [dict(bytes=1024, layout="row_major"), dict(bytes=2048, layout="bf16_co
           dict(bytes=64, logical_bytes=4, layout="row_major"), dict(bytes=1024, layout="bf16_column_halves")]
 
 
-def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path):
+@pytest.mark.parametrize("unread, fill", [((0, 0), False), ((256, 1540), False), ((256, 1540), True), ((1024, 2048), True)])
+def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path, unread, fill):
+    """The host leaves out the last bytes of a result, by whole rows of column halves. The check can fill them."""
     import ctypes
 
     import numpy as np
@@ -294,9 +297,9 @@ def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path):
     from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
 
     launch = _launch(_PORTS * 3)
-    run = _library(tmp_path, """#include "atlas_host.h"
+    run = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * fill + """#include "atlas_host.h"
 #include <string.h>
-""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32) + """
+""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, unread) + """
 static uint64_t (*trace)[3], (*begun)[3];
 static uint8_t *bytes;
 static int calls, refused, limit;
@@ -335,7 +338,9 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
     random = np.random.default_rng(0)
     given = [random.integers(0, 256, 2048, np.uint8) for _ in launch.inputs]
     made = [np.zeros(2048, np.uint8) for _ in launch.outputs]
-    count = len(given) + 1 + len(made)
+    # The second result has 32 rows of two halves with 32 bytes each.
+    first, rows = 1024 - unread[0], 32 - unread[1] // 64
+    count = len(given) + 1 + (2 if rows == 32 else 3)
     trace, begun = np.zeros((count, 3), np.uint64), np.zeros((count, 3), np.uint64)
     data = random.integers(0, 256, (count, 2048), np.uint8)
 
@@ -349,7 +354,9 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
     size = lambda port: port.get("logical_bytes", port["bytes"])
     row = lambda kind, port: [kind, port["address"], size(port)]
     stored = launch.stored
-    moves = [*(row(0, port) for _, port in launch.inputs), [1, 0, len(given) + 3], *(row(2, port) for _, port in launch.outputs)]
+    moves = [*(row(0, port) for _, port in launch.inputs), [1, 0, len(given) + 3], [2, stored[2]["address"], first],
+             *([[2, stored[0]["address"], 2048]] if rows == 32 else [
+                 [2, stored[0]["address"] + half, 32 * rows] for half in (0, 1024)])]
     assert trace.tolist() == moves
     read, written = 0, 1  # as atlas_host_access has them
     assert begun[:len(given) + 3].tolist() == [*([port["address"], port["bytes"], read] for _, port in launch.inputs),
@@ -357,8 +364,12 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
     for (_, port), tile, sent in zip(launch.inputs, given, data):
         n = size(port)
         assert np.array_equal(sent[:n], halves(tile, n) if port["layout"] == "bf16_column_halves" else tile[:n])
-    assert np.array_equal(made[0][:1024], data[-2][:1024]) and not made[0][1024:].any()
-    assert np.array_equal(halves(made[1], 2048), data[-1])
+    left, table = 255 if fill else 0, made[1].reshape(32, 2, 32)
+    results = data[len(given) + 1:]
+    assert np.array_equal(made[0][:first], results[0][:first]) and not made[0][1024:].any()
+    assert (made[0][first:1024] == left).all() and (table[rows:] == left).all()
+    sent = results[1].reshape(2, 32, 32) if rows == 32 else results[1:3].reshape(2, 64, 32)
+    assert np.array_equal(table[:rows], sent[:, :rows].transpose(1, 0, 2))
     for refuse in [*range(len(given)), *range(len(given) + 1, count)]:  # A refused move ends the launch, and no other follows it.
         trace[:] = 0
         assert call(refuse) == (-2, refuse + 1)
@@ -370,7 +381,72 @@ def test_the_code_of_a_launch_does_not_grow_with_its_ports():
 
     from atlas_mlir_native.authored_application import _placed_source
 
-    sources = [_placed_source("phase", _launch(_PORTS * n), 32) for n in (1, 2000)]
+    sources = [_placed_source("phase", _launch(_PORTS * n), 32, (0, 64)) for n in (1, 2000)]
     small, large = (re.sub(r"\{.*\}|\d+", "", source) for source in sources)
     assert small == large and small.count("move(ctx, ") == 2
     assert sources[0].count(";") == sources[1].count(";")  # also in the braces that the line above leaves out
+
+
+def test_a_host_region_reads_the_rows_that_its_slices_and_joins_keep():
+    from atlas_mlir_native.authored_application import _used_rows
+    from merlin.compiler.frontend import ir
+    from merlin.runtime.host_phase import outline_host
+
+    tile = "tensor<32x32xbf16>"
+    names = ["left", "right", "top", "bottom", "whole", "strided", "dropped", "part", "under", "unused"]
+    module = ir.parse(f"""
+func.func @forward({", ".join(f"%{name}: {tile}" for name in names)}) -> (tensor<24x64xbf16>, tensor<4x32xbf16>, tensor<16x32xbf16>, tensor<32xbf16>, tensor<10x32xbf16>, {tile}) {{
+  %wide = tensor.concat dim(1) %left, %right : ({tile}, {tile}) -> tensor<32x64xbf16>
+  %rows = tensor.extract_slice %wide[0, 0] [24, 64] [1, 1] : tensor<32x64xbf16> to tensor<24x64xbf16>
+  %tall = tensor.concat dim(0) %top, %bottom : ({tile}, {tile}) -> tensor<64x32xbf16>
+  %some = tensor.extract_slice %tall[31, 0] [4, 32] [1, 1] : tensor<64x32xbf16> to tensor<4x32xbf16>
+  %step = tensor.extract_slice %strided[0, 0] [16, 32] [2, 1] : {tile} to tensor<16x32xbf16>
+  %line = tensor.extract_slice %dropped[3, 0] [1, 32] [1, 1] : {tile} to tensor<32xbf16>
+  %head = tensor.extract_slice %whole[0, 0] [2, 32] [1, 1] : {tile} to tensor<2x32xbf16>
+  %cut = tensor.extract_slice %part[0, 0] [16, 32] [1, 1] : {tile} to tensor<16x32xbf16>
+  %put = tensor.insert_slice %cut into %under[4, 0] [16, 32] [1, 1] : tensor<16x32xbf16> into {tile}
+  %upper = tensor.extract_slice %put[0, 0] [10, 32] [1, 1] : {tile} to tensor<10x32xbf16>
+  func.return %rows, %some, %step, %line, %upper, %whole : tensor<24x64xbf16>, tensor<4x32xbf16>, tensor<16x32xbf16>, tensor<32xbf16>, tensor<10x32xbf16>, {tile}
+}}""")
+    block, seen = ir.entry_function(module).body.block, {}
+    *steps, last = block.ops
+    region = ir.parse(outline_host(block.args, last.operands, steps))  # with the joins as Merlin writes them
+    used = [_used_rows(value, seen) for value in ir.entry_function(region).body.block.args]
+    # The four rows of the tall one are the last row of its first tile and the first three of its second.
+    assert dict(zip(names, used)) == dict(left=24, right=24, top=32, bottom=3, whole=32, strided=32, dropped=32,
+                                         part=6, under=10, unused=0)
+
+
+def test_the_host_reads_the_rows_of_a_result_that_any_of_its_steps_needs():
+    """A tile can go to the output, to host regions, and to later images of the same launch."""
+    from atlas_mlir_native.authored_application import _result_rows, _used_rows
+    from atlas_mlir_native.launch_link import symbol
+    from merlin.compiler.frontend import ir
+
+    tile = "tensor<32x32xbf16>"
+    head = ir.entry_function(ir.parse(f"""
+func.func @forward(%a: {tile}, %b: {tile}, %rate: tensor<f32>) -> (tensor<9x32xbf16>, tensor<20x32xbf16>, tensor<f32>) {{
+  %0 = tensor.extract_slice %a[0, 0] [9, 32] [1, 1] : {tile} to tensor<9x32xbf16>
+  %1 = tensor.extract_slice %b[0, 0] [20, 32] [1, 1] : {tile} to tensor<20x32xbf16>
+  func.return %0, %1, %rate : tensor<9x32xbf16>, tensor<20x32xbf16>, tensor<f32>
+}}""")).body.block
+    entry = ir.entry_function(ir.parse(f"""
+func.func private @make() -> ({", ".join([tile] * 6)}, tensor<f32>)
+func.func private @more({tile}) -> {tile}
+func.func private @host({tile}, {tile}, tensor<f32>) -> {tile}
+func.func @forward() -> ({tile}, {tile}, {tile}) {{
+  %t:7 = func.call @make() : () -> ({", ".join([tile] * 6)}, tensor<f32>)
+  %next = func.call @more(%t#3) : ({tile}) -> {tile}
+  %far = func.call @more(%t#4) : ({tile}) -> {tile}
+  %x = func.call @host(%t#0, %t#1, %t#6) : ({tile}, {tile}, tensor<f32>) -> {tile}
+  %y = func.call @host(%t#1, %t#5, %t#6) : ({tile}, {tile}, tensor<f32>) -> {tile}
+  func.return %t#0, %t#1, %t#2 : {tile}, {tile}, {tile}
+}}""")).body.block
+    make, following, *_ = entry.ops
+    assert symbol(make) == "make"
+    count = lambda joined: [_result_rows(v, [make, following], entry.last_op, joined, {"host": head.args}, {})
+                            for v in make.results]
+    # The output keeps 12, 5, and 7 rows of its tiles. The regions read 9 rows of the first and 20 of the second.
+    assert count([12, 5, 7]) == [12, 20, 7, 0, 32, 20, 1]
+    assert count([]) == [32, 32, 32, 0, 32, 20, 1]
+    assert _used_rows(head.args[2], {}) == 1

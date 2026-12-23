@@ -384,6 +384,46 @@ def test_buffers_of_one_shape_are_one_constant(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+class _Turned(torch.nn.Module):
+    """The host turns the columns of one product, and Atlas multiplies them again."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = (torch.nn.Linear(40, 40, bias=False) for _ in range(2))
+
+    def forward(self, x):
+        x = self.linear(x)
+        return self.second(torch.cat((x[..., 32:], x[..., :32]), -1))
+
+
+@pytest.mark.parametrize("short", (0, 1))
+def test_the_host_reads_the_rows_of_a_result_that_a_later_step_needs(tmp_path, monkeypatch, short):
+    from atlas_mlir.deploy import Refusal, deploy
+    from atlas_mlir_native import authored_application
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    write, left = authored_application._placed_source, []
+
+    def shorter(entry, launch, rows, unread):
+        left.append(unread)
+        return write(entry, launch, rows, [n + 64 * short for n in unread])
+
+    monkeypatch.setattr(authored_application, "_placed_source", shorter)
+    source = _export(tmp_path / "source", module=_Turned, shapes=[(1, 5, 40)])
+    make_bundle_manifest(source.root)
+    if short:
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            deploy(source.root, out=tmp_path / "deployment")
+        assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        out = deploy(source.root, out=tmp_path / "deployment")
+        record = json.loads((out / "kit/qualification/check.json").read_text())
+        assert "-DATLAS_FILL_UNREAD" in record["build"]["command"]
+    # Each tile has 5 rows of the model and 27 rows of padding, and the host region and the output read only the first.
+    assert left == [[27 * 64] * 2] * 2
+
+
 def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
     """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale.
 
