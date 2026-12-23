@@ -350,10 +350,11 @@ def _plan(owners, values, words, calls, returned):
     and once, the site can run on those panels, whatever layout lies between. The other operand is the panel
     that already holds the same lanes, or it is put together from its tiles. Return None when a tile would be a
     permutation, when an operand comes after the first call, when a value would lose its last reader, or when a call
-    reads what an old one made of padding, since the new one makes something else there. A ReLU of a whole value has
-    no tiles.
+    reads what an old one made of padding, since the new one makes something else there. A row or a whole value is no
+    tile, so its call stays.
     """
-    if calls[0].meta["val"].shape != (32, 32):
+    if any(arg.meta["val"].shape != (32, 32) for call in calls for arg in call.args[:2]
+           if isinstance(arg, torch.fx.Node)):
         return None
     own = owners[calls[0].name]
     panels, number = _numbers(values)
