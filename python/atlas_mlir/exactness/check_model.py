@@ -155,6 +155,9 @@ def memory_windows(deployment):
     for row in deployment["provider"].get("reservations", []):
         if not device["address"] <= row["address"] <= row["address"] + row["bytes"] <= device_end:
             raise AssertionError(f"provider reservation lies outside the device window: {row.get('name')}")
+        if any(row["address"] < other["address"] + other["bytes"] and other["address"] < row["address"] + row["bytes"]
+               for other in deployment.get("allocations", [])):
+            raise AssertionError(f"provider reservation overlaps a published buffer: {row.get('name')}")
     return host, device
 
 

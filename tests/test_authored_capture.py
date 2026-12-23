@@ -434,6 +434,7 @@ def test_the_retained_route_admits_an_export_without_a_selection(two_mlp, tmp_pa
 def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
     from atlas_mlir.deploy import deploy, digest
     from atlas_mlir.image_graph import pack_dense_rows, rewrite
+    from atlas_mlir_native.launch_link import _walk
     from frozen_image import _compile
     from merlin.oot.placement import PlacedProgram
 
@@ -466,7 +467,19 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         assert digest(tile / "compile.json") == image["compile_sha256"]
         assert digest(tile / "input.mlir") == image["input_sha256"] == gate["input_sha256"]
         binary, = record["instruction_images"]
-        assert digest(tile / "program.bin") == binary["sha256"] == gate["device_image"]["sha256"]
+        # The packaged image is the one compiled alone, but for the words that set the addresses of its constants.
+        alone = tmp_path / str(fixture) / "compiled"
+        code, abi = (alone / "program.bin").read_bytes(), json.loads((alone / "abi.json").read_text())
+        assert digest(tile / "program.bin") == sha256(code).hexdigest() == gate["device_image"]["sha256"]
+        deployment = json.loads((root / "kit/application/deployment.json").read_text())
+        launched, = deployment["provider"]["images"]
+        packaged, arena = (root / "kit/application" / launched["path"]).read_bytes(), deployment["resident"]
+        assert sha256(packaged).hexdigest() == binary["sha256"]
+        before, after = _walk(code, abi, design), _walk(packaged, abi, design)
+        changed = {i // 4 for i in range(0, len(code), 4) if code[i:i + 4] != packaged[i:i + 4]}
+        assert len(code) == len(packaged) and changed <= {word for (words, _), _ in before for word in words}
+        moved = {new - arena["address"] for _, new in after if new >= arena["address"]}
+        assert moved and max(moved) < arena["bytes"]
         for label, checks in evidence["checks"].items():
             assert checks == [digest(root / "placed" / label / "0/verification.json")]
         for label in ("positive", "negative"):
