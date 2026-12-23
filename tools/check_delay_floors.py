@@ -345,8 +345,11 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
                                            distance=distance, floor=floor))
                 break
         if name in timing.paths:
+            floor = timing.paths[name]
+            if require_drain:
+                floor = max(floor, timing.uses[name], timing.drain.get(name, 0))
             record = dict(word=offset + start, producer=name, block_end=offset + end,
-                          distance=issues[end] - issues[start], floor=timing.paths[name])
+                          distance=issues[end] - issues[start], floor=floor)
             if (end < len(words) or halt_fallthrough) and words[end - 1][0] == "DELAY":
                 record.update(distance=issues[end - 1] + 1 - issues[start],
                               reason="halt does not wait for a preceding DELAY")
