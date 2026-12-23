@@ -363,7 +363,7 @@ class _Windows(torch.nn.Module):
 
     def forward(self, x):
         y = torch.relu(self.first(torch.relu(x.transpose(2, 3))))
-        return torch.relu(self.second(y) + y)
+        return torch.relu(self.second(y)[..., 1:] + y[..., 1:])  # the crop keeps the sum on tiles of its own
 
 
 class _Beside(torch.nn.Module):

@@ -1630,6 +1630,335 @@ def test_rows_of_two_tiles_are_followed_once(monkeypatch):
     assert len(seen) < 200
 
 
+class _Step(torch.nn.Module):
+    def forward(self, run, *args):
+        return run(*args)
+
+
+class _Steps(torch.nn.Module):
+    """Run use(step, *inputs), where each step(run, *values) is a site of its own."""
+    def __init__(self, use):
+        super().__init__()
+        self.use, self.steps = use, torch.nn.ModuleList(_Step() for _ in range(14))
+
+    def forward(self, *inputs):
+        steps = iter(self.steps)
+        return self.use(lambda run, *values: next(steps)(run, *values), *inputs)
+
+
+def _panelized(use, *shapes, fault=None):
+    """Panelize small sites of lanes and layout, compare every word and site, and return the lane calls of each site.
+
+    A fault is a site and an operand. The first two calls of that site trade it, and the check must name the site.
+    """
+    from atlas_mlir_native import window_panels
+
+    activate()
+    model, draw = _Steps(use), torch.Generator().manual_seed(3)
+    inputs = tuple(torch.randn(shape, generator=draw).bfloat16() for shape in shapes)
+    program, before = (torch.export.export(model, inputs) for _ in range(2))
+    origins = {}
+    for node in program.graph.nodes:
+        if node.op == "call_function":
+            origins.setdefault(list(node.meta["nn_module_stack"])[-1], []).append(node.name)
+    origins = {calls[-1]: calls for calls in origins.values()}  # a site has the name of its result
+    joined = window_panels.panelize(program, origins)
+    nodes = {node.name: node for node in program.graph.nodes}
+    lanes = [[nodes[name] for name in calls if nodes[name].target in window_panels._LANES]
+             for calls in origins.values()]
+    if fault:
+        site, slot = fault
+        first, second = lanes[site][:2]
+        tiles = first.args[slot], second.args[slot]
+        first.update_arg(slot, tiles[1])
+        second.update_arg(slot, tiles[0])
+        program.graph_module.recompile()
+    words = torch.tensor([0x7fc1, *_WORDS], dtype=torch.uint16).view(torch.bfloat16)
+    for x in inputs:  # NaNs, infinities, and a negative zero too
+        x.reshape(-1)[:len(words)] = words[:x.numel()]
+    old, new = (torch.fx.Interpreter(p.module(), garbage_collect_values=False) for p in (before, program))
+    results = [torch.utils._pytree.tree_leaves(run.run(*inputs)) for run in (old, new)]
+    if fault:
+        assert list(origins)[site] in window_panels.check_sites(old, new, origins, joined)
+        return
+    for kept, value in zip(*results, strict=True):
+        assert kept.dtype == value.dtype
+        assert torch.equal(*(v.reshape(-1).contiguous().view(torch.uint8) for v in (kept, value)))
+    assert not window_panels.check_sites(old, new, origins, joined)
+    return lanes
+
+
+def _on_panels(calls, slot=0):
+    """Whether every call reads a tile that Atlas made. The multiply of aten restores a product there."""
+    made = [call.args[slot].target for call in calls]
+    return all(target == torch.ops.aten.mul.Tensor or not str(target).startswith("aten.") for target in made)
+
+
+_double = lambda x: export_capture._product(x, 2.0)  # noqa: E731
+_turned = lambda x: x.permute(1, 0)  # noqa: E731
+
+
+def _under(step, x, y):
+    """A sum under a permute of a product that something else reads too."""
+    made = step(_double, x)
+    return made, step(export_capture._sum, step(_turned, made), y)
+
+
+def _beside_math(step, x, y):
+    """The host's own arithmetic beside the sum is no device step, however long it is."""
+    return *_under(step, x, y), step(lambda v: v.exp().permute(1, 0).exp().permute(1, 0).exp(), y)
+
+
+def _between(step, x, y):
+    """The host's arithmetic between two calls of Atlas is a host step, and the sum before it still moves."""
+    made, total = _under(step, x, y)
+    return made, step(_double, step(lambda v: v.permute(1, 0).exp().permute(1, 0), total))
+
+
+def _turned_heads(step, x, y):
+    """A permute of three dimensions that is not its own inverse, one of them counted from the end."""
+    made = step(_double, x)
+    turned = step(lambda v: v.reshape(4, 8, 32).permute(-1, 0, 1).reshape(128, 8), made)
+    return made, step(export_capture._sum, turned, y)
+
+
+def _both(step, x, y):
+    """Both operands are under a permute, and the first one comes from the host."""
+    made, other = step(_double, x), step(_turned, y)
+    return made, step(export_capture._sum, other, step(_turned, made))
+
+
+def _squared(step, x, y):
+    """Both operands are one value under the permute."""
+    made = step(_double, x)
+    turned = step(_turned, made)
+    return made, y, step(export_capture._product, turned, turned)
+
+
+def _chained(step, x, y, z):
+    """The product after the sum moves with it."""
+    made = step(_double, x)
+    return made, step(export_capture._product, step(export_capture._sum, step(_turned, made), y), z)
+
+
+def _reshaped_between(step, x, y):
+    """The product comes under both layouts, the one before the sum and the one after it."""
+    made = step(_double, x)
+    total = step(export_capture._sum, step(_turned, made), y)
+    return made, step(export_capture._product, step(lambda v: v.reshape(100, 20), total), y.reshape(100, 20))
+
+
+def _viewed(step, x, y):
+    """The model's view of the product asks for its elements in their order in memory."""
+    made = step(_double, x)
+    return made, step(lambda v: v.view(32, 128), step(export_capture._product, y, step(_turned, made)))
+
+
+def _over(step, x, y):
+    """A sum of host values whose copies a product reads beside a tile of its own."""
+    made, factor = step(_double, x), step(lambda y: export_capture._sum(y, 1.0), y)
+    return step(export_capture._product, made, step(lambda y: y.expand(24, 50), factor))
+
+
+def _joined_after(step, x, y):
+    """The model joins two copies of the one tile of the sum."""
+    made, total = _under(step, x, y)
+    return made, step(lambda v: torch.cat([v, v]), total)
+
+
+def _led(step, x, y):
+    """The copies of a sum of host values stand along a new first dimension."""
+    made, factor = step(_double, x), step(lambda y: export_capture._sum(y, 1.0), y)
+    return step(export_capture._product, made, step(lambda y: y.expand(3, 8, 50).reshape(24, 50), factor))
+
+
+def _copied(step, x, y):
+    """One tile of the sum would be eight."""
+    made, factor = step(_double, x), step(lambda y: export_capture._sum(y, 1.0), y)
+    return step(export_capture._product, made, step(lambda y: y.expand(8, 32, 32).reshape(256, 32), factor))
+
+
+def _beside_copies(step, x, y):
+    """The copies of another sum would be eight tiles for one, so that sum stays. The two sums here move."""
+    copied, other = _copied(step, x, y), step(lambda x: x.reshape(32, 256), x)
+    made, total = _under(step, x, other)
+    return copied, made, step(export_capture._sum, step(_turned, total), x)
+
+
+def _restored(step, x, y):
+    """A sum under a permute of a matrix product, whose scale Atlas restores with a multiply of aten."""
+    from atlas_mlir_native import mxu1_capture
+
+    held = SimpleNamespace(identity=mxu1_capture.register_tile(load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))))
+    return step(export_capture._sum, step(_turned, step(lambda x, y: _product(held, x, y) * 2.0, x, y)), y)
+
+
+def _waited(step, x, y, steps):
+    """A sum under a permute after more steps of Atlas, so the trade makes the longest chain one step shorter."""
+    made = step(_double, x)
+    for _ in range(steps):
+        made = step(_double, step(torch.exp, made))
+    return made, step(export_capture._sum, step(_turned, made), y)
+
+
+def _beside_rotary(step, x, y, z, cos, sin):
+    """The tiles of the rotary heads are boxes of panels as they are. A trade there would cost a step, and with it the
+    trade beside them."""
+    waited = _waited(step, x, y, 2)
+    heads = step(lambda v: v.reshape(20, 2, 32).permute(1, 0, 2), step(_double, z))
+    turned = step(lambda v: torch.cat([export_capture._product(v[..., 16:]), v[..., :16]], -1), heads)
+    return waited, step(export_capture._sum, step(export_capture._product, heads, cos),
+                        step(export_capture._product, turned, sin))
+
+
+def _beside_joined(step, x, y):
+    """The host joins a tile from halves of two panels. Under the permute the product would still wait for the host,
+    and the softmax would wait for the product."""
+    from atlas_mlir_native import row_capture
+
+    pin = row_capture.register_rows(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), rows)
+    halves = step(lambda b, c: torch.cat([b[:16], c[:16]]), step(_double, x), step(_double, y))
+    total = step(export_capture._product, step(_turned, halves), y)
+    return step(lambda v: _call.softmax(v, pin), total), *_waited(step, x, y, 1)
+
+
+@pytest.mark.parametrize("use, shapes, slot, sites", [
+    (_restored, [(32, 32), (32, 32)], 0, [0]),
+    (_beside_rotary, [(40, 50), (50, 40), (20, 64), (20, 32), (20, 32)], 0, [3]),
+    (_beside_joined, [(32, 32), (32, 32)], 0, [-1]),
+    (_under, [(40, 50), (50, 40)], 0, [1]), (_under, [(32, 32), (32, 32)], 0, [1]),
+    (_beside_math, [(40, 50), (50, 40)], 0, [1]), (_between, [(40, 50), (50, 40)], 0, [1]),
+    (_turned_heads, [(32, 32), (128, 8)], 0, [1]), (_both, [(40, 50), (40, 50)], 1, [1]),
+    (_squared, [(40, 50), (50, 40)], 0, [1]), (_squared, [(40, 50), (50, 40)], 1, [1]),
+    (_viewed, [(64, 64), (64, 64)], 1, [1]),
+    (_chained, [(40, 50), (50, 40), (50, 40)], 0, [1, 2]), (_reshaped_between, [(40, 50), (50, 40)], 0, [1, 2]),
+    (_joined_after, [(32, 32), (32, 32)], 0, [1]), (_over, [(24, 50), (1, 50)], 1, [2]),
+    (_led, [(24, 50), (8, 50)], 1, [2]), (_beside_copies, [(256, 32), (8, 1, 32)], 0, [4, 5])],
+    ids="restored rotary joined_tile under one_tile math between heads both square square_right view chain reshape joined over led copies".split())
+def test_a_lane_trades_places_with_a_layout_beside_it(use, shapes, slot, sites):
+    """The lanes of these sites run on the tiles of a product, so no host step lies between them."""
+    lanes = [c for c in _panelized(use, *shapes) if c]
+    assert all(_on_panels(lanes[site], slot) and len(lanes[site]) == len(lanes[0]) for site in sites)
+
+
+@pytest.mark.parametrize("use, shapes, fault", [
+    (_under, [(40, 50), (50, 40)], (2, 1)), (_over, [(24, 50), (1, 50)], (1, 0))], ids=["under", "over"])
+def test_a_wrong_tile_of_a_traded_lane_names_its_site(use, shapes, fault):
+    _panelized(use, *shapes, fault=fault)
+
+
+def _twice(step, x, y):
+    """Both halves of the columns are the same panel."""
+    made = step(_double, x)
+    rows = step(lambda v: torch.cat([v, v], 0).permute(1, 0)[:, :32], made)
+    return made, step(export_capture._product, rows, step(lambda y: y[:, :32], y))
+
+
+def _rounded(step, x, y):
+    """The ReLU after the casts reads 0x7fc0 where the product reads any NaN."""
+    made = step(_turned, step(export_capture._panel_relu, x))
+    cast = step(lambda v: v.float().bfloat16(), made)
+    return step(export_capture._product, made, y), step(export_capture._panel_relu, cast)
+
+
+def _widened(step, x, y):
+    """The program returns the FP32 result of a product itself, beside a value of the device."""
+    return step(_double, x), step(lambda x: export_capture._product(x.float(), 2.0), x), step(_double, y)
+
+
+def _filled(step, x, y):
+    """The model pads with words of its own, which a sum before the pad would not see."""
+    made, factor = step(_double, x), step(lambda y: export_capture._sum(y, 1.0), y)
+    return step(export_capture._product, made, step(
+        lambda y: torch.nn.functional.pad(y, (0, 0, 0, 23), "constant", 3.0), factor))
+
+
+def _chained_over(step, x, y):
+    """Two sites on host values. The second one moves, and the first one feeds it from the host."""
+    made = step(_double, x)
+    factor = step(_double, step(lambda y: export_capture._sum(y, 1.0), y))
+    return step(export_capture._product, made, step(lambda y: y.expand(24, 50), factor))
+
+
+def _viewed_over(step, x, y):
+    """A view between two permutes, of a product of host values."""
+    made = step(export_capture._product, y, step(_turned, x))
+    return step(export_capture._panel_relu, step(_turned, step(lambda v: v.view(32, 128), made)))
+
+
+def _joined_halves(step, x, y):
+    """The other operand has a tile of its own, and from under the permute it would be read as two."""
+    a, b, c = (step(_double, v) for v in (x, y, x))
+    halves = step(lambda b, c: torch.cat([b[:16], c[:16]]), b, c)
+    return a, b, c, step(export_capture._product, step(_turned, a), step(_turned, halves))
+
+
+def _shared(step, x, y):
+    """Three products read one permute, and each would need a layout of its own."""
+    made, other = step(_double, x), step(_double, y)
+    turned = step(_turned, made)
+    return made, other, [step(export_capture._product, turned, v) for v in (x, y, y)]
+
+
+def _read_by_host(step, x, y):
+    made, factor = step(_double, x), step(lambda y: export_capture._sum(y, 1.0), y)
+    return step(torch.exp, factor), step(export_capture._product, made, step(lambda y: y.expand(24, 50), factor))
+
+
+def _mixed(step, x, y):
+    """One site of a sum beside a difference."""
+    made = step(_double, x)
+    return made, step(lambda a, b: torch.cat([export_capture._sum(a[:, :32], b), export_capture._difference(
+        a[:, 32:], b)], 1), step(_turned, made), y)
+
+
+def _scaled(step, x, y):
+    """One site whose two products have factors of their own."""
+    made = step(_double, x)
+    return made, step(lambda v: torch.cat([export_capture._product(v[:, :32], 2.0),
+                                           export_capture._product(v[:, 32:], 3.0)], 1), step(_turned, made))
+
+
+def _softened(step, x, y):
+    """A softmax reads a whole row, so it is no lane."""
+    from atlas_mlir_native import row_capture
+
+    made, pin = step(_double, x), row_capture.register_rows(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), rows)
+    return made, step(lambda v: _call.softmax(v, pin), step(_turned, made))
+
+
+def _sliced(step, x, y):
+    """The model takes some rows of the other operand."""
+    return _under(step, x, step(lambda v: v[:50], y))
+
+
+def _scalar(step, x, y):
+    """The model takes the one element of a sum as a scalar, which has no tile."""
+    return step(lambda v: v.reshape(()), step(export_capture._sum, x, y))
+
+
+def _beside_steps(step, x, y):
+    """Two other products wait for each other, so the program takes two device steps in any case."""
+    return step(_double, step(torch.exp, step(_double, y))), *_under(step, x, y)
+
+
+@pytest.mark.parametrize("use, shapes, slot", [
+    (_scalar, [(1, 1), (1, 1)], None), (_mixed, [(64, 32), (32, 32)], 0), (_scaled, [(64, 32), (32, 32)], 0),
+    (_softened, [(32, 32), (32, 32)], None),
+    (_sliced, [(40, 50), (70, 40)], None),
+    (_beside_steps, [(40, 50), (50, 40)], 0),
+    (_twice, [(32, 32), (32, 64)], 0), (_rounded, [(32, 32), (32, 32)], None), (_widened, [(32, 32), (32, 32)], None),
+    (_chained_over, [(24, 50), (1, 50)], None), (_filled, [(24, 50), (1, 50)], 1),
+    (_copied, [(256, 32), (8, 1, 32)], 1), (_read_by_host, [(24, 50), (1, 50)], 1),
+    (_viewed_over, [(64, 64), (64, 64)], None), (_joined_halves, [(32, 32), (32, 32)], 0),
+    (_shared, [(32, 32), (32, 32)], 0)],
+    ids="scalar mixed scaled softmax sliced steps twice rounded widened chain filled copied host view halves shared".split())
+def test_a_trade_changes_no_word_and_adds_no_tile(use, shapes, slot):
+    """With a slot, the last lanes still read that operand from the host."""
+    calls = [c for c in _panelized(use, *shapes) if c]
+    assert slot is None or not _on_panels(calls[-1], slot)
+
+
 def _swap(program, origins, joined, site, slot):
     first, second = [n for n in program.graph.nodes
                      if n.name in origins[site] and not str(n.target).startswith("aten.")][:2]
