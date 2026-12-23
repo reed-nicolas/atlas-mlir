@@ -13,9 +13,9 @@ The roundtrip operation lowers to PACK using reserved scratch register m62, then
 
 The original PACK handles every exceptional BF16 input before UNPACK executes. Its output has exactly 239 possible codes: `0x00`, `0x08..0x7e`, and `0x88..0xfe`. It emits no negative zero, subnormal or `0x7f`/`0xff` code. Unit-scale UNPACK maps these codes to exact finite BF16 values; the MXU unit-scale converter maps them back byte-identically. In particular, the largest magnitude is 448, so the MXU converter's different treatment of rounded 480 cannot occur. Unlike direct guarded MXU conversion, this route needs no source-finiteness proof or clamping.
 
-Read-only analysis exhaustively checked all 65,536 BF16 encodings at each admitted source scale `122..128`, with zero converter mismatches. Direct functional ISA checks also covered both MXUs and all these encodings in asymmetric tiles: 896 chains and 917,504 compared output bytes, all identical. These checks establish the selected model's conversion and layout behavior; they do not exercise encoded decode or timed execution.
+Read-only analysis exhaustively checked all 65,536 BF16 encodings at each source scale `122..128`, with zero converter mismatches. Direct functional ISA checks also covered both MXUs and all these encodings in asymmetric tiles: 896 chains and 917,504 compared output bytes, all identical. These checks establish the selected model's conversion and layout behavior; they do not exercise encoded decode or timed execution.
 
-If both MXUs' accumulator slots are occupied, the current block has no state token, or the scale is outside `122..128`, the pass leaves PACK unchanged. Direct virtual-to-machine lowering also retains the scalar fallback. The late placement avoids changing virtual scheduling priorities for tiled programs; the existing spilling and allocation machinery owns the new BF16 value and accumulator lifetime.
+If both MXUs' accumulator slots are occupied, or the current block has no state token, the pass leaves PACK unchanged. Direct virtual-to-machine lowering also retains the scalar fallback. The late placement avoids changing virtual scheduling priorities for tiled programs; the existing spilling and allocation machinery owns the new BF16 value and accumulator lifetime.
 
 ## Scalar fallback
 
@@ -145,5 +145,5 @@ mov/ReLU, min/max of finite operands and BF16 accumulator copies. Unknown
 sources, overflow-capable arithmetic and continued accumulations retain PACK.
 It uses MXU0 (`unit=1` selects MXU1) in single-block functions with a free
 accumulator slot. The ordinary spill stage handles register pressure introduced
-by conversion. Native fallback still admits only scales 122..128. Exactness
+by conversion. Exactness
 does not guarantee a speedup under MXU contention or register pressure.

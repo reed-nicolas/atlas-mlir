@@ -178,7 +178,7 @@ matmul computes `A[M,K] @ W[N,K].T`.
 | `vpu_binary` | `add`, `sub`, `mul`; ADD and SUB compute in FP32 and chop to BF16, MUL rounds to nearest even |
 | `vpu_reduce` | `row_sum` (balanced FP32 tree, one BF16 rounding), `row_min`, `row_max`; each result fills its row |
 | `vpu_splat` | Copies raw `bits` into all 1,024 elements |
-| `pack_fp8` | Scale codes `122..128` |
+| `pack_fp8` | Scale codes `0..255` |
 | `xlu_transpose` | Swaps rows and columns of the raw FP8 bytes |
 | `mxu_*` | MXU0 and MXU1 have different arithmetic; the unit is part of the result |
 | `mxu_readout_fp8` | MXU converter, including special scale codes. VPU pack divides by the scale and MXU readout multiplies, so one cannot stand in for the other |
@@ -336,7 +336,7 @@ Editing words inside the final inline-assembly string skips every check.
   for the invocation. Completed MXU state can be saved through raw tiles before
   slot reuse and across explicit CFG edges; normalized handles remain local. See
   [register spilling](register-spilling.md).
-- Pack scale codes `122..128` only; the FP8 readout scale must be a constant.
+- The scales of `pack_fp8` and of the FP8 readout must be constants.
 - Virtual IR picks the MXU unit. After spilling, it must fit two weights and
   two accumulators per unit within a block.
 - Outside analyzed scalar loops, a DMA transfer is always completed before a
