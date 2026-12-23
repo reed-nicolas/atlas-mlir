@@ -691,7 +691,7 @@ def test_each_constant_piece_of_the_images_has_one_place(monkeypatch):
     ranged = dict(inputs=[port(base), port(base + 4096), port(base + 5120)], outputs=[port(base + 8192)],
                   loop=dict(rhs_base=base + 4096, rhs_bytes=2048))
     other = dict(inputs=[port(base), port(base + 4096, layout="other")], outputs=[port(base + 8192)])
-    images = {name: (SimpleNamespace(code=b"", abi=dict(abi, geometry=dict(input_base=base))), None)
+    images = {name: (SimpleNamespace(code=name.encode(), abi=dict(abi, geometry=dict(input_base=base))), None)
               for name, abi in dict(one=single, two=ranged, three=other, four=single, stuck=single).items()}
     entry = ir.entry_function(ir.parse(f"""
 func.func private @one({tile}, {tile}) -> {tile}
@@ -707,14 +707,20 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
   %4 = func.call @stuck(%3, %c) : ({tile}, {tile}) -> {tile}
   func.return %4 : {tile}
 }}""")).body.block
-    monkeypatch.setattr(launch_link, "_can_move", lambda name, image, design: None if name == "stuck" else set())
+    walked, moves = [], {}
+    monkeypatch.setattr(launch_link, "_can_move", lambda name, *_: walked.append(name) or (None if name == "stuck" else set()))
     calls = list(entry.ops)[:-1]
-    slots, groups = launch_link.ConstantSlots(entry.args[1:], 0xC0000000), [calls[:2], *([call] for call in calls[2:])]
+    slots = launch_link.ConstantSlots(entry.args[1:], 0xC0000000, moves)
+    # Only the image that cannot move has a launch of its own. Without the slots another layout or another range ends one.
+    order = [calls[i] for i in (0, 2, 1, 3, 4)]
+    assert launch_link.launch_groups(order, images, 1 << 17, None, moves, slots) == [order[:4], order[4:]]
+    assert launch_link.launch_groups(order, images, 1 << 17, None, moves) == [order[:1], order[1:2], order[2:4], order[4:]]
+    groups = [calls[:2], *([call] for call in calls[2:])]
     for group in groups:
-        slots.add(group, images, None)
+        slots.add(group, images)
     # A tile, the range of a loop with this tile, and the tile in another layout. The fourth image reads the first place.
     assert slots.bytes == 3 * 4096 and slots.base == 0xC0000000 - 3 * 4096
-    places = [slots.places(group, images, None) for group in groups]
+    places = [slots.places(group, images) for group in groups]
     at = base + 4096
     assert places == [[{at: slots.base}, {at: slots.base + 4096}], [{at: slots.base + 8192}], [{at: slots.base}], [{}]]
     # An image alone leaves no hole where its constants stood, and one that cannot move keeps its addresses.
@@ -729,3 +735,4 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     stuck = launch_link.link_launch(groups[3], images, None, slots)
     assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
+    assert sorted(walked) == sorted(images)

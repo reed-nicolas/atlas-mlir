@@ -115,72 +115,81 @@ class ConstantSlots:
 
     CONSTANTS holds the entry's constant arguments. A constant that two images read in other layouts, or as a tile and in
     the range of a loop, has a slot for each. The slots end at END, and a slot has its address once every launch is added.
+    MOVES has what `_can_move` returns for each image, and one that cannot move has no slots.
     """
 
-    def __init__(self, constants, end):
-        self.constants, self.end, self.bytes, self.slots, self.moves = frozenset(constants), end, 0, {}, {}
+    def __init__(self, constants, end, moves):
+        self.constants, self.end, self.bytes, self.slots, self.moves = frozenset(constants), end, 0, {}, moves
 
     @property
     def base(self):
         return self.end - self.bytes
 
-    def _rows(self, calls, images, design):
-        """Yield (image number, address in the image, bytes, key) for each piece that holds only constants."""
-        for number, call in enumerate(calls):
-            name, count = symbol(call), len(call.arguments)
-            image, rows = images[name][0], []
-            for start, size, members in _pieces(image.abi):
-                if all(i < count and call.arguments[i] in self.constants for i in members):
-                    ports = [image.abi["inputs"][i] for i in members]
-                    rows.append((number, start, size, tuple(
-                        (call.arguments[i], port["address"] - start, port["dtype"], port["layout"], port["bytes"])
-                        for i, port in zip(members, ports, strict=True))))
-            if rows and name not in self.moves:  # The images of a longer launch can all move.
-                self.moves[name] = len(calls) > 1 or _can_move(name, image, design) is not None
-            if rows and self.moves[name]:
-                yield from rows
+    def pieces(self, call, image):
+        """Return (address in the image, bytes, port numbers) for each piece that holds only constants."""
+        if self.moves[symbol(call)] is None:
+            return []
+        return [(start, size, members) for start, size, members in _pieces(image.abi)
+                if all(i < len(call.arguments) and call.arguments[i] in self.constants for i in members)]
 
-    def add(self, calls, images, design):
-        for _, _, size, key in self._rows(calls, images, design):
+    def _rows(self, calls, images):
+        """Yield (image number, address in the image, bytes, key) for each of these pieces."""
+        for number, call in enumerate(calls):
+            image = images[symbol(call)][0]
+            for start, size, members in self.pieces(call, image):
+                ports = [image.abi["inputs"][i] for i in members]
+                yield number, start, size, tuple(
+                    (call.arguments[i], port["address"] - start, port["dtype"], port["layout"], port["bytes"])
+                    for i, port in zip(members, ports, strict=True))
+
+    def add(self, calls, images):
+        for _, _, size, key in self._rows(calls, images):
             if key not in self.slots:
                 self.slots[key] = self.bytes
                 self.bytes += -(-size // SLOT_BYTES) * SLOT_BYTES
 
-    def places(self, calls, images, design):
+    def places(self, calls, images):
         """Return {address in the image: place} of the constant pieces, for each image of a launch."""
         found = [{} for _ in calls]
-        for number, start, _, key in self._rows(calls, images, design):
+        for number, start, _, key in self._rows(calls, images):
             found[number][start] = self.base + self.slots[key]
         return found
 
 
-def launch_groups(calls, images, capacity, design):
+def launch_groups(calls, images, capacity, design, moves=None, slots=None):
     """Keep each host call alone and fill launches with adjacent images up to CAPACITY bytes of program.
 
     An image that needs a tensor of the launch in another layout or in another range starts the next one, since the host
     carries it there. One that reads the same tensor in two layouts or places runs alone, where each port keeps its own
-    address. So does one whose addresses cannot be followed.
+    address. So does one whose addresses cannot be followed. MOVES takes what `_can_move` returns for each image. A
+    constant in SLOTS ends no launch, since each of its layouts has a place of its own.
     """
-    groups, room, forms, moves, places = [], 0, {}, {}, _Places()
+    groups, room, forms, places = [], 0, {}, _Places()
+    moves, walked = {} if moves is None else moves, {}
     for call in calls:
         if symbol(call) not in images:
             groups.append([call])
             room = 0
             continue
         image = images[symbol(call)][0]
-        rows = _forms(call, image)
-        key = image.code, tuple((start, size) for start, size, _ in _pieces(image.abi))
-        if key not in moves:
-            moves[key] = _can_move(symbol(call), image, design)
-        bare = moves[key]
+        name = symbol(call)
+        if name not in moves:
+            same = image.code, tuple((start, size) for start, size, _ in _pieces(image.abi))
+            if same not in walked:
+                walked[same] = _can_move(name, image, design)
+            moves[name] = walked[same]
+        bare = moves[name]
+        own = slots.pieces(call, image) if slots else []
+        fixed, held = {start: 0 for start, *_ in own}, {i for *_, members in own for i in members}
+        rows = [row for i, row in enumerate(_forms(call, image)) if i not in held]
         alone = len(set(rows)) != len(dict(rows)) or bare is None
         if (not alone and len(image.code) <= room and all(forms.get(value, form) == form for value, form in rows)
-                and places.add(call, image, bare)):
+                and places.add(call, image, bare, fixed)):
             groups[-1].append(call)
         else:
             groups.append([call])
             forms, places = {}, _Places()
-            room = 0 if alone or not places.add(call, image) else capacity
+            room = 0 if alone or not places.add(call, image, fixed=fixed) else capacity
         forms.update(rows)
         room -= len(image.code)
     return groups
@@ -367,7 +376,7 @@ def link_launch(calls, images, design, slots=None):
     A constant with a place in SLOTS stays there, and the loader writes it. One image alone moves only for these.
     """
     names, members = tuple(map(symbol, calls)), [images[symbol(call)][0] for call in calls]
-    fixed = slots.places(calls, images, design) if slots else [{}] * len(calls)
+    fixed = slots.places(calls, images) if slots else [{}] * len(calls)
     places, taken, ports, inputs, constants, outputs = _Places(members[0].abi["geometry"]["input_base"]), {}, [], {}, {}, []
     for call, image, still in zip(calls, members, fixed, strict=True):
         abi, new = {}, None
