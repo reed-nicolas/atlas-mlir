@@ -20,7 +20,6 @@ from xdsl.dialects.builtin import ArrayAttr, FloatAttr, IntegerAttr, StringAttr,
 from . import model_import
 from .export_capture import _ANGLES, _check_angle, _require
 from .source_ops import RowOp, SpanOp
-from .vector_capture import bf16_word
 
 _references = {}
 
@@ -66,48 +65,13 @@ def _run(program, x, design_sha256, epsilon=None):
 
 def _spelling(program, width, design_sha256):
     """Generate a spelled row each time, so a check of a record never reads the copy that made it."""
-    reference = _reference(program, design_sha256)
-    return _cumsum(width) if program == "cumsum" else reference.span(program, width)
+    return _reference(program, design_sha256).span(program, width)
 
 
 @lru_cache
 def spelled(program, width, design_sha256):
     """The design's spelling of a row reduction over the tiles of one logical row."""
     return _spelling(program, width, design_sha256)
-
-
-def _cumsum(width):
-    """Spell the cumulative sums of rows that fit in one tile.
-
-    For each lane the later lanes read +0, and one reduction adds the row pairwise in FP32 and rounds once. A maximum
-    with -inf keeps a word and one with +inf hides it, so an infinity reaches only the sums that hold it. A NaN sum
-    fills its row. Padded lanes read the last sum. The product that negates a row gives each NaN as 0x7fc0.
-    """
-    stages, memo = [], {}
-
-    def emit(instruction, *args):
-        if (instruction, *args) not in memo:
-            memo[instruction, *args] = f"t{len(stages)}"
-            stages.append([memo[instruction, *args], f"{instruction}_BF16", *args])
-        return memo[instruction, *args]
-
-    def negate(value):
-        return emit("VMUL", value, 0xbf80)
-
-    out = before = None
-    for lane in range(width):
-        offset = emit("VSUB", emit("VMUL", "lanes", bf16_word(4)), bf16_word(4 * lane + 2))
-        after = emit("VMUL", offset, 0x7f00)  # -inf up to this lane, +inf after it
-        upto = negate(after)
-        kept = negate(emit("VMAX", upto, 0x8000))  # -inf up to this lane, +0 after it
-        total = emit("VREDSUM_ROW", emit("VMAX", negate(emit("VMAX", negate("x"), after)), kept), 0)
-        if lane < width - 1:
-            total = emit("VMAX", total, after)
-        if lane:
-            total = emit("VMAX", total, before)
-        placed, before = negate(total), upto  # the negated sum in this lane, -inf in the others
-        out = emit("VMAX", out, placed) if lane else placed
-    return {"inputs": ["x", "lanes"], "stages": stages, "outputs": [emit("VSUB", 0, out)]}  # no sum is -0
 
 
 def _program_record(program, width, spec, design_sha256):
