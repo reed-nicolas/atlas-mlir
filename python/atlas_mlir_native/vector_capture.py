@@ -161,41 +161,19 @@ def _max_fake(x, y):
 def decompositions(design):
     from m2m.ir.decompositions import DecompResult
 
-    from merlin.compiler.interface.elementwise import emit_binary
-    from merlin.compiler.interface.unary import emit
+    from merlin.oot.repository.hooks import build_lane
 
-    def lower(operation, operands, metadata, _):
-        source, = operands
-        scale = None
-        if operation == "scaled_e4m3_rne":
-            args = metadata["_fx_args"]
-            scale = args[1] if len(args) > 1 else metadata["_fx_kwargs"]["scale_code"]
-        init, body = emit(source, operation, scale_code=scale)
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
-
-    def peak(operands, metadata, _):
-        # A seeded reduction starts from its second operand and needs no initial value of its own.
-        init, body = emit(operands[0], "finite_peak_exponent", exponent=operands[1] if len(operands) > 1 else None)
+    def lower(name, hint, operands, metadata, _):
+        # A literal word follows the tensors, and a pack scale can also come by name.
+        literals = [v for v in (*metadata["_fx_args"], *metadata.get("_fx_kwargs", {}).values()) if type(v) is int]
+        init, body = build_lane(design, name, *operands, *literals)
+        # A seeded reduction needs no initial value of its own.
         return DecompResult(ops=[op for op in (init, body) if op is not None], result=body.results[0],
-                            pattern_hint="unary_lane")
+                            pattern_hint=hint)
 
-    def scaled(operands, metadata, _):
-        init, body = emit(operands[0], "exponent_scaled_e4m3_rne", exponent=operands[1],
-                          limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
-
-    def binary(semantics, hint, operands, metadata, _):
-        init, body = emit_binary(design.numerics["elementwise"][semantics], *operands, *metadata["_fx_args"][2:])
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint=hint)
-
-    return {
-        "atlas_contract.mul_bf16.default": partial(binary, "scale", "mul"),
-        "atlas_contract.sub_bf16.default": partial(binary, "subtract", "sub"),
-        "atlas_contract.bias_bf16.default": partial(binary, "bias", "bias"),
-        "atlas_contract.max_bf16.default": partial(binary, "maximum", "max"),
-        "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
-        "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
-        "atlas_contract.peak_exponent.default": peak,
-        "atlas_contract.pack_scaled.default": scaled,
-        "atlas_contract.transpose_fp8.default": partial(lower, "transpose_e4m3"),
-    }
+    lanes = {"mul_bf16": ("scale", "mul"), "sub_bf16": ("subtract", "sub"), "bias_bf16": ("bias", "bias"),
+             "max_bf16": ("maximum", "max"), "relu_bf16": ("relu", "unary_lane"),
+             "pack_fp8": ("pack_fp8", "unary_lane"),
+             "peak_exponent": ("peak_exponent", "unary_lane"), "pack_scaled": ("pack_scaled", "unary_lane"),
+             "transpose_fp8": ("transpose", "unary_lane")}
+    return {f"atlas_contract.{op}.default": partial(lower, *lane) for op, lane in lanes.items()}
