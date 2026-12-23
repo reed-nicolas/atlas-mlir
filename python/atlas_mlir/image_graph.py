@@ -57,8 +57,7 @@ TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reac
 # and one round. A held line keeps a partial and a bias in the VMEM slots that hold its tiles, and the compiler checks
 # the timing of a block pair by pair within a work limit. These and the bounds of `_held` are fitted to what the native
 # compiler took, and they only save compiles: an image that it refuses is cut again.
-# LOOP_CALLS bounds the rounds. The compile of a loop runs it once, 235 s for 65,880 calls, and one that takes more than
-# 600 s ends the deploy.
+# LOOP_CALLS bounds the calls of a loop, since its compile runs it once, 235 s for 65,880 calls.
 HELD_LINES, BLOCK_WORDS, LOOP_CALLS = 12, 10000, 80000
 # On the function of a placed pack whose tile the host writes as dense rows. `tools/compile.py` reads it.
 DENSE_ROWS = "atlas.dense_rows"
