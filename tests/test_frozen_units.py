@@ -1,5 +1,6 @@
 """Check export authority through authored placement and compiled, restored hardware words."""
 from collections import OrderedDict
+import copy
 from contextlib import nullcontext
 from functools import partial
 import json
@@ -1543,6 +1544,83 @@ def test_a_lane_beside_a_tile_is_no_padding_when_another_panel_holds_a_zero_ther
     window_panels.panelize(program, origins)
     for kept, value in zip(expected, program.module()(*inputs), strict=True):
         assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+
+
+class _Channels(_Tail):
+    """A linear of 16 channels, whose weight and bias hold zeros beside them, and a reader of its tile."""
+    def __init__(self, use, design, empty=(), full=False):
+        super().__init__(use, design)
+        codes = _call.pack_fp8(torch.randn(32, 32, generator=torch.Generator().manual_seed(5)).bfloat16(), 127)
+        weight = codes.view(torch.uint8) * (torch.arange(32) < (32 if full else 16))[:, None]
+        weight[list(empty)] = 0
+        self.register_buffer("weight", weight.view(torch.float8_e4m3fn))
+        self.register_buffer("bias", _first(torch.ones(32, 32, dtype=torch.bfloat16), 32, 16).contiguous())
+        self.register_buffer("lanes", torch.arange(32).bfloat16().repeat(32, 1))
+        self.register_buffer("signed", torch.where(torch.arange(32) < 16, self.bias, -0.0))
+
+    def forward(self, x, y):
+        product = torch.ops.merlin_contract.tile(_call.pack_fp8(x, 127), self.weight, *self.identity)
+        return self.use(self, _call.bias_bf16(product * 2.0 ** -10, self.bias), y)
+
+
+def _silu(m, x):
+    return _call.unary(_first(x, 32, 16), "silu", m.pin)
+
+
+def _row(m, x, y):
+    return _call.row_span([y, _first(x, 32, 16), m.lanes], "rms_norm", 48, 1e-5, 1, m.pin)
+
+
+def _with_padding(m, x, other):
+    """The padding of another panel stands beside the channels."""
+    return [_call.unary(torch.cat([x[:, :16], other[:, 16:]], 1), "silu", m.pin), other]
+
+
+def _update(m, x, y):
+    m.bias.add_(1)
+    return _silu(m, x)
+
+
+@pytest.mark.parametrize("use, module, taken", [
+    (lambda m, x, y: _silu(m, x), {}, True),
+    (lambda m, x, y: [_silu(m, x), _first(x, 32, 16)], {}, True),
+    (_row, {}, True),
+    (lambda m, x, y: _silu(m, _call.sub_bf16(x, _first(y, 32, 16))), {}, True),
+    (lambda m, x, y: [_silu(m, x), _call.peak_exponent(_first(x, 32, 16))], {}, True),
+    (lambda m, x, y: _silu(m, x), {"empty": (5, 15)}, True),
+    (lambda m, x, y: _silu(m, x), {"full": True}, False),
+    (lambda m, x, y: [_silu(m, z := _call.mul_bf16(x, y)), _call.peak_exponent(_first(z, 32, 16))], {}, False),
+    (lambda m, x, y: _silu(m, _call.mul_bf16(x, m.signed)), {}, False),
+    (lambda m, x, y: _row(m, _call.mul_bf16(x, None, 0xbf80), y), {}, False),
+    (lambda m, x, y: _silu(m, _call.mul_bf16(x, None, 0x7f80)), {}, False),
+    (lambda m, x, y: _silu(m, _call.bias_bf16(x, y)), {}, False),
+    (lambda m, x, y: _silu(m, x.reshape(64, 16)[:32]), {}, False),
+    (lambda m, x, y: _with_padding(m, x, _call.mul_bf16(_first(y, 32, 16), None, 0xbf80)), {}, False),
+    (lambda m, x, y: _with_padding(m, x, _call.mul_bf16(_first(y, 32, 16), y)), {}, False),
+    (_update, {}, False),
+], ids="reader returned row sum two empty full other signed negative infinite values moved beside input changed".split())
+def test_a_reader_takes_a_tile_beside_whose_channels_the_panel_holds_the_word_zero(use, module, taken):
+    """Every reader may see the padding then, and a zero with a sign, a NaN, or a weight that changes ends it."""
+    from atlas_mlir_native import window_panels
+    from atlas_mlir_native.export_capture import _Reference
+
+    activate()
+    model = _Channels(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), **module)
+    x, y = (torch.randn(32, 32, generator=torch.Generator().manual_seed(seed)).bfloat16() for seed in (3, 4))
+    source = torch.export.export(model, (x, y)).run_decompositions({})
+    program = copy.deepcopy(source)
+    names = [n.name for n in program.graph.nodes if n.op == "call_function"]
+    window_panels.panelize(program, {"linear": names[:4], "site": names[4:]})
+    readers = [n for n in program.graph.nodes if n.op == "output" or n.target in (
+        _call.unary.default, _call.row_span.default)]
+    assert any(window_panels._moves(tile) for n in readers for tile in n.all_input_nodes) != taken
+    for word in (None, torch.nan, torch.inf, -0.0, -1.0):
+        if word is not None:
+            y[:, 16:] = word
+        results = [torch.utils._pytree.tree_leaves(_Reference(p.module(), garbage_collect_values=False).run(x, y))
+                   for p in (source, program)]
+        for kept, value in zip(*results, strict=True):
+            assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
 
 
 def test_rows_of_tiles_are_taken_once_only_with_the_same_padding():

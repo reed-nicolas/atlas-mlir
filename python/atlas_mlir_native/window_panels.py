@@ -81,10 +81,10 @@ def _one_nan(value):
     return all(v.target in _ONE_NAN for v in made) and not any(map(_rounds, layout))
 
 
-def _words(values):
-    """Return the grades of the values met so far, and a function that grades the word that may stand on each lane.
+def _words(values, constants=()):
+    """Return a function that grades the word that may stand on each lane of a value, from the program as it is then.
 
-    0 is a zero of either sign, 1 a zero or a NaN, and 2 any word. A layout call moves the grades of its operand.
+    0 is the word 0, 1 a zero of either sign or a NaN, and 2 any word. A layout call moves the grades of its operand.
     """
     grades = {}
 
@@ -94,7 +94,7 @@ def _words(values):
             return held[0].t()
         if target in ("pack_fp8", "pack_scaled"):
             return held[0] // 2 * 2
-        if target == "mul_bf16" and len(held) == 2:  # Zero times an infinity is a NaN.
+        if target == "mul_bf16" and len(held) == 2:  # Zero takes the other sign, and with an infinity it is a NaN.
             low, high = torch.minimum(*held), torch.maximum(*held)
             return torch.where(low < 2, high.clamp(max=1), 2)
         if target in ("bias_bf16", "sub_bf16") and len(held) == 2:
@@ -102,9 +102,10 @@ def _words(values):
         if str(node.target) == _PRODUCT:  # Lane (i, j) sums row i of the left codes times row j of the right ones.
             grade = 2 * (held[0].int() @ held[1].int().t() > 0).to(torch.uint8)
             return torch.maximum(grade, held[2]) if len(held) == 3 else grade
-        if (target == "aten.mul.Tensor" and str(getattr(node.args[0], "target", "")) == _PRODUCT
-                or target == "mul_bf16" and node.args[2] & 0x7f80 != 0x7f80):  # a finite literal
-            return held[0]
+        if target == "aten.mul.Tensor" and str(getattr(node.args[0], "target", "")) == _PRODUCT:
+            return held[0]  # The literal that restores a product is a power of two.
+        if target == "mul_bf16" and node.args[2] & 0x7f80 != 0x7f80:  # A finite literal gives zero its sign.
+            return held[0].clamp(min=node.args[2] >> 15)
         return torch.full((32, 32), 2, dtype=torch.uint8)
 
     def words(node):
@@ -116,18 +117,14 @@ def _words(values):
                 grade = node.target(*torch.fx.node.map_arg(node.args, words), **node.kwargs)
             elif node.op == "call_function" and shape == (32, 32):
                 grade = device(node, [words(arg) for arg in node.args if isinstance(arg, torch.fx.Node)])
+            elif node.name in constants and shape == (32, 32):
+                grade = 2 * constants[node.name].contiguous().view(torch.uint8).view(32, 32, -1).any(-1).to(torch.uint8)
             else:
                 grade = torch.tensor(2, dtype=torch.uint8).expand(shape)
             grades[node] = grade
         return grades[node]
 
-    return grades, words
-
-
-def _masks(reader, grade, rows, columns):
-    """Whether a row call masks the padding beside the lanes of a tile. It sees a NaN there."""
-    return (_reduces(reader) and isinstance(reader.args[0], (list, tuple)) and reader.args[2] <= columns
-            and not grade[:rows, columns:].any())
+    return words
 
 
 def _alone(reader, tile, panel):
@@ -552,9 +549,13 @@ def panelize(program, origins, shape=None):
     the panels of one result of that shape.
     Return where each element of a value that no longer has a join is on its panels, for check_sites.
     """
+    inputs, outputs = program.graph_signature.input_specs, program.graph_signature.output_specs
+    held, changed = {**program.constants, **program.state_dict}, {spec.target for spec in outputs}
+    constants = {i.arg.name: held[i.target] for i in inputs if i.target in held and i.target not in changed}
+
     def panelized(cut, trade):
         graph, sites = copy.deepcopy(program.graph), {site: list(calls) for site, calls in origins.items()}
-        _, *found = _panelize(graph, copy.deepcopy(program.graph_signature), sites, cut, trade, shape)
+        _, *found = _panelize(graph, copy.deepcopy(program.graph_signature), constants, sites, cut, trade, shape)
         return _cost(graph), *found
 
     def choose(trade):
@@ -574,12 +575,12 @@ def panelize(program, origins, shape=None):
             cut, trade, kept = others
     if not cut:
         warnings.warn(kept)
-    joined, *_ = _panelize(program.graph, program.graph_signature, origins, cut, trade, shape)
+    joined, *_ = _panelize(program.graph, program.graph_signature, constants, origins, cut, trade, shape)
     program.graph_module.recompile()
     return joined
 
 
-def _panelize(graph, signature, origins, cut, trade, shape):
+def _panelize(graph, signature, constants, origins, cut, trade, shape):
     """Rewrite one graph for panelize. Name the lane sites for which the host cuts tiles, which cut allows, and say
     whether a site traded places with a layout. Without trade no site does."""
     aten = torch.ops.aten
@@ -693,7 +694,7 @@ def _panelize(graph, signature, origins, cut, trade, shape):
     for node in graph.nodes:
         if node.target in _LANES or _reduces(node):
             lanes.setdefault((id(owners[node.name]), _reduces(node)), []).append(node)
-    names, cutting, (grades, words) = {id(calls): site for site, calls in origins.items()}, [], _words(values)
+    names, cutting, words = {id(calls): site for site, calls in origins.items()}, [], _words(values)
     for node in graph.nodes:
         if node.op == "call_function" and isinstance(node.meta["val"], torch.Tensor):
             words(node)  # in program order, so that no call waits for a long chain before it
@@ -710,7 +711,7 @@ def _panelize(graph, signature, origins, cut, trade, shape):
     # The rows of each returned panel that the result keeps, the most where one is returned twice.
     returned = graph.output_node().args[0] if shape else ()
     kept = {node: math.prod(shape[:-1]) - i // -(-shape[-1] // 32) * 32 for i, node in reversed([*enumerate(returned)])}
-    cleared, ones = {}, {}
+    cleared, ones, known = {}, {}, _words(values, constants)
 
     def clear(tile, panel, size):
         """Multiply a panel by one on its first rows and columns and by zero elsewhere, as its reader needs it."""
@@ -733,7 +734,10 @@ def _panelize(graph, signature, origins, cut, trade, shape):
         return cleared[panel, size]
 
     for node in list(graph.nodes):
-        if _moves(node) and node.meta["val"].shape == (32, 32) and (first := int(number(node)[0, 0])) > 0:
+        if node.op == "call_function" and isinstance(node.meta["val"], torch.Tensor):
+            known(node)  # after the tiles before it gave way to their panels
+        if (_moves(node) and node.users and node.meta["val"].shape == (32, 32)
+                and (first := int(number(node)[0, 0])) > 0):
             panel, tile = panels[(first - 1) // 1024], number(node)
             size = int((tile[:, 0] > 0).sum()), int((tile[0] > 0).sum())
             real = (torch.arange(32)[:, None] < size[0]) & (torch.arange(32) < size[1])
@@ -742,16 +746,12 @@ def _panelize(graph, signature, origins, cut, trade, shape):
                     and not _stranded(_layout([node]), {node}, [panel], number)):
                 readers, reached, (rows, columns) = list(node.users), [], size
                 if not real.all():
-                    grade = words(panel)
-                    if not (grade[~real] == 2).any() and (node.meta["val"].dtype == torch.float8_e4m3fn or all(
-                            user.target in _MASKED for user in readers)):
-                        pass  # The padding of FP8 codes is code 0.
-                    elif (columns == 32 or all(_masks(user, grade, rows, columns) for user in readers)) and (
-                            reached := [] if rows == 32 else _padded(node, panel, rows, number, kept)) is not None:
-                        for reader in reached:  # Any word may stand in these rows now.
-                            grades[reader] = torch.where(torch.arange(32)[:, None] < rows, words(reader), 2)
-                    elif all(user.target in _MASKED for user in readers):
-                        reached, panel = [], clear(node, panel, size)
+                    grade, masked = known(panel), all(user.target in _MASKED for user in readers)
+                    if (grade[~real] <= masked).all() or not grade[:rows, columns:].any() and (
+                            reached := _padded(node, panel, rows, number, kept)) is not None:
+                        pass  # The panel holds the word 0 there too, or no reader tells the padding apart.
+                    elif masked:
+                        panel = clear(node, panel, size)
                     else:
                         continue
                 _replace(signature, node, panel)
