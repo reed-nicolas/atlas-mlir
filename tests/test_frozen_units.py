@@ -1530,6 +1530,42 @@ def test_one_row_is_repeated_when_each_reader_works_on_each_row_alone(use, repea
         assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
 
 
+@pytest.mark.parametrize("held", [32, 16])
+def test_the_tiles_of_one_part_of_a_row_do_not_wait_for_the_other(held):
+    """Atlas has the first tile already. The others are cut from the input when the parts meet at a border of tiles."""
+    from atlas_mlir_native import window_panels
+
+    class Joined(_Tail):
+        def forward(self, row, more, y):
+            made = _call.unary(torch.nn.functional.pad(row, (0, 0, 0, 31)), "silu", self.pin)
+            wide = torch.nn.functional.pad(torch.cat([made[:1, :held], more], -1), (0, 0, 0, 31))
+            return tuple(_call.mul_bf16(_call.unary(wide[:, i:i + 32], "silu", self.pin), y)[:1] for i in (0, 32, 64))
+
+    activate()
+    model = Joined(None, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    inputs = tuple(torch.randn(rows, width, generator=torch.Generator().manual_seed(3)).bfloat16()
+                   for rows, width in ((1, 32), (1, 96 - held), (32, 32)))
+    program = torch.export.export(model, inputs)
+    names, calls = [n.name for n in program.graph.nodes if n.op == "call_function"], program.graph.nodes
+    unary, cat = names.index("unary"), names.index("cat")
+    origins = {"unary": names[:cat], "cat": [names[cat]], "rest": names[cat + 1:]}
+    replay = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    joined = window_panels.panelize(program, origins)
+    rows = [node.args[0] for node in calls if node.target == torch.ops.aten.expand.default]
+    assert [row.name for row in rows] == ["row", "more" if held == 32 else "cat"]
+    # Lowering drops a call that nothing reads, so none is left. The value of the join is known from its parts.
+    assert all(node.users for node in calls if node.op == "call_function")
+    assert (joined["cat"][0] == ["unary", "more"] and not origins["cat"]) if held == 32 else "cat" not in joined
+    captured = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    for kept, value in zip(replay.run(*inputs), captured.run(*inputs), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+    lineage = {"cat": origins["cat"]}  # An export has no padded rows, so only the join is the same value here.
+    assert not window_panels.check_sites(replay, captured, lineage, joined)
+    if held == 32:
+        captured.env[next(n for n in captured.env if n.name == "more")] = inputs[1] + 1
+        assert window_panels.check_sites(replay, captured, lineage, joined) == ["cat"]
+
+
 def _tail_graph(use, shape=None, tiles=3, later=0):
     """Export use over tiles, with a site for the products by one that make its operands, and panelize it.
 
