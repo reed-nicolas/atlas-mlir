@@ -177,6 +177,16 @@ def test_path(design, name):
     boundary(design, (name, destination), (name, {}), floors(TABLE, design).paths[name])
 
 
+@pytest.mark.parametrize("name", ["VREDSUM_BF16", "VREDMAX_BF16", "VREDMIN_BF16"])
+def test_a_reader_behind_a_jump_waits_for_the_result(design, name):
+    floor = floors(TABLE, design).uses[name]
+    for distance in (floor, floor - 1):
+        code = image(design, (name, {"destination": 2}), ("DELAY", {"cycles": distance - 4}),
+                     ("JAL", {"immediate_10_1": 4}), ("ADDI", {}), MOVE, ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+        assert check_floors(design, code) == ([] if distance == floor else [
+            dict(word=0, producer=name, block_end=4, distance=distance, floor=floor)])
+
+
 def test_dma_after_scalar_store(design):
     boundary(design, ("SW", {}), DMA, TABLE["kScalarLsuTiming"][1] + 1)
 
