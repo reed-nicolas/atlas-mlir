@@ -3,6 +3,7 @@ from collections import OrderedDict
 import copy
 from contextlib import nullcontext
 from functools import partial
+from hashlib import sha256
 import json
 import math
 import os
@@ -183,13 +184,38 @@ def test_a_score_chain_stays_in_bf16_between_atlas_sites(tmp_path):
     source = _export(tmp_path / "source", module=_Scores, shapes=[(1, 40, 40)], dtype=torch.float32)
     design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
     for panels, expected in ((False, {"qlinear": 1, "mul": 2, "add": 3, "softmax": 2}),
-                             (True, {"qlinear": 0, "mul": 0, "add": 1, "softmax": 1})):
+                             (True, {"qlinear": 0, "mul": 0, "add": 0, "softmax": 1})):
         out = tmp_path / str(panels)
         capture(ROOT, design, source.root, out, panels=panels)  # EXACT or raises
         record = json.loads((out / "source.json").read_text())
         assert {op["target"] for op in record["host_operations"]} == {"aten.to.dtype"}
         casts = {site: sum(name.startswith("_to_copy") for name in names) for site, names in record["lineage"].items()}
         assert {site: casts[site] for site in expected} == expected  # the mask and the FP32 result keep theirs
+    # On panels, capture casts the tiles of the constant mask, so that only the FP32 result has a cast left.
+    held = torch.export.load(out / "deployed.pt2").state_dict
+    tiles = {tuple(held[name].flatten().tolist()) for name in record["derived_constants"]}
+    mask = torch.nn.functional.pad(_Scores().mask, (0, 24, 0, 24))
+    assert tiles == {tuple(mask[i:i + 32, j:j + 32].flatten().tolist()) for i in (0, 32) for j in (0, 32)}
+    assert all(held[name].dtype == torch.bfloat16 and row["from"][0] == "mask" and "fp64_rounded_once" not in row
+               for name, row in record["derived_constants"].items())
+
+
+def test_capture_refuses_a_derived_constant_with_another_word(tmp_path, monkeypatch):
+    """No output shows this word, a zero of the mask that becomes 4.7e-10."""
+    from atlas_mlir_native import window_panels
+
+    derive = window_panels.derive
+
+    def changed(program, origins):
+        derived = derive(program, origins)
+        name = next(name for name in derived if (program.state_dict[name][:8, :8] == 0).any())
+        program.state_dict[name].view(torch.uint16)[0, 0] = 0x3000
+        return derived
+
+    source = _export(tmp_path / "source", module=_Scores, shapes=[(1, 40, 40)], dtype=torch.float32)
+    monkeypatch.setattr(window_panels, "derive", changed)
+    with pytest.raises(ValueError, match="derived constants differ from the captured run"):
+        capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
 
 
 class _MixedInPlace(torch.nn.Module):
@@ -1653,6 +1679,130 @@ class _RepeatedStep(_Repeated):
 def test_a_joined_row_that_the_model_cuts_or_joins_flat_keeps_its_calls(module, tmp_path):
     source = _export(tmp_path / "source", module=module, shapes=[(32, 32), (1, 32), (1, 64)])
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+
+
+class _Table(torch.nn.Module):
+    """A table of frequencies and a gain that is laid out in tiles, as the host makes them in each run."""
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("gain", torch.randn(32, generator=torch.Generator().manual_seed(3)).bfloat16())
+        self.register_buffer("codes", torch.arange(32).bfloat16().repeat(32, 1))
+
+    def forward(self, x, t):
+        table = torch.exp(torch.arange(32) * -0.29).unsqueeze(0)
+        ones, again = (torch.nn.functional.pad(torch.full((24, 32), 1.0, dtype=torch.bfloat16), (0, 0, 0, 8)) for _ in range(2))
+        x = _call.mul_bf16(_call.mul_bf16(x, self.gain.unsqueeze(0).expand(32, 32)), ones)
+        return _call.bias_bf16(_call.mul_bf16(x, again), self.codes), t * table
+
+
+def test_the_host_calls_on_constants_run_once_in_capture():
+    from atlas_mlir_native.window_panels import check_constants, derive
+
+    activate()
+    model, x, t = _Table(), torch.ones(32, 32, dtype=torch.bfloat16), torch.tensor([[3.0]])
+    program = torch.export.export(model, (x, t))
+    expected, before = program.module()(x, t), {name: value.clone() for name, value in program.state_dict.items()}
+    names = [node.name for node in program.graph.nodes if node.op == "call_function"]
+    origins, captured = {"all": names}, torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    captured.run(x, t)
+    derived = derive(program, origins)
+    assert not check_constants(program, derived, captured)
+    for name in derived:  # One step of one word is found, also behind the curve.
+        word = program.state_dict[name].reshape(-1).view(torch.uint8)[:1]
+        word ^= 1
+        assert check_constants(program, derived, captured) == [name]
+        word ^= 1
+    table = next(value for node, value in captured.env.items() if node.name == "exp")
+    table *= 1 + 2 ** -20
+    assert check_constants(program, derived, captured) == [next(iter(derived))]
+    left = [node for node in program.graph.nodes if node.op == "call_function"]
+    assert [str(node.target) for node in left] == ["atlas_contract.mul_bf16.default"] * 3 + [
+        "atlas_contract.bias_bf16.default", "aten.mul.Tensor"]
+    assert origins["all"] == [node.name for node in left]
+    # The two equal tiles of ones are one constant, and each names the calls it stands for and what it was made from.
+    assert [row["calls"] for row in derived.values()] == [["unsqueeze"], ["pad", "pad_1"], ["expand"]]
+    assert [sorted(row["from"]) for row in derived.values()] == [
+        ["arange", "exp", "mul", "unsqueeze"], ["full", "full_1", "pad", "pad_1"], ["expand", "gain", "unsqueeze_1"]]
+    assert [row.get("fp64_rounded_once") for row in derived.values()] == [["exp"], None, None]
+    for name, row in derived.items():
+        words = program.state_dict[name].reshape(-1).view(torch.uint8).numpy().tobytes()
+        assert row["sha256"] == sha256(words).hexdigest()
+    # A weight that a call still reads keeps its words. One that only the host laid out is read no more.
+    assert set(program.state_dict) == {"codes", *derived} and torch.equal(program.state_dict["codes"], before["codes"])
+    assert torch.equal(program.module()(x, t)[0], expected[0])
+    assert (program.module()(x, t)[1] - expected[1]).abs().max() <= 2 ** -21
+    # The program survives a save, and Torch keeps the names when it lowers it.
+    again = program.run_decompositions({})
+    assert {spec.arg.name for spec in again.graph_signature.input_specs} == {
+        spec.arg.name for spec in program.graph_signature.input_specs}
+
+
+def test_a_constant_is_compared_with_each_call_that_it_stands_for(monkeypatch):
+    """One digest for all words makes the ones and the tiles of the gain one constant, which only the ones fit."""
+    from atlas_mlir_native import window_panels
+
+    activate()
+    x, t = torch.ones(32, 32, dtype=torch.bfloat16), torch.tensor([[3.0]])
+    program = torch.export.export(_Table(), (x, t))
+    captured = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    captured.run(x, t)
+    monkeypatch.setattr(window_panels, "sha256", lambda _: SimpleNamespace(hexdigest=lambda: ""))
+    derived = window_panels.derive(program, {"all": [n.name for n in program.graph.nodes if n.op == "call_function"]})
+    wrong, = window_panels.check_constants(program, derived, captured)
+    assert len(derived) == 2 and set(derived[wrong]["calls"]) == {"pad", "pad_1", "expand"}
+
+
+class _Other(torch.nn.Module):
+    """Each call has constant operands, and a word that another processor may not give."""
+    def __init__(self, use, *values):
+        super().__init__()
+        self.use = use
+        for name, value in zip("ab", values):
+            self.register_buffer(name, torch.tensor(value))
+
+    def forward(self, x):
+        return x * self.use(self)
+
+
+@pytest.mark.parametrize("use, values, stays", [
+    (lambda m: torch.add(m.a, m.b, alpha=0.1), ([1.5, 2.5], [0.3, 0.7]), True),
+    (lambda m: torch.add(m.a, m.b), ([1.5, 2.5], [0.3, 0.7]), False),
+    (lambda m: m.a * m.b, ([math.inf, 1.0], [0.0, 1.0]), True),
+    (lambda m: m.a.bfloat16(), ([math.nan, 1.0],), True),
+    (lambda m: m.a.bfloat16(), ([math.inf, 1.0],), False),
+    (lambda m: m.a.int(), ([1e10, 1.0],), True),
+    (lambda m: m.a.int(), ([2.0 ** 31, 1.0],), True),
+    (lambda m: m.a.int(), ([math.nan, 1.0],), True),
+    (lambda m: m.a.int(), ([-(2.0 ** 31), 1.5],), False),
+    (lambda m: m.a.to(torch.uint8), ([-0.5, 255.5],), False),
+    (lambda m: m.a.to(torch.uint8), ([-1.0, 1.0],), True),
+    (lambda m: torch.cat([m.a, m.b]), ([1], [2]), False),
+], ids="factor sum product nan inf large border nan_int least byte negative join".split())
+def test_a_call_whose_word_depends_on_the_processor_stays_on_the_host(use, values, stays):
+    from atlas_mlir_native.window_panels import derive
+
+    activate()
+    program = torch.export.export(_Other(use, *values), (torch.ones(2),))
+    discharge_metadata_checks(program)
+    names = [node.name for node in program.graph.nodes if node.op == "call_function"]
+    assert len(names) == 2
+    assert bool(derive(program, {"all": names})) != stays and len(names) == 1 + stays
+
+
+def test_a_curve_on_constants_gives_the_same_words_on_every_machine(monkeypatch):
+    """Torch takes exp from a library with other words on another processor. FP64 rounds the difference away."""
+    from atlas_mlir_native import window_panels
+
+    operand = torch.arange(128) * -0.07252236513367073
+    node = SimpleNamespace(target=torch.ops.aten.exp.default, args=(operand,), kwargs={})
+    monkeypatch.setattr(torch.fx.node, "map_arg", lambda args, _: args)
+    words = window_panels._evaluate(node, {})
+    assert sha256(words.numpy().tobytes()).hexdigest().startswith("efc32caac192")
+    # A result that lies on a border between two words stays a call of the host.
+    border = torch.tensor(1 + 2 ** -24, dtype=torch.float64)
+    node.target = lambda _: border
+    monkeypatch.setattr(window_panels, "_CURVES", (node.target,))
+    assert window_panels._evaluate(node, {}) is None
 
 
 def _tail_graph(use, shape=None, tiles=3, later=0):
