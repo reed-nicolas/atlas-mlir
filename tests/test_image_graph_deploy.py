@@ -1549,10 +1549,11 @@ def test_padding_constant_stays_in_each_host_region():
 def test_fixtures_must_compile_to_one_program(tmp_path):
     from atlas_mlir.deploy import Refusal, same_program
 
-    def kit(name, image, host):
+    def kit(name, image, host, wiring="graph"):
         path = tmp_path / name / "kit/application"
         path.mkdir(parents=True)
-        graph = {"images": [{"symbol": "atlas_image_0", "compile_sha256": image, "input_sha256": "input"}],
+        graph = {"graph_sha256": wiring,
+                 "images": [{"symbol": "atlas_image_0", "compile_sha256": image, "input_sha256": "input"}],
                  "host_regions": {"__merlin_host_0": {"rv64_sha256": host, "native_sha256": name}}}
         (path / "image-graph.json").write_text(json.dumps(graph))
         return tmp_path / name
@@ -1562,6 +1563,8 @@ def test_fixtures_must_compile_to_one_program(tmp_path):
         same_program(tmp_path / "first", kit("baked image", "other", "host"), 1)
     with pytest.raises(Refusal, match="fixture 1 .* fixture 0: host object __merlin_host_0"):
         same_program(tmp_path / "first", kit("baked host", "image", "other"), 1)
+    with pytest.raises(Refusal, match="fixture 1 .* fixture 0: graph$"):
+        same_program(tmp_path / "first", kit("swapped operands", "image", "host", "other"), 1)
 
 
 def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, monkeypatch):
