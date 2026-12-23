@@ -572,30 +572,58 @@ def _publish(out, runtime, public, returns, constants, types, inputs, driver, im
                                   "stage_artifacts": inventory})
 
 
+# A panel has rows of 64 bytes, and a BF16 tile has two halves in each. The port of such a tile has all first halves, then
+# all second halves. With the runtime's direct callbacks a port is plain memory, so a panel goes to and from it with no
+# buffer or fence of its own. The fence that atlas_host_start makes before the start write and the one that
+# atlas_host_poll makes after the halt order these copies. Other callbacks, as in the model check, get the same halves from a buffer.
 _TRANSFER = """
 typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
 typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
-static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, int write,
-                    unsigned rows, unsigned half_bytes) {
-  static _Alignas(atlas_tile_word) uint8_t staged[%d];
-  size_t bytes = 2u * rows * half_bytes;
-  int words = half_bytes == 4 * sizeof(atlas_tile_word) && !((uintptr_t)tile & (sizeof(atlas_tile_word) - 1));
-  if (!write && ctx->io.read(ctx->io.context, base, staged, bytes)) return -2;
-  for (unsigned half = 0; half < 2; ++half) {
-    for (unsigned row = 0; row < rows; ++row) {
-      uint8_t *device = staged + (half * rows + row) * half_bytes;
-      uint8_t *host = tile + (row * 2 + half) * half_bytes;
-      uint8_t *to = write ? device : host, *from = write ? host : device;
-      if (words) {
-        const atlas_tile_word *in = (const atlas_tile_word *)from;
-        atlas_tile_word *out = (atlas_tile_word *)to, a = in[0], b = in[1], c = in[2], d = in[3];
-        out[0] = a; out[1] = b; out[2] = c; out[3] = d;
-      } else {
-        memcpy(to, from, half_bytes);
+/* The steps are the bytes from a row to the next and from a first half to its second. The two spans may not overlap, and
+   the layout keeps ports and panels apart. A word of four rows moves at a time, so that the host waits for their cache
+   lines together. That order is for speed only, and any other gives the same bytes. */
+static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t *from, size_t from_row, size_t from_half,
+                      size_t rows, size_t half_bytes) {
+  enum { WORD = sizeof(atlas_tile_word) };
+  int words = half_bytes == 4 * WORD && !(((uintptr_t)to | (uintptr_t)from) & (WORD - 1));
+  for (; words && rows >= 4; rows -= 4, to += 4 * to_row, from += 4 * from_row) {
+    for (size_t half = 0; half < 2; ++half) {
+      for (size_t at = 0; at < half_bytes; at += WORD) {
+        const uint8_t *in = from + half * from_half + at;
+        uint8_t *out = to + half * to_half + at;
+        atlas_tile_word a = *(const atlas_tile_word *)in, b = *(const atlas_tile_word *)(in + from_row);
+        atlas_tile_word c = *(const atlas_tile_word *)(in + 2 * from_row), d = *(const atlas_tile_word *)(in + 3 * from_row);
+        *(atlas_tile_word *)out = a; *(atlas_tile_word *)(out + to_row) = b;
+        *(atlas_tile_word *)(out + 2 * to_row) = c; *(atlas_tile_word *)(out + 3 * to_row) = d;
       }
     }
   }
-  return write && ctx->io.write(ctx->io.context, base, staged, bytes) ? -2 : 0;
+  for (; rows; --rows, to += to_row, from += from_row) {
+    memcpy(to, from, half_bytes);
+    memcpy(to + to_half, from + from_half, half_bytes);
+  }
+}
+static void copy_panel(uint8_t *to, const uint8_t *from, size_t bytes) {
+  size_t whole = bytes / 64 * 64;
+  copy_rows(to, 64, 32, from, 64, 32, bytes / 64, 32);
+  memcpy(to + whole, from + whole, bytes - whole);
+}
+/* Without ROWS a panel has the same bytes in its port. With them, BYTES is one row of a half. */
+static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, int write, size_t rows, size_t bytes) {
+  static _Alignas(atlas_tile_word) uint8_t staged[%d];
+  int direct = ctx->io.write == atlas_host_direct_memory_write && ctx->io.read == atlas_host_direct_memory_read;
+  uint8_t *port = direct ? (uint8_t *)base : staged;
+  size_t half = rows * bytes;
+  if (!rows && direct) return copy_panel(write ? port : tile, write ? tile : port, bytes), 0;
+  if (!rows) return (write ? ctx->io.write(ctx->io.context, base, tile, bytes)
+                           : ctx->io.read(ctx->io.context, base, tile, bytes)) ? -2 : 0;
+  if (write) {
+    copy_rows(port, bytes, half, tile, 2 * bytes, bytes, rows, bytes);
+    return !direct && ctx->io.write(ctx->io.context, base, staged, 2 * half) ? -2 : 0;
+  }
+  if (!direct && ctx->io.read(ctx->io.context, base, staged, 2 * half)) return -2;
+  copy_rows(tile, 2 * bytes, bytes, port, bytes, half, rows, bytes);
+  return 0;
 }
 """
 
@@ -603,15 +631,11 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
 # One table and one loop for all operands of a launch. A statement for each would take the launch's function past the
 # reach of a jump, 1 MiB on RV64.
 _MOVE = """
-typedef struct { uint32_t port, rows, bytes; } atlas_operand;  /* With rows, the bytes of one row of a column half. */
+typedef struct { uint32_t port, rows, bytes; } atlas_operand;  /* As transfer has them. */
 static int move(atlas_authored_context *ctx, const atlas_host_buffer *ports, const atlas_operand *operand, size_t count,
                 void *const *tiles, int write) {
-  for (size_t i = 0; i < count; ++i, ++operand) {
-    uintptr_t base = ports[operand->port].address;
-    if (operand->rows ? transfer(ctx, base, tiles[i], write, operand->rows, operand->bytes)
-        : write ? ctx->io.write(ctx->io.context, base, tiles[i], operand->bytes)
-                : ctx->io.read(ctx->io.context, base, tiles[i], operand->bytes)) return -2;
-  }
+  for (size_t i = 0; i < count; ++i, ++operand)
+    if (transfer(ctx, ports[operand->port].address, tiles[i], write, operand->rows, operand->bytes)) return -2;
   return 0;
 }
 """
