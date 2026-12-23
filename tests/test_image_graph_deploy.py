@@ -3,6 +3,7 @@
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from hashlib import sha256
 from itertools import accumulate
 import json
@@ -94,6 +95,37 @@ def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+@pytest.mark.parametrize("fault", (None, "overwritten"))
+def test_a_later_launch_reads_a_tensor_that_the_host_never_copies(tmp_path, monkeypatch, apart, fault):
+    from atlas_mlir.deploy import Refusal, deploy, verify_placed_kit
+
+    check, launches = PlacedStages._check_placed, []
+
+    def checked(self, context, gate):
+        first, second = self.launches
+        launches.append((first, second))
+        if fault:  # The host writes this place between the two launches.
+            self.launches[1] = replace(second, inputs=(*second.inputs, *second.relayed))
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    source = _cumsum(tmp_path / "source", -1).root
+    if fault:
+        with pytest.raises(Refusal, match="reads a place where no earlier launch stored this tensor"):
+            deploy(source, out=tmp_path / "deployment")
+        return
+    out = deploy(source, out=tmp_path / "deployment")
+    for root, (first, second) in zip((out, out / "fixtures/1"), launches, strict=True):
+        assert second.relayed and not first.outputs
+        stored = {port["address"] for port in first.stored}
+        assert {port["address"] for _, port in second.relayed} <= stored
+        assert not stored & {port["address"] for port in second.stored}
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert record["positive"]["launch_count"] == 2
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        verify_placed_kit(root / "kit", json.loads((root / "deploy-status.json").read_text()))
+
+
 def boundary(cumsum, x):
     """Replay the sealed FX graph on hardware numerics and keep the values around the host cumsum."""
     graph = torch.export.load(cumsum.graph_path).module()
@@ -123,6 +155,24 @@ def straight(monkeypatch):
     from atlas_mlir import image_graph
 
     monkeypatch.setattr(image_graph, "HELD_LINES", 0)
+
+
+@pytest.fixture
+def apart(monkeypatch, straight):
+    """A frame of 5 tiles, and a launch for each image.
+
+    Deploy starts a process for the second fixture, where these limits do not hold, so it runs in this one, after the
+    first.
+    """
+    from atlas_mlir import image_graph
+    from atlas_mlir_native import authored_application
+
+    capacity, groups = image_graph.image_capacity, authored_application.launch_groups
+    pool = SimpleNamespace(submit=lambda *args, **kwargs: SimpleNamespace(result=partial(*args, **kwargs)), shutdown=int)
+    monkeypatch.setattr("atlas_mlir.deploy.ProcessPoolExecutor", lambda *args, **kwargs: pool)
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
+    monkeypatch.setattr(authored_application, "launch_groups",
+                        lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
 
 
 @pytest.fixture(scope="module")
@@ -428,6 +478,49 @@ def test_the_host_reads_the_rows_of_a_result_that_a_later_step_needs(tmp_path, m
         assert "-DATLAS_FILL_UNREAD" in record["build"]["command"]
     # Each tile has 5 rows of the model and 27 rows of padding, and the host region and the output read only the first.
     assert left == [[27 * 64] * 2] * 2
+
+
+class _TurnedAndRead(_Turned):
+    """A later launch reads the product that the host turns."""
+
+    def __init__(self):
+        super().__init__()
+        self.third = torch.nn.Linear(40, 40, bias=False)
+
+    def forward(self, x):
+        x = self.linear(x)
+        return self.second(torch.cat((x[..., 32:], x[..., :32]), -1)) + self.third(x)
+
+
+@pytest.mark.parametrize("hidden", (False, True))
+def test_the_host_reads_its_rows_of_a_result_that_a_later_launch_reads_in_place(tmp_path, monkeypatch, apart, hidden):
+    from atlas_mlir.deploy import Refusal, deploy
+    from atlas_mlir_native import authored_application
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    count, both = authored_application._result_rows, []
+
+    def rows(value, group, last, joined, formals, seen, relayed=frozenset()):
+        used = count(value, group, last, joined, formals, seen, relayed)
+        if any((value, use.operation) in relayed for use in value.uses):
+            both.append(used)
+            return 0 if hidden else used
+        return used
+
+    monkeypatch.setattr(authored_application, "_result_rows", rows)
+    source = _export(tmp_path / "source", module=_TurnedAndRead, shapes=[(1, 5, 40)])
+    make_bundle_manifest(source.root)
+    if hidden:
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            deploy(source.root, out=tmp_path / "deployment")
+        assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        out = deploy(source.root, out=tmp_path / "deployment")
+        for root in (out, out / "fixtures/1"):
+            record = json.loads((root / "kit/qualification/check.json").read_text())
+            assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    assert both and set(both) == {5}
 
 
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
