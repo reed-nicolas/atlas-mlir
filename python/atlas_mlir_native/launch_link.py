@@ -12,6 +12,7 @@ import struct
 import sys
 
 from atlas_mlir.toolchain import data_root
+from xdsl.dialects.func import CallOp
 
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
 WALK_WORDS = 1 << 24  # Twice what an instruction memory of exponent peaks takes, and 34 seconds of walking.
@@ -52,6 +53,11 @@ def port_addresses(abi):
 
 def symbol(call):
     return call.callee.root_reference.data
+
+
+def only_launched(value, images):
+    """Whether only calls of IMAGES use VALUE, so that no host step and no output needs a tile of its own."""
+    return all(isinstance(use.operation, CallOp) and symbol(use.operation) in images for use in value.uses)
 
 
 def _forms(call, image):
