@@ -264,7 +264,7 @@ def _pack_words(rows, copied):
 
 
 def _loop_words(rows, chains, capacity):
-    """The most words that a loop takes, fitted to compiled loops: 25 for each K step of a held line, 53 for a pack, and
+    """About the words that a loop takes, fitted to compiled loops: 28 for each K step of a held line, 53 for a pack, and
     for each end of a round 30 and 16 for each held line, which end its chains.
 
     All rounds share one end where every held line keeps its scales and biases from round to round, as `layoutLoop`
@@ -276,7 +276,7 @@ def _loop_words(rows, chains, capacity):
     if (sum(lines.values()) * steps > capacity["row_input_slots"]
             and len({(c[side], c["finish"]) for c in chains}) == held):
         ends = 1
-    return 100 + 25 * held * steps + _pack_words(rows, 53) + ends * (30 + 16 * held)
+    return 100 + 28 * held * steps + _pack_words(rows, 53) + ends * (30 + 16 * held)
 
 
 def _looped(program, rows, capacity):
