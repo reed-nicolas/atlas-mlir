@@ -132,7 +132,17 @@ def _placeable(program, rows, capacity):
 
 
 def _fits(program, rows, capacity):
-    return _placeable(program, rows, capacity) and _holds(rows, capacity)
+    return (_placeable(program, rows, capacity) and _holds(rows, capacity)
+            and (not capacity["imem_bytes"] or 4 * _exponent_words(rows) <= capacity["imem_bytes"]))
+
+
+def _exponent_words(rows):
+    """The words of an image that reduces tiles to exponents, or 0 for any other image."""
+    if rows[0].mapping != "peak_exponent":
+        return 0
+    # These numbers give the exact count of 33 images that the compiler emitted, of 1 to 293 tiles.
+    tiles, chains = len(rows), sum(len(row.call.operands) == 1 for row in rows)
+    return 13 + 100 * tiles + 79 * chains + (tiles + chains) // 2
 
 
 def _largest(fits, size, most):
@@ -306,8 +316,8 @@ def _launches(program, images, capacity):
     """An estimate of the launches that the images of one device run take.
 
     A launch ends where the next image no longer fits the instruction memory. The words of an image are fitted to
-    compiled images: 8 for a call, 7 for an input port, 14 for an output port, and 60 for a pack, or `_loop_words` for
-    a loop. They only choose between two right plans, so a wrong estimate costs a launch and never a result.
+    compiled images: 8 for a call, 7 for an input port, 14 for an output port, and 60 for a pack, `_loop_words` for a
+    loop, or `_exponent_words`. A wrong estimate here costs a launch and never a result.
     """
     launches, room = 0, 0
     for image in images:
@@ -316,7 +326,8 @@ def _launches(program, images, capacity):
             words = _loop_words(rows, chains, capacity)
         else:
             inputs, outputs = program.image_ports(rows)
-            words = _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
+            words = _exponent_words(rows) or (
+                _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs))
         if 4 * words > room:
             launches, room = launches + 1, capacity["imem_bytes"]
         room -= 4 * words
