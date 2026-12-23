@@ -808,6 +808,31 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     assert list(plan_images(program, dict(capacity, frame_bytes=frame - 1))) == [tuple(range(4)), tuple(range(4, 8))]
 
 
+class _PoolBeforeLinear(torch.nn.Module):
+    """A pool whose second panel has 16 of 32 rows and 8 of 32 channels, which the PACK of a linear reads."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv, self.linear = torch.nn.Conv2d(3, 40, 3, padding=1), torch.nn.Linear(40, 48)
+        with torch.no_grad():
+            for layer in (self.conv, self.linear):
+                layer.weight[32:].mul_(4)
+
+    def forward(self, x):
+        return self.linear(torch.nn.functional.max_pool2d(self.conv(x), 2).permute(0, 2, 3, 1))
+
+
+def test_deploy_runs_a_pool_on_atlas_before_a_linear(design, tmp_path, monkeypatch):
+    out = _deploy(tmp_path, monkeypatch, lambda: _PoolBeforeLinear().bfloat16(), (1, 3, 8, 8))
+    assert json.loads((out / "deploy-status.json").read_text())["status"] == "PACKAGED"
+    check = json.loads((out / "kit/qualification/check.json").read_text())
+    assert check["positive"]["result"] == "EXACT" and check["negative"]["result"] == "MISMATCH"
+    assert check["byte_flip"]["changed_byte_count"] == 1
+    assert not any(op["target"] == "aten.max_pool2d.default" for op in check["placed"]["host_ops"])
+    occurrences = json.loads((out / "capture/source.json").read_text())["occurrences"]
+    assert any(row["target"] == "atlas_contract.max_bf16.default" for row in occurrences.values())
+
+
 class _Pooled(torch.nn.Module):
     """A convolution with a partial channel panel, and overlapping pool windows with more results than a tile."""
 

@@ -1116,7 +1116,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             return numbers[node]
 
         actual = [number(node) for node in value]
-        want = expected(sources, [numbers[node] for node in sources])
+        want = expected([numbers[node] for node in sources])
         _require(len(actual) == len(want) and all(map(torch.equal, actual, want)), f"{site.name}: changed layout")
         return sources
 
@@ -1124,7 +1124,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         """Claim a pool's result and the maxima of each tile. Return the convolution's tiles that it reads."""
         pool, channels = _pool(site), site.meta["val"].shape[1]
         largest = torch.ops.atlas_contract.max_bf16.default
-        results = laid_out([node], largest, lambda _, numbers: [_scatter(numbers, channels, pool)])
+        results = laid_out([node], largest, lambda numbers: [_scatter(numbers, channels, pool)])
         held = {}
 
         def operands(node):
@@ -1296,7 +1296,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
         if pool:
             tiles = [packs[i, k] for i in range(height) for k in range(0, depth, 32)]
             pack, = laid_out(tiles, torch.ops.atlas_contract.pack_fp8.default,
-                             lambda _, numbers: _gather(*numbers, pool))
+                             lambda numbers: _gather(*numbers, pool))
             return producer, pack
         pack = packs[0]
         if rows % 32 or depth % 32:
