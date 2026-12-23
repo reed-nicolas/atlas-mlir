@@ -1473,6 +1473,63 @@ def test_a_reader_of_each_row_alone_takes_a_tile_with_rows_of_padding(use, tile)
             _Reference(program.module(), garbage_collect_values=False).run(*inputs)
 
 
+def _row_product(m, x, y):
+    left = _call.pack_fp8(_call.unary(x, "silu", m.pin), 127)
+    right = _call.pack_fp8(y, 127)
+    first = torch.ops.merlin_contract.tile(left, right, *m.identity)
+    return _call.bias_bf16(torch.ops.merlin_contract.tile(left, right, *m.identity, first) * 0.5, m.bias)
+
+
+class _Row(_Tail):
+    """A site reads one row over padding, and a layout repeats its first row for a product with 24 rows."""
+    def __init__(self, use, design):
+        super().__init__(use, design)
+        self.register_buffer("bias", torch.arange(32).bfloat16())
+        self.register_buffer("exponent", torch.ones(1, 1, dtype=torch.int32))
+
+    def forward(self, row, y):
+        made = self.use(self, torch.nn.functional.pad(row, (0, 0, 0, 31)), y)
+        tile, *others = made if isinstance(made, tuple) else (made,)
+        repeated = tile[:1].expand(24, 32)
+        return _call.mul_bf16(y, torch.nn.functional.pad(repeated, (0, 0, 0, 8)))[:24], *others
+
+
+@pytest.mark.parametrize("use, repeats, taken", [
+    (_row_product, True, True),
+    (lambda m, x, y: _call.bias_bf16(x, None, 0x3f80), True, True),
+    (lambda m, x, y: _call.mul_bf16(x, _call.unary(x, "sigmoid", m.pin)), True, True),
+    (lambda m, x, y: _call.softmax(x, m.pin), True, True),
+    # Each reader works on a row alone, but the rows of the other operand differ.
+    (lambda m, x, y: _call.mul_bf16(_call.unary(x, "silu", m.pin), y), True, False),
+    (lambda m, x, y: _product(m, x, y, _product(m, y, y)) * 0.5, True, False),
+    # These read or write other rows, so the zeros stay.
+    (lambda m, x, y: _product(m, y, x) * 0.5, False, False),
+    (lambda m, x, y: _call.transpose_fp8(_call.pack_scaled(x, m.exponent)).to(torch.bfloat16), False, False),
+    (lambda m, x, y: (_call.unary(x, "silu", m.pin), _call.peak_exponent(x)), False, False),
+    (lambda m, x, y: (z := _call.unary(x, "sigmoid", m.pin), z), False, False),
+], ids="product one lanes softmax other partial right turned exponent returned".split())
+def test_one_row_is_repeated_when_each_reader_works_on_each_row_alone(use, repeats, taken):
+    """The panels after the row hold it 32 times then, so the product reads one of them and no layout of the host."""
+    from atlas_mlir_native import window_panels
+
+    activate()
+    model = _Row(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    row, y = (torch.randn(rows, 32, generator=torch.Generator().manual_seed(3)).bfloat16() for rows in (1, 32))
+    program = torch.export.export(model, (row, y))
+    expected = program.module()(row, y)
+    calls = [n for n in program.graph.nodes if n.op == "call_function"]
+    at = next(i for i, node in enumerate(calls) if node.target == torch.ops.aten.expand.default)
+    names = [node.name for node in calls]
+    window_panels.panelize(program, {"site": names[:at], "repeat": [names[at]], "scale": names[at + 1:]})
+    pads = [node for node in program.graph.nodes if node.target == torch.ops.aten.pad.default and node.args[1] == [0, 0, 0, 31]]
+    assert bool(pads) != repeats
+    # The product with the 24 rows is the one after which the program crops.
+    scale = next(node for node in reversed(program.graph.nodes) if node.target == _call.mul_bf16.default)
+    assert (scale.args[1].target not in window_panels._LAYOUT) == taken
+    for kept, value in zip(expected, program.module()(row, y), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+
+
 def _tail_graph(use, shape=None, tiles=3, later=0):
     """Export use over tiles, with a site for the products by one that make its operands, and panelize it.
 
