@@ -6,6 +6,7 @@ import json
 import operator
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -16,6 +17,7 @@ from torch._inductor import config as inductor
 from torch.utils._pytree import tree_leaves
 
 
+CPUINFO = Path('/proc/cpuinfo')
 # atlas-torchao eea3fae. The replay imports the FX registrations and integer accumulator by name.
 SOURCES = {
     'scripts.tile_flow.hw_fixtures': '5ae486e98b682eeeffaa9bd35c8485096a3218615a3a1dc70963e78195b8ea8f',
@@ -540,6 +542,17 @@ def tensor_digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+def refused_replay(name):
+    """Name the refused output and this processor, by which PyTorch picks its kernels."""
+    text, facts = f'unchanged graph differs from {name}', CPUINFO.read_text() if CPUINFO.is_file() else ''
+    if model := re.search(r'^model name\s*: (.+)$', facts, re.M):
+        text += f' on {model[1]}'
+    if isa := os.environ.get('ONEDNN_MAX_CPU_ISA'):
+        return f'{text} with ONEDNN_MAX_CPU_ISA={isa}'
+    return text + ('. If the export was made on a processor without AVX512_BF16, ONEDNN_MAX_CPU_ISA=AVX512_CORE_VNNI '
+                   'may help, for this deploy alone' if 'avx512_bf16' in facts else '')
+
+
 @torch.no_grad()
 def produce(fx, out, selected=None):
     manifest = json.loads((fx / 'fx_manifest.json').read_text())
@@ -576,7 +589,7 @@ def produce(fx, out, selected=None):
             saved = fixtures[name]
             if (base.shape != saved.shape or base.dtype != saved.dtype
                     or tensor_digest(base) != tensor_digest(saved)):
-                raise ValueError(f'unchanged graph differs from {name}')
+                raise ValueError(refused_replay(name))
         engine = replay(hw, graph, units)
         values = run(engine)
         for name, value in zip(outputs, values, strict=True):

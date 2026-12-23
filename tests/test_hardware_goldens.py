@@ -349,7 +349,7 @@ def test_difference_counts_words_and_steps():
     assert goldens.difference(old, new)['largest_bf16_steps'] == 2 * 0x3c00
 
 
-def test_native_fixtures_and_short_cancellation(tmp_path):
+def test_native_fixtures_and_short_cancellation(tmp_path, monkeypatch):
     hw = goldens.hardware()
     # The reset panel from test_quantized_sections. The old variant misses by one word.
     a = torch.tensor([[0x50, 0xd0, 0x09, 0x88] + [0] * 28], dtype=torch.uint8)
@@ -390,8 +390,18 @@ def test_native_fixtures_and_short_cancellation(tmp_path):
 
     tensors['case_1.output_0'].view(torch.uint8)[0, 0] ^= 1
     save()
-    with pytest.raises(ValueError, match='unchanged graph differs from case_1'):
-        goldens.produce(tmp_path, tmp_path / 'bad')
+    # The refusal names the output, the processor where it is known, and the setting where it may help.
+    monkeypatch.setattr(goldens, 'CPUINFO', tmp_path / 'cpuinfo', raising=False)
+    for flags, isa, end in ((None, '', 'case_1.output_0'), ('avx512_vnni', '', 'case_1.output_0 on Test CPU'),
+                            ('avx512_vnni avx512_bf16', '', 'AVX512_CORE_VNNI may help, for this deploy alone'),
+                            ('avx512_vnni avx512_bf16', 'AVX2', 'on Test CPU with ONEDNN_MAX_CPU_ISA=AVX2')):
+        if flags:
+            goldens.CPUINFO.write_text(f'processor : 0\nmodel name\t: Test CPU\nflags : fpu {flags}\n\nmodel name\t: Other\n')
+        monkeypatch.setenv('ONEDNN_MAX_CPU_ISA', isa)
+        with pytest.raises(ValueError, match=r'unchanged graph differs from case_1\.output_0') as refused:
+            goldens.produce(tmp_path, tmp_path / 'bad')
+        assert str(refused.value).endswith(end)
+    monkeypatch.delenv('ONEDNN_MAX_CPU_ISA', raising=False)
     (tmp_path / 'parity.json').write_text('{}')
     with pytest.raises(ValueError, match='parity.json differs'):
         goldens.produce(tmp_path, tmp_path / 'bad')
