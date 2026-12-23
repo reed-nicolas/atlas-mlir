@@ -121,13 +121,13 @@ class ConstantSlots:
     def _rows(self, calls, images, design):
         """Yield (image number, address in the image, bytes, key) for each piece that holds only constants."""
         for number, call in enumerate(calls):
-            name, count = symbol(call), len(call.arguments)
+            name, values = symbol(call), call.arguments
             image, rows = images[name][0], []
             for start, size, members in _pieces(image.abi):
-                if all(i < count and call.arguments[i] in self.constants for i in members):
+                if all(i < len(values) and values[i] in self.constants for i in members):
                     ports = [image.abi["inputs"][i] for i in members]
                     rows.append((number, start, size, tuple(
-                        (call.arguments[i], port["address"] - start, port["dtype"], port["layout"], port["bytes"])
+                        (values[i], port["address"] - start, port["dtype"], port["layout"], port["bytes"])
                         for i, port in zip(members, ports, strict=True))))
             if rows and name not in self.moves:  # The images of a longer launch can all move.
                 self.moves[name] = len(calls) > 1 or _can_move(name, image, design) is not None
