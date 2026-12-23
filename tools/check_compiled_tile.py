@@ -318,8 +318,9 @@ def check_signature(abi, signature, geometry, mappings, *, design=None, dense=()
                 expected = ("f8E4M3FN", (geometry.tile_m, geometry.tile_k), geometry.register_bytes, "row_major")
             elif live and slot["dtype"] == "i32":
                 expected = ("i32", (1, 1), 32, "row_major")
-            elif (live and set(mappings) != {"peak_exponent"}  # a generated pack reads dense BF16 rows
-                  or group == "inputs" and index in dense):
+            elif slot["dtype"] == "bf16" and (
+                    live and set(mappings) != {"peak_exponent"}  # a generated pack reads dense BF16 rows
+                    or group == "inputs" and index in dense):
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "row_major")
             elif slot["dtype"] == "bf16" and group == "inputs" and "bias" in mappings and slot["layout"] == "bf16_row":
                 expected = ("bf16", (geometry.tile_n,), 2 * geometry.tile_n, "bf16_row")

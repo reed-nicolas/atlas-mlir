@@ -294,6 +294,9 @@ def test_an_exponent_image_reads_a_tile_as_its_producer_stored_it_and_a_pack_rea
         abi["inputs"][0]["layout"] = other[abi["inputs"][0]["layout"]]
         with pytest.raises(ValueError, match="tensor and image layout disagree"):
             check_signature(abi, signatures[name], geometry, (name,), design=design)
+        abi["inputs"][0].update(layout=other[abi["inputs"][0]["layout"]], dtype="i8")
+        with pytest.raises(ValueError, match="unsupported Atlas buffer type"):
+            check_signature(abi, signatures[name], geometry, (name,), design=design)
 
 
 def test_live_pack_operators_on_every_bf16_word():

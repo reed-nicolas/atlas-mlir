@@ -1068,6 +1068,9 @@ def test_an_input_has_dense_rows_exactly_where_only_marked_packs_read_it(deploye
         with pytest.raises(ValueError, match="Atlas inputs tensor and image layout disagree"):
             validate_image(image, signature, design)
         image.abi["inputs"][index]["layout"] = layouts[index]
+    image.abi["inputs"][dense]["dtype"] = "i32"
+    with pytest.raises(ValueError, match="unsupported Atlas buffer type"):
+        validate_image(image, signature, design)
 
 
 def test_products_that_share_a_launch_as_loops_are_looped(deployed):
