@@ -40,7 +40,7 @@ NAMED = 'BF16 adds truncate, approved for bias and residual adds'
 LANES = {torch.ops.aten.add.Tensor: 'add', torch.ops.aten.sub.Tensor: 'sub',
          torch.ops.aten.mul.Tensor: 'mul', torch.ops.aten.neg.default: 'mul'}
 RULED = f'BF16 adds truncate, here another add or a rounded constant, {RULE}'
-SUBTRACTED = f'BF16 differences truncate as the sums do, {RULE}'
+SUBTRACTED = f'BF16 differences truncate as the sums do, and a constant is rounded to BF16 first, {RULE}'
 WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, '
         f'{RULE}, here and in outputs_against_export')
 CUMULATED = f'BF16 cumulative sums add each row prefix pairwise in FP32 and round once, and a NaN fills its row, {RULE}'
