@@ -239,6 +239,21 @@ def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_pat
         rewrite(torch.export.export(LivePack(), (wide,)), AuthoredQuantizer([rule]))
 
 
+def test_the_linker_can_walk_an_instruction_memory_of_exponents(tmp_path, monkeypatch):
+    from merlin.contracts import load_design
+
+    from atlas_mlir_native import launch_link
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    _lane_image(design, tmp_path, "peak_exponent", 4, chain=4)
+    code = (tmp_path / "peak_exponent_4/program.bin").read_bytes()
+    abi = json.loads((tmp_path / "peak_exponent_4/abi.json").read_text())
+    # An exponent runs its words most often, so a small image may take its share of the limit.
+    share = len(code) / image_capacity(design)["imem_bytes"]
+    monkeypatch.setattr(launch_link, "WALK_WORDS", int(launch_link.WALK_WORDS * share))
+    assert launch_link._walk(code, abi, design)
+
+
 def test_an_exponent_image_reads_a_tile_as_its_producer_stored_it_and_a_pack_reads_dense_rows(tmp_path):
     from types import SimpleNamespace
 
