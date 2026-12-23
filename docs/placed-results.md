@@ -4,7 +4,7 @@
 
 A model passes when three things hold for each of its inputs. The export deploys through Merlin's placed program. Its simulation in penguin-perfmodel returns exactly the bytes of the [golden](../python/atlas_mlir/exactness/README.md). The same ELF with one input byte changed runs to its end and returns other bytes.
 
-Cycles are those that penguin-perfmodel counts for Atlas, and the time of the host is not in them. DMA is the bytes that Atlas loads and stores in one run. Calls are the placed tiles and lanes in the images. The last column counts the operations of the source model that run on Atlas.
+The runs are software simulation. Cycles are modeled by penguin-perfmodel for Atlas, and the time of the host is not in them. DMA is the bytes that Atlas loads and stores in one run. Calls are the placed tiles and lanes in the images. The last column counts the operations of the source model that run on Atlas.
 
 | Model | Launches | Cycles | DMA load | DMA store | Calls | On Atlas |
 |---|---:|---:|---:|---:|---:|---:|
@@ -45,11 +45,15 @@ Cycles are those that penguin-perfmodel counts for Atlas, and the time of the ho
 
 These have no result at this revision:
 
-- `gelu_tanh_after_bias`, passed at atlas-mlir `0c18a8c02` with Merlin `28d5e060d` in 26 launches and 51,931,435 cycles, and has not finished at this revision.
-- `decoder`, passed at an earlier revision and was not repeated at this one.
-- `dit_step`, passed at an earlier revision and was not repeated at this one.
+- `gelu_tanh_after_bias`, passed on earlier code in 26 launches and 51,931,435 modeled cycles, and has not finished at this revision.
+- `decoder`, passed on both inputs at atlas-mlir `4adbd8f25` with Merlin `5ef9ba0b0`, in 8 launches, 45,022,658 modeled cycles, and 60,401,920 DMA bytes, with 40 operations on Atlas and 25 on the host.
+- `dit_step`, passed the check of the deploy on its four inputs at atlas-mlir `4b909902d` with Merlin `c8dab9a53`, in 112 launches and 99,927,760 modeled cycles, and two of the four were also simulated with `atlascc run`.
 - `smolvla_denoise`, no finished run.
-- `tinyllama`, its weights take 986.5 MiB, and the DDR window has 768 MiB.
+- `tinyllama`, cannot run as it is, since its weights take 986.5 MiB and the DDR window has 768 MiB.
+
+## AMD hosts
+
+On an AMD EPYC 9274F, `atlascc deploy` refuses the stored exports of `qlinear`, `add_bias`, `mul_gate`, `mul_inputs`, `silu`, and `silu_input`. The unchanged PyTorch graph gives another output there than the one that was recorded with the export on an Intel host. The cause is not proven. A linear layer that was exported on that AMD host itself deploys there and passes.
 
 ## RTL simulation
 
@@ -59,7 +63,7 @@ Three of the models also passed in RTL simulation with programs of atlas-mlir `4
 - `rope`
 - `qlinear`
 
-Nine more passed in the same way with programs of earlier revisions:
+Ten more passed in the same way with programs of earlier revisions:
 
 - `llama_attention`
 - `relu_after_residual`
@@ -70,3 +74,4 @@ Nine more passed in the same way with programs of earlier revisions:
 - `add_inputs`
 - `mul_inputs`
 - `silu`
+- `quick_gelu`

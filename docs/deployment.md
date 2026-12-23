@@ -35,7 +35,7 @@ Without permission, `deploy-status.json` records `REFUSED`, the attempted provid
 A successful deploy and each run's `provider.json` record the selected provider.
 A retained EXACT compares against that provider's reference and does not qualify a placed image.
 
-Use the refactor Merlin and model2MLIR source environment with xDSL 0.75,
+Use Merlin and model2MLIR at the pins of `pyproject.toml`, with xDSL 0.75,
 Torch 2.10, and `ml-dtypes`. Set `MERLIN_OOT_DESIGN` to Merlin's
 `examples/designs/atlas/spec` and `ATLAS_OOT_BIN_DIR` to the Atlas native
 build's `bin` directory. The authored K32 and K64 path binds the device tile
