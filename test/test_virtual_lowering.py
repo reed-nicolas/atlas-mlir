@@ -229,7 +229,7 @@ class VirtualLoweringTest(unittest.TestCase):
         self.assertNotEqual(changed, structured.stdout)
         rejected = run("atlas-opt", changed, "--finalize-atlas-llvm-calls")
         self.assertNotEqual(rejected.returncode, 0)
-        self.assertIn("timing resource conflict: VLOAD path 0 busy", rejected.stderr)
+        self.assertIn("timing resource conflict: VMEM bank 0 busy", rejected.stderr)
 
     def test_operands_read_in_the_same_cycle_come_from_two_banks(self) -> None:
         # The tiles are live together, so %t0 and %t16 would take m0 and m32, which share a bank.
@@ -298,7 +298,7 @@ class VirtualLoweringTest(unittest.TestCase):
         self.assertNotEqual(mutated, machine)
         result = run("atlas-emit", mutated)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("timing resource conflict: VLOAD path 0 busy", result.stderr)
+        self.assertIn("timing resource conflict: VMEM bank 0 busy", result.stderr)
         dynamic = (EXAMPLES / "virtual_bf16_dynamic_branch_program.mlir").read_text()
         missing_control = dynamic.replace(
             ", atlas.control_dram_base = 2415927296 : i64", "")
