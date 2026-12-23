@@ -452,7 +452,8 @@ def _object_paths(build):
 
 _CALL_RELOCATION = r"R_RISCV_CALL(?:_PLT)?\b"
 # Merlin evaluates an FP32 exponential in FP64, so a host phase calls exp where it called expf.
-PHASE_CALLS = ("expf", "exp")
+# LLVM turns the copy and fill loops of a host phase into memcpy and memset.
+PHASE_CALLS = ("expf", "exp", "memcpy", "memset")
 
 
 def phase_library_calls(code, *, admitted):
@@ -472,9 +473,10 @@ def _section_library_calls(code, admitted):
         target = target.strip()
         if target not in admitted:
             raise Refusal(f"static merlin.c phase has an unverified call to {target}")
+        pair = instructions.get(pc, "") + "\n" + instructions.get(pc + 4, "")
+        # A call links in ra. A phase that ends with the call jumps through t1 instead.
         if (pc + 4 in direct
-                or not re.fullmatch(r"auipc\s+ra,\s*0x0", instructions.get(pc, ""))
-                or not re.fullmatch(r"jalr\s+ra(?:\s+<[^>]+>)?", instructions.get(pc + 4, ""))):
+                or not re.fullmatch(r"auipc\s+(?:ra,\s*0x0\njalr\s+ra|t1,\s*0x0\njr\s+t1)(?:\s+<[^>]+>)?", pair)):
             raise ValueError("static merlin.c phase has an unverified call relocation")
         direct[pc + 4] = target
     if set(direct) != indirect:

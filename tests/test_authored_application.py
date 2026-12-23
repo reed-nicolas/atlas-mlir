@@ -115,6 +115,26 @@ def test_a_host_region_takes_one_pointer_list_and_records_it(tmp_path):
         _host_objects(directory, rv64, "atlas_phase_0", [], {})
 
 
+def test_the_optimizer_makes_a_host_fill_one_admitted_call(tmp_path):
+    import json
+
+    from atlas_mlir.deployment_link import PHASE_CALLS, phase_stack_usage
+    from atlas_mlir_native.authored_host import compile_static_host
+    from merlin.runtime.host_phase import HostProfile
+
+    source, directory = tmp_path / "host.mlir", tmp_path / "rv64"
+    directory.mkdir()
+    source.write_text("""func.func @forward(%a: tensor<64xf32>) -> tensor<64xf32> {
+      %zero = arith.constant 0.0 : f32
+      %e = tensor.empty() : tensor<64xf32>
+      %r = linalg.fill ins(%zero : f32) outs(%e : tensor<64xf32>) -> tensor<64xf32>
+      return %r : tensor<64xf32>
+    }""")
+    rv64, *_ = compile_static_host(source, directory, HostProfile.load(Path(__file__).parents[1]))
+    assert json.loads((directory / "compile.json").read_text())["llvm_opt_pipeline"] == "default<O2>"
+    assert phase_stack_usage(rv64, "forward", admitted=PHASE_CALLS)[1] == {"memset"}
+
+
 def test_bf16_tile_moves_in_one_copy_as_column_halves(tmp_path):
     import ctypes
     import subprocess
