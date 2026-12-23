@@ -99,7 +99,7 @@ def floors(table, design):
     drain = {name: max(rule[2] for rule in entries) for name, entries in rules.items()}
     return SimpleNamespace(uses=uses, banks=banks, paths=paths, pairs=rules, drain=drain,
                            completion=completion, weight_port=weight_port, mreg_banks=cfg["mreg_banks"],
-                           scalar_store=scalar_access + 1)
+                           scalar_store=scalar_access + 1, store_bank_age=store_bank[0] - 1)
 
 
 def _signed12(value):
@@ -288,21 +288,21 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
                                            distance=distance, floor=floor))
         if name in timing.banks:
             floor = timing.banks[name]
-            readers = _SCALAR_ACCESSES | {"VLOAD"} if name == "VSTORE" else _SCALAR_ACCESSES
-            readers = readers | {"DMA_LOAD_ANY", "DMA_STORE_ANY"}
+            readers = _SCALAR_ACCESSES | {"DMA_LOAD_ANY", "DMA_STORE_ANY", "VLOAD" if name == "VSTORE" else "VSTORE"}
             for at in range(start + 1, end):
                 distance = issues[at] - issues[start]
                 if distance >= floor:
                     break
                 reader = words[at][0]
-                if reader not in readers:
+                least = floor - timing.store_bank_age if reader == "VSTORE" else floor
+                if reader not in readers or distance >= least:
                     continue
                 left, right = ranges[start], ranges[at]
                 if (left is None or right is None or
                         (left[0] // bank_bytes <= (right[1] - 1) // bank_bytes and
                          right[0] // bank_bytes <= (left[1] - 1) // bank_bytes)):
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
-                                           distance=distance, floor=floor))
+                                           distance=distance, floor=least))
                     break
         if name in timing.paths:
             floor = timing.paths[name]
