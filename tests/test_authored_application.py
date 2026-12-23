@@ -175,3 +175,91 @@ int move(uint8_t *tile, uint8_t *device, uint8_t *back) {
         assert move(pointer(tile), pointer(device), pointer(back)) == calls
         assert np.array_equal(device.reshape(2, 32, 32), tile.transpose(1, 0, 2))
         assert np.array_equal(back, tile)
+
+
+def _launch(inputs):
+    """A launch over INPUTS and three stored ports, of which the host reads the last and the first."""
+    from atlas_mlir_native.launch_link import Launch
+
+    base = 0x90000000
+    reads = [dict(address=base + 4096 * i, **port) for i, port in enumerate(inputs)]
+    stored = [dict(address=base + 4096 * (len(inputs) + i), bytes=size, layout=layout) for i, (size, layout) in
+              enumerate([(2048, "bf16_column_halves"), (1024, "row_major"), (1024, "row_major")])]
+    return Launch(("image",), bytes(8), (dict(inputs=reads, outputs=stored),), tuple(enumerate(reads)),
+                  ((0, stored[2]), (1, stored[0])))
+
+
+_PORTS = [dict(bytes=1024, layout="row_major"), dict(bytes=2048, layout="bf16_column_halves"),
+          dict(bytes=64, logical_bytes=4, layout="row_major"), dict(bytes=1024, layout="bf16_column_halves")]
+
+
+def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path):
+    import ctypes
+    import subprocess
+
+    import numpy as np
+
+    from atlas_mlir.toolchain import data_root
+    from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
+
+    launch = _launch(_PORTS * 3)
+    source, library = tmp_path / "launch.c", tmp_path / "launch.so"
+    source.write_text("""#include "atlas_host.h"
+#include <string.h>
+""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32) + """
+static uint64_t (*trace)[3];
+static uint8_t *bytes;
+static int calls, refused;
+static int note(uint64_t kind, uintptr_t at, size_t n) {
+  uint64_t row[3] = {kind, at, n};
+  memcpy(trace[calls], row, sizeof row);
+  return calls++ == refused;
+}
+static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy(bytes + calls * 2048, from, n); return note(0, at, n); }
+static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, bytes + calls * 2048, n); return note(2, at, n); }
+uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
+atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) { (void)h; note(1, b[n - 1].address, n); return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_wait(atlas_host *h, size_t n) { (void)h; (void)n; return ATLAS_HOST_OK; }
+int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint8_t *data, int refuse) {
+  static atlas_host host;
+  atlas_authored_context ctx = {&host, {put, get, 0}, 1};
+  trace = rows, bytes = data, calls = 0, refused = refuse;
+  int status = phase(&ctx, in, out);
+  return status ? status : calls;
+}
+""")
+    subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-shared", "-fPIC", "-I",
+                    str(data_root() / "runtime"), str(source), "-o", str(library)], check=True)
+    run = ctypes.CDLL(str(library)).run
+    pointers = lambda arrays: (ctypes.c_void_p * len(arrays))(*(a.ctypes.data for a in arrays))
+    halves = lambda a, size: a[:size].reshape(32, 2, -1).transpose(1, 0, 2).ravel()
+    random = np.random.default_rng(0)
+    given = [random.integers(0, 256, 2048, np.uint8) for _ in launch.inputs]
+    made = [np.zeros(2048, np.uint8) for _ in launch.outputs]
+    count = len(given) + 1 + len(made)
+    trace, data = np.zeros((count, 3), np.uint64), random.integers(0, 256, (count, 2048), np.uint8)
+    call = lambda refuse: run(pointers(given), pointers(made), trace.ctypes.data_as(ctypes.c_void_p),
+                              data.ctypes.data_as(ctypes.c_void_p), refuse)
+    assert call(-1) == count
+    size = lambda port: port.get("logical_bytes", port["bytes"])
+    row = lambda kind, port: [kind, port["address"], size(port)]
+    stored = launch.stored
+    assert trace.tolist() == [*(row(0, port) for _, port in launch.inputs), [1, stored[-1]["address"], len(given) + 3],
+                              *(row(2, port) for _, port in launch.outputs)]
+    for (_, port), tile, sent in zip(launch.inputs, given, data):
+        n = size(port)
+        assert np.array_equal(sent[:n], halves(tile, n) if port["layout"] == "bf16_column_halves" else tile[:n])
+    assert np.array_equal(made[0][:1024], data[-2][:1024]) and not made[0][1024:].any()
+    assert np.array_equal(halves(made[1], 2048), data[-1])
+    for refuse in (0, len(given) - 1, count - 2, count - 1):  # A refused move ends the launch.
+        assert call(refuse) == -2
+
+
+def test_the_code_of_a_launch_does_not_grow_with_its_ports():
+    import re
+
+    from atlas_mlir_native.authored_application import _placed_source
+
+    small, large = (re.sub(r"\{.*\}|\d+", "", _placed_source("phase", _launch(_PORTS * n), 32)) for n in (1, 2000))
+    assert small == large
