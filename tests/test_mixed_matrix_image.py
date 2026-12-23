@@ -696,10 +696,10 @@ def test_standalone_witness(tmp_path, mapping):
 # Capture runs a timestep's product as the scale lane.
 # The row sum and row maximum run below as stages of rms_norm, layer_norm, and softmax.
 UNPLACED = {"phase": "operand"}
-# The two live pack lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py
-# runs their operators on every BF16 word and their images on heads of four tiles.
+# These lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py runs the
+# exponent and the pack on every BF16 word, and the power on every sum of two exponents.
 # The transpose reads E4M3 codes and no BF16 word. test_activation_pack.py runs its image on every code.
-SEPARATE = {"peak_exponent", "pack_scaled", "transpose"}
+SEPARATE = {"peak_exponent", "pack_scaled", "power_of_two", "transpose"}
 EPSILON, SCALE = 1e-5, 1.125
 # One softmax row of 50 lanes, a whole tile and 18 lanes of a second, goes through capture's spelled branch.
 SPELLED, WIDTH = ("softmax over 50 lanes, tile 0", "softmax over 50 lanes, tile 1"), 50

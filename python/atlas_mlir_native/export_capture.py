@@ -3,7 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import reduce, wraps
+from functools import cache, reduce, wraps
 import itertools
 import json
 import math
@@ -40,6 +40,7 @@ from .export_loader import _fixtures, _json, _member, _tensors, load_export
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
+_MINUS_ONE = 0xbf80  # as a BF16 word
 _WINDOWS = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
 _LANES = {torch.ops.aten.mul.Tensor: torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.aten.neg.default: torch.ops.atlas_contract.mul_bf16.default,
@@ -103,7 +104,7 @@ def assemble(parts, shape):
     return _matrix(parts, width)[:math.prod(leading), :width].reshape(shape)
 
 
-def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32, *, headroom):
+def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32, *, offset):
     if mode == "dynamic":
         *leading, m, k = x.shape
         heads = math.prod(leading)
@@ -111,17 +112,14 @@ def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32, *, hea
         whole = x if m % 32 == k % 32 == 0 else torch.nn.functional.pad(x, (0, -k % 32, 0, -m % 32))
         tiles = _split(whole)
         # Each head reduces its tiles in one chain: a tile after the first starts from the exponent before it,
-        # so the last one holds the head's maximum. The host subtracts the design's headroom.
-        # A head with no finite value scales by one.
+        # so the last one holds the head's maximum with the offset of the design.
         peaks, chain = [], len(tiles) // heads
         for n, tile in enumerate(tiles):
-            peaks.append(vector_capture.peak_exponent(tile, peaks[-1]) if n % chain
-                         else vector_capture.peak_exponent(tile))
-        peak = _join(peaks[chain - 1::chain], 0)
-        # -133 is the least BF16 exponent, so the clamp only keeps an absent peak from wrapping.
-        exponent = (peak.clamp(-133) - headroom) * (peak != vector_capture.ABSENT)
-        scales = [exponent[head:head + 1] for head in range(heads)] if heads > 1 else [exponent]
-        codes = [vector_capture.pack_scaled(tile, scales[n * heads // len(tiles)]) for n, tile in enumerate(tiles)]
+            peaks.append(vector_capture.peak_exponent(tile, *peaks[-1:] if n % chain else (), offset=offset))
+        peaks = peaks[chain - 1::chain]
+        # A head with no finite value has the same codes at every scale, and it scales by one.
+        codes = [vector_capture.pack_scaled(tile, peaks[n * heads // len(tiles)]) for n, tile in enumerate(tiles)]
+        exponent = _join([peak * (peak != vector_capture.ABSENT) for peak in peaks], 0)
         codes = _crop(codes, whole.shape)
         for dim, size in ((len(leading), m), (len(leading) + 1, k)):
             if size != whole.shape[dim]:
@@ -147,7 +145,7 @@ def _panel_relu(x):
     return _crop([vector_capture.relu_bf16(panel) for panel in _split(x)], x.shape)
 
 
-def pack_rule(scale, headroom, slots):
+def pack_rule(scale, offset, slots):
     """Keep live per-head reductions intact, and panelize only fixed scales.
 
     A head reduces its tiles in one chain, and a chain stays in one image, which reads at most `slots` tiles.
@@ -175,7 +173,7 @@ def pack_rule(scale, headroom, slots):
 
     @wraps(_pack)
     def pack(*args, **kwargs):
-        return _pack(*args, headroom=headroom, **kwargs)
+        return _pack(*args, offset=offset, **kwargs)
 
     return AuthoredRule(torch.ops.atlas.quantize_act.default, pack, check, "atlas.pack_fp8", (FP8, torch.int32))
 
@@ -312,6 +310,15 @@ class _HostPanels(torch.nn.Module):
         return _cast(_crop(y, self.shape), self.dtype) if self.join else y
 
 
+def _beside(scale, rows, columns):
+    """Zero a scale beside the rows and columns of a product, where an infinite one would leave a NaN."""
+    # The minimum with infinity inside and zero beside it, as the negative of the maximum of the negatives.
+    limit = torch.nn.functional.pad(torch.ops.aten.full.default([rows, columns], math.inf, dtype=BF16),
+                                    (0, 32 - columns, 0, 32 - rows))
+    negatives = (vector_capture.mul_bf16(value, None, _MINUS_ONE) for value in (scale, limit))
+    return vector_capture.mul_bf16(vector_capture.max_bf16(*negatives), None, _MINUS_ONE)
+
+
 class HeadProduct(torch.nn.Module):
     """Batched NT products with one live scale restore after the last K tile."""
 
@@ -330,6 +337,15 @@ class HeadProduct(torch.nn.Module):
         a, b = _split(left), _split(right)
         out = []
         depth = k // 32
+        # Each head restores its tiles with one tile of 2**(sl + sr), as the reference rounds it to BF16.
+        cells = [s.reshape(-1, 1) for s in (sl, sr)]
+
+        @cache
+        def scale(head, height, width):
+            if height < 32 or width < 32:
+                return _beside(scale(head, 32, 32), height, width)
+            return vector_capture.power_of_two(*(cell[head % len(cell):head % len(cell) + 1] for cell in cells))
+
         for head in range(math.prod(batch)):
             for i in range(m // 32):
                 for j in range(n // 32):
@@ -338,19 +354,10 @@ class HeadProduct(torch.nn.Module):
                         x = a[(head * (m // 32) + i) * depth + p]
                         y = b[(head * (n // 32) + j) * depth + p]
                         partial = tile(x, y, *self.identity, partial)
-                    out.append(partial)
-        # 2**(sl + sr) as the reference rounds it to BF16. Each half is a normal FP32 power of two, and their FP32
-        # product is exact, subnormal, zero, or infinite. No pair of exponents leaves -252 to 254 unrounded.
-        exponent = (sl + sr).clamp(-252, 254)
-        half = exponent >> 1
-        low, high = (torch.ops.aten.view.dtype((e + 127) * (1 << 23), torch.float32) for e in (half, exponent - half))
-        scales = torch.ops.aten._to_copy.default(low * high, dtype=BF16).expand(*batch, rows, columns)
-        # Zero beside the product, so that an infinite scale leaves no NaN there.
-        scales = _split(scales if (rows, columns) == (m, n) else torch.nn.functional.pad(
-            scales, (0, n - columns, 0, m - rows)))
-        # The lane product writes every NaN as 0x7fc0, as the reference does for a zero readout and an infinite scale.
-        restored = _crop([vector_capture.mul_bf16(panel, scale) for panel, scale in zip(out, scales, strict=True)],
-                         (*batch, m, n))
+                    # The lane writes every NaN as 0x7fc0, as the reference does for zero times an infinite scale.
+                    out.append(vector_capture.mul_bf16(
+                        partial, scale(head, min(32, rows - 32 * i), min(32, columns - 32 * j))))
+        restored = _crop(out, (*batch, m, n))
         for dim, size, whole in ((len(batch), rows, m), (len(batch) + 1, columns, n)):
             if size != whole:
                 restored = torch.ops.aten.slice.Tensor(restored, dim, 0, size)
@@ -956,7 +963,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
 
     return row_capture.quantizer(design, row_capture.design_rows(), quantizer_type=_ExportQuantizer, extra_rules=[
         # The tiles that one image reads are the row window of the native compiler.
-        pack_rule(scale, design.software["programming"]["scaled_pack_headroom"],
+        pack_rule(scale, design.numerics["elementwise"]["peak_exponent"]["offset"],
                   image_capacity(design)["row_input_slots"]),
         AuthoredRule(torch.ops.atlas.qk_matmul.default, None, _head_check, "atlas.qk_matmul", bind=bind_product),
         AuthoredRule(torch.ops.atlas.pv_matmul.default, None, _head_check, "atlas.pv_matmul", bind=bind_product),
@@ -1154,25 +1161,34 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                 _require(window == [dim, 0, size], "changed product crop")
         outputs, scales = zip(*(claim(part, torch.ops.atlas_contract.mul_bf16.default)
                                 for part in uncrop(value, shape)), strict=True)
-        scale = unsplit(scales, shape)
-        if (rows, columns) != (m, n):
-            scale, padding = claim(scale, aten.pad.default)
-            _require(padding == [0, n - columns, 0, m - rows], "changed live scale padding")
-        factor, expanded = claim(scale, aten.expand.default)
-        _require(expanded == [*batch, rows, columns], "changed live scale broadcast")
-        factor, = claim(factor, aten._to_copy.default, {"dtype": BF16})
-        halves = []
-        for power in claim(factor, aten.mul.Tensor):
-            bits, dtype = claim(power, aten.view.dtype)
-            biased, stride = claim(bits, aten.mul.Tensor)
-            half, bias = claim(biased, aten.add.Tensor)
-            _require((dtype, stride, bias) == (torch.float32, 1 << 23, 127), "changed live scale construction")
-            halves.append(half)
-        exponent, shift = claim(halves[0], aten.__rshift__.Scalar)
-        _require(shift == 1 and claim(halves[1], aten.sub.Tensor) == (exponent, halves[0]), "changed live scale halves")
-        exponent, *limits = claim(exponent, aten.clamp.default)
-        _require(limits == [-252, 254], "changed live scale limits")
-        lhs_exp, rhs_exp = claim(exponent, aten.add.Tensor)
+        heads, sums = math.prod(batch), {}
+        for index, scale in enumerate(scales):
+            head, place = divmod(index, len(scales) // heads)
+            size = min(32, rows - place // -(-columns // 32) * 32), min(32, columns - place % -(-columns // 32) * 32)
+            if size != (32, 32):
+                def negated(value):
+                    value, *minus = claim(value, torch.ops.atlas_contract.mul_bf16.default)
+                    _require(minus == [None, _MINUS_ONE], "changed live scale beside the product")
+                    return value
+
+                scale, limit = map(negated, claim(negated(scale), torch.ops.atlas_contract.max_bf16.default))
+                limit, *padding = claim(limit, aten.pad.default)
+                _require(padding == [[0, 32 - size[1], 0, 32 - size[0]]]
+                         and claim(limit, aten.full.default, {"dtype": BF16}) == ([*size], math.inf),
+                         "changed live scale beside the product")
+            _require(sums.setdefault(head, scale) is scale, "changed live scale of a head")
+        exponents = set()
+        for head, scale in sums.items():
+            cells = []
+            for cell, given in zip(claim(scale, torch.ops.atlas_contract.power_of_two.default), (sl, sr), strict=True):
+                place = head % given.meta["val"].numel()  # a fixed exponent is one for all heads
+                cell, *window = claim(cell, aten.slice.Tensor)
+                cell, layout = claim(cell, aten.reshape.default)
+                _require((window, layout) == ([0, place, place + 1], [-1, 1]), "changed live scale of a head")
+                cells.append(cell)
+            exponents.add(tuple(cells))
+        _require(len(exponents) == 1, "changed live scale of a head")
+        (lhs_exp, rhs_exp), = exponents
         a, b = {}, {}
         for index, output in enumerate(outputs):
             h, pos = divmod(index, (m // 32) * (n // 32))
@@ -1355,33 +1371,27 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
                         _require(window == [dim, 0, shape[dim]], "changed live pack crop")
                 tiles, scales = zip(*(claim(part, contract.pack_scaled.default) for part in uncrop(node, whole)),
                                     strict=True)
-                exponents = set()
-                for n, scale in enumerate(scales):
-                    exponent, *window = claim(scale, aten.slice.Tensor) if heads > 1 else (scale, 0, 0, 1)
-                    head = n * heads // len(tiles)
-                    _require(window == [0, head, head + 1], "changed live pack scale")
-                    exponents.add(exponent)
-                _require(len(exponents) == 1, "changed live pack scale")
-                exponent, = exponents
+                each = len(tiles) // heads
+                exponents = scales[::each]
+                _require(all(scale is exponents[n // each] for n, scale in enumerate(scales)),
+                         "changed live pack scale")
             else:
                 exponent, layout = claim(node, aten.reshape.default)
                 _require(layout == [*shape[:-2], 1, 1], "changed live exponent layout")
-            # Both results share the chained tile exponents and the bias.
-            _require(seen.setdefault(producer, exponent) is exponent, "changed shared operand")
-            biased, present = claim(exponent, aten.mul.Tensor)
-            peak, missing = claim(present, aten.ne.Scalar)
-            floored, bias = claim(biased, aten.sub.Tensor)
-            same, least = claim(floored, aten.clamp.default)
-            headroom = design.software["programming"]["scaled_pack_headroom"]
-            _require(same is peak and (least, bias, missing) == (-133, headroom, vector_capture.ABSENT),
-                     "changed live exponent")
+                pairs = [claim(part, aten.mul.Tensor) for part in parts(exponent, heads, 0)]
+                exponents = tuple(peak for peak, _ in pairs)
+                _require(all(claim(present, aten.ne.Scalar) == (peak, vector_capture.ABSENT)
+                             for peak, present in pairs), "changed live exponent")
+            # Both results share the last exponent of each head.
+            _require(seen.setdefault(producer, exponents) == exponents, "changed shared operand")
+            offset = {"offset": design.numerics["elementwise"]["peak_exponent"]["offset"]}
             # Each head's exponent ends a chain over its own tiles: the first tile has no seed, and each
             # later one is seeded with the tile before it.
             peaks, chain = [], math.prod(whole[-2:]) // 1024
-            for last in parts(peak, heads, 0):
+            for last in exponents:
                 tiles_of_head = []
                 while last is not None:
-                    tile, *seed = claim(last, contract.peak_exponent.default)
+                    tile, *seed = claim(last, contract.peak_exponent.default, offset)
                     tiles_of_head.append(tile)
                     last, = seed or [None]
                 _require(len(tiles_of_head) == chain, "changed live exponent chain")
@@ -1506,7 +1516,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             continue
         label = (node.meta.get("custom") or {}).get("m2m_lineage", [])
         owner = owners.get(node)
-        if node.target is torch.ops.aten.full.default and len(label) == 1:
+        if owner is None and node.target is torch.ops.aten.full.default and len(label) == 1:
             owner = constants.pop(label[0], None)
             _require(owner and all(owners.get(u) in seen and owners[u].target in (
                                  torch.ops.atlas.qk_matmul.default, torch.ops.atlas.pv_matmul.default)

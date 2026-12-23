@@ -137,12 +137,16 @@ def _fits(program, rows, capacity):
 
 
 def _exponent_words(rows):
-    """The words of an image that reduces tiles to exponents, or 0 for any other image."""
-    if rows[0].mapping != "peak_exponent":
-        return 0
-    # These numbers give the exact count of 33 images that the compiler emitted, of 1 to 293 tiles.
-    tiles, chains = len(rows), sum(len(row.call.operands) == 1 for row in rows)
-    return 13 + 100 * tiles + 79 * chains + (tiles + chains) // 2
+    """The words of an image that makes or reads exponents, or 0 for any other image."""
+    kind, calls = rows[0].mapping, len(rows)
+    if kind == "peak_exponent":
+        # These numbers give the exact count of 33 images that the compiler emitted, of 1 to 293 tiles.
+        chains = sum(len(row.call.operands) == 1 for row in rows)
+        return 13 + 100 * calls + 79 * chains + (calls + chains) // 2
+    # These are within 8 percent of 31 compiled images, of 1 to 120 calls.
+    ports, scales = len({v for row in rows for v in row.call.operands}), len({row.call.operands[-1] for row in rows})
+    return {"power_of_two": 27 * ports + 79 * calls,
+            "pack_scaled": 160 + 9 * ports + 26 * scales + 51 * calls}.get(kind, 0)
 
 
 def _largest(fits, size, most):

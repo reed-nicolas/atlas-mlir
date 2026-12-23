@@ -572,7 +572,7 @@ class _Split(torch.nn.Module):
         return self.last(self.attn.eager_attention_forward(None, 1, 64, states[0], states[1], states[2]))
 
 
-def test_attention_leaves_the_device_only_for_its_exponents(tmp_path):
+def test_an_attention_over_padding_stays_on_the_device(tmp_path):
     """No tile of 24 rows or columns is padded on the host between two device calls."""
     source = _export(tmp_path / "source", module=_Split, shapes=[(1, 24, 40)])
     out = tmp_path / "capture"
@@ -583,8 +583,8 @@ def test_attention_leaves_the_device_only_for_its_exponents(tmp_path):
         device = "_contract." in str(node.target) or node.target == torch.ops.aten.mul.Tensor and (
             "_contract.tile" in str(node.args[0].target))
         steps[node] = step + (step % 2 != device) if step or device else 0
-    # The exponents become scales in the one host step between two device steps. Another crops the result.
-    assert max(steps.values()) == 4
+    # The one host step after the device step crops the result.
+    assert max(steps.values()) == 2
 
 
 class _InPlace(torch.nn.Module):
@@ -1636,9 +1636,17 @@ def test_rows_of_tiles_are_taken_once_only_with_the_same_padding():
     assert not clean[24:].isnan().any() and kept[24:].isnan().all()
 
 
+def _power(x):
+    exponent = _call.peak_exponent(x)
+    return _call.power_of_two(exponent, exponent)
+
+
 @pytest.mark.parametrize("factor, keys, taken", [
     (lambda s: [_first(s, 24, 24)], 24, True), (lambda s: [s], 24, False), (lambda s: [None, 0x7f80], 24, False),
-    (lambda s: [_first(s, 24, 24)], 32, False)], ids=["zeros", "factor", "literal", "values"])
+    (lambda s: [_first(s, 24, 24)], 32, False),
+    (lambda s: [export_capture._beside(_power(s), 24, 24)], 24, True),
+    (lambda s: [export_capture._beside(s, 24, 24)], 24, False), (lambda s: [_power(s)], 24, False)],
+    ids=["zeros", "factor", "literal", "values", "power", "any scale", "whole power"])
 def test_a_softmax_reads_padding_that_its_product_made(factor, keys, taken):
     """An infinite factor makes NaN of the zeros beside the product, unless it is zero there itself."""
     def use(m, x, y, s):

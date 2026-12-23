@@ -69,8 +69,8 @@ ABSENT = -1 << 31
 
 
 @torch.library.custom_op("atlas_contract::peak_exponent", mutates_args=())
-def peak_exponent(value: torch.Tensor, seed: torch.Tensor | None = None) -> torch.Tensor:
-    """Floor of log2 of the largest finite nonzero magnitude of one tile, or ABSENT when it has none.
+def peak_exponent(value: torch.Tensor, seed: torch.Tensor | None = None, *, offset: int = 0) -> torch.Tensor:
+    """Floor of log2 of the largest finite nonzero magnitude of one tile plus an offset, or ABSENT when it has none.
 
     A seed is the exponent of the tiles before this one, and the result is the larger of the two.
     """
@@ -80,13 +80,28 @@ def peak_exponent(value: torch.Tensor, seed: torch.Tensor | None = None) -> torc
         raise ValueError("expected one signed tile exponent as the seed")
     magnitude = value.float().abs()
     peak = torch.where(magnitude.isfinite(), magnitude, 0).max()
-    exponent = int(torch.frexp(peak).exponent) - 1 if peak else ABSENT
+    exponent = int(torch.frexp(peak).exponent) - 1 + offset if peak else ABSENT
     return torch.full((1, 1), exponent if seed is None else max(exponent, int(seed)), dtype=torch.int32)
 
 
 @peak_exponent.register_fake
-def _peak_fake(value, seed=None):
+def _peak_fake(value, seed=None, *, offset=0):
     return torch.empty((1, 1), dtype=torch.int32)
+
+
+@torch.library.custom_op("atlas_contract::power_of_two", mutates_args=())
+def power_of_two(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    """Fill one tile with 2 to the sum of two tile exponents, rounded once to BF16. ABSENT counts as 0."""
+    if any(cell.dtype != torch.int32 or cell.shape != (1, 1) for cell in (left, right)):
+        raise ValueError("expected two signed tile exponents")
+    total = int(left * (left != ABSENT) + right * (right != ABSENT))  # an i32 sum, which wraps
+    # A sum beyond these limits gives zero or infinity, and a double holds every power between them.
+    return torch.full((32, 32), 2.0 ** min(max(total, -252), 254), dtype=torch.float64).to(torch.bfloat16)
+
+
+@power_of_two.register_fake
+def _power_fake(left, right):
+    return torch.empty((32, 32), dtype=torch.bfloat16)
 
 
 @torch.library.custom_op("atlas_contract::pack_scaled", mutates_args=())
@@ -160,6 +175,7 @@ def _max_fake(x, y):
 
 def decompositions(design):
     from m2m.ir.decompositions import DecompResult
+    from xdsl.dialects.builtin import TensorType, bf16
 
     from merlin.compiler.interface.elementwise import emit_binary
     from merlin.compiler.interface.unary import emit
@@ -175,13 +191,18 @@ def decompositions(design):
 
     def peak(operands, metadata, _):
         # A seeded reduction starts from its second operand and needs no initial value of its own.
-        init, body = emit(operands[0], "finite_peak_exponent", exponent=operands[1] if len(operands) > 1 else None)
+        init, body = emit(operands[0], "finite_peak_exponent", exponent=operands[1] if len(operands) > 1 else None,
+                          offset=metadata["_fx_kwargs"].get("offset", 0))
         return DecompResult(ops=[op for op in (init, body) if op is not None], result=body.results[0],
                             pattern_hint="unary_lane")
 
     def scaled(operands, metadata, _):
         init, body = emit(operands[0], "exponent_scaled_e4m3_rne", exponent=operands[1],
                           limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
+        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
+
+    def power(operands, metadata, _):
+        init, body = emit(operands[0], "power_of_two_bf16", exponent=operands[1], result=TensorType(bf16, (32, 32)))
         return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
 
     def binary(semantics, hint, operands, metadata, _):
@@ -197,5 +218,6 @@ def decompositions(design):
         "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
         "atlas_contract.peak_exponent.default": peak,
         "atlas_contract.pack_scaled.default": scaled,
+        "atlas_contract.power_of_two.default": power,
         "atlas_contract.transpose_fp8.default": partial(lower, "transpose_e4m3"),
     }
