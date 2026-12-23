@@ -904,6 +904,25 @@ def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeyp
     assert list(plan_images(PlacedProgram(text, design), capacity)) == [(0, 1), (2, 3), (4, 5), (6, 7)]
 
 
+@pytest.mark.parametrize("operands", ["%0, %1", "%1, %0"])  # the sum may read the earlier chain first
+def test_a_sum_ends_the_chain_that_stands_right_before_it(operands):
+    from atlas_mlir.image_graph import _chains
+
+    tile, both = "tensor<32x32xbf16>", "(tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>"
+    module = ir.parse(f"""
+func.func private @tile{both}
+func.func @main(%a: {tile}, %b: {tile}) -> {tile} {{
+  %0 = func.call @tile(%a, %b) : {both}
+  %1 = func.call @tile(%b, %a) : {both}
+  %2 = func.call @tile({operands}) : {both}
+  func.return %2 : {tile}
+}}""")
+    calls = list(ir.entry_function(module).body.block.ops)[:-1]
+    rows = [SimpleNamespace(mapping=mapping, call=call)
+            for mapping, call in zip(("mxu1_matmul", "mxu1_matmul", "bias"), calls, strict=True)]
+    assert [(chain["end"], chain["tail"]) for chain in _chains(rows)] == [(1, ()), (3, ("bias",))]
+
+
 def test_the_calls_between_two_loops_are_planned_together():
     from atlas_mlir.image_graph import image_capacity, plan_images
 
