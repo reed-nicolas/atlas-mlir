@@ -1775,11 +1775,10 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
                       split=split, kept=kept, spelled=spelled)
-    from .window_panels import check_sites, panelize
+    from .window_panels import check_constants, check_sites, derive, panelize
     joined = {}
     if panels:
         joined = panelize(deployed, origins, case.outputs[0].shape if panelled else None)
-        torch.export.save(deployed, saved)
     hw, graph = hardware(), original.module()
     export = replay(hw, graph, select_units(hw, graph, bundle.metadata["fx_policy"], units))
     placed = _Reference(deployed.module(), garbage_collect_values=False)
@@ -1793,6 +1792,12 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     wrong = check_sites(export, placed, origins, joined)
     _require(not wrong and [_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference (source sites {wrong})")
+    derived = {}
+    if panels:
+        derived = derive(deployed, origins)
+        wrong = check_constants(deployed, derived, placed)
+        _require(not wrong, f"fixture {fixture}: derived constants differ from the captured run ({wrong})")
+        torch.export.save(deployed, saved)
     # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
     # That replay rounds the vector rows as the export does, and so does the seal's second digest of each output.
     conv = any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes)
@@ -1832,6 +1837,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "golden_seal_sha256": sha256_file(output / "goldens/seal.json"), "mxu1_replay": compared,
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
+        "derived_constants": derived,
         "host_operations": _host_operations(original, reports), "row_programs": row_programs,
         # Live ports carry row-major 32 by 32 panels of these logical tensors (see panels and assemble).
         "panels": {"input": layout and list(layout), "output": list(shapes[0]) if panelled else None},

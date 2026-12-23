@@ -20,6 +20,7 @@ Authored exports use placed capture by default.
 A connected device entry runs as one image. Merlin links separate images and compiled host regions when the graph crosses a host operation.
 On DDR, images with no host region between them run back to back in one launch, as many as fit instruction memory. Each image is compiled and checked alone, and the joined program is checked again.
 For example, two MLPs around a cumulative sum over columns run as two images and one host region.
+A host call on constants alone runs once, in capture, if it is a layout call, a cast, a sum, a product, `arange`, `full`, or an FP32 `exp`, `sin`, or `cos`, and its result is one more constant of the program. Capture evaluates the three curves in FP64 and rounds them once, so every machine captures the same words. A sum with a factor, a result with a NaN, and a float outside the range of its integer type stay on the host. Capture compares each such constant with its own run of the program and refuses another word. `derived_constants` in `capture/source.json` names the calls that each one stands for, and the weights and calls behind it.
 The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
 The required two-MLP test compares both packaged images with independent OOT builds. It uses the workflow's `ATLAS_BAREMETAL_IDE` checkout and RISC-V GCC on `PATH`.
 Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
