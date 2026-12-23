@@ -1549,14 +1549,14 @@ def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deplo
     # Nine packed rows meet eight columns. The plan is one loop that holds the columns, and a pack of column halves
     # keeps registers for its copy loop, so the compiler has too few for eight held lines.
     source = tmp_path / "packed.mlir"
-    source.write_text(_grid(design, 9, 8, 12, pack=pack))
+    source.write_text(_grid(design, 9, 8, 30, pack=pack))
     assert len(plan_images(PlacedProgram(source.read_text(), design), image_capacity(design))) == 1
     with monkeypatch.context() as patch:
         patch.setattr(image_graph, "pack_dense_rows", lambda module: False)
         record = link(source, tmp_path / "packed", **options)
     assert "atlas_image_0 is cut again, the compiler refused it" in capsys.readouterr().err
     assert len(record["groups"]) > 1
-    assert [i for group in record["groups"] for i in group["indices"]] == list(range(9 * 12 + 9 * 8 * 12))
+    assert [i for group in record["groups"] for i in group["indices"]] == list(range(9 * 30 + 9 * 8 * 30))
     # Packs of dense rows have no copy loop, and the compiler takes the plan.
     assert len(link(source, tmp_path / "dense", **options)["groups"]) == 1
     assert "cut again" not in capsys.readouterr().err

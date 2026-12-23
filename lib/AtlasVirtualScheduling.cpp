@@ -1010,7 +1010,8 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
                             const Liveness &liveness,
                             const KindCounts &capacity,
                             std::optional<unsigned> randomSeed,
-                            bool enhancedVirtualScheduling) {
+                            bool enhancedVirtualScheduling,
+                            bool mustFit = false) {
   AtlasWorkBudget work(block.getParentOp(), "virtual-scheduling");
   FailureOr<BlockGraph> graph = buildGraph(block, enhancedVirtualScheduling, work);
   if (failed(graph))
@@ -1046,6 +1047,9 @@ LogicalResult scheduleBlock(Block &block, unsigned index,
       best = estimate;
     }
   }
+  // A restored tile cannot be spilled, so the other mode takes such a block.
+  if (mustFit && scheduler.spillCost(opsOf(order), capacity))
+    return scheduleBlock(block, index, liveness, capacity, randomSeed, false);
   std::vector<unsigned> source(g.nodes.size());
   std::iota(source.begin(), source.end(), 0u);
   int sourceCycles = cycles(source);
@@ -1094,9 +1098,18 @@ struct ScheduleAtlasVirtualPass
         capacity[indexOf(kind)] = capacities[indexOf(kind)];
       Liveness liveness(function);
       unsigned index = 0;
+      // A loop restores its held tiles at every step, and only the enhanced
+      // mode lets the next load run beside a restore. That takes more
+      // instructions, and the timing check compares those of each block pair
+      // by pair within one work limit, so a loop of large blocks goes without.
+      bool loop = !enhancedVirtualScheduling && !seed &&
+                  function->hasAttr(kAtlasProductLoop) &&
+                  llvm::all_of(function.getBody(), [](Block &block) {
+                    return block.getOperations().size() <= 4096;
+                  });
       for (Block &block : function.getBody())
         if (failed(scheduleBlock(block, index++, liveness, capacity, seed,
-                                 enhancedVirtualScheduling)))
+                                 enhancedVirtualScheduling || loop, loop)))
           return signalPassFailure();
     }
     // Every order the dependence graph allows must verify, so a failure here

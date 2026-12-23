@@ -138,6 +138,22 @@ def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options,
     assert Counter((event["op"], event["addr"], event["bytes"]) for event in timing["dma"]) == expected
 
 
+def test_a_loop_loads_its_next_tile_beside_the_restore_of_a_held_one(tmp_path):
+    tile_ir = rectangle(2, 3, 30)
+    virtual, abi = lower(tmp_path, tile_ir)
+    # Loads that wait for each restore keep the DMA engine busy for less than 0.9 of the cycles.
+    assert native.check_loop(tile_ir, image(tmp_path, virtual), abi)["utilization"]["DMA0"] > 0.95
+
+
+@pytest.mark.parametrize("shape, options", [
+    ((3, 2, 70), {"relu": True}),  # loads beside the restores take more FP8 registers than there are
+    ((25, 8, 4), {}),              # and here more of the other registers
+])
+def test_a_loop_that_needs_a_spill_beside_its_restores_keeps_the_other_order(tmp_path, shape, options):
+    virtual, abi = lower(tmp_path, rectangle(*shape, pack=121, bias=True, **options))
+    assert "loop" in abi and image(tmp_path, virtual)
+
+
 @pytest.mark.parametrize("shape, options, loops", [
     ((1, 40, 5), {}, False),               # 245 ports, more than the indexed slots, and all of them in one frame
     ((1, 40, 5), {"pack": 121}, False),
