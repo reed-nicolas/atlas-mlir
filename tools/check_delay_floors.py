@@ -77,6 +77,7 @@ def floors(table, design):
         pair(products, products | pops, "accumulator", row0)
         # A product writes from row0 - 1 through row0 + tile - 2, inclusive.
         pair(products, {bf, fp}, "accumulator", row0 + cfg["tile"] - 1 - push_age)
+        pair(products, {weight}, "weight_slot", overwrite)
         pair(products, products, None, source[1] + 1)
         pair(pushes, {bf}, None, source[1] + 1)
         pair({bf}, {fp, weight}, None, source[1] + 1)
@@ -87,7 +88,6 @@ def floors(table, design):
             completion = row0 + cfg["tile"] - 1
             weight_port = source[1] + 1
             uses[weight] = max(1, push_age + 1 - weight_age)
-            pair(products, {weight}, "weight_slot", overwrite)
             pair(products, {bf}, None, weight_port)
             pair({bf}, products, None, weight_port)
             pair(pops, {acc}, "accumulator", read[1] + 1)
@@ -222,11 +222,7 @@ def _mxu_pair_floor(rules, rows, name, operands, reader, reader_operands):
     for users, resource, minimum in rules:
         if users is not None and reader not in users:
             continue
-        if resource == "mreg":
-            overlap = _registers(rows[name], operands, "write") & _registers(rows[reader], reader_operands, "read")
-            if not any(file == "mreg" for file, _ in overlap):
-                continue
-        elif resource == "source_mreg":
+        if resource == "source_mreg":
             if reader == "VLOAD":
                 continue
             overlap = _registers(rows[name], operands, "read") & _registers(rows[reader], reader_operands, "write")
