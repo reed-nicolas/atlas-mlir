@@ -331,7 +331,8 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
     }
     if (isa<VirtualVPUUnaryOp, VirtualVPUBinaryOp, VirtualVPUReduceOp,
             VirtualVPUSplatOp, VirtualXLUTransposeOp, VirtualPackFP8Op,
-            VirtualPackRoundTripBF16Op, VirtualRawPackFP8Op, VirtualScaleConstantOp>(operation))
+            VirtualPackRoundTripBF16Op, VirtualRawPackFP8Op, VirtualStaticRawPackFP8Op,
+            VirtualScaleConstantOp>(operation))
       continue;
     if (auto scalar = verifyScalarArithmetic(operation)) {
       if (failed(*scalar)) return failure();

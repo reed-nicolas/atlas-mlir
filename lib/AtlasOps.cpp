@@ -344,6 +344,11 @@ LogicalResult VirtualPackFP8Op::verify() {
                  getScaleCodeAttr().getValue().getSExtValue(), 0, 255);
 }
 
+LogicalResult VirtualStaticRawPackFP8Op::verify() {
+  return inRange(getOperation(), "scale_code",
+                 getScaleCodeAttr().getValue().getSExtValue(), 0, 255);
+}
+
 LogicalResult VirtualPackRoundTripBF16Op::verify() {
   return inRange(getOperation(), "scale_code",
                  getScaleCodeAttr().getValue().getSExtValue(), 0, 255);

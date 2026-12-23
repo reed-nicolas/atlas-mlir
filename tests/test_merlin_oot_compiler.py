@@ -174,12 +174,12 @@ class AtlasTileTests(unittest.TestCase):
         self.assertEqual({key: row["scale_code"] for key, row in check(image, a=121, b=128).items()}, dict(a=121, b=128))
         with self.assertRaisesRegex(ValueError, "scale differs from verified source"):
             check(image, a=121, b=127)
-        # Without its store a pack would load the scale of the pack before it.
+        # Without its load a pack would take the scale of the pack before it.
         words = [word for (word,) in struct.iter_unpack("<I", image)]
         modes = design.isa["instructions"]
-        stores = [pc for pc, word in enumerate(words) if isa.decode(modes, word)[0] == "SW"]
-        self.assertEqual(len(stores), 2)
-        words[stores[1]] = isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})
+        names = [isa.decode(modes, word)[0] for word in words]
+        self.assertEqual((names.count("SELI"), names.count("SW")), (2, 0))
+        words[names.index("SELI", names.index("SELI") + 1)] = isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})
         with self.assertRaisesRegex(ValueError, "scale differs from verified source"):
             check(struct.pack(f"<{len(words)}I", *words), a=121, b=128)
 

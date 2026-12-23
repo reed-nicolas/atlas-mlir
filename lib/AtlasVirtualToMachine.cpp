@@ -866,8 +866,7 @@ private:
   LogicalResult lowerOperation(Operation &op) {
     Location loc = op.getLoc();
     if (auto pack = dyn_cast<VirtualRawPackFP8Op>(op)) {
-      // The contract reads the scratch address in the words of each raw pack.
-      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc, /*forceIssue=*/true);
+      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc);
       emit<ScalarStoreOp>(loc, "sw", scalar(pack.getScale()), fixed().outputBaseReg, 0);
       tagTileCommand();
       emit<ScalarLoadOp>(loc, "seld", fixed().scaleReg, fixed().outputBaseReg, 0);
@@ -1091,6 +1090,11 @@ private:
     }
     if (auto pack = dyn_cast<VirtualPackFP8Op>(op))
       return lowerPack(pack);
+    if (auto pack = dyn_cast<VirtualStaticRawPackFP8Op>(op)) {
+      emit<ScalarLoadOp>(loc, "seli", fixed().scaleReg, 0, pack.getScaleCode());
+      emit<VPUPackOp>(loc, "bf16_to_fp8", fp8(pack.getResult()), tile(pack.getSrc()), fixed().scaleReg);
+      return success();
+    }
     if (auto roundtrip = dyn_cast<VirtualPackRoundTripBF16Op>(op)) {
       // PACK establishes the exact quantized alphabet before UNPACK restores
       // the original physical BF16 half rows at unit scale.

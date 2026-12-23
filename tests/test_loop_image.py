@@ -157,7 +157,7 @@ def test_a_marked_port_that_only_packs_read_holds_dense_rows(tmp_path, shape, bi
     virtual, abi = lower(tmp_path, tile_ir)
     layouts = [port["layout"] for port in abi["inputs"] if port["bytes"] == 2048]
     assert ("loop" in abi) == loops and layouts == ["row_major"] * shape[2]
-    assert "virtual_pack_fp8" not in virtual and "virtual_raw_pack_fp8" in virtual
+    assert "virtual_pack_fp8" not in virtual and "virtual_static_raw_pack_fp8" in virtual
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
@@ -170,7 +170,7 @@ def test_a_packed_port_with_another_reader_keeps_its_column_halves(tmp_path):
                               f'{{kind = "add"}} : ({BF16}, {BF16}) -> {BF16}\n    "func.return"({total})')
     virtual, abi = lower(tmp_path, tile_ir)
     assert [port["layout"] for port in abi["inputs"][:2]] == ["bf16_column_halves", "row_major"]
-    assert virtual.count("virtual_pack_fp8") == virtual.count("virtual_raw_pack_fp8") == 1
+    assert virtual.count("virtual_pack_fp8") == virtual.count("virtual_static_raw_pack_fp8") == 1
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 

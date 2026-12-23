@@ -42,6 +42,13 @@ bool holdsDenseRows(Value port) {
   });
 }
 
+Value packed(OpBuilder &b, PackFP8Op pack, Value tile) {
+  Type fp8 = VirtualFP8Type::get(b.getContext());
+  if (holdsDenseRows(pack.getInput()))
+    return VirtualStaticRawPackFP8Op::create(b, pack.getLoc(), fp8, tile, pack.getScaleCodeAttr()).getResult();
+  return VirtualPackFP8Op::create(b, pack.getLoc(), fp8, tile, pack.getScaleCodeAttr()).getResult();
+}
+
 llvm::json::Object abiSlot(unsigned index, uint64_t address, Type type, bool dense = false) {
   if (isRow(type))
     return llvm::json::Object{{"index", index}, {"address", address},
@@ -320,7 +327,6 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     Value state = VirtualStartOp::create(b, loc, token).getNext();
     llvm::DenseMap<Value, Value> results;
     llvm::DenseMap<IntegerAttr, Value> factors;
-    llvm::DenseMap<uint32_t, Value> packScales;
     SmallVector<Value> weights, partials;
     // Placed images bind one immutable input per port. Other callers can
     // leave repeated weight loads to the allocation-aware reuse pass.
@@ -360,16 +366,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         continue;
       }
       if (auto pack = dyn_cast<PackFP8Op>(tile)) {
-        Value input = valueOf(pack.getInput());
-        if (holdsDenseRows(pack.getInput())) {
-          // Equal scales share one register.
-          Value &scale = packScales[pack.getScaleCode()];
-          if (!scale)
-            scale = arith::ConstantIntOp::create(b, loc, pack.getScaleCode(), 32);
-          results[pack.getResult()] = VirtualRawPackFP8Op::create(b, loc, fp8, input, scale).getResult();
-          continue;
-        }
-        results[pack.getResult()] = VirtualPackFP8Op::create(b, loc, fp8, input, pack.getScaleCodeAttr()).getResult();
+        results[pack.getResult()] = packed(b, pack, valueOf(pack.getInput()));
         continue;
       }
       if (auto transpose = dyn_cast<TransposeOp>(tile)) {
@@ -516,10 +513,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         auto load =
             VirtualDMALoadBF16Op::create(b, pack.getLoc(), token, bf16, state, at, constant(kAtlasBF16TileBytes));
         state = load.getNext();
-        if (holdsDenseRows(pack.getInput()))
-          return VirtualRawPackFP8Op::create(b, pack.getLoc(), fp8, load.getValue(), constant(pack.getScaleCode()))
-              .getResult();
-        return VirtualPackFP8Op::create(b, pack.getLoc(), fp8, load.getValue(), pack.getScaleCodeAttr()).getResult();
+        return packed(b, pack, load.getValue());
       }
       auto load = VirtualDMALoadFP8Op::create(b, loc, token, fp8, state, at, constant(kAtlasRegisterBytes));
       state = load.getNext();

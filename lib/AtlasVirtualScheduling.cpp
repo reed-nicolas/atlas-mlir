@@ -95,7 +95,7 @@ Effects effectsOf(Operation *op, bool enhancedVirtualScheduling) {
   else if (!isDMA(op) &&
            !isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op,
                 VirtualVPUUnaryOp, VirtualVPUBinaryOp, VirtualVPUReduceOp,
-                VirtualVPUSplatOp, VirtualXLUTransposeOp,
+                VirtualVPUSplatOp, VirtualXLUTransposeOp, VirtualStaticRawPackFP8Op,
                 VirtualScaleConstantOp, VirtualSlotOp,
                 arith::ConstantOp, arith::AddIOp, arith::CmpIOp,
                 arith::SubIOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp,
@@ -541,12 +541,8 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
     // Both conversions use the reserved tensor temporary and scratch ERF.
     return blocking(Unit::Vpu,
         timingOf("vpack.bf16.fp8").latency + timingOf("vunpack.fp8.bf16").latency + 2 * timingOf("seli").latency);
-  if (isa<VirtualRawPackFP8Op>(op)) {
-    // The scale goes through its VMEM cell to the scale register, and then the tile converts.
-    Cost cost = onVpu("vpack.bf16.fp8");
-    cost.latency += timingOf("sw").latency + timingOf("seld").latency;
-    return cost;
-  }
+  if (isa<VirtualStaticRawPackFP8Op>(op))
+    return onVpu("vpack.bf16.fp8");
   if (isa<VirtualPackFP8Op>(op)) {
     // Pack, then relayout the FP8 tile through VMEM in a scalar loop of eight
     // words a row (lowerPack). Each store hides behind the next word's load,

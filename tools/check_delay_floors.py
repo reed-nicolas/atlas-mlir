@@ -172,10 +172,8 @@ def _registers(row, operands, access):
     return found
 
 
-def _vmem_ranges(design, words, stored=None):
+def _vmem_ranges(design, words):
     """Return VMEM byte ranges, with None for ranges that may alias anywhere.
-
-    STORED takes the value that each scalar store writes, by word index, where the image states it.
 
     Scalar addresses name bytes. Vector and DMA addresses name words, and
     vector transfers align the start to a line.
@@ -204,8 +202,6 @@ def _vmem_ranges(design, words, stored=None):
         elif name in _SCALAR_ACCESSES and operands["rs1"] in scalars:
             if name in _SCALAR_STORES:
                 immediate = (operands["immediate_high"] << 5) | operands["immediate_low"]
-                if stored is not None and operands["rs2"] in scalars:
-                    stored[len(ranges)] = scalars[operands["rs2"]]
             else:
                 immediate = operands["immediate"]
             width = _SCALAR_STORES.get(name, 4)

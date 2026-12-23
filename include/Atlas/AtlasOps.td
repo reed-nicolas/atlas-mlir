@@ -282,6 +282,15 @@ def Atlas_VirtualRawPackFP8Op : Atlas_Op<"virtual_raw_pack_fp8",
   let results = (outs Atlas_VirtualFP8Type:$result);
 }
 
+// The same conversion with a scale known at compile time, which SELI loads
+// without scratch memory.
+def Atlas_VirtualStaticRawPackFP8Op : Atlas_Op<"virtual_static_raw_pack_fp8", [Pure]> {
+  let summary = "PACK a BF16 tile with a static scale and raw byte order";
+  let arguments = (ins Atlas_VirtualBF16Type:$src, I32Attr:$scale_code);
+  let results = (outs Atlas_VirtualFP8Type:$result);
+  let hasVerifier = 1;
+}
+
 def Atlas_VirtualVPUUnaryOp : Atlas_Op<"virtual_vpu_unary", [Pure]> {
   let summary = "BF16 VPU unary candidate with virtual register def/use";
   let arguments = (ins Atlas_VirtualBF16Type:$src, StrAttr:$kind);

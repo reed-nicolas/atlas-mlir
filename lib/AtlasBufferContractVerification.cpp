@@ -585,7 +585,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     auto found = llvm::find_if(derived->packs, [&](const Pack &p) { return source == p.source; });
     return found == derived->packs.end() ? nullptr : &*found;
   };
-  auto registerRoundtrip = [&](Operation *op) -> DictionaryAttr {
+  auto registerPack = [&](Operation *op) -> DictionaryAttr {
     auto source = contractTag(op, kAtlasTagCFGSource);
     auto cfg = module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract);
     auto records = cfg ? cfg.getAs<ArrayAttr>("operations") : ArrayAttr{};
@@ -593,7 +593,8 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
       atlasProofRecord(AtlasProofKind::Buffer);
       auto record = dyn_cast<DictionaryAttr>(raw);
       if (record && contractI32(record, "id") == source &&
-          contractString(record, "name") == "atlas.virtual_pack_roundtrip_bf16") return record;
+          (contractString(record, "name") == "atlas.virtual_pack_roundtrip_bf16" ||
+           contractString(record, "name") == "atlas.virtual_static_raw_pack_fp8")) return record;
     }
     return {};
   };
@@ -619,12 +620,12 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
         // CFG authenticates the runtime scalar store, SELD and raw PACK;
         // the buffer walk below proves SELD reads that store's current word.
         if (rawPack(conversion)) continue;
-        // The CFG contract checks the register-only helper's fields and origins.
-        if (auto record = registerRoundtrip(conversion)) {
+        // The CFG contract checks a register-only helper's fields and origins.
+        if (auto record = registerPack(conversion)) {
           uint32_t expected = conversion.getDirection() == "bf16_to_fp8"
               ? uint32_t(*contractI32(record, "scale_code")) : 127;
           if (scale[conversion.getScaleReg()] != expected)
-            return conversion.emitOpError("CFG contract PACK roundtrip conversion scale differs");
+            return conversion.emitOpError("buffer contract: register-only PACK conversion scale differs");
           continue;
         }
         const Pack *p = packOf(conversion);

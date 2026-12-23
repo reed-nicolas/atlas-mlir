@@ -281,8 +281,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
     turned = set()
     rows = {row["id"]: row for row in modes}
     words = [isa.decode(modes, word) for word, in struct.iter_unpack("<I", image)]
-    stored, cell = {}, (None, None)  # The value of each scalar store, and the range and value of the last one.
-    ranges = _vmem_ranges(design, words, stored) if binary_sites or pack_scales else None
+    ranges = _vmem_ranges(design, words) if binary_sites else None
     # A pack converts through a free accumulator: one BF16 push read back by an FP8 pop on that accumulator.
     pushed, conversions = set(), Counter()
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
@@ -294,8 +293,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
         if name == "SELI":
             scales[operands["scale_register"]] = operands["scale_bits"]
         elif name == "SELD":
-            # A pack of a port with dense rows loads its scale from the cell that it has just stored.
-            scales[operands["scale_register"]] = cell[1] if ranges and ranges[pc] and ranges[pc] == cell[0] else None
+            scales.pop(operands["scale_register"], None)
         elif name.startswith("CSR"):
             scales.clear()
         elif name.startswith("VMATPUSH_ABF16_MXU"):
@@ -314,12 +312,6 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
                 if source not in pack_scales or source in packed or scale != pack_scales[source]:
                     raise ValueError(f"word {pc}: VFP8PACK scale differs from verified source {source}")
                 packed[source] = {"word": pc, "scale_code": scale}
-        elif name in ("VSTORE", "DMA_LOAD_ANY") or name in _SCALAR_STORES:
-            span = ranges[pc] if ranges else None
-            if name == "SW" and span:
-                cell = span, stored.get(pc)
-            elif not span or cell[0] and span[0] < cell[0][1] and cell[0][0] < span[1]:
-                cell = None, None
         elif name == "VTRPOSE_XLU":
             source = (sites or {}).get(pc)
             if source not in transposes or source in turned:
