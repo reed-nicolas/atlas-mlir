@@ -371,8 +371,9 @@ class PlacedStages:
         if tuple(self.arguments[i] for i in self.live) != live:
             raise Refusal('placed live input differs from the selected fixture')
         settings = board_settings('onchip' if self.jtag else 'ddr')
-        self.launches = publish_placed(compiled / 'application', linked, self.images, regions, rows, values, case,
-                                       self.identity, design=self.design, clock=settings['clock_hz'], onchip=self.jtag)
+        self.launches, self.constants = publish_placed(
+            compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
+            design=self.design, clock=settings['clock_hz'], onchip=self.jtag)
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
             compiled / 'application/manifest.json', self.runner)})
@@ -533,19 +534,26 @@ class PlacedStages:
         def joined(label, launch, calls):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
-            The host must write each tensor whole that no earlier image stores. The packaged run checks its values.
+            The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
+            run checks its values.
             """
             from atlas_mlir_native.authored_application import MAX_POLLS
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
+            from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, run_at
 
             initial, expected, moved = {}, {}, []
+            arena, constants = self.constants
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
                 for address, data in preloads:
+                    if (at := place[address] - arena) >= 0 and constants:
+                        if constants[at:at + len(data)] != data:
+                            raise Refusal(f'placed {label} launch reads another constant than the loader writes')
+                        continue
                     if (place[address], len(data)) not in host and place[address] not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
@@ -560,7 +568,11 @@ class PlacedStages:
             for memory, tensors in ((before, initial), (after, initial | expected)):
                 for at, data in tensors.items():
                     memory[at - base:at - base + len(data)] = data
-            run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner, scratch=root)
+            ports = [port for _, port in launch.constants]
+            spans = constant_spans(dict(input_addresses=[port['address'] for port in ports],
+                                        input_payload_bytes=[port['bytes'] for port in ports]), arena, arena + len(constants))
+            run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
+                                 scratch=root, constants=[(at, constants[at - arena:end - arena]) for at, end in spans])
             if run.cycles >= MAX_POLLS:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and the host waits for fewer than {MAX_POLLS}')

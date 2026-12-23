@@ -194,8 +194,23 @@ def output_ranges(plan, base, memory_bytes):
 
 
 
-def active_dram_prefix(plan, base, memory_bytes):
-    """Bound the original interpreter to declared inputs, outputs, and scratch."""
+def constant_spans(plan, first, end):
+    """Return (address, end) for each run of declared inputs from FIRST to END, where only the loader writes."""
+    sizes = plan.get('input_payload_bytes') or plan.get('input_buffer_bytes') or []
+    rows = sorted((a, a + n) for a, n in zip(plan.get('input_addresses') or [], sizes) if a >= first)
+    if any(last > end for _, last in rows):
+        raise AssertionError('declared input footprint leaves device memory')
+    spans = []
+    for start, last in rows:
+        if spans and start <= spans[-1][1]:
+            spans[-1] = spans[-1][0], max(last, spans[-1][1])
+        else:
+            spans.append((start, last))
+    return spans
+
+
+def active_dram_prefix(plan, base, memory_bytes, writable=None):
+    """Bound the original interpreter to declared inputs, outputs, and scratch, of which inputs can follow WRITABLE bytes."""
     mutable = output_ranges(plan,base,memory_bytes)
     ends = [last for _,last in mutable]
     if plan.get('schema') in _ROW_FRAMES:
@@ -210,7 +225,8 @@ def active_dram_prefix(plan, base, memory_bytes):
             sizes = plan.get('input_buffer_bytes')
         if (not isinstance(addresses,list) or not isinstance(sizes,list) or len(addresses)!=len(sizes)):
             raise AssertionError('compact execution needs every declared input payload size')
-        inputs = list(zip(addresses,sizes,strict=True))
+        inputs = [(a, n) for a, n in zip(addresses,sizes,strict=True)
+                  if writable is None or type(a) is not int or a < base + writable]
     readonly, _ = restoration_buffers(plan, base, memory_bytes)
     inputs += readonly
     for address,size in inputs:

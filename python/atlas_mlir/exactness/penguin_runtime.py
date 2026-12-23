@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 import re
 
-from model_runtime import READ, WRITE, MEMORY, output_ranges, active_dram_prefix, check_immutable_memory
+from model_runtime import READ, WRITE, MEMORY, output_ranges, active_dram_prefix, check_immutable_memory, constant_spans
 import penguin_model
 
 # Executed DMA commands, read from the Kanata trace's instruction labels to cross-check the JSON transfer list.
@@ -166,8 +166,11 @@ class PenguinFunctionalRuntime:
         if type(self.compact_dram_prefix) is not bool or (trace_payloads and self.compact_dram_prefix):
             raise ValueError("compact_dram_prefix is available only for compact transfer traces")
         self.ranges = {d: output_ranges(plan, self.base, len(self.memory)) for d, plan in self.image_plans.items()}
-        self.active_bytes = {d: active_dram_prefix(plan, self.base, len(self.memory)) if self.compact_dram_prefix
+        # A launch sees the memory up to its last live port, and each run of its constants, which no launch can write.
+        self.active_bytes = {d: active_dram_prefix(plan, self.base, len(self.memory), store) if self.compact_dram_prefix
                              else len(self.memory) for d, plan in self.image_plans.items()}
+        self.constants = {d: constant_spans(plan, self.base + store, self.base + len(self.memory))
+                          if self.compact_dram_prefix else [] for d, plan in self.image_plans.items()}
         self.max_instructions = max_instructions
         self.imem = {}
         self.starts, self.polls, self.running = 0, 0, False
@@ -293,7 +296,10 @@ class PenguinFunctionalRuntime:
         active = self.active_bytes[digest]
         initial = bytes(memoryview(self.memory)[:active])
         kind, at = penguin_model.bus_target(self.base, active)
-        preload = [(at, initial)]
+        preload, constants = [(at, initial)], self.constants[digest]
+        if constants and kind != "dram":
+            raise AssertionError("constants of their own need DRAM")
+        preload += [(first, bytes(memoryview(self.memory)[first - self.base:end - self.base])) for first, end in constants]
         memory = ({"dram": preload, "dump_dram": [(at, active)]} if kind == "dram"
                   else {"vmem": preload, "dump_vmem": [(at, active)]})
         run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=True,
@@ -307,7 +313,7 @@ class PenguinFunctionalRuntime:
         if run.instructions > self.max_instructions:
             raise AssertionError("launch exceeded the instruction budget")
         listed = check_dma_evidence(run)
-        self.check_dma(run.dma, active)
+        self.check_dma(run.dma, active, constants)
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
         self.memory[:active] = actual
@@ -327,12 +333,18 @@ class PenguinFunctionalRuntime:
         if self.starts % 128 == 0:
             self._refresh_progress("running")
 
-    def check_dma(self, rows, active):
-        """Refuse the launch if any executed transfer left the device window or VMEM; record what it moved."""
+    def check_dma(self, rows, active, constants=()):
+        """Refuse the launch if any executed transfer left the device window or VMEM; record what it moved.
+
+        A launch with CONSTANTS of its own may also read nothing between its live ports and these.
+        """
         check_dma_bounds(rows, self.dma_window, self.starts)
         base = self.dma_window["base"]
         for row in rows:
             operation, address, length = row["op"], row["addr"], row["bytes"]
+            if constants and address + length > base + active and not any(
+                    first <= address and address + length <= end for first, end in constants):
+                raise AssertionError(f"a DMA {operation} at {address:#x} reaches neither a live port nor a constant")
             if address + length > base + active:
                 self.dma_beyond_active += 1
             self.dma_transfers += 1
