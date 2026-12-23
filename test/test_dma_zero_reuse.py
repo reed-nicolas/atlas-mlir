@@ -3,7 +3,7 @@
 import os
 import pytest
 
-from atlas_mlir_native.native_support import DRAM_BASE, NATIVE_CHECKS
+from atlas_test_fixtures.native_support import DRAM_BASE, NATIVE_CHECKS
 from atlas_test_fixtures.compile import compile_fixture
 from test_virtual_lowering import run
 

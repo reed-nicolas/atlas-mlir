@@ -3,7 +3,7 @@ import json
 import subprocess
 
 from atlas_mlir.toolchain import bin_dir
-from atlas_mlir_native.native_support import NATIVE_CHECKS, NATIVE_PIPELINES
+from atlas_test_fixtures.native_support import NATIVE_CHECKS, NATIVE_PIPELINES
 
 
 def compile_fixture(source, *, pipeline='mandatory'):

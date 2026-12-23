@@ -1,6 +1,6 @@
 """Optional native pipeline and exact on-chip PACK relayout regressions."""
 from __future__ import annotations
-from atlas_mlir_native import native_support
+from atlas_test_fixtures import native_support
 from check_program_decode import audit_program, decode_binary
 from atlas_mlir_native.options import codegen_options, current_codegen_options
 

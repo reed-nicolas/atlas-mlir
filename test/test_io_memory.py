@@ -1,7 +1,7 @@
 """Atlas code generation checks the complete external allocation."""
 import pytest
 
-from atlas_mlir_native.native_support import DRAM_BASE, dram_slots, validate_explicit_io_base, validate_io_window
+from atlas_test_fixtures.native_support import DRAM_BASE, dram_slots, validate_explicit_io_base, validate_io_window
 from atlas_mlir_native.options import CodegenOptions, codegen_options
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
@@ -42,7 +42,7 @@ def test_explicit_base_cannot_escape_declared_capacity():
 ])
 def test_atlas_tool_refusal_keeps_diagnostic_and_class(reason, status):
     import sys
-    from atlas_mlir_native.native_support import _run
+    from atlas_test_fixtures.native_support import _run
     from atlas_mlir_native.work_budget import CountedWorkExhausted
 
     diagnostics = []

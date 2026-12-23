@@ -50,20 +50,6 @@ def options_from_args(args):
     return generic_options_from_args(args)
 
 
-def configure_codegen_parser(parser):
-    """Register Atlas-only switches after Merlin's target-neutral arguments."""
-    parser.add_argument("--application-deployment", choices=("onchip",), default=None,
-                        help="publish fixed deployment bindings for the Atlas on-chip memory map")
-    parser.add_argument("--native-pipeline", choices=NATIVE_PIPELINES, default=None)
-
-    # Unset switches take their CodegenOptions defaults in expand_codegen_arguments.
-    for action in parser._actions:
-        if action.dest == "application_residency":
-            action.default = None
-    parser.add_argument("--no-application-residency", dest="application_residency", action="store_false", default=None)
-    parser.set_defaults(_codegen_options_type=CodegenOptions)
-
-
 def expand_codegen_arguments(args):
     defaults = CodegenOptions()
     for field in fields(CodegenOptions):

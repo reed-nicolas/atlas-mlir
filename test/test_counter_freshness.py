@@ -4,7 +4,7 @@ import unittest
 
 class CounterFreshnessTest(unittest.TestCase):
     def test_counter_freshness_distinguishes_dynamic_iterations_with_equal_writer_sets(self):
-        from atlas_mlir_native.restoration_budget import _fresh_counter_read, _natural_loops
+        from atlas_test_fixtures.restoration_budget import _fresh_counter_read, _natural_loops
         # Equal global {seed,update} writer IDs do not distinguish a load made
         # in an enclosing iteration from the current inner-header read.
         graph={0:[1],1:[2,4],2:[3],3:[1],4:[]}

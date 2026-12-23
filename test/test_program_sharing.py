@@ -59,7 +59,7 @@ def compile_program(source, shared, pipeline='--atlas-compile-unscheduled'):
 @pytest.mark.skipif(not NATIVE, reason='select Atlas tools')
 @pytest.mark.parametrize('count', [1, 2, 3, 5])
 def test_address_parameters_share_one_body_and_keep_a_finite_bound(count):
-    from atlas_mlir_native.restoration_budget import instruction_bound
+    from atlas_test_fixtures.restoration_budget import instruction_bound
 
     source, machine, program = compile_program(copy_stages(count), True)
     assert source.count('"atlas.virtual_dma_store_bf16"') == 1
@@ -171,7 +171,7 @@ def test_shared_nested_k_loops_reduce_encoded_image_size():
     shared, machine, after = compile_program(source, True)
     assert shared.count('"atlas.virtual_mxu_reset"')*2 == plain.count('"atlas.virtual_mxu_reset"')
     assert len(after['instructions']) < len(before['instructions'])
-    from atlas_mlir_native.restoration_budget import instruction_bound
+    from atlas_test_fixtures.restoration_budget import instruction_bound
     assert instruction_bound(shared, machine, after, max_instructions=1000000)['admitted']
 
 
