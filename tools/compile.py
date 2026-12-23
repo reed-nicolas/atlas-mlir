@@ -22,7 +22,8 @@ from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
 from merlin.oot.repository import hooks, manifest
 from merlin.runtime.device_image import publish_image
-from xdsl.dialects.builtin import Float8E4M3FNType, IntegerAttr, NameLoc, StringAttr, UnitAttr, UnknownLoc, i32
+from xdsl.dialects.builtin import (
+    Float8E4M3FNType, FunctionType, IntegerAttr, NameLoc, StringAttr, UnitAttr, UnknownLoc, i32)
 from xdsl.ir import BlockArgument
 from xdsl.printer import Printer
 from xdsl.rewriter import Rewriter
@@ -156,20 +157,28 @@ def checked_input(source: Path, context: dict):
 
 
 def gathered_windows(dispatches, gathers):
-    """The windows that an image gathers and the exponent byte of its PACKs, which are all that it holds."""
+    """The windows that an image gathers, the exponent byte of their PACKs, and whether products follow.
+
+    The image starts with these PACKs. It returns all tiles of the gather, or only what later calls make from them.
+    """
     from merlin.compiler.interface.moves import trace
 
-    (*packs, last), (gather, *more) = dispatches, gathers
+    gather, *more = gathers
+    block, end = gather.call.parent, dispatches.index(gather)
+    packs, follows = dispatches[:end], end + 1 < len(dispatches)
     scales = {row.elementwise().scale_code for row in packs if row.mapping == "pack_fp8"}
-    if (more or last is not gather or any(row.mapping != "pack_fp8" for row in packs) or len(scales) != 1
+    returned, tiles = list(block.last_op.operands), list(gather.call.results)
+    if (more or any(row.mapping != "pack_fp8" for row in packs) or len(scales) != 1
             or [value for row in packs for value in row.call.results] != list(gather.call.operands)
-            or not all(value.has_one_use() for value in gather.call.operands)
-            or list(gather.call.parent.last_op.operands) != list(gather.call.results)):
-        raise ValueError("a gather image takes the PACKs of its codes, all with one exponent, and returns its tiles")
+            or [value for row in packs for value in row.call.operands] != list(block.args[:len(packs)])
+            or not all(value.has_one_use() for value in (*gather.call.operands, *block.args[:len(packs)]))
+            or (set(returned) & set(tiles) if follows else returned != tiles)):
+        raise ValueError("a gather image starts with the PACKs of its codes, all with one exponent, and returns all its "
+                         "tiles or none")
     window = virtual_gather.window(gather.block, trace(gather.block))
     if window is None:
         raise ValueError("a gather image takes the windows of one image that fits its slots")
-    return window, *scales
+    return window, *scales, follows
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -424,10 +433,31 @@ def chain_lengths(calls):
     return lengths
 
 
-def replay_tiles(tile_ir):
+def without_gather(tile_ir):
+    """The tile program behind a gather, with the gathered tiles as its last inputs."""
+    from merlin.compiler.frontend.ir import entry_function
+
+    module = parse(tile_ir)
+    function = entry_function(module)
+    block = function.body.block
+    gather, = (op for op in block.ops if op_name(op) == "atlas_tile.gather")
+    for tile in gather.results:
+        tile.replace_all_uses_with(block.insert_arg(tile.type, len(block.args)))
+    packs = [value.owner for value in gather.operands]
+    for op in (gather, *packs):
+        Rewriter.erase_op(op)
+    for arg in list(block.args)[:len(packs)]:
+        block.erase_arg(arg)
+    function.function_type = FunctionType.from_lists([arg.type for arg in block.args],
+                                                     list(function.function_type.outputs))
+    return print_generic(module)
+
+
+def replay_tiles(tile_ir, window=None):
     """Random operands for the ports of placed tiles, and the results of the tiles on them.
 
-    The operands are random, so no two tiles are equal and the order of the K steps changes the rounding.
+    The operands are random, so no two tiles are equal and the order of the K steps changes the rounding. WINDOW says
+    where a gather takes its codes from.
     """
     import numpy as np
     from merlin.compiler.frontend.ir import entry_function
@@ -466,6 +496,10 @@ def replay_tiles(tile_ir):
             result = np.full(op.results[0].type.get_shape(), literals[op.results[0]], np.uint16)
         elif name == "atlas_tile.pack_fp8":
             result = numerics.to_fp8(operands[0], packs[op.operands[0]])
+        elif name == "atlas_tile.gather":
+            codes = np.concatenate([np.zeros(1, np.uint8), np.ravel(operands)[:window.codes]])
+            values.update(zip(op.results, codes[window.numbers()], strict=True))
+            continue
         elif name == "atlas_tile.mxu1_matmul":
             result = numerics.matmul("mxu1", operands[0], operands[1].T, *operands[2:])
         elif name == "atlas_tile.scale":
@@ -488,7 +522,7 @@ def replay_tiles(tile_ir):
     return [values[port].tobytes() for port in block.args], expected
 
 
-def check_loop(tile_ir, image, abi):
+def check_loop(tile_ir, image, abi, window=None):
     """Run a looped image once on random operands and compare every result with a replay of its placed tiles.
 
     One word of a loop serves many tiles, so the words are judged by what they compute. The path of a loop does
@@ -498,7 +532,7 @@ def check_loop(tile_ir, image, abi):
     from atlas_mlir_native.reference_eval.device import penguin
 
     model, _ = penguin()
-    operands, expected = replay_tiles(tile_ir)
+    operands, expected = replay_tiles(tile_ir, window)
     blank = [bytes(slot["bytes"]) for slot in abi["outputs"]]
     actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
     for index, (slot, physical, tile) in enumerate(zip(abi["outputs"], actual, expected, strict=True)):
@@ -583,11 +617,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         (work / "input.mlir").write_text(text)
         passes = []
 
-        def lower(src, dest, names, flags=()):
-            debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
+        def lower(src, dest, names, flags=(), *, side=False):
+            """Run passes. A side program only serves a check or the image that is made next, so no record names it."""
+            debug_info = ["--mlir-print-debuginfo"] if not side and (pack_scales or binary_sites or transposes) else []
             subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                             src, "-o", dest], cwd=work, check=True)
-            passes.extend(name.partition("=")[0] for name in names)
+            if not side:
+                passes.extend(name.partition("=")[0] for name in names)
 
         group = None
         if placed:
@@ -600,29 +636,46 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if placed:
             options += " share-inputs=true"
-        if generated or gather:
-            virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather) if gather
-                            else lower_live(tile_ir, geometry.input_base))
+
+        def machine(virtual, stem=""):
+            lower(virtual, f"{stem}optimized.mlir", [p.name for p in policy.passes if p.after == "tile"], side=bool(stem))
+            lower(f"{stem}optimized.mlir", f"{stem}machine.mlir", [conversion, *machine_passes], side=bool(stem))
+            return subprocess.check_output([emit, "--raw-le32", f"{stem}machine.mlir"], cwd=work)
+
+        machine_passes = [p.name for p in policy.passes if p.after == "isa"]
+        conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
+        # The board erratum rules out MXU FP8 pop, including layout-only copies.
+        if not MXU_FP8_POP:
+            conversion += "=mxu-pack-relayout=false"
+        if gather:
+            window, scale, follows = gather
+            name = tile_entry(tile_ir)
+            virtual, abi = virtual_gather.program(name, geometry.input_base, window, scale)
+            if follows:
+                # The numbered runs read every tile, which an image that keeps them does not return.
+                (work / "gather.mlir").write_text(virtual)
+                check_gather(machine("gather.mlir", "gather-"), abi, window, scale)
+                (work / "product.mlir").write_text(without_gather(tile_ir))
+                lower("product.mlir", "product-virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"],
+                      ["--mlir-print-op-generic"], side=True)
+                product = (work / "product-virtual.mlir").read_text(), json.loads((work / "abi.json").read_text())
+                virtual, abi = virtual_gather.program(name, geometry.input_base, window, scale, product)
+        elif generated:
+            virtual, abi = lower_live(tile_ir, geometry.input_base)
+        if gather or generated:
             (work / "virtual.mlir").write_text(virtual)
             passes.append("lower-atlas-tile-to-virtual")
         else:
             lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
             abi = json.loads((work / "abi.json").read_text())
-        looped = "loop" in abi  # a product rectangle or a gather, with its ports at the addresses that its loops walk
+        looped = "loop" in abi  # a product rectangle or a gather, with ports at the addresses that its loops walk
         # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
         if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
         if operands is not None:
             abi["mxu0_operands"] = operands
-        lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
-        machine_passes = [p.name for p in policy.passes if p.after == "isa"]
-        conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
-        # The board erratum rules out MXU FP8 pop, including layout-only copies.
-        if not MXU_FP8_POP:
-            conversion += "=mxu-pack-relayout=false"
-        lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
-        image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
+        image = machine("virtual.mlir")
         if not image:
             raise ValueError("native emitter returned no instructions")
         sites = None
@@ -641,10 +694,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         if looped:
-            if gather:
-                check_gather(image, abi, *gather)
+            if gather and not follows:
+                check_gather(image, abi, window, scale)
             else:
-                check_loop((work / "tile.mlir").read_text(), image, abi)
+                check_loop(tile_ir, image, abi, gather and window)
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")

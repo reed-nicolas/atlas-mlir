@@ -128,13 +128,18 @@ def _holds(rows, capacity):
     return max(accumulate(held[n] for n in range(len(rows))), default=0) <= capacity["held_bytes"]
 
 
+def _framed(program, rows, capacity):
+    """Whether the ports of an image fit its frame."""
+    ports = (v.type for side in program.image_ports(rows) for v in side)
+    return _slots(ports, capacity) * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["frame_bytes"]
+
+
 def _placeable(program, rows, capacity):
     """Whether the ports of an image fit its frame, and its BF16 rows the input window of the compiler."""
-    inputs, outputs = program.image_ports(rows)
-    frame = _slots((v.type for v in (*inputs, *outputs)), capacity) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+    inputs, _ = program.image_ports(rows)
     # Tiles load through DMA staging. Only a BF16 row stays in the input window, which the PACK scratch splits.
     window = capacity["pack_input_slots" if any(row.mapping == "pack_fp8" for row in rows) else "row_input_slots"]
-    return frame <= capacity["frame_bytes"] and not any(len(v.type.get_shape()) == 1 for v in inputs[window:])
+    return _framed(program, rows, capacity) and not any(len(v.type.get_shape()) == 1 for v in inputs[window:])
 
 
 def _fits(program, rows, capacity):
@@ -379,6 +384,24 @@ def _gather(row):
     return window
 
 
+def _behind_a_gather(rows):
+    """The number of rows up to the gather that an image starts with, or 0."""
+    return next((n for n, row in enumerate(rows, 1) if row.is_move), 0)
+
+
+def _joins(program, rows, capacity):
+    """Whether one image holds a gather with the straight calls that alone read its tiles, which then stay in VMEM."""
+    end = _behind_a_gather(rows)
+    calls, products = {row.call for row in rows[end:]}, rows[end:]
+    window = _gather(rows[end - 1])
+    return (window.keeps() and capacity["loop_spill_bytes"] >= virtual_gather.LOOP_WINDOW
+            and all(use.operation in calls for value in rows[end - 1].call.results for use in value.uses)
+            and not any(row.is_move or _separate(row, capacity) for row in products)
+            and _looped(program, products, capacity) is None and _fits(program, products, capacity)
+            and _framed(program, rows, capacity)
+            and 4 * _row_cost(program, rows, capacity)[0] <= capacity["imem_bytes"])
+
+
 def _looped(program, rows, capacity):
     """The chains of an image that is one rectangle which the native loop holds, or None.
 
@@ -398,11 +421,14 @@ def _looped(program, rows, capacity):
 def _image_cost(program, image, capacity):
     """An estimate of the words of one image, fitted to compiled images: 8 for a call, 7 for an input port, 14 for an
     output port, and 60 for a pack, `_loop_words` for a loop, or `_exponent_words`. With it the bytes that it moves."""
-    rows = [program.dispatches[i] for i in image]
+    return _row_cost(program, [program.dispatches[i] for i in image], capacity)
+
+
+def _row_cost(program, rows, capacity):
     inputs, outputs = program.image_ports(rows)
     moved = _bytes(inputs) + _bytes(outputs)
-    if rows[-1].is_move:
-        return _gather(rows[-1]).words, moved
+    if end := _behind_a_gather(rows):  # A tile that stays in VMEM takes no more words than the port that it replaces.
+        return _gather(rows[end - 1]).words + (_row_cost(program, rows[end:], capacity)[0] if rows[end:] else 0), moved
     if chains := _looped(program, rows, capacity):
         return _loop_words(rows, chains, capacity), moved + _reloads(chains, capacity)
     return (_exponent_words(rows) or _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)), moved
@@ -608,7 +634,7 @@ def plan_images(program, capacity):
     are not adjacent yet, and the images then list them in the order in which order_by_plan has to place their calls.
     """
     rows = program.dispatches
-    selection = {}
+    planned = []
 
     def images(start, cuts):
         return [range(start + a, start + b) for a, b in zip(cuts, cuts[1:])]
@@ -626,9 +652,10 @@ def plan_images(program, capacity):
         return (_launches(program, plan, capacity, [words for words, _ in counts]),
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
+    gathers = []
     for first, end in _runs(rows, capacity):
         if rows[end - 1].is_move:
-            selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
+            gathers.append(range(first, end))
             continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
         # bytes. Loops are cut in the given order of the calls. What stands between them shares tiles, so it is cut as one
@@ -649,10 +676,14 @@ def plan_images(program, capacity):
             plans += [plan + straight(start, end), every + straight(after, end)]
             plans += [_with_packs(program, choice, capacity) for choice in plans]
             plans += [_with_tails(program, choice, capacity) for choice in plans]
-        best = min(plans, key=cost)
-        for image in best:
-            selection[tuple(image)] = f"atlas_image_{len(selection)}"
-    return selection
+        planned += min(plans, key=cost)
+    for gather in gathers:
+        # The gather comes before the calls that read its tiles, in their image if they all stand in one that can hold it.
+        reads = {use.operation for value in rows[gather[-1]].call.results for use in value.uses}
+        n = next(n for n, image in enumerate(planned) if any(rows[i].call in reads for i in image))
+        joined = [*gather, *planned[n]]
+        planned[n:n + 1] = [joined] if _joins(program, [rows[i] for i in joined], capacity) else [gather, planned[n]]
+    return {tuple(image): f"atlas_image_{n}" for n, image in enumerate(planned)}
 
 
 def _runs(rows, capacity):
@@ -720,13 +751,16 @@ def _ordered(text, program, plan, design):
 def _recut(program, selection, refused, capacity):
     """Cut each refused image in two at the chain end nearest its middle. A loop loses its packs first, and then the lanes
     behind its chains. One without them becomes straight-line images. These can list their dispatches in another order, as
-    the images of plan_images do."""
+    the images of plan_images do. A gather leaves the products behind it."""
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
             groups.append(indices)
             continue
         rows = [program.dispatches[i] for i in indices]
+        if 0 < (end := _behind_a_gather(rows)) < len(rows):
+            groups += [indices[:end], indices[end:]]
+            continue
         if chains := _looped(program, rows, capacity):
             # The packs leave the loop first, since a loop without them holds fewer values at once.
             first, end = chains[0]["first"], chains[-1]["end"]
@@ -955,7 +989,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
         rows = [program.dispatches[i] for i in indices]
-        if not (rows[-1].is_move or _placeable(program, rows, capacity) or _looped(program, rows, capacity)):
+        if not (_behind_a_gather(rows) or _placeable(program, rows, capacity) or _looped(program, rows, capacity)):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
 
     out.mkdir(parents=True, exist_ok=True)
@@ -1010,8 +1044,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
     record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
     # The digest and the dispatch indices name the program in the order of the images.
-    moves = {i: {"moves": captured_sites(row.function)} for i, row in enumerate(program.dispatches) if row.is_move}
-    record.update(groups=[{"indices": list(indices), "symbol": symbol, **moves.get(indices[-1], {})}
+    moves = {i: captured_sites(row.function) for i, row in enumerate(program.dispatches) if row.is_move}
+    record.update(groups=[{"indices": list(indices), "symbol": symbol,
+                           **{"moves": moves[i] for i in indices if i in moves}}
                           for indices, symbol in sorted(selection.items())],
                   source="placed.mlir", host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)

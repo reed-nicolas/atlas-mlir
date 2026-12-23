@@ -1,6 +1,7 @@
 """Atlas packs an image once and gathers the windows of a convolution from its codes."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from atlas_mlir_native.window_moves import pack_before_windows
 from merlin.common.placed_ir import REGION
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface.unary import emit
+from merlin.contracts import load_design
 from xdsl.rewriter import Rewriter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -148,6 +150,44 @@ def test_a_small_convolution_deploys_in_one_launch_with_its_windows_on_atlas(dep
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         assert record["positive"]["launch_count"] == 1 and not placed["host_ops"]
         assert {"im2col", "permute"} <= {op["site"] for op in placed["moves_on_atlas"]}
+        image, = json.loads((root / "kit/application/image-graph.json").read_text())["images"]
+        # The tiles of the windows stay in VMEM. The image goes in, and only the products come out.
+        abi = json.loads((root / "compiled" / image["symbol"] / "compiled/abi.json").read_text())
+        assert {row["dtype"] for row in abi["outputs"]} == {"bf16"}
+
+
+def planned(deployed, **limits):
+    from atlas_mlir import image_graph
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    text = image_graph.rewrite((deployed[0] / "lowered/forward/interface.mlir").read_text(),
+                               image_graph.order_by_dependency, image_graph.sink_allocations)
+    program = image_graph.PlacedProgram(text, design)
+    capacity = image_graph.image_capacity(design, False) | limits
+    return program, image_graph.plan_images(program, capacity), capacity
+
+
+def test_a_gather_joins_its_products_where_the_tiles_fit_vmem(deployed):
+    from atlas_mlir import image_graph
+
+    program, (joined,), capacity = planned(deployed)
+    end = next(n for n, i in enumerate(joined, 1) if program.dispatches[i].is_move)
+    apart = [joined[:end], joined[end:]]
+    assert 1 < end < len(joined)
+    assert list(planned(deployed, loop_spill_bytes=virtual_gather.SLOT_WINDOW)[1]) == apart
+    assert list(image_graph._recut(program, {joined: "image"}, {"image"}, capacity)) == apart
+
+
+def test_a_joint_image_with_other_windows_is_refused(deployed):
+    folder, = (path.parent for path in (deployed[0] / "compiled").glob("*/slice.mlir"))
+    tiles, _ = native.lower_placed_tiles((folder / "slice.mlir").read_text(), [])
+    image, abi = (folder / "compiled/program.bin").read_bytes(), json.loads((folder / "compiled/abi.json").read_text())
+    window = Window(3, (16, 16), (3, 3), (1, 1), (1, 1), (1, 1))
+    native.check_loop(tiles, image, abi, window)
+    wide = Window(3, (16, 16), (3, 3), (1, 1), (2, 2), (2, 2))  # as many windows of as many codes
+    assert wide.tiles == window.tiles
+    with pytest.raises(ValueError, match="differs from a replay"):
+        native.check_loop(tiles, image, abi, wide)
 
 
 def test_windows_of_a_shared_or_a_joined_image_stay_on_the_host(tmp_path):

@@ -786,7 +786,7 @@ def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):
 def test_deploy_window_panels(design, tmp_path, monkeypatch, pool, shape):
     """Cross a row boundary with a partial K panel and check the device epilogue.
 
-    Atlas gathers the 36 windows of one image. Those of two images come packed from the host.
+    Atlas gathers the 36 windows of one image in the image of its products. Those of two images stay on the host.
     """
     from atlas_mlir.deploy import verify_placed_kit
     from atlas_mlir.image_graph import image_capacity, plan_images
@@ -811,18 +811,13 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool, shape):
     assert check["positive"]["result"] == "EXACT" and check["negative"]["result"] == "MISMATCH"
     assert check["byte_flip"]["changed_byte_count"] == 1
     assert any(op["target"] == "aten.max_pool2d.default" for op in check["placed"]["host_ops"]) == pool
-    assert [g["indices"] for g in check["placed"]["groups"]] == ([[0, 1], list(range(2, 8))] if gathers else [list(range(8))])
+    assert [g["indices"] for g in check["placed"]["groups"]] == [list(range(8))]
     assert bool(check["placed"]["moves_on_atlas"]) == gathers and check["positive"]["launch_count"] == 1
-    images = kit / "application/tiles/0"
-    if gathers:
-        assert json.loads((images / "0/compile.json").read_text())["mappings"] == ["pack_fp8", "gather"]
-        abi = json.loads((images / "0/abi.json").read_text())
-        assert [[port["bytes"] for port in abi[side]] for side in ("inputs", "outputs")] == [[2048], [1024, 1024]]
-    image = images / ("1" if gathers else "0")
+    image = kit / "application/tiles/0/0"
     assert set(json.loads((image / "compile.json").read_text())["mappings"]) == {
-        "mxu1_matmul", "scale", "bias", *([] if gathers else ["pack_fp8"])}
+        "pack_fp8", "mxu1_matmul", "scale", "bias", *(["gather"] if gathers else [])}
     abi = json.loads((image / "abi.json").read_text())
-    assert [port["bytes"] for port in abi["inputs"]] == [1024 if gathers else 2048, 1024, 64, 1024 if gathers else 2048]
+    assert [port["bytes"] for port in abi["inputs"]] == ([2048, 1024, 64] if gathers else [2048, 1024, 64, 2048])
     assert len(abi["outputs"]) == 2
     if gathers:
         return
