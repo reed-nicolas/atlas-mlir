@@ -112,6 +112,7 @@ atlas-torchao export and [deploy it with atlascc](#deploy-and-run-an-authored-ex
 | [Register spilling](docs/register-spilling.md) | FP8/BF16 pressure recovery, VMEM slots, checks and current limits. |
 | [Design](docs/design.md) | How a model reaches Atlas, numerics, and optional schedules. |
 | [Host launch](docs/host-launch.md) | Host runtime, memory map, mailbox, board builds. |
+| [Results](docs/placed-results.md) | The models that deploy and match their goldens, with launches, cycles, and DMA. |
 | [Hardware status](docs/hardware-status.md) | Which instructions have run on the RTL, and known RTL/model differences. |
 
 ## Limits
