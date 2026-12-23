@@ -478,9 +478,9 @@ def test_the_host_reads_the_rows_of_a_result_that_a_later_step_needs(tmp_path, m
 
     write, left = authored_application._placed_source, []
 
-    def shorter(entry, launch, rows, cleared, unread, *sources):
+    def shorter(entry, launch, rows, cleared, unread, *sources, **more):
         left.append(unread)
-        return write(entry, launch, rows, cleared, [n + 64 * short for n in unread], *sources)
+        return write(entry, launch, rows, cleared, [n + 64 * short for n in unread], *sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", shorter)
     source = _export(tmp_path / "source", module=_Turned, shapes=[(1, 5, 40)])
@@ -560,9 +560,9 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
 
     write, read = authored_application._placed_source, []
 
-    def kept(entry, launch, rows, cleared, unread, sources):
+    def kept(entry, launch, rows, cleared, unread, sources, **more):
         read.extend((first, step) for _, first, step in sources if step)
-        return write(entry, launch, rows, cleared, unread, sources)
+        return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     source = _export(tmp_path / "source", module=lambda: _Products(width), shapes=[(1, 5, width)] * 2)
@@ -572,6 +572,48 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     assert sorted(set(read)) == [(0, 2 * width), (64, 2 * width)]
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
     assert ("atlas_phase_0(" in driver) == (width == 72)
+
+
+class _Apart(torch.nn.Module):
+    """The output reads one tile of the first launch, and the host needs the other one between the two launches."""
+
+    def __init__(self, again):
+        super().__init__()
+        self.linear, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.fourth = torch.nn.Linear(32, 32, bias=False) if again else None
+
+    def forward(self, x):
+        kept, last = self.third(x), self.second(torch.cumsum(self.linear(x), -2))
+        return torch.cat((kept, last + self.fourth(kept) if self.fourth else last), -2)[None]
+
+
+@pytest.mark.parametrize("again", (False, True))
+def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, monkeypatch, again):
+    """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
+    from atlas_mlir.deploy import deploy
+    from atlas_mlir_native import authored_application
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    write, launches = authored_application._placed_source, []
+
+    def kept(entry, launch, *args, left):
+        launches.append((left, *([port["address"] for _, port in ports] for ports in (launch.relayed, launch.outputs))))
+        return write(entry, launch, *args, left=left)
+
+    monkeypatch.setattr(authored_application, "_placed_source", kept)
+    source = _export(tmp_path / "source", module=lambda: _Apart(again), shapes=[(32, 32)])
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
+    # A later launch can write over the ports of the first one, so that one copies both of its tiles to memory.
+    parts = driver.split("atlas_joined parts[] = {{")[1].split("}};")[0].split("}, {")
+    (first, _, made), (last, relayed, ports) = launches
+    assert (first, last, len(made), len(relayed)) == ([], [0], 2, again) and set(relayed) <= set(made)
+    assert [int(part.split(", ")[0]) for part in parts] == [0, *ports]
+    # The kit names every port of a launch, also one that the host does not write.
+    named = json.loads((out / "kit/application/deployment.json").read_text())["provider"]["reservations"]
+    assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
 
 
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
