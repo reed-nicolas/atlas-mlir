@@ -102,14 +102,6 @@ def assemble(parts, shape):
     return _matrix(parts, width)[:math.prod(leading), :width].reshape(shape)
 
 
-def output_ports(value, authored):
-    """Overlay a logical result on the authored output panels. Their padded tails are layout, not results."""
-    *leading, width = value.shape
-    full = _matrix(authored, width).clone()
-    full[:math.prod(leading), :width] = value.reshape(-1, width)
-    return panels(full)
-
-
 def _pack(x, mode, reduce, rule, static_exp, code_dtype, tag="", rows=32, *, headroom):
     if mode == "dynamic":
         *leading, m, k = x.shape
@@ -725,7 +717,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
     def check(node):
         if node.args[0].meta["val"].ndim < 2:
             return "requires an activation matrix"
-        # An FP32 linear widens the BF16 readout. Its FP32 bias is a separate host add.
+        # An FP32 linear widens the BF16 readout. Its FP32 bias is a separate add.
         if (node.args[5:] != ("bfloat16", "atlas_e4m3") and node.args[4:] != (None, "float32", "atlas_e4m3")
                 or node.kwargs):
             return "requires an E4M3 linear with BF16 readout"

@@ -23,8 +23,8 @@ For example, two MLPs around a cumulative sum over columns run as two images and
 The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
 The required two-MLP test compares both packaged images with independent OOT builds. It uses the workflow's `ATLAS_BAREMETAL_IDE` checkout and RISC-V GCC on `PATH`.
 Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
-Each placed kit includes the program of each launch in `kit/application/tiles/<launch>/program.bin`, the compile record of its images in `kit/application/tiles/<launch>/<image>/compile.json`, and the placed checks in `kit/qualification/check.json`.
-Every placed kit includes `kit/application/image-graph.json` with the ordered groups and host builds.
+Each placed deployment includes the program of each launch in `kit/application/tiles/<launch>/program.bin`, the compile record of its images in `kit/application/tiles/<launch>/<image>/compile.json`, and the placed checks in `kit/qualification/check.json`.
+It also includes `kit/application/image-graph.json` with the ordered groups and host builds.
 Equal images are compiled once, and each keeps its own copy of the compile record.
 A dispatch name in an image's `compile.json` or `abi.json` is a position in that image, and `indices` in the group gives its dispatch in the program.
 Use `atlascc run OUT --simulate` for fixture zero and `atlascc run OUT/fixtures/1 --simulate` for the second fixture.

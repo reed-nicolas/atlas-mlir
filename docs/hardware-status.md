@@ -9,7 +9,7 @@ at `9a0cc09c41ab918a3548580185f39cca8d559e0d`). The software model it was
 compared against is `npu_model` `b97b2f5a97e432141c4ef8504bec396651d77a8f`.
 Later revisions of either may behave differently.
 
-penguin-perfmodel, pinned by `PENGUIN_PIN` in `python/atlas_mlir/exactness/penguin_model.py`, is the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and are NOT RUN on penguin-perfmodel.
+penguin-perfmodel, pinned by `PENGUIN_PIN` in `python/atlas_mlir/exactness/penguin_model.py`, is the Atlas reference model. The model comparisons on this page were measured on npu_model b97b2f5 and were not repeated on penguin-perfmodel.
 
 "Tested on the RTL" means: the test builds a short Atlas program from the
 dialect, checks that its words match the object file produced through LLVM,
@@ -135,7 +135,7 @@ jumps have one delay slot.
 
 ## RTL vs npu_model differences
 
-Where they disagree, the compiler follows the RTL. This table describes npu_model b97b2f5 and is NOT RUN on penguin-perfmodel.
+Where they disagree, the compiler follows the RTL. This table describes npu_model b97b2f5 and was not repeated on penguin-perfmodel.
 
 | Area | RTL | npu_model |
 | --- | --- | --- |

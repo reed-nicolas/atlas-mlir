@@ -1,4 +1,4 @@
-"""Deploy a frozen, placed image graph through the authored kit stages."""
+"""Deploy a frozen, placed image graph through the stages of an authored deployment."""
 from collections import Counter
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -247,7 +247,6 @@ class PlacedStages:
     source: object
     jtag: bool
     fixture: int = 0
-    selection: dict | None = None
     sealed: Path | None = None  # The goldens folder of the first capture, for the captures after it.
 
     objects = staticmethod(deployment_link.with_simulation_objects)
@@ -275,8 +274,8 @@ class PlacedStages:
         if self.jtag:
             _write(context, dict(_read(context), atlas_placement='onchip'))
         linked = compiled / 'linked.mlir'
-        graph = image_graph.link(interface, compiled, design=self.design, selection=self.selection,
-                                 context=context, design_path=Path(_read(context)['designs']['atlas']))
+        graph = image_graph.link(interface, compiled, design=self.design, context=context,
+                                 design_path=Path(_read(context)['designs']['atlas']))
         self.groups = graph['groups']
         regions = graph['host_regions']
         self.identity = digest(compiled / 'image-graph.json')
@@ -530,14 +529,14 @@ class PlacedStages:
         def joined(label, launch, calls):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone."""
             from atlas_mlir_native.authored_application import MAX_POLLS
-            from atlas_mlir_native.launch_link import moved_transfers, port_moves
+            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, run_at
 
             initial, expected, moved = {}, {}, []
             host = {port['address'] for _, port in launch.inputs}
             for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
-                moves = port_moves(image.abi, abi)
+                moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
                 for address, data in preloads:
                     if place[address] not in host and place[address] not in expected:

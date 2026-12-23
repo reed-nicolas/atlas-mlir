@@ -14,7 +14,7 @@ import sys
 from atlas_mlir.toolchain import data_root
 
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
-WALK_WORDS = 1 << 22  # About 9 times the longest walk so far, and 14 seconds of walking.
+WALK_WORDS = 1 << 22  # About 9 times the longest walk measured, and 14 seconds of walking.
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
 _DMA = "DMA_LOAD", "DMA_STORE"
 # The branches and other scalar words of a counted loop, on values that are not DRAM addresses.
@@ -37,7 +37,7 @@ class Launch:
     @property
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
-        return dict(images=list(self.symbols), addresses=list(map(_addresses, self.ports)),
+        return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
                     sha256=sha256(self.code).hexdigest())
 
 
@@ -45,7 +45,7 @@ def _signed(value, bits=32):
     return value - (value >> bits - 1 << bits)
 
 
-def _addresses(abi):
+def port_addresses(abi):
     return [port["address"] for role in ("inputs", "outputs") for port in abi[role]]
 
 
@@ -266,10 +266,10 @@ def moved_transfers(transfers, moves):
     return moved
 
 
-def port_moves(old, new):
-    """Return (address, bytes, new address) for each port of two forms of one image ABI."""
-    return [(port["address"], port["bytes"], address) for port, address in zip(
-        (port for role in ("inputs", "outputs") for port in old[role]), _addresses(new), strict=True)]
+def port_moves(abi, addresses):
+    """Return (address, bytes, new address) for each port of an image that moves to ADDRESSES."""
+    ports = [port for role in ("inputs", "outputs") for port in abi[role]]
+    return [(port["address"], port["bytes"], address) for port, address in zip(ports, addresses, strict=True)]
 
 
 def join_images(images, addresses, design):
@@ -280,10 +280,8 @@ def join_images(images, addresses, design):
         return images[0][1]
     modes, joined = design.isa["instructions"], []
     for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
-        ports = [port for role in ("inputs", "outputs") for port in abi[role]]
-        moves = [(port["address"], port["bytes"], address) for port, address in zip(ports, new, strict=True)]
         try:
-            words, placed = move_ports(code, abi, moves, design)
+            words, placed = move_ports(code, abi, port_moves(abi, new), design)
             moved = struct.pack(f"<{len(words)}I", *words)
             if [address for _, address in _walk(moved, abi, design)] != placed:
                 raise ValueError("a DMA of the moved words does not use its slot")
@@ -337,7 +335,7 @@ def link_launch(calls, images, design):
     if any(start + size > after for (start, size), (after, _) in zip(spans, spans[1:])):
         raise ValueError("two tensors of a launch overlap")
     code = join_images([(name, image.code, image.abi) for name, image in zip(symbols, members, strict=True)],
-                       list(map(_addresses, ports)), design)
+                       list(map(port_addresses, ports)), design)
     return Launch(symbols, code, tuple(ports), tuple(inputs.values()), tuple(outputs))
 
 
