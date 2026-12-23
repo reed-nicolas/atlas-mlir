@@ -405,9 +405,9 @@ def test_the_host_reads_the_rows_of_a_result_that_a_later_step_needs(tmp_path, m
 
     write, left = authored_application._placed_source, []
 
-    def shorter(entry, launch, rows, unread):
+    def shorter(entry, launch, rows, cleared, unread, *sources):
         left.append(unread)
-        return write(entry, launch, rows, [n + 64 * short for n in unread])
+        return write(entry, launch, rows, cleared, [n + 64 * short for n in unread], *sources)
 
     monkeypatch.setattr(authored_application, "_placed_source", shorter)
     source = _export(tmp_path / "source", module=_Turned, shapes=[(1, 5, 40)])

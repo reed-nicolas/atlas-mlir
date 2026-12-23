@@ -218,7 +218,7 @@ def test_two_fences_order_the_direct_copies_of_each_launch(tmp_path):
 static void fence(void);
 #define __sync_synchronize fence
 #include "atlas_host.c"
-{_TRANSFER % 2048}{_MOVE}{_placed_source("phase", launch, 32, (0, 0))}
+{_TRANSFER % 2048}{_MOVE}{_placed_source("phase", launch, 32, (0, 0, 0), (0, 0))}
 enum {{ BASE = {launch.inputs[0][1]["address"]}u, SIZE = 65536, PLAIN = {plain}u - BASE, HALVED = {halved}u - BASE }};
 """ + """
 static uint8_t seen[SIZE], result[2048];
@@ -299,7 +299,7 @@ def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path, unread
     launch = _launch(_PORTS * 3)
     run = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * fill + """#include "atlas_host.h"
 #include <string.h>
-""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, unread) + """
+""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [0] * len(launch.inputs), unread) + """
 static uint64_t (*trace)[3], (*begun)[3];
 static uint8_t *bytes;
 static int calls, refused, limit;
@@ -378,12 +378,115 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
         assert trace.tolist() == moves[:refuse + 1] + [[0, 0, 0]] * (count - refuse - 1)
 
 
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("layout, size", [("row_major", 1024), ("row_major", 2048), ("bf16_column_halves", 1024),
+                                          ("bf16_column_halves", 2048)])
+def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size, direct):
+    """A port holds what an earlier launch left there, and the tile's memory ends with its last live row."""
+    import ctypes
+
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
+    from atlas_mlir_native.launch_link import Launch
+
+    base, used = 0x90000000, [1, 13, 24, 31, 32, 4]
+    ports = [dict(address=base + 2048 * i, bytes=size, layout=layout) for i in range(len(used))]
+    launch = Launch(("image",), bytes(8), (dict(inputs=ports, outputs=[]),), tuple(enumerate(ports)), ())
+    run = _library(tmp_path, """#include "atlas_host.h"
+#include <string.h>
+""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [size // 32 * (32 - n) for n in used], ()) + f"""
+static uint8_t *memory;
+static int plain(void *c, uintptr_t at, const uint8_t *from, size_t n) {{ (void)c; memcpy(memory + at - {base}u, from, n); return 0; }}
+""" + """
+int atlas_host_direct_memory_write(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy((void *)at, from, n); return 0; }
+int atlas_host_direct_memory_read(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, (void *)at, n); return 0; }
+uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
+atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) { (void)h; (void)b; (void)n; return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_wait(atlas_host *h, size_t n) { (void)h; (void)n; return ATLAS_HOST_OK; }
+int run(const void *const *in, uint8_t *data, int direct, int count, uint32_t rows, uint32_t bytes, const uint32_t *used) {
+  static atlas_host host;
+  atlas_authored_context ctx = {&host, {direct ? atlas_host_direct_memory_write : plain, atlas_host_direct_memory_read, 0}, 1};
+  memory = data;
+  if (!direct) return phase(&ctx, in, 0);
+  for (int i = 0; i < count; ++i)
+    if (transfer(&ctx, (uintptr_t)data + 2048 * i, (uint8_t *)in[i], 1, rows, bytes, used[i])) return -3;
+  return 0;
+}
+""").run
+    halved = layout == "bf16_column_halves"
+    random = np.random.default_rng(0)
+    tiles = [random.integers(1, 256, (n, size // 32), np.uint8) for n in used]
+    backing = np.full(len(used) * 2048 + 64, 0xA5, np.uint8)  # what another launch left
+    data = backing[-backing.ctypes.data % 64:][:len(used) * 2048]
+    pointers = (ctypes.c_void_p * len(tiles))(*(t.ctypes.data for t in tiles))
+    units = (ctypes.c_uint32 * len(used))(*(n if halved else n * size // 32 for n in used))
+    assert run(pointers, data.ctypes.data_as(ctypes.c_void_p), int(direct), len(used), 32 * halved,
+               size // 64 if halved else size, units) == 0
+    for port, tile, n in zip(data.reshape(-1, 2048), tiles, used):
+        whole = np.zeros((32, size // 32), np.uint8)
+        whole[:n] = tile
+        assert np.array_equal(port[:size], whole.reshape(32, 2, -1).transpose(1, 0, 2).ravel() if halved else whole.ravel())
+        assert (port[size:] == 0xA5).all()
+
+
+def test_a_tile_that_a_host_step_or_an_output_needs_is_not_only_launched():
+    from atlas_mlir_native.launch_link import only_launched
+    from merlin.compiler.frontend import ir
+
+    tile, names = "tensor<32x32xbf16>", ["once", "twice", "both", "host", "output", "returned", "unused"]
+    block = ir.entry_function(ir.parse(f"""
+func.func private @image({tile}, {tile}, {tile}) -> {tile}
+func.func private @other({tile}) -> {tile}
+func.func private @region({tile}, {tile}) -> {tile}
+func.func @forward({", ".join(f"%{name}: {tile}" for name in names)}) -> ({tile}, {tile}, {tile}) {{
+  %a = func.call @image(%once, %twice, %both) : ({tile}, {tile}, {tile}) -> {tile}
+  %b = func.call @other(%twice) : ({tile}) -> {tile}
+  %c = func.call @region(%both, %host) : ({tile}, {tile}) -> {tile}
+  %d = func.call @other(%returned) : ({tile}) -> {tile}
+  func.return %a, %output, %returned : {tile}, {tile}, {tile}
+}}""")).body.block
+    found = {name for name, value in zip(names, block.args, strict=True) if only_launched(value, {"image": 0, "other": 0})}
+    assert found == {"once", "twice", "unused"}
+
+
+def test_a_host_region_leaves_only_the_zero_rows_at_the_end_of_a_tile_to_its_launch():
+    from atlas_mlir_native.authored_host import without_zero_rows
+    from merlin.runtime.abi import signature
+
+    tile, live = "tensor<32x32xbf16>", "tensor<5x32xbf16>"
+    names = ["live", "sliced", "read", "below", "spread", "narrow", "negative", "other"]
+    text = f"""
+func.func @forward(%rows: {live}, %part: tensor<5x9xbf16>, %old: {tile}) -> ({", ".join([tile] * len(names))}) {{
+  %zero = arith.constant 0.0 : bf16
+  %minus = arith.constant -0.0 : bf16
+  %pad = tensor.splat %zero : tensor<32x96xbf16>
+  %zeros = tensor.extract_slice %pad[0, 32] [32, 32] [1, 1] : tensor<32x96xbf16> to {tile}
+  %plain = tensor.splat %zero : {tile}
+  %signed = tensor.splat %minus : {tile}
+  %live = tensor.insert_slice %rows into %plain[0, 0] [5, 32] [1, 1] : {live} into {tile}
+  %sliced = tensor.insert_slice %rows into %zeros[0, 0] [5, 32] [1, 1] : {live} into {tile}
+  %read = tensor.insert_slice %rows into %plain[0, 0] [5, 32] [1, 1] : {live} into {tile}
+  %below = tensor.insert_slice %rows into %plain[1, 0] [5, 32] [1, 1] : {live} into {tile}
+  %spread = tensor.insert_slice %rows into %plain[0, 0] [5, 32] [2, 1] : {live} into {tile}
+  %narrow = tensor.insert_slice %part into %plain[0, 0] [5, 9] [1, 1] : tensor<5x9xbf16> into {tile}
+  %negative = tensor.insert_slice %rows into %signed[0, 0] [5, 32] [1, 1] : {live} into {tile}
+  %other = tensor.insert_slice %rows into %old[0, 0] [5, 32] [1, 1] : {live} into {tile}
+  func.return {", ".join("%" + name for name in names)} : {", ".join([tile] * len(names))}
+}}"""
+    # The host reads one tile itself, so that one stays whole.
+    board, rows = without_zero_rows(text, {i for i, name in enumerate(names) if name != "read"})
+    assert dict(zip(names, rows, strict=True)) == dict.fromkeys(names, 32) | dict(live=5, sliced=5)
+    assert [param.shape for param in signature(board) if param.output] == [(n, 32) for n in rows]
+
+
 def test_the_code_of_a_launch_does_not_grow_with_its_ports():
     import re
 
     from atlas_mlir_native.authored_application import _placed_source
 
-    sources = [_placed_source("phase", _launch(_PORTS * n), 32, (0, 64)) for n in (1, 2000)]
+    sources = [_placed_source("phase", _launch(_PORTS * n), 32, [64, 0, 0, 0] * n, (0, 64)) for n in (1, 2000)]
     small, large = (re.sub(r"\{.*\}|\d+", "", source) for source in sources)
     assert small == large and small.count("move(ctx, ") == 2
     assert sources[0].count(";") == sources[1].count(";")  # also in the braces that the line above leaves out

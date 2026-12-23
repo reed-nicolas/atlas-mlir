@@ -3,17 +3,52 @@
 from dataclasses import replace
 
 from m2m.ir.text import module_to_text, parse_module
+from merlin.compiler.frontend import ir
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
-from xdsl.dialects.arith import ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
+from xdsl.dialects.arith import ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
 from xdsl.dialects.builtin import bf16, f32
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp
 from xdsl.dialects.memref import CopyOp, MemRef
+from xdsl.dialects.tensor import ExtractSliceOp, InsertSliceOp, SplatOp
 from xdsl.rewriter import Rewriter
+
+
+def without_zero_rows(text, launched):
+    """Return a host region TEXT whose LAUNCHED results end with their last live row, and the live rows of each result.
+
+    A tile of a padded tensor is an insert of its live rows into zeros. Only a launch reads a LAUNCHED result, and it can
+    clear the other rows in the port itself.
+    """
+    module = ir.parse(text)
+    function = ir.entry_function(module)
+    returned, rows = function.body.block.last_op, []
+    for index, value in enumerate(returned.arguments):
+        shape, op = value.type.get_shape(), value.owner
+        rows.append(shape[0] if shape else 1)
+        if index not in launched or len(shape) != 2 or not isinstance(op, InsertSliceOp):
+            continue
+        zeros = op.dest.owner
+        while isinstance(zeros, ExtractSliceOp):
+            zeros = zeros.source.owner
+        live = op.source.type.get_shape()
+        if (isinstance(zeros, SplatOp) and isinstance(zeros.input.owner, ConstantOp) and _is_zero(zeros.input.owner.value)
+                and not (op.offsets or op.sizes or op.strides) and len(live) == 2 and live[1] == shape[1]
+                and live == op.static_sizes.get_values() and set(op.static_offsets.get_values()) == {0}
+                and set(op.static_strides.get_values()) == {1}):
+            returned.operands[index] = op.source
+            rows[-1] = live[0]
+    function.update_function_type()
+    return module_to_text(module), rows
+
+
+def _is_zero(value):
+    # A negative zero is another word.
+    return value.value.data == 0 and not str(value.value.data).startswith("-")
 
 
 def static_host_ir(ir):

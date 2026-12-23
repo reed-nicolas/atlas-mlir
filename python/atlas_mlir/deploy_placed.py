@@ -286,8 +286,8 @@ class PlacedStages:
         self.identity = digest(compiled / 'image-graph.json')
         self.hashes = {str(compiled / 'image-graph.json'): self.identity}
         for symbol, region in regions.items():
-            host = compiled / symbol / 'host.mlir'
-            self.hashes[str(host)] = digest(host)
+            for host in (compiled / symbol / 'host.mlir', compiled / symbol / 'board.mlir'):
+                self.hashes[str(host)] = digest(host)
             self.hashes[str(compiled / region['rv64_object'])] = region['rv64_sha256']
             self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
