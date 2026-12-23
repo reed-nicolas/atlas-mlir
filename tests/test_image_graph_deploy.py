@@ -1172,6 +1172,27 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     assert gather_products(alone, capacity) == list(range(len(alone.dispatches)))
 
 
+@pytest.mark.parametrize("host, separate, order", [
+    ("", ["i32"], [0, 4, 1, 5, 2, 6, 3, 7]), ("%c = arith.constant 0 : i32", ["i32"], list(range(8))),
+    ("", [], list(range(8)))], ids=["one run", "a host operation between", "no lane of its own"])
+def test_the_calls_of_a_lane_with_its_own_images_run_together(host, separate, order):
+    """Two products that each restore with a power of their own exponent. The powers stand between no other calls."""
+    from atlas_mlir.image_graph import gather_kinds
+
+    tile, cell = "tensor<32x32xbf16>", "tensor<1x1xi32>"
+    types = {"tile": f"({tile}, {tile}) -> {tile}", "peak": f"({tile}) -> {cell}", "power": f"({cell}, {cell}) -> {tile}"}
+    calls = [("tile", "%a, %b"), ("peak", "%0"), ("power", "%1, %1"), ("tile", "%0, %2"),
+             ("tile", "%b, %a"), ("peak", "%4"), ("power", "%5, %5"), ("tile", "%4, %6")]
+    lines = [f"%{n} = func.call @{name}({args}) : {types[name]}" for n, (name, args) in enumerate(calls)]
+    module = ir.parse("\n".join([*(f"func.func private @{name}{typ}" for name, typ in types.items()),
+                                 f"func.func @main(%a: {tile}, %b: {tile}) -> ({tile}, {tile}) {{", *lines[:4], host,
+                                 *lines[4:], f"func.return %3, %7 : {tile}, {tile}", "}"]))
+    functions = {op.sym_name.data: op for op in module.ops}
+    rows = [SimpleNamespace(call=op, mapping=op.callee.string_value(), function=functions[op.callee.string_value()])
+            for op in ir.entry_function(module).body.block.ops if op.name == "func.call"]
+    assert gather_kinds(SimpleNamespace(dispatches=rows), {"separate_port_types": separate}) == order
+
+
 def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):
     """Two rows meet two columns, and a tile of the second row waits for the host. The first row could run a device
     step early, but then each step loads both columns, and no loop holds the product."""
