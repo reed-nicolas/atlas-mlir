@@ -4,7 +4,7 @@ The vector unit packs each tile once. The scalar core then lays the codes out in
 codes of one window after another into a band of 32 rows, which goes out as complete tiles. The codes reach no address,
 no size, and no branch, so one path serves every input.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 
 import numpy as np
@@ -19,18 +19,48 @@ IMAGE_BYTES = 65536   # half of the instruction memory, so that images of produc
 
 
 @dataclass(frozen=True)
+class Spread:
+    """Rows of output pixels that lie apart, so that the same row of neighbouring tiles holds neighbouring pixels.
+
+    A tile holds LINES of pixels, the STEP apart, from its first pixel on, which is its place in the GRID. A pixel
+    beyond the output leaves its row blank. ORDER names the place of each tile that comes out.
+    """
+    lines: tuple[int, int]
+    step: tuple[int, int]
+    grid: tuple[int, int]
+    order: tuple[int, ...]
+
+    def fits(self, out):
+        return (prod(self.lines) <= 32 and sorted(self.order) == list(range(prod(self.grid)))
+                and all(grid <= size for grid, size in zip(self.grid, out)))
+
+    def rows(self, out):
+        """The output pixel of each row of the tiles, or -1 for a blank row."""
+        y, x = (first[:, None] + step * line for first, step, line in zip(
+            np.divmod(self.order, self.grid[1]), self.step, np.divmod(np.arange(prod(self.lines)), self.lines[1])))
+        pixels = np.where((y < out[0]) & (x < out[1]), y * out[1] + x, -1)
+        return np.pad(pixels, ((0, 0), (0, 32 - prod(self.lines))), constant_values=-1).reshape(-1)
+
+
+@dataclass(frozen=True)
 class Window:
-    """The windows of one image in rows, each in channel, height, and width order. Zeros complete the tiles."""
+    """The windows of one image in rows, each in channel, height, and width order. Zeros complete the tiles.
+
+    PAD counts the zeros before the image, and AFTER the zeros behind it where they differ. The rows follow the output
+    pixels unless they are spread.
+    """
     channels: int
     size: tuple[int, int]
     kernel: tuple[int, int]
     stride: tuple[int, int]
     pad: tuple[int, int]
     dilation: tuple[int, int]
+    after: tuple[int, int] | None = None
+    spread: Spread | None = None
 
     @property
     def padded(self):
-        return tuple(size + 2 * pad for size, pad in zip(self.size, self.pad))
+        return tuple(map(sum, zip(self.size, self.pad, self.after or self.pad)))
 
     @property
     def out(self):
@@ -48,7 +78,8 @@ class Window:
     @property
     def tiles(self):
         """The tiles that go in, and the rows and columns of tiles that come out."""
-        return -(-self.codes // CODES), -(-prod(self.out) // 32), -(-self.depth // 32)
+        rows = len(self.spread.order) if self.spread else -(-prod(self.out) // 32)
+        return -(-self.codes // CODES), rows, -(-self.depth // 32)
 
     @property
     def plane(self):
@@ -69,23 +100,47 @@ class Window:
     @property
     def words(self):
         """No fewer than the words of the image. A code takes one load and one store, with their addresses."""
-        return 6 * self.depth + 560
+        return 6 * self.depth + 560 + (8 * sum(self.spread.lines) if self.spread else 0)
 
     def fits(self):
         return (sum(self.slots) + CODES * (1 + self.tiles[2]) <= SLOT_WINDOW and self.reach < OFFSETS
-                and 4 * self.words <= IMAGE_BYTES)
+                and 4 * self.words <= IMAGE_BYTES and (self.spread is None or self.spread.fits(self.out)))
 
     def numbers(self):
         """The number of the code at each place of the tiles, from 1 in the order of the image, or 0 for a zero."""
         image = np.pad(np.arange(1, self.codes + 1).reshape(self.channels, *self.size),
-                       ((0, 0), *((pad, pad) for pad in self.pad)))
+                       ((0, 0), *zip(self.pad, self.after or self.pad)))
         rows = [image[:, y * self.stride[0]:, x * self.stride[1]:][
                     :, :self.dilation[0] * self.kernel[0]:self.dilation[0],
                     :self.dilation[1] * self.kernel[1]:self.dilation[1]].reshape(-1)
                 for y in range(self.out[0]) for x in range(self.out[1])]
         _, height, width = self.tiles
-        matrix = np.pad(np.array(rows), ((0, 32 * height - len(rows)), (0, 32 * width - self.depth)))
+        matrix = np.pad(np.array(rows), ((0, 32 * height - len(rows) if self.spread is None else 1),
+                                         (0, 32 * width - self.depth)))
+        if self.spread:
+            matrix = matrix[self.spread.rows(self.out)]
         return matrix.reshape(height, 32, width, 32).swapaxes(1, 2).reshape(-1, 32, 32)
+
+
+def _spread(found, maps):
+    """The same windows with the rows spread that the numbers MAPS show, or None. The caller compares all the numbers."""
+    width = found.tiles[2]
+    numbers, rows = (tiles.reshape(-1, width, 32, 32).swapaxes(1, 2).reshape(-1, 32 * width)
+                     for tiles in (found.numbers(), maps))
+    pixels = {row.tobytes(): pixel for pixel, row in enumerate(numbers[:prod(found.out)]) if row.any()}
+    tiles = np.array([pixels.get(row.tobytes(), -1) for row in rows]).reshape(-1, 32)
+    first = tiles[:, 0]
+    if 0 not in first or min(first) < 0:
+        return None
+    y, x = np.divmod(tiles[list(first).index(0)], found.out[1])
+    held, below = np.flatnonzero(y >= 0), np.flatnonzero(y > 0)
+    across = int(below[0]) if len(below) else len(held)
+    lines = int(held[-1]) // across + 1
+    step = int(y[across]) if lines > 1 else 1, int(x[1]) if across > 1 else 1
+    order = np.divmod(first, found.out[1])
+    grid = tuple(int(max(places)) + 1 for places in order)
+    return replace(found, spread=Spread((lines, across), step, grid,
+                                        tuple((order[0] * grid[1] + order[1]).tolist())))
 
 
 def window(block, maps):
@@ -108,16 +163,20 @@ def window(block, maps):
         return access[axis].eval([int(n == dim) for n in range(6)], ()) - access[axis].eval([0] * 6, ())
 
     padded, pad = gather.inputs[0].type.get_shape()[2:], (0, 0)
+    size = padded
     if isinstance(insert := gather.inputs[0].owner, InsertSliceOp):
-        pad = tuple(insert.static_offsets.get_values())[2:]
-    size = tuple(whole - 2 * zeros for whole, zeros in zip(padded, pad))
+        pad, size = tuple(insert.static_offsets.get_values())[2:], insert.source.type.get_shape()[2:]
+    after = tuple(whole - zeros - inner for whole, zeros, inner in zip(padded, pad, size))
     strides, dilation = ((step(2, a), step(3, b)) for a, b in ((4, 5), (2, 3)))
-    if min(*size, *strides, *dilation) < 1:
+    if len(size) != 2 or min(*size, *strides, *dilation) < 1 or min(*pad, *after) < 0:
         return None
-    found = Window(shape[1], size, tuple(shape[2:4]), strides, pad, dilation)
-    if found.out != tuple(shape[4:]) or not found.fits() or not np.array_equal(found.numbers(), np.array(maps)):
+    found = Window(shape[1], tuple(size), tuple(shape[2:4]), strides, pad, dilation, after if after != pad else None)
+    if found.out != tuple(shape[4:]) or not found.fits():
         return None
-    return found
+    if np.array_equal(found.numbers(), maps := np.array(maps)):
+        return found
+    found = _spread(found, maps)
+    return found if found and found.fits() and np.array_equal(found.numbers(), maps) else None
 
 
 class Program(Builder):
@@ -177,21 +236,25 @@ class Program(Builder):
                       f'{self._to(f"loop_{name}", [left, *carried])}')
         return block(f'done_{name}', kinds)
 
-    def least(self, value, most):
-        """The smaller of a value and a constant, by a branch, whose two ways a launch can follow."""
+    def choose(self, test, yes, no):
+        """The values YES or NO, by a branch, whose two ways a launch can follow."""
         self.serial += 1
-        name = f'least_{self.serial}'
-        less = self.cmp('ult', value, self.constant(most))
-        self.emit(f'cf.cond_br {less}, {self._to(name, [value])}, {self._to(name, [self.constant(most)])}')
-        self.emit(f'^{name}(%{name}_0: {STATE}, %{name}_1: i32):')
-        self.state = f'%{name}_0'
-        return f'%{name}_1'
+        name = f'choose_{self.serial}'
+        self.emit(f'cf.cond_br {test}, {self._to(name, yes)}, {self._to(name, no)}')
+        names = [f'%{name}_{n}' for n in range(len(yes) + 1)]
+        self.emit(f'^{name}({", ".join(f"{n}: {t}" for n, t in zip(names, (STATE, *["i32"] * len(yes))))}):')
+        self.state = names[0]
+        return names[1:]
+
+    def least(self, value, most):
+        """The smaller of a value and a constant."""
+        return self.choose(self.cmp('ult', value, self.constant(most)), [value], [self.constant(most)])[0]
 
 
 def program(entry, base, window, scale):
     """The virtual program and its ports. The host writes the image as whole tiles in its own order."""
     (count, rows, columns), (stride, _), (_, width) = window.tiles, window.stride, window.padded
-    plane, out = prod(window.padded), base + -(-count * PORT // SPACING) * SPACING
+    plane, spreads, out = prod(window.padded), window.spread, base + -(-count * PORT // SPACING) * SPACING
     b = Program()
     c = b.constant
     stage, codes, image = (b.slot(kind, size // 4) for kind, size in zip(('fp8', 'raw', 'raw'), (CODES, *window.slots)))
@@ -239,9 +302,8 @@ def program(entry, base, window, scale):
         return [b.add(places[0], prod(window.size)), b.add(places[1], plane)]
     b.repeat(window.channels, [c(0), c(window.pad[0] * width + window.pad[1])], channel)
 
-    def position(places):
-        """Copy one window to its row of the band, and step to the next one, at the end of a line to the next line."""
-        source, row, across = places
+    def copy_window(source, row):
+        """Copy the codes of one window to its row of the band."""
         first, target = b.mask(source, window.plane), b.mask(row, CODES - 32)
         for channel in range(window.channels):
             corner = b.add(first, channel * plane)
@@ -250,6 +312,11 @@ def program(entry, base, window, scale):
                     lane = (channel * window.kernel[0] + y) * window.kernel[1] + x
                     offset = y * window.dilation[0] * width + x * window.dilation[1]
                     b.write(band[lane // 32], 'sb', target, lane % 32, b.read(image, 'lbu', corner, offset))
+
+    def position(places):
+        """Copy one window, and step to the next one, at the end of a line to the next line."""
+        source, row, across = places
+        copy_window(source, row)
         across = b.add(across, 1)
         wrap = b.compare('eq', across, c(window.out[1]))
         down = b.binary('and', b.binary('sub', c(0), wrap), c(stride * width - window.out[1] * window.stride[1]))
@@ -259,24 +326,59 @@ def program(entry, base, window, scale):
     def store(address, tile):
         b.state = b.op('virtual_dma_store_fp8', [b.state, tile, address, c(CODES)], [STATE, FP8, 'i32', 'i32'], [STATE])
 
-    def gather(places):
-        address, source, across, left = places
+    def blank():
         zero = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), c(127)],
                     [BF16, 'i32'], [FP8])
         for slot in band:
             b.state = b.save(b.state, slot, zero, FP8)
-        source, _, across = b.repeat(b.least(left, 32), [source, c(0), across], position, known=False)
+
+    def send(address):
         for n, slot in enumerate(band):
             b.state, tile = b.op('virtual_restore', [b.state, slot], [STATE, SLOT], [STATE, FP8])
             store(b.add(address, SPACING * n), tile)
-        return [b.add(address, SPACING * columns), source, across, b.add(left, -32)]
-    b.repeat(rows, [c(out), c(0), c(0), c(prod(window.out))], gather)
+        return b.add(address, SPACING * columns)
+
+    def gather(places):
+        address, source, across, left = places
+        blank()
+        source, _, across = b.repeat(b.least(left, 32), [source, c(0), across], position, known=False)
+        return [send(address), source, across, b.add(left, -32)]
+
+    def spread(places):
+        """Gather the tile of one place of the grid, whose last lines and columns can lie beyond the output."""
+        address, source, across, down = places
+
+        def held(axis, place):
+            bounds = [window.out[axis] - n * spreads.step[axis] for n in range(spreads.lines[axis])]
+            number = c(sum(spreads.grid[axis] <= bound for bound in bounds))
+            for bound in bounds:
+                if 0 < bound < spreads.grid[axis]:
+                    number, = b.choose(b.cmp('ult', place, c(bound)), [b.add(number, 1)], [number])
+            return number
+        lines, columns = held(0, down), held(1, across)
+        blank()
+
+        def pixel(places):
+            copy_window(*places)
+            return [b.add(places[0], spreads.step[1] * window.stride[1]), b.add(places[1], 32)]
+
+        def line(places):
+            b.repeat(columns, places, pixel, known=False)
+            return [b.add(places[0], spreads.step[0] * stride * width), b.add(places[1], 32 * spreads.lines[1])]
+        b.repeat(lines, [source, c(0)], line, known=False)
+        address, across = send(address), b.add(across, 1)
+        within, past = b.add(source, window.stride[1]), stride * width - (spreads.grid[1] - 1) * window.stride[1]
+        return [address, *b.choose(b.cmp('ult', across, c(spreads.grid[1])), [within, across, down],
+                                   [b.add(source, past), c(0), b.add(down, 1)])]
+
+    b.repeat(rows, [c(out), c(0), c(0), c(0 if spreads else prod(window.out))], spread if spreads else gather)
 
     def port(index, address, dtype, size):
         return dict(index=index, address=address, dtype=dtype, layout="row_major", bytes=size)
     abi = {"schema": "atlas.oot.tile-abi.v1", "entry": entry,
            "inputs": [port(n, base + PORT * n, "bf16", PORT) for n in range(count)],
-           "outputs": [port(n, out + SPACING * n, "fp8_e4m3fn", CODES) for n in range(rows * columns)],
+           "outputs": [port(row * columns + n, out + SPACING * (place * columns + n), "fp8_e4m3fn", CODES)
+                       for row, place in enumerate(spreads.order if spreads else range(rows)) for n in range(columns)],
            "loop": {"input_base": base, "input_bytes": PORT * count,
                     "output_base": out, "output_bytes": SPACING * rows * columns}}
     return b.module(b.state, abi), abi
