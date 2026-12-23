@@ -3,7 +3,6 @@
 import hashlib
 import json
 import sys
-from dataclasses import replace
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
@@ -286,11 +285,8 @@ def expand_rows(converted, design):
     for (program, width, eps, *_), group in spans.items():
         spec = spelled(program, width, design.sha256)
         records[program, width] = _program_record(program, width, spec, design.sha256)
-        # The design checks the spelled program as it checks a declared one.
-        view = replace(design, software={**design.software, "row_programs": {
-            program: {part: spec[part] for part in ("inputs", "stages")}}})
         # Expanding an earlier row replaced its results, so read the operands now.
-        stages = emit_rows(view, program, *group[0].tiles, *eps)
+        stages = emit_rows(design, spec, *group[0].tiles, *eps)
         values = {name: stage.results[0] for (name, *_), stage in zip(spec["stages"], stages[1::2], strict=True)}
         # Every stage serves all output tiles of the row.
         sites = dict.fromkeys(site for op in group for site in op.attributes.get("prov.original_sites", ()))
@@ -306,12 +302,11 @@ def expand_rows(converted, design):
             width = op.input.type.get_shape()[-1]
             inputs.extend(torch.tensor([1 / width, op.epsilon.value.data], dtype=torch.bfloat16)
                           .view(torch.uint16).tolist())
-        program, view = op.program.data, design
-        if program not in design.software["row_programs"]:  # a table lane is one instruction
-            instruction = design.software["elementwise_mappings"][program]["instruction"]["id"]
-            view = replace(design, software={**design.software, "row_programs": {
-                program: {"inputs": ["x"], "stages": [["out", instruction, "x"]]}}})
-        stages = emit_rows(view, program, *inputs)
+        program = design.software["row_programs"].get(op.program.data)
+        if program is None:  # a table lane is one instruction
+            instruction = design.software["elementwise_mappings"][op.program.data]["instruction"]["id"]
+            program = {"inputs": ["x"], "stages": [["out", instruction, "x"]]}
+        stages = emit_rows(design, program, *inputs)
         for stage in stages[1::2]:
             stage.attributes.update({k: v for k, v in op.attributes.items() if k.startswith("prov.")})
         Rewriter.replace_op(op, stages)
