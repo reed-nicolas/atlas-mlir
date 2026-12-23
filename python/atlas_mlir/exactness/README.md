@@ -9,6 +9,47 @@ python check_model.py --bundle OUT/bundle --out OUT/exact --receipt OUT/check.js
 
 The gate supplies every argument: the interpreter is `ATLAS_MODEL_CHECKER_PYTHON`, and `--atlas-root` is `toolchain.data_root()`. The gate hashes the Atlas interfaces and this directory's files before and after the run.
 
+## Independent hardware goldens
+
+Run the producer by path with PyTorch 2.10 on CPU and `ATLAS_TORCHAO_ROOT` set to the atlas-torchao checkout at `eea3fae`.
+
+```sh
+python python/atlas_mlir/exactness/goldens.py BUNDLE/fx NEW_DIRECTORY
+```
+
+For each native FP8 fixture it checks the saved file hashes and replays the unchanged graph against the saved outputs.
+It binds each contraction to its export site, an attention product by the site that its pack tags name and any other by module path, and replays it on that site's unit with atlas-torchao's `hw_fixtures`, RNE scale restoration, and truncating bias.
+MXU0 rounds after every product (`sa_linear_bits`), and MXU1 uses `numba` short-sum normalization.
+The policy's `allowed_mxu` authorizes units, MXU1 alone when absent, and a site's own list may only narrow it.
+A site with more than one authorized unit needs `--unit SITE=UNIT` with the unit the compiler selected, and any other choice is refused.
+BF16 ReLU clears every sign-set word to zero and preserves all other bits.
+An FP32 activation, RMSNorm, or softmax rounds its input to BF16 once, runs the BF16 row program, and widens the result. Its row in `seal.json` gives the difference from the exported operation.
+Every sum and difference of BF16 tensors truncates like VADD_BF16 and VSUB_BF16, also where the export policy asks for nearest rounding (`chip_vadd` is `rn` on residual adds).
+A constant in a BF16 sum, difference, or product is rounded once to BF16 first, where FX uses its FP32 value.
+An FP32 operand of a sum, difference, or product is rounded the same way, and the result is widened. The row gives the rule and `input_cast`.
+A BF16 cumulative sum along the last dimension, over rows of up to 32 values and without an explicit dtype, takes the `cumsum` row program of Merlin's Atlas spec. It adds each row prefix pairwise in FP32, rounds it once to BF16, and fills the row with NaN when a sum is NaN. Any other cumulative sum keeps its captured semantics.
+A timestep is a product of live integer steps and frequencies that no input reaches, read only by sines and cosines. Its three steps round the steps, the frequencies, and the angles to BF16 and take Penguin's VMUL, VSIN, and VCOS, approved for steps 0 to 99 and frequencies above 0 and at most 1, the range that was measured. The capture cannot see the range of a live step, so it places any step. The rows of its sines and cosines are measured from the exported angle, so they include the rounding of the angle, and give the largest absolute difference over finite pairs on the fixture as `largest_difference`, or null when there is none.
+Over DiT's 128 frequencies a sine or cosine differs from FX by up to 0.371 for steps 0 to 99. Larger steps differ more, by up to 1.854 for steps 100 to 399 and up to 1.997 for steps 400 to 999, so the result can have the wrong sign. BF16 holds an angle above 100 coarsely, and from an angle of 512 the tables themselves fail, with a sine off by up to 1.0 and a cosine by up to 2.0 at the very angle they read. Rounding the angle on the host therefore does not rescue a schedule of 1,000 steps, which needs another way to compute the sine and cosine and a new decision.
+atlas-torchao's own tables differ from Penguin on 1,024 inputs of the sine and of the cosine each, so the golden calls `penguin_numerics` and not those tables. Any other sine or cosine keeps its captured semantics.
+A row has `approved_departure` true only for these departures, and `departure` names it:
+
+- Truncated bias and residual adds
+- BF16 RMSNorm and softmax, with an FP32 entry cast
+- BF16 LayerNorm on the Atlas tables
+- SiLU, sigmoid, and GELU of a BF16 input, with erf GELU in tanh form
+- A timestep whose steps and frequencies on the fixture all lie in the range above
+
+A residual adds a contraction to a value it was computed from. Every other row has it false and gives its basis under `departure`.
+A product of two tensors and a negation take Penguin's product too. It equals the FX product except in the bytes of a NaN, and their row says so.
+The seal lists each such site under `bf16_vpu_rows` with its words changed, largest and mean change in BF16 steps, and relative RMS error against FX on the same operands, or on the exported angle for a timestep.
+The same numbers for the model outputs are under `outputs_against_export`, and `outputs_with_exported_rounding` has the digests of a replay that runs every vector operation as exported, also ReLU, as atlas-torchao's own MXU1 fixtures do.
+Other operations retain their captured semantics.
+Use these goldens only when the selected units and arithmetic agree with that scope.
+
+The producer uses `safetensors.torch`, the pinned exporter sources, and for vector rows the sibling `penguin_numerics`.
+It writes `goldens.safetensors` with the original output keys and `seal.json` with each site's unit and the input, output, source, and file digests.
+Keep the seal with the export before compiling or comparing an image.
+
 ## Reference model
 
 Build penguin-perfmodel at `PENGUIN_PIN` with RTL numerics, then point `ATLAS_PENGUIN_ROOT` at the clean checkout. `PENGUIN_PIN` in `penguin_model.py` is the one record of the pin; its docstring says which branch it is, and the deploy gate, the staged step runner, the device reference, and the package workflow read it from there.
