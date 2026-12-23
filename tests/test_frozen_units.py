@@ -1473,8 +1473,11 @@ def test_a_reader_of_each_row_alone_takes_a_tile_with_rows_of_padding(use, tile)
             _Reference(program.module(), garbage_collect_values=False).run(*inputs)
 
 
-def _tail_graph(use, shape=None, tiles=3):
-    """Export use over tiles, with a site for the products by one that make its operands, and panelize it."""
+def _tail_graph(use, shape=None, tiles=3, later=0):
+    """Export use over tiles, with a site for the products by one that make its operands, and panelize it.
+
+    The last calls of use, as many as later says, are a site of their own.
+    """
     from atlas_mlir_native import window_panels
 
     activate()
@@ -1486,7 +1489,9 @@ def _tail_graph(use, shape=None, tiles=3):
     model = Made(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
     program = torch.export.export(model, tuple(torch.zeros(32, 32, dtype=torch.bfloat16) for _ in range(tiles)))
     names = [n.name for n in program.graph.nodes if n.op == "call_function"]
-    window_panels.panelize(program, {"first": names[:tiles], "site": names[tiles:]}, *[shape] * bool(shape))
+    last = len(names) - later
+    sites = {"first": names[:tiles], "site": names[tiles:last]} | ({"later": names[last:]} if later else {})
+    window_panels.panelize(program, sites, *[shape] * bool(shape))
     return program
 
 
@@ -1519,6 +1524,68 @@ def test_padding_ends_where_a_call_may_write_another_word(use):
         x[24:] = y[24:] = words[:, None]
         results.append(program.module()(x, y, scale).contiguous().view(torch.uint8))
     assert torch.equal(*results)
+
+
+@pytest.mark.parametrize("use", [
+    lambda m, x, y, s: _call.bias_bf16(_first(x, 24), s), lambda m, x, y, s: _call.relu_bf16(_first(x, 24)),
+    lambda m, x, y, s: _call.sub_bf16(_call.mul_bf16(_first(x, 24), None, 0xbf80), y),
+    lambda m, x, y, s: _call.pack_scaled(
+        _call.sub_bf16(_call.mul_bf16(_first(x, 24), None, 0xbf80), y), _call.peak_exponent(s)),
+    lambda m, x, y, s: _product(m, _call.relu_bf16(_first(x, 32, 24)), s),
+    lambda m, x, y, s: _product(m, _call.relu_bf16(_first(x, 24)), s),
+    lambda m, x, y, s: torch.ops.aten._to_copy(torch.ops.aten._to_copy(
+        _call.bias_bf16(_first(x, 24), None, 0x4000).expand(2, 32, 32) * 2.0, dtype=torch.float32), dtype=torch.bfloat16),
+    lambda m, x, y, s: _call.bias_bf16(_call.bias_bf16(_first(x, 24), None, 0x4000), s[0]),
+    lambda m, x, y, s: _call.unary(_call.bias_bf16(_first(x, 24), None, 0x4000), "silu", m.pin),
+    lambda m, x, y, s: _call.bias_bf16(torch.nn.functional.pad(x[8:24], (0, 0, 0, 16)), None, 0x4000),
+    lambda m, x, y, s: _call.sub_bf16(y, _call.bias_bf16(_first(x, 24), None, 0x4000)),
+    lambda m, x, y, s: _product(m, s, y, _call.bias_bf16(_first(x, 24), None, 0x4000)),
+], ids=["sum", "relu", "lane-after-lane", "pack-after-lanes", "product-of-columns", "product-of-rows", "rounded-planes",
+        "sum-with-one-row", "unary", "joined-over-zeros", "second-operand", "partial-sum"])
+def test_a_lane_keeps_the_padding_of_a_result_that_is_read_whole(use):
+    x, y, s = torch.ones(3, 32, 32, dtype=torch.bfloat16)
+    model = _Tail(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    found, value = _tail_graph(use).module()(x, y, s), use(model, x, y, s)
+    assert torch.equal(found.view(torch.uint8), value.view(torch.uint8))
+
+
+@pytest.mark.parametrize("later", [0, 4], ids=["site", "sites"])
+def test_one_side_of_a_product_keeps_the_padding_that_meets_the_padding_of_the_other_side(later):
+    """Each of the two lane calls alone may leave values there, since the codes of the other one are zero."""
+    def use(m, x, y, s):
+        left, right = _first(x, 32, 24), _first(y, 32, 24)
+        return _product(m, _call.mul_bf16(left, None, 0x4000), _call.mul_bf16(right, None, 0x4000))
+
+    x, y, s = torch.ones(3, 32, 32, dtype=torch.bfloat16)
+    model = _Tail(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    found, value = _tail_graph(use, later=later).module()(x, y, s), use(model, x, y, s)
+    assert torch.equal(found.view(torch.uint8), value.view(torch.uint8))
+
+
+def test_a_lane_keeps_the_padding_of_a_result_that_is_returned_twice_with_other_crops():
+    """The first place keeps 32 rows of 24 columns, and the second one 24 rows of 32 columns."""
+    from atlas_mlir_native.export_capture import _crop
+
+    def use(m, x, y, s):
+        z = _call.bias_bf16(_first(x, 32, 24), None, 0x4000)
+        return x, z, z, x
+
+    x = torch.ones(32, 32, dtype=torch.bfloat16)
+    program = _tail_graph(use, (56, 56))
+    found, value = (_crop([*tiles], (56, 56)) for tiles in (program.module()(x, x, x), use(None, x, x, x)))
+    assert torch.equal(found.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+
+
+def test_a_lane_moves_when_its_padding_keeps_its_words():
+    """The host puts the result together over zeros, which are what the product by one makes of the padding."""
+    def use(m, x, y, s):
+        return _call.mul_bf16(torch.nn.functional.pad(x[8:24], (0, 0, 0, 16)), None, 0x3f80)
+
+    x = torch.ones(32, 32, dtype=torch.bfloat16)
+    program = _tail_graph(use)
+    assert any(node.target == node.args[0].target == _call.mul_bf16.default for node in program.graph.nodes
+               if node.op == "call_function")
+    assert torch.equal(program.module()(x, x, x).view(torch.uint8), use(None, x, x, x).view(torch.uint8))
 
 
 @pytest.mark.parametrize("factor", [0x3f80, 0xbf80], ids=["positive", "negative"])

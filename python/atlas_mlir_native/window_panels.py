@@ -82,7 +82,7 @@ def _one_nan(value):
 
 
 def _words(values, constants=()):
-    """Return a function that grades the word that may stand on each lane of a value, from the program as it is then.
+    """Return the grades met so far, and a function that grades the word that may stand on each lane of a value.
 
     0 is the word 0, 1 a zero of either sign or a NaN, and 2 any word. A layout call moves the grades of its operand.
     """
@@ -124,7 +124,7 @@ def _words(values, constants=()):
             grades[node] = grade
         return grades[node]
 
-    return words
+    return grades, words
 
 
 def _alone(reader, tile, panel):
@@ -163,6 +163,52 @@ def _padded(node, panel, rows, number, kept):
             elif user.op != "output" or value is not tile or kept.get(tile, 32) > rows:
                 return None
     return reached
+
+
+def _returned(graph, shape):
+    """Each returned panel with the rows and columns that the result keeps of it, in the order of the result."""
+    if not shape:
+        return []
+    rows, columns, wide = math.prod(shape[:-1]), shape[-1], -(-shape[-1] // 32)
+    return [(node, rows - i // wide * 32, columns - i % wide * 32)
+            for i, node in enumerate(graph.output_node().args[0])]
+
+
+def _beside(held, words, returned):
+    """Follow lanes that change their word through the program, or return None where a call may read one.
+
+    held gives a mask of these lanes for each value that has some, and the result adds the values that they reach.
+    A call passes if it is named here with what it makes of them. Layout moves them, and a cast, a lane call, a PACK,
+    or a multiply keeps them in place. A product drops a code that meets only zeros, since no PACK makes a NaN. The
+    program's result drops what it crops from a returned panel, and without returned it keeps every lane.
+    """
+    held = {node: mask for node, mask in held.items() if mask.any()}
+    pending = {user for node in held for user in node.users}
+
+    def mask(node):
+        return held[node] if node in held else torch.zeros(node.meta["val"].shape, dtype=torch.bool)
+
+    while pending:
+        node = min(pending)  # in program order, after all that it reads
+        pending.remove(node)
+        if node.op == "output":
+            if not returned or any(mask(panel)[:rows, :columns].any() for panel, rows, columns in returned):
+                return None
+            continue
+        if node.target in _LAYOUT and (node.target != torch.ops.aten.pad.default or len(node.args) == 2):
+            lanes = node.target(*torch.fx.node.map_arg(node.args, mask), **node.kwargs)
+        elif _casts(node) or node.target in (*_LANES, torch.ops.aten.mul.Tensor) or str(node.target) in _PACKS:
+            lanes = sum(map(mask, node.all_input_nodes), mask(node))
+        elif str(node.target) == _PRODUCT:
+            (left, right), partial = map(mask, node.args[:2]), map(mask, node.args[6:])
+            codes, weights = left | (words(node.args[0]) > 0), right | (words(node.args[1]) > 0)
+            lanes = sum(partial, left.int() @ weights.int().t() + codes.int() @ right.int().t()) > 0
+        else:
+            return None
+        if lanes.any():
+            held[node] = lanes
+            pending.update(node.users)
+    return held
 
 
 def _replace(signature, old, new):
@@ -282,15 +328,17 @@ class _Plan(typing.NamedTuple):
     results: list  # for each old call the blocks of the new results that hold its value
     prepared: list  # the layout calls that made the old operands
     cuts: bool  # whether the host cuts a tile for it
+    beside: dict  # the lanes of each value that hold another word then, since nobody reads them
 
 
-def _plan(owners, values, words, calls):
+def _plan(owners, values, words, calls, returned):
     """Decide whether one site's sums, products, or ReLUs run on the panels that hold an operand.
 
     The site cut its operands into tiles of its own. When each lane of one operand lies on a producing panel,
     and once, the site can run on those panels, whatever layout lies between. The other operand is the panel
     that already holds the same lanes, or it is put together from its tiles. Return None when a tile would be a
-    permutation, when an operand comes after the first call, or when a value would lose its last reader.
+    permutation, when an operand comes after the first call, when a value would lose its last reader, or when a call
+    reads what an old one made of padding, since the new one makes something else there.
     """
     own = owners[calls[0].name]
     panels, number = _numbers(values)
@@ -341,8 +389,17 @@ def _plan(owners, values, words, calls):
     kept = [panels[k] for k in used] + [other for other in others if not isinstance(other, tuple)]
     if _stranded(_layout(firsts if gathered else firsts + seconds), set(calls), kept, number, own):
         return None
+    # A result put together from boxes has the word 0 beside them. One that is a panel has what the call makes there of
+    # the panel. A reduction masks the columns beside its rows, so only whole rows differ then.
+    changed = {}
+    for call, tile, blocks in zip(calls, held.reshape(-1, 32, 32) == 0, results):
+        rows = tile[:, :1].expand(32, 32) if reduces else tile
+        changed[call] = rows if _whole(blocks) else tile & (words(call) > 0)
+    beside = _beside(changed, words, returned)
+    if beside is None:
+        return None
     cuts = not all(map(_whole, results + [blocks for _, blocks in gathered]))
-    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds), cuts)
+    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds), cuts, beside)
 
 
 def _retile(graph, signature, owners, calls, plan, start):
@@ -694,24 +751,25 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
     for node in graph.nodes:
         if node.target in _LANES or _reduces(node):
             lanes.setdefault((id(owners[node.name]), _reduces(node)), []).append(node)
-    names, cutting, words = {id(calls): site for site, calls in origins.items()}, [], _words(values)
+    names, cutting = {id(calls): site for site, calls in origins.items()}, []
+    grades, words = _words(values, constants)
     for node in graph.nodes:
         if node.op == "call_function" and isinstance(node.meta["val"], torch.Tensor):
             words(node)  # in program order, so that no call waits for a long chain before it
     for (site, _), calls in lanes.items():
-        plan = _plan(owners, values, words, calls)
+        plan = _plan(owners, values, words, calls, _returned(graph, shape))
         if plan and plan.cuts:
             cutting.append(names[site])
         # A plan that cuts no tile gives the host no call, so it needs no comparison.
         if plan and (cut or not plan.cuts):
+            grades.update({node: words(node).masked_fill(lanes, 2) for node, lanes in plan.beside.items()})
             _retile(graph, signature, owners, calls, plan, start)
     # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows and
     # columns over padding, when no reader can tell the padding of the panel. Atlas clears it for a PACK or an exponent.
     panels, number = _numbers(values)
-    # The rows of each returned panel that the result keeps, the most where one is returned twice.
-    returned = graph.output_node().args[0] if shape else ()
-    kept = {node: math.prod(shape[:-1]) - i // -(-shape[-1] // 32) * 32 for i, node in reversed([*enumerate(returned)])}
-    cleared, ones, known = {}, {}, _words(values, constants)
+    # The first of several places that return one panel keeps the most rows.
+    kept = {node: rows for node, rows, _ in reversed(_returned(graph, shape))}
+    cleared, ones, (_, known) = {}, {}, _words(values, constants)
 
     def clear(tile, panel, size):
         """Multiply a panel by one on its first rows and columns and by zero elsewhere, as its reader needs it."""
