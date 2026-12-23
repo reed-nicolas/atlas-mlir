@@ -1331,13 +1331,15 @@ def refusing(deployed, tmp_path, monkeypatch):
     def compiler(root, path, *args, **kwargs):
         size = len(PlacedProgram(path.read_text(), design).dispatches)  # Images of one round compile at the same time.
         state.compiled.append(size)
+        state.limits.add(kwargs["timeout_s"])
         if size > state.most:
             raise RuntimeError(state.reason)
         return compile_oot(root, path, *args, **kwargs)
 
     monkeypatch.setattr(image_graph, "compile_oot", compiler)
-    state = SimpleNamespace(compiled=[], most=4, reason=None, link=lambda name, selection=None: image_graph.link(
-        chain, tmp_path / name, selection=selection, **options))
+    state = SimpleNamespace(
+        compiled=[], limits=set(), most=4, reason=None, link=lambda name, selection=None: image_graph.link(
+            chain, tmp_path / name, selection=selection, **options))
     return state
 
 
@@ -1381,6 +1383,7 @@ def test_any_other_failure_keeps_the_reason_of_the_compiler(refusing):
         with pytest.raises(RuntimeError, match=reason):
             refusing.link(f"other-{n}")
         assert len(compiled) <= 2
+    assert refusing.limits == {3600}  # The link hands its own limit to the compiler.
 
 
 @pytest.mark.parametrize("key", ["frame_bytes", "frame_guard_bytes"])
