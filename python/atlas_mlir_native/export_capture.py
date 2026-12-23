@@ -22,6 +22,7 @@ from safetensors.torch import load_file
 from m2m.api import convert
 from m2m.bundle import write_manifest, write_program
 from m2m.contract_tile import tile
+from m2m.ir.text import module_to_text
 from m2m.ir.decompositions import DecompResult, _bin_build, _elementwise, _splat_scalar, decompose_mul_tensor
 from m2m.quantize.authored import AuthoredRule, rewrite
 from atlas_mlir_native.row_rules import LastAxis, RowQuantizer, rms_chain
@@ -37,6 +38,7 @@ from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
 from .export_loader import _fixtures, _json, _member, _tensors, load_export
+from .window_moves import pack_before_windows
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
@@ -1732,7 +1734,7 @@ def _mxu1_outputs(bundle, case):
     }
 
 
-def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None):
+def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None, onchip=False):
     """Capture one authenticated fixture and record operand identities before placement.
 
     sealed is the goldens folder of another fixture of this export, whose seal covers every fixture."""
@@ -1821,6 +1823,9 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     device = {site: calls for site, calls in origins.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     row_programs = row_capture.expand_rows(converted, design)
+    # On chip all images and the host share one small memory, and gathered tiles would take room there.
+    if gathers := 0 if onchip else pack_before_windows(converted.module):
+        converted.mlir_text = module_to_text(converted.module)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
                           outputs=outputs)
@@ -1838,7 +1843,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
         "derived_constants": derived,
-        "host_operations": _host_operations(original, reports), "row_programs": row_programs,
+        "host_operations": _host_operations(original, reports), "row_programs": row_programs, "gathers": gathers,
         # Live ports carry row-major 32 by 32 panels of these logical tensors (see panels and assemble).
         "panels": {"input": layout and list(layout), "output": list(shapes[0]) if panelled else None},
     })
