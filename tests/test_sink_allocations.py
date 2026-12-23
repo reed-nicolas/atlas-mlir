@@ -4,7 +4,7 @@ from merlin.compiler.frontend import ir
 import pytest
 
 from atlas_mlir import image_graph
-from atlas_mlir.image_graph import host_sites, localize_scalars, order_by_dependency, rewrite, sink_allocations
+from atlas_mlir.image_graph import captured_sites, localize_scalars, order_by_dependency, rewrite, sink_allocations
 
 TEXT = '''"builtin.module"() ({
   "func.func"() <{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
@@ -126,7 +126,7 @@ def test_a_shared_constant_names_no_site_of_another_region():
 }) : () -> ()
 '''
     # The pad names itself, a constant of one site is that site's work, and pad_1 belongs elsewhere.
-    assert host_sites(region) == ["full", "pad"]
+    assert captured_sites(ir.parse(region)) == ["full", "pad"]
 
 
 def test_both_rewrites_on_one_parse_equal_two_separate_passes():
