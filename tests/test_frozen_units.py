@@ -1521,6 +1521,19 @@ def test_padding_ends_where_a_call_may_write_another_word(use):
     assert torch.equal(*results)
 
 
+@pytest.mark.parametrize("use", [
+    lambda m, x, y, s: _call.bias_bf16(_first(x, 24), s), lambda m, x, y, s: _call.relu_bf16(_first(x, 24)),
+    # The second lane keeps what the first one makes of the padding, and a PACK reads it there.
+    lambda m, x, y, s: _call.sub_bf16(_call.mul_bf16(_first(x, 24), None, 0xbf80), y),
+    lambda m, x, y, s: _call.pack_scaled(
+        _call.sub_bf16(_call.mul_bf16(_first(x, 24), None, 0xbf80), y), _call.peak_exponent(s)),
+], ids="sum relu chain pack".split())
+def test_a_lane_keeps_the_padding_of_a_result_that_is_read_whole(use):
+    x, y, s = torch.ones(3, 32, 32, dtype=torch.bfloat16)
+    found, value = _tail_graph(use).module()(x, y, s), use(None, x, y, s)
+    assert torch.equal(found.view(torch.uint8), value.view(torch.uint8))
+
+
 @pytest.mark.parametrize("factor", [0x3f80, 0xbf80], ids=["positive", "negative"])
 def test_a_lane_beside_a_tile_is_no_padding_when_another_panel_holds_a_zero_there(factor):
     """A product that moved to the first panel would multiply the words of that panel there."""

@@ -165,6 +165,38 @@ def _padded(node, panel, rows, number, kept):
     return reached
 
 
+def _returned(graph, shape):
+    """The rows and columns that the result keeps of each returned panel, the most where one is returned twice."""
+    rows, columns = math.prod(shape[:-1]), shape[-1]
+    wide = -(-columns // 32)
+    return {node: (rows - i // wide * 32, columns - i % wide * 32)
+            for i, node in reversed([*enumerate(graph.output_node().args[0])])}
+
+
+def _cropped(call, padding, number, returned):
+    """Whether no reader but layout and lane calls gets the lanes of a call in padding, or what they make of them.
+
+    The program's result drops the lanes beside the rows and columns that returned gives for each panel.
+    """
+    beside, pending = number(call)[padding], set(call.users)
+    while pending:
+        node = min(pending)  # in program order, after all that it reads
+        pending.remove(node)
+        if node.target in _LANES:
+            held = torch.stack([torch.isin(number(arg), beside) for arg in node.all_input_nodes]).any(0)
+            beside = torch.cat([beside, number(node)[held]])
+        elif node.op == "output" and returned:
+            if any(torch.isin(number(panel)[:rows, :columns], beside).any()
+                   for panel, (rows, columns) in returned.items()):
+                return False
+            continue
+        elif not _moves(node):
+            return False
+        if torch.isin(number(node), beside).any():
+            pending.update(node.users)
+    return True
+
+
 def _replace(signature, old, new):
     """Let every reader of a call read another one. The signature names a call only when the program returns it."""
     returned = any(user.op == "output" for user in old.users)
@@ -284,13 +316,14 @@ class _Plan(typing.NamedTuple):
     cuts: bool  # whether the host cuts a tile for it
 
 
-def _plan(owners, values, words, calls):
+def _plan(owners, values, words, calls, returned):
     """Decide whether one site's sums, products, or ReLUs run on the panels that hold an operand.
 
     The site cut its operands into tiles of its own. When each lane of one operand lies on a producing panel,
     and once, the site can run on those panels, whatever layout lies between. The other operand is the panel
     that already holds the same lanes, or it is put together from its tiles. Return None when a tile would be a
-    permutation, when an operand comes after the first call, or when a value would lose its last reader.
+    permutation, when an operand comes after the first call, when a value would lose its last reader, or when a call
+    reads what an old one made of padding, since the new one makes something else there.
     """
     own = owners[calls[0].name]
     panels, number = _numbers(values)
@@ -320,6 +353,10 @@ def _plan(owners, values, words, calls):
                 return None
     rank = torch.zeros(len(panels), dtype=torch.long)
     rank[used] = torch.arange(len(used))  # for each panel, which new call runs on it
+    for call, tile in zip(calls, held.reshape(-1, 32, 32)):
+        padding = (tile[:, :1] if reduces else tile).expand(32, 32) == 0
+        if padding.any() and not _cropped(call, padding, number, returned):
+            return None
     # For each lane of the old tiles, where it lies in the new results.
     back = torch.where(held > 0, 1024 * rank[(held - 1).clamp(min=0) // 1024] + (held - 1) % 1024 + 1, 0)
     results = [_blocks(tile) for tile in back.reshape(-1, 32, 32)]
@@ -699,7 +736,7 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
         if node.op == "call_function" and isinstance(node.meta["val"], torch.Tensor):
             words(node)  # in program order, so that no call waits for a long chain before it
     for (site, _), calls in lanes.items():
-        plan = _plan(owners, values, words, calls)
+        plan = _plan(owners, values, words, calls, _returned(graph, shape) if shape else {})
         if plan and plan.cuts:
             cutting.append(names[site])
         # A plan that cuts no tile gives the host no call, so it needs no comparison.
@@ -708,9 +745,7 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
     # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows and
     # columns over padding, when no reader can tell the padding of the panel. Atlas clears it for a PACK or an exponent.
     panels, number = _numbers(values)
-    # The rows of each returned panel that the result keeps, the most where one is returned twice.
-    returned = graph.output_node().args[0] if shape else ()
-    kept = {node: math.prod(shape[:-1]) - i // -(-shape[-1] // 32) * 32 for i, node in reversed([*enumerate(returned)])}
+    kept = {node: rows for node, (rows, _) in (_returned(graph, shape) if shape else {}).items()}
     cleared, ones, known = {}, {}, _words(values, constants)
 
     def clear(tile, panel, size):
