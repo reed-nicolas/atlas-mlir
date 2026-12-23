@@ -105,9 +105,10 @@ LogicalResult selectedReuse(ModuleOp module, ArrayRef<Operation *> tiles,
   return success();
 }
 
-// One MXU1 chain: its operand tiles in ascending K, then its scales, biases and ReLU.
+// One MXU1 chain: its operand tiles in ascending K, then the VPU lanes that read its product or each other.
 struct Chain {
   SmallVector<Value> activations, weights;
+  Value product, result;  // the last partial, and the one value that leaves the image
   SmallVector<Operation *> tail;
   unsigned row = 0, column = 0;
 };
@@ -118,67 +119,114 @@ Value portOf(Value tile) {
   return pack ? pack.getInput() : tile;
 }
 
-// What a bias adds to its chain: a row or a tile from a port. The chain may be either operand of the sum.
-Value addendOf(BiasOp bias) { return isa<BlockArgument>(bias.getBias()) ? bias.getBias() : bias.getInput(); }
+// Whether two chains end alike: the same lanes on the same literals, the same ports, and the same places of the tail.
+bool sameTail(const Chain &a, const Chain &b) {
+  auto place = [](const Chain &chain, Value v) {
+    return v == chain.product ? chain.tail.size() : llvm::find(chain.tail, v.getDefiningOp()) - chain.tail.begin();
+  };
+  auto same = [&](Value v, Value w) {
+    auto one = v.getDefiningOp<SplatOp>(), other = w.getDefiningOp<SplatOp>();
+    if (one || other || isa<BlockArgument>(v) || isa<BlockArgument>(w))
+      return v == w || (one && other && one.getBits() == other.getBits());
+    return place(a, v) == place(b, w);
+  };
+  return same(a.result, b.result) && llvm::equal(a.tail, b.tail, [&](Operation *x, Operation *y) {
+    return x->getName() == y->getName() && x->getAttrDictionary() == y->getAttrDictionary() &&
+           llvm::equal(x->getOperands(), y->getOperands(), same);
+  });
+}
 
-// The splat that a product with a literal factor multiplies by, which is how a placed scale arrives.
-SplatOp factorOf(Operation *tile) {
-  auto binary = dyn_cast<BinaryOp>(tile);
-  if (!binary || binary.getKind() != "mul")
-    return {};
-  auto lhs = binary.getLhs().getDefiningOp<SplatOp>(), rhs = binary.getRhs().getDefiningOp<SplatOp>();
-  return lhs && rhs ? SplatOp() : lhs ? lhs : rhs;
+// Lower one VPU lane, in straight code and in the tail of a loop, or return null for any other tile. Equal literals
+// share one load, as scale factors do.
+Value emitLane(OpBuilder &b, Operation *tile, llvm::function_ref<Value(Value)> valueOf,
+               llvm::DenseMap<Attribute, Value> &factors) {
+  Location loc = tile->getLoc();
+  Type bf16 = VirtualBF16Type::get(b.getContext());
+  auto literal = [&](IntegerAttr bits) {
+    Value &factor = factors[bits];
+    if (!factor)
+      factor = VirtualVPUSplatOp::create(b, loc, bf16, bits).getDst();
+    return factor;
+  };
+  auto binary = [&](Value lhs, Value rhs, StringRef kind) -> Value {
+    return VirtualVPUBinaryOp::create(b, loc, bf16, lhs, rhs, kind).getDst();
+  };
+  if (auto splat = dyn_cast<SplatOp>(tile))
+    return literal(splat.getBitsAttr());
+  if (auto relu = dyn_cast<ReluOp>(tile))
+    return VirtualVPUUnaryOp::create(b, loc, bf16, valueOf(relu.getInput()), "relu").getDst();
+  if (auto unary = dyn_cast<UnaryOp>(tile))
+    return VirtualVPUUnaryOp::create(b, loc, bf16, valueOf(unary.getInput()), unary.getKind()).getDst();
+  if (auto op = dyn_cast<BinaryOp>(tile)) {
+    Value lhs = valueOf(op.getLhs());
+    return binary(lhs, op.getLhs() == op.getRhs() ? lhs : valueOf(op.getRhs()), op.getKind());
+  }
+  if (auto scale = dyn_cast<ScaleOp>(tile)) {
+    Value input = valueOf(scale.getInput());
+    return binary(input, literal(scale.getImmediateBitsAttr()), "mul");
+  }
+  if (auto bias = dyn_cast<BiasOp>(tile)) {
+    Value input = valueOf(bias.getInput());
+    return binary(input, valueOf(bias.getBias()), "add");
+  }
+  return {};
 }
 
 // Recover a product rectangle: every chain multiplies one row of activation tiles with one column of weight
-// tiles, all chains have the same K and the same kind of epilogue, and each row meets each column once.
-// `ends` maps each returned value to its chain.
+// tiles, all chains have the same K, and each row meets each column once. Behind its products a chain has lanes, which
+// read its values, literals, and ports. `chainOf` maps each value to its chain.
 bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVectorImpl<Chain> &chains,
-                      llvm::DenseMap<Value, unsigned> &ends, unsigned &rows, unsigned &columns) {
+                      llvm::DenseMap<Value, unsigned> &chainOf, unsigned &rows, unsigned &columns) {
   for (Operation *tile : tiles) {
     if (auto pack = dyn_cast<PackFP8Op>(tile)) {
       if (!isa<BlockArgument>(pack.getInput()) || !pack.getInput().hasOneUse())
         return false;
       continue;
     }
-    if (isa<SplatOp>(tile)) {
-      // A literal belongs to the tails that multiply by it.
-      if (!llvm::all_of(tile->getUsers(), [&](Operation *user) { return factorOf(user) == tile; }))
-        return false;
+    if (isa<SplatOp>(tile))
       continue;
-    }
-    unsigned index = chains.size();
-    SplatOp factor = factorOf(tile);
-    if (isa<MXU1MatmulOp>(tile) && tile->getNumOperands() == 2) {
-      chains.emplace_back();
-    } else if (!isa<MXU1MatmulOp, ScaleOp, BiasOp, ReluOp>(tile) && !factor) {
-      return false;
-    } else {
-      // A further product, or a tail operation, continues the chain whose end it alone reads.
-      auto bias = dyn_cast<BiasOp>(tile);
-      Value previous = tile->getOperand(isa<MXU1MatmulOp>(tile) ? 2
-                                        : bias ? addendOf(bias) == bias.getInput()
-                                               : factor && tile->getOperand(0) == factor.getResult());
-      auto end = ends.find(previous);
-      if (end == ends.end() || !previous.hasOneUse())
-        return false;
-      index = end->second;
-      ends.erase(end);
-    }
-    Chain &chain = chains[index];
+    std::optional<unsigned> index;
     if (isa<MXU1MatmulOp>(tile)) {
       Value activation = tile->getOperand(0), weight = tile->getOperand(1);
-      if (!chain.tail.empty() || !isa<BlockArgument>(portOf(activation)) || !isa<BlockArgument>(weight))
+      if (!isa<BlockArgument>(portOf(activation)) || !isa<BlockArgument>(weight))
         return false;
+      if (tile->getNumOperands() == 2) {
+        index = chains.size();
+        chains.emplace_back();
+      } else {
+        // A further product continues the chain whose partial it alone reads.
+        Value partial = tile->getOperand(2);
+        auto chain = chainOf.find(partial);
+        if (chain == chainOf.end() || partial != chains[chain->second].product || !partial.hasOneUse())
+          return false;
+        index = chain->second;
+      }
+      Chain &chain = chains[*index];
       chain.activations.push_back(activation);
       chain.weights.push_back(weight);
-    } else {
-      auto bias = dyn_cast<BiasOp>(tile);
-      if (bias && !isa<BlockArgument>(addendOf(bias)))
+      chain.product = tile->getResult(0);
+    } else if (isa<ScaleOp, BiasOp, ReluOp, BinaryOp, UnaryOp>(tile)) {
+      for (Value v : tile->getOperands()) {
+        if (v.getDefiningOp<SplatOp>() || isa<BlockArgument>(v))
+          continue;
+        auto chain = chainOf.find(v);
+        if (chain == chainOf.end() || (index && *index != chain->second))
+          return false;
+        index = chain->second;
+      }
+      if (!index)
         return false;
-      chain.tail.push_back(tile);
+      chains[*index].tail.push_back(tile);
+    } else {
+      return false;
     }
-    ends[tile->getResult(0)] = index;
+    chainOf[tile->getResult(0)] = *index;
+  }
+  for (Value v : ret.getOperands()) {
+    auto chain = chainOf.find(v);
+    if (chain == chainOf.end() || chains[chain->second].result)
+      return false;
+    chains[chain->second].result = v;
   }
   // Rows and columns are named by their first tile. No tile may serve two places.
   llvm::DenseMap<Value, unsigned> rowOf, columnOf;
@@ -198,17 +246,12 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
     if (chain.activations.size() != chains.front().activations.size() ||
         !place(chain.activations, rowOf, rowTiles, chain.row) ||
         !place(chain.weights, columnOf, columnTiles, chain.column) ||
-        !met.insert({chain.row, chain.column}).second ||
-        !llvm::equal(chain.tail, chains.front().tail,
-                     [](Operation *a, Operation *b) { return a->getName() == b->getName(); }))
+        !met.insert({chain.row, chain.column}).second)
       return false;
   }
   rows = rowTiles.size();
   columns = columnTiles.size();
-  llvm::DenseSet<Value> returned;
-  return !chains.empty() && chains.size() == size_t(rows) * columns && ends.size() == chains.size() &&
-         ret.getNumOperands() == chains.size() &&
-         llvm::all_of(ret.getOperands(), [&](Value v) { return ends.count(v) && returned.insert(v).second; });
+  return !chains.empty() && chains.size() == size_t(rows) * columns && ret.getNumOperands() == chains.size();
 }
 
 struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
@@ -275,12 +318,12 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     bool placed = last / kAtlasFrameBytes == windowBase / kAtlasFrameBytes;
     if (beyond || rowAbove) {
       SmallVector<Chain> chains;
-      llvm::DenseMap<Value, unsigned> ends;
+      llvm::DenseMap<Value, unsigned> chainOf;
       unsigned rows = 0, columns = 0;
       LoopLayout at;
-      if (productRectangle(tiles, ret, chains, ends, rows, columns) &&
+      if (productRectangle(tiles, ret, chains, chainOf, rows, columns) &&
           (rowAbove || !placed || std::min(rows, columns) > 1) && layoutLoop(source, chains, rows, columns, at)) {
-        if (failed(lowerLoop(module, source, chains, ends, at)))
+        if (failed(lowerLoop(module, source, chains, chainOf, at)))
           signalPassFailure();
         return;
       }
@@ -326,7 +369,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     b.setInsertionPointToStart(lowered.addEntryBlock());
     Value state = VirtualStartOp::create(b, loc, token).getNext();
     llvm::DenseMap<Value, Value> results;
-    llvm::DenseMap<IntegerAttr, Value> factors;
+    llvm::DenseMap<Attribute, Value> factors;
     SmallVector<Value> weights, partials;
     // Placed images bind one immutable input per port. Other callers can
     // leave repeated weight loads to the allocation-aware reuse pass.
@@ -359,10 +402,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     };
     for (auto *tile : tiles) {
       loc = tile->getLoc();
-      if (auto relu = dyn_cast<ReluOp>(tile)) {
-        auto lowered = VirtualVPUUnaryOp::create(b, loc, bf16, valueOf(relu.getInput()),
-                                                  b.getStringAttr("relu"));
-        results[relu.getResult()] = lowered.getDst();
+      if (Value lane = emitLane(b, tile, valueOf, factors)) {
+        results[tile->getResult(0)] = lane;
         continue;
       }
       if (auto pack = dyn_cast<PackFP8Op>(tile)) {
@@ -374,43 +415,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
             b, loc, fp8, valueOf(transpose.getInput())).getDst();
         continue;
       }
-      if (auto splat = dyn_cast<SplatOp>(tile)) {
-        // Equal literals share one load, as scale factors do.
-        Value &factor = factors[splat.getBitsAttr()];
-        if (!factor)
-          factor = VirtualVPUSplatOp::create(b, loc, bf16, splat.getBitsAttr()).getDst();
-        results[splat.getResult()] = factor;
-        continue;
-      }
-      if (auto binary = dyn_cast<BinaryOp>(tile)) {
-        Value lhs = valueOf(binary.getLhs());
-        Value rhs = binary.getLhs() == binary.getRhs() ? lhs : valueOf(binary.getRhs());
-        results[binary.getResult()] = VirtualVPUBinaryOp::create(b, loc, bf16, lhs, rhs, binary.getKind()).getDst();
-        continue;
-      }
-      if (auto unary = dyn_cast<UnaryOp>(tile)) {
-        results[unary.getResult()] = VirtualVPUUnaryOp::create(
-            b, loc, bf16, valueOf(unary.getInput()), unary.getKind()).getDst();
-        continue;
-      }
       if (auto reduce = dyn_cast<ReduceOp>(tile)) {
         results[reduce.getResult()] = VirtualVPUReduceOp::create(
             b, loc, bf16, valueOf(reduce.getInput()), reduce.getKind()).getDst();
-        continue;
-      }
-      if (auto scale = dyn_cast<ScaleOp>(tile)) {
-        Value input = valueOf(scale.getInput());
-        auto bits = scale.getImmediateBitsAttr();
-        Value &factor = factors[bits];
-        if (!factor)
-          factor = VirtualVPUSplatOp::create(b, loc, bf16, bits).getDst();
-        results[scale.getResult()] = VirtualVPUBinaryOp::create(b, loc, bf16, input, factor, "mul").getDst();
-        continue;
-      }
-      if (auto bias = dyn_cast<BiasOp>(tile)) {
-        Value input = valueOf(bias.getInput());
-        Value addend = valueOf(bias.getBias());
-        results[bias.getResult()] = VirtualVPUBinaryOp::create(b, loc, bf16, input, addend, "add").getDst();
         continue;
       }
       unsigned index = weights.size();
@@ -489,11 +496,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   // Where a product rectangle lies in the frame, and what each round of its loop reads.
   struct LoopLayout {
     unsigned steps = 0, held = 0, streamed = 0;
-    bool holdRows = false, fixed = true;  // the epilogue is fixed when no immediate or bias changes along the stream
+    bool holdRows = false, fixed = true;  // the epilogue is fixed when the tails do not change along the stream
     SmallVector<Value> heldTiles, streamedTiles;
     SmallVector<const Chain *> grid;  // the chain of held line h and streamed line s, at h * streamed + s
     uint64_t heldBytes = 0, streamedBytes = 0, heldBase = 0, streamedBase = 0, biasBase = 0, outputBase = 0;
-    llvm::DenseMap<Value, unsigned> rowSlot, tileSlot;  // a bias is a row in an indexed slot, or a whole tile
+    llvm::DenseMap<Value, unsigned> rowSlot, tileSlot;  // a tail reads a row in an indexed slot, or a whole tile
     SmallVector<uint64_t> address;                      // of each port, by argument
   };
 
@@ -553,30 +560,20 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       if (Operation *pack = tile.getDefiningOp();
           pack && pack->getAttrDictionary() != at.streamedTiles[i % at.steps].getDefiningOp()->getAttrDictionary())
         return false;
-    auto sameTail = [](const Chain *a, const Chain *b) {
-      return llvm::equal(a->tail, b->tail, [](Operation *x, Operation *y) {
-        auto one = dyn_cast<BiasOp>(x), other = dyn_cast<BiasOp>(y);
-        SplatOp factor = factorOf(x), with = factorOf(y);
-        return x->getAttrDictionary() == y->getAttrDictionary() &&
-               (!one || (addendOf(one) == addendOf(other) &&
-                         (addendOf(one) == one.getInput()) == (addendOf(other) == other.getInput()))) &&
-               (!factor || (factor.getBitsAttr() == with.getBitsAttr() &&
-                            (x->getOperand(0) == factor.getResult()) == (y->getOperand(0) == with.getResult())));
-      });
-    };
     for (unsigned h = 0; h < at.held; ++h)
       for (unsigned s = 1; s < at.streamed; ++s)
-        at.fixed &= sameTail(at.grid[h * at.streamed], at.grid[h * at.streamed + s]);
+        at.fixed &= sameTail(*at.grid[h * at.streamed], *at.grid[h * at.streamed + s]);
     at.address.assign(source.getNumArguments(), 0);
     for (const Chain &chain : chains)
       for (Operation *op : chain.tail)
-        if (auto bias = dyn_cast<BiasOp>(op)) {
-          if (!isRow(addendOf(bias).getType()))
-            at.tileSlot.try_emplace(addendOf(bias), at.tileSlot.size());
-          else if (at.rowSlot.try_emplace(addendOf(bias), at.rowSlot.size()).second)
-            at.address[cast<BlockArgument>(addendOf(bias)).getArgNumber()] =
-                windowBase + (at.rowSlot.size() - 1) * kAtlasBF16TileBytes;
-        }
+        for (Value port : op->getOperands())
+          if (isa<BlockArgument>(port)) {
+            if (!isRow(port.getType()))
+              at.tileSlot.try_emplace(port, at.tileSlot.size());
+            else if (at.rowSlot.try_emplace(port, at.rowSlot.size()).second)
+              at.address[cast<BlockArgument>(port).getArgNumber()] =
+                  windowBase + (at.rowSlot.size() - 1) * kAtlasBF16TileBytes;
+          }
     at.heldBase = windowBase + at.rowSlot.size() * kAtlasBF16TileBytes;
     at.streamedBase = llvm::alignTo(at.heldBase + at.heldTiles.size() * at.heldBytes, at.streamedBytes);
     at.biasBase =
@@ -630,51 +627,38 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     return partials;
   }
 
-  // A bias row comes from its indexed slot, and a bias tile from its port.
-  Value loadBias(LoopCode &c, const LoopLayout &at, BiasOp bias) {
-    if (isRow(addendOf(bias).getType())) {
-      auto load = VirtualInputBF16RowOp::create(c.b, bias.getLoc(), c.token, c.bf16, c.state,
-                                                at.rowSlot.lookup(addendOf(bias)));
+  // A row that a tail reads comes from its indexed slot, and a tile from its port.
+  Value loadPort(LoopCode &c, const LoopLayout &at, Value port, Location loc) {
+    if (isRow(port.getType())) {
+      auto load = VirtualInputBF16RowOp::create(c.b, loc, c.token, c.bf16, c.state, at.rowSlot.lookup(port));
       c.state = load.getNext();
       return load.getValue();
     }
-    Value from = c.offset(c.biasAt, at.tileSlot.lookup(addendOf(bias)) * uint64_t(kAtlasBF16TileBytes));
-    auto load = VirtualDMALoadBF16Op::create(c.b, bias.getLoc(), c.token, c.bf16, c.state, from,
-                                             c.constant(kAtlasBF16TileBytes));
+    Value from = c.offset(c.biasAt, at.tileSlot.lookup(port) * uint64_t(kAtlasBF16TileBytes));
+    auto load = VirtualDMALoadBF16Op::create(c.b, loc, c.token, c.bf16, c.state, from, c.constant(kAtlasBF16TileBytes));
     c.state = load.getNext();
     return load.getValue();
   }
 
-  // The epilogue of one chain. Equal immediates and biases are loaded once, in `factors` and `biases`.
-  Value emitEpilogue(LoopCode &c, const LoopLayout &at, const Chain *chain, Value value,
-                     llvm::DenseMap<Attribute, Value> &factors, llvm::DenseMap<Value, Value> &biases) {
-    for (Operation *op : chain->tail) {
-      if (auto scale = dyn_cast<ScaleOp>(op)) {
-        Value &factor = factors[scale.getImmediateBitsAttr()];
-        if (!factor)
-          factor = VirtualVPUSplatOp::create(c.b, op->getLoc(), c.bf16, scale.getImmediateBitsAttr()).getDst();
-        value = VirtualVPUBinaryOp::create(c.b, op->getLoc(), c.bf16, value, factor, "mul").getDst();
-      } else if (SplatOp splat = factorOf(op)) {
-        Value &factor = factors[splat.getBitsAttr()];
-        if (!factor)
-          factor = VirtualVPUSplatOp::create(c.b, splat->getLoc(), c.bf16, splat.getBitsAttr()).getDst();
-        // The product keeps the order of its operands.
-        bool first = op->getOperand(0) == splat.getResult();
-        value = VirtualVPUBinaryOp::create(c.b, op->getLoc(), c.bf16, first ? factor : value, first ? value : factor, "mul")
-                    .getDst();
-      } else if (auto bias = dyn_cast<BiasOp>(op)) {
-        Value &row = biases[addendOf(bias)];
-        if (!row)
-          row = loadBias(c, at, bias);
-        // The sum keeps the order of its operands.
-        bool first = addendOf(bias) == bias.getInput();
-        value = VirtualVPUBinaryOp::create(c.b, op->getLoc(), c.bf16, first ? row : value, first ? value : row, "add")
-                    .getDst();
-      } else {
-        value = VirtualVPUUnaryOp::create(c.b, op->getLoc(), c.bf16, value, c.b.getStringAttr("relu")).getDst();
-      }
+  // The tail of one chain. Equal literals and ports are loaded once, in `factors` and `ports`.
+  Value emitTail(LoopCode &c, const LoopLayout &at, const Chain &chain, Value product,
+                 llvm::DenseMap<Attribute, Value> &factors, llvm::DenseMap<Value, Value> &ports) {
+    llvm::DenseMap<Value, Value> values{{chain.product, product}};
+    for (Operation *op : chain.tail) {
+      auto valueOf = [&](Value v) -> Value {
+        if (auto splat = v.getDefiningOp<SplatOp>())
+          return emitLane(c.b, splat, nullptr, factors);
+        if (!isa<BlockArgument>(v))
+          return values.lookup(v);
+        Value &port = ports[v];
+        if (!port)
+          port = loadPort(c, at, v, op->getLoc());
+        return port;
+      };
+      Value value = emitLane(c.b, op, valueOf, factors);
+      values[op->getResult(0)] = value;
     }
-    return value;
+    return values.lookup(chain.result);
   }
 
   // Lower a product rectangle as one loop. The smaller operand is held in VMEM slots and the other one is
@@ -683,14 +667,14 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
   // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results, kResultStep apart.
   LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
-                          const llvm::DenseMap<Value, unsigned> &ends, const LoopLayout &at) {
+                          const llvm::DenseMap<Value, unsigned> &chainOf, const LoopLayout &at) {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
     uint64_t outputBytes = chains.size() * kResultStep;
     llvm::json::Array inputs, outputs;
     for (auto [i, arg] : llvm::enumerate(source.getArguments()))
       inputs.push_back(abiSlot(i, at.address[i], arg.getType(), holdsDenseRows(arg)));
     for (auto [i, operand] : llvm::enumerate(ret.getOperands())) {
-      const Chain &chain = chains[ends.lookup(operand)];
+      const Chain &chain = chains[chainOf.lookup(operand)];
       unsigned h = at.holdRows ? chain.row : chain.column, s = at.holdRows ? chain.column : chain.row;
       outputs.push_back(abiSlot(i, at.outputBase + (uint64_t(h) * at.streamed + s) * kResultStep,
                                 operand.getType()));
@@ -734,12 +718,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       Value held = c.loadTile(tile, c.constant(at.heldBase + i * at.heldBytes));
       c.state = VirtualSaveOp::create(b, loc, token, c.state, slots[i], held).getNext();
     }
-    llvm::DenseMap<Value, Value> fixedRows;
+    llvm::DenseMap<Value, Value> fixedPorts;
     if (at.fixed)
       for (unsigned h = 0; h < at.held; ++h)
         for (Operation *op : at.grid[h * at.streamed]->tail)
-          if (auto bias = dyn_cast<BiasOp>(op); bias && !fixedRows.count(addendOf(bias)))
-            fixedRows[addendOf(bias)] = loadBias(c, at, bias);
+          for (Value port : op->getOperands())
+            if (isa<BlockArgument>(port) && !fixedPorts.count(port))
+              fixedPorts[port] = loadPort(c, at, port, op->getLoc());
     cf::BranchOp::create(b, loc, header,
                          ValueRange{c.state, c.constant(0), c.constant(at.streamedBase), c.constant(at.outputBase)});
 
@@ -755,9 +740,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // Finish and store every held line of one streamed line, then go on to the next round.
     auto store = [&](unsigned s) {
       llvm::DenseMap<Attribute, Value> factors;
-      llvm::DenseMap<Value, Value> biases = fixedRows;
+      llvm::DenseMap<Value, Value> ports = fixedPorts;
       for (unsigned h = 0; h < at.held; ++h) {
-        Value value = emitEpilogue(c, at, at.grid[h * at.streamed + s], partials[h], factors, biases);
+        Value value = emitTail(c, at, *at.grid[h * at.streamed + s], partials[h], factors, ports);
         Value to = c.offset(resultAt, uint64_t(h) * at.streamed * kResultStep);
         c.state = VirtualDMAStoreBF16Op::create(b, loc, token, c.state, value, to, c.constant(kAtlasBF16TileBytes))
                       .getNext();

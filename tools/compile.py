@@ -454,9 +454,14 @@ def replay_tiles(tile_ir):
             result = numerics.binary("add", operands[0], operands[1])
         elif name == "atlas_tile.relu":
             result = numerics.unary("relu", operands[0])
-        else:
+        elif name == "atlas_tile.unary":
+            kind = op.attributes["kind"].data
+            result = numerics.unary("rcp" if kind == "recip" else kind, operands[0])
+        elif name == "func.return":
             expected = [value.tobytes() for value in operands]
             break
+        else:
+            raise ValueError(f"no replay of {name} in a loop")
         values[op.results[0]] = result
     return [values[port].tobytes() for port in block.args], expected
 

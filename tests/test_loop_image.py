@@ -9,7 +9,7 @@ import sys
 import tracemalloc
 
 import pytest
-from atlas_mlir.image_graph import BLOCK_WORDS, HELD_LINES
+from atlas_mlir.image_graph import BLOCK_WORDS, HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.launch_link import SLOT_BYTES
 
@@ -21,16 +21,21 @@ import compile as native  # noqa: E402
 F8, BF16, ROW = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>", "tensor<32xbf16>"
 SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
 
+# SiLU as a placed program has it, x * recip(exp(max(0 - x, -88)) + 1). It reads x twice. Literals are BF16 bits.
+SILU = (("sub", 0x8000, 0), ("max", 1, 0xC2B0), ("exp", 2), ("add", 3, 0x3F80), ("recip", 4), ("mul", 0, 5))
+
 
 def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None, literal=False,
-              turned=False, dense=False):
+              turned=False, dense=False, tail=()):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
     A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is
     the second operand of a sum with a tile of its own, and with "products" each second chain adds the chain before
     it. `order` gives the K steps of every chain in another order over the same ports. With `literal` the scale is a
     product with a literal tile, as a placed scale arrives. With `turned` every weight tile is transposed on the device
-    before its product. With `dense` the packs read dense rows, as a placed program marks them."""
+    before its product. With `dense` the packs read dense rows, as a placed program marks them. `tail` lists further
+    lanes, each a kind and its operands: a literal's bits, "port" for a tile of the chain's own, or the place of an earlier
+    value, 0 for what the chain made before them."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -42,6 +47,7 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
     weights = [[port(F8) for _ in range(steps)] for _ in range(columns)]
     biases = [port(BF16 if bias == "tile" else ROW) for _ in range(columns)] if bias in (True, "tile") else []
     residuals = [port(BF16) for _ in range(rows * columns)] if bias == "residual" else []
+    extra = [[port(BF16) for _, *operands in tail for v in operands if v == "port"] for _ in range(rows * columns)]
     ports = len(types)
 
     def op(name, operands, kinds, result, attributes=""):
@@ -74,7 +80,13 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
                 value = op("bias", [value, biases[column]], [BF16, BF16 if bias == "tile" else ROW], BF16)
             if relu:
                 value = op("relu", [value], [BF16], BF16)
-            results.append(value)
+            values, own = [value], iter(extra[column * rows + row])
+            for kind, *operands in tail:
+                read = [next(own) if v == "port" else values[v] if v in range(len(tail)) else
+                        op("splat", [], [], BF16, f" {{bits = {v} : i32}}") for v in operands]
+                name = "binary" if len(read) == 2 else "unary"
+                values.append(op(name, read, [BF16] * len(read), BF16, f' {{kind = "{kind}"}}'))
+            results.append(values[-1])
     returned = ", ".join([BF16] * len(results))
     return "\n".join([
         '"builtin.module"() ({',
@@ -107,6 +119,10 @@ def image(directory, virtual):
     ((2, 3, 30), {"bias": "residual"}, 2, False),  # each chain is the second operand of a sum with its own tile
     ((3, 2, 30), {"literal": True, "bias": True, "relu": True}, 2, True),  # the scale as a placed program has it
     ((2, 3, 30), {"literal": True}, 2, False),  # and changing along the columns
+    ((3, 2, 30), {"literal": True, "tail": SILU}, 2, True),  # a tail whose lanes read earlier values again
+    ((2, 3, 30), {"literal": True, "bias": True, "tail": SILU}, 2, False),
+    ((2, 3, 30), {"literal": True, "bias": "tile", "tail": (*SILU, ("mul", 6, "port"))}, 2, False),  # and a tile of its own
+    ((3, 2, 30), {"literal": True, "tail": (*SILU, ("sub", "port", 6))}, 2, False),  # on either side of a lane
 ])
 def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options, held, fixed):
     rows, columns, steps = shape
@@ -216,6 +232,45 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
 
 
+def test_a_tail_can_need_more_spills_than_its_loop(tmp_path):
+    # The planner takes both forms. The refusal is one that makes it cut the loop again (`_recut`), without the gate.
+    for tail in (), (("mul", 0, "port"),):
+        virtual, abi = lower(tmp_path, rectangle(13, 12, 2, literal=True, bias="tile", relu=True, tail=tail))
+        assert abi["loop"]["held_lines"] == HELD_LINES
+        refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "virtual.mlir", "--atlas-compile=mxu-pack-relayout=false"],
+                                 cwd=tmp_path, capture_output=True, text=True)
+        assert bool(refused.returncode) == bool(tail) == bool(TOO_LARGE.search(refused.stderr))
+
+
+def test_an_image_past_the_allocation_budget_is_cut_and_its_half_takes_less(tmp_path):
+    def run(*flags):
+        return subprocess.run([bin_dir(ROOT) / "atlas-opt", "virtual.mlir", "--atlas-report-work", *flags], cwd=tmp_path,
+                              capture_output=True, text=True).stderr
+
+    def work(columns):
+        lower(tmp_path, rectangle(4, columns, 8, relu=True))
+        report = next(line for line in run("--atlas-compile=mxu-pack-relayout=false").splitlines() if "used" in line)
+        return json.loads(report)["algorithms"]["register-allocation"]["maximum_used"]
+
+    assert work(3) < 0.7 * work(6)
+    assert TOO_LARGE.search(run("--spill-atlas-virtual", "--atlas-max-work=1"))
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 30), (3, 2, 30)])
+def test_the_chains_of_a_loop_can_end_with_other_lanes(tmp_path, shape):
+    # The last chain ends with another lane and one more, so each round has an end of its own.
+    head, _, rest = rectangle(*shape, literal=True, relu=True).rpartition('"atlas_tile.relu"')
+    value, _, rest = rest.partition(" : ")
+    last = head.rstrip(" =").rsplit("%", 1)[1]
+    kinds = "(tensor<32x32xbf16>) -> tensor<32x32xbf16>"
+    tile_ir = (f'{head}"atlas_tile.unary"{value} {{kind = "exp"}} : {kinds}\n'
+               f'    %{int(last) + 1} = "atlas_tile.relu"(%{last}) : {rest}')
+    tile_ir = re.sub(rf'("func.return"\(.*)%{last}\)', rf"\g<1>%{int(last) + 1})", tile_ir)
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert "loop" in abi and "cf.cond_br" in virtual.split("virtual_mxu_readout_bf16")[-1]
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+
+
 def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_path):
     # 4 held lines of 80 tiles are more than bank 2 has, and the ports are more than 1 MiB.
     tile_ir = rectangle(9, 4, 80, bias=True)
@@ -310,6 +365,48 @@ def test_a_wrong_loop_differs_from_its_tiles(tmp_path):
         print("refused:", fault)
 
 
+@pytest.mark.parametrize("fault, pattern, change", [
+    ("the operands of a difference exchanged",
+     r'binary"\((%\w+), (%\w+)\) <\{kind = "sub"', r'binary"(\2, \1) <{kind = "sub"'),
+    ("another literal", r"bits = 16256 ", "bits = 16384 "),
+    ("a lane that reads another value of its chain", r'unary"\(%\w+\)( <\{kind = "recip"\}>.*?binary"\()(%\w+)', None),
+])
+def test_a_wrong_tail_differs_from_its_tiles(tmp_path, fault, pattern, change):
+    tile_ir = rectangle(2, 3, 30, literal=True, tail=SILU)
+    virtual, abi = lower(tmp_path, tile_ir)
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    wrong = re.sub(pattern, change or r'unary"(\2)\1\2', virtual, count=1, flags=re.DOTALL)
+    assert wrong != virtual, fault
+    with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
+        native.check_loop(tile_ir, image(tmp_path, wrong), abi)
+
+
+@pytest.mark.parametrize("steps, loops", [(30, True), (8, False)])
+def test_a_tail_that_saves_a_value_between_two_reads_equals_its_tiles(tmp_path, steps, loops):
+    # 18 values wait for the sum that reads them all again, more than the registers hold, in a loop and in straight code.
+    waiting = tuple(("add", place, 0x3F80) for place in range(18))
+    total = tuple(("add", 18 + n, 17 - n) for n in range(18))
+    tile_ir = rectangle(3, 2, steps, literal=True, tail=(*waiting, *total))
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert ("loop" in abi) == loops
+    words = image(tmp_path, virtual)
+    spilled = subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile=mxu-pack-relayout=false",
+                              "--mlir-print-ir-after=spill-atlas-virtual", "-o", "again.mlir"], cwd=tmp_path, check=True,
+                             stderr=subprocess.PIPE, text=True).stderr.split("IR Dump After")[-1]
+    made = set(re.findall(r'(%\w+) = "atlas\.virtual_vpu_binary"', spilled))
+    saved = {slot for slot, value in re.findall(r'(%\w+) = "atlas\.virtual_spill_bf16"\(%\w+, (%\w+)\)', spilled)
+             if value in made}
+    reads = Counter(re.findall(r'"atlas\.virtual_reload_bf16"\(%\w+, (%\w+)\)', spilled))
+    assert any(reads[slot] == 2 for slot in saved)  # one end serves all rounds, so both reads are in one tail
+    native.check_loop(tile_ir, words, abi)
+
+
+def test_a_replay_refuses_a_tile_that_it_does_not_know():
+    tile_ir = rectangle(1, 1, 2, tail=(("exp", 0),)).replace("atlas_tile.unary", "atlas_tile.reduce")
+    with pytest.raises(ValueError, match="no replay of atlas_tile.reduce"):
+        native.replay_tiles(tile_ir)
+
+
 @pytest.mark.parametrize("shape, options", [
     ((1, 1, 65), {"bias": True}),
     ((1, 1, 65), {"bias": True, "relu": True}),
@@ -317,6 +414,7 @@ def test_a_wrong_loop_differs_from_its_tiles(tmp_path):
     ((2, 3, 30), {"bias": "tile"}),
     ((2, 3, 30), {"bias": "residual"}),
     ((2, 3, 30), {}),
+    ((2, 3, 30), {"literal": True, "tail": SILU}),
 ])
 def test_the_random_operands_tell_every_exchange_of_two_k_steps(shape, options):
     # A bias far above its scaled sum would round the sum away and hide the order of K.

@@ -945,9 +945,12 @@ func.func @main(%a: {tile}, %b: {tile}) -> {tile} {{
   func.return %2 : {tile}
 }}""")
     calls = list(ir.entry_function(module).body.block.ops)[:-1]
-    rows = [SimpleNamespace(mapping=mapping, call=call)
+    rows = [SimpleNamespace(mapping=mapping, call=call, is_elementwise=False)
             for mapping, call in zip(("mxu1_matmul", "mxu1_matmul", "bias"), calls, strict=True)]
-    assert [(chain["end"], chain["tail"]) for chain in _chains(rows)] == [(1, ()), (3, ("bias",))]
+    # The sum reads the value of its chain, which is place 0, and the result of the earlier one.
+    places = [0 if value is calls[1].results[0] else value for value in calls[2].operands]
+    assert {*places} == {0, calls[0].results[0]}
+    assert [(chain["end"], chain["finish"]) for chain in _chains(rows)] == [(1, ()), (3, (("bias", None, *places),))]
 
 
 def test_the_calls_between_two_loops_are_planned_together():
@@ -1202,6 +1205,284 @@ def test_a_refused_loop_loses_its_packs_first(deployed, limits, cuts):
     plan = list(_recut(program, {**dict.fromkeys(packs, "packs"), loop: "loop"}, {"loop"}, capacity))
     assert plan[:len(packs)] == packs and len(plan) > len(packs) + 1
     assert sorted(i for image in plan[len(packs):] for i in image) == list(loop)
+
+
+# SiLU as a placed program has it, x * reciprocal(exp(max(0 - x, -88)) + 1). An operand is the place of an earlier value,
+# with 0 for the product, or "port" for a tile from outside, or the bits of a literal.
+SILU = (("subtract", 0x8000, 0), ("maximum", 1, 0xC2B0), ("exp", 2), ("bias", 3, 0x3F80), ("reciprocal", 4),
+        ("scale", 0, 5))
+
+
+def _with_lanes(design, text, lanes, returned=()):
+    """A grid with lanes behind its chains, lane by lane over all chains as Merlin places them. The values at the places in
+    `returned` leave the program beside the last ones."""
+    from merlin.compiler.interface.elementwise import emit_binary
+    from merlin.compiler.interface.unary import emit
+    from merlin.compiler.placement import outlined
+    from merlin.contracts.numerics.elementwise import reference_table
+    from xdsl.dialects.builtin import ArrayAttr, DenseArrayBase, i64
+    from xdsl.dialects.func import ReturnOp
+    from xdsl.ir import Block, Region
+
+    module = ir.parse(text)
+    entry, none = ir.entry_function(module), DenseArrayBase.from_list(i64, [])
+    block = entry.body.block
+    values = [[value] for value in block.last_op.operands]
+    for name, *operands in lanes:
+        semantics = design.numerics["elementwise"][name]
+        attributes = {"unit": StringAttr(design.name), "mapping": StringAttr(name), "kind": StringAttr("elementwise"),
+                      "sites": ArrayAttr([]), "resident": none, "resident_results": none}
+        for line in values:
+            kind = line[0].type
+            read = [block.insert_arg(kind, len(block.args)) if v == "port" else line[v] if v <= len(lanes) else v
+                    for v in operands]
+            tiles = [v for v in read if not isinstance(v, int)]
+            body = Block(arg_types=[kind] * len(tiles))
+            args = iter(body.args)
+            inner = [v if isinstance(v, int) else next(args) for v in read]
+            extra = {"table": reference_table(semantics)} if semantics["rounding"] == "table" else {"nan": semantics.get("nan")}
+            ops = (emit_binary(semantics, *inner) if len(inner) == 2 else
+                   emit(*inner, semantics["operations"][0], **extra))
+            body.add_ops([*ops, ReturnOp(ops[-1].results[0])])
+            call = outlined.insert(module, tiles, [kind], Region(body), attributes)
+            block.insert_op_before(call, block.last_op)
+            line.append(call.results[0])
+    block.last_op.operands = [line[place] for place in (*returned, -1) for line in values]
+    entry.update_function_type()
+    return ir.print_generic(module)
+
+
+@pytest.fixture
+def small(monkeypatch):
+    """A capacity whose straight-line images hold less than the products of these tests, for the link too."""
+    from atlas_mlir import image_graph
+
+    capacity = dict(image_graph.image_capacity(load_design(SPEC)), frame_bytes=1 << 17)
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *_: capacity)
+    return capacity
+
+
+@pytest.mark.parametrize("lanes, returned, taken", [
+    (SILU, (), 6),
+    ((*SILU, ("scale", 6, "port")), (), 7),  # a gate reads a tile of its own from a port
+    ((*SILU, ("peak", 6)), (), 0),  # a loop runs no reduction, and nothing moves less without it
+    (SILU, (0,), 0),  # the product leaves too, and a loop stores one result for each chain
+    ((*SILU, ("scale", 0, 6)), (6,), 0),  # so does every shorter tail
+    ((*SILU, ("scale", 6, 0x3A80)), (6,), 6),  # the first value to leave ends the tail, and the last lanes stay behind
+])
+def test_a_loop_runs_the_lanes_behind_its_chains(deployed, tmp_path, small, lanes, returned, taken):
+    from atlas_mlir.image_graph import _bytes, _looped, link, plan_images
+    from merlin.runtime.device_image import load_image
+
+    design, cases = deployed
+    source, products = tmp_path / "lanes.mlir", 2 * 9 * 13
+    source.write_text(_with_lanes(design, _grid(design, 2, 9, 13), lanes, returned))
+    program, capacity = PlacedProgram(source.read_text(), design), small
+    plan = list(plan_images(program, capacity))
+    rows = [program.dispatches[i] for i in plan[0]]
+    chains = _looped(program, rows, capacity)
+    assert len(rows) == products + 18 * taken and {len(chain["finish"]) for chain in chains} == {taken}
+    today = [range(products), range(products, len(program.dispatches))]
+    moved, before = (sum(_bytes(ports) for image in images
+                         for ports in program.image_ports([program.dispatches[i] for i in image]))
+                     for images in (plan, today))
+    assert moved < before if taken else moved == before
+    record = link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                  context=cases[0]["source"].with_name("context.json"))
+    # The image compiler has run the loop against a replay of its tiles.
+    compiled = load_image(tmp_path / "linked" / record["groups"][0]["symbol"] / "compiled/compile.json", design)
+    assert "loop" in compiled.abi and len(record["groups"]) == len(plan)
+
+
+def test_lanes_of_two_chains_do_not_follow_a_loop(small):
+    from atlas_mlir.image_graph import _looped, plan_images
+
+    design = load_design(SPEC)
+    text = _with_lanes(design, _grid(design, 2, 9, 13), (("scale", 0, "port"),))
+    module = ir.parse(text)
+    calls = [op for op in ir.entry_function(module).body.block.ops if isinstance(op, CallOp)]
+    for call, other in zip(calls[-18:], calls[12:-18:13]):  # every lane reads its chain and the first one
+        call.operands[1] = calls[12].results[0] if other is not calls[12] else calls[25].results[0]
+    program = PlacedProgram(ir.print_generic(module), design)
+    assert next(iter(plan_images(program, small))) == tuple(range(2 * 9 * 13))
+    assert _looped(program, program.dispatches, small) is None
+
+
+def _launched(source, design, cases):
+    """The launches of a program, linked with room for all its images in one."""
+    from atlas_mlir.image_graph import link
+    from atlas_mlir_native.launch_link import launch_groups
+    from merlin.runtime.device_image import load_image
+
+    out = source.parent / "linked"
+    record = link(source, out, design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
+    images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
+              for group in record["groups"]}
+    calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
+    return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
+
+
+@pytest.mark.parametrize("gate, taken", [("made", 17), ("read", 0)])
+def test_a_gate_that_another_image_has_stays_out_of_a_loop(deployed, tmp_path, small, gate, taken):
+    """The gates of a loop stand in one range, where a tile that an image before it makes or reads cannot stand too."""
+    from atlas_mlir.image_graph import plan_images
+    from merlin.compiler.placement import outlined
+
+    (design, cases), products = deployed, 2 * 9 * 13
+    module = ir.parse(_with_lanes(design, _grid(design, 2, 9, 13), (("scale", 0, "port"),)))
+    block, lane = ir.entry_function(module).body.block, outlined.dispatches(module)[products]
+    own, other = lane.call.operands[1], block.insert_arg(lane.call.operands[1].type, len(block.args))
+    early = outlined.insert(module, [own, other], [own.type], lane.function.body.clone(), lane.attributes)
+    block.insert_op_before(early, block.first_op)
+    if gate == "made":
+        lane.call.operands[1] = early.results[0]
+    else:
+        block.last_op.operands = [*block.last_op.operands, early.results[0]]
+    ir.entry_function(module).update_function_type()
+    source = tmp_path / "gate.mlir"
+    source.write_text(ir.print_generic(module))
+    loop = next(image for image in plan_images(PlacedProgram(source.read_text(), design), small) if 1 in image)
+    assert len(loop) == products + taken and products + 1 not in loop
+    assert _launched(source, design, cases) == 1
+
+
+def _with_biases(design, text, own):
+    """A grid whose chains add one shared tile each and then multiply by a gate of their own. An early lane that leaves the
+    program makes the tile, or reads it where it is their `own` port."""
+    from merlin.compiler.placement import outlined
+
+    module = ir.parse(_with_lanes(design, text, (("bias", 0, "port"), ("scale", 1, "port"))))
+    block, rows = ir.entry_function(module).body.block, outlined.dispatches(module)
+    chains = len(block.last_op.operands)
+    first = len(rows) - 2 * chains
+    lanes = [row.call for row in rows[first:first + chains]]
+    port, other = lanes[0].operands[1], block.insert_arg(lanes[0].operands[1].type, len(block.args))
+    early = outlined.insert(module, [port, other], [port.type], rows[first].function.body.clone(), rows[first].attributes)
+    block.insert_op_before(early, block.first_op)
+    for n, lane in enumerate(lanes):
+        lane.operands[1] = port if own else early.results[0]
+        lane.detach()
+        block.insert_op_after(lane, rows[(n + 1) * first // chains - 1].call)
+    block.last_op.operands = [*block.last_op.operands, early.results[0]]
+    for arg in [arg for arg in block.args if not arg.uses]:
+        block.erase_arg(arg)
+    ir.entry_function(module).update_function_type()
+    return ir.print_generic(module)
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_the_bias_that_another_image_has_keeps_gates_out_of_a_loop(deployed, tmp_path, small, own):
+    """With a gate for each chain the bias would stand in one range with them, away from its place in the launch."""
+    from atlas_mlir.image_graph import plan_images
+
+    design, cases = deployed
+    source = tmp_path / "bias.mlir"
+    source.write_text(_with_biases(design, _grid(design, 2, 9, 13), own))
+    assert [*map(len, plan_images(PlacedProgram(source.read_text(), design), small))] == [1, 14 * 18, 18]
+    assert _launched(source, design, cases) == 1
+
+
+def test_a_loop_that_would_move_the_bias_of_another_image_stays_cut_along_its_steps():
+    from atlas_mlir.image_graph import image_capacity, plan_images
+
+    design = load_design(SPEC)
+    program = PlacedProgram(_with_biases(design, _grid(design, 2, 9, 45), True), design)
+    assert [*map(len, plan_images(program, image_capacity(design)))] == [558, 289]
+
+
+def test_a_bias_counts_alike_inside_its_chain_and_behind_all_chains():
+    """All chains end with one bias and two gates. The bias of the last chain stands right behind it, all others behind all
+    chains."""
+    from atlas_mlir.image_graph import _ends, _looped, _reloads, image_capacity
+    from merlin.compiler.placement import outlined
+
+    design = load_design(SPEC)
+    ends = ("bias", 0, "port"), ("scale", 1, "port"), ("scale", 2, "port")
+    module = ir.parse(_with_lanes(design, _grid(design, 2, 9, 13), ends))
+    block = ir.entry_function(module).body.block
+    lanes = [row.call for row in outlined.dispatches(module)[2 * 9 * 13:]]
+    for n, lane in enumerate(lanes):
+        lane.operands[1] = lanes[n - n % 18].operands[1]
+    lanes[17].detach()
+    block.insert_op_before(lanes[17], lanes[0])
+    for arg in [arg for arg in block.args if not arg.uses]:
+        block.erase_arg(arg)
+    ir.entry_function(module).update_function_type()
+    program, capacity = PlacedProgram(ir.print_generic(module), design), image_capacity(design)
+    chains = _looped(program, program.dispatches, capacity)
+    assert sorted(len(chain["tail"]) for chain in chains) == [2, *[3] * 17]
+    assert len(_ends(chains, capacity)[0]) == 1 and _reloads(chains, capacity) == 0
+
+
+@pytest.mark.parametrize("shared, taken", [(1, 7), (5, 0)])
+def test_the_tiles_that_every_round_loads_count_each_time(small, tmp_path, shared, taken):
+    """Gates that all chains share are loaded at the end of each of nine rounds, since another gate changes there."""
+    from atlas_mlir.image_graph import _bytes, _looped, _reloads, plan_images
+    from test_loop_image import image, lower, native
+
+    design, first = load_design(SPEC), 2 * 9 * 13
+    lanes = SILU if shared == 1 else ()
+    gates = tuple(("scale", len(lanes) + n, "port") for n in range(shared + (shared > 1)))
+    module = ir.parse(_with_lanes(design, _grid(design, 2, 9, 13), (*lanes, *gates)))
+    block = ir.entry_function(module).body.block
+    calls = [op for op in block.ops if isinstance(op, CallOp)][first + 18 * len(lanes):]
+    for n in range(shared):
+        for call in calls[18 * n + 1:18 * (n + 1)]:
+            call.operands[1] = calls[18 * n].operands[1]
+    if shared == 1:  # The scale of the last chain differs, so no two rounds end alike.
+        calls[-1].operands[1] = block.insert_arg(calls[0].operands[1].type, len(block.args))
+    for arg in [arg for arg in block.args if not arg.uses]:
+        block.erase_arg(arg)
+    ir.entry_function(module).update_function_type()
+    program = PlacedProgram(ir.print_generic(module), design)
+    rows, everything = program.dispatches, tuple(range(len(program.dispatches)))
+    assert len(next(iter(plan_images(program, small)))) == first + 18 * taken
+    again = _reloads(_looped(program, rows, small), small)
+    _, slices, _ = program.image_graph({everything: "atlas_image_0"})
+    tiles = native.lower_placed_tiles(slices["atlas_image_0"], [])[0]
+    virtual, abi = lower(tmp_path, tiles)
+    timing = native.check_loop(tiles, image(tmp_path, virtual), abi)
+    assert "loop" in abi and again
+    assert sum(event["bytes"] for event in timing["dma"]) == again + sum(map(_bytes, program.image_ports(rows)))
+
+
+def test_a_refused_tail_goes_back_to_images_of_its_own(deployed, tmp_path, small, monkeypatch, capsys):
+    """Where the compiler refuses a loop with its tails, the products stay a loop and the lanes run behind it."""
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    source, products = tmp_path / "lanes.mlir", 2 * 9 * 13
+    source.write_text(_with_lanes(design, _grid(design, 2, 9, 13), SILU))
+    program, compile_oot = PlacedProgram(source.read_text(), design), image_graph.compile_oot
+    calls = len(program.dispatches)
+    assert [*map(len, image_graph.plan_images(program, small))] == [calls]
+
+    def compiler(root, path, *args, **kwargs):
+        if len(PlacedProgram(path.read_text(), design).dispatches) == calls:
+            raise RuntimeError("spill rewrite work limit reached")
+        return compile_oot(root, path, *args, **kwargs)
+
+    monkeypatch.setattr(image_graph, "compile_oot", compiler)
+    record = image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                              context=cases[0]["source"].with_name("context.json"))
+    assert "atlas_image_0 is cut again, the compiler refused it" in capsys.readouterr().err
+    assert [len(group["indices"]) for group in record["groups"]] == [products, calls - products]
+
+
+def test_a_refused_loop_loses_its_packs_and_then_its_tails(deployed):
+    from atlas_mlir.image_graph import _recut, image_capacity
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    text = _with_lanes(design, _grid(design, 2, 16, 8, pack=pack), SILU)
+    program, planned = _planned(ir.parse(text), design)
+    capacity, end = image_capacity(design), 272 + 6 * 32
+    assert _spans(planned) == [[(0, end)]]
+    plan = _recut(program, dict.fromkeys(planned, "loop"), {"loop"}, capacity)
+    assert _spans(plan) == [[(0, 16)], [(16, end)]]
+    packs, loop = plan
+    plan = _recut(program, {packs: "packs", loop: "loop"}, {"loop"}, capacity)
+    assert _spans(plan)[:2] == [[(0, 16)], [(16, 272)]] and sorted(i for image in plan for i in image) == [*range(end)]
 
 
 def _packed_between(design, pack, rows, columns, depth):
@@ -1589,6 +1870,20 @@ def test_the_planner_counts_the_ends_that_the_compiler_makes(deployed, tmp_path,
     assert [_looped(program, program.dispatches, size) is not None for size in room] == [False, True]
     monkeypatch.setattr(image_graph, "LOOP_CALLS", len(everything) - 1)
     assert _looped(program, program.dispatches, capacity) is None
+
+
+def test_the_planner_counts_the_tiles_that_the_ends_of_a_loop_load(tmp_path):
+    """Eight rows meet 24 columns, and a gate with a tile of its own ends each chain, behind six lanes."""
+    from atlas_mlir.image_graph import _loop_words, _looped, image_capacity
+    from test_loop_image import image, lower, native
+
+    design = load_design(SPEC)
+    program = PlacedProgram(_with_lanes(design, _grid(design, 8, 24, 4), (*SILU, ("scale", 6, "port"))), design)
+    rows, capacity = program.dispatches, image_capacity(design)
+    _, slices, _ = program.image_graph({tuple(range(len(rows))): "atlas_image_0"})
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    words = len(image(tmp_path, virtual)) // 4
+    assert "loop" in abi and words < _loop_words(rows, _looped(program, rows, capacity), capacity) < words * 1.4
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
