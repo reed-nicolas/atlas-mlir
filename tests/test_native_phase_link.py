@@ -33,6 +33,7 @@ def test_native_phase_call_offsets_are_section_local():
     REFERENCE.replace("expf", "dlsym"),
     REFERENCE.replace("expf", "expf + 0x4"),
     REFERENCE.replace("jalr   ra", "jalr   a0"),
+    REFERENCE.replace("jalr   ra", "jr     t1"),
     REFERENCE.replace("R_RISCV_CALL_PLT expf", "R_RISCV_RELAX *ABS*"),
     REFERENCE + "2f4: jr a0\n",
 ])
@@ -46,6 +47,17 @@ def test_phase_refuses_non_newlib_symbol_by_name():
 
     with pytest.raises(Refusal, match="unverified call to vendor_exp"):
         phase_library_calls(REFERENCE.replace("expf", "vendor_exp"), admitted=("expf",))
+
+
+def test_phase_admits_the_copies_of_the_optimizer_and_no_other():
+    from atlas_mlir.deploy import Refusal
+
+    tail = REFERENCE.replace("auipc  ra", "auipc  t1").replace("jalr   ra", "jr     t1")
+    for code in (REFERENCE, tail):
+        for call in ("memcpy", "memset"):
+            assert phase_library_calls(code.replace("expf", call), admitted=PHASE_CALLS) == {call}
+        with pytest.raises(Refusal, match="unverified call to memmove"):
+            phase_library_calls(code.replace("expf", "memmove"), admitted=PHASE_CALLS)
 
 
 def test_a_phase_counts_the_same_frame_for_either_exponential(tmp_path):
