@@ -392,6 +392,23 @@ def test_a_launch_needs_fewer_cycles_than_the_host_polls(cumsum, tmp_path, monke
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
+def test_deploy_refuses_a_launch_that_reads_a_bit_of_vmem_which_nothing_wrote(cumsum, tmp_path, monkeypatch):
+    """The bit is 0 where each image runs alone and in the application's launches, so only the joined launch shows it."""
+    from atlas_mlir.deploy import deploy, Refusal
+    from atlas_mlir.exactness import penguin_model
+
+    run_at = penguin_model.run_at
+
+    def unwritten(*args, vmem_fill=penguin_model.VMEM_FILL, **kwargs):
+        run, memory = run_at(*args, vmem_fill=vmem_fill, **kwargs)
+        return run, bytes([memory[0] ^ vmem_fill & 2]) + memory[1:]
+
+    assert not penguin_model.VMEM_FILL & 2
+    monkeypatch.setattr(penguin_model, "run_at", unwritten)
+    with pytest.raises(Refusal, match="launch differs from its images run alone"):
+        deploy(cumsum.root, out=tmp_path / "deployment")
+
+
 def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
     from atlas_mlir.deploy import deploy
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest

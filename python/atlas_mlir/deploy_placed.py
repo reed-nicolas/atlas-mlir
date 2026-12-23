@@ -561,7 +561,7 @@ class PlacedStages:
             from atlas_mlir_native.authored_application import MAX_POLLS
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
-            from .exactness.penguin_model import IMAGE_MAX_CYCLES, run_at
+            from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_FILL, run_at
 
             initial, expected, moved = {}, {}, []
             arena, constants = self.constants
@@ -603,8 +603,11 @@ class PlacedStages:
             ports = [port for _, port in launch.constants]
             spans = constant_spans(dict(input_addresses=[port['address'] for port in ports],
                                         input_payload_bytes=[port['bytes'] for port in ports]), arena, arena + len(constants))
+            # Each image alone starts with a VMEM of zeros, and the application's launches with VMEM_FILL. Its complement here
+            # gives each bit that nothing wrote both values.
             run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
-                                 scratch=root, constants=[(at, constants[at - arena:end - arena]) for at, end in spans])
+                                 vmem_fill=VMEM_FILL ^ 0xFF, scratch=root,
+                                 constants=[(at, constants[at - arena:end - arena]) for at, end in spans])
             if run.cycles >= MAX_POLLS:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and the host waits for fewer than {MAX_POLLS}')
