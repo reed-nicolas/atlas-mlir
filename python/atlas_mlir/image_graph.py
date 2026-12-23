@@ -312,22 +312,24 @@ def _looped(program, rows, capacity):
     return None
 
 
-def _launches(program, images, capacity):
+def _image_words(program, image, capacity):
+    """An estimate of the words of one image, fitted to compiled images: 8 for a call, 7 for an input port, 14 for an
+    output port, and 60 for a pack, `_loop_words` for a loop, or `_exponent_words`."""
+    rows = [program.dispatches[i] for i in image]
+    if chains := _looped(program, rows, capacity):
+        return _loop_words(rows, chains, capacity)
+    inputs, outputs = program.image_ports(rows)
+    return _exponent_words(rows) or _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
+
+
+def _launches(program, images, capacity, words=None):
     """An estimate of the launches that the images of one device run take.
 
-    A launch ends where the next image no longer fits the instruction memory. The words of an image are fitted to
-    compiled images: 8 for a call, 7 for an input port, 14 for an output port, and 60 for a pack, `_loop_words` for a
-    loop, or `_exponent_words`. A wrong estimate here costs a launch and never a result.
+    A launch ends where the next image no longer fits the instruction memory. The words of each image are counted here
+    where the caller has not done it. A wrong estimate here costs a launch and never a result.
     """
     launches, room = 0, 0
-    for image in images:
-        rows = [program.dispatches[i] for i in image]
-        if chains := _looped(program, rows, capacity):
-            words = _loop_words(rows, chains, capacity)
-        else:
-            inputs, outputs = program.image_ports(rows)
-            words = _exponent_words(rows) or (
-                _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs))
+    for words in words or [_image_words(program, image, capacity) for image in images]:
         if 4 * words > room:
             launches, room = launches + 1, capacity["imem_bytes"]
         room -= 4 * words
@@ -337,8 +339,9 @@ def _launches(program, images, capacity):
 def _loop_cuts(program, rows, chains, capacity):
     """Cut a product into rectangles for the native loop, or return None.
 
-    One image takes the packs with the whole rectangle. Otherwise the packs keep their own images, and each
-    further image takes the largest rectangle of following chains that the loop holds.
+    One image takes the packs with the whole rectangle. Otherwise the packs get images of their own here, which
+    `_with_packs` can join to the loops, and each further image takes the largest rectangle of following chains that the
+    loop holds.
     """
     if _rectangle(chains) and _held(program, rows, chains, capacity):
         return [0, len(rows)]
@@ -358,6 +361,24 @@ def _loop_cuts(program, rows, chains, capacity):
         cuts.append(chains[best - 1]["end"])
         first = best
     return cuts
+
+
+def _with_packs(program, images, capacity):
+    """Let each loop make the packs that it reads, so that no code tile leaves another image for it. A loop takes all of
+    them, or none where they would not leave it a loop, as with a pack that something else reads too."""
+    rows, images, packs = program.dispatches, [*map(set, images)], defaultdict(list)
+    place = {rows[i].call: n for n, image in enumerate(images) for i in image}
+    for i in chain.from_iterable(images):
+        if rows[i].mapping == "pack_fp8":
+            for n in {place[use.operation] for use in rows[i].call.results[0].uses if use.operation in place}:
+                packs[n].append(i)
+    for n, made in packs.items():
+        image = images[n].union(made)
+        if _looped(program, [rows[i] for i in sorted(image)], capacity):
+            for i in made:
+                images[place[rows[i].call]].discard(i)
+            images[n] = image
+    return [sorted(image) for image in images if image]
 
 
 def _cuts(program, rows, capacity):
@@ -464,8 +485,8 @@ def _split(program, images, capacity):
 def plan_images(program, capacity):
     """Pack adjacent dispatches up to each host or unit boundary.
 
-    The program stays as it is. A split along K can give an image dispatches that are not adjacent yet, and the images
-    then list them in the order in which order_by_plan has to place their calls.
+    The program stays as it is. A split along K, or a loop that makes its own packs, can give an image dispatches that
+    are not adjacent yet, and the images then list them in the order in which order_by_plan has to place their calls.
     """
     rows = program.dispatches
     selection = {}
@@ -477,15 +498,20 @@ def plan_images(program, capacity):
     def straight(start, end):
         return _split(program, images(start, _cuts(program, rows[start:end], capacity)), capacity) if start < end else []
 
+    @cache
+    def counted(image):
+        ports = program.image_ports([rows[i] for i in image])
+        return _image_words(program, image, capacity), sum(map(_bytes, ports))
+
     def cost(plan):
-        return (_launches(program, plan, capacity),
-                sum(_bytes(ports) for image in plan for ports in program.image_ports([rows[i] for i in image])))
+        counts = [counted(tuple(image)) for image in plan]
+        return _launches(program, plan, capacity, [words for words, _ in counts]), sum(moved for _, moved in counts)
 
     for first, end in _runs(rows, capacity):
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
         # bytes. Loops are cut in the given order of the calls. What stands between them shares tiles, so it is cut as one
         # stretch. A product does not show which launches it shares, so the run is also compared as straight-line images
-        # and with every loop.
+        # and with every loop, and each of these plans with the packs in the loops that read them.
         plan, every, start, after = [], [], first, first
         for a, b, chains in _products(rows[first:end]):
             a, b = first + a, first + b
@@ -499,6 +525,7 @@ def plan_images(program, capacity):
         plans = [straight(first, end)]
         if every:
             plans += [plan + straight(start, end), every + straight(after, end)]
+            plans += [_with_packs(program, choice, capacity) for choice in plans]
         best = min(plans, key=cost)
         for image in best:
             selection[tuple(image)] = f"atlas_image_{len(selection)}"
@@ -562,15 +589,21 @@ def _ordered(text, program, plan, design):
 
 
 def _recut(program, selection, refused, capacity):
-    """Cut each refused image in two at the chain end nearest its middle. A loop becomes the straight-line images that
-    it was planned against, so the images can list their dispatches in another order, as those of plan_images do."""
+    """Cut each refused image in two at the chain end nearest its middle. A loop loses its packs first, and becomes
+    straight-line images when it is refused without them. These can list their dispatches in another order, as the images
+    of plan_images do."""
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
             groups.append(indices)
             continue
         rows = [program.dispatches[i] for i in indices]
-        if _looped(program, rows, capacity):
+        if chains := _looped(program, rows, capacity):
+            # The packs leave the loop first, since a loop without them holds fewer values at once.
+            if first := chains[0]["first"]:
+                cuts = [*_cuts(program, rows[:first], capacity), len(rows)]
+                groups += [indices[a:b] for a, b in zip(cuts, cuts[1:])]
+                continue
             cuts = _cuts(program, rows, capacity)
             images = [*map(tuple, _split(program, [indices[a:b] for a, b in zip(cuts, cuts[1:])], capacity))]
             if images != [indices]:
