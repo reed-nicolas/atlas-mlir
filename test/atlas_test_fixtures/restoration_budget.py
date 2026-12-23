@@ -11,16 +11,7 @@ from collections import Counter, defaultdict
 from math import prod
 import re
 
-
-from .limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT as MAX_INSTRUCTIONS
-# Full scalar admission remains available for small images. Larger images have
-# an explicit zero fallback budget and report a domain/resource refusal instead.
-MAX_SCALAR_TILES = 2
-
-
-def fallback_tiles(plan):
-    count = prod(plan.batch_shape) * ((plan.m + 31)//32) * ((plan.n + 31)//32)
-    return count if count <= MAX_SCALAR_TILES else 0
+from atlas_mlir_native.limits import DEFAULT_FUNCTIONAL_INSTRUCTION_LIMIT as MAX_INSTRUCTIONS
 
 
 def _natural_loops(successors, entry):
@@ -269,7 +260,7 @@ def instruction_bound(source, machine, program, *, max_instructions=None,
     producer; this routine adds the stricter per-launch resource admission.
     """
     if max_instructions is None:
-        from .limits import functional_instruction_limit
+        from atlas_mlir_native.limits import functional_instruction_limit
         max_instructions = functional_instruction_limit()
     if type(max_instructions) is not int or max_instructions <= 0:
         raise ValueError('instruction bound: invalid instruction limit')

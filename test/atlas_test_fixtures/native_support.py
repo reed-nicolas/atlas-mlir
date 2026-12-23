@@ -1,4 +1,4 @@
-"""Atlas tool invocation and memory contracts shared by native publishers."""
+"""Atlas tool invocation and memory contracts for tests of the native tools."""
 
 from functools import lru_cache
 import hashlib
@@ -9,8 +9,7 @@ import sys
 
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
-from .soc import SOC
-
+from atlas_mlir_native.soc import SOC
 
 
 TILE_BYTES = 2048
@@ -18,7 +17,6 @@ TILE_BYTES = 2048
 # Deployments select io_memory_base from the declared SoC instead.
 DRAM_BASE = SOC.memory_region("ddr").base + 0x10000000
 DRAM_SLOTS = 128
-
 
 
 def io_memory_base():
@@ -32,7 +30,7 @@ def io_memory_base():
 def validate_io_window(base=None, size=None):
     """Check the complete allocation window against DMA and installed capacity."""
     from atlas_mlir_native.options import current_codegen_options
-    from .memory_windows import dma_span_in_window
+    from atlas_mlir_native.memory_windows import dma_span_in_window
 
     options = current_codegen_options()
     base = io_memory_base() if base is None else base
@@ -138,7 +136,7 @@ def _with_program_size_limit(arguments, budget):
 def _run(command: list[str], *, input_text: str, diagnostics: list[str] | None = None) -> str:
     from atlas_mlir_native.options import current_codegen_options
 
-    from .work_budget import CountedWorkExhausted, TOOL_HANG_GUARD_SECONDS
+    from atlas_mlir_native.work_budget import CountedWorkExhausted, TOOL_HANG_GUARD_SECONDS
 
     command = _with_program_size_limit(
         command, current_codegen_options().program_size_limit_bytes)

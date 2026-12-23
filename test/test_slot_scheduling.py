@@ -3,7 +3,7 @@ import json
 
 import numpy as np
 from penguin_application import execute
-from atlas_mlir_native.native_support import DRAM_BASE, NATIVE_CHECKS, NATIVE_PIPELINES
+from atlas_test_fixtures.native_support import DRAM_BASE, NATIVE_CHECKS, NATIVE_PIPELINES
 from test_virtual_scheduling import (
     S,
     T,

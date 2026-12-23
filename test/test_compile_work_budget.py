@@ -3,7 +3,7 @@ import subprocess
 from unittest.mock import patch
 
 import pytest
-from atlas_mlir_native.native_support import _run
+from atlas_test_fixtures.native_support import _run
 from atlas_mlir_native import work_budget
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 
