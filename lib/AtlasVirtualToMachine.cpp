@@ -250,6 +250,8 @@ public:
     (*emitted)->setAttr("atlas.output_dram_base", builder.getI64IntegerAttr(abi.outputBase));
     if (auto bytes = function->getAttr("atlas.output_dram_bytes"))
       (*emitted)->setAttr("atlas.output_dram_bytes", bytes);
+    if (auto loop = function->getAttr(kAtlasProductLoop))
+      (*emitted)->setAttr(kAtlasProductLoop, loop);
     (*emitted)->setAttr("atlas.scalar_arg_regs", builder.getDenseI32ArrayAttr(allocation.scalarArguments()));
     if (controlBase)
       (*emitted)->setAttr("atlas.control_dram_base", builder.getI64IntegerAttr(*controlBase));
@@ -645,6 +647,34 @@ private:
     emit<VLoadOp>(loc, dst, /*base=*/fixed().inputBaseReg, /*offset=*/0, "raw");
   }
 
+  void inputRow(unsigned dst, unsigned index, Location loc) {
+    uint32_t word = fixed().inputWord + index * kAtlasBF16TileWords;
+    unsigned base = fixed().inputBaseReg, dram = fixed().inputDramReg;
+    unsigned tmp = fixed().tensorTemporary;
+    constexpr unsigned bytes = kAtlasBF16RowBytes / 2;
+    // Column max broadcasts the first 16 lanes over 63 rows of negative infinity.
+    emit<VLIOp>(loc, "all", tmp, BF16RowCommands::PadBits);
+    materializeScalar(base, word, loc);
+    emit<VStoreOp>(loc, tmp, base, 0, "raw");
+    materializeScalar(fixed().halfSizeReg, bytes, loc);
+    for (unsigned half : {1u, 0u}) {
+      materializeScalar(base, word, loc);
+      materializeScalar(dram, abi.inputAddress(index) + half * bytes, loc);
+      emit<DMAOp>(loc, "load", fixed().loadChannel, base, dram, fixed().halfSizeReg);
+      emit<DMAWaitOp>(loc, fixed().loadChannel);
+      emit<VLoadOp>(loc, tmp, base, 0, "raw");
+      emit<VPUReduceOp>(loc, "col_max", dst, tmp);
+      // Save the high half before the second reduction overwrites it.
+      if (half) {
+        materializeScalar(base, word + kAtlasRegisterWords, loc);
+        emit<VStoreOp>(loc, dst + 1, base, 0, "raw");
+      }
+    }
+    materializeScalar(fixed().halfSizeReg, kAtlasRegisterBytes, loc);
+    materializeScalar(base, word + kAtlasRegisterWords, loc);
+    emit<VLoadOp>(loc, dst + 1, base, 0, "raw");
+  }
+
   void outputHalf(unsigned src, uint64_t index, unsigned half, Location loc) {
     uint32_t scratchWord = static_cast<uint32_t>(
         fixed().outputWord + index * kAtlasBF16TileWords + half * kAtlasRegisterWords);
@@ -836,7 +866,8 @@ private:
   LogicalResult lowerOperation(Operation &op) {
     Location loc = op.getLoc();
     if (auto pack = dyn_cast<VirtualRawPackFP8Op>(op)) {
-      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc);
+      // The CFG contract requires this address load for each pack.
+      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc, /*forceIssue=*/true);
       emit<ScalarStoreOp>(loc, "sw", scalar(pack.getScale()), fixed().outputBaseReg, 0);
       tagTileCommand();
       emit<ScalarLoadOp>(loc, "seld", fixed().scaleReg, fixed().outputBaseReg, 0);
@@ -979,6 +1010,10 @@ private:
       ++nextTileCommand; // its DMA.WAIT, which insert-atlas-dma-waits issues
       return success();
     }
+    if (auto row = dyn_cast<VirtualInputBF16RowOp>(op)) {
+      inputRow(tile(row.getValue()), row.getIndex(), loc);
+      return success();
+    }
     if (auto input = dyn_cast<VirtualInputBF16Op>(op)) {
       uint64_t index = input.getIndexAttr().getValue().getZExtValue();
       for (unsigned half = 0; half < 2; ++half)
@@ -1056,6 +1091,11 @@ private:
     }
     if (auto pack = dyn_cast<VirtualPackFP8Op>(op))
       return lowerPack(pack);
+    if (auto pack = dyn_cast<VirtualStaticRawPackFP8Op>(op)) {
+      emit<ScalarLoadOp>(loc, "seli", fixed().scaleReg, 0, pack.getScaleCode());
+      emit<VPUPackOp>(loc, "bf16_to_fp8", fp8(pack.getResult()), tile(pack.getSrc()), fixed().scaleReg);
+      return success();
+    }
     if (auto roundtrip = dyn_cast<VirtualPackRoundTripBF16Op>(op)) {
       // PACK establishes the exact quantized alphabet before UNPACK restores
       // the original physical BF16 half rows at unit scale.
