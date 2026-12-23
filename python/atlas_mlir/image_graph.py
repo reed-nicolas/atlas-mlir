@@ -176,8 +176,8 @@ def _chains(rows):
         else:
             takes = row.mapping == "relu" or row.mapping == "bias" and len(operands) == 2 or (
                 row.mapping == "scale" and len(operands) == 1 and row.elementwise().immediate_bits is not None)
-            # A bias adds to its chain as either operand of the sum.
-            second = row.mapping == "bias" and len(operands) == 2 and operands[0] not in ends
+            # A bias adds to its chain as either operand of the sum, and the other one can come from an earlier chain.
+            second = row.mapping == "bias" and len(operands) == 2 and ends.get(operands[0]) not in chains[-1:]
             value = operands[2 if row.mapping == "mxu1_matmul" else second]
             follows = (row.mapping == "mxu1_matmul" or takes) and value.has_one_use()
             chain = ends.pop(value, None) if follows else None
