@@ -1262,15 +1262,15 @@ def small(monkeypatch):
     return capacity
 
 
-@pytest.mark.parametrize("lanes, returned, taken", [
-    (SILU, (), 6),
-    ((*SILU, ("scale", 6, "port")), (), 7),  # a gate reads a tile of its own from a port
-    ((*SILU, ("peak", 6)), (), 0),  # a loop runs no reduction, and nothing moves less without it
-    (SILU, (0,), 0),  # the product leaves too, and a loop stores one result for each chain
-    ((*SILU, ("scale", 0, 6)), (6,), 0),  # so does every shorter tail
-    ((*SILU, ("scale", 6, 0x3A80)), (6,), 6),  # the first value to leave ends the tail, and the last lanes stay behind
+@pytest.mark.parametrize("lanes, returned, taken, fewer", [
+    (SILU, (), 6, True),
+    ((*SILU, ("scale", 6, "port")), (), 7, True),  # a gate reads a tile of its own from a port
+    ((*SILU, ("peak", 6)), (), 6, False),  # a loop runs no reduction, so as many bytes move, and only words are saved
+    (SILU, (0,), 0, False),  # the product leaves too, and a loop stores one result for each chain
+    ((*SILU, ("scale", 0, 6)), (6,), 0, False),  # so does every shorter tail
+    ((*SILU, ("scale", 6, 0x3A80)), (6,), 6, True),  # the first value to leave ends the tail, the last lanes stay behind
 ])
-def test_a_loop_runs_the_lanes_behind_its_chains(deployed, tmp_path, small, lanes, returned, taken):
+def test_a_loop_runs_the_lanes_behind_its_chains(deployed, tmp_path, small, lanes, returned, taken, fewer):
     from atlas_mlir.image_graph import _bytes, _looped, link, plan_images
     from merlin.runtime.device_image import load_image
 
@@ -1286,7 +1286,7 @@ def test_a_loop_runs_the_lanes_behind_its_chains(deployed, tmp_path, small, lane
     moved, before = (sum(_bytes(ports) for image in images
                          for ports in program.image_ports([program.dispatches[i] for i in image]))
                      for images in (plan, today))
-    assert moved < before if taken else moved == before
+    assert moved < before if fewer else moved == before
     record = link(source, tmp_path / "linked", design=design, design_path=SPEC,
                   context=cases[0]["source"].with_name("context.json"))
     # The image compiler has run the loop against a replay of its tiles.
@@ -1306,6 +1306,28 @@ def test_lanes_of_two_chains_do_not_follow_a_loop(small):
     program = PlacedProgram(ir.print_generic(module), design)
     assert next(iter(plan_images(program, small))) == tuple(range(2 * 9 * 13))
     assert _looped(program, program.dispatches, small) is None
+
+
+def test_a_loop_is_taken_where_its_words_save_more_than_its_bytes_cost():
+    """Either plan takes two images and one launch, since every last lane reads two chains. The host loads each word."""
+    from atlas_mlir.image_graph import WORD_BYTES, _cuts, _image_cost, _looped, _split, image_capacity, plan_images
+
+    design, chains = load_design(SPEC), 8
+    module = ir.parse(_with_lanes(design, _grid(design, 1, chains, 16), (("scale", 0, 0x3A80), ("bias", 1, "port"),
+                                                                         ("bias", 2, "port"))))
+    calls = [op for op in ir.entry_function(module).body.block.ops if isinstance(op, CallOp)]
+    ends = [call.results[0] for call in calls[-2 * chains:-chains]]
+    for call, other in zip(calls[-chains:], [*ends[1:], ends[0]]):
+        call.operands[1] = other
+    program = PlacedProgram(ir.print_generic(module), design)
+    capacity = dict(image_capacity(design), frame_bytes=3 << 16)
+    plan = list(plan_images(program, capacity))
+    cuts = _cuts(program, program.dispatches, capacity)
+    straight = _split(program, [range(a, b) for a, b in zip(cuts, cuts[1:])], capacity)
+    (words, moved), (more, fewer) = (map(sum, zip(*(_image_cost(program, image, capacity) for image in images)))
+                                     for images in (plan, straight))
+    assert _looped(program, [program.dispatches[i] for i in plan[0]], capacity) and len(plan) == len(straight)
+    assert moved > fewer and moved + WORD_BYTES * words < fewer + WORD_BYTES * more
 
 
 def _launched(source, design, cases):
@@ -1382,12 +1404,15 @@ def test_the_bias_that_another_image_has_keeps_gates_out_of_a_loop(deployed, tmp
     assert _launched(source, design, cases) == 1
 
 
-def test_a_loop_that_would_move_the_bias_of_another_image_stays_cut_along_its_steps():
+def test_a_longer_loop_leaves_the_bias_of_another_image_in_its_place_too(deployed, tmp_path):
+    """Cut along its steps the product moves fewer bytes, and as one loop it saves more in words."""
     from atlas_mlir.image_graph import image_capacity, plan_images
 
-    design = load_design(SPEC)
-    program = PlacedProgram(_with_biases(design, _grid(design, 2, 9, 45), True), design)
-    assert [*map(len, plan_images(program, image_capacity(design)))] == [558, 289]
+    design, cases = deployed
+    source = tmp_path / "bias.mlir"
+    source.write_text(_with_biases(design, _grid(design, 2, 9, 45), True))
+    assert [*map(len, plan_images(PlacedProgram(source.read_text(), design), image_capacity(design)))] == [1, 46 * 18, 18]
+    assert _launched(source, design, cases) == 1
 
 
 def test_a_bias_counts_alike_inside_its_chain_and_behind_all_chains():
@@ -1612,7 +1637,7 @@ def test_a_pack_stays_with_what_makes_its_input(deployed):
     assert cuts() == [(0, 4), (4, 14)]
 
 
-def test_neighbouring_chains_split_k_to_load_each_tile_once():
+def test_neighbouring_chains_split_k_to_load_each_tile_once(straight):
     from atlas_mlir.image_graph import _cuts, image_capacity, order_by_plan, plan_images, rewrite
 
     design = load_design(SPEC)

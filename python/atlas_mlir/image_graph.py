@@ -61,6 +61,9 @@ TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reac
 # compiler took, and they only save compiles: an image that it refuses is cut again.
 # LOOP_CALLS bounds the calls of a loop, since its compile runs it once, 235 s for 65,880 calls.
 HELD_LINES, BLOCK_WORDS, LOOP_CALLS = 12, 10000, 80000
+# What an instruction word costs in port bytes. On the board the host loads a word in about 80 cycles, and Atlas loads a
+# byte in about 9.5.
+WORD_BYTES = 8
 # On the function of a placed pack whose tile the host writes as dense rows. `tools/compile.py` reads it.
 DENSE_ROWS = "atlas.dense_rows"
 
@@ -608,7 +611,8 @@ def plan_images(program, capacity):
 
     def cost(plan):
         counts = [counted(tuple(image)) for image in plan]
-        return _launches(program, plan, capacity, [words for words, _ in counts]), sum(moved for _, moved in counts)
+        return (_launches(program, plan, capacity, [words for words, _ in counts]),
+                sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
