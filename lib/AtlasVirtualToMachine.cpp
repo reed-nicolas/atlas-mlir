@@ -866,7 +866,8 @@ private:
   LogicalResult lowerOperation(Operation &op) {
     Location loc = op.getLoc();
     if (auto pack = dyn_cast<VirtualRawPackFP8Op>(op)) {
-      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc);
+      // The CFG contract requires this address load for each pack.
+      materializeScalar(fixed().outputBaseReg, fixed().packWord * 4, loc, /*forceIssue=*/true);
       emit<ScalarStoreOp>(loc, "sw", scalar(pack.getScale()), fixed().outputBaseReg, 0);
       tagTileCommand();
       emit<ScalarLoadOp>(loc, "seld", fixed().scaleReg, fixed().outputBaseReg, 0);

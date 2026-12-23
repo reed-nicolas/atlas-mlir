@@ -109,6 +109,23 @@ class PackRoundTripTests(unittest.TestCase):
                 with self.subTest(change=name, timed=bool(timing)):
                     assert_boundaries(self, changed, rejects=diagnostic)
 
+    def test_two_live_raw_packs_of_one_tile_each_load_their_scratch_address(self) -> None:
+        dma = '"atlas.virtual_dma_store_fp8"'
+        types = ": (!atlas.virtual_state, !atlas.virtual_fp8, i32, i32) -> !atlas.virtual_state"
+        lines = source().splitlines()
+        first = next(i for i, line in enumerate(lines) if PACK in line)
+        lines[first:first + 1] = [line for name, scale in (("p", 121), ("q", 127)) for line in (
+            f"    %{name}_scale = arith.constant {scale} : i32",
+            f'    %{name} = "atlas.virtual_raw_pack_fp8"(%x, %{name}_scale) '
+            ": (!atlas.virtual_bf16, i32) -> !atlas.virtual_fp8")]
+        last = next(i for i, line in enumerate(lines) if dma in line)
+        lines[last] = lines[last].replace("%done", "%stored")
+        lines[last + 1:last + 1] = ["    %next = arith.constant -1878981632 : i32",
+                                    f"    %done = {dma}(%stored, %q, %next, %bytes) {types}"]
+        machine = self.checked("\n".join(lines) + "\n", "--atlas-compile")
+        self.assertEqual(machine.count('kind = "seld"'), 2)
+        assert_boundaries(self, machine)
+
     def test_automatic_pipeline_removes_scalar_relayout_for_unknown_bf16(self) -> None:
         # Input BF16 carries no finiteness assumption, including at nonunit scale.
         for scale in (0, 119, 122, 127, 128, 246, 247, 254, 255):
