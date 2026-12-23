@@ -183,6 +183,16 @@ def test_bank_and_disjoint_bank(design, name):
         assert len(check_floors(design, program)) == early
 
 
+def test_a_store_waits_until_a_load_leaves_its_bank(design):
+    store = ("VSTORE", {"source": 4, "immediate": 8})
+    boundary(design, ("VLOAD", {"destination": 2}), store, 30)
+    # Offset 2048 is -2048, so the store goes to the bank before the one that the load reads.
+    bank = design.software["configuration"]["vmem_bank_bytes"]
+    program = image(design, ("LUI", {"rd": 1, "upper_immediate": bank // 4 >> 12}), ("VLOAD", {"rs1": 1, "destination": 2}),
+                    ("VSTORE", {"rs1": 1, "source": 4, "immediate": 2048}), ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+    assert not check_floors(design, program)
+
+
 @pytest.mark.parametrize("name", ["VLOAD", "VSTORE", "VTRPOSE_XLU", "VREDSUM_BF16", "VREDMAX_BF16", "VREDMIN_BF16"])
 def test_path(design, name):
     destination = {} if name == "VSTORE" else {"destination": 4}
