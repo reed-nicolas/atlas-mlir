@@ -330,7 +330,8 @@ def test_a_launch_needs_fewer_cycles_than_the_host_polls(cumsum, tmp_path, monke
 
     monkeypatch.setattr(penguin_model, "run_at", slow)
     # One cycle below the bound passes this check, and then differs from the cycles of the application.
-    reason = "launch took other cycles than in the application" if spare else "launch differs from its images run alone"
+    reason = ("launch took other cycles than in the application" if spare else
+              rf"launch of \w+ ran for {MAX_POLLS} cycles, and the host waits for fewer than {MAX_POLLS}")
     with pytest.raises(Refusal, match=reason):
         deploy(cumsum.root, out=tmp_path / "deployment")
 
