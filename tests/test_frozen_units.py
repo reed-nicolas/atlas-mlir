@@ -1636,6 +1636,57 @@ def test_rows_of_tiles_are_taken_once_only_with_the_same_padding():
     assert not clean[24:].isnan().any() and kept[24:].isnan().all()
 
 
+@pytest.mark.parametrize("heads, rows, alone, copies", [
+    (4, 32, False, 1), (128, 1, False, 32), (8, 24, False, 4), (3, 32, True, 3)], ids="one rows heads alone".split())
+def test_the_host_repeats_a_value_only_as_often_as_its_tiles_reach(heads, rows, alone, copies):
+    """Tiles of 24 rows start at three places, so they reach four heads. A site of layout alone keeps its value."""
+    from atlas_mlir_native import window_panels
+
+    class Repeat(torch.nn.Module):
+        def forward(self, x, s):
+            whole = s.expand(1, heads, rows, 32).reshape(-1, 32)
+            return torch.cat([_call.mul_bf16(x[i:i + 32], whole[i:i + 32]) for i in range(0, heads * rows, 32)])
+
+    activate()
+    g = torch.Generator().manual_seed(3)
+    inputs = [torch.randn(heads * rows, 32, generator=g).bfloat16(), torch.randn(1, 1, rows, 32, generator=g).bfloat16()]
+    program = torch.export.export(Repeat(), tuple(inputs))
+    expected = program.module()(*inputs)
+    calls = [node.name for node in program.graph.nodes if node.op == "call_function"]
+    window_panels.panelize(program, {"repeat": calls[:2], "mul": calls[2:]} if alone else {"mul": calls})
+    made, = (node for node in program.graph.nodes if node.target == torch.ops.aten.expand.default)
+    assert made.meta["val"].shape == (1, copies, rows, 32)
+    assert torch.equal(program.module()(*inputs), expected)
+    run = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    run.run(*inputs)
+    layouts = [node for node in run.env if node.target in window_panels._LAYOUT]
+    assert layouts and all(node.meta["val"].stride() == run.env[node].stride() for node in layouts)
+
+
+@pytest.mark.parametrize("shape, use", [
+    ((32, 24), lambda v: v[:24].as_strided((2, 2), (2, 1))), ((32, 24), lambda v: v[:24].exp()),
+    ((32, 0), lambda v: _call.mul_bf16(torch.nn.functional.pad(v[:24], (0, 0, 0, 32)), None, 0x4000)),
+    ((0, 24), lambda v: _call.mul_bf16(torch.nn.functional.pad(v[:24], (0, 32, 0, 8)), None, 0x4000))],
+    ids="strided host rows columns".split())
+def test_a_repeated_value_stays_whole_beside_a_reader_of_its_storage_or_when_empty(shape, use):
+    """A transposed value that is repeated is a copy in rows. Repeated once it would have the strides of the value."""
+    from atlas_mlir_native import window_panels
+
+    class Repeat(torch.nn.Module):
+        def forward(self, x):
+            rows = x.permute(1, 0).expand(4, x.shape[1], x.shape[0])
+            return use(rows.reshape(4 * x.shape[1], x.shape[0]))
+
+    activate()
+    x = torch.randn(shape, generator=torch.Generator().manual_seed(3)).bfloat16()
+    program = torch.export.export(Repeat(), (x,))
+    expected = program.module()(x)
+    window_panels.panelize(program, {"repeat": [n.name for n in program.graph.nodes if n.op == "call_function"]})
+    made, = (node for node in program.graph.nodes if node.target == torch.ops.aten.expand.default)
+    assert made.meta["val"].shape == (4, shape[1], shape[0])
+    assert torch.equal(program.module()(x), expected)
+
+
 @pytest.mark.parametrize("factor, keys, taken", [
     (lambda s: [_first(s, 24, 24)], 24, True), (lambda s: [s], 24, False), (lambda s: [None, 0x7f80], 24, False),
     (lambda s: [_first(s, 24, 24)], 32, False)], ids=["zeros", "factor", "literal", "values"])

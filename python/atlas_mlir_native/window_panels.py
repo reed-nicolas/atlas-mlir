@@ -54,6 +54,16 @@ def _moves(node):
     return node.target in _LAYOUT or _casts(node)
 
 
+def _through(node, passes):
+    """A value, and everything that the calls which passes accepts make of it."""
+    found, pending = {node}, [node]
+    while pending:
+        more = {user for user in pending.pop().users if passes(user)} - found
+        found |= more
+        pending += more
+    return found
+
+
 def _reduces(node):
     """Whether a device call reads each row of one tile alone, and more than one lane of it at a time."""
     return str(node.target) in _REDUCTIONS and (not isinstance(node.args[0], (list, tuple)) or node.args[2] <= 32)
@@ -803,6 +813,32 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
         # Lowering cancels a reshape that the next one undoes, so no host region can return it.
         if node.target == aten.reshape.default:
             cancel(node)
+    for node in graph.nodes:
+        # Rows that repeat are taken once now, so the host repeats a value only as often as its tiles reach: up to the
+        # largest end of a slice, and every slice keeps its bounds. A shorter value may have other strides, so only
+        # layout calls and calls of Atlas may read it, which see no storage. The value of a site that is layout alone is
+        # checked, and stays whole.
+        if (node.target != aten.reshape.default or (made := node.args[0]).target != aten.expand.default
+                or len(made.users) > 1 or {node.name, made.name} & values or any(
+                    user.target != aten.slice.Tensor or len(user.args) != 4 or user.args[1] != 0
+                    or min(user.args[2:]) < 0 for user in node.users)):
+            continue
+        source, whole, value = made.args[0], made.meta["val"], node.meta["val"]
+        shape = [1] * (whole.ndim - source.meta["val"].ndim) + [*source.meta["val"].shape]
+        first = next((i for i, size in enumerate(whole.shape[:-1]) if size > 1), None)
+        if (not whole.numel() or first is None or shape[first] > 1 or value.ndim != 2
+                or value.shape[1] != whole.shape[-1]):
+            continue
+        moved = _through(made, _moves)
+        if not all(user in moved or _runs(user) for call in moved for user in call.users):
+            continue
+        rows = math.prod(whole.shape[first + 1:-1])
+        copies = min(whole.shape[first], math.ceil(max(user.args[3] for user in node.users) / rows))
+        made.args = source, [*whole.shape[:first], copies, *whole.shape[first + 1:]]
+        node.args = made, [-1, value.shape[1]]
+        for call in sorted(moved):
+            args = torch.fx.node.map_arg(call.args, lambda arg: arg.meta["val"])
+            call.meta["val"] = call.target(*args, **call.kwargs)
     _sink_pooled(graph, owners)
     graph.lint()
     calls = [n.name for n in graph.nodes if n.op == "call_function"]
