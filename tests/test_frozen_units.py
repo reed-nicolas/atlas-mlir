@@ -1817,6 +1817,7 @@ def _panelized(use, *shapes, fault=None):
     """Panelize small sites of lanes and layout, compare every word and site, and return the lane calls of each site.
 
     A fault is a site and an operand. The first two calls of that site trade it, and the check must name the site.
+    Or it is a function that changes the graph, and the check must name any site.
     """
     from atlas_mlir_native import window_panels
 
@@ -1833,7 +1834,10 @@ def _panelized(use, *shapes, fault=None):
     nodes = {node.name: node for node in program.graph.nodes}
     lanes = [[nodes[name] for name in calls if nodes[name].target in window_panels._LANES]
              for calls in origins.values()]
-    if fault:
+    if callable(fault):
+        fault(program.graph)
+        program.graph_module.recompile()
+    elif fault:
         site, slot = fault
         first, second = lanes[site][:2]
         tiles = first.args[slot], second.args[slot]
@@ -1845,6 +1849,9 @@ def _panelized(use, *shapes, fault=None):
         x.reshape(-1)[:len(words)] = words[:x.numel()]
     old, new = (torch.fx.Interpreter(p.module(), garbage_collect_values=False) for p in (before, program))
     results = [torch.utils._pytree.tree_leaves(run.run(*inputs)) for run in (old, new)]
+    if callable(fault):
+        assert window_panels.check_sites(old, new, origins, joined)
+        return
     if fault:
         assert list(origins)[site] in window_panels.check_sites(old, new, origins, joined)
         return
@@ -2111,6 +2118,108 @@ def test_codes_are_made_on_the_panels_that_hold_their_words(use, shape, codes):
     graph = next(calls[0].graph for calls in lanes if calls)
     packs = [node for node in graph.nodes if node.target == _call.pack_fp8.default]
     assert len({pack.args[0] for pack in packs}) == codes + 1  # and the weight
+
+
+def _times(step, value, y, columns=32):
+    """A product reads the codes of a value in tiles over padding, as a linear layer does, and crops its columns."""
+    from atlas_mlir_native import mxu1_capture
+
+    identity = mxu1_capture.register_tile(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    codes = step(lambda v: export_capture._pack(v, "static", None, None, 0, None, headroom=0)[0], value)
+
+    def product(codes, y):
+        right = _call.pack_fp8(y, 127)
+        made = [torch.ops.merlin_contract.tile(v, right, *identity) * 1.0 for v in export_capture._split(codes)]
+        return export_capture._crop(made, (codes.shape[0], columns))
+
+    return step(product, codes, y)
+
+
+def _clamped_beside(step, x, y):
+    """The clamp of the ReLU belongs to the codes alone. Two other sites read the words without it."""
+    made = step(_double, x)
+    codes = _times(step, step(export_capture._relu, made), y)
+    return codes, step(torch.exp, made), step(lambda v: v.reshape(v.shape[2], -1), made)
+
+
+def _beside_layout(step, x, y):
+    """The other reader is layout alone, so only the site check compares it."""
+    made = step(_double, x)
+    return _times(step, step(export_capture._relu, made), y), step(lambda v: v.reshape(v.shape[2], -1), made)
+
+
+def _cropped_before(step, x, y):
+    """The crop is a site of its own, and the ReLU is its only reader, so the ReLU moves before both. The host reads it."""
+    cropped = step(lambda v: v[:, :20], _times(step, x, y))
+    clamped = step(export_capture._relu, cropped)
+    return _times(step, clamped, y), step(torch.exp, clamped)
+
+
+@pytest.mark.parametrize("use, shape, clears", [
+    (_clamped_beside, (1, 40, 50), 0), (_clamped_beside, (1, 64, 64), 0), (_cropped_before, (40, 32), 2)],
+    ids="clamp whole before".split())
+def test_a_relu_before_codes_changes_no_other_reader_and_no_padding(use, shape, clears):
+    """Atlas clears the padding of a tile only where words can stand, and no layout stays that nothing reads."""
+    from atlas_mlir_native import window_panels
+
+    lanes = [calls for calls in _panelized(use, shape, (32, 32)) if calls]
+    graph = lanes[0][0].graph
+    assert all(_on_panels(calls) for calls in lanes if calls[0].target == _call.relu_bf16.default)
+    assert all(node.users for node in graph.nodes if window_panels._moves(node))
+    assert sum(node.target == _call.mul_bf16.default and node.args[1] is not None for node in graph.nodes) == clears
+
+
+def _relus(graph):
+    return [node for node in graph.nodes if node.target == _call.relu_bf16.default]
+
+
+def _unclamped(graph):
+    """The codes of one tile miss the clamp."""
+    _relus(graph)[0].replace_all_uses_with(_relus(graph)[0].args[0])
+
+
+def _clamped_too(graph, count=None):
+    """The other readers of the first tiles, or of all, get the words of the ReLU."""
+    for relu in _relus(graph)[:count]:
+        relu.args[0].append(relu)
+        relu.args[0].replace_all_uses_with(relu, delete_user_cb=lambda user: user is not relu)
+
+
+@pytest.mark.parametrize("use, shape", [
+    (_clamped_beside, (1, 40, 50)), (_clamped_beside, (1, 64, 64)), (_beside_layout, (1, 40, 50))],
+    ids="clamp whole layout".split())
+@pytest.mark.parametrize("fault", [_unclamped, partial(_clamped_too, count=1), _clamped_too],
+                         ids="missing one_tile every_tile".split())
+def test_a_clamp_in_the_wrong_place_names_a_site(use, shape, fault):
+    _panelized(use, shape, (32, 32), fault=fault)
+
+
+def _hoisted(graph):
+    """The ReLU runs before the reshapes that it read, and one of them has another reader."""
+    relu, = _relus(graph)
+    second = relu.args[0]
+    first = second.args[0]
+    first.args[0].append(relu)
+    relu.replace_all_uses_with(second)
+    relu.args, first.args = first.args[:1], (relu, *first.args[1:])
+
+
+def test_a_relu_that_moved_before_a_returned_reshape_names_a_site():
+    def use(step, x):
+        flat = step(lambda v: v.reshape(1, 50, 40), step(_double, x))
+        return flat, step(export_capture._relu, flat)
+
+    _panelized(use, (40, 50), fault=_hoisted)
+
+
+@pytest.mark.parametrize("last", [lambda v: v.reshape(50, 80), export_capture._panel_relu], ids=["layout", "relu"])
+def test_a_value_may_hold_its_own_words_beside_clamped_ones(last):
+    def use(step, x):
+        made = step(_double, x)
+        apart = step(lambda a, b: torch.cat([a, b]), step(export_capture._panel_relu, made), made)
+        return step(last, step(lambda v: torch.cat([_call.relu_bf16(v), v]), made)), step(last, apart)
+
+    _panelized(use, (40, 50))
 
 
 @pytest.mark.parametrize("use, shapes, fault", [

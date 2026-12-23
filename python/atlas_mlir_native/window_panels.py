@@ -916,33 +916,44 @@ def check_sites(replay, captured, lineage, joined):
         # A site whose cast is gone holds the BF16 value that its export widens.
         return value.float() if value.dtype == torch.bfloat16 else value
 
+    def clamp(value):
+        return value.masked_fill(value.signbit(), 0)
+
     owners = {name: site for site, calls in lineage.items() for name in calls}
-    held, clamped, moved = {}, {}, set()
+    relu = torch.ops.atlas_contract.relu_bf16.default
+    relus = {owners.get(node.name) for node in captured.env if node.target == relu}
+    held, clamped, moved = {}, set(), set()  # held has each value of a site, and whether ReLUs made all its words
     for node, value in captured.env.items():
+        if node.target == relu or _moves(node) and clamped.issuperset(arg.name for arg in node.all_input_nodes):
+            clamped.add(node.name)
         if isinstance(value, torch.Tensor) and node.name in owners:
-            site, value = owners[node.name], wide(value)
-            values = held.setdefault(site, {})
+            values, value = held.setdefault(owners[node.name], {}), wide(value)
             if not str(node.target).startswith("aten."):
                 values.clear()  # Only layout after the last contract call holds the result.
-            values[key(value)] = value
-            moved.add((site, clamped.get(site)))  # A site that goes on after a clamp reads it is clamped.
-            if node.target == torch.ops.atlas_contract.relu_bf16.default:
-                clamped[owners.get(node.args[0].name)] = site
+            values[key(value)] = value, node.name in clamped
     panels = {node.name: value for node, value in captured.env.items()}
     for site, (names, number) in joined.items():
         value = wide(torch.cat([panels[name].reshape(-1) for name in names])[number - 1])
-        held.setdefault(site, {})[key(value)] = value
-        moved.update((site, owners[name]) for name in names)  # The panels are clamped when a ReLU holds them.
+        if site in relus - {owners[name] for name in names}:
+            value = clamp(value)  # Its clamp moved past its layout, to the tiles of a PACK.
+        held.setdefault(site, {})[key(value)] = value, clamped.issuperset(names)
+        moved.update((site, owners[name]) for name in names)
     sites = {n: wide(v) for n, v in replay.env.items() if n.name in lineage and isinstance(v, torch.Tensor)}
-    find = {n: held.get(n.name, {}).get(key(v)) for n, v in sites.items()}
+    find = {n: held.get(n.name, {}).get(key(v), (None, False)) for n, v in sites.items()}
+    # A ReLU can move before layout, so a value that nothing but the ReLU reads is clamped. Any other one is not.
+    before = set()
+    for node in reversed(replay.env):
+        if node.name in relus or node.users and before.issuperset(node.users):
+            before.add(node)
+    sites = {n: clamp(v) if n in before and find[n][1] else v for n, v in sites.items()}
     for node, value in sites.items():
         for operand in node.all_input_nodes:
             if (operand.name, node.name) in moved:
                 sites[operand] = value
 
     def differs(node, value):
-        if find[node] is None:  # Only a value left on panels, or on parts of them, has nothing to compare.
-            return any(v.ndim != 2 or max(v.shape) > 32 for v in held.get(node.name, {}).values())
-        return not torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (find[node], value)))
+        if find[node][0] is None:  # Only a value left on panels, or on parts of them, has nothing to compare.
+            return any(v.ndim != 2 or max(v.shape) > 32 for v, _ in held.get(node.name, {}).values())
+        return not torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (find[node][0], value)))
 
     return [n.name for n, v in sites.items() if differs(n, v)]
