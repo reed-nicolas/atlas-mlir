@@ -1,4 +1,4 @@
 # Parser only. The tile arithmetic is penguin-perfmodel's rtl-math (atlas_mlir/exactness/penguin_numerics.py), which
 # needs NumPy and ATLAS_PENGUIN_ROOT naming a clean penguin-perfmodel checkout at penguin_model.PENGUIN_PIN built with
-# --features rtl-numerics. Its numerics library is built with cargo at first use, and cached under XDG_CACHE_HOME.
+# --features rtl-numerics. Its numerics library is built with cargo at first use, and kept in the checkout's target folder.
 xdsl==0.75.0

@@ -11,7 +11,6 @@ import ctypes as ct
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-import os
 import subprocess
 
 import numpy as np
@@ -29,7 +28,7 @@ def library() -> ct.CDLL:
     penguin_model.penguin_identity(root)
     source = _SOURCE.read_bytes()
     key = sha256(source + str(root).encode() + penguin_model.PENGUIN_PIN.encode()).hexdigest()[:16]
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "atlas-rtl-math-ffi" / key
+    cache = root / "target/atlas-rtl-math-ffi" / key
     built = cache / "target/release/libpenguin_rtl_math.so"
     if not built.exists():
         (cache / "src").mkdir(parents=True, exist_ok=True)
