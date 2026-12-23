@@ -24,7 +24,7 @@ from merlin.verification.numerical import load_program
 from merlin.verification.reference import storage_dtype
 from safetensors.torch import load_file, save_file
 from xdsl.dialects import arith
-from xdsl.dialects.builtin import StringAttr, SymbolRefAttr
+from xdsl.dialects.builtin import IntegerAttr, StringAttr, SymbolRefAttr, UnitAttr
 from xdsl.dialects.func import CallOp, FuncOp
 
 from test_hardware_goldens import goldens
@@ -1630,6 +1630,32 @@ def test_the_planner_counts_the_packs_that_the_compiler_makes(deployed, tmp_path
     room = [dict(capacity, imem_bytes=4 * (words * part // 10)) for part in (8, 16)]
     assert "loop" in abi
     assert [_looped(program, program.dispatches, size) is not None for size in room] == [False, True]
+
+
+def test_the_planner_streams_packed_rows_only_where_each_k_step_packs_alike(deployed):
+    from atlas_mlir.image_graph import DENSE_ROWS, _looped, image_capacity
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+
+    def looped(rows, columns, change):
+        """Whether a loop takes the grid when the packs of its second row are changed."""
+        program = PlacedProgram(_grid(design, rows, columns, 30, pack=pack), design)
+        for row in [row for row in program.dispatches if row.mapping == "pack_fp8"][30:60]:
+            change(row)
+        return _looped(program, program.dispatches, image_capacity(design)) is not None
+
+    def scale(row):
+        code = row.elementwise().scale_code
+        bits = next(op for op in row.function.body.walk() if isinstance(op, arith.SubiOp)).rhs.owner
+        bits.properties["value"] = IntegerAttr(bits.value.value.data + 1, bits.value.type)
+        assert row.elementwise().scale_code != code
+
+    def dense(row):
+        row.function.attributes[DENSE_ROWS] = UnitAttr()
+
+    assert [looped(3, 2, change) for change in (lambda row: None, scale, dense)] == [True, False, False]
+    assert looped(2, 3, scale)
 
 
 def test_a_loop_whose_words_differ_from_its_tiles_ends_its_compile(deployed, tmp_path, monkeypatch):

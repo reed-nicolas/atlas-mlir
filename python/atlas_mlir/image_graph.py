@@ -255,7 +255,15 @@ def _held(program, rows, chains, capacity):
             and (11 * held + 6) * steps <= BLOCK_WORDS and len(rows) <= LOOP_CALLS
             and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains, capacity) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
-            and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"])
+            and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"]
+            and (not packed or len({c["row"] for c in chains}) == held or _packed_alike(rows, chains)))
+
+
+def _packed_alike(rows, chains):
+    """Whether each K step has one kind of pack in every row, since a loop that streams the rows loads them all alike."""
+    kinds = {row.call: (row.elementwise(), DENSE_ROWS in row.function.attributes)
+             for row in rows if row.mapping == "pack_fp8"}
+    return len({tuple(kinds.get(v.owner) for v in c["row"]) for c in chains}) == 1
 
 
 def _pack_words(rows, copied):
