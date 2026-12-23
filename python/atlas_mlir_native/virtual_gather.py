@@ -1,8 +1,9 @@
 """One image that packs a BF16 image and gathers the windows of a convolution from its codes.
 
 The vector unit packs each tile once. The scalar core then lays the codes out in VMEM with zero padding and copies the
-codes of one window after another into a band of 32 rows, which goes out as complete tiles. The codes reach no address,
-no size, and no branch, so one path serves every input.
+codes of one window after another into a band of 32 rows, which goes out as complete tiles, or stays in VMEM for the
+products that follow in the same image. The codes reach no address, no size, and no branch, so one path serves every
+input.
 """
 from dataclasses import dataclass
 from math import prod
@@ -14,6 +15,7 @@ from .virtual_quantizer import BF16, FP8, PORT, SLOT, STATE, Builder
 CODES = PORT // 2     # the bytes of one tile of codes
 SPACING = 4096        # one LUI states each tile's address, so a product image can share it
 SLOT_WINDOW = 245760  # the bytes of VMEM that a straight image has for its slots
+LOOP_WINDOW = 1032192  # and those that an image with the mark of a loop has
 OFFSETS = 2048        # a scalar access adds up to this many bytes to its register
 
 
@@ -70,9 +72,17 @@ class Window:
         """At least the words of the image. A code takes one load and one store, with their addresses."""
         return 6 * self.depth + 560
 
+    @property
+    def held(self):
+        """The bytes of VMEM that the image takes while it gathers, with one band of tiles."""
+        return sum(self.slots) + CODES * (1 + self.tiles[2])
+
     def fits(self):
-        return (sum(self.slots) + CODES * (1 + self.tiles[2]) <= SLOT_WINDOW and self.reach < OFFSETS
-                and 4 * self.words <= 1 << 16)
+        return self.held <= SLOT_WINDOW and self.reach < OFFSETS and 4 * self.words <= 1 << 16
+
+    def keeps(self):
+        """Whether all tiles can stay in VMEM beside the slots that a straight image has for its products."""
+        return self.held + CODES * prod(self.tiles[1:]) + SLOT_WINDOW <= LOOP_WINDOW
 
     def numbers(self):
         """The number of the code at each place of the tiles, from 1 in the order of the image, or 0 for a zero."""
@@ -187,14 +197,75 @@ class Program(Builder):
         return f'%{name}_1'
 
 
-def program(entry, base, window, scale):
-    """The virtual program and its ports. The host writes the image as whole tiles in its own order."""
+    def choose(self, value, count, body):
+        """Run the body of the one number below COUNT that the value is."""
+        self.serial += 1
+        name = f'c{self.serial}'
+        for n in range(count):
+            other = f'%{name}_other{n}'
+            if n < count - 1:
+                mine = self.cmp('ult', value, self.constant(n + 1))
+                self.emit(f'cf.cond_br {mine}, {self._to(f"{name}_case{n}", [])}, {self._to(f"{name}_next{n}", [])}')
+                self.emit(f'^{name}_case{n}(%{name}_case{n}: {STATE}):')
+                self.state = f'%{name}_case{n}'
+            body(n)
+            self.emit(f'cf.br {self._to(f"{name}_end", [])}')
+            if n < count - 1:
+                self.emit(f'^{name}_next{n}({other}: {STATE}):')
+                self.state = other
+        self.emit(f'^{name}_end(%{name}_end: {STATE}):')
+        self.state = f'%{name}_end'
+
+    def follow(self, text, ports, kept):
+        """Add the straight program of products. Its last inputs are the kept tiles, which it reads from their slots."""
+        from merlin.compiler.frontend import ir
+
+        *ops, end = ir.entry_function(ir.parse(text)).body.block.ops
+        names, first = {}, len(ports) - len(kept)
+        for op in ops:
+            dialect, kind = ir.op_name(op).split('.')
+            operands, types = [names[v] for v in op.operands], [str(v.type) for v in op.operands]
+            attrs = {key: value for key, value in (op.properties | op.attributes).items() if key != 'op_name__'}
+            if dialect != 'atlas':
+                raise ValueError(f'a product after a gather holds {dialect}.{kind}')
+            if kind == 'virtual_start':
+                names[op.results[0]] = self.state
+                continue
+            if kind.startswith('virtual_input_'):
+                index = attrs['index'].value.data
+                if index >= first:
+                    kind, attrs = 'virtual_restore', {}
+                    operands.append(kept[index - first])
+                    types.append(SLOT)
+            made = self.op(kind, operands, types, [str(v.type) for v in op.results],
+                           ', '.join(f'{key} = {value}' for key, value in attrs.items()))
+            names.update(zip(op.results, [made] if len(op.results) == 1 else made))
+        self.state = names[end.operands[0]]
+
+    def joined(self, base, abi):
+        """The module of an image that keeps its tiles. The mark of a loop gives it the VMEM of one."""
+        self.emit(f'return {self.state} : {STATE}')
+        return ('module {\n  func.func @gather() -> ' + STATE + f' attributes {{atlas.product_loop, '
+                f'atlas.input_dram_base = {base} : i64, '
+                f'atlas.output_dram_base = {abi["outputs"][0]["address"]} : i64}} {{\n' + '\n'.join(self.lines)
+                + '\n  }\n}\n')
+
+
+def program(entry, base, window, scale, product=None):
+    """The virtual program and its ports. The host writes the image as whole tiles in its own order.
+
+    PRODUCT is the straight program and the ports of the products that read the tiles as their last inputs. The tiles
+    then stay in VMEM, and one image holds both. The ports of the products come first, since a BF16 row waits for its use
+    in the VMEM of its port's number, and few numbers have one.
+    """
     (count, rows, columns), (stride, _), (_, width) = window.tiles, window.stride, window.padded
+    first = base + PORT * (len(product[1]["inputs"]) - rows * columns) if product else base
     plane, out = prod(window.padded), base + -(-count * PORT // SPACING) * SPACING
     b = Program()
     c = b.constant
     stage, codes, image = (b.slot(kind, size // 4) for kind, size in zip(('fp8', 'raw', 'raw'), (CODES, *window.slots)))
     band = [b.slot('fp8', CODES // 4) for _ in range(columns)]
+    kept = [b.slot('fp8', CODES // 4) for _ in range(rows * columns)] if product else []
 
     def clear(slot, size):
         def line(index):
@@ -220,7 +291,7 @@ def program(entry, base, window, scale):
 
     # A slot counts as written only by a counted fill, so the codes are cleared before their copies.
     clear(codes, window.slots[0])
-    b.repeat(count, [c(base), c(0)], pack)
+    b.repeat(count, [c(first), c(0)], pack)
     clear(image, window.slots[1])
     run = max(n for n in range(1, 9) if window.size[1] % n == 0)
 
@@ -255,24 +326,47 @@ def program(entry, base, window, scale):
         return [b.binary('add', b.add(source, window.stride[1]), down), b.add(row, 32),
                 b.binary('and', across, b.binary('sub', wrap, c(1)))]
 
+    def blank(slots):
+        """Fill slots with zeros in one register."""
+        if slots:
+            zero = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), c(127)],
+                        [BF16, 'i32'], [FP8])
+            for slot in slots:
+                b.state = b.save(b.state, slot, zero, FP8)
+
+    def keep(row):
+        for source, target in zip(band, kept[columns * row:]):
+            b.state = b.op('virtual_slot_copy', [b.state, source, target], [STATE, SLOT, SLOT], [STATE])
+
     def store(address, tile):
         b.state = b.op('virtual_dma_store_fp8', [b.state, tile, address, c(CODES)], [STATE, FP8, 'i32', 'i32'], [STATE])
 
     def gather(places):
-        address, source, across, left = places
-        zero = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), c(127)],
-                    [BF16, 'i32'], [FP8])
-        for slot in band:
-            b.state = b.save(b.state, slot, zero, FP8)
+        place, source, across, left = places
+        blank(band)
         source, _, across = b.repeat(b.least(left, 32), [source, c(0), across], position, known=False)
+        if kept:
+            b.choose(place, rows, keep)
+            return [b.add(place, 1), source, across, b.add(left, -32)]
         for n, slot in enumerate(band):
             b.state, tile = b.op('virtual_restore', [b.state, slot], [STATE, SLOT], [STATE, FP8])
-            store(b.add(address, SPACING * n), tile)
-        return [b.add(address, SPACING * columns), source, across, b.add(left, -32)]
-    b.repeat(rows, [c(out), c(0), c(0), c(prod(window.out))], gather)
+            store(b.add(place, SPACING * n), tile)
+        return [b.add(place, SPACING * columns), source, across, b.add(left, -32)]
+    blank(kept)  # A slot that one of several branches writes counts as written only if it was before them.
+    b.repeat(rows, [c(0 if kept else out), c(0), c(0), c(prod(window.out))], gather)
 
     def port(index, address, dtype, size):
         return dict(index=index, address=address, dtype=dtype, layout="row_major", bytes=size)
+    if product:
+        text, ports = product
+        b.follow(text, ports["inputs"], kept)
+        others = ports["inputs"][:-len(kept)]
+        abi = {"schema": "atlas.oot.tile-abi.v1", "entry": entry,
+               "inputs": [port(n, first + PORT * n, "bf16", PORT) for n in range(count)]
+               + [dict(row, index=n) for n, row in enumerate(others, count)],
+               "outputs": [dict(row, address=first + PORT * (count + n)) for n, row in enumerate(ports["outputs"])],
+               "loop": {"input_base": first, "input_bytes": PORT * count}}
+        return b.joined(base, abi), abi
     abi = {"schema": "atlas.oot.tile-abi.v1", "entry": entry,
            "inputs": [port(n, base + PORT * n, "bf16", PORT) for n in range(count)],
            "outputs": [port(n, out + SPACING * n, "fp8_e4m3fn", CODES) for n in range(rows * columns)],

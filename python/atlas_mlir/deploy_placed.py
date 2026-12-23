@@ -666,8 +666,11 @@ class PlacedStages:
                                             [cut for cut, _ in cuts.values()])
                 for group, call in zip(self.groups, trace, strict=True):
                     if group['symbol'] in cuts:
+                        # The image starts with the tiles of its cut. It returns the codes unless its own products read them.
                         (_, tiles, _), codes = cuts[group['symbol']]
-                        differ += [group['symbol']] * ((tiles, codes) != (list(call[2]), list(call[3])))
+                        kept = len(call[2]) > len(tiles)
+                        if list(call[2][:len(tiles)]) != tiles or not kept and list(call[3]) != codes:
+                            differ.append(group['symbol'])
                 if differ:
                     raise Refusal(f'linked host boundaries differ from the captured program in {differ}')
                 if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
