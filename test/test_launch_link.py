@@ -9,7 +9,8 @@ from merlin.compiler.frontend import ir
 from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
-from atlas_mlir_native.launch_link import SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers
+from atlas_mlir_native.launch_link import (
+    SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers, place_launches)
 
 BASE = 0x90000000
 GRAPH = """
@@ -569,6 +570,42 @@ def test_a_port_without_an_addi_needs_a_whole_slot(design, following):
     assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 2]
     with pytest.raises(ValueError, match="does not use its slot"):
         link_launch(calls, images, design)
+
+
+FIXED = [("SW", dict(rs1=0, rs2=7, immediate_low=0, immediate_high=0))]  # An image with this word cannot move.
+
+
+@pytest.mark.parametrize("late, following, relayed", [
+    ((), ones, [0, 1, 1]), (FIXED, ones, [0, 0, 1]), (FIXED, lambda name: both(f"{name}, %c"), [0, 1, 1])])
+def test_one_lui_reads_a_tensor_that_an_earlier_launch_stored(design, late, following, relayed):
+    # Alone, an image stores half a slot after its base, where a LUI without an ADDI does not reach.
+    rows = ones("%x").replace("@one", "@first", 1).splitlines()[:1] + [
+        row.replace("%d", "%e").replace("%c =", "%d =").replace("(%c)", "(%d)") for row in following("%x").splitlines()]
+    if following is ones:
+        rows[1] = rows[1].replace("(%x)", "(%c)")
+    calls, images = loops(design, "\n  ".join(rows))
+    images["first"], calls, moves = (program(design, 1, late=late), None), calls[1:], {}
+    groups = launch_groups(calls, images, 1, design, moves)
+    placed, reads = place_launches(groups, images, design, moves)
+    launches = [link_launch(group, images, design, None, placed[number], reads) for number, group in enumerate(groups)]
+    assert [len(launch.relayed) for launch in launches] == relayed
+    for before, after, held in zip(launches, launches[1:], relayed[1:], strict=False):
+        (_, store), loads = transfers(design, before.code)[-1], transfers(design, after.code)[:-1]
+        assert (("DMA_LOAD_ANY", store) in loads) == bool(held)
+
+
+def test_a_first_image_without_an_addi_for_a_port_inside_its_range_runs_alone(design):
+    calls, images = loops(design, ones("%z"))
+    apart = BASE + 5 * SLOT_BYTES
+    wide = looped(design, extra=[*constant(8, apart), ("DMA_LOAD_ANY", dict(
+        channel=2, host_address_register=8, local_address_register=4, size_register=9)), ("DMA_WAIT_ANY", dict(channel=2))])
+    wide.abi["inputs"].append(dict(wide.abi["inputs"][1], index=2, address=apart))
+    text = LOOPS.replace(f"@loop({PANEL}, ", f"@loop({PANEL}, {PANEL}, ").replace(
+        "@loop(%x, %y) : (", f"@loop(%x, %y, %y) : ({PANEL}, ")
+    calls, images["loop"] = list(ir.entry_function(ir.parse(text.replace("NEXT", ones("%z")))).body.block.ops)[:-1], (wide, None)
+    groups = launch_groups(calls, images, 1 << 17, design)
+    assert [len(group) for group in groups] == [1, 2]
+    assert link_launch(groups[0], images, design).code == wide.code
 
 
 def test_equal_code_with_other_ranges_is_followed_again(design):

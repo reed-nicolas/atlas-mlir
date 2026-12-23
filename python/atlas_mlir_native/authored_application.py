@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import ConstantSlots, launch_groups, link_launch, only_launched, symbol
+from .launch_link import ConstantSlots, launch_groups, link_launch, only_launched, place_launches, symbol
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -699,11 +699,12 @@ def _used_rows(value, seen):
     return seen[value]
 
 
-def _result_rows(value, group, last, joined, formals, seen):
+def _result_rows(value, group, last, joined, formals, seen, relayed=frozenset()):
     """Return how many of the first rows of a launch result the host reads. The operations of GROUP are the launch.
 
     LAST returns the tiles of the entry, and JOINED has the rows of each that the output keeps, or nothing if it keeps
-    all. FORMALS has the arguments of each host region. Another launch reads the whole tile.
+    all. FORMALS has the arguments of each host region. Another launch gets the whole tile from the host, unless the
+    (value, call) pair is in RELAYED.
     """
     rows, *_ = value.type.get_shape() or (1,)
     used = 0
@@ -713,7 +714,7 @@ def _result_rows(value, group, last, joined, formals, seen):
             used = max(used, joined[use.index])
         elif op is not last and symbol(op) in formals:
             used = max(used, _used_rows(formals[symbol(op)][use.index], seen))
-        elif op not in group:
+        elif op not in group and (value, op) not in relayed:
             used = rows
     return used
 
@@ -726,7 +727,7 @@ def _placed_source(entry, launch, rows, cleared, unread, sources=None):
     """
     reads, stored = [port for _, port in launch.inputs], launch.stored
     access = [f"{{{port['address']}u, {port['bytes']}u, ATLAS_HOST_DEVICE_{direction}}}" for direction, ports in
-              (("READ", reads), ("WRITE", stored)) for port in ports]
+              (("READ", reads), ("WRITE", stored), ("READ", [port for _, port in launch.relayed])) for port in ports]
     # The host reads some of the stored ports, each at its own place in the table.
     place = {port["address"]: len(reads) + i for i, port in enumerate(stored)}
 
@@ -882,7 +883,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     def unread(value, port, group):
         """Count the last bytes of a result that the host never reads."""
         rows, *_ = value.type.get_shape() or (1,)
-        used = _result_rows(value, group, last, joined, formals, seen)
+        used = _result_rows(value, group, last, joined, formals, seen, relayed)
         return port.get("logical_bytes", port["bytes"]) * (rows - used) // rows
 
     capacity = 0 if onchip else SOC.memory_region("atlas_imem").capacity_bytes
@@ -895,11 +896,13 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         if symbol(group[0]) in images:
             fixed.add(group, images)
     arena = bytearray(fixed.bytes if fixed else 0)
+    placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, design, moves, fixed)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
-        launch = None if name in regions else link_launch(group, images, design, fixed)
+        launch = None if name in regions else link_launch(
+            group, images, design, fixed, placed.get(index), relayed)
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         reads = list(dict.fromkeys(views[v][0] if v in views else slots[v] for v in used))
@@ -935,7 +938,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 at = port["address"] - fixed.base
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
-            ports.append(([port for _, port in (*launch.inputs, *launch.constants)], launch.stored))
+            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
     returns = boundary([slots[v] for v in block.last_op.arguments], case.outputs, join=True)
     copied = {name for _, reads, *_ in steps for name in reads} | set(returns)
     constants = {name: value for name, value in constants.items() if name in copied}

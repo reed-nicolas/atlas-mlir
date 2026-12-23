@@ -594,17 +594,22 @@ func.func @forward() -> ({tile}, {tile}, {tile}) {{
   %t:7 = func.call @make() : () -> ({", ".join([tile] * 6)}, tensor<f32>)
   %next = func.call @more(%t#3) : ({tile}) -> {tile}
   %far = func.call @more(%t#4) : ({tile}) -> {tile}
+  %also = func.call @more(%t#5) : ({tile}) -> {tile}
   %x = func.call @host(%t#0, %t#1, %t#6) : ({tile}, {tile}, tensor<f32>) -> {tile}
   %y = func.call @host(%t#1, %t#5, %t#6) : ({tile}, {tile}, tensor<f32>) -> {tile}
   func.return %t#0, %t#1, %t#2 : {tile}, {tile}, {tile}
 }}""")).body.block
-    make, following, *_ = entry.ops
+    make, following, far, also, *_ = entry.ops
     assert symbol(make) == "make"
-    count = lambda joined: [_result_rows(v, [make, following], entry.last_op, joined, {"host": head.args}, {})
-                            for v in make.results]
+    count = lambda joined, *relayed: [
+        _result_rows(v, [make, following], entry.last_op, joined, {"host": head.args}, {}, relayed) for v in make.results]
     # The output keeps 12, 5, and 7 rows of its tiles. The regions read 9 rows of the first and 20 of the second.
-    assert count([12, 5, 7]) == [12, 20, 7, 0, 32, 20, 1]
-    assert count([]) == [32, 32, 32, 0, 32, 20, 1]
+    assert count([12, 5, 7]) == [12, 20, 7, 0, 32, 32, 1]
+    assert count([]) == [32, 32, 32, 0, 32, 32, 1]
+    # Another launch that reads a tile where it was stored needs no row from the host, and a region still needs its own.
+    fourth, fifth = (make.results[4], far), (make.results[5], also)
+    assert count([12, 5, 7], fourth) == [12, 20, 7, 0, 0, 32, 1]
+    assert count([12, 5, 7], fourth, fifth) == [12, 20, 7, 0, 0, 20, 1]
     assert _used_rows(head.args[2], {}) == 1
 
 
@@ -736,3 +741,84 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
     assert sorted(walked) == sorted(images)
+
+
+def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import launch_link
+    from atlas_mlir_native.authored_application import _placed_source
+    from merlin.compiler.frontend import ir
+
+    tile, base = "tensor<32x32xf8E4M3FN>", 0x90000000
+    port = lambda offset, layout="row_major": dict(address=base + offset, bytes=1024, dtype="fp8_e4m3fn", layout=layout)
+    abi = lambda *offsets, **loop: dict(inputs=[port(at) for at in offsets[:2]], outputs=[port(offsets[2])], loop=loop)
+    images = dict(plain=abi(0, 4096, 8192), gapped=abi(0, 8192, 65536), stuck=abi(0, 4096, 8192),
+                  other=dict(abi(0, 4096, 8192), inputs=[port(0), port(4096, "other")]),
+                  ranged=abi(0, 1024, 4096, lhs_base=base, lhs_bytes=2048),
+                  # The one tile of a range that does not begin with it.
+                  inner=abi(0, 5120, 8192, rhs_base=base + 4096, rhs_bytes=2048))
+    images = {name: (SimpleNamespace(code=b"", abi=dict(abi, geometry=dict(input_base=base))), None)
+              for name, abi in images.items()}
+    moves = {name: None if name == "stuck" else set() for name in images}
+    monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
+
+    def link(*rows, returns=()):
+        """Link one image for each launch, (name, operand, operand), and replay two calls of the program."""
+        head = [f"func.func private @{name}({tile}, {tile}) -> {tile}" for name in images]
+        body = [f"  %{i} = func.call @{name}({a}, {b}) : ({tile}, {tile}) -> {tile}" for i, (name, a, b) in enumerate(rows)]
+        returns = [f"%{len(rows) - 1}", *returns]
+        types = ", ".join([tile] * len(returns))
+        text = "\n".join([*head, f"func.func @forward(%x: {tile}, %y: {tile}) -> ({types}) {{", *body,
+                          f"  func.return {', '.join(returns)} : {types}", "}"])
+        calls = list(ir.entry_function(ir.parse(text)).body.block.ops)[:-1]
+        groups = [[call] for call in calls]
+        placed, reads = launch_link.place_launches(groups, images, None, moves)
+        launches = [launch_link.link_launch(group, images, None, None, placed[number], reads)
+                    for number, group in enumerate(groups)]
+        memory = {}
+
+        def write(address, data):
+            for at in [at for at in memory if abs(at - address) < 1024]:
+                del memory[at]
+            memory[address] = data
+
+        for run in range(2):
+            for call, launch in zip(calls, launches, strict=True):
+                for value, given in launch.inputs:
+                    write(given["address"], (run, value))
+                for value, given in zip(call.arguments, launch.ports[0]["inputs"], strict=True):
+                    assert memory.get(given["address"]) == (run, value)
+                write(launch.ports[0]["outputs"][0]["address"], (run, call.results[0]))
+        return launches
+
+    address = lambda launch, role="outputs": [port["address"] for port in launch.ports[0][role]]
+    copies = lambda launches: [(len(launch.inputs), len(launch.relayed), len(launch.outputs)) for launch in launches]
+    chain = ("plain", "%x", "%y"), ("plain", "%y", "%0"), ("plain", "%0", "%1"), ("plain", "%1", "%2")
+    launches = link(*chain)
+    # The host writes the two entry tensors and reads the last result, and nothing in between.
+    assert copies(launches) == [(2, 0, 0), (1, 1, 0), (0, 2, 0), (0, 2, 1)]
+    # Once its last reader is through, a place is used again.
+    assert address(launches[3]) == address(launches[0])
+    # The platform hears of each range that the device touches, and a relayed one is a read.
+    source = _placed_source("phase", launches[3], 32, [], [0])
+    for at in address(launches[3], "inputs"):
+        assert f"{{{at}u, 1024u, ATLAS_HOST_DEVICE_READ}}" in source
+    assert "static const atlas_operand reads[] = {};" in source
+
+    # An image between the store and the last read has gaps, and its own input lies on the stored tensor.
+    launches = link(("gapped", "%x", "%y"), ("gapped", "%x", "%y"), ("plain", "%0", "%1"))
+    assert copies(launches) == [(2, 0, 0), (2, 0, 0), (0, 2, 1)]
+    assert address(launches[1], "inputs")[1] != base + 8192 == address(launches[0])[0]
+    # The host still reads a tensor that it returns, or that another launch cannot read in place.
+    assert copies(link(*chain[:2], returns=["%0"])) == [(2, 0, 1), (1, 1, 1)]
+    launches = link(("plain", "%x", "%y"), ("plain", "%x", "%0"), ("other", "%1", "%0"))
+    assert copies(launches) == [(2, 0, 1), (1, 1, 0), (1, 1, 1)]
+    # In another layout, and in the range of a loop, the host carries the tensor.
+    assert copies(link(*chain[:2], ("other", "%0", "%1"))) == [(2, 0, 0), (1, 1, 1), (1, 1, 1)]
+    for name in "ranged", "inner":
+        assert not link(*chain[:2], (name, "%x", "%1"))[-1].relayed
+    # A launch that keeps its addresses can lie on every place, so no tensor stays in place across it.
+    launches = link(*chain[:1], ("stuck", "%y", "%0"), ("plain", "%0", "%1"))
+    assert copies(launches) == [(2, 0, 1), (2, 0, 0), (1, 1, 1)]
+    assert address(launches[1], "inputs") == [base, base + 4096]
