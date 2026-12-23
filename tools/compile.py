@@ -17,7 +17,6 @@ from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
-from merlin.compiler.interface.elementwise import Binary
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
 from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
@@ -32,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The RTL VFP8PACK (atlas_mlir_native.pack_lane) clamps overflow to 0x7E or 0xFE and flushes
 # underflow and NaN to +0, so an in-image pack writes exponent fields 1 to 15 and no NaN code.
 PACK_EXPONENT_FIELDS = (1, 15)
+BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max"}
 
 
 sys.path.insert(0, str(ROOT / "python"))
@@ -108,7 +108,7 @@ def checked_input(source: Path, context: dict):
         site = vector.function.sym_name.data
         if vector.mapping == "pack_scaled" and operation.exponent != (-127, 127):
             raise ValueError("a live pack clamps its exponent to -127 and 127, and the design declares another range")
-        if isinstance(operation, Binary):
+        if operation.operation in BINARY_KINDS:
             index = operation.immediate_index
             binary_sites[site] = instruction, index, operation.immediate_bits
             if index is not None:
@@ -220,10 +220,9 @@ def lower_placed_tiles(text, mappings):
             lane = dispatch.elementwise()
             location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
             named_vectors = True
-            if isinstance(lane, Binary) and not (tile == "bias" and lane.immediate_bits is None and len(inputs) == 2):
+            if lane.operation in BINARY_KINDS and not (tile == "bias" and lane.immediate_bits is None and len(inputs) == 2):
                 tile = "binary"
-                kind = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max"}
-                attrs["kind"] = StringAttr(kind[lane.operation])
+                attrs["kind"] = StringAttr(BINARY_KINDS[lane.operation])
                 if lane.immediate_bits is not None:
                     splat = context.get_op("atlas_tile.splat").create(result_types=op.result_types,
                         attributes={"bits": IntegerAttr(lane.immediate_bits, i32)}, location=location)
