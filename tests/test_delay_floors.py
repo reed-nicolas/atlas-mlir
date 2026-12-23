@@ -143,6 +143,14 @@ def test_every_release_is_the_one_of_the_rtl():
             check_releases(TABLE | {"kMxuTiming": (MXU[0], wrong)})
 
 
+def test_a_refused_image_is_named(monkeypatch, tmp_path):
+    source = tmp_path / "atlas_image_3/slice.mlir"
+    monkeypatch.syspath_prepend(str(OUTPUT.parents[1] / "tools"))
+    monkeypatch.setattr(sys, "argv", ["compile.py", str(source), "--context", str(source), "--out", str(tmp_path / "out")])
+    with pytest.raises(SystemExit, match=f"Atlas compile error in {source}: "):
+        runpy.run_path(str(OUTPUT.parents[1] / "tools/compile.py"), run_name="__main__")
+
+
 @pytest.mark.parametrize("unit, distance", [(0, 63), (1, 32)])
 @pytest.mark.parametrize("product", ["VMATMUL", "VMATMUL_ACC"])
 def test_a_weight_slot_is_not_replaced_while_a_product_reads_it(design, product, unit, distance):

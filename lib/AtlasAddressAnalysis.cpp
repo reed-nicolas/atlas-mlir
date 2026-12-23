@@ -336,7 +336,7 @@ LogicalResult mlir::atlas::verifyAtlasOutputBuffer(Operation *operation) {
         return WalkResult::interrupt();
       }
       readsOutput |= load && address->first < end && first < stop;
-    } else if (isa<VirtualInputFP8Op, VirtualInputBF16Op>(op)) {
+    } else if (isa<VirtualInputFP8Op, VirtualInputBF16Op, VirtualInputBF16RowOp>(op)) {
       auto input = function->getAttrOfType<IntegerAttr>("atlas.input_dram_base");
       auto index = op->getAttrOfType<IntegerAttr>("index");
       if (!valid(input) || !index || index.getInt() < 0 ||
@@ -345,7 +345,8 @@ LogicalResult mlir::atlas::verifyAtlasOutputBuffer(Operation *operation) {
         return WalkResult::interrupt();
       }
       uint64_t start = uint64_t(input.getInt())+uint64_t(index.getInt())*2048;
-      uint64_t stop = start+(isa<VirtualInputFP8Op>(op) ? 1024 : 2048);
+      uint64_t stop = start + (isa<VirtualInputBF16RowOp>(op) ? kAtlasBF16RowBytes :
+                               isa<VirtualInputFP8Op>(op) ? kAtlasRegisterBytes : kAtlasBF16TileBytes);
       if (stop > (1ULL << 32) || (start < end && first < stop)) {
         op->emitOpError("indexed input overlaps the declared output buffer or overflows DRAM");
         return WalkResult::interrupt();
