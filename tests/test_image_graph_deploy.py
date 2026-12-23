@@ -1357,8 +1357,11 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(refusing, tmp_
         group["symbol"] for group in record["groups"]]
 
 
-def test_a_selection_one_dispatch_and_any_other_failure_keep_the_reason_of_the_compiler(refusing):
-    refusing.reason, compiled = "spill rewrite work limit reached (limit=256, used=256)", refusing.compiled
+@pytest.mark.parametrize("reason", (
+    "spill rewrite work limit reached (limit=256, used=256)",
+    "'builtin.module' op program exceeds the 32768-word policy limit after branch relaxation"))
+def test_a_selection_and_one_dispatch_keep_the_reason_of_the_compiler(refusing, reason):
+    refusing.reason, compiled = reason, refusing.compiled
     with pytest.raises(RuntimeError, match=re.escape(refusing.reason)):
         refusing.link("own", {tuple(range(6)): "first", tuple(range(6, 10)): "last"})
     assert len(compiled) == 2
@@ -1366,6 +1369,10 @@ def test_a_selection_one_dispatch_and_any_other_failure_keep_the_reason_of_the_c
     with pytest.raises(RuntimeError, match=re.escape(refusing.reason)):
         refusing.link("single")
     assert min(compiled) == 1
+
+
+def test_any_other_failure_keeps_the_reason_of_the_compiler(refusing):
+    refusing.most, compiled = 0, refusing.compiled
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
                 "Atlas work budget exhausted: register-allocation", "step budget 100 exhausted at block 0")
     for n, reason in enumerate(failures):
