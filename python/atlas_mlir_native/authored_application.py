@@ -592,24 +592,27 @@ _TRANSFER = """
 typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
 typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
 /* The steps are the bytes from a row to the next and from a first half to its second. The two spans may not overlap, and
-   the layout keeps ports and panels apart. A word of four rows moves at a time, so that the host waits for their cache
-   lines together. That order is for speed only, and any other gives the same bytes. */
+   the layout keeps ports and panels apart. Two whole rows are read before they are written, so that the host waits for
+   their two cache lines together. More rows at a time are slower where rows are 4 KiB apart, since they share one set of
+   the data cache and throw each other out. That order is for speed only, and any other gives the same bytes. */
 static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t *from, size_t from_row, size_t from_half,
                       size_t rows, size_t half_bytes) {
   enum { WORD = sizeof(atlas_tile_word) };
   /* The host traps on a word that is not aligned, and a row of a public tensor may have any size. */
   int words = half_bytes == 4 * WORD && !(((uintptr_t)to | (uintptr_t)from | to_row | from_row) & (WORD - 1));
-  for (; words && rows >= 4; rows -= 4, to += 4 * to_row, from += 4 * from_row) {
-    for (size_t half = 0; half < 2; ++half) {
-      for (size_t at = 0; at < half_bytes; at += WORD) {
-        const uint8_t *in = from + half * from_half + at;
-        uint8_t *out = to + half * to_half + at;
-        atlas_tile_word a = *(const atlas_tile_word *)in, b = *(const atlas_tile_word *)(in + from_row);
-        atlas_tile_word c = *(const atlas_tile_word *)(in + 2 * from_row), d = *(const atlas_tile_word *)(in + 3 * from_row);
-        *(atlas_tile_word *)out = a; *(atlas_tile_word *)(out + to_row) = b;
-        *(atlas_tile_word *)(out + 2 * to_row) = c; *(atlas_tile_word *)(out + 3 * to_row) = d;
-      }
-    }
+  for (; words && rows >= 2; rows -= 2, to += 2 * to_row, from += 2 * from_row) {
+    const atlas_tile_word *in = (const void *)from, *in_half = (const void *)(from + from_half);
+    const atlas_tile_word *next = (const void *)(from + from_row), *next_half = (const void *)(from + from_row + from_half);
+    atlas_tile_word a = in[0], b = in[1], c = in[2], d = in[3];
+    atlas_tile_word e = in_half[0], f = in_half[1], g = in_half[2], h = in_half[3];
+    atlas_tile_word i = next[0], j = next[1], k = next[2], l = next[3];
+    atlas_tile_word m = next_half[0], n = next_half[1], o = next_half[2], p = next_half[3];
+    atlas_tile_word *out = (void *)to, *out_half = (void *)(to + to_half);
+    out[0] = a, out[1] = b, out[2] = c, out[3] = d;
+    out_half[0] = e, out_half[1] = f, out_half[2] = g, out_half[3] = h;
+    out = (void *)(to + to_row), out_half = (void *)(to + to_row + to_half);
+    out[0] = i, out[1] = j, out[2] = k, out[3] = l;
+    out_half[0] = m, out_half[1] = n, out_half[2] = o, out_half[3] = p;
   }
   for (; rows; --rows, to += to_row, from += from_row) {
     memcpy(to, from, half_bytes);
