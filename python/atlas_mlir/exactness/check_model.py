@@ -82,7 +82,8 @@ uint64_t model_counter(unsigned which) {
         if Path(name).name != name or name != f"{row['entry']}.native.o":
             raise ValueError("invalid native host phase member")
         native.append(handoff / name)
-    command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", *WARNINGS,
+    # A host that needs a row which it leaves out then gives another output.
+    command = [compiler, "-O2", "-std=c11", "-shared", "-fPIC", "-DATLAS_FILL_UNREAD", *WARNINGS,
                "-I", str(handoff), str(handoff / "capsule_combined.c"), str(source), *map(str, native),
                "-Wl,--no-undefined", "-lm", "-o", str(library)]
     completed = subprocess.run(command, capture_output=True, text=True)
