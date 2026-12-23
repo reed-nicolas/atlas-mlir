@@ -135,7 +135,7 @@ def test_the_optimizer_makes_a_host_fill_one_admitted_call(tmp_path):
     assert phase_stack_usage(rv64, "forward", admitted=PHASE_CALLS)[1] == {"memset"}
 
 
-def _library(directory, text):
+def _library(directory, text, *flags):
     """Compile TEXT with the runtime's headers and sources in reach."""
     import ctypes
     import subprocess
@@ -144,7 +144,7 @@ def _library(directory, text):
 
     source, library = directory / "test.c", directory / "test.so"
     source.write_text(text)
-    subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-shared", "-fPIC", "-I",
+    subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-shared", "-fPIC", *flags, "-I",
                     str(data_root() / "runtime"), str(source), "-o", str(library)], check=True)
     return ctypes.CDLL(str(library))
 
@@ -166,7 +166,7 @@ int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, u
   atlas_authored_context ctx = {0, {put, get, 0}, 1};
   if (direct) ctx.io = (atlas_tile_memory_io){atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0};
   calls = 0;
-  return transfer(&ctx, (uintptr_t)port, tile, write, rows, half, used) ? -1 : calls;
+  return transfer(&ctx, (uintptr_t)port, tile, write, rows, half, used, 2 * half, 0) ? -1 : calls;
 }
 """)
     random, room = np.random.default_rng(0), 8192 + 1024
@@ -378,11 +378,16 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
         assert trace.tolist() == moves[:refuse + 1] + [[0, 0, 0]] * (count - refuse - 1)
 
 
+@pytest.mark.parametrize("cut", ["", "beside", "narrow"])
 @pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("layout, size", [("row_major", 1024), ("row_major", 2048), ("bf16_column_halves", 1024),
                                           ("bf16_column_halves", 2048)])
-def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size, direct):
-    """A port holds what an earlier launch left there, and the tile's memory ends with its last live row."""
+def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size, direct, cut):
+    """A port holds what an earlier launch left there, and the tile's memory ends with its last live row.
+
+    With CUT the rows stand in one tensor, those of all tiles beside each other, or the same ones for all in a tensor that is
+    50 BF16 words wide. The host of the board traps on a word that is not aligned, and this one counts them.
+    """
     import ctypes
 
     import numpy as np
@@ -390,13 +395,17 @@ def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size,
     from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
     from atlas_mlir_native.launch_link import Launch
 
-    base, used = 0x90000000, [1, 13, 24, 31, 32, 4]
+    base, used, row = 0x90000000, [1, 13, 24, 31, 32, 4], size // 32
+    step = dict(beside=len(used) * row, narrow=100).get(cut, 0)
+    sources = [(0, row * i if cut == "beside" else 0, step) for i in range(len(used))] if cut else None
     ports = [dict(address=base + 2048 * i, bytes=size, layout=layout) for i in range(len(used))]
     launch = Launch(("image",), bytes(8), (dict(inputs=ports, outputs=[]),), tuple(enumerate(ports)), ())
-    run = _library(tmp_path, """#include "atlas_host.h"
+    library = _library(tmp_path, """#include "atlas_host.h"
 #include <string.h>
-""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [size // 32 * (32 - n) for n in used], ()) + f"""
+""" + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [row * (32 - n) for n in used], (), sources) + f"""
 static uint8_t *memory;
+int misaligned;
+void __ubsan_handle_type_mismatch_v1(void *what, void *at) {{ (void)what; (void)at; ++misaligned; }}
 static int plain(void *c, uintptr_t at, const uint8_t *from, size_t n) {{ (void)c; memcpy(memory + at - {base}u, from, n); return 0; }}
 """ + """
 int atlas_host_direct_memory_write(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy((void *)at, from, n); return 0; }
@@ -405,25 +414,33 @@ uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
 atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
 atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) { (void)h; (void)b; (void)n; return ATLAS_HOST_OK; }
 atlas_host_result atlas_host_wait(atlas_host *h, size_t n) { (void)h; (void)n; return ATLAS_HOST_OK; }
-int run(const void *const *in, uint8_t *data, int direct, int count, uint32_t rows, uint32_t bytes, const uint32_t *used) {
+int run(const void *const *in, uint8_t *data, int direct, int count, const atlas_operand *moves) {
   static atlas_host host;
   atlas_authored_context ctx = {&host, {direct ? atlas_host_direct_memory_write : plain, atlas_host_direct_memory_read, 0}, 1};
   memory = data;
   if (!direct) return phase(&ctx, in, 0);
-  for (int i = 0; i < count; ++i)
-    if (transfer(&ctx, (uintptr_t)data + 2048 * i, (uint8_t *)in[i], 1, rows, bytes, used[i])) return -3;
-  return 0;
+  atlas_host_buffer ports[16];
+  for (int i = 0; i < count; ++i) ports[i].address = (uintptr_t)data + 2048 * i;
+  return move(&ctx, ports, moves, count, (void *const *)in, 1);
 }
-""").run
+""", "-fsanitize=alignment")
     halved = layout == "bf16_column_halves"
     random = np.random.default_rng(0)
     tiles = [random.integers(1, 256, (n, size // 32), np.uint8) for n in used]
     backing = np.full(len(used) * 2048 + 64, 0xA5, np.uint8)  # what another launch left
     data = backing[-backing.ctypes.data % 64:][:len(used) * 2048]
-    pointers = (ctypes.c_void_p * len(tiles))(*(t.ctypes.data for t in tiles))
-    units = (ctypes.c_uint32 * len(used))(*(n if halved else n * size // 32 for n in used))
-    assert run(pointers, data.ctypes.data_as(ctypes.c_void_p), int(direct), len(used), 32 * halved,
-               size // 64 if halved else size, units) == 0
+    held = tiles
+    if cut:
+        held = [random.integers(1, 256, (32, step), np.uint8)]
+        tiles = [held[0][:n, first:first + row] for n, (_, first, _) in zip(used, sources)]
+    pointers = (ctypes.c_void_p * len(held))(*(t.ctypes.data for t in held))
+    # The direct copies take the same table at the addresses that this process has.
+    table = np.array([(i, 32, row // 2, n, *(sources[i] if cut else (i, 0, row)), not halved) if halved or cut
+                      else (i, 0, size, n * row, i, 0, row, 1) for i, n in enumerate(used)], np.uint32)
+    text = _placed_source("phase", launch, 32, [row * (32 - n) for n in used], (), sources)
+    assert f"reads[] = {{{', '.join('{' + ', '.join(map(str, move)) + '}' for move in table.tolist())}}}" in text
+    assert library.run(pointers, data.ctypes.data_as(ctypes.c_void_p), int(direct), len(used), table.ctypes.data_as(ctypes.c_void_p)) == 0
+    assert ctypes.c_int.in_dll(library, "misaligned").value == 0
     for port, tile, n in zip(data.reshape(-1, 2048), tiles, used):
         whole = np.zeros((32, size // 32), np.uint8)
         whole[:n] = tile
@@ -479,6 +496,40 @@ func.func @forward(%rows: {live}, %part: tensor<5x9xbf16>, %old: {tile}) -> ({",
     board, rows = without_zero_rows(text, {i for i, name in enumerate(names) if name != "read"})
     assert dict(zip(names, rows, strict=True)) == dict.fromkeys(names, 32) | dict(live=5, sliced=5)
     assert [param.shape for param in signature(board) if param.output] == [(n, 32) for n in rows]
+
+
+def test_the_panels_that_stand_in_a_tensor_and_the_copies_of_the_others_give_every_panel(tmp_path):
+    """The tensor has 50 rows and 80 columns, so the last panels of a row are not whole and are copied."""
+    import ctypes
+
+    import numpy as np
+    from merlin.runtime.abi import Param
+
+    from atlas_mlir_native.authored_application import _panel_copy, _standing_panels
+
+    record = Param("input", "bf16", (1, 50, 80))
+    record = type("Record", (), dict(shape=record.shape, dtype="BF16", nbytes=record.nbytes))
+    panels = [Param(f"t{i}", "bf16", (32, 32)) for i in range(6)]
+    standing = _standing_panels(record, panels)
+    assert standing == [(0, 160, 32), (64, 160, 32), None, (5120, 160, 18), (5184, 160, 18), None]
+    kept = [i for i, place in enumerate(standing) if place is None]
+    given = np.random.default_rng(0).integers(1, 256, (50, 160), np.uint8)
+    whole = np.zeros((64, 192), np.uint8)
+    whole[:50, :160] = given
+    tiles = np.full((len(kept), 32, 64), 0xA5, np.uint8)
+    library = _library(tmp_path, "#include <stdint.h>\n#include <string.h>\n"
+                       + _panel_copy("split_inputs", record, panels, join=False, kept=kept))
+    pointers = (ctypes.c_void_p * len(kept))(*(tile.ctypes.data for tile in tiles))
+    assert library.split_inputs(None, (ctypes.c_void_p * 1)(given.ctypes.data), pointers) == 0
+    for i, place in enumerate(standing):
+        tile = np.zeros((32, 64), np.uint8)
+        if place:
+            first, step, rows = place
+            for row in range(rows):
+                tile[row] = given.reshape(-1)[first + row * step:][:64]
+        else:
+            tile = tiles[kept.index(i)]
+        assert np.array_equal(tile, whole[i // 3 * 32:][:32, i % 3 * 64:][:, :64])
 
 
 def test_the_code_of_a_launch_does_not_grow_with_its_ports():

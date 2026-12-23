@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import ConstantSlots, launch_groups, link_launch, symbol
+from .launch_link import ConstantSlots, launch_groups, link_launch, only_launched, symbol
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -597,7 +597,8 @@ typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
 static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t *from, size_t from_row, size_t from_half,
                       size_t rows, size_t half_bytes) {
   enum { WORD = sizeof(atlas_tile_word) };
-  int words = half_bytes == 4 * WORD && !(((uintptr_t)to | (uintptr_t)from) & (WORD - 1));
+  /* The host traps on a word that is not aligned, and a row of a public tensor may have any size. */
+  int words = half_bytes == 4 * WORD && !(((uintptr_t)to | (uintptr_t)from | to_row | from_row) & (WORD - 1));
   for (; words && rows >= 4; rows -= 4, to += 4 * to_row, from += 4 * from_row) {
     for (size_t half = 0; half < 2; ++half) {
       for (size_t at = 0; at < half_bytes; at += WORD) {
@@ -620,14 +621,15 @@ static void copy_panel(uint8_t *to, const uint8_t *from, size_t bytes) {
   copy_rows(to, 64, 32, from, 64, 32, bytes / 64, 32);
   memcpy(to + whole, from + whole, bytes - whole);
 }
-/* Without ROWS a panel has the same bytes in its port. With them, BYTES is one row of a half. Only the first USED rows, or
-   bytes without ROWS, move. A write clears the rest of the port. */
+/* Without ROWS a panel has the same bytes in its port. With them, BYTES is half a row, and STEP is the bytes from a row of
+   the host's memory to the next. The port has whole rows if WHOLE, and else all first halves before the second ones. Only the
+   first USED rows, or bytes without ROWS, move. A write clears the rest of the port. */
 static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, int write, size_t rows, size_t bytes,
-                    size_t used) {
+                    size_t used, size_t step, int whole) {
   static _Alignas(atlas_tile_word) uint8_t staged[%d];
   int direct = ctx->io.write == atlas_host_direct_memory_write && ctx->io.read == atlas_host_direct_memory_read;
   uint8_t *port = direct ? (uint8_t *)base : staged;
-  size_t half = rows * bytes;
+  size_t half = rows * bytes, row = whole ? 2 * bytes : bytes, apart = whole ? bytes : half;
   if (!rows && direct) {
     copy_panel(write ? port : tile, write ? tile : port, used);
     if (write) memset(port + used, 0, bytes - used);
@@ -641,14 +643,15 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
   if (!rows) return (write ? ctx->io.write(ctx->io.context, base, tile, used)
                            : ctx->io.read(ctx->io.context, base, tile, used)) ? -2 : 0;
   if (write) {
-    copy_rows(port, bytes, half, tile, 2 * bytes, bytes, used, bytes);
-    for (size_t at = 0; at < 2 * half; at += half) memset(port + at + used * bytes, 0, half - used * bytes);
+    copy_rows(port, row, apart, tile, step, bytes, used, bytes);
+    for (size_t at = 0; at < 2 * half; at += whole ? 2 * half : half)
+      memset(port + at + used * row, 0, (rows - used) * row);
     return !direct && ctx->io.write(ctx->io.context, base, staged, 2 * half) ? -2 : 0;
   }
-  size_t step = used == rows ? 2 * half : half;
-  for (size_t at = 0; !direct && at < 2 * half; at += step)
-    if (ctx->io.read(ctx->io.context, base + at, staged + at, used == rows ? step : used * bytes)) return -2;
-  copy_rows(tile, 2 * bytes, bytes, port, bytes, half, used, bytes);
+  size_t part = whole || used == rows ? 2 * half : half;
+  for (size_t at = 0; !direct && at < 2 * half; at += part)
+    if (ctx->io.read(ctx->io.context, base + at, staged + at, used == rows ? part : used * row)) return -2;
+  copy_rows(tile, step, bytes, port, row, apart, used, bytes);
   return 0;
 }
 """
@@ -657,15 +660,17 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
 # One table and one loop for all operands of a launch. A statement for each would take the launch's function past the
 # reach of a jump, 1 MiB on RV64. The check of the kit fills what a result leaves out with NaN.
 _MOVE = """
-typedef struct { uint32_t port, rows, bytes, used; } atlas_operand;  /* As transfer has them. */
+/* As transfer has them. The first row stands FIRST bytes into the memory that pointer TILE of the launch names. */
+typedef struct { uint32_t port, rows, bytes, used, tile, first, step, whole; } atlas_operand;
 static int move(atlas_authored_context *ctx, const atlas_host_buffer *ports, const atlas_operand *operand, size_t count,
                 void *const *tiles, int write) {
   for (size_t i = 0; i < count; ++i, ++operand) {
 #ifdef ATLAS_FILL_UNREAD
     size_t unit = operand->rows ? 2u * operand->bytes : 1u, all = operand->rows ? operand->rows : operand->bytes;
-    if (!write) memset((uint8_t *)tiles[i] + unit * operand->used, 0xff, unit * (all - operand->used));
+    if (!write) memset((uint8_t *)tiles[operand->tile] + unit * operand->used, 0xff, unit * (all - operand->used));
 #endif
-    if (transfer(ctx, ports[operand->port].address, tiles[i], write, operand->rows, operand->bytes, operand->used)) return -2;
+    if (transfer(ctx, ports[operand->port].address, (uint8_t *)tiles[operand->tile] + operand->first, write, operand->rows,
+                 operand->bytes, operand->used, operand->step, (int)operand->whole)) return -2;
   }
   return 0;
 }
@@ -713,9 +718,10 @@ def _result_rows(value, group, last, joined, formals, seen):
     return used
 
 
-def _placed_source(entry, launch, rows, cleared, unread):
+def _placed_source(entry, launch, rows, cleared, unread, sources=None):
     """Move the logical operands of one launch through its physical ports.
 
+    SOURCES has (pointer, first byte, bytes from row to row) for each input, where a step of 0 is a tile of its own.
     The last CLEARED bytes of each input are zero and not in the host's tile. Nothing reads the last UNREAD bytes of a result.
     """
     reads, stored = [port for _, port in launch.inputs], launch.stored
@@ -724,21 +730,21 @@ def _placed_source(entry, launch, rows, cleared, unread):
     # The host reads some of the stored ports, each at its own place in the table.
     place = {port["address"]: len(reads) + i for i, port in enumerate(stored)}
 
-    def operands(ports, places, unread):
-        for port, i, skip in zip(ports, places, unread, strict=True):
+    def operands(ports, places, unread, sources):
+        for port, i, skip, (tile, first, step) in zip(ports, places, unread, sources, strict=True):
             size = port.get("logical_bytes", port["bytes"])
             halves = port["layout"] == "bf16_column_halves"
-            # A row of column halves moves as a whole.
-            row = (rows, size // (2 * rows), rows - skip // (size // rows)) if halves else (0, size, size - skip)
-            yield f"{{{i}, {', '.join(map(str, row))}}}"
+            # A row of column halves moves as a whole, and so does one that stands in a larger tensor.
+            row = (rows, size // (2 * rows), rows - skip // (size // rows)) if halves or step else (0, size, size - skip)
+            yield f"{{{', '.join(map(str, (i, *row, tile, first, step or size // rows, int(not halves))))}}}"
 
-    results = [port for _, port in launch.outputs]
+    results, alone = [port for _, port in launch.outputs], lambda ports: [(i, 0, 0) for i in range(len(ports))]
     symbol = f"{entry}_image"
     return program_array(symbol, launch.code) + f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   static const atlas_host_buffer ports[] = {{{', '.join(access)}}};
-  static const atlas_operand reads[] = {{{', '.join(operands(reads, range(len(reads)), cleared))}}};
-  static const atlas_operand writes[] = {{{', '.join(operands(results, [place[port["address"]] for port in results], unread))}}};
+  static const atlas_operand reads[] = {{{', '.join(operands(reads, range(len(reads)), cleared, sources or alone(reads)))}}};
+  static const atlas_operand writes[] = {{{', '.join(operands(results, [place[port["address"]] for port in results], unread, alone(results)))}}};
   atlas_authored_context *ctx = context;
   uint64_t begin = atlas_host_now(ctx->host);
   if (move(ctx, ports, reads, {len(reads)}, (void *const *)inputs, 1)) return -2;
@@ -774,10 +780,19 @@ def _panel_places(record, panels):
     return width, span, [(top, left, min(height, rows - top), min(span, width - left)) for top, left in places]
 
 
-def _panel_copy(entry, record, panels, *, join):
+def _standing_panels(record, panels):
+    """Return (first byte, bytes from row to row, rows) for each panel whose rows stand whole in the logical tensor, or None."""
+    width, span, places = _panel_places(record, panels)
+    return [(top * width + left, width, valid) if cols == span and len(panel.shape) == 2 else None
+            for panel, (top, left, valid, cols) in zip(panels, places, strict=True)]
+
+
+def _panel_copy(entry, record, panels, *, join, kept=None):
+    """Copy between a public tensor and its panels, or only those panels whose numbers are in KEPT, in their order."""
     width, span, places = _panel_places(record, panels)
     copies = []
-    for k, (panel, (top, left, valid, cols)) in enumerate(zip(panels, places, strict=True)):
+    pairs = list(zip(panels, places, strict=True))
+    for k, (panel, (top, left, valid, cols)) in enumerate(pairs if kept is None else [pairs[i] for i in kept]):
         logical, tile = f"(i + {top}u) * {width}u + {left}u", f"i * {span}u"
         if join:
             copies.append(f"  for (size_t i = 0; i < {valid}u; ++i) memcpy((uint8_t *)outputs[0] + {logical}, "
@@ -822,7 +837,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         types[name] = Param(name, str(value.type.element_type), value.type.get_shape())
         return name
 
-    def boundary(names, records, *, join):
+    def boundary(names, records, *, join, values=()):
         panels = [types[n] for n in names]
         if direct_ports(records, panels):
             return names
@@ -830,7 +845,17 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         entry = "join_outputs" if join else "split_inputs"
         name = "out" if join else "input"
         types[name] = Param(name, record.dtype.lower(), record.shape)
-        sources.append(_panel_copy(entry, record, panels, join=join))
+        kept = None
+        if not join:
+            for value, standing in zip(values, _standing_panels(record, panels), strict=True):
+                if standing and only_launched(value, images):
+                    first, step, live_rows[value] = standing
+                    views[value] = name, first, step
+            kept = [k for k, value in enumerate(values) if value not in views]
+            names = [names[k] for k in kept]
+            if not names:
+                return [name]
+        sources.append(_panel_copy(entry, record, panels, join=join, kept=kept))
         reads, writes = (names, [name]) if join else ([name], names)
         steps.append((entry, reads, writes, None))
         entries.append((entry, None))
@@ -838,8 +863,11 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
 
     for v, name in slots.items():
         parameter(name, v)
-    public = boundary(live, case.inputs, join=False)
-    last, seen, live_rows = block.last_op, {}, {}
+    # A tile in VIEWS stands in a larger tensor: (slot, first byte, bytes from row to row).
+    views, live_rows = {}, {}
+    public = boundary(live, case.inputs, join=False,
+                      values=[v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] == "input"])
+    last, seen = block.last_op, {}
     returned = [Param("", str(v.type.element_type), v.type.get_shape()) for v in last.arguments]
     joined = [] if direct_ports(case.outputs, returned) or len(returned[0].shape) != 2 else [
         valid for _, _, valid, _ in _panel_places(*case.outputs, returned)[2]]
@@ -873,7 +901,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         launch = None if name in regions else link_launch(group, images, design, fixed)
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
-        reads = [slots[v] for v in used]
+        reads = list(dict.fromkeys(views[v][0] if v in views else slots[v] for v in used))
+        pointers = {slot: i for i, slot in enumerate(reads)}
         writes = [parameter(f"call_{index}_{i}", v) for i, v in enumerate(made)]
         slots.update(zip(made, writes, strict=True))
         steps.append((entry, reads, writes, None))
@@ -892,7 +921,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         else:
             sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
-                                          [unread(v, port, group) for v, port in launch.outputs]))
+                                          [unread(v, port, group) for v, port in launch.outputs],
+                                          [(pointers[slot], first, step) for slot, first, step in (
+                                              views.get(v, (slots[v], 0, 0)) for v in used)]))
             entries.append((entry, None))
             calls.append(dict(placement="accelerator", launches_per_invocation=1))
             for i, member in enumerate(launch.symbols):
