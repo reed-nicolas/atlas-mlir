@@ -12,6 +12,7 @@ from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
 BF16_HALF_ROW_BYTES = 64 // 2
+BF16_TILE_BYTES = 32 * 64
 
 
 def direct_ports(tensors, ports):
@@ -157,13 +158,34 @@ def _lowered_values(nodes, env, regions):
     return folded, source
 
 
-def region_differences(nodes, env, regions, hosts, raw):
+def gathered(nodes, env, regions, moves, raw):
+    """Return for each image of moves its cut, which is a captured value with its tiles and readers, and its codes.
+
+    Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles that zeros
+    complete, and returns what the captured PACKs of the moved tiles return.
+    """
+    _, source = _lowered_values(nodes, env, regions)
+    constants = unnamed_constants(nodes, regions)
+    found = {}
+    for symbol, names in moves.items():
+        inside = [n for n in nodes if n.name in names]
+        value, = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
+                               if a.name not in names and a not in constants)
+        packs = dict.fromkeys(user for n in inside for user in n.users if user.name not in names)
+        data = raw(env[value])
+        tiles = [data[at:at + BF16_TILE_BYTES].ljust(BF16_TILE_BYTES, b'\0') for at in range(0, len(data), BF16_TILE_BYTES)]
+        found[symbol] = (value, tiles, names), [raw(env[n]) for n in packs]
+    return found
+
+
+def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     """Return the host regions whose reads or results differ from the captured program.
 
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
     take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
     region names is not read, because lowering writes it inside each region that uses it. A wrong one shows only where
-    it changes a result on the inputs that are run.
+    it changes a result on the inputs that are run. No captured call names the cuts for the images of moves. A region
+    returns the tiles of a cut side by side, and the value itself only to its other readers.
     """
     folded, source = _lowered_values(nodes, env, regions)
     constants = unnamed_constants(nodes, regions)
@@ -179,8 +201,17 @@ def region_differences(nodes, env, regions, hosts, raw):
         reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                               if a.name not in names and a not in constants)
         returned = {source(n) for n in inside if any(u.name not in names for u in readers(n))}
-        leaves = [n for n in inside if n in returned]
-        if Counter(raw(env[n]) for n in reads) != Counter(args) or [raw(env[n]) for n in leaves] != list(results):
+        leaves, results = [n for n in inside if n in returned], list(results)
+        for value, tiles, moved in cuts:
+            at = next((i for i in range(len(results)) if results[i:i + len(tiles)] == tiles), None)
+            if at is None:
+                continue
+            del results[at:at + len(tiles)]
+            if value.name not in names:
+                reads[value] = None
+            elif all(u.name in moved for u in readers(value)):
+                leaves.remove(value)
+        if Counter(raw(env[n]) for n in reads) != Counter(args) or [raw(env[n]) for n in leaves] != results:
             differ.append(symbol)
     return differ
 
@@ -292,6 +323,7 @@ class PlacedStages:
             self.hashes[str(compiled / region['native_library'])] = region['native_sha256']
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
         self.host_sites = set().union(*self.regions.values())
+        self.moves = {group['symbol']: set(group['moves']) for group in self.groups if 'moves' in group}
         self.images = {}
         for group in self.groups:
             symbol = group['symbol']
@@ -432,14 +464,17 @@ class PlacedStages:
             raise Refusal('placed capture differs from the selected source')
         self._check_rows(source, out / 'capture/deployed.pt2')
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
-        self.host_ops = source['host_operations']
+        moved = set().union(*self.moves.values())
+        planned = source['host_operations']
+        self.moved_ops = [op for op in planned if moved.issuperset(source['lineage'][op['site']])]
+        self.host_ops = [op for op in planned if op not in self.moved_ops]
         self.lane_ports = self._lane_ports()
         unplanned = unplanned_host_calls(source, self.host_sites)
         # A planned call may leave no operation. Placed execution shows on every input that it hands on its input.
-        self.folded = unplanned - self.host_sites
+        self.folded = unplanned - self.host_sites - moved
         if unplanned & self.host_sites:
             raise Refusal('outlined host operations differ from capture')
-        accounted = sites + [op['site'] for op in self.host_ops]
+        accounted = sites + [op['site'] for op in planned]
         if Counter(accounted) != Counter(source['lineage'].keys()) or len(sites) != len(source['reports']):
             raise Refusal('placed image must cover every authored site')
         self.sites = sites
@@ -638,7 +673,13 @@ class PlacedStages:
                 changed = changed_calls(nodes, engine.env, self.regions, self.folded)
                 if changed:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
-                differ = region_differences(nodes, engine.env, self.regions, hosts, raw)
+                cuts = gathered(nodes, engine.env, self.regions, self.moves, raw)
+                differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
+                                            [cut for cut, _ in cuts.values()])
+                for group, call in zip(self.groups, trace, strict=True):
+                    if group['symbol'] in cuts:
+                        (_, tiles, _), codes = cuts[group['symbol']]
+                        differ += [group['symbol']] * ((tiles, codes) != (list(call[2]), list(call[3])))
                 if differ:
                     raise Refusal(f'linked host boundaries differ from the captured program in {differ}')
                 if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
@@ -696,7 +737,8 @@ class PlacedStages:
             hashes[str(path)] = digest(path)
         gate.verify()
         placed = dict(fixture=self.fixture, compile_sha256=self.identity, groups=self.groups,
-                      sites_on_atlas=self.sites, host_ops=self.host_ops, launch_ceiling=len(programs), runs=runs,
+                      sites_on_atlas=self.sites, moves_on_atlas=self.moved_ops, host_ops=self.host_ops,
+                      launch_ceiling=len(programs), runs=runs,
                       launches=[dict(launch.record, strict_memory_sha256=strict[i]) for i, launch in enumerate(self.launches)],
                       units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
                       runner_sha256=runner_sha, checks=checks)

@@ -40,10 +40,16 @@ Any other transpose stays on the host.
 A product can take a transposed tile inside its own image, as in attention, and the step then adds no image and no port. When the tile is regrouped between them or the image is full, the step has ports of its own.
 Placed execution does not compare these calls one by one. Capture compares the transposed value with the export, and the image check requires one `VTRPOSE_XLU` word for each placed step.
 
+The `gather` move takes the windows of a convolution from the codes of its image. Without it the host copies every element once for each window that holds it, and Atlas packs all those copies.
+A fixed PACK works on each element alone, so the capture packs the image first and lets the moves copy codes. It does this only where the image has fewer tiles than its windows, all window tiles have one fixed exponent, the moves read one value whose elements nothing else packs, and the codes with the padded image fit VMEM. The capture compares the source of every element before and after the trade.
+The capture marks these moves for Merlin, which proves the marks again and places them as one call. `virtual_gather` generates its image: the vector unit packs each tile once, and the scalar core copies one code after another. The compiler runs the image on codes that number their places, and compares each tile with the call.
+The host cuts the image into whole tiles in memory order, which no captured call names. Placed execution compares that cut and the gathered codes with the captured program on every input. The receipt lists the captured calls that a gather took over in `moves_on_atlas`, beside `host_ops`.
+No count decides for a gather. It moves 2,048 bytes more for each tile of the image and takes more Atlas cycles than the PACKs alone, and its image may take half of an instruction memory, so a program near that limit can need one more launch.
+
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `a863d0abc`, model2MLIR `9530de1`, xDSL 0.75.0,
+The OOT extra pins Merlin `d4e33f31e`, model2MLIR `9530de1`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
