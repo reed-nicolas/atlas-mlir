@@ -293,7 +293,7 @@ def join_images(images, addresses, design):
         if decoded[end][1]["csr"] != COMPLETION_CSR:
             raise ValueError(f"image {name} does not end by publishing its completion")
         # Each image waits for its own DMAs, so the next one may load what it stored.
-        if (order := _tool("check_dma_ring").check_binary(code))["status"] != "PASS":
+        if (order := _tool("check_dma_ring").check_binary(moved))["status"] != "PASS":
             raise ValueError(f"image {name}, DMA order check failed at word {order['word']}: {order['reason']}")
         if index < len(images) - 1:
             rest = len(words) - end

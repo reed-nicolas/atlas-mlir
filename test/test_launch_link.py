@@ -125,6 +125,21 @@ def test_a_transfer_in_flight_at_a_seam_is_refused(design, linked):
         link_launch(calls[:2], images, design)
 
 
+def test_a_wait_that_the_move_drops_is_refused(design, linked, monkeypatch):
+    calls, images, _ = linked
+    move = launch_link.move_ports
+
+    def dropping(code, *args):
+        words, addresses = move(code, *args)
+        wait = next(i for i, (name, _) in enumerate(decoded(design, code)) if name == "DMA_WAIT_ANY")
+        words[wait] = isa.encode(design.isa["instructions"], *NOP)
+        return words, addresses
+
+    monkeypatch.setattr(launch_link, "move_ports", dropping)
+    with pytest.raises(ValueError, match="image a, DMA order check failed"):
+        link_launch(calls[:2], images, design)
+
+
 def test_a_transfer_outside_the_ports_is_refused(design, linked):
     calls, images, _ = linked
     images["a"][0].abi["outputs"][0]["address"] += 8192
