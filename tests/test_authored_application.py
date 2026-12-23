@@ -207,26 +207,35 @@ def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path):
     source.write_text("""#include "atlas_host.h"
 #include <string.h>
 """ + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32) + """
-static uint64_t (*trace)[3];
+static uint64_t (*trace)[3], (*begun)[3];
 static uint8_t *bytes;
-static int calls, refused;
+static int calls, refused, limit;
 static int note(uint64_t kind, uintptr_t at, size_t n) {
   uint64_t row[3] = {kind, at, n};
-  memcpy(trace[calls], row, sizeof row);
+  if (calls < limit) memcpy(trace[calls], row, sizeof row);
   return calls++ == refused;
 }
-static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy(bytes + calls * 2048, from, n); return note(0, at, n); }
-static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, bytes + calls * 2048, n); return note(2, at, n); }
+static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; if (calls < limit) memcpy(bytes + calls * 2048, from, n); return note(0, at, n); }
+static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; if (calls < limit) memcpy(to, bytes + calls * 2048, n); return note(2, at, n); }
 uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
 atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
-atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) { (void)h; note(1, b[n - 1].address, n); return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) {
+  (void)h;
+  for (size_t i = 0; i < n && i < (size_t)limit; ++i) {
+    uint64_t row[3] = {b[i].address, b[i].size_bytes, b[i].access};
+    memcpy(begun[i], row, sizeof row);
+  }
+  note(1, 0, n);
+  return ATLAS_HOST_OK;
+}
 atlas_host_result atlas_host_wait(atlas_host *h, size_t n) { (void)h; (void)n; return ATLAS_HOST_OK; }
-int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint8_t *data, int refuse) {
+int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (*ports)[3], uint8_t *data, int size, int refuse, int *made) {
   static atlas_host host;
   atlas_authored_context ctx = {&host, {put, get, 0}, 1};
-  trace = rows, bytes = data, calls = 0, refused = refuse;
+  trace = rows, begun = ports, bytes = data, calls = 0, limit = size, refused = refuse;
   int status = phase(&ctx, in, out);
-  return status ? status : calls;
+  *made = calls;
+  return status;
 }
 """)
     subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-shared", "-fPIC", "-I",
@@ -238,22 +247,33 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint8_t *d
     given = [random.integers(0, 256, 2048, np.uint8) for _ in launch.inputs]
     made = [np.zeros(2048, np.uint8) for _ in launch.outputs]
     count = len(given) + 1 + len(made)
-    trace, data = np.zeros((count, 3), np.uint64), random.integers(0, 256, (count, 2048), np.uint8)
-    call = lambda refuse: run(pointers(given), pointers(made), trace.ctypes.data_as(ctypes.c_void_p),
-                              data.ctypes.data_as(ctypes.c_void_p), refuse)
-    assert call(-1) == count
+    trace, begun = np.zeros((count, 3), np.uint64), np.zeros((count, 3), np.uint64)
+    data = random.integers(0, 256, (count, 2048), np.uint8)
+
+    def call(refuse):
+        calls = ctypes.c_int()
+        status = run(pointers(given), pointers(made), *(a.ctypes.data_as(ctypes.c_void_p) for a in (trace, begun, data)),
+                     count, refuse, ctypes.byref(calls))
+        return status, calls.value
+
+    assert call(-1) == (0, count)
     size = lambda port: port.get("logical_bytes", port["bytes"])
     row = lambda kind, port: [kind, port["address"], size(port)]
     stored = launch.stored
-    assert trace.tolist() == [*(row(0, port) for _, port in launch.inputs), [1, stored[-1]["address"], len(given) + 3],
-                              *(row(2, port) for _, port in launch.outputs)]
+    moves = [*(row(0, port) for _, port in launch.inputs), [1, 0, len(given) + 3], *(row(2, port) for _, port in launch.outputs)]
+    assert trace.tolist() == moves
+    read, written = 0, 1  # as atlas_host_access has them
+    assert begun[:len(given) + 3].tolist() == [*([port["address"], port["bytes"], read] for _, port in launch.inputs),
+                                              *([port["address"], port["bytes"], written] for port in stored)]
     for (_, port), tile, sent in zip(launch.inputs, given, data):
         n = size(port)
         assert np.array_equal(sent[:n], halves(tile, n) if port["layout"] == "bf16_column_halves" else tile[:n])
     assert np.array_equal(made[0][:1024], data[-2][:1024]) and not made[0][1024:].any()
     assert np.array_equal(halves(made[1], 2048), data[-1])
-    for refuse in (0, len(given) - 1, count - 2, count - 1):  # A refused move ends the launch.
-        assert call(refuse) == -2
+    for refuse in [*range(len(given)), *range(len(given) + 1, count)]:  # A refused move ends the launch, and no other follows it.
+        trace[:] = 0
+        assert call(refuse) == (-2, refuse + 1)
+        assert trace.tolist() == moves[:refuse + 1] + [[0, 0, 0]] * (count - refuse - 1)
 
 
 def test_the_code_of_a_launch_does_not_grow_with_its_ports():
@@ -261,5 +281,7 @@ def test_the_code_of_a_launch_does_not_grow_with_its_ports():
 
     from atlas_mlir_native.authored_application import _placed_source
 
-    small, large = (re.sub(r"\{.*\}|\d+", "", _placed_source("phase", _launch(_PORTS * n), 32)) for n in (1, 2000))
-    assert small == large
+    sources = [_placed_source("phase", _launch(_PORTS * n), 32) for n in (1, 2000)]
+    small, large = (re.sub(r"\{.*\}|\d+", "", source) for source in sources)
+    assert small == large and small.count("move(ctx, ") == 2
+    assert sources[0].count(";") == sources[1].count(";")  # also in the braces that the line above leaves out
