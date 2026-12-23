@@ -845,8 +845,9 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
         with pytest.raises(Refusal, match="bound model execution refused"):
             _deploy_first(tmp_path, module=_Cut, cases=cases)
         assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
-    # The exponents and the packs of the keys and of the values read the 12 rows where the first launch left them.
-    assert cut == [20 * 64] * 4
+    # One launch takes the exponents of the keys and of the values and packs them, so it reads the 12 rows of each once,
+    # where the first launch left them.
+    assert cut == [20 * 64] * 2
 
 
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
@@ -896,7 +897,7 @@ def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypa
 
 
 def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
-    """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale.
+    """Both heads pack the same key tile with the same exponent, so lowering keeps one call of each lane for them.
 
     The input is token ids, so only the other fixture moves an exponent.
     """
@@ -951,8 +952,8 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
     monkeypatch.setattr(PlacedStages, "_check_placed", twice)
     out = deploy(tmp_path / "source", out=tmp_path / "deployment")
     lowered = (out / "lowered/forward/interface.mlir").read_text()
-    # Two of the six exponent calls repeat another. No pack repeats one.
-    assert [lowered.count(f'mapping = "{name}"') for name in ("peak_exponent", "pack_scaled")] == [4, 6]
+    # Two of the six exponent calls repeat another, and so do the packs that read them.
+    assert [lowered.count(f'mapping = "{name}"') for name in ("peak_exponent", "pack_scaled")] == [4, 4]
     for root in (out, out / "fixtures/1"):
         record = json.loads((root / "kit/qualification/check.json").read_text())
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
@@ -2911,12 +2912,27 @@ def test_an_exponent_image_that_fills_its_frame_fits_the_instruction_memory(depl
     capacity = graph.image_capacity(deployed[0])
     room = (capacity["frame_bytes"] - capacity["frame_guard_bytes"]) // capacity["slot_bytes"]
     assert room == 511  # A tile and a chain take a port each, so 255 chains of one tile have the most words.
-    text, _ = peaks("forward", 0x90000000, chains)
+    text, _ = peaks("forward", 0x90000000, chains, 0)
     words = len(image(tmp_path, text)) // 4
     assert 4 * words <= capacity["imem_bytes"]
     rows = [SimpleNamespace(mapping="peak_exponent", call=SimpleNamespace(operands=[None] * (1 + (tile > 0))))
             for tiles in chains for tile in range(tiles)]
     assert abs(graph._exponent_words(rows) - words) <= words // 25
+
+
+@pytest.mark.parametrize("mapping, tiles, reads", [
+    ("power_of_two", 0, [(0, 1), (2, 3), (4, 5), (4, 6)]), ("power_of_two", 0, [(0, n + 1) for n in range(16)]),
+    ("pack_scaled", 24, [(n, 24 + n // 4) for n in range(24)]), ("pack_scaled", 1, [(0, 1), (0, 2), (0, 3)])])
+def test_the_planner_estimates_the_words_of_powers_and_live_packs(tmp_path, mapping, tiles, reads):
+    from atlas_mlir import image_graph as graph
+    from atlas_mlir_native.virtual_quantizer import packs, powers
+    from test_loop_image import image
+
+    base, ports = graph.SOC.memory_region("atlas_data").base, 1 + max(max(row) for row in reads)
+    made = (packs("forward", base, ["bf16"] * tiles + ["i32"] * (ports - tiles), reads) if tiles
+            else powers("forward", base, ports, reads))
+    rows = [SimpleNamespace(mapping=mapping, call=SimpleNamespace(operands=row)) for row in reads]
+    assert graph._exponent_words(rows) == pytest.approx(len(image(tmp_path, made[0])) // 4, rel=0.08)
 
 
 def test_the_planner_streams_packed_rows_only_where_each_k_step_packs_alike(deployed):

@@ -479,7 +479,7 @@ def test_host_layout_exemption_follows_the_authored_site(target):
     assert unplanned_host_calls(source, {"kept", "added"}) == {"kept"}
 
 
-def test_scale_arithmetic_stays_on_the_host_only_for_its_own_site():
+def test_only_the_zero_of_an_absent_exponent_stays_on_the_host():
     from atlas_mlir.deploy_placed import unplanned_host_calls
 
     def call(site, target, *operands):
@@ -490,31 +490,33 @@ def test_scale_arithmetic_stays_on_the_host_only_for_its_own_site():
     source = {"reports": [{"site": site, "status": "replaced", "overload": o} for site, o in overloads.items()],
               "host_operations": [{"site": "select", "target": "aten.select.int"},
                                   {"site": "user", "target": "aten.add.Tensor"}],
-              "lineage": {"live": ["peak", "next", "amax", "sub", "pack"], "fixed": ["full", "code", "shift"],
-                          "product": ["tile", "restore", "sum", "bits"], "linear": ["weights", "extra"],
+              "lineage": {"live": ["peak", "next", "amax", "ne", "zero", "pack"], "fixed": ["full", "code", "shift"],
+                          "product": ["tile", "restore", "power", "sum", "bits"], "linear": ["weights", "extra"],
                           "select": ["select"], "user": ["user"]},
               "occurrences": {
                   "peak": call("live", "atlas_contract.peak_exponent.default", "x"),
                   "next": call("live", "atlas_contract.peak_exponent.default", "y", "peak"),
-                  "amax": call("live", "aten.amax.default", "next"), "sub": call("live", "aten.sub.Tensor", "next"),
-                  "pack": call("live", "atlas_contract.pack_scaled.default", "x", "sub"),
+                  "amax": call("live", "aten.amax.default", "next"), "ne": call("live", "aten.ne.Scalar", "next"),
+                  "zero": call("live", "aten.mul.Tensor", "next", "ne"),
+                  "pack": call("live", "atlas_contract.pack_scaled.default", "x", "next"),
                   "code": call("fixed", "atlas_contract.pack_fp8.default", "x"),
-                  "shift": call("fixed", "aten.sub.Tensor", "full"),
+                  "shift": call("fixed", "aten.mul.Tensor", "full"),
                   "tile": call("product", "merlin_contract.tile.default", "pack", "code"),
-                  "restore": call("product", "atlas_contract.mul_bf16.default", "tile", "bits"),
-                  "sum": call("product", "aten.add.Tensor", "sub", "full"),
+                  "restore": call("product", "atlas_contract.mul_bf16.default", "tile", "power"),
+                  "power": call("product", "atlas_contract.power_of_two.default", "next", "full"),
+                  "sum": call("product", "aten.mul.Tensor", "zero", "full"),
                   "bits": call("product", "aten.view.dtype", "sum"),
                   "weights": call("linear", "merlin_contract.tile.default", "code", "w"),
                   "extra": call("linear", "aten.add.Tensor", "weights", "b"),
                   "select": call("select", "aten.select.int", "x"), "user": call("user", "aten.add.Tensor", "x", "y")}}
-    host = {"sub", "sum", "bits", "full", "user"}
+    host = {"ne", "zero", "full", "user"}
     # An absent planned call is reported. Placed execution decides whether it hands on its input.
     assert not unplanned_host_calls(source, host | {"select"}) and unplanned_host_calls(source, host) == {"select"}
     assert unplanned_host_calls(source, host - {"user"}) == {"select", "user"}
     host.add("select")
-    # An add of a site with no scale, a product's restore, a lane, a seeded lane, a maximum of exponents on the
-    # host, and a fixed pack's arithmetic are refused.
-    for name in ("extra", "restore", "pack", "peak", "next", "amax", "code", "shift", "unknown"):
+    # An add of a site with no scale, a product's restore, its scale, a lane, a seeded lane, a maximum of exponents on
+    # the host, and a fixed pack's or a product's arithmetic are refused.
+    for name in ("extra", "restore", "power", "sum", "bits", "pack", "peak", "next", "amax", "code", "shift", "unknown"):
         assert unplanned_host_calls(source, host | {name}) == {name}
 
 
@@ -780,7 +782,8 @@ def test_a_host_region_reads_equal_device_calls_once():
 
     graph = torch.fx.Graph()
     x, y = graph.placeholder("x"), graph.placeholder("y")
-    peaks = [graph.call_function(torch.ops.atlas_contract.peak_exponent.default, (tile,)) for tile in (x, x, y)]
+    peaks = [graph.call_function(torch.ops.atlas_contract.peak_exponent.default, (tile,), {"offset": 0})
+             for tile in (x, x, y)]
     joined = graph.call_function(torch.ops.aten.cat.default, (peaks,))
     graph.output(joined)
     tile = torch.ones((32, 32), dtype=torch.bfloat16)
@@ -788,7 +791,7 @@ def test_a_host_region_reads_equal_device_calls_once():
     def differ(other, *reads):
         return _region_check(graph, tile, other)[1]({"host": {joined.name}}, (reads, [joined]))
 
-    one, eight = peak_exponent(tile), peak_exponent(tile * 8)
+    one, eight = peak_exponent(tile, offset=0), peak_exponent(tile * 8, offset=0)
     assert differ(tile * 8, one, eight) == [] and differ(tile * 8, eight, one) == []
     # A stale exponent, one read for each equal call, and a missing exponent of another tile are refused, also when
     # that tile holds the same words.

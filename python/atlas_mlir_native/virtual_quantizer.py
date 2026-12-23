@@ -1,9 +1,10 @@
-"""The two live quantization lanes through the ordinary virtual Atlas IR.
+"""The live quantization lanes through the ordinary virtual Atlas IR.
 
 `peak_exponent` reduces each BF16 tile to the exponent of its largest finite
 magnitude. Vector words take 1,024 lanes at a time and clear those that hold an
 infinity or a NaN, so the image has no conditional branch. `pack_scaled` packs each
-tile with the signed exponent read from its second port. Every port owns one
+tile with the signed exponent read from its second port. `power_of_two` fills
+a tile with 2 to the sum of two of them. Every port owns one
 2,048-byte slot. The standard compiler owns resource placement, waits,
 scheduling, and contracts.
 """
@@ -79,8 +80,8 @@ class Builder(ScalarBuilder):
                 + '\n'.join(self.lines) + '\n  }\n}\n')
 
 
-def exponent(b, maximum):
-    """floor(log2) of a finite BF16 magnitude, counting the leading bit of a subnormal."""
+def exponent(b, maximum, offset):
+    """floor(log2) of a finite BF16 magnitude plus an offset, counting the leading bit of a subnormal."""
     zero = b.constant(0)
     encoded = b.binary('shr', maximum, b.constant(7))
     highest, residual = zero, maximum
@@ -88,8 +89,8 @@ def exponent(b, maximum):
         high = b.compare('uge', residual, b.constant(1 << bits))
         residual = b.select(b.binary('shr', residual, b.constant(bits)), residual, high)
         highest = b.binary('add', highest, b.select(b.constant(bits), zero, high))
-    selected = b.select(b.binary('sub', encoded, b.constant(127)), b.binary('sub', highest, b.constant(133)),
-                        b.compare('ne', encoded, zero))
+    selected = b.select(b.binary('sub', encoded, b.constant(127 - offset)),
+                        b.binary('sub', highest, b.constant(133 - offset)), b.compare('ne', encoded, zero))
     return b.select(selected, b.constant(ABSENT), b.compare('ne', maximum, zero))
 
 
@@ -104,10 +105,10 @@ def magnitudes(b, tile, zero):
     return two('min', two('max', tile, two('sub', zero, tile)), limit)
 
 
-def peaks(entry, base, chains):
-    """Store the exponent of the largest finite magnitude of each chain of BF16 tiles, one tile after another.
+def peaks(entry, base, chains, offset):
+    """Store the exponent plus an offset of the largest finite magnitude of each chain of BF16 tiles, in port order.
 
-    `chains` gives the number of tiles in each chain, in port order. A chain keeps the largest magnitude of each lane
+    `chains` gives the number of tiles in each chain. A chain keeps the largest magnitude of each lane
     in one register pair and reduces that pair after its last tile. The largest magnitude does not depend on the order
     of the words, so each tile is read as a product or a lane stores it, and the host does not turn it between them.
     """
@@ -129,7 +130,7 @@ def peaks(entry, base, chains):
                 held = b.op('virtual_vpu_reduce', [held], [BF16], [BF16], f'kind = "{kind}"')
             # Magnitudes order as their exponents do, and a chain with no finite value holds +0.
             state, peak = b.load(b.save(state, scratch, held, BF16), scratch, 'lhu')
-            state = b.op('virtual_slot_store', [state, cell, exponent(b, peak), c(0)],
+            state = b.op('virtual_slot_store', [state, cell, exponent(b, peak, offset), c(0)],
                          [STATE, SLOT, 'i32', 'i32'], [STATE], 'kind = "sw", byte_offset = 0 : i32')
             state, word = b.op('virtual_restore', [state, cell], [STATE, SLOT], [STATE, FP8])
             state = b.op('virtual_dma_store_fp8', [state, word, c(ends[n + 1]["address"]), c(CELL)],
@@ -146,12 +147,21 @@ def peaks(entry, base, chains):
 def packs(entry, base, inputs, calls):
     """Pack each (tile port, exponent port) pair of `calls`; `inputs` names the type of every port.
 
-    Heads that share a tile have a scale each, so their packs follow the one load of that tile.
+    Heads that share a tile have a scale each, so their packs follow the one load of that tile. A tile lies in two
+    halves of columns, as a product or a lane stores it, so its codes are turned to rows after the PACK.
     """
     abi = _abi(entry, base, inputs, ["fp8_e4m3fn"] * len(calls))
+    for port in abi["inputs"]:
+        if port["dtype"] == "bf16":
+            port["layout"] = "bf16_column_halves"
     b = Builder()
     c = b.constant
     state = b.op('virtual_start', [], [], [STATE])
+    one, turns = c(127), [b.slot('fp8', 256) for _ in range(2)]
+    empty = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), one],
+                 [BF16, 'i32'], [FP8])
+    for turn in turns:
+        state = b.save(state, turn, empty, FP8)
     cell, scales = b.slot('fp8', 256), {}
     for port in dict.fromkeys(port for _, port in calls):
         state, word = b.op('virtual_dma_load_fp8', [state, c(abi["inputs"][port]["address"]), c(CELL)],
@@ -160,6 +170,15 @@ def packs(entry, base, inputs, calls):
         value = b.select(c(-127), value, b.compare('slt', value, c(-127)))
         value = b.select(c(127), value, b.compare('slt', c(127), value))
         scales[port] = b.binary('add', value, c(127))
+    # Two products with a permutation, each with a transpose, move each code to its place in the rows. Bit take[n]
+    # of a permutation's column is bit 4 - n of its row, and 0x38 is the code of one. The exponents are read first,
+    # since a scalar store has to wait after a vector store to its bank.
+    for turn, take in zip(turns, ((4, 2, 1, 0, 3), (2, 1, 0, 4, 3))):
+        for column in range(32):
+            row = sum((column >> t & 1) << 4 - n for n, t in enumerate(take))
+            state = b.op('virtual_slot_store', [state, turn, c(0x38 << 8 * (column % 4))],
+                         [STATE, SLOT, 'i32'], [STATE],
+                         f'kind = "sw", byte_offset = {32 * row + column // 4 * 4} : i32')
     order = list(dict.fromkeys(source for source, _ in calls))
     loaded = None
     for n, (source, port) in sorted(enumerate(calls), key=lambda row: order.index(row[1][0])):
@@ -172,6 +191,49 @@ def packs(entry, base, inputs, calls):
                                [STATE, 'i32', 'i32'], [STATE, BF16])
             loaded = source
         codes = b.op('virtual_raw_pack_fp8', [tile, scales[port]], [BF16, 'i32'], [FP8])
+        for step, turn in enumerate(turns):
+            state, permutation = b.op('virtual_restore', [state, turn], [STATE, SLOT], [STATE, FP8])
+            half = b.op('virtual_mxu_matmul', [permutation, b.op('virtual_xlu_transpose', [codes], [FP8], [FP8])],
+                        [FP8, FP8], [BF16], 'unit = 1 : i32')
+            b.emit(f'cf.br ^turn{n}_{step}({state} : {STATE})')
+            b.emit(f'^turn{n}_{step}(%ts{n}_{step}: {STATE}):')
+            state = f'%ts{n}_{step}'
+            codes = b.op('virtual_raw_pack_fp8', [half, one], [BF16, 'i32'], [FP8])
         state = b.op('virtual_dma_store_fp8', [state, codes, c(abi["outputs"][n]["address"]), c(PORT // 2)],
                      [STATE, FP8, 'i32', 'i32'], [STATE])
+    return b.module(state, abi), abi
+
+
+def powers(entry, base, ports, calls):
+    """Fill one tile for each pair of exponent ports of `calls` with 2 to their sum, rounded to BF16."""
+    abi = _abi(entry, base, ["i32"] * ports, ["bf16"] * len(calls))
+    for port in abi["outputs"]:
+        port["layout"] = "bf16_column_halves"  # every word of the tile is the same
+    b = Builder()
+    c = b.constant
+    state = b.op('virtual_start', [], [], [STATE])
+    cell, tile, values = b.slot('fp8', 256), b.slot('bf16', 512), []
+    state = b.save(state, tile, b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), BF16)
+    for port in abi["inputs"]:
+        state, word = b.op('virtual_dma_load_fp8', [state, c(port["address"]), c(CELL)], [STATE, 'i32', 'i32'],
+                           [STATE, FP8])
+        state, value = b.load(b.save(state, cell, word, FP8), cell, 'lw')
+        values.append(b.select(value, c(0), b.compare('ne', value, c(ABSENT))))
+    for (left, right), port in zip(calls, abi["outputs"], strict=True):
+        total = b.binary('add', values[left], values[right])
+        # A subnormal is one bit. It moves by the total plus 133 in three steps, since shifts here take a constant.
+        low, small = b.binary('add', total, c(133)), c(1)
+        for bit in (4, 2, 1):
+            small = b.select(b.binary('shl', small, c(bit)), small, b.compare('ne', b.binary('and', low, c(bit)), c(0)))
+        word = b.select(b.binary('shl', b.binary('add', total, c(127)), c(7)), small, b.compare('sle', c(-126), total))
+        word = b.select(word, c(0), b.compare('sle', c(-133), total))
+        word = b.select(c(0x7f80), word, b.compare('slt', c(127), total))
+        # The other words of the tile are zero, so the largest one of its row and of its column fills it.
+        state = b.op('virtual_slot_store', [state, tile, word], [STATE, SLOT, 'i32'], [STATE],
+                     'kind = "sw", byte_offset = 0 : i32')
+        state, filled = b.op('virtual_restore', [state, tile], [STATE, SLOT], [STATE, BF16])
+        for kind in ('row_max', 'col_max'):
+            filled = b.op('virtual_vpu_reduce', [filled], [BF16], [BF16], f'kind = "{kind}"')
+        state = b.op('virtual_dma_store_bf16', [state, filled, c(port["address"]), c(PORT)],
+                     [STATE, BF16, 'i32', 'i32'], [STATE])
     return b.module(state, abi), abi

@@ -67,12 +67,8 @@ _LAYOUT = ('aten._to_copy.default', 'aten.cat.default', 'aten.expand.default', '
            'aten.permute.default', 'aten.reshape.default', 'aten.slice.Tensor')
 
 
-# The integer exponent arithmetic that a site with a scale computed at run time leaves on the host.
-_PACK_SCALE = ('aten.clamp.default', 'aten.mul.Tensor', 'aten.ne.Scalar', 'aten.sub.Tensor')
-_PRODUCT_SCALE = ('aten.add.Tensor', 'aten.clamp.default', 'aten.__rshift__.Scalar', 'aten.sub.Tensor', 'aten.mul.Tensor',
-                  'aten.view.dtype')
-_SCALE = {'atlas.quantize_act.default': _PACK_SCALE, 'atlas.qk_matmul.default': _PRODUCT_SCALE,
-          'atlas.pv_matmul.default': _PRODUCT_SCALE}
+# What writes 0 for the exponent of a head with no finite value, where the program reads an exponent as a number.
+_PACK_SCALE = ('aten.mul.Tensor', 'aten.ne.Scalar')
 
 
 def unplanned_host_calls(source, host):
@@ -80,12 +76,12 @@ def unplanned_host_calls(source, host):
 
     The host runs every call of a host operation. Of an authored site it may
     also run the panel layout and casts that capture added, the exponent
-    constant, and, for a site whose scale is computed at run time, the integer
-    arithmetic on that scale.
+    constant, and, for a pack whose scale is computed at run time, the zero of
+    an absent exponent.
     """
     calls, lineage = source['occurrences'], source['lineage']
     planned = {name: op['target'] for op in source['host_operations'] for name in lineage[op['site']]}
-    authored = {r['site']: r['overload'] for r in source['reports'] if r['status'] == 'replaced'}
+    authored = {r['site'] for r in source['reports'] if r['status'] == 'replaced'}
     live = {call['site'] for call in calls.values() if call['target'] == 'atlas_contract.pack_scaled.default'}
     constants = {name for site in authored for name in lineage[site] if name not in calls}
 
@@ -93,12 +89,7 @@ def unplanned_host_calls(source, host):
         call = calls.get(name)
         if call is None or call['site'] not in authored:
             return name in constants
-        overload = authored[call['site']]
-        if call['target'] in _LAYOUT:
-            return True
-        scale = _SCALE.get(overload, ()) if overload != 'atlas.quantize_act.default' or call['site'] in live else ()
-        # A product restores each tile on the device, so only its exponent arithmetic stays.
-        return call['target'] in scale
+        return call['target'] in _LAYOUT or call['site'] in live and call['target'] in _PACK_SCALE
 
     return {name for name in host if name not in planned and not stays(name)} | (planned.keys() - host)
 
