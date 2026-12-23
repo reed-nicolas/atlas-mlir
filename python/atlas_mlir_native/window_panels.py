@@ -12,6 +12,7 @@ from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from . import row_capture, vector_capture  # register the row and lane calls
+from .export_capture import _MINUS_ONE
 
 _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.relu_bf16.default)
@@ -26,6 +27,7 @@ _EXACT = (*_LAYOUT, torch.ops.aten.to.dtype, torch.ops.aten._to_copy.default, to
           torch.ops.aten.full.default, torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor)
 _CURVES = (torch.ops.aten.exp.default, torch.ops.aten.sin.default, torch.ops.aten.cos.default)
 _PEAK = torch.ops.atlas_contract.peak_exponent.default
+_POWER = torch.ops.atlas_contract.power_of_two.default
 _LARGEST = torch.ops.atlas_contract.max_bf16.default
 _PACK = torch.ops.atlas_contract.pack_fp8.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
@@ -99,6 +101,12 @@ def _one_nan(value):
     return all(v.target in _ONE_NAN for v in made) and not any(map(_rounds, layout))
 
 
+def _negated(node):
+    """Return the operand that a call multiplies by minus one, or None."""
+    if node.target == torch.ops.atlas_contract.mul_bf16.default and node.args[1:] == (None, _MINUS_ONE):
+        return node.args[0]
+
+
 def _words(values, constants=()):
     """Return the grades met so far, and a function that grades the word that may stand on each lane of a value.
 
@@ -112,6 +120,11 @@ def _words(values, constants=()):
             return held[0].t()
         if target in ("pack_fp8", "pack_scaled"):
             return held[0] // 2 * 2
+        # The minimum of a power and a mask. No power is below zero, so it is the word 0 where the mask is.
+        if (largest := _negated(node)) is not None and largest.target == _LARGEST:
+            power, mask = map(_negated, largest.args)
+            if power is not None and power.target == _POWER and mask is not None:
+                return 2 * (words(mask) > 0).to(torch.uint8)
         if target == "mul_bf16" and len(held) == 2:  # Zero takes the other sign, and with an infinity it is a NaN.
             low, high = torch.minimum(*held), torch.maximum(*held)
             return torch.where(low < 2, high.clamp(max=1), 2)
@@ -291,6 +304,26 @@ def _numbers(values, repeated=()):
         return value
 
     return panels, number
+
+
+def _written(cell):
+    """The exponent call whose result one i32 cell holds, or the cell itself when the host made its number."""
+    made = []
+
+    def place(node):
+        if _moves(node):
+            return node.target(*torch.fx.node.map_arg(node.args, place), **node.kwargs)
+        made.append(node)
+        return torch.full(node.meta["val"].shape, len(made) - 1)
+
+    source = made[int(place(cell))]
+    # The quantizer multiplies a peak by whether it is there, which the power of two sees itself.
+    if source.target == torch.ops.aten.mul.Tensor:
+        peak, there = source.args
+        if (getattr(peak, "target", None) == _PEAK and getattr(there, "target", None) == torch.ops.aten.ne.Scalar
+                and there.args == (peak, vector_capture.ABSENT)):
+            return peak
+    return cell
 
 
 def _layout(nodes):
@@ -898,6 +931,13 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
             if inner.target == node.target and inner.meta["val"].dtype == torch.float32 and _one_nan(inner.args[0]):
                 node.replace_input_with(node.args[0], inner)
                 cancel(node)
+    # A power of two counts an absent exponent as 0 itself, so it reads each exponent where Atlas wrote it.
+    for node in [node for node in graph.nodes if node.target == _POWER]:
+        node.args = tuple(_written(arg) for arg in node.args)
+    for node in reversed(list(graph.nodes)):
+        if not node.users and node.target in (*_LAYOUT, aten.mul.Tensor, aten.ne.Scalar):
+            owners[node.name].remove(node.name)
+            graph.erase_node(node)
     # late holds each call of Atlas and each host call that reads one, directly or through others. The host makes every
     # other value before Atlas starts.
     late, sites, traded, (_, number) = set(), {}, False, _numbers(values)

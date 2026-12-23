@@ -150,13 +150,17 @@ def checked_input(source: Path, context: dict):
     if generated:
         if len(identity) != 1:
             raise ValueError("a lane with a separate port type takes its own image")
-        # Each exponent tile is folded into its chain by lane, each chain is reduced once by row and once by tile, and
-        # the image zeroes one cell.
+        # An exponent image folds each tile into its chain by lane, reduces each chain once by row and once by tile, and
+        # zeroes one cell. A power fills its tile from one word. A pack turns its codes with two products and a pack
+        # after each, from a zero tile.
         count, chains = len(vectors), sum(len(vector.call.operands) == 1 for vector in vectors)
-        expected = (Counter(VSUB_BF16=2 * count, VRECIP_BF16=count, VMAX_BF16=2 * count, VMIN_BF16=count,
-                            VREDMAX_ROW_BF16=chains, VREDMAX_BF16=chains, VFP8PACK=1)
-                    if vectors[0].call.results[0].type.element_type == i32 else Counter(VFP8PACK=count))
-        pack_scales = binary_sites = None
+        expected = Counter({
+            "peak_exponent": {"VSUB_BF16": 2 * count, "VRECIP_BF16": count, "VMAX_BF16": 2 * count, "VMIN_BF16": count,
+                              "VREDMAX_ROW_BF16": chains, "VREDMAX_BF16": chains, "VFP8PACK": 1},
+            "power_of_two": {"VREDMAX_ROW_BF16": count, "VREDMAX_BF16": count},
+            "pack_scaled": {"VFP8PACK": 3 * count + 1, "VTRPOSE_XLU": 2 * count, "VMATMUL_MXU1": 2 * count},
+        }[identity[0]])
+        pack_scales = binary_sites = transposes = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
     return (text, design, policy, mappings, identity, expected, residency, placed,
             pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated, gather, transposes)
@@ -343,7 +347,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
                 if source not in pack_scales or source in packed or scale != pack_scales[source]:
                     raise ValueError(f"word {pc}: VFP8PACK scale differs from verified source {source}")
                 packed[source] = {"word": pc, "scale_code": scale}
-        elif name == "VTRPOSE_XLU":
+        elif name == "VTRPOSE_XLU" and transposes is not None:
             source = (sites or {}).get(pc)
             if source not in transposes or source in turned:
                 raise ValueError(f"word {pc}: VTRPOSE_XLU differs from verified source {source}")
@@ -566,8 +570,8 @@ def tile_entry(text):
     return entry_function(parse(text)).sym_name.data
 
 
-def lower_live(text, base):
-    """Generate the exponent image or the live pack image."""
+def lower_live(text, base, offset):
+    """Generate the exponent image, the image of their powers of two, or the live pack image."""
     from merlin.compiler.frontend.ir import entry_function
     from atlas_mlir_native import virtual_quantizer
 
@@ -582,11 +586,15 @@ def lower_live(text, base):
         ends = [v for v, later in zip(results, [*calls[1:], None]) if later is None or len(later.operands) == 1]
         if [op.operands[0] for op in calls] != args or ends != list(result.operands):
             raise ValueError("an exponent image requires one tile per call in order and one result per chain")
-        return virtual_quantizer.peaks(name, base, chains)
+        return virtual_quantizer.peaks(name, base, chains, offset)
     if results != list(result.operands) or any(v not in args for op in calls for v in op.operands):
         raise ValueError("a live quantization image requires host operands and every result in order")
     ports = ["i32" if v.type.element_type == i32 else "bf16" for v in args]
-    return virtual_quantizer.packs(name, base, ports, [tuple(args.index(v) for v in op.operands) for op in calls])
+    reads = [tuple(args.index(v) for v in op.operands) for op in calls]
+    if "bf16" not in ports:
+        # A call whose two exponents are one reads it once.
+        return virtual_quantizer.powers(name, base, len(ports), [(row[0], row[-1]) for row in reads])
+    return virtual_quantizer.packs(name, base, ports, reads)
 
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, fallback: str | None = None) -> None:
@@ -630,8 +638,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         if placed:
             options += " share-inputs=true" + " slot-loads=true" * (fallback is None)
         if generated or gather:
+            offset = -design.software["programming"]["scaled_pack_headroom"]
             virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather) if gather
-                            else lower_live(tile_ir, geometry.input_base))
+                            else lower_live(tile_ir, geometry.input_base, offset))
             (work / "virtual.mlir").write_text(virtual)
             passes.append("lower-atlas-tile-to-virtual")
         else:

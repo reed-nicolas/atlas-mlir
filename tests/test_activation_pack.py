@@ -1,6 +1,8 @@
 """Replay the authored pack against the exporter's two original results."""
 
+from functools import partial
 import json
+import math
 import os
 import struct
 import subprocess
@@ -71,7 +73,13 @@ def _lane_image(design, tmp_path, name, tiles, chain=1, compiled_for=None):
 
     side = design.software["configuration"]["tile"]
     source, scale = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
-    if name == "peak_exponent":
+    if name == "power_of_two":
+        # Each call reads its own exponent and one that all share, and one more call reads the shared one twice.
+        body = func.FuncOp("forward", ([scale] * tiles, [source] * tiles))
+        shared = body.args[tiles - 1]
+        ops = [emit_function(design, "power_of_two", arg, shared, shape=(side, side)) for arg in body.args]
+        results = [pair[1].results[0] for pair in ops]
+    elif name == "peak_exponent":
         lengths = [chain] * (tiles // chain) if type(chain) is int else list(chain)
         first = {sum(lengths[:n]) for n in range(len(lengths))}
         body = func.FuncOp("forward", ([source] * tiles, [scale] * len(lengths)))
@@ -120,12 +128,12 @@ def _lane_image(design, tmp_path, name, tiles, chain=1, compiled_for=None):
 
 
 def _peak_reference(tile):
-    """floor(log2) of the largest finite nonzero BF16 magnitude, read through float32 without torch."""
+    """floor(log2) of the largest finite nonzero BF16 magnitude less 8, read through float32 without torch."""
     import numpy as np
 
     magnitude = (np.frombuffer(tile, np.uint16) & 0x7fff).astype(np.uint32)
     finite = magnitude[(magnitude < 0x7f80) & (magnitude > 0)]
-    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 1 if finite.size else -1 << 31
+    return int(np.frexp((finite.max() << 16).view(np.float32))[1]) - 9 if finite.size else -1 << 31
 
 
 def test_live_head_pack_lanes_on_atlas(tmp_path):
@@ -144,9 +152,9 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
     x[0, 2, -1, -1] = -3
     x[0, 3] = torch.arange(4096).reshape(64, 64)
     source = torch.export.export(LivePack(), (x,))
-    headroom = design.software["programming"]["scaled_pack_headroom"]
+    offset = -design.software["programming"]["scaled_pack_headroom"]
     slots = image_capacity(design)["row_input_slots"]
-    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom, slots)]))
+    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, offset, slots)]))
     path = tmp_path / "live.pt2"
     torch.export.save(torch.export.export(model, (x,)), path)
     deployed = torch.export.load(path)
@@ -177,9 +185,9 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
             assert chained == [max(map(_peak_reference, other)), max(found)]
             parts = [int.from_bytes(word, "little", signed=True) for word in mixed(*tiles, *other)]
             assert parts == [max(found[:2]), found[2], found[3], max(map(_peak_reference, other))]
-            # The host applies the bias and the zero rule.
-            scale = max(found) - 8 if max(found) != -1 << 31 else 0
-            assert scale == int(exponent[0, head])
+            # The pack takes the exponent as the peak wrote it. Any other reader gets 0 for a head with no finite value.
+            scale = max(found)
+            assert (scale if scale != -1 << 31 else 0) == int(exponent[0, head])
             packed = packs(*tiles, scale.to_bytes(4, "little", signed=True))
             expected = [capture._bytes(codes[0, head, r:r + 32, c:c + 32]) for r in (0, 32) for c in (0, 32)]
             assert packed == expected
@@ -197,8 +205,12 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
             capture.lineage(source, deployed, reports, {}, design)
         node.args = kept
     capture.lineage(source, deployed, reports, {}, design)
-    projection, = (n for n in deployed.graph.nodes if n.target is torch.ops.aten.sub.Tensor)
-    projection.update_arg(1, 7)
+    seeds[5].kwargs = {"offset": -7}
+    with pytest.raises(ValueError, match="changed operand edge"):
+        capture.lineage(source, deployed, reports, {}, design)
+    seeds[5].kwargs = seeds[4].kwargs
+    absent = next(n for n in deployed.graph.nodes if n.target is torch.ops.aten.ne.Scalar)
+    absent.update_arg(1, 0)
     with pytest.raises(ValueError, match="changed live exponent"):
         capture.lineage(source, deployed, reports, {}, design)
 
@@ -232,9 +244,8 @@ def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_pat
     import exporter.atlas_fx_ops  # noqa: F401
 
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
-    programming = design.software["programming"]
     slots = image_capacity(design)["row_input_slots"]
-    rule = capture.pack_rule({}, programming["scaled_pack_headroom"], slots)
+    rule = capture.pack_rule({}, -design.software["programming"]["scaled_pack_headroom"], slots)
     # The largest head that one image reads is one chain, and its image returns the head's exponent.
     x = torch.randn((1, 32 * slots, 32), generator=torch.Generator().manual_seed(11)).bfloat16()
     x[0, 32 * (slots - 1)] = 2.0 ** 40
@@ -245,7 +256,7 @@ def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_pat
     assert [capture._bytes(value) for value in deployed.module()(x)] == [capture._bytes(value) for value in LivePack()(x)]
     tiles = [capture._bytes(x[0, row:row + 32]) for row in range(0, 32 * slots, 32)]
     found, = _lane_image(design, tmp_path, "peak_exponent", slots, chain=slots)(*tiles)
-    assert int.from_bytes(found, "little", signed=True) == max(map(_peak_reference, tiles)) == 40
+    assert int.from_bytes(found, "little", signed=True) == max(map(_peak_reference, tiles)) == 32
     # One tile more would cut the chain, so the capture refuses that head by name.
     wide = torch.zeros((1, 32 * (slots + 1), 32), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match=f"heads of at most {slots} tiles, and a head here has {slots + 1}"):
@@ -275,7 +286,7 @@ def test_the_linker_can_walk_an_instruction_memory_of_exponents(tmp_path, monkey
         launch_link.join_images([("alone", code, abi)], moved, design)
 
 
-def test_an_exponent_image_reads_a_tile_as_its_producer_stored_it_and_a_pack_reads_dense_rows(tmp_path):
+def test_exponent_and_pack_images_read_a_tile_as_its_producer_stored_it(tmp_path):
     from types import SimpleNamespace
 
     from check_compiled_tile import check_signature
@@ -289,19 +300,21 @@ def test_an_exponent_image_reads_a_tile_as_its_producer_stored_it_and_a_pack_rea
     peaks, packs = (_lane_image(design, tmp_path, name, 2, chain=2) for name in ("peak_exponent", "pack_scaled"))
     abis = {name: json.loads((tmp_path / folder / "abi.json").read_text())
             for name, folder in (("peak_exponent", "peak_exponent_2"), ("pack_scaled", "pack_scaled"))}
-    # A product or a lane stores a BF16 tile as two halves of columns. The exponent image reads it so, and the
-    # pack reads dense rows, since each code keeps the place of its word.
+    # A product or a lane stores a BF16 tile as two halves of columns, and both images read it so.
     assert [port["layout"] for port in abis["peak_exponent"]["inputs"]] == ["bf16_column_halves"] * 2
-    assert [port["layout"] for port in abis["pack_scaled"]["inputs"]] == ["row_major"] * 3
+    assert [port["layout"] for port in abis["pack_scaled"]["inputs"]] == ["bf16_column_halves"] * 2 + ["row_major"]
     values = torch.randn((2, side, side), generator=torch.Generator().manual_seed(5)).bfloat16()
     values[1, 3, 20] = 2.0 ** 9
     rows = [capture._bytes(tile) for tile in values]
     halves = [pack_bf16_pair_halves(tile) for tile in rows]
     assert halves != rows
-    # The same words in either order give the same exponent, and other codes.
-    assert peaks(*rows) == peaks(*halves) == [(9).to_bytes(4, "little", signed=True)]
+    # The runner stores each tile as its port says. The same words in either order give the same exponent, and other
+    # codes.
+    assert peaks(*rows) == peaks(*halves) == [(1).to_bytes(4, "little", signed=True)]
     scale = (1).to_bytes(4, "little", signed=True)
-    assert packs(*rows, scale) != packs(*halves, scale)
+    codes = [capture._bytes(capture.vector_capture.pack_scaled(tile, torch.tensor([[1]], dtype=torch.int32)))
+             for tile in values]
+    assert packs(*rows, scale) == codes != packs(*halves, scale)
     geometry = SimpleNamespace(tile_m=side, tile_n=side, tile_k=side, register_bytes=side * side,
                                result_bytes=2 * side * side)
     tile, cell = builtin.TensorType(builtin.bf16, (side, side)), builtin.TensorType(builtin.i32, (1, 1))
@@ -354,7 +367,7 @@ def test_the_exponent_image_keeps_the_magnitude_of_every_finite_bf16_word(tmp_pa
     # Every lane of a chain holds one word that must not count, but for one lane of three chains, in the first
     # tile, in both tiles, and in a middle tile. A sum of the two equal words would have the next exponent.
     chains, special = (3, 1, 2, 9), (0x7f80, 0xff80, 0x7fc0, 0xffff, 0x7f81, 0x8000)
-    text, abi = quantizer.peaks("forward", base, chains)
+    text, abi = quantizer.peaks("forward", base, chains, 0)
     code, cycles = image(tmp_path, text), set()
     for word in special:
         tiles = np.full((sum(chains), 1024), word)
@@ -384,10 +397,11 @@ def test_live_pack_operators_on_every_bf16_word():
         expected = (vector.ABSENT if field == 0xff or not field | fraction
                     else field - 127 if field else fraction.bit_length() - 134)
         tile[5, 7] = x[word]
-        assert int(vector.peak_exponent(tile)) == expected, word
+        assert int(vector.peak_exponent(tile, offset=0)) == expected, word
         # A seed of either sign, and the absent one, gives the larger of the two.
         for seed in (vector.ABSENT, -(word % 150) - 1, word % 130):
-            assert int(vector.peak_exponent(tile, torch.full((1, 1), seed, dtype=torch.int32))) == max(expected, seed)
+            cell = torch.full((1, 1), seed, dtype=torch.int32)
+            assert int(vector.peak_exponent(tile, cell, offset=0)) == max(expected, seed)
     quantize = torch.ops.atlas.quantize_act.default
     tiles = x.reshape(64, 32, 32)
     for exponent in range(-127, 128):
@@ -411,9 +425,9 @@ def test_live_head_pack_pads_heads_to_whole_tiles(tmp_path):
     x[0, 1] = 0
     x[1, 2, 16, 39] = torch.inf
     source = torch.export.export(LivePack(), (x,))
-    headroom = design.software["programming"]["scaled_pack_headroom"]
+    offset = -design.software["programming"]["scaled_pack_headroom"]
     slots = image_capacity(design)["row_input_slots"]
-    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, headroom, slots)]))
+    model, reports = rewrite(source, AuthoredQuantizer([capture.pack_rule({}, offset, slots)]))
     path = tmp_path / "live.pt2"
     torch.export.save(torch.export.export(model, (x,)), path)
     deployed = torch.export.load(path)
@@ -519,8 +533,8 @@ class LiveProduct(torch.nn.Module):
         return torch.ops.atlas.qk_matmul.default(a, sa, b, sb)
 
 
-def _saved_product(tmp_path):
-    """A product of two live packs, rewritten and saved, with what its lineage needs."""
+def _saved_product(tmp_path, *sizes):
+    """A product of two live packs with these numbers of rows, or 32 of each, rewritten and saved, with what its lineage needs."""
     from m2m.quantize.authored import AuthoredRule
     from merlin.contracts import load_design
 
@@ -536,11 +550,12 @@ def _saved_product(tmp_path):
         return capture.HeadProduct(identity)
 
     rng = torch.Generator().manual_seed(23)
-    inputs = tuple(torch.randn((1, 2, 32, 32), generator=rng).to(torch.bfloat16) for _ in range(2))
+    size = torch.tensor([1.0, 8.0]).reshape(1, 2, 1, 1)  # the heads have different exponents
+    inputs = tuple((size * torch.randn((1, 2, rows, 32), generator=rng)).to(torch.bfloat16) for rows in sizes or (32, 32))
     source = torch.export.export(LiveProduct(), inputs)
-    headroom = design.software["programming"]["scaled_pack_headroom"]
+    offset = -design.software["programming"]["scaled_pack_headroom"]
     slots = image_capacity(design)["row_input_slots"]
-    rules = [capture.pack_rule({}, headroom, slots),
+    rules = [capture.pack_rule({}, offset, slots),
              AuthoredRule(torch.ops.atlas.qk_matmul.default, None, capture._head_check, "atlas.qk_matmul", bind=bind)]
     model, reports = rewrite(source, AuthoredQuantizer(rules))
     path = tmp_path / "product.pt2"
@@ -560,37 +575,108 @@ def test_product_scale_is_bound_to_both_exponents_of_its_own_site(tmp_path):
         node = next(n for n in program.graph.nodes if n.target is target and edit(n))
         return program
 
-    def off_by_one(node):  # one half of the scale takes an exponent that is one too large
-        if node.args[1:] != (127,):
-            return False
-        node.update_arg(1, 128)
-        return True
-
     def one_exponent_twice(node):  # the sum of the two operand exponents reads the left one twice
-        if not all(isinstance(arg, torch.fx.Node) and arg.meta["val"].dtype == torch.int32 for arg in node.args):
-            return False
         node.update_arg(1, node.args[0])
         return True
 
-    def other_shift(node):
-        node.update_arg(1, 2)
-        return True
-
-    def other_limit(node):
-        if node.args[1:] != (-252, 254):
+    def other_head(node):  # the first head takes the exponent of the second
+        if node.meta["val"].shape != (1, 1) or node.args[2:] != (0, 1):
             return False
-        node.update_arg(2, 127)
+        node.args = (*node.args[:2], 1, 2)
         return True
 
-    for target, edit, refusal in ((aten.add.Tensor, off_by_one, "changed live scale construction"),
-                                  (aten.__rshift__.Scalar, other_shift, "changed live scale halves"),
-                                  (aten.clamp.default, other_limit, "changed live scale limits"),
-                                  (aten.add.Tensor, one_exponent_twice, "changed")):
+    def turned(node):  # the two exponents trade places, which gives the same sum
+        node.args = node.args[::-1]
+        return True
+
+    power = torch.ops.atlas_contract.power_of_two.default
+    for target, edit in ((power, one_exponent_twice), (aten.slice.Tensor, other_head), (power, turned)):
         program = changed(target, edit)
-        if edit is off_by_one:  # and the wrong half is seen in the result, not only in the graph
-            assert capture._bytes(program.module()(*inputs)) != expected
-        with pytest.raises(ValueError, match=refusal):
+        # The wrong scale is seen in the result too, and not only in the graph.
+        assert (capture._bytes(program.module()(*inputs)) == expected) is (edit is turned)
+        with pytest.raises(ValueError, match="changed"):
             capture.lineage(source, program, reports, bindings, design)
+
+
+def test_each_part_of_a_live_scale_beside_a_product_is_checked(tmp_path):
+    """40 rows and 50 columns leave padding, where a mask zeroes the scale that the tiles of a head share."""
+    design, source, path, reports, bindings, _ = _saved_product(tmp_path, 40, 50)
+    aten, contract = torch.ops.aten, torch.ops.atlas_contract
+    capture.lineage(source, torch.export.load(path), reports, bindings, design)
+
+    def fill(mask, scales, packs):  # the mask is 4.0 inside
+        mask.args = (mask.args[0], 4.0)
+
+    def size(mask, scales, packs):  # the mask has one row
+        mask.args = ([1, mask.args[0][1]], math.inf)
+
+    def padding(mask, scales, packs):  # the mask is 1.0 beside the product
+        pad = next(iter(mask.users))
+        pad.args = (*pad.args[:2], "constant", 1.0)
+
+    def sign(mask, scales, packs):  # the maximum reads the scale and not its negative
+        negative = next(node for node in scales[0].users if node.args[1] is None)
+        negative.args = (*negative.args[:2], 0x3f80)
+
+    def order(mask, scales, packs):  # the scale and the mask trade places, which gives the same words
+        largest = next(node for node in mask.graph.nodes if node.target is contract.max_bf16.default)
+        largest.args = largest.args[::-1]
+
+    def head(mask, scales, packs):  # one tile of the second head takes the scale of the first
+        list(scales[1].users)[-1].replace_input_with(scales[1], scales[0])
+
+    def pack(mask, scales, packs):  # one tile of the right operand takes an exponent of the left one
+        packs[-1].args = (packs[-1].args[0], packs[0].args[1])
+
+    for edit in (fill, size, padding, sign, order, head, pack):
+        program = torch.export.load(path)
+        nodes = program.graph.nodes
+        edit(next(node for node in nodes if node.target is aten.full.default and node.args[1] == math.inf),
+             *([node for node in nodes if node.target is target]
+               for target in (contract.power_of_two.default, contract.pack_scaled.default)))
+        with pytest.raises(ValueError, match="changed"):
+            capture.lineage(source, program, reports, bindings, design)
+            pytest.fail(f"the check passes a changed {edit.__name__}")
+
+
+def _power_word(total):
+    """The BF16 word of a power of two, from the layout of the format."""
+    if total > 127:
+        return 0x7f80
+    return total + 127 << 7 if total > -127 else 1 << total + 133 if total >= -133 else 0
+
+
+def test_a_power_of_two_fills_its_tile_on_atlas_as_torch_and_the_export_give_it(tmp_path):
+    """Every sum of two live exponents, and an exponent of no value on either side and on both."""
+    from merlin.contracts import load_design
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    absent, count = capture.vector_capture.ABSENT, 16
+    run = _lane_image(design, tmp_path, "power_of_two", count)
+    abi = json.loads((tmp_path / "power_of_two/abi.json").read_text())
+    assert [port["layout"] for port in abi["outputs"]] == ["bf16_column_halves"] * count
+    seen, owns = set(), [absent, *range(-141, 120)]
+    for shared in (absent, -141, -8, 119):
+        for at in range(0, len(owns), count - 1):
+            part = (owns[at:at + count - 1] * count)[:count - 1]
+            tiles = run(*(e.to_bytes(4, "little", signed=True) for e in (*part, shared)))
+            for (left, right), tile in zip([*((own, shared) for own in part), (shared, shared)], tiles, strict=True):
+                total = sum(e for e in (left, right) if e != absent)
+                word = _power_word(total).to_bytes(2, "little")
+                cells = [torch.tensor([[e]], dtype=torch.int32) for e in (left, right)]
+                assert tile == word * 1024 == capture._bytes(capture.vector_capture.power_of_two(*cells)), (left, right)
+                seen.add(total)
+    assert seen >= set(range(-282, 239))
+
+
+@pytest.mark.parametrize("size", [(20, 32), (32, 20), (5, 9)])
+def test_a_scale_is_zero_beside_the_product_at_every_power(size):
+    inside = (torch.arange(32)[:, None] < size[0]) & (torch.arange(32) < size[1])
+    for total in range(-134, 129):
+        word = _power_word(total)
+        scale = torch.full((32, 32), word - (word >> 15 << 16), dtype=torch.int16).view(torch.bfloat16)
+        found = capture._beside(scale, *size).view(torch.int16)
+        assert torch.equal(found, torch.where(inside, word, 0).short()), total  # +0, and never -0
 
 
 class LiveValue(torch.nn.Module):
@@ -627,8 +713,8 @@ def _saved_value(tmp_path, queries, keys, depth, shown=True):
                    for shape in ((1, 2, queries, keys), (1, 2, keys, depth)))
     source = torch.export.export(LiveValue(shown), inputs)
     aten = torch.ops.aten
-    programming = design.software["programming"]
-    rules = [capture.pack_rule({}, programming["scaled_pack_headroom"], image_capacity(design)["row_input_slots"]),
+    offset = -design.software["programming"]["scaled_pack_headroom"]
+    rules = [capture.pack_rule({}, offset, image_capacity(design)["row_input_slots"]),
              AuthoredRule(aten.transpose.int, capture._transpose, capture._check_transpose, "atlas.transpose_fp8",
                           capture.FP8),
              AuthoredRule(torch.ops.atlas.pv_matmul.default, None, capture._head_check, "atlas.pv_matmul", bind=bind)]
@@ -671,7 +757,8 @@ def test_a_code_transpose_turns_each_tile_once_and_swaps_whole_tiles(tmp_path, q
     # A host reader of the transposed value keeps its join, and the product still reads the tiles in place.
     from atlas_mlir_native import window_panels
 
-    assert window_panels.panelize(deployed, capture.lineage(source, deployed, reports, bindings, design)) == {}
+    joined = window_panels.panelize(deployed, capture.lineage(source, deployed, reports, bindings, design))
+    assert "transpose" not in joined
     product = torch.ops.merlin_contract.tile.default
     assert all({user.target for user in n.users} == {product, aten.cat.default}
                for n in deployed.graph.nodes if n.target is turn)
@@ -693,7 +780,7 @@ def test_a_swapped_tile_is_named_after_its_product_reads_it_in_place(tmp_path, q
     turns = [n for n in deployed.graph.nodes if n.target is turn]
     assert len(turns) == 2 * -(-keys // 32) * -(-depth // 32)
     assert all(user.target is product for tile in turns for user in tile.users)
-    assert list(joined) == ["transpose"]
+    assert list(joined) == ["quantize_act", "quantize_act_1", "transpose"]
 
     def wrong():
         deployed.graph_module.recompile()
@@ -821,7 +908,7 @@ def test_lane_launches_must_equal_the_captured_calls():
 
     class Live(torch.nn.Module):
         def forward(self, x):
-            peak = vector_capture.peak_exponent(x)
+            peak = vector_capture.peak_exponent(x, offset=0)
             return vector_capture.pack_scaled(x, peak - 8), peak
 
     def raw(t):
@@ -848,7 +935,7 @@ def test_lane_launches_must_equal_the_captured_calls():
 
     class Chain(torch.nn.Module):
         def forward(self, x, y):
-            return vector_capture.peak_exponent(y, vector_capture.peak_exponent(x))
+            return vector_capture.peak_exponent(y, vector_capture.peak_exponent(x, offset=0), offset=0)
 
     y = x * 64
     engine = torch.fx.Interpreter(torch.export.export(Chain(), (x, y)).module(), garbage_collect_values=False)
@@ -863,8 +950,8 @@ def test_lane_launches_must_equal_the_captured_calls():
     class Shared(torch.nn.Module):
         def forward(self, x, y, z):
             # Two heads of one key, the first exponent of that chain alone, and another tile that holds the same words.
-            heads = [vector_capture.peak_exponent(y, vector_capture.peak_exponent(x)) for _ in range(2)]
-            return *heads, vector_capture.peak_exponent(x), vector_capture.peak_exponent(z)
+            peak = partial(vector_capture.peak_exponent, offset=0)
+            return *(peak(y, peak(x)) for _ in range(2)), peak(x), peak(z)
 
     engine = torch.fx.Interpreter(torch.export.export(Shared(), (x, y, x.clone())).module(), garbage_collect_values=False)
     engine.run(x, y, x.clone())
@@ -963,11 +1050,13 @@ def packed():
 
 def test_the_relu_and_the_exponent_of_the_design_are_those_of_the_capture_on_every_word(lanes):
     from atlas_mlir_native import vector_capture
+    from merlin.contracts import load_design
 
     x = torch.from_numpy(WORDS.view(np.int16).copy()).view(torch.bfloat16)
     assert np.array_equal(lanes("relu"), vector_capture.relu_bf16(x).view(torch.int16).numpy().view(np.uint16))
     # A tile that repeats one word has the exponent of this word.
-    exponents = [int(vector_capture.peak_exponent(word.expand(32, 32))) for word in x]
+    offset = -load_design(os.environ["MERLIN_OOT_DESIGN"]).software["programming"]["scaled_pack_headroom"]
+    exponents = [int(vector_capture.peak_exponent(word.expand(32, 32), offset=offset)) for word in x]
     assert np.array_equal(lanes("peak_exponent"), exponents)
 
 
@@ -982,8 +1071,8 @@ def test_the_live_pack_of_the_design_is_that_of_the_capture_on_every_word_and_ex
     # The capture clamps the exponent and then packs as a literal does, so its bytes are not computed again.
     monkeypatch.setattr(vector_capture, "_codes", lambda _, code: torch.from_numpy(packed[code]))
     x = torch.empty(0, dtype=torch.bfloat16)
-    # A peak exponent lies from -133 to 127, or is the least i32 when no word counts. The rest is beyond both clamps.
-    exponents = [-1 << 31, *range(-140, 141), (1 << 31) - 1]
+    # A peak exponent lies from -141 to 119, or is the least i32 when no word counts. The rest is beyond both clamps.
+    exponents = [-1 << 31, *range(-142, 141), (1 << 31) - 1]
     wrong = [exponent for exponent in exponents if not np.array_equal(
         lanes("pack_scaled", exponent=exponent),
         vector_capture.pack_scaled(x, torch.tensor([[exponent]], dtype=torch.int32)).numpy())]
