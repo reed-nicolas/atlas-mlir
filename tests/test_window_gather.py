@@ -1,5 +1,6 @@
 """Atlas packs an image once and gathers the windows of a convolution from its codes."""
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,8 @@ import pytest
 import torch
 from atlas_mlir.toolchain import bin_dir, data_root
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import export_capture, virtual_gather
-from atlas_mlir_native.virtual_gather import Window
+from atlas_mlir_native import export_capture, launch_link, virtual_gather
+from atlas_mlir_native.virtual_gather import Spread, Window
 from atlas_mlir_native.window_moves import pack_before_windows
 from merlin.common.placed_ir import REGION
 from merlin.compiler.frontend import ir
@@ -25,6 +26,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 import compile as native  # noqa: E402
 
 BASE, SCALE = 0x90000000, 121
+# 9 by 14 pixels in tiles of 3 by 5, some of which lack one or two lines or columns. A window has 36 codes.
+SPREAD = Window(3, (17, 15), (4, 3), (2, 1), (1, 0), (1, 1), (2, 1),
+                Spread((3, 5), (4, 4), (5, 4), (4, 0, 9, 14, 1, 13, 2, 3, 19, 5, 6, 11, 18, 7, 8, 10, 15, 12, 17, 16)))
 
 
 def gather(directory, window, dense=True):
@@ -40,12 +44,29 @@ def gather(directory, window, dense=True):
     Window(3, (11, 14), (2, 3), (2, 3), (0, 2), (2, 1)),  # every number of one axis differs from the other's
     Window(40, (6, 7), (3, 3), (1, 1), (0, 0), (1, 1)),   # 360 codes in a window, 12 tiles in a band
     Window(1, (40, 40), (5, 5), (2, 2), (0, 0), (1, 1)),  # an image of two tiles, and a last band that is not full
+    SPREAD,
 ])
 @pytest.mark.parametrize("dense", [True, False], ids=["host", "image"])
 def test_every_code_reaches_its_place(tmp_path, window, dense):
     image, abi = gather(tmp_path, window, dense)
     assert window.fits() and len(image) // 4 <= window.words
     native.check_gather(image, abi, window, SCALE)
+    # A launch can move the image, since it can follow the path to each of its transfers.
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    walked = launch_link._walk(image, abi | {"geometry": {"input_base": BASE}}, design)
+    assert len(walked) == len(abi["inputs"]) + len(abi["outputs"])
+
+
+def test_a_spread_is_read_from_the_numbers_of_its_tiles():
+    plain, numbers = replace(SPREAD, spread=None), SPREAD.numbers()
+    assert virtual_gather._spread(plain, numbers) == SPREAD
+    # A row more, a row less, and two rows that trade places are no spread of these windows.
+    for wrong in ((0, 12, numbers[0, 3]), (0, 3, 0 * numbers[0, 3]), (8, slice(0, 2), numbers[8, [1, 0]])):
+        tile, row, value = wrong
+        other = numbers.copy()
+        other[tile, row] = value
+        found = virtual_gather._spread(plain, other)
+        assert found is None or not (other == found.numbers()).all()
 
 
 def test_a_shifted_window_is_refused(tmp_path):
@@ -101,6 +122,18 @@ class _Residual(torch.nn.Module):
 
     def forward(self, x):
         return self.conv(x) + x
+
+
+class _Pooled(torch.nn.Module):
+    """A convolution before a maximum, which reads tiles of pixels that lie apart, in the order of the maxima."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 4, 5, stride=2, padding=1)
+        self.pool = torch.nn.MaxPool2d(2)
+
+    def forward(self, x):
+        return self.pool(self.conv(x))
 
 
 class _Lines(torch.nn.Module):
@@ -221,6 +254,17 @@ def test_an_image_that_an_addition_also_reads_is_gathered(tmp_path):
     assert {"im2col", "permute"} <= {op["site"] for op in record["placed"]["moves_on_atlas"]}
 
 
+def test_the_windows_before_a_maximum_are_gathered(tmp_path):
+    root, program = _deploy(tmp_path, _Pooled, [(1, 1, 48, 48)])
+    record = json.loads((root / "kit/qualification/check.json").read_text())
+    assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    assert record["placed"]["gathers"] == {"marked": 1, "placed": 1}
+    context = json.loads((root / "lowered/forward/context.json").read_text())
+    (window, *_), = filter(None, (native.checked_input(path, context)[-2]
+                                 for path in (root / "compiled").glob("*/slice.mlir")))
+    assert window.spread.grid == (12, 2) and window.tiles == (3, 24, 1)
+
+
 @pytest.mark.parametrize("shape, tiles", [((1, 32, 32), (1, 32, 1))], ids=["one"])
 def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, shape, tiles):
     root, _ = _deploy(tmp_path, lambda: _Lines(shape[0]), [(1, *shape)])
@@ -242,7 +286,8 @@ def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
     image = graph.call_function(aten.neg.default, (x,))
     turned = graph.call_function(aten.permute.default, (image, [1, 0]))
     tiles = [graph.call_function(aten.slice.Tensor, (turned, 0, 20 * n, 20 * n + 20)) for n in range(2)]
-    codes = [graph.call_function(aten.abs.default, (tile,)) for tile in tiles]  # these stand for the PACKs
+    # These stand for the PACKs, which run in another order than the slices that they read.
+    codes = [graph.call_function(aten.abs.default, (tile,)) for tile in reversed(tiles)]
     graph.output(codes)
     engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
     engine.run(torch.arange(1.0, 1201, dtype=torch.bfloat16).reshape(30, 40))
