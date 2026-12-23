@@ -38,7 +38,7 @@ from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
-from xdsl.dialects.builtin import TensorType, UnitAttr
+from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr
 
 from atlas_mlir_native.authored_host import compile_static_host
 from atlas_mlir_native.soc import SOC
@@ -586,15 +586,20 @@ def order_by_dependency(module):
     Calls that wait for the same step become neighbours, so they can share images. An operation that is first read in
     a later step waits for its reader when that holds no more bytes, which compares the values that only it still reads
     with its results and with what the later step loads too. So the calls of a product tend to share a step, which loads
-    its weights once. What the host makes from arguments and constants alone costs it nothing to put off.
+    its weights once. The early steps of a product wait together, so a row tile counts once for all its columns, and the
+    weights and the partials between two steps do not count. What the host makes from arguments and constants alone costs
+    it nothing to put off.
 
     Every value stays the same, because a placed call or a pure operation depends only on the SSA values it reads, and
     each still runs after what it reads. A program with any other operation in its entry block keeps its order.
     """
     block = ir.entry_function(module).body.block
     *ops, end = block.ops
-    placed = {op.sym_name.data for op in module.ops if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
-    device = {op for op in ops if ir.op_name(op) == "func.call" and op.callee.string_value() in placed}
+    placed = {op.sym_name.data: op.attributes[PLACEMENT].data.get("mapping") for op in module.ops
+              if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
+    device = {op: placed[op.callee.string_value()] for op in ops
+              if ir.op_name(op) == "func.call" and op.callee.string_value() in placed}
+    products = {op for op, mapping in device.items() if mapping == StringAttr("mxu1_matmul")}
     if not all(op in device or _pure(op) for op in ops):
         return False
 
@@ -611,20 +616,33 @@ def order_by_dependency(module):
     step[end] = max(step.values())
     latest = {value: max(step[reader] for reader in users) for value, users in readers.items()}
     loads = Counter((value, step[op]) for op in device for value in reads[op])
+    # The steps of a product that share a row tile and wait for the same later step move as one.
+    names, together = {}, defaultdict(list)
     for op in reversed(ops):
-        last = min((step[reader] for v in op.results for reader in readers[v]), default=0)
+        names[op] = op
+        if op in products:
+            after = min(readers[op.results[0]], key=step.get, default=end)
+            joined = after in products and step[after] == step[op]
+            names[op] = names[after] if joined else (op.operands[0], step[op], step[after])
+        together[names[op]].append(op)
+    for calls in together.values():
+        op, inside = calls[0], set(calls)
+        first, read = step[op], {v for call in calls for v in reads[call] if v.owner not in inside}
+        results = [v for call in calls for v in call.results if not inside.issuperset(readers[v])]
+        last = min((step[reader] for v in results for reader in readers[v] if reader not in inside), default=0)
         last -= last % 2 != (op in device)
-        if last > step[op]:
-            held = [v for v in reads[op] if (op in device or v not in free) and latest[v] < last]
+        if last > first:
+            held = [v for v in read if (op in device and op not in products or v not in free) and latest[v] < last]
             # The calls of the later step load their operands. A call that waits for them shares those loads.
-            shared = [v for v in reads[op] if op in device and step.get(v.owner, 0) < step[op] and loads[v, last]]
-            if _bytes(held) <= _bytes(op.results) + _bytes(shared):
-                for value in reads[op]:
-                    latest[value] = max(latest[value], last)
-                    if op in device:
-                        loads[value, step[op]] -= 1
-                        loads[value, last] += 1
-                step[op] = last
+            shared = [v for v in read if op in device and step.get(v.owner, 0) < first and loads[v, last]]
+            if _bytes(held) <= _bytes(results) + _bytes(shared):
+                for call in calls:
+                    for value in reads[call]:
+                        latest[value] = max(latest[value], last)
+                        if op in device:
+                            loads[value, first] -= 1
+                            loads[value, last] += 1
+                    step[call] = last
 
     order = sorted(ops, key=step.__getitem__)
     if order == ops:

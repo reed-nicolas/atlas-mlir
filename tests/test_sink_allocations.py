@@ -149,8 +149,10 @@ GENERIC = '''"linalg.generic"(%s) <{indexing_maps = [%s], iterator_types = [#lin
   "linalg.yield"(%%v) : (f32) -> ()
 })'''
 MAP = "affine_map<(d0) -> (d0)>"
-STEPS = {  # Each step takes its operands as %0 and %1. Only dev and pair are placed calls.
+MATMUL = 'mapping = "mxu1_matmul"'
+STEPS = {  # Each step takes its operands as %0, %1, and %2. The host runs what is no func.call.
     "dev": '"func.call"(%0) <{callee = @dev}>', "pair": '"func.call"(%0, %1) <{callee = @pair}>',
+    "first": '"func.call"(%0, %1) <{callee = @first}>', "next": '"func.call"(%0, %1, %2) <{callee = @next}>',
     "neg": '"arith.negf"(%0) <{fastmath = #arith.fastmath<none>}>',
     "join": '"tensor.concat"(%0, %1) <{dim = 0 : i64}>',
     "half": '"tensor.extract_slice"(%0) <{static_offsets = array<i64: 0>, static_sizes = array<i64: 2>, '
@@ -175,8 +177,10 @@ def _program(program, returned):
         lines.append(f'{result}{text} {{tag = "{name}"}} : ({", ".join(types[v] for v in reads)}) -> {typed}')
     results = ", ".join(types[v] for v in returned.split())
     placed = "\n".join(f'''"func.func"() <{{sym_name = "{name}", function_type = ({inputs}) -> {small},
-      sym_visibility = "private"}}> ({{}}) {{merlin.placement = {{}}}} : () -> ()'''
-                       for name, inputs in (("dev", small), ("pair", f"{small}, {small}")))
+      sym_visibility = "private"}}> ({{}}) {{merlin.placement = {{{mapping}}}}} : () -> ()'''
+                       for name, inputs, mapping in (
+                           ("dev", small, ""), ("pair", f"{small}, {small}", ""), ("first", f"{small}, {small}", MATMUL),
+                           ("next", f"{small}, {small}, {small}", MATMUL)))
     body = "\n".join(lines)
     return ir.parse(f'''"builtin.module"() ({{
       "func.func"() <{{sym_name = "forward", function_type = ({small}, {small}, memref<2xf32>) -> ({results})}}> ({{
@@ -222,6 +226,23 @@ def test_an_operation_waits_for_its_reader_when_that_holds_no_more():
     # Otherwise the slice would keep the whole tensor in host memory, and a call of two tiles would load both later to return one.
     assert _order("a dev x; g join a a; s half g; b neg a; c dev b; d join c s", "d") == "a g s b c d"
     assert _order("t pair x y; a dev x; b neg a; c pair b t", "c") == "t a b c"
+
+
+def _columns(count):
+    """A product of COUNT columns whose first two row tiles are ready a device step before the third one."""
+    chains = [f"p{n} first r x; q{n} next s x p{n}" for n in range(count)]
+    return "; ".join(["r dev x", "s dev y", *chains, "a dev x", "h neg a", "t dev h",
+                      *(f"o{n} next t t q{n}" for n in range(count))])
+
+
+def test_the_steps_of_a_product_wait_together_for_the_step_that_completes_it():
+    # Two row tiles wait for the partials of two columns, so that each chain stays whole.
+    assert _order(_columns(2), "o0 o1") == "a h r s p0 q0 p1 q1 t o0 o1"
+    # One column would hold two row tiles to save one partial. Its last step does not wait alone either.
+    assert _order(_columns(1), "o0") == "r s p0 q0 a h t o0"
+    # A column that the host step reads stays early, and the others still wait.
+    ended = _columns(2).replace("a dev x", "p2 first r x; q2 next s x p2; a dev q2")
+    assert _order(ended, "o0 o1") == "r s p2 q2 a h p0 q0 p1 q1 t o0 o1"
 
 
 def test_an_operation_that_is_not_pure_keeps_the_order():
