@@ -190,6 +190,21 @@ def test_a_packed_port_with_another_reader_keeps_its_column_halves(tmp_path):
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("shape, code, loops", [
+    ((3, 2, 30), lambda row, k: 118 + row, False),  # the rows are streamed, and each round runs the packs of the first
+    ((3, 2, 30), lambda row, k: 118 + k % 5, True),
+    ((2, 3, 30), lambda row, k: 118 + row, True),  # the rows are held, and each tile has its own pack
+])
+def test_a_loop_keeps_the_scale_of_every_pack(tmp_path, shape, code, loops, dense):
+    codes = (code(row, k) for row in range(shape[0]) for k in range(shape[2]))
+    tile_ir = rectangle(*shape, pack=121, dense=dense)
+    tile_ir = re.sub("scale_code = 121", lambda _: f"scale_code = {next(codes)}", tile_ir)
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert ("loop" in abi) == loops
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+
+
 @pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True)])
 def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias):
     # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots, and a round has a product for each

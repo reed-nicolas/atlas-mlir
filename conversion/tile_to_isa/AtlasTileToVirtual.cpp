@@ -548,6 +548,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     };
     if (!stride(at.heldTiles, at.heldBytes) || !stride(at.streamedTiles, at.streamedBytes))
       return false;
+    // Every round runs the packs of the first one, so its packs take the same scales and layouts.
+    for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
+      if (Operation *pack = tile.getDefiningOp();
+          pack && pack->getAttrDictionary() != at.streamedTiles[i % at.steps].getDefiningOp()->getAttrDictionary())
+        return false;
     auto sameTail = [](const Chain *a, const Chain *b) {
       return llvm::equal(a->tail, b->tail, [](Operation *x, Operation *y) {
         auto one = dyn_cast<BiasOp>(x), other = dyn_cast<BiasOp>(y);
