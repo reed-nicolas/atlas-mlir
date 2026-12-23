@@ -149,8 +149,11 @@ GENERIC = '''"linalg.generic"(%s) <{indexing_maps = [%s], iterator_types = [#lin
   "linalg.yield"(%%v) : (f32) -> ()
 })'''
 MAP = "affine_map<(d0) -> (d0)>"
-STEPS = {  # Each step takes its operands as %0 and %1. Only dev and pair are placed calls.
+MATMUL = 'mapping = "mxu1_matmul"'
+STEPS = {  # Each step takes its operands as %0, %1, and %2. The host runs what is no func.call.
     "dev": '"func.call"(%0) <{callee = @dev}>', "pair": '"func.call"(%0, %1) <{callee = @pair}>',
+    "first": '"func.call"(%0, %1) <{callee = @first}>', "next": '"func.call"(%0, %1, %2) <{callee = @next}>',
+    "lane": '"func.call"(%0, %1, %2) <{callee = @lane}>',
     "neg": '"arith.negf"(%0) <{fastmath = #arith.fastmath<none>}>',
     "join": '"tensor.concat"(%0, %1) <{dim = 0 : i64}>',
     "half": '"tensor.extract_slice"(%0) <{static_offsets = array<i64: 0>, static_sizes = array<i64: 2>, '
@@ -162,9 +165,10 @@ STEPS["nested"] = STEPS["inner"].replace('"linalg.yield"', '"test.print"(%v) : (
 
 
 def _program(program, returned):
-    """Parse a program over the tensor arguments x and y, given as "result kind operands" steps."""
+    """Parse a program over the tensor arguments x, y, and i0 to i11, given as "result kind operands" steps."""
     small, large = "tensor<2xf32>", "tensor<4xf32>"
-    types, lines = {"x": small, "y": small, "m": "memref<2xf32>"}, []
+    inputs = {"x": small, "y": small, "m": "memref<2xf32>", **{f"i{n}": small for n in range(12)}}
+    types, lines = dict(inputs), []
     for name, kind, *operands in map(str.split, program.split(";")):
         text = STEPS[kind]
         for index, value in enumerate(operands):
@@ -174,13 +178,15 @@ def _program(program, returned):
         result, typed = ("", "()") if kind == "write" else (f"%{name} = ", types[name])
         lines.append(f'{result}{text} {{tag = "{name}"}} : ({", ".join(types[v] for v in reads)}) -> {typed}')
     results = ", ".join(types[v] for v in returned.split())
-    placed = "\n".join(f'''"func.func"() <{{sym_name = "{name}", function_type = ({inputs}) -> {small},
-      sym_visibility = "private"}}> ({{}}) {{merlin.placement = {{}}}} : () -> ()'''
-                       for name, inputs in (("dev", small), ("pair", f"{small}, {small}")))
+    placed = "\n".join(f'''"func.func"() <{{sym_name = "{name}", function_type = ({reads}) -> {small},
+      sym_visibility = "private"}}> ({{}}) {{merlin.placement = {{{mapping}}}}} : () -> ()'''
+                       for name, reads, mapping in (
+                           ("dev", small, ""), ("pair", f"{small}, {small}", ""), ("first", f"{small}, {small}", MATMUL),
+                           ("next", f"{small}, {small}, {small}", MATMUL), ("lane", f"{small}, {small}, {small}", "")))
     body = "\n".join(lines)
     return ir.parse(f'''"builtin.module"() ({{
-      "func.func"() <{{sym_name = "forward", function_type = ({small}, {small}, memref<2xf32>) -> ({results})}}> ({{
-      ^bb0(%x: {small}, %y: {small}, %m: memref<2xf32>):
+      "func.func"() <{{sym_name = "forward", function_type = ({", ".join(inputs.values())}) -> ({results})}}> ({{
+      ^bb0({", ".join(f"%{name}: {typed}" for name, typed in inputs.items())}):
         {body}
         "func.return"({", ".join(f"%{v}" for v in returned.split())}) : ({results}) -> ()
       }}) : () -> ()
@@ -222,6 +228,45 @@ def test_an_operation_waits_for_its_reader_when_that_holds_no_more():
     # Otherwise the slice would keep the whole tensor in host memory, and a call of two tiles would load both later to return one.
     assert _order("a dev x; g join a a; s half g; b neg a; c dev b; d join c s", "d") == "a g s b c d"
     assert _order("t pair x y; a dev x; b neg a; c pair b t", "c") == "t a b c"
+
+
+def _columns(count):
+    """A product of COUNT columns whose first two row tiles are ready a device step before the third one."""
+    chains = [f"p{n} first r x; q{n} next s x p{n}" for n in range(count)]
+    return "; ".join(["r dev x", "s dev y", *chains, "a dev x", "h neg a", "t dev h",
+                      *(f"o{n} next t t q{n}" for n in range(count))])
+
+
+def test_the_steps_of_a_product_wait_together_for_the_step_that_completes_it():
+    # Two row tiles wait for the partials of two columns, so that each chain stays whole.
+    assert _order(_columns(2), "o0 o1") == "a h r s p0 q0 p1 q1 t o0 o1"
+    # One column would hold two row tiles to save one partial. Its last step does not wait alone either.
+    assert _order(_columns(1), "o0") == "r s p0 q0 a h t o0"
+    # It waits when the later step reads one of them too, which keeps that tile anyway.
+    assert _order(_columns(1).replace("t t q0", "r t q0"), "o0") == "a h r s p0 q0 t o0"
+    # The host makes these two row tiles, and a call before the host step reads both. They would stay for one partial.
+    # One of them is no weight that costs nothing to keep, although the product reads it as a weight too.
+    for weight in "xs":
+        assert _order(f"r neg x; s neg y; p first r {weight}; q next s y p; a pair r s; h neg a; t dev h; o next t t q",
+                      "o") == "r s p q a h t o"
+    # Row tiles from the arguments are held as well. Eleven of them would be loaded in both steps for one partial.
+    chains = [f"{c}0 first i0 {w}; " + "; ".join(f"{c}{n} next i{n} {w} {c}{n - 1}" for n in range(1, 11))
+              for c, w in ("px", "qy")]
+    kept = "; ".join([*chains, "a dev q10; h neg a; t dev h; o next t t p10"])
+    assert _order(kept, "o") == " ".join(step.split()[0] for step in kept.split("; "))
+    # A chain that shares only the last row tile is another product. It stays, and does not keep the first one early.
+    other = _columns(2).replace(
+        "a dev x", "u dev x; v dev x; w dev x; k first u y; l next v y k; n next w y l; e next s y n; a dev x")
+    assert _order(other + "; z next t t e", "o0 o1 z") == "s u v w k l n e a h r p0 q0 p1 q1 t o0 o1 z"
+    # A product that goes on in two later steps waits for the last one as a whole.
+    later = "; ".join(["g neg t; w dev g", *(f"z{n} next w w o{n}" for n in range(3))])
+    assert _order(f"{_columns(3)}; {later}", "z0 z1 z2") == "a h t g r s p0 q0 p1 q1 p2 q2 o0 o1 o2 w z0 z1 z2"
+    # A partial that another call reads stays, and so does the operand of another lane.
+    assert _order(_columns(2).replace("a dev x", "b pair q0 q1; a dev b"), "o0 o1") == "r s p0 q0 p1 q1 b a h t o0 o1"
+    assert _order(_columns(2).replace("next", "lane"), "o0 o1") == "r s p0 q0 p1 q1 a h t o0 o1"
+    # A column that the host step reads stays early, and the others still wait.
+    ended = _columns(2).replace("a dev x", "p2 first r x; q2 next s x p2; a dev q2")
+    assert _order(ended, "o0 o1") == "r s p2 q2 a h p0 q0 p1 q1 t o0 o1"
 
 
 def test_an_operation_that_is_not_pure_keeps_the_order():
