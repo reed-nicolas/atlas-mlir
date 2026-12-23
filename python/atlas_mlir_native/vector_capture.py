@@ -70,7 +70,7 @@ ABSENT = -1 << 31
 
 @torch.library.custom_op("atlas_contract::peak_exponent", mutates_args=())
 def peak_exponent(value: torch.Tensor, seed: torch.Tensor | None = None) -> torch.Tensor:
-    """Floor of log2 of the largest finite magnitude of one tile, or ABSENT when it has none.
+    """Floor of log2 of the largest finite magnitude of one tile, or ABSENT when it has no finite nonzero word.
 
     A seed is the exponent of the tiles before this one, and the result is the larger of the two.
     """

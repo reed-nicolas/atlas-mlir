@@ -260,13 +260,16 @@ def test_cumsum_graph_is_exact_and_fails_wrong_results(deployed, case):
     assert corrupt[1]["actual_memory_sha256"] == exact[1]["expected_memory_sha256"]
 
 
-def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, tmp_path, monkeypatch):
+@pytest.mark.parametrize("half", [False, True])
+def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, tmp_path, monkeypatch, half):
     from atlas_mlir.deploy import Refusal, deploy
 
     check = PlacedStages._check_placed
 
     def unwritten(self, context, gate):
-        self.launches[0] = replace(self.launches[0], inputs=self.launches[0].inputs[1:])
+        (value, port), *others = self.launches[0].inputs
+        written = [(value, dict(port, bytes=port["bytes"] // 2))] if half else []
+        self.launches[0] = replace(self.launches[0], inputs=(*written, *others))
         return check(self, context, gate)
 
     monkeypatch.setattr(PlacedStages, "_check_placed", unwritten)
@@ -379,7 +382,7 @@ def test_buffers_of_one_shape_are_one_constant(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
-def test_two_query_heads_share_one_key_and_value_head(tmp_path):
+def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
     """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale.
 
     The input is token ids, so only the other fixture moves an exponent.
@@ -419,6 +422,20 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path):
         assert export_module(lambda: Attention().bfloat16(), samples, samples, algo="atlas_v1_awq_tile_static",
                              out_dir=tmp_path / "source")["ok"]
     make_bundle_manifest(tmp_path / "source")
+    check = PlacedStages._check_placed
+
+    def twice(self, context, gate):
+        """First check wrong lane operands in a program that shows no host call, and then the program itself."""
+        ports, folded, invoke = self.lane_ports, self.folded, self.invoke
+        self.lane_ports = {i: [(operands[::-1], *rest) for operands, *rest in rows] for i, rows in ports.items()}
+        self.folded, self.invoke = set(), lambda arguments, trace: invoke(arguments, (trace[0], []))
+        with pytest.raises(Refusal, match="placed lane launches differ"):
+            check(self, context, gate)
+        shutil.rmtree(context["out"] / "placed")
+        self.lane_ports, self.folded, self.invoke = ports, folded, invoke
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", twice)
     out = deploy(tmp_path / "source", out=tmp_path / "deployment")
     lowered = (out / "lowered/forward/interface.mlir").read_text()
     # Two of the six exponent calls repeat another. No pack repeats one.
@@ -428,9 +445,15 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         third = record["placed"]["scaled_input"]
         assert third["result"] == "EXACT" and third["moved"] > 0
-        calls = json.loads((root / "capture/source.json").read_text())["occurrences"].values()
+        assert third["moved"] + len(third["unmoved"]) == third["lane_results"] == 4
+        calls = json.loads((root / "capture/source.json").read_text())["occurrences"]
+        assert all(calls[row["call"]]["site"] == row["site"] for row in third["unmoved"])
+        names = [name for name, call in calls.items() if call["target"] == "atlas_contract.peak_exponent.default"]
+        first = dict.fromkeys(names, b"7")
         with pytest.raises(Refusal, match=r"moved no exponent .* so quantize_act.* could hold a fixed one"):
-            moved_exponents([b"7"], [b"7"], calls)
+            moved_exponents(first, first, calls)
+        some = moved_exponents(first, {**first, names[0]: b"8"}, calls)
+        assert some["moved"] == 1 and [row["call"] for row in some["unmoved"]] == names[1:]
 
 
 def _fixtures(path, *cases):
