@@ -461,10 +461,10 @@ llvm::DenseSet<Value> addressProofScalars(func::FuncOp function) {
       accesses.push_back(op);
       protect(index);
     }
-    if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+    if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
              VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) return;
     accesses.push_back(op);
-    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
     protect(op->getOperand(load ? 1 : 2));
     protect(op->getOperand(load ? 2 : 3));
   });
@@ -845,7 +845,8 @@ LogicalResult mlir::atlas::verifyAtlasSpillSlots(func::FuncOp function) {
       return failure();
     Value handle = slot.store->getResult(mutableSlot ? 0 : 1);
     for (Operation *user : handle.getUsers()) {
-      if (mutableSlot ? !isAtlasSlotAccess(user) || failed(verifyAtlasSlotOperation(user)) :
+      if (mutableSlot ? !isa<VirtualDMALoadSlotOp>(user) &&
+                            (!isAtlasSlotAccess(user) || failed(verifyAtlasSlotOperation(user))) :
           !isAtlasSpillLoad(user) || failed(verifyAtlasSpillOperation(user)))
         return slot.store->emitOpError("spill identity has an invalid consumer");
       if (!dominance.properlyDominates(slot.store, user))
@@ -862,6 +863,7 @@ LogicalResult mlir::atlas::verifyAtlasSpillSlots(func::FuncOp function) {
   std::deque<Block *> work{&function.front()};
   auto transfer = [&](Block *block, Initialized &state, bool diagnose) -> LogicalResult {
     for (Operation &op : *block) {
+      if (auto load = dyn_cast<VirtualDMALoadSlotOp>(op)) state.insert(load.getSlot());
       if (!isAtlasSlotAccess(&op)) continue;
       if (failed(verifyAtlasSlotOperation(&op))) return failure();
       if (isa<VirtualRestoreOp, VirtualSlotCopyOp>(op) &&
