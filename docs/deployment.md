@@ -26,6 +26,9 @@ Deploy checks each fixture against its sealed hardware replay and runs a one-byt
 Each placed deployment includes the program of each launch in `kit/application/tiles/<launch>/program.bin`, the compile record of its images in `kit/application/tiles/<launch>/<image>/compile.json`, and the placed checks in `kit/qualification/check.json`.
 It also includes `kit/application/image-graph.json` with the ordered groups and host builds.
 Equal images are compiled once, and each keeps its own copy of the compile record.
+A later fixture copies the lowered program and the images of fixture zero when its program, weights, design, tools, and sources are equal by SHA-256, and compiles its own otherwise.
+It checks that program on its own inputs against its own golden, and makes the checks of its launches, objects, and kit itself. `shared_build` in its `deploy-status.json` holds the digests of what it took.
+So the receipts of such a deployment show one compile. `tests/test_image_graph_deploy.py` shows that a second one gives the same images and host objects.
 A dispatch name in an image's `compile.json` or `abi.json` is a position in that image, and `indices` in the group gives its dispatch in the program.
 Use `atlascc run OUT --simulate` for fixture zero and `atlascc run OUT/fixtures/1 --simulate` for the second fixture.
 A failed placement or check stops deployment.
