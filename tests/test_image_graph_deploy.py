@@ -1331,6 +1331,50 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 2, most) and not looped(2, 2, most + 1)
 
 
+@pytest.mark.parametrize("columns, changes, loops", [
+    (60, None, True),       # all rounds of the loop share one end
+    (90, None, True),
+    (60, "row", True),      # each held line has a scale of its own, which stays from round to round
+    (60, "column", True),   # the scale changes from round to round, and each round has its own end
+    (60, "last", True),     # one round that differs is enough
+    (40, None, False),      # the ports fit the indexed windows, so the compiler writes straight code
+])
+def test_the_planner_counts_the_ends_that_the_compiler_makes(deployed, tmp_path, monkeypatch, columns, changes, loops):
+    """Two rows meet the columns, and a scale ends each chain."""
+    from atlas_mlir import image_graph
+    from atlas_mlir.image_graph import _looped, image_capacity
+    from merlin.compiler.placement import outlined
+    from test_loop_image import image, lower, native
+    from xdsl.dialects.builtin import IntegerAttr
+
+    design, cases = deployed
+    scale = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "scale")
+    module = ir.parse(_grid(design, 2, columns, 3))
+    block = ir.entry_function(module).body.block
+    outputs = []
+    for n, value in enumerate(block.last_op.operands):
+        column, row = divmod(n, 2)
+        body = scale.function.body.clone()
+        literal = next(op for op in body.walk() if isinstance(op, arith.ConstantOp))
+        bits = 0x3A80 + {None: 0, "row": row, "column": column, "last": column == columns - 1}[changes]
+        literal.properties["value"] = IntegerAttr(bits, literal.value.type)
+        call = outlined.insert(module, [value], [value.type], body, scale.attributes)
+        block.insert_op_after(call, value.owner)
+        outputs.extend(call.results)
+    block.last_op.operands = outputs
+    program, capacity = PlacedProgram(ir.print_generic(module), design), image_capacity(design)
+    everything = tuple(range(len(program.dispatches)))
+    _, slices, _ = program.image_graph({everything: "atlas_image_0"})
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    words = len(image(tmp_path, virtual)) // 4
+    assert ("loop" in abi) == loops and _looped(program, program.dispatches, capacity)
+    # A launch with room for four fifths of the words is too small, and one with room for 1.6 times the words is not.
+    room = [dict(capacity, imem_bytes=4 * (words * part // 10)) for part in (8, 16)]
+    assert [_looped(program, program.dispatches, size) is not None for size in room] == [False, True]
+    monkeypatch.setattr(image_graph, "LOOP_CALLS", len(everything) - 1)
+    assert _looped(program, program.dispatches, capacity) is None
+
+
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
     from atlas_mlir.image_graph import image_capacity, link, plan_images
     from merlin.compiler.placement import outlined

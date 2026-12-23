@@ -57,7 +57,9 @@ TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reac
 # and one round. A held line keeps a partial and a bias in the VMEM slots that hold its tiles, and the compiler checks
 # the timing of a block pair by pair within a work limit. These and the bounds of `_held` are fitted to what the native
 # compiler took, and they only save compiles: an image that it refuses is cut again.
-HELD_LINES, BLOCK_WORDS = 12, 10000
+# LOOP_CALLS bounds the rounds. The compile of a loop runs it once, 235 s for 65,880 calls, and one that takes more than
+# 600 s ends the deploy.
+HELD_LINES, BLOCK_WORDS, LOOP_CALLS = 12, 10000, 80000
 
 
 class CapacityError(ValueError):
@@ -172,11 +174,12 @@ def _chains(rows):
         if row.mapping == "pack_fp8" and not chains:
             continue
         if row.mapping == "mxu1_matmul" and len(operands) == 2:
-            chain = {"first": index, "row": (), "column": (), "tail": (), "biases": ()}
+            chain = {"first": index, "row": (), "column": (), "tail": (), "biases": (), "finish": ()}
             chains.append(chain)
         else:
+            lane = row.elementwise() if row.mapping == "scale" and len(operands) == 1 else None
             takes = row.mapping == "relu" or row.mapping == "bias" and len(operands) == 2 or (
-                row.mapping == "scale" and len(operands) == 1 and row.elementwise().immediate_bits is not None)
+                lane is not None and lane.immediate_bits is not None)
             # A bias adds to its chain as either operand of the sum, and the other one can come from an earlier chain.
             second = row.mapping == "bias" and len(operands) == 2 and ends.get(operands[0]) not in chains[-1:]
             value = operands[2 if row.mapping == "mxu1_matmul" else second]
@@ -189,6 +192,7 @@ def _chains(rows):
         else:
             added = [v for v in operands if v is not value]
             chain["tail"], chain["biases"] = (*chain["tail"], row.mapping), (*chain["biases"], *added)
+            chain["finish"] = (*chain["finish"], (lane, second, *added))
         chain["end"] = index + 1
         ends[row.call.results[0]] = chain
     return chains
@@ -246,18 +250,27 @@ def _held(program, rows, chains, capacity):
             and not any(v.owner in inside for c in chains for v in (*c["column"], *c["biases"]))
             and len(outputs) == len(chains)
             and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
-            and (11 * held + 6) * steps <= BLOCK_WORDS
-            and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains) <= capacity["imem_bytes"])
+            and (11 * held + 6) * steps <= BLOCK_WORDS and len(rows) <= LOOP_CALLS
+            and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains, capacity) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"])
 
 
-def _loop_words(rows, chains):
+def _loop_words(rows, chains, capacity):
     """The most words that a loop takes, fitted to compiled loops: 25 for each K step of a held line, 53 for a pack, and
-    for each round 30 and 16 for each held line, which end its chains."""
-    lines = sorted(len({c[side] for c in chains}) for side in ("row", "column"))
+    for each end of a round 30 and 16 for each held line, which end its chains.
+
+    All rounds share one end where every held line keeps its scales and biases from round to round, as `layoutLoop`
+    decides. Otherwise each round has its own. An image whose tiles fit the indexed window becomes straight code.
+    """
+    lines = {side: len({c[side] for c in chains}) for side in ("row", "column")}
+    side, steps = min(lines, key=lines.get), len(chains[0]["row"])
+    held, ends = lines[side], max(lines.values())
+    if (sum(lines.values()) * steps > capacity["row_input_slots"]
+            and len({(c[side], c["finish"]) for c in chains}) == held):
+        ends = 1
     packs = sum(row.mapping == "pack_fp8" for row in rows)
-    return 100 + 25 * lines[0] * len(chains[0]["row"]) + 53 * packs + lines[1] * (30 + 16 * lines[0])
+    return 100 + 25 * held * steps + 53 * packs + ends * (30 + 16 * held)
 
 
 def _looped(program, rows, capacity):
@@ -283,7 +296,7 @@ def _launches(program, images, capacity):
     for image in images:
         rows = [program.dispatches[i] for i in image]
         if chains := _looped(program, rows, capacity):
-            words = _loop_words(rows, chains)
+            words = _loop_words(rows, chains, capacity)
         else:
             inputs, outputs = program.image_ports(rows)
             packs = sum(row.mapping == "pack_fp8" for row in rows)
