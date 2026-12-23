@@ -135,46 +135,139 @@ def test_the_optimizer_makes_a_host_fill_one_admitted_call(tmp_path):
     assert phase_stack_usage(rv64, "forward", admitted=PHASE_CALLS)[1] == {"memset"}
 
 
-def test_bf16_tile_moves_in_one_copy_as_column_halves(tmp_path):
+def _library(directory, text):
+    """Compile TEXT with the runtime's headers and sources in reach."""
     import ctypes
     import subprocess
+
+    from atlas_mlir.toolchain import data_root
+
+    source, library = directory / "test.c", directory / "test.so"
+    source.write_text(text)
+    subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-shared", "-fPIC", "-I",
+                    str(data_root() / "runtime"), str(source), "-o", str(library)], check=True)
+    return ctypes.CDLL(str(library))
+
+
+def test_a_panel_moves_at_any_size_and_offset(tmp_path):
+    """The model check has callbacks of its own and gets the halves through a buffer. The linked ELF makes the direct copies."""
+    import ctypes
 
     import numpy as np
 
     from atlas_mlir_native.authored_application import _TRANSFER
 
-    source, library = tmp_path / "transfer.c", tmp_path / "transfer.so"
-    source.write_text("""#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
-typedef struct atlas_host atlas_host;
-typedef struct {
-  void *context;
-  int (*write)(void *, uintptr_t, const uint8_t *, size_t);
-  int (*read)(void *, uintptr_t, uint8_t *, size_t);
-} atlas_tile_memory_io;
-""" + _TRANSFER % 2048 + """
-static uint8_t window[2048];
+    library = _library(tmp_path, """#include "atlas_host.c"
+""" + _TRANSFER % 8192 + """
 static int calls;
-static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy(window + at, from, n); return ++calls, 0; }
-static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, window + at, n); return ++calls, 0; }
-int move(uint8_t *tile, uint8_t *device, uint8_t *back) {
-  atlas_authored_context ctx = {0, {0, put, get}, 1};
-  if (transfer(&ctx, 0, tile, 1, 32, 32)) return -1;
-  memcpy(device, window, sizeof window);
-  return transfer(&ctx, 0, back, 0, 32, 32) ? -1 : calls;
+static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy((void *)at, from, n); return ++calls, 0; }
+static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, (const void *)at, n); return ++calls, 0; }
+int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, int direct) {
+  atlas_authored_context ctx = {0, {put, get, 0}, 1};
+  if (direct) ctx.io = (atlas_tile_memory_io){atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0};
+  calls = 0;
+  return transfer(&ctx, (uintptr_t)port, tile, write, rows, half) ? -1 : calls;
 }
 """)
-    subprocess.run(["cc", "-O2", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
-    move = ctypes.CDLL(str(library)).move
-    pointer = lambda a: a.ctypes.data_as(ctypes.c_void_p)
-    for calls, offset in ((2, 0), (4, 1)):  # word aligned, then not
-        tile = np.zeros(2048 + offset, np.uint8)[offset:].reshape(32, 2, 32)
-        tile[:] = np.random.default_rng(offset).integers(0, 256, tile.shape)
-        device, back = np.zeros_like(tile), np.zeros(2048 + offset, np.uint8)[offset:].reshape(tile.shape)
-        assert move(pointer(tile), pointer(device), pointer(back)) == calls
-        assert np.array_equal(device.reshape(2, 32, 32), tile.transpose(1, 0, 2))
-        assert np.array_equal(back, tile)
+    random, room = np.random.default_rng(0), 8192 + 1024
+    memory = [np.zeros(room + 64, np.uint8) for _ in range(2)]
+    memory = [a[-a.ctypes.data % 64:][:room] for a in memory]  # from the start of a cache line
+    shapes = [(rows, 32) for rows in (1, 3, 4, 5, 16, 32, 33)] + [(32, half) for half in (1, 16, 31, 33, 64)]
+    shapes += [(0, size) for size in (4, 48, 63, 64, 65, 255, 256, 257, 1024, 2048 + 48)]  # as they are, without halves
+    offsets = [(at, at) for at in (0, 1, 8, 56, 63, 64, 65, 248, 255, 256, 257)] + [(0, 8), (8, 0), (0, 1), (1, 0), (64, 256)]
+    for rows, half in shapes:
+        size = 2 * rows * half or half
+        for port_at, tile_at in offsets:
+            for write in (1, 0):
+                for direct in (1, 0):
+                    port, tile = memory
+                    port[:], tile[:] = random.integers(0, 256, (2, room), np.uint8)
+                    want_port, want_tile = port.copy(), tile.copy()
+                    in_port, in_tile = want_port[port_at:][:size], want_tile[tile_at:][:size]
+                    if rows:
+                        in_port, in_tile = in_port.reshape(2, rows, half), in_tile.reshape(rows, 2, half).transpose(1, 0, 2)
+                    if write:
+                        in_port[:] = in_tile
+                    else:
+                        in_tile[:] = in_port
+                    calls = library.run(ctypes.c_void_p(port.ctypes.data + port_at), ctypes.c_void_p(tile.ctypes.data + tile_at),
+                                        write, rows, half, direct)
+                    where = (rows, half, port_at, tile_at, write, direct)
+                    assert calls == (0 if direct else 1), where
+                    assert np.array_equal(port, want_port) and np.array_equal(tile, want_tile), where
+
+
+def test_two_fences_order_the_direct_copies_of_each_launch(tmp_path):
+    """Two launches use the same ports, with host work between them.
+
+    The device sees what was stored before the last fence, and the host sees the results from the first fence after the halt.
+    A start takes effect late, and until then the status still shows the ECALL of the launch before.
+    """
+    import ctypes
+
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
+
+    halves = dict(bytes=2048, layout="bf16_column_halves")
+    launch = _launch([halves, dict(bytes=2048, layout="row_major"), halves])
+    plain, halved = (port["address"] for _, port in launch.outputs)
+    library = _library(tmp_path, f"""#define _GNU_SOURCE
+#include <sys/mman.h>
+static void fence(void);
+#define __sync_synchronize fence
+#include "atlas_host.c"
+{_TRANSFER % 2048}{_MOVE}{_placed_source("phase", launch, 32)}
+enum {{ BASE = {launch.inputs[0][1]["address"]}u, SIZE = 65536, PLAIN = {plain}u - BASE, HALVED = {halved}u - BASE }};
+""" + """
+static uint8_t seen[SIZE], result[2048];
+static uint32_t retired;
+static int fences, late, noticed;
+static void fence(void) {
+  ++fences;
+  if (noticed) memcpy((uint8_t *)(uintptr_t)BASE + HALVED, result, 2048), memcpy((uint8_t *)(uintptr_t)BASE + PLAIN, result, 1024);
+  noticed = 0;
+  memcpy(seen, (void *)(uintptr_t)BASE, SIZE);
+}
+static uint32_t load(void *c, uintptr_t at) {
+  (void)c;
+  if (at == ATLAS_CSR_RETIRED) return retired;
+  if (at != ATLAS_CSR_STATUS) return 0;
+  if (late && !--late) {
+    for (int i = 0; i < 2048; ++i) result[i] = seen[i] ^ seen[4096 + i] ^ seen[8192 + i];
+    ++retired;
+    noticed = 1;
+  }
+  return ATLAS_HALTED | ATLAS_ECALL << ATLAS_HALT_REASON_SHIFT;
+}
+static void store(void *c, uintptr_t at, uint32_t word) {
+  (void)c;
+  if (at == ATLAS_CSR_EXEC_CONTROL && word == 1) late = 3;
+}
+int run(const void *const *in, void *const *first, void *const *second) {
+  void *at = mmap((void *)(uintptr_t)BASE, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (at != (void *)(uintptr_t)BASE) return -100;
+  static atlas_host host;
+  atlas_authored_context ctx = {&host, {atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0}, 10};
+  if (atlas_host_init(&host, (atlas_host_map){1 << 20, 0, 1 << 16}, (atlas_host_mmio){load, store, 0}, (atlas_host_memory){1, 0, 0}))
+    return -101;
+  int status = phase(&ctx, in, first);
+  static _Alignas(8) uint8_t work[2048];
+  for (int i = 0; i < 2048; ++i) work[i] = ((const uint8_t *)first[1])[i] + 1;
+  if (!status) status = phase(&ctx, (const void *const[]){work, in[1], in[2]}, second);
+  munmap(at, SIZE);
+  return status ? status : fences;
+}
+""")
+    pointers = lambda arrays: (ctypes.c_void_p * len(arrays))(*(a.ctypes.data for a in arrays))
+    given = list(np.random.default_rng(0).integers(0, 256, (3, 2048), np.uint8))
+    launches = [[np.zeros(1024, np.uint8), np.zeros(2048, np.uint8)] for _ in range(2)]
+    fences = library.run(pointers(given), *map(pointers, launches))
+    in_port = lambda tile: tile.reshape(32, 2, 32).transpose(1, 0, 2).ravel()
+    for made, tile in zip(launches, (given[0], launches[0][1] + np.uint8(1)), strict=True):
+        result = in_port(tile) ^ given[1] ^ in_port(given[2])
+        assert np.array_equal(made[0], result[:1024]) and np.array_equal(in_port(made[1]), result)
+    assert fences == 2 * len(launches)
 
 
 def _launch(inputs):
@@ -195,16 +288,13 @@ _PORTS = [dict(bytes=1024, layout="row_major"), dict(bytes=2048, layout="bf16_co
 
 def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path):
     import ctypes
-    import subprocess
 
     import numpy as np
 
-    from atlas_mlir.toolchain import data_root
     from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
 
     launch = _launch(_PORTS * 3)
-    source, library = tmp_path / "launch.c", tmp_path / "launch.so"
-    source.write_text("""#include "atlas_host.h"
+    run = _library(tmp_path, """#include "atlas_host.h"
 #include <string.h>
 """ + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32) + """
 static uint64_t (*trace)[3], (*begun)[3];
@@ -217,6 +307,8 @@ static int note(uint64_t kind, uintptr_t at, size_t n) {
 }
 static int put(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; if (calls < limit) memcpy(bytes + calls * 2048, from, n); return note(0, at, n); }
 static int get(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; if (calls < limit) memcpy(to, bytes + calls * 2048, n); return note(2, at, n); }
+int atlas_host_direct_memory_write(void *c, uintptr_t at, const uint8_t *from, size_t n) { return put(c, at, from, n); }
+int atlas_host_direct_memory_read(void *c, uintptr_t at, uint8_t *to, size_t n) { return get(c, at, to, n); }
 uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
 atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
 atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) {
@@ -237,10 +329,7 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
   *made = calls;
   return status;
 }
-""")
-    subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-shared", "-fPIC", "-I",
-                    str(data_root() / "runtime"), str(source), "-o", str(library)], check=True)
-    run = ctypes.CDLL(str(library)).run
+""").run
     pointers = lambda arrays: (ctypes.c_void_p * len(arrays))(*(a.ctypes.data for a in arrays))
     halves = lambda a, size: a[:size].reshape(32, 2, -1).transpose(1, 0, 2).ravel()
     random = np.random.default_rng(0)
