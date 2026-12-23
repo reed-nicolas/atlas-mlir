@@ -171,10 +171,10 @@ def gathered(nodes, env, regions, moves, raw):
         inside = [n for n in nodes if n.name in names]
         value, = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                                if a.name not in names and a not in constants)
-        packs = dict.fromkeys(user for n in inside for user in n.users if user.name not in names)
+        packs = {user for n in inside for user in n.users if user.name not in names}
         data = raw(env[value])
         tiles = [data[at:at + BF16_TILE_BYTES].ljust(BF16_TILE_BYTES, b'\0') for at in range(0, len(data), BF16_TILE_BYTES)]
-        found[symbol] = (value, tiles, names), [raw(env[n]) for n in packs]
+        found[symbol] = (value, tiles, names), [raw(env[n]) for n in nodes if n in packs]
     return found
 
 
