@@ -29,7 +29,7 @@ _ARC_LOCK = Lock()
 sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir.toolchain import bin_dir
 
-from atlas_mlir.exactness.penguin_model import bus_target, verify_runner
+from atlas_mlir.exactness.penguin_model import VMEM_BYTES, VMEM_FILL, bus_target, verify_runner
 from atlas_mlir_native.layout import pack_bf16_pair_halves, unpack_bf16_pair_halves
 
 
@@ -207,7 +207,9 @@ def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout
         root = Path(directory)
         (root / "program.bin").write_bytes(code)
         (root / "input.bin").write_bytes(frame)
-        command = [str(executable), "program.bin", "--interlocked", "--max-cycles", str(max_cycles),
+        # VMEM starts as it does for a kit, so a word that the program reads and never wrote is no zero.
+        (root / "vmem.bin").write_bytes(bytes([VMEM_FILL]) * VMEM_BYTES)
+        command = [str(executable), "program.bin", "--interlocked", "--max-cycles", str(max_cycles), "--vmem", "vmem.bin@0",
                    f"--{kind}", f"input.bin@{offset}", f"--dump-{kind}", f"output.bin@{offset}:{len(frame)}",
                    "--json", "timing.json"]
         with cpu_pool.slot(1, label="Atlas Penguin image"):
