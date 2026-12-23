@@ -561,7 +561,10 @@ class PlacedStages:
                 for at, data in tensors.items():
                     memory[at - base:at - base + len(data)] = data
             run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner, scratch=root)
-            if (not run.halted or run.halt != 'ecall' or run.cycles >= MAX_POLLS or actual != after
+            if run.cycles >= MAX_POLLS:
+                raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
+                              f'and the host waits for fewer than {MAX_POLLS}')
+            if (not run.halted or run.halt != 'ecall' or actual != after
                     or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             return (run.cycles, sha256(actual).hexdigest(),
