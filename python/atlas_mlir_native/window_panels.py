@@ -1,12 +1,14 @@
 """Distribute each static pack and ReLU over the checked panel edges around it, and keep lanes on the panels before them."""
 
 import copy
+from hashlib import sha256
 import math
 import operator
 import typing
 import warnings
 
 import torch
+from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from . import row_capture, vector_capture  # register the row and lane calls
@@ -19,6 +21,10 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
            torch.ops.aten.unsqueeze.default, torch.ops.aten.select.int)
 # The layout calls that take every element of one operand and add no padding. All but expand take each one once.
 _KEEPS = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default)
+# The host calls that give the same words on every machine: they move words, count, or round one exact result.
+_EXACT = (*_LAYOUT, torch.ops.aten.to.dtype, torch.ops.aten._to_copy.default, torch.ops.aten.arange.default,
+          torch.ops.aten.full.default, torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor)
+_CURVES = (torch.ops.aten.exp.default, torch.ops.aten.sin.default, torch.ops.aten.cos.default)
 _PEAK = torch.ops.atlas_contract.peak_exponent.default
 _LARGEST = torch.ops.atlas_contract.max_bf16.default
 _PACK = torch.ops.atlas_contract.pack_fp8.default
@@ -623,6 +629,77 @@ def _cost(graph):
         crossed.update((arg, arg.meta["val"].nbytes) for arg in node.all_input_nodes if _runs(arg) != _runs(node))
     hosts = sum(node.op == "call_function" and node.target not in _LANES for node in graph.nodes)
     return max(steps.values()), sum(crossed.values()), hosts
+
+
+def _evaluate(node, values):
+    """Return the words of a host call on constants, or None when they could depend on the machine that captures."""
+    args = torch.fx.node.map_arg(node.args, values.__getitem__)
+    if node.target in _EXACT:
+        return node.target(*args, **node.kwargs)
+    if node.target in _CURVES and args[0].dtype == torch.float32:
+        # Torch takes these from a library that has other words on another processor, in FP32 and in FP64, whatever
+        # ATEN_CPU_CAPABILITY says. Of 128 FP32 words of exp, 3 differ from the rounded FP64 ones on an Intel host and 1
+        # on an AMD host, and no BF16 word. The FP64 result rounds to one FP32 word on both unless a border lies
+        # within its error. The host code of a deployment evaluates exp in FP64 and rounds it once too.
+        wide = node.target(args[0].double())
+        low, high = ((wide * (1 + error)).float() for error in (-2**-50, 2**-50))
+        if torch.equal(low, high):
+            return low
+    return None
+
+
+def derive(program, origins):
+    """Evaluate the host calls whose operands are all constants, and store each result that another call reads.
+
+    The program reads the result as a constant of its own. The weights of the model keep their words, and one that
+    nothing reads any more leaves the program. Return the source of each new constant by its name.
+    """
+    graph, specs = program.graph, program.graph_signature.input_specs
+    changed = {spec.target for spec in program.graph_signature.output_specs}
+    held = {**program.constants, **program.state_dict}
+    targets = {spec.arg.name: spec.target for spec in specs if spec.target in held and spec.target not in changed}
+    values, sources, derived, made = {}, {}, {}, {}
+    for node in graph.nodes:
+        if node.name in targets:
+            values[node], sources[node] = held[targets[node.name]], {targets[node.name]: None}
+        elif (node.op == "call_function" and not _runs(node) and all(arg in values for arg in node.all_input_nodes)
+                and (value := _evaluate(node, values)) is not None):
+            values[node] = value
+            sources[node] = {name: None for arg in node.all_input_nodes for name in sources[arg]} | {node.name: None}
+    before = {node for node in values if node.users}
+    first = next(i for i, spec in enumerate(specs) if spec.kind == InputKind.USER_INPUT)
+    start = next(node for node in graph.nodes if node.name == specs[first].arg.name)
+    for node, value in values.items():
+        # Lowering reads an exponent, which has no dimension, from its call.
+        if (node.op != "call_function" or not value.ndim or all(user in values for user in node.users)
+                or any(user.op == "output" for user in node.users)):
+            continue
+        value = value.contiguous().clone()
+        words = sha256(value.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
+        if (key := (words, value.shape, value.dtype)) not in made:
+            name = f"derived_{node.name}"
+            with graph.inserting_before(start):
+                made[key] = constant = graph.placeholder(f"b_{name}")  # the name that Torch gives this buffer
+            constant.meta = dict(node.meta)
+            specs.insert(first, InputSpec(InputKind.BUFFER, TensorArgument(constant.name), name, persistent=True))
+            first += 1
+            program.state_dict[name] = value
+            derived[name] = {"from": list(sources[node]), "sha256": words}
+            if curves := [call.name for call in values if call.target in _CURVES and call.name in sources[node]]:
+                derived[name]["fp64_rounded_once"] = curves
+        node.replace_all_uses_with(made[key], delete_user_cb=lambda user: user not in values)
+    owners = {name: calls for calls in origins.values() for name in calls}
+    for node in sorted(before, reverse=True):
+        if not node.users:
+            if node.op == "call_function":
+                owners[node.name].remove(node.name)
+            else:
+                specs[:] = [spec for spec in specs if spec.arg.name != node.name]
+                program.state_dict.pop(targets[node.name], None)
+            graph.erase_node(node)
+    graph.lint()
+    program.graph_module.recompile()
+    return derived
 
 
 def _sink_pooled(graph, owners):
