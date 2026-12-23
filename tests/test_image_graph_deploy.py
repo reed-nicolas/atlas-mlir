@@ -1103,6 +1103,107 @@ def test_products_that_share_a_launch_as_loops_are_looped(deployed):
     assert _launches(program, images, capacity) == 1
 
 
+def _two_products(design, pack, *shape, reader=None):
+    """Two products of one shape, with the packs of both in front. A reader takes the first tile of the first one too."""
+    from merlin.compiler.placement import outlined
+
+    module = ir.parse(_grid(design, *shape, pack=pack))
+    block, rows = ir.entry_function(module).body.block, outlined.dispatches(module)
+    packs, ret = shape[0] * shape[2], block.last_op
+    first = rows[packs].call
+    values = {arg: block.insert_arg(arg.type, len(block.args)) for arg in list(block.args)}
+    if reader == "product":  # The second product reads that tile in place of its own.
+        values[rows[0].call.results[0]] = rows[0].call.results[0]
+    for n, row in enumerate(rows):
+        if row.call.results[0] in values:
+            continue
+        function, call = row.function.clone(), row.call.clone(values)
+        function.sym_name = StringAttr(f"again_{n}")
+        call.callee = SymbolRefAttr(function.sym_name)
+        module.body.block.add_op(function)
+        block.insert_op_before(call, first if n < packs else ret)
+    ret.operands = [*ret.operands, *(values[value] for value in ret.operands)]
+    if reader == "program":
+        ret.operands = [*ret.operands, rows[0].call.results[0]]
+    ir.entry_function(module).update_function_type()
+    return module
+
+
+def _planned(module, design, **limits):
+    from atlas_mlir.image_graph import image_capacity, plan_images
+
+    program = PlacedProgram(ir.print_generic(module), design)
+    return program, list(plan_images(program, dict(image_capacity(design), **limits)))
+
+
+def _spans(images):
+    """Each image as the (first, end) of each stretch of calls that stand side by side in it."""
+    spans = []
+    for image in images:
+        ends = [n for n in range(1, len(image)) if image[n] != image[n - 1] + 1]
+        spans.append([(image[a], image[b - 1] + 1) for a, b in zip([0, *ends], [*ends, len(image)])])
+    return spans
+
+
+@pytest.mark.parametrize("reader, images", [
+    (None, [[(0, 16), (32, 288)], [(16, 32), (288, 544)]]),
+    ("product", [[(0, 31)], [(31, 287)], [(287, 543)]]),
+    ("program", [[(0, 16)], [(32, 288)], [(16, 32), (288, 544)]])])
+def test_a_loop_makes_the_packs_that_it_alone_reads(deployed, reader, images):
+    """The packs of two products stand in front of both. A pack with a second reader stays there, and so do the others
+    of its loop, which takes all tiles of a side from one place."""
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    # A straight-line image has room for one product, and a launch for the words of one such image.
+    _, planned = _planned(_two_products(design, pack, 2, 16, 8, reader=reader), design,
+                          frame_bytes=1 << 18, imem_bytes=4 * 6000)
+    assert _spans(planned) == images
+
+
+def test_packs_stay_in_front_where_their_loops_would_need_another_launch(deployed):
+    """Forty lanes stand on each side of two products. The packs share a launch with the lanes before them, and with
+    their loops they would not fit into the next one."""
+    from atlas_mlir.image_graph import _launches, _with_packs, image_capacity
+    from merlin.compiler.placement import outlined
+
+    design, cases = deployed
+    rows = {row.mapping: row for row in PlacedProgram(_chain(cases[0]), design).dispatches}
+    module, lane = _two_products(design, rows["pack_fp8"], 3, 8, 4), rows["relu"]
+    block = ir.entry_function(module).body.block
+    ret, made = block.last_op, []
+    for where in (outlined.dispatches(module)[0].call, ret):
+        for _ in range(40):
+            value = block.insert_arg(lane.call.operands[0].type, len(block.args))
+            made.append(outlined.insert(module, [value], [value.type], lane.function.body.clone(), lane.attributes))
+            block.insert_op_before(made[-1], where)
+    ret.operands = [*ret.operands, *(call.results[0] for call in made)]
+    ir.entry_function(module).update_function_type()
+    limits = dict(frame_bytes=1 << 16, imem_bytes=4 * 2300)
+    program, images = _planned(module, design, **limits)
+    capacity = dict(image_capacity(design), **limits)
+    assert _spans(images)[3:7] == [[(40, 52)], [(52, 64)], [(64, 160)], [(160, 256)]]
+    assert [_launches(program, plan, capacity) for plan in (images, _with_packs(program, images, capacity))] == [3, 4]
+
+
+@pytest.mark.parametrize("limits, cuts", [
+    ({}, [(0, 16), (16, 272)]),
+    ({"frame_bytes": 1 << 16}, [(0, 8), (8, 16), (16, 272)])])  # One image has no room for all packs.
+def test_a_refused_loop_loses_its_packs_first(deployed, limits, cuts):
+    from atlas_mlir.image_graph import _recut, image_capacity
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    program = PlacedProgram(ir.print_generic(ir.parse(_grid(design, 2, 16, 8, pack=pack))), design)
+    capacity = dict(image_capacity(design), **limits)
+    plan = _recut(program, {tuple(range(len(program.dispatches))): "loop"}, {"loop"}, capacity)
+    assert _spans(plan) == [[cut] for cut in cuts]
+    # The loop alone becomes straight code when it is refused too.
+    *packs, loop = plan
+    plan = list(_recut(program, {**dict.fromkeys(packs, "packs"), loop: "loop"}, {"loop"}, capacity))
+    assert plan[:len(packs)] == packs and len(plan) > len(packs) + 1
+    assert sorted(i for image in plan[len(packs):] for i in image) == list(loop)
+
+
 def _packed_between(design, pack, rows, columns, depth):
     """A grid in which a PACK reads each result right behind its chain, the calls of the grid, and what is packed."""
     from merlin.compiler.placement import outlined
