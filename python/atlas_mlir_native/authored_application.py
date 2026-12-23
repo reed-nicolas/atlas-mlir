@@ -600,31 +600,52 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
 """
 
 
+# One table and one loop for all operands of a launch. A statement for each would take the launch's function past the
+# reach of a jump, 1 MiB on RV64.
+_MOVE = """
+typedef struct { uint32_t port, rows, bytes; } atlas_operand;  /* With rows, the bytes of one row of a column half. */
+static int move(atlas_authored_context *ctx, const atlas_host_buffer *ports, const atlas_operand *operand, size_t count,
+                void *const *tiles, int write) {
+  for (size_t i = 0; i < count; ++i, ++operand) {
+    uintptr_t base = ports[operand->port].address;
+    if (operand->rows ? transfer(ctx, base, tiles[i], write, operand->rows, operand->bytes)
+        : write ? ctx->io.write(ctx->io.context, base, tiles[i], operand->bytes)
+                : ctx->io.read(ctx->io.context, base, tiles[i], operand->bytes)) return -2;
+  }
+  return 0;
+}
+"""
+
+
 def _placed_source(entry, launch, rows):
     """Move the logical operands of one launch through its physical ports."""
+    reads, stored = [port for _, port in launch.inputs], launch.stored
     access = [f"{{{port['address']}u, {port['bytes']}u, ATLAS_HOST_DEVICE_{direction}}}" for direction, ports in
-              (("READ", [port for _, port in launch.inputs]), ("WRITE", launch.stored)) for port in ports]
-    writes, reads = [], []
-    for role, method, lines in (("inputs", "write", writes), ("outputs", "read", reads)):
-        for i, (_, port) in enumerate(getattr(launch, role)):
-            address, size = port["address"], port.get("logical_bytes", port["bytes"])
-            if port["layout"] == "bf16_column_halves":
-                lines.append(f"  if (transfer(ctx, {address}u, (uint8_t *){role}[{i}], "
-                             f"{int(method == 'write')}, {rows}, {size // (2 * rows)})) return -2;")
-            else:
-                lines.append(f"  if (ctx->io.{method}(ctx->io.context, {address}u, {role}[{i}], {size}u)) return -2;")
+              (("READ", reads), ("WRITE", stored)) for port in ports]
+    # The host reads some of the stored ports, each at its own place in the table.
+    place = {port["address"]: len(reads) + i for i, port in enumerate(stored)}
+
+    def operands(ports, places):
+        for port, i in zip(ports, places, strict=True):
+            size = port.get("logical_bytes", port["bytes"])
+            halves = port["layout"] == "bf16_column_halves"
+            yield f"{{{i}, {rows}, {size // (2 * rows)}}}" if halves else f"{{{i}, 0, {size}}}"
+
+    results = [port for _, port in launch.outputs]
     symbol = f"{entry}_image"
     return program_array(symbol, launch.code) + f"""
 int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   static const atlas_host_buffer ports[] = {{{', '.join(access)}}};
+  static const atlas_operand reads[] = {{{', '.join(operands(reads, range(len(reads))))}}};
+  static const atlas_operand writes[] = {{{', '.join(operands(results, [place[port["address"]] for port in results]))}}};
   atlas_authored_context *ctx = context;
   uint64_t begin = atlas_host_now(ctx->host);
-{chr(10).join(writes)}
+  if (move(ctx, ports, reads, {len(reads)}, (void *const *)inputs, 1)) return -2;
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, ports, sizeof(ports) / sizeof(ports[0]));
   if (!status) status = atlas_host_wait(ctx->host, ctx->polls);
   if (status) return status;
-{chr(10).join(reads)}
+  if (move(ctx, ports, writes, {len(results)}, outputs, 0)) return -2;
   ctx->host->timings.call_ticks += atlas_host_now(ctx->host) - begin;
   return 0;
 }}
@@ -673,7 +694,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     steps, entries, calls, phases, members = [], [], [], [], {}
     staged = max((g["register_bytes"] * g["result_registers"] for g in (image.abi["geometry"] for image, _ in images.values())),
                  default=1)
-    launches, ports, sources = [], [], [_TRANSFER % staged]
+    launches, ports, sources = [], [], [_TRANSFER % staged + _MOVE]
     temporaries = {}
     members["image-graph.json"] = linked.with_name("image-graph.json").read_bytes()
 
