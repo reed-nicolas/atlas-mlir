@@ -91,6 +91,21 @@ def test_fused_host_operations_round_each_bf16_result(tmp_path):
     assert output.read_text().count("arith.truncf") == 2
 
 
+def test_a_host_temporary_takes_the_place_of_a_finished_one(tmp_path):
+    from atlas_mlir_native.authored_host import static_host_ir
+
+    source, n = tmp_path / "host.mlir", 64
+    product = """      %e{1} = tensor.empty() : tensor<8x8xf32>
+      %z{1} = linalg.fill ins(%zero : f32) outs(%e{1} : tensor<8x8xf32>) -> tensor<8x8xf32>
+      %t{1} = linalg.matmul ins(%t{0}, %t{0} : tensor<8x8xf32>, tensor<8x8xf32>) outs(%z{1} : tensor<8x8xf32>)
+          -> tensor<8x8xf32>"""
+    source.write_text("\n".join([
+        "func.func @forward(%t0: tensor<8x8xf32>) -> tensor<8x8xf32> {", "      %zero = arith.constant 0.0 : f32",
+        *(product.format(i, i + 1) for i in range(4)), "      return %t4 : tensor<8x8xf32>", "    }"]))
+    # Each product reads the one before it, so two of the three temporaries are live at a time.
+    assert static_host_ir(source)[1] == 2 * n * 4
+
+
 def test_a_host_region_takes_one_pointer_list_and_records_it(tmp_path):
     import json
 

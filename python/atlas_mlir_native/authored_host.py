@@ -66,7 +66,8 @@ def static_host_ir(ir):
     mod = parse_module("\n".join(line for line in lines if line not in globals_), dialects=(MemRef,))
     function, = (op for op in mod.body.block.ops if isinstance(op, FuncOp) and op.body.blocks)
     list_pointers(function)
-    temporary_bytes = place_host_temporaries(function)
+    # A temporary takes the place of one that no later operation of the region reads.
+    temporary_bytes = place_host_temporaries(function, reuse=True)
     for op in list(mod.walk()):
         if isinstance(op, CopyOp):
             Rewriter.replace_op(op, LinalgCopyOp([op.source], [op.destination], res=[]))
