@@ -840,13 +840,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         return port.get("logical_bytes", port["bytes"]) * (rows - used) // rows
 
     capacity = 0 if onchip else SOC.memory_region("atlas_imem").capacity_bytes
-    groups = launch_groups(list(block.ops)[:-1], images, capacity, design)
+    moves = {}
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = None if onchip else ConstantSlots(
-        [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"], deployment_ddr({})[0].end)
+        [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"], deployment_ddr({})[0].end, moves)
+    groups = launch_groups(list(block.ops)[:-1], images, capacity, design, moves, fixed)
     for group in groups if fixed else ():
         if symbol(group[0]) in images:
-            fixed.add(group, images, design)
+            fixed.add(group, images)
     arena = bytearray(fixed.bytes if fixed else 0)
     for index, group in enumerate(groups):
         op = group[0]

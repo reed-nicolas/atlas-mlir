@@ -204,6 +204,21 @@ def test_a_layout_change_between_images_ends_the_launch(design, linked):
     assert launch_groups(calls, images, 1 << 17, design) == [[call] for call in calls]
 
 
+def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
+    calls, images, _ = linked
+    images["b"][0].abi["inputs"][0]["layout"] = "row_major"
+    moves = {}
+    slots = launch_link.ConstantSlots(calls[0].arguments, 0xC0000000, moves)
+    assert launch_groups(calls, images, 1 << 17, design, moves)[:2] == [calls[:1], calls[1:2]]
+    assert launch_groups(calls, images, 1 << 17, design, moves, slots)[0] == calls[:2]
+    slots.add(calls[:2], images)
+    launch = link_launch(calls[:2], images, design, slots)
+    load, store = "DMA_LOAD_ANY", "DMA_STORE_ANY"
+    assert transfers(design, launch.code) == [(load, slots.base), (store, BASE), (load, slots.base + SLOT_BYTES),
+                                              (load, BASE), (store, BASE + SLOT_BYTES)]
+    assert not launch.inputs and [port["address"] for _, port in launch.constants] == [slots.base, slots.base + SLOT_BYTES]
+
+
 def test_an_image_that_reads_one_tensor_twice_gets_both_ports(design):
     module = ir.parse(GRAPH.replace("@b(%x, %0)", "@b(%0, %0)"))
     calls = list(ir.entry_function(module).body.block.ops)[:-1]

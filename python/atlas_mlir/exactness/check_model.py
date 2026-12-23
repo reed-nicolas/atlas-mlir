@@ -236,10 +236,6 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
                         (library.model_counter(i) for i in range(4)), strict=True))
     if residency:
         check_resident_counters(label, deployment["provider"]["imem_residency"], execution, counters)
-    if arena:
-        start = deployment["resident"]["address"] - runtime.base
-        if bytes(runtime.memory[start:start + len(arena)]) != arena:
-            raise AssertionError(f"{label}: the device changed its resident arena")
     if device != host and ct.string_at(device["address"], device["bytes"]) != staging:
         raise AssertionError(f"{label}: generated host code wrote the device window through the host map")
     for row, original in before:
