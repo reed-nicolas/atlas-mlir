@@ -905,6 +905,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             group, images, design, fixed, placed.get(index), relayed)
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
+        if launch is None:
+            for v, source in zip(made, regions[name]["source_rows"], strict=True):
+                if source:
+                    argument, first, step, live_rows[v] = source
+                    views[v] = slots[used[argument]], first, step
+            made = [v for v in made if v not in views]
+            if not made:
+                continue
         reads = list(dict.fromkeys(views[v][0] if v in views else slots[v] for v in used))
         pointers = {slot: i for i, slot in enumerate(reads)}
         writes = [parameter(f"call_{index}_{i}", v) for i, v in enumerate(made)]
@@ -913,10 +921,12 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         if launch is None:
             root = linked.parent / name
             params = signature((root / "board.mlir").read_text())
-            for v, slot, used in zip(op.results, writes, regions[name]["live_rows"], strict=True):
-                live_rows[v] = used
+            for v, kept_rows in zip(op.results, regions[name]["live_rows"], strict=True):
+                if v in views:
+                    continue
+                slot, live_rows[v] = slots[v], kept_rows
                 if v.type.get_shape():
-                    types[slot] = replace(types[slot], shape=(used, *v.type.get_shape()[1:]))
+                    types[slot] = replace(types[slot], shape=(kept_rows, *v.type.get_shape()[1:]))
             rv64 = linked.parent / regions[name]["rv64_object"]
             temporaries[entry] = regions[name]["temporary_bytes"]
             _host_objects(root / "rv64", rv64, entry, phases, members, temporary_bytes=temporaries[entry])
@@ -927,7 +937,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],
                                           [(pointers[slot], first, step) for slot, first, step in (
-                                              views.get(v, (slots[v], 0, 0)) for v in used)]))
+                                              views[v] if v in views else (slots[v], 0, 0) for v in used)]))
             entries.append((entry, None))
             calls.append(dict(placement="accelerator", launches_per_invocation=1))
             for i, member in enumerate(launch.symbols):

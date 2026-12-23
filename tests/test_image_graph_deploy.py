@@ -540,6 +540,40 @@ def test_the_host_reads_its_rows_of_a_result_that_a_later_launch_reads_in_place(
     assert both and set(both) == {5}
 
 
+class _Products(torch.nn.Module):
+    """A host region cuts the two inputs into the tiles of the products."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.linear, self.second = (torch.nn.Linear(width, 32, bias=False) for _ in range(2))
+
+    def forward(self, x, y):
+        return self.linear(x) + self.second(y)
+
+
+@pytest.mark.parametrize("width", (64, 72))
+def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, monkeypatch, width):
+    from atlas_mlir.deploy import deploy
+    from atlas_mlir_native import authored_application
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    write, read = authored_application._placed_source, []
+
+    def kept(entry, launch, rows, cleared, unread, sources):
+        read.extend((first, step) for _, first, step in sources if step)
+        return write(entry, launch, rows, cleared, unread, sources)
+
+    monkeypatch.setattr(authored_application, "_placed_source", kept)
+    source = _export(tmp_path / "source", module=lambda: _Products(width), shapes=[(1, 5, width)] * 2)
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    # The last 8 columns of 72 are no whole rows of a tile, so the region still makes their tiles, and else it has no work.
+    assert sorted(set(read)) == [(0, 2 * width), (64, 2 * width)]
+    driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
+    assert ("atlas_phase_0(" in driver) == (width == 72)
+
+
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
 def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypatch, fault):
     from atlas_mlir.deploy import Refusal, deploy, verify_placed_kit
