@@ -117,7 +117,7 @@ def unnamed_constants(nodes, regions):
     """Return the constants that no host region names.
 
     Lowering merges equal constants, and writes a constant inside each region that uses it. The results of those
-    regions show its value.
+    regions show its value on the inputs that are run.
     """
     named = set().union(*regions.values())
     return {n for n in nodes if n.op == 'call_function' and not n.all_input_nodes and n.name not in named}
@@ -185,12 +185,8 @@ def region_differences(nodes, env, regions, hosts, raw):
     return differ
 
 
-def lanes_match(launched, engine, raw, regions):
-    """Compare each launched call of a lane with an integer port against the captured calls on the same input.
-
-    The captured program computes every live exponent again, so a stale or shifted exponent differs
-    from it even when the packed codes agree with their scale.
-    """
+def captured_lanes(engine, raw, regions):
+    """Return the operands and the result of each captured call of a lane with an integer port that a launch shows."""
     import torch
 
     nodes = list(engine.module.graph.nodes)
@@ -207,7 +203,16 @@ def lanes_match(launched, engine, raw, regions):
                                 *(raw(engine.env[v]) for v in operands if v not in seeded))
                 if any(user.target is not node.target or node not in user.args[1:] for user in node.users):
                     captured[source(node)] = chains[node], raw(engine.env[node])
-    return Counter(launched) == Counter(captured.values())
+    return captured
+
+
+def lanes_match(launched, engine, raw, regions):
+    """Compare each launched call of a lane with an integer port against the captured calls on the same input.
+
+    The captured program computes every live exponent again, so a stale or shifted exponent differs
+    from it even when the packed codes agree with their scale.
+    """
+    return Counter(launched) == Counter(captured_lanes(engine, raw, regions).values())
 
 
 def third_inputs(fixtures, index):
@@ -223,13 +228,13 @@ def third_inputs(fixtures, index):
 
 
 def moved_exponents(first, now, calls):
-    """Count the live exponents that the third input moved. At least one of them must move."""
-    moved = sum(a != b for a, b in zip(first, now, strict=True))
-    if now and not moved:
-        sites = sorted({c['site'] for c in calls if c['target'] == 'atlas_contract.peak_exponent.default'})
+    """Count the live exponents, by call, that the third input moved, and name the others. At least one must move."""
+    unmoved = [dict(site=calls[name]['site'], call=name) for name, value in now.items() if first.get(name) == value]
+    if now and len(unmoved) == len(now):
+        sites = sorted({row['site'] for row in unmoved})
         raise Refusal(f'the third input moved no exponent computed at run time, so {", ".join(sites)} could hold a '
                       'fixed one; the fixtures must differ in the magnitudes that these sites read')
-    return dict(result='EXACT', lane_results=len(now), moved=moved)
+    return dict(result='EXACT', lane_results=len(now), moved=len(now) - len(unmoved), unmoved=unmoved)
 
 
 def _read(path):
@@ -409,8 +414,7 @@ class PlacedStages:
                         chains[result] = [*(a for v in operands if v in chains for a in chains[v]),
                                           *(entry.args.index(v) for v in operands if v not in chains)]
                         if result in entry.last_op.operands:
-                            found.append((chains[result], list(entry.last_op.operands).index(result),
-                                          types[-1] in separate))
+                            found.append((chains[result], list(entry.last_op.operands).index(result)))
             if known[image.record['input_sha256']]:
                 ports[index] = known[image.record['input_sha256']]
         return ports
@@ -527,19 +531,22 @@ class PlacedStages:
             return summary, (label, str(path), digest(path))
 
         def joined(label, launch, calls):
-            """Run one launch without interlocks and compare every tensor and transfer with its images run alone."""
+            """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
+
+            The host must write each tensor whole that no earlier image stores. The packaged run checks its values.
+            """
             from atlas_mlir_native.authored_application import MAX_POLLS
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, run_at
 
             initial, expected, moved = {}, {}, []
-            host = {port['address'] for _, port in launch.inputs}
+            host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
                 for address, data in preloads:
-                    if place[address] not in host and place[address] not in expected:
+                    if (place[address], len(data)) not in host and place[address] not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
@@ -576,7 +583,7 @@ class PlacedStages:
         def raw(t):
             return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
-        runs, scaled, exponents, deployed = {}, None, None, None
+        runs, scaled, exponents, now, deployed = {}, None, {}, {}, None
         arguments = list(self.arguments)
         # The third input is compared with its own replay only.
         for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
@@ -597,7 +604,7 @@ class PlacedStages:
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
-            if hosts or self.folded:
+            if hosts or self.folded or self.lane_ports:
                 # The captured program must itself reproduce the independent replay.
                 if deployed is None:
                     deployed = torch.export.load(context['out'] / 'capture/deployed.pt2')
@@ -607,9 +614,11 @@ class PlacedStages:
                 captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
                                         for i, v in zip(self.live, live, strict=True)))
                 launched = [(tuple(trace[i][2][a] for a in operands), trace[i][3][result])
-                            for i, ports in self.lane_ports.items() for operands, result, _ in ports]
+                            for i, ports in self.lane_ports.items() for operands, result in ports]
                 if not lanes_match(launched, engine, raw, self.regions):
                     raise Refusal('placed lane launches differ from the captured operands or results')
+                now = {node.name: value for node, (_, value) in captured_lanes(engine, raw, self.regions).items()
+                       if engine.env[node].dtype == torch.int32}
                 nodes = list(engine.module.graph.nodes)
                 changed = changed_calls(nodes, engine.env, self.regions, self.folded)
                 if changed:
@@ -623,12 +632,9 @@ class PlacedStages:
             if label == 'scaled':
                 if _join(actual, fixture.outputs, self.outputs) != expected:
                     raise Refusal('placed scaled input disagrees with independent replay')
-                now = [trace[i][3][result] for i, ports in self.lane_ports.items() for _, result, live in ports if live]
-                scaled = moved_exponents(
-                    exponents, now, _read(context['out'] / 'capture/source.json')['occurrences'].values())
+                scaled = moved_exponents(exponents, now, _read(context['out'] / 'capture/source.json')['occurrences'])
                 continue
-            exponents = exponents or [trace[i][3][result] for i, ports in self.lane_ports.items()
-                                      for _, result, live in ports if live]
+            exponents = exponents or now
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
             if (_join(actual, fixture.outputs, self.outputs) != expected
