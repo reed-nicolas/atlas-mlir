@@ -551,11 +551,12 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls):
+        def joined(label, launch, calls, stored):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
-            run checks its values.
+            run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
+            written since, and a tensor that this launch reads in place must be there.
             """
             from atlas_mlir_native.authored_application import MAX_POLLS
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
@@ -565,6 +566,14 @@ class PlacedStages:
             initial, expected, moved = {}, {}, []
             arena, constants = self.constants
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
+            relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
+
+            def overwrite(spans):
+                for at, size in [(at, size) for at, size in stored if any(
+                        at < start + count and start < at + size for start, count in spans)]:
+                    del stored[at, size]
+
+            overwrite(host)
             for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, port_addresses(abi))
@@ -574,7 +583,10 @@ class PlacedStages:
                         if constants[at:at + len(data)] != data:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
-                    if (place[address], len(data)) not in host and place[address] not in expected:
+                    if (place[address], len(data)) in relayed:
+                        if stored.get((place[address], len(data))) != data:
+                            raise Refusal(f'placed {label} launch reads a place where no earlier launch stored this tensor')
+                    elif (place[address], len(data)) not in host and place[address] not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
@@ -599,6 +611,8 @@ class PlacedStages:
             if (not run.halted or run.halt != 'ecall' or actual != after
                     or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
+            overwrite([(at, len(data)) for at, data in expected.items()])
+            stored.update(((at, len(data)), data) for at, data in expected.items())
             return (run.cycles, sha256(actual).hexdigest(),
                     [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
 
@@ -698,9 +712,9 @@ class PlacedStages:
                     checks.setdefault(name, []).append(sha)
             if label == 'positive':
                 original = [call[3] for call in trace]
-            calls, events = iter(trace), []
+            calls, events, device = iter(trace), [], {}
             for i, launch in enumerate(self.launches):
-                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols])
+                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device)
                 if cycles != runtime['launches'][i]['cycles']:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')
                 strict.setdefault(i, []).append(memory)
