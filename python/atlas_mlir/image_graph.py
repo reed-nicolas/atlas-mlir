@@ -38,7 +38,7 @@ from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
-from xdsl.dialects.builtin import TensorType
+from xdsl.dialects.builtin import TensorType, UnitAttr
 
 from atlas_mlir_native.authored_host import compile_static_host
 from atlas_mlir_native.soc import SOC
@@ -60,6 +60,8 @@ TOO_LARGE = re.compile("VMEM spill frame exhausted|spill rewrite work limit reac
 # LOOP_CALLS bounds the rounds. The compile of a loop runs it once, 235 s for 65,880 calls, and one that takes more than
 # 600 s ends the deploy.
 HELD_LINES, BLOCK_WORDS, LOOP_CALLS = 12, 10000, 80000
+# On the function of a placed pack whose tile the host writes as dense rows. `tools/compile.py` reads it.
+DENSE_ROWS = "atlas.dense_rows"
 
 
 class CapacityError(ValueError):
@@ -256,6 +258,11 @@ def _held(program, rows, chains, capacity):
             and slots * capacity["slot_bytes"] + capacity["frame_guard_bytes"] <= capacity["loop_frame_bytes"])
 
 
+def _pack_words(rows, copied):
+    """The words of the packs in these rows, COPIED for one with a copy loop after it and 41 fewer from dense rows."""
+    return sum(copied - 41 * (DENSE_ROWS in row.function.attributes) for row in rows if row.mapping == "pack_fp8")
+
+
 def _loop_words(rows, chains, capacity):
     """The most words that a loop takes, fitted to compiled loops: 25 for each K step of a held line, 53 for a pack, and
     for each end of a round 30 and 16 for each held line, which end its chains.
@@ -269,8 +276,7 @@ def _loop_words(rows, chains, capacity):
     if (sum(lines.values()) * steps > capacity["row_input_slots"]
             and len({(c[side], c["finish"]) for c in chains}) == held):
         ends = 1
-    packs = sum(row.mapping == "pack_fp8" for row in rows)
-    return 100 + 25 * held * steps + 53 * packs + ends * (30 + 16 * held)
+    return 100 + 25 * held * steps + _pack_words(rows, 53) + ends * (30 + 16 * held)
 
 
 def _looped(program, rows, capacity):
@@ -299,8 +305,7 @@ def _launches(program, images, capacity):
             words = _loop_words(rows, chains, capacity)
         else:
             inputs, outputs = program.image_ports(rows)
-            packs = sum(row.mapping == "pack_fp8" for row in rows)
-            words = 60 * packs + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
+            words = _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)
         if 4 * words > room:
             launches, room = launches + 1, capacity["imem_bytes"]
         room -= 4 * words
@@ -670,6 +675,21 @@ def sink_allocations(module):
     return changed
 
 
+def pack_dense_rows(module):
+    """Let each pack read dense rows where the host writes its tile and no other dispatch reads it.
+
+    A pack of dense rows needs no copy loop after it. A tensor has one layout in a launch, so a tile that an image
+    makes, or that another lane or a product reads too, keeps its column halves.
+    """
+    rows = {row.call: row for row in dispatches(module)}
+    packs = {call for call, row in rows.items() if row.mapping == "pack_fp8"}
+    dense = [rows[call] for call in packs if call.operands[0].owner not in rows
+             and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)]
+    for row in dense:
+        row.function.attributes[DENSE_ROWS] = UnitAttr()
+    return bool(dense)
+
+
 def localize_scalars(module):
     """Make a scalar constant again in each host region that reads it, since the host call ABI carries only tensors."""
     block = ir.entry_function(module).body.block
@@ -706,7 +726,7 @@ def host_sites(region):
 def link(source, out, *, design, design_path, context, selection=None, timeout=600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
-    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_scalars)
+    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows)
     program = PlacedProgram(text, design)
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None

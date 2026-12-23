@@ -238,6 +238,7 @@ def test_the_linked_graph_uses_the_order(tmp_path, monkeypatch):
         raise LookupError(_steps(ir.parse(text)))
 
     monkeypatch.setattr(image_graph, "PlacedProgram", read)
+    monkeypatch.setattr(image_graph, "pack_dense_rows", lambda module: False)  # It reads dispatches, and these are stubs.
     source = tmp_path / "interface.mlir"
     source.write_text(ir.print_generic(_program("a dev x; b neg a; c dev b; d dev y; e neg d; f dev e", "c f")))
     with pytest.raises(LookupError, match="^a d b e c f$"):

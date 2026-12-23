@@ -23,14 +23,14 @@ SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
 
 
 def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None, literal=False,
-              turned=False):
+              turned=False, dense=False):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
     A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is
     the second operand of a sum with a tile of its own, and with "products" each second chain adds the chain before
     it. `order` gives the K steps of every chain in another order over the same ports. With `literal` the scale is a
     product with a literal tile, as a placed scale arrives. With `turned` every weight tile is transposed on the device
-    before its product."""
+    before its product. With `dense` the packs read dense rows, as a placed program marks them."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -50,7 +50,7 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
         return f"%{ports + len(body) - 1}"
 
     if pack:
-        activations = [[op("pack_fp8", [tile], [BF16], F8, f" {{scale_code = {pack} : i32}}") if k < steps - plain
+        activations = [[op("pack_fp8", [tile], [BF16], F8, f" {{scale_code = {pack} : i32{', dense_rows' * dense}}}") if k < steps - plain
                         else tile for k, tile in enumerate(row)] for row in activations]
     if turned:
         weights = [[op("transpose", [tile], [F8], F8) for tile in column] for column in weights]
@@ -93,8 +93,8 @@ def lower(directory, tile_ir, options=""):
 
 def image(directory, virtual):
     (directory / "loop.mlir").write_text(virtual)
-    subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile", "-o", "machine.mlir"],
-                   cwd=directory, check=True)
+    subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile=mxu-pack-relayout=false", "-o",
+                    "machine.mlir"], cwd=directory, check=True)
     return subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--raw-le32", "machine.mlir"], cwd=directory)
 
 
@@ -148,6 +148,30 @@ def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options,
 def test_one_held_line_is_a_loop_only_where_straight_code_does_not_fit(tmp_path, shape, options, loops):
     virtual, abi = lower(tmp_path, rectangle(*shape, **options))
     assert ("loop" in abi) == loops and image(tmp_path, virtual)
+
+
+@pytest.mark.parametrize("shape, bias, loops", [((1, 2, 3), False, False), ((1, 2, 70), True, True)])
+def test_a_marked_port_that_only_packs_read_holds_dense_rows(tmp_path, shape, bias, loops):
+    # PACK writes the rows of an MXU operand from dense rows, so the image has no copy loop for each pack.
+    tile_ir = rectangle(*shape, pack=121, bias=bias, dense=True)
+    virtual, abi = lower(tmp_path, tile_ir)
+    layouts = [port["layout"] for port in abi["inputs"] if port["bytes"] == 2048]
+    assert ("loop" in abi) == loops and layouts == ["row_major"] * shape[2]
+    assert "virtual_pack_fp8" not in virtual and "virtual_raw_pack_fp8" in virtual
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+
+
+def test_a_packed_port_with_another_reader_keeps_its_column_halves(tmp_path):
+    # The result adds the tile that the pack reads, so the port keeps the layout of a BF16 operand.
+    tile_ir = rectangle(1, 1, 2, pack=121, dense=True)
+    result = re.search(r'"func.return"\((%\d+)\)', tile_ir)[1]
+    total = f"%{int(result[1:]) + 1}"
+    tile_ir = tile_ir.replace(f'    "func.return"({result})', f'    {total} = "atlas_tile.binary"({result}, %0) '
+                              f'{{kind = "add"}} : ({BF16}, {BF16}) -> {BF16}\n    "func.return"({total})')
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert [port["layout"] for port in abi["inputs"][:2]] == ["bf16_column_halves", "row_major"]
+    assert virtual.count("virtual_pack_fp8") == virtual.count("virtual_raw_pack_fp8") == 1
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
 @pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True)])

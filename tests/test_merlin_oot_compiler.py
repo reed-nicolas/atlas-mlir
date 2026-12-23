@@ -151,6 +151,39 @@ class AtlasTileTests(unittest.TestCase):
                 verify(overwrite)
 
     @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
+    def test_the_scale_that_a_dense_pack_loads_is_checked(self):
+        from merlin.contracts import isa, load_design
+
+        types = "tensor<32x32xbf16>", "tensor<32x32xf8E4M3FN>"
+        packs = "".join(f'    %{name} = "atlas_tile.pack_fp8"(%{name}x) {{scale_code = {scale} : i32, dense_rows}} : '
+                        f'({types[0]}) -> {types[1]} loc("{name}")\n' for name, scale in (("a", 121), ("b", 128)))
+        source = (f"module {{\n  func.func @dense(%ax: {types[0]}, %bx: {types[0]}) -> ({types[1]}, {types[1]}) {{\n"
+                  f"{packs}    return %a, %b : {types[1]}, {types[1]}\n  }}\n}}")
+        machine = self.opt(source, "--lower-atlas-tile-to-virtual", "--atlas-compile=mxu-pack-relayout=false",
+                           "--mlir-print-debuginfo").stdout.encode()
+        image = subprocess.check_output([BIN / "atlas-emit", "--raw-le32", "-"], input=machine)
+        word_map = json.loads(subprocess.check_output([BIN / "atlas-emit", "--map-json", "-"], input=machine))
+        with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            compiler = runpy.run_path(str(ROOT / "tools/compile.py"))
+        design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
+        options = dict(mappings=(), residency=(), sites=compiler["vector_sites"](word_map, image))
+
+        def check(image, **scales):
+            return compiler["check_image"](design, image, {"VFP8PACK": 2}, pack_scales=scales, **options)[2]
+
+        self.assertEqual({key: row["scale_code"] for key, row in check(image, a=121, b=128).items()}, dict(a=121, b=128))
+        with self.assertRaisesRegex(ValueError, "scale differs from verified source"):
+            check(image, a=121, b=127)
+        # Without its store a pack would load the scale of the pack before it.
+        words = [word for (word,) in struct.iter_unpack("<I", image)]
+        modes = design.isa["instructions"]
+        stores = [pc for pc, word in enumerate(words) if isa.decode(modes, word)[0] == "SW"]
+        self.assertEqual(len(stores), 2)
+        words[stores[1]] = isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})
+        with self.assertRaisesRegex(ValueError, "scale differs from verified source"):
+            check(struct.pack(f"<{len(words)}I", *words), a=121, b=128)
+
+    @unittest.skipUnless(os.environ.get("MERLIN_OOT_DESIGN"), "set MERLIN_OOT_DESIGN to the selected Atlas spec")
     def test_pack_scales_and_immediates_are_checked_at_their_source_sites(self):
         from merlin.contracts import isa, load_design
 

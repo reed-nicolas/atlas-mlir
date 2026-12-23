@@ -1,5 +1,6 @@
 """Check real saved exports at the typed capture and placement boundaries."""
 
+from hashlib import sha256
 import json
 import os
 import operator
@@ -423,6 +424,7 @@ def test_deploy_reports_rule_refusal_and_requires_explicit_alternative(two_mlp, 
 
 def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
     from atlas_mlir.deploy import deploy, digest
+    from atlas_mlir.image_graph import pack_dense_rows, rewrite
     from frozen_image import _compile
     from merlin.oot.placement import PlacedProgram
 
@@ -430,7 +432,8 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
     out = deploy(two_mlp.root, out=tmp_path / "deployment")
     for fixture, root in enumerate((out, out / "fixtures/1")):
         source = captures / str(fixture) / "lowered/forward/interface.mlir"
-        program = PlacedProgram(source.read_text(), design)
+        planned = rewrite(source.read_text(), pack_dense_rows)
+        program = PlacedProgram(planned, design)
         indices = tuple(range(len(program.dispatches)))
         _, slices, hosts = program.image_graph({indices: "gate"})
         assert not hosts
@@ -448,7 +451,8 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         graph = root / "kit/application/image-graph.json"
         assert status["placed_compile_sha256"] == evidence["compile_sha256"] == digest(graph)
         linked = json.loads(graph.read_text())
-        assert linked["source_sha256"] == digest(root / "lowered/forward/interface.mlir") == digest(source)
+        assert digest(root / "lowered/forward/interface.mlir") == digest(source)
+        assert linked["source_sha256"] == sha256(planned.encode()).hexdigest()
         image, = linked["images"]
         assert digest(tile / "compile.json") == image["compile_sha256"]
         assert digest(tile / "input.mlir") == image["input_sha256"] == gate["input_sha256"]

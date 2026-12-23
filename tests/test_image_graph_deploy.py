@@ -585,8 +585,8 @@ def _dropped(out, row, design):
 def test_cumsum_link_refuses(deployed, tmp_path, fault, error):
     design, cases = deployed
     row = cases[0]
-    verify = lambda out: verify_image_graph(row["source"].read_text(), row["selection"], out / "linked.mlir",
-                                            design=design)
+    verify = lambda out: verify_image_graph((out / row["record"]["source"]).read_text(), row["selection"],
+                                            out / "linked.mlir", design=design)
     assert verify(row["root"] / "linked")["graph_sha256"] == row["record"]["graph_sha256"]
     out = tmp_path / "linked"
     shutil.copytree(row["root"] / "linked", out)
@@ -718,6 +718,8 @@ def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, mo
     source = tmp_path / "chain.mlir"
     source.write_text(ir.print_generic(module))
 
+    # The host writes the tile of the first pack only, and with dense rows for it the two images would differ.
+    monkeypatch.setattr(image_graph, "pack_dense_rows", lambda module: False)
     compiled, compile_oot = [], image_graph.compile_oot
     monkeypatch.setattr(image_graph, "compile_oot", lambda *a, **k: compiled.append(a[1]) or compile_oot(*a, **k))
     out = tmp_path / "linked"
@@ -996,6 +998,37 @@ def _grid(design, rows, columns, depth, *, pack=None, plain=0, turned=False):
     module.body.block.erase_op(row.function)
     entry.update_function_type()
     return ir.print_generic(module)
+
+
+def test_a_pack_reads_dense_rows_only_from_a_host_tile_that_no_other_dispatch_reads(deployed):
+    from atlas_mlir.image_graph import pack_dense_rows
+    from merlin.compiler.placement import outlined
+
+    design, cases = deployed
+
+    def marked(module):
+        changed = pack_dense_rows(module)
+        rows = ["atlas.dense_rows" in row.function.attributes for row in outlined.dispatches(module)
+                if row.mapping == "pack_fp8"]
+        assert changed == any(rows)
+        return rows
+
+    # The host writes the input of the two layers, and a lane makes the tile that the second pack reads.
+    chain = ir.parse(_chain(cases[0]))
+    rows = {row.mapping: row for row in outlined.dispatches(chain)}
+    assert marked(chain) == [True, False]
+    text = _grid(design, 1, 1, 2, pack=rows["pack_fp8"])
+    assert marked(ir.parse(text)) == [True, True]
+    # A second lane on the first tile keeps the column halves of that tile alone.
+    module = ir.parse(text)
+    block, lane = ir.entry_function(module).body.block, rows["relu"]
+    tile = next(row for row in outlined.dispatches(module) if row.mapping == "pack_fp8").call.operands[0]
+    function = lane.function.clone()
+    function.sym_name = StringAttr("second_reader")
+    module.body.block.add_op(function)
+    call = CallOp("second_reader", [tile], [value.type for value in lane.call.results])
+    block.insert_op_before(call, block.last_op)
+    assert marked(module) == [False, True]
 
 
 def test_products_that_share_a_launch_as_loops_are_looped(deployed):
@@ -1505,22 +1538,28 @@ def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, monkeypatc
     assert [i for group in record["groups"] for i in group["indices"]] == list(loop)
 
 
-def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deployed, tmp_path, capsys):
+def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deployed, tmp_path, capsys, monkeypatch):
+    from atlas_mlir import image_graph
     from atlas_mlir.image_graph import image_capacity, link, plan_images
     from merlin.runtime.device_image import load_image
 
     design, cases = deployed
     options = dict(design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
     pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
-    # Nine packed rows meet eight columns. The plan is one loop that holds the columns, and with the packs in the image
-    # the compiler has too few working registers for eight held lines.
+    # Nine packed rows meet eight columns. The plan is one loop that holds the columns, and a pack of column halves
+    # keeps registers for its copy loop, so the compiler has too few for eight held lines.
     source = tmp_path / "packed.mlir"
     source.write_text(_grid(design, 9, 8, 12, pack=pack))
     assert len(plan_images(PlacedProgram(source.read_text(), design), image_capacity(design))) == 1
-    record = link(source, tmp_path / "packed", **options)
+    with monkeypatch.context() as patch:
+        patch.setattr(image_graph, "pack_dense_rows", lambda module: False)
+        record = link(source, tmp_path / "packed", **options)
     assert "atlas_image_0 is cut again, the compiler refused it" in capsys.readouterr().err
     assert len(record["groups"]) > 1
     assert [i for group in record["groups"] for i in group["indices"]] == list(range(9 * 12 + 9 * 8 * 12))
+    # Packs of dense rows have no copy loop, and the compiler takes the plan.
+    assert len(link(source, tmp_path / "dense", **options)["groups"]) == 1
+    assert "cut again" not in capsys.readouterr().err
 
     # One plain tile at the end of each packed row leaves the row without one stride, so the image is straight-line code.
     source = tmp_path / "mixed.mlir"
