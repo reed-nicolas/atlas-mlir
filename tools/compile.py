@@ -104,7 +104,7 @@ def checked_input(source: Path, context: dict):
     for vector in vectors:
         instruction = vector_bindings[vector.mapping]["instruction"]["id"]
         expected[instruction] += 1
-        operation = vector.elementwise()
+        operation = vector.elementwise(design)
         site = vector.function.sym_name.data
         if vector.mapping == "pack_scaled" and operation.exponent != (-127, 127):
             raise ValueError("a live pack clamps its exponent to -127 and 127, and the design declares another range")
@@ -120,7 +120,7 @@ def checked_input(source: Path, context: dict):
                 biases[row] = site
                 expected["VREDMAX_BF16"] += 2
         elif vector.mapping == "pack_fp8":
-            pack_scales[site] = operation.scale_code
+            pack_scales[site] = operation.immediate_bits
     expected["VLI_ALL"] = len(set(load_sites.values())) + len(biases)
     for mapping_id, dispatched in by_mapping.items():
         mapping = design.software["mappings"][mapping_id]
@@ -217,7 +217,7 @@ def lower_placed_tiles(text, mappings):
         tile, attrs, inputs = dispatch.mapping, {}, list(op.operands)
         location = op.location
         if dispatch.is_elementwise:
-            lane = dispatch.elementwise()
+            lane = dispatch.elementwise(design)
             location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
             named_vectors = True
             if lane.operation in BINARY_KINDS and not (tile == "bias" and lane.immediate_bits is None and len(inputs) == 2):
@@ -231,7 +231,7 @@ def lower_placed_tiles(text, mappings):
                 elif len(inputs) == 1:
                     inputs *= 2
             elif tile == "pack_fp8":
-                attrs["scale_code"] = IntegerAttr(lane.scale_code, i32)
+                attrs["scale_code"] = IntegerAttr(lane.immediate_bits, i32)
                 if "atlas.dense_rows" in dispatch.function.attributes:
                     attrs["dense_rows"] = UnitAttr()
             elif lane.operation in ("row_max_total_broadcast", "row_sum_f32_tree_broadcast"):
