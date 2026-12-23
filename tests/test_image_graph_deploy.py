@@ -1642,6 +1642,24 @@ def test_the_planner_counts_the_packs_that_the_compiler_makes(deployed, tmp_path
     assert [_looped(program, program.dispatches, size) is not None for size in room] == [False, True]
 
 
+@pytest.mark.parametrize("chains", [(1,) * 12, (3, 20, 1), (325,)])  # 325 tiles in one chain are the most that fit
+def test_the_planner_counts_the_words_of_exponent_tiles_as_compiled(tmp_path, monkeypatch, chains):
+    from atlas_mlir import image_graph as graph
+    from atlas_mlir_native.virtual_quantizer import peaks
+    from test_loop_image import image
+
+    def rows(chains):
+        return [SimpleNamespace(mapping="peak_exponent", call=SimpleNamespace(operands=[None] * (1 + (tile > 0))))
+                for tiles in chains for tile in range(tiles)]
+
+    words = len(image(tmp_path, peaks("forward", graph.SOC.memory_region("atlas_data").base, chains)[0])) // 4
+    assert graph._exponent_words(rows(chains)) == words
+    monkeypatch.setattr(graph, "_placeable", lambda *_: True)
+    monkeypatch.setattr(graph, "_holds", lambda *_: True)
+    size = {"imem_bytes": 32768 * 4}
+    assert [graph._fits(None, rows(more), size) for more in (chains, (326,))] == [True, False]
+
+
 def test_the_planner_streams_packed_rows_only_where_each_k_step_packs_alike(deployed):
     from atlas_mlir.image_graph import DENSE_ROWS, _looped, image_capacity
 
