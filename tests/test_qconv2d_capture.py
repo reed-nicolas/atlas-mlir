@@ -378,6 +378,19 @@ class _Beside(torch.nn.Module):
         return self.conv(x), torch.relu(self.linear(torch.relu(y.transpose(1, 2))))
 
 
+class _ReluLast(torch.nn.Module):
+    """A linear whose ReLU over two padded tiles is the result of the program."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, 36)
+        with torch.no_grad():
+            self.linear.weight[32:].mul_(4)
+
+    def forward(self, x):
+        return torch.relu(self.linear(x))
+
+
 class _Embedded(torch.nn.Module):
     """A convolution beside the activation of a live timestep's embedding."""
 
@@ -431,7 +444,8 @@ def test_the_exported_replay_keeps_the_sign_of_a_zero(design, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("module, shapes, relus", [
-    (_Windows, [(1, 1, 6, 6)], 1 + 2 + 6), (_Beside, [(1, 1, 6, 6), (1, 40, 5)], 2 + 1)])
+    (_Windows, [(1, 1, 6, 6)], 1 + 2 + 6), (_Beside, [(1, 1, 6, 6), (1, 40, 5)], 2 + 1),
+    (_ReluLast, [(30, 64)], 2)])
 def test_deploy_places_each_window_by_its_own_edges(design, tmp_path, monkeypatch, module, shapes, relus):
     from merlin.oot.placement import PlacedProgram
 

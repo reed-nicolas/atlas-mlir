@@ -480,7 +480,7 @@ def _panelize(graph, signature, origins, cut, shape):
             calls.append(result.name)
             owners[result.name] = calls
             value.replace_all_uses_with(result, delete_user_cb=lambda user: user is not result)
-        op.replace_all_uses_with(op.args[0])
+        _replace(signature, op, op.args[0])
         graph.erase_node(op)
 
     def results(value):
