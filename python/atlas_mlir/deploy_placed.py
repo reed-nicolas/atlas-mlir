@@ -1,13 +1,13 @@
 """Deploy a frozen, placed image graph through the stages of an authored deployment."""
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 from math import prod
 from pathlib import Path
 import runpy
 
-from . import deployment_gate, deployment_kit, deployment_link
+from . import deployment_gate, deployment_kit, deployment_link, shared_build
 from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
@@ -253,6 +253,8 @@ class PlacedStages:
     jtag: bool
     fixture: int = 0
     sealed: Path | None = None  # The goldens folder of the first capture, for the captures after it.
+    shared: dict = field(default_factory=dict)  # The digests of the build that this fixture took.
+    first: Path | None = None  # The deploy folder of the first fixture, whose build this one takes if it is the same.
 
     objects = staticmethod(deployment_link.with_simulation_objects)
     bind = staticmethod(deployment_gate.bind)
@@ -260,7 +262,7 @@ class PlacedStages:
     package = staticmethod(deployment_kit.package)
 
     def for_fixture(self, fixture):
-        return replace(self, fixture=fixture)
+        return replace(self, fixture=fixture, first=self.sealed and self.sealed.parents[1])
 
     def admit(self, export, out):
         from atlas_mlir_native.export_capture import capture
@@ -278,9 +280,17 @@ class PlacedStages:
         context = interface.with_name('context.json')
         if self.jtag:
             _write(context, dict(_read(context), atlas_placement='onchip'))
+        if self.first is None:
+            shared_build.publish(interface.parents[1])
         linked = compiled / 'linked.mlir'
-        graph = image_graph.link(interface, compiled, design=self.design, context=context,
-                                 design_path=Path(_read(context)['designs']['atlas']))
+        if self.shared and (taken := shared_build.take(self.first, compiled.parent, 'compiled')):
+            self.shared['compiled'] = taken
+            graph = _read(compiled / 'image-graph.json')
+        else:
+            graph = image_graph.link(interface, compiled, design=self.design, context=context,
+                                     design_path=Path(_read(context)['designs']['atlas']))
+            if self.first is None:
+                shared_build.publish(compiled)
         self.groups = graph['groups']
         regions = graph['host_regions']
         self.identity = digest(compiled / 'image-graph.json')
@@ -351,10 +361,20 @@ class PlacedStages:
 
         root, bundle = data_root(), out / 'capture/bundle'
         lowered, compiled = out / 'lowered', out / 'compiled'
-        report = hooks.lower(root, bundle, [self.design], lowered, check_level='final',
-                             elements=frozenset({'bf16', 'f8E4M3FN'}))
-        if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
-            raise Refusal('authored placement did not pass final verification')
+        inputs = shared_build.build_inputs(bundle, self.design, self.jtag)
+        self.shared = {}
+        if self.first is None:
+            shared_build.announce(out, inputs)
+        elif shared_build.same_inputs(self.first, inputs) and (taken := shared_build.take(self.first, out, 'lowered')):
+            self.shared = dict(fixture=0, lowered=taken)
+            context = lowered / 'forward/context.json'
+            context.write_text(context.read_text().replace(f'{self.first}/', f'{out}/'))
+            shared_build.check_values(bundle, lowered, self.design)
+        if not self.shared:
+            report = hooks.lower(root, bundle, [self.design], lowered, check_level='final',
+                                 elements=frozenset({'bf16', 'f8E4M3FN'}))
+            if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
+                raise Refusal('authored placement did not pass final verification')
         interface = lowered / 'forward/interface.mlir'
         linked, regions = self._compile(interface, compiled)
         self.invoke = self._bind(linked, regions)

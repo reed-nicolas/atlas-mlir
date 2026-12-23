@@ -143,7 +143,10 @@ def verify_placed_kit(kit, status):
 
 
 def same_program(first, other, fixture):
-    """Each fixture is captured and compiled alone, so a value baked into one shows as another image or host object."""
+    """Each fixture is captured alone, and takes the build of fixture 0 only for an equal program.
+
+    So a value baked into one shows as another image or host object.
+    """
     def parts(out):
         graph = json.loads((out / 'kit/application/image-graph.json').read_bytes())
         images = {f"image {image['symbol']}": (image['compile_sha256'], image['input_sha256'])
@@ -266,6 +269,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             status['placed_check_sha256'] = digest(packaged)
             status['placed_compile_sha256'] = context['placed']
             status['fixture'] = stages.fixture
+            if shared := getattr(stages, 'shared', None):
+                status['shared_build'] = shared
             verify_placed_kit(out / 'kit', status)
             if stages.fixture == 0:
                 status['fixtures'] = len(stages.source.fixtures)

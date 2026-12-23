@@ -1,14 +1,17 @@
 """Deploy two MLP images around a host cumsum over the columns and grade the linked program on Penguin."""
 
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from itertools import accumulate
 import json
+from multiprocessing import active_children
 import os
 import re
 from pathlib import Path
 import shutil
+import signal
 from types import SimpleNamespace
 
 import numpy as np
@@ -280,13 +283,16 @@ def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, 
 def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
     from atlas_mlir.deploy import deploy, digest, Refusal, verify_placed_kit
 
-    out = deploy(cumsum.root, out=tmp_path / "deployment")
+    with _limit(300):
+        out = deploy(cumsum.root, out=tmp_path / "deployment")
     # A copy keeps the time of its source, so the second fixture took the seal of the first.
     seals = [root / "capture/goldens/seal.json" for root in (out, out / "fixtures/1")]
     assert seals[0].stat().st_mtime_ns == seals[1].stat().st_mtime_ns
+    taken = {name: digest(out / name / "build.json") for name in ("lowered", "compiled")}
     for fixture, root in enumerate((out, out / "fixtures/1")):
         status = json.loads((root / "deploy-status.json").read_text())
         assert status["status"] == "PACKAGED" and status["provider"] == "placed"
+        assert status.get("shared_build") == ({"fixture": 0, **taken} if fixture else None)
         kit = root / "kit"
         record = json.loads((kit / "qualification/check.json").read_text())
         placed = record["placed"]
@@ -508,6 +514,23 @@ def test_the_third_input_keeps_a_mask_finite(tmp_path):
     assert (scaled + kept).softmax(-1).isfinite().all()
 
 
+@contextmanager
+def _limit(seconds):
+    """Stop a deploy whose fixtures wait for each other for ever."""
+    def stop(*_):
+        for child in active_children():
+            child.kill()
+        raise TimeoutError(f"no end after {seconds} s")
+
+    before = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
 @dataclass
 class OneBrokenFixture(PlacedStages):
     broken: int = 0
@@ -523,13 +546,105 @@ def test_deploy_fails_with_either_fixture_and_keeps_both(cumsum, tmp_path, broke
     from atlas_mlir.deploy import deploy
 
     out = tmp_path / "deployment"
-    with pytest.raises(ValueError, match=f"fixture {broken} is broken"):
+    with _limit(300), pytest.raises(ValueError, match=f"fixture {broken} is broken"):
         deploy(cumsum.root, out=out, stages=OneBrokenFixture(load_design(SPEC), cumsum, False, broken=broken))
     first, second = (json.loads((root / "deploy-status.json").read_text()) for root in (out, out / "fixtures/1"))
     assert first["status"] == "INCOMPLETE" and first["error"] == f"fixture {broken} is broken"
     assert ("package" in first["completed"]) == (broken == 1)
     assert second["status"] == ("PACKAGED" if broken == 0 else "INCOMPLETE")
     assert second.get("error") == (None if broken == 0 else "fixture 1 is broken")
+
+
+def test_a_later_fixture_takes_the_build_of_the_first_only_if_it_is_the_same(cumsum, tmp_path, monkeypatch):
+    from atlas_mlir import shared_build
+    from atlas_mlir.deploy import Refusal, digest
+    from merlin.oot import repository
+
+    first, admitted = tmp_path / "first", tmp_path / "admitted"
+    stages = PlacedStages(load_design(SPEC), cumsum, False)
+    stages.build(stages.admit(cumsum.root, first))
+    later = stages.for_fixture(1)
+    later.admit(cumsum.root, admitted)
+    (first / "deploy-status.json").write_text("{}")  # The first fixture has ended, so nothing is worth a wait.
+
+    def sleep(_):
+        raise AssertionError("waits for a fixture that has ended")
+
+    monkeypatch.setattr(shared_build, "time", SimpleNamespace(sleep=sleep))
+
+    def parts(root):
+        graph = json.loads((root / "compiled/image-graph.json").read_text())
+        return (graph["graph_sha256"], [(image["compile_sha256"], image["input_sha256"]) for image in graph["images"]],
+                {name: region["rv64_sha256"] for name, region in graph["host_regions"].items()})
+
+    alone = tmp_path / "alone"
+    shutil.copytree(admitted, alone)
+    with monkeypatch.context() as patch:
+        patch.setattr(shared_build, "same_inputs", lambda *_: False)
+        later.build(alone)
+    # A second compile gives the same program, and a fixture that nobody takes from lists nothing.
+    assert parts(alone) == parts(first) and not later.shared
+    assert not [*alone.glob("*/build.json"), *alone.glob("build-inputs.json")]
+
+    def lower(*args, **kwargs):
+        raise RuntimeError("lowers again")
+
+    monkeypatch.setattr(repository.hooks, "lower", lower)
+
+    def build(name, change=None):
+        out = tmp_path / name
+        shutil.copytree(admitted, out)
+        if change:
+            path = out / "capture/bundle/forward" / change
+            data = bytearray(path.read_bytes())
+            data[-1] ^= 1
+            path.write_bytes(data)
+        later.build(out)
+        return out
+
+    for name in ("weights.safetensors", "model.mlir"):
+        with pytest.raises(RuntimeError, match="lowers again"):
+            build(f"other {name}", name)
+    with pytest.raises(Refusal, match="gives other values on this fixture"):
+        build("other golden", "outputs.safetensors")
+    for path in (first / "lowered/forward/interface.mlir", first / "compiled/atlas_image_0/compiled/program.bin"):
+        saved = path.read_bytes()
+        path.write_bytes(bytes([saved[0] ^ 1]) + saved[1:])
+        with pytest.raises(Refusal, match=f"changed after it was published: .*{path.name}"):
+            build(f"tampered {path.name}")
+        path.write_bytes(saved)
+    out = build("same")
+    assert later.shared == {"fixture": 0, **{name: digest(first / name / "build.json")
+                                             for name in ("lowered", "compiled")}}
+    assert str(first) not in (out / "lowered/forward/context.json").read_text()
+
+
+def test_the_key_of_a_build_holds_each_file_that_lowering_reads(cumsum, tmp_path, monkeypatch):
+    from atlas_mlir import shared_build, toolchain
+
+    design, root, bundle = load_design(SPEC), tmp_path / "root", tmp_path / "bundle"
+    for name in ("adapter", "tools", "runtime", "global-opt", "dialect"):
+        shutil.copytree(ROOT / name, root / name)
+    shutil.copy(ROOT / "merlin-oot.json", root)
+    program = PlacedStages(design, cumsum, False).admit(cumsum.root, tmp_path / "out") / "capture/bundle"
+    shutil.copytree(program, bundle)
+    monkeypatch.setattr(toolchain, "data_root", lambda: root)
+
+    def key(jtag=False, design=design):
+        return shared_build.build_inputs(bundle, design, jtag)
+
+    same = key()
+    assert key() == same and key(jtag=True) != same and key(design=SimpleNamespace(sha256="other")) != same
+    policy = ("global-opt/pipeline.json", "global-opt/fusion/policy.json", "global-opt/quantization/schemes.json",
+              "global-opt/heuristics/knobs.json", "dialect/transforms/pipeline.json", "merlin-oot.json")
+    for path in (*(root / name for name in policy), *(bundle / name for name in ("recipe.json", "forward/model.mlir"))):
+        text = path.read_bytes()
+        path.write_bytes(text + b" ")
+        assert key() != same, path
+        path.write_bytes(text)
+    manifest = bundle / "bundle.json"
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), other=1)))
+    assert key() != same
 
 
 def _rewrite(path, old, new):
