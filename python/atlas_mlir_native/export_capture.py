@@ -1818,7 +1818,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     device = {site: calls for site, calls in origins.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     row_programs = row_capture.expand_rows(converted, design)
-    if pack_before_windows(converted.module):
+    if pack_before_windows(converted.module, design):
         converted.mlir_text = module_to_text(converted.module)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,

@@ -14,6 +14,7 @@ from atlas_mlir_native.virtual_gather import Window
 from atlas_mlir_native.window_moves import pack_before_windows
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface.unary import emit
+from merlin.compiler.placement import outlined
 from xdsl.rewriter import Rewriter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,9 +73,9 @@ def deployed(tmp_path_factory):
 
     path, programs = tmp_path_factory.mktemp("conv"), []
 
-    def trade(module):
-        programs.append(ir.print_generic(module))
-        return pack_before_windows(module)
+    def trade(module, design):
+        programs.append((ir.print_generic(module), design))
+        return pack_before_windows(module, design)
 
     with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patch:
         torch.manual_seed(17)
@@ -96,19 +97,23 @@ def packs(module):
 
 
 def test_a_fixed_pack_trades_places_with_the_windows(deployed):
-    module = ir.parse(deployed[1])
+    text, design = deployed[1]
+    module = ir.parse(text)
     assert len(packs(module)) == 8  # 256 windows of 27 elements
-    assert pack_before_windows(module) == 7 and len(packs(module)) == 1  # 768 elements of the image
-    assert pack_before_windows(module) == 0
+    assert pack_before_windows(module, design) == 7 and len(packs(module)) == 1  # 768 elements of the image
+    assert pack_before_windows(module, design) == 0
+    row, = outlined.dispatches(module)
+    assert row.is_move and len(row.call.operands) == 1 and len(row.call.results) == 8
 
 
 def test_packs_with_two_exponents_stay_behind_the_windows(deployed):
-    module = ir.parse(deployed[1])
+    text, design = deployed[1]
+    module = ir.parse(text)
     last = packs(module)[-1]
     room, other = emit(last.inputs[0], "scaled_e4m3_rne", scale_code=99)
     Rewriter.replace_op(last, [room, other])
     text = ir.print_generic(module)
-    assert len(packs(module)) == 8 and pack_before_windows(module) == 0 and ir.print_generic(module) == text
+    assert len(packs(module)) == 8 and pack_before_windows(module, design) == 0 and ir.print_generic(module) == text
 
 
 def test_a_small_convolution_deploys_in_one_launch_with_its_windows_on_atlas(deployed):
