@@ -60,6 +60,7 @@ ATLAS_MACHINE_EFFECTS(VirtualMXUReadoutBF16Op)
 ATLAS_MACHINE_EFFECTS(VirtualMXUReadoutFP8Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMALoadFP8Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMALoadBF16Op)
+ATLAS_MACHINE_EFFECTS(VirtualDMALoadSlotOp)
 ATLAS_MACHINE_EFFECTS(VirtualDMAStoreFP8Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMAStoreBF16Op)
 ATLAS_MACHINE_EFFECTS(VirtualDMAStoreBF16SliceOp)
@@ -257,6 +258,14 @@ LogicalResult VirtualDMALoadFP8Op::verify() {
 
 LogicalResult VirtualDMALoadBF16Op::verify() {
   return verifyVirtualDMATransfer(getOperation(), getDramByte(), getSizeBytes(), kAtlasBF16TileBytes);
+}
+
+LogicalResult VirtualDMALoadSlotOp::verify() {
+  auto slot = getSlot().getDefiningOp<VirtualSlotOp>();
+  if (!slot || slot->getParentOp() != getOperation()->getParentOp() || slot.getKind() != "fp8" ||
+      provenI32(getSizeBytes()) != uint32_t(kAtlasRegisterBytes))
+    return emitOpError("needs a whole FP8 tile and an FP8 slot in the same function");
+  return verifyVirtualDMATransfer(getOperation(), getDramByte(), getSizeBytes(), kAtlasRegisterBytes);
 }
 
 LogicalResult VirtualDMAStoreFP8Op::verify() {

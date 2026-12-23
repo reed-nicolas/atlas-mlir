@@ -321,7 +321,7 @@ LogicalResult mlir::atlas::verifyAtlasOutputBuffer(Operation *operation) {
       op->emitOpError("explicit output buffers require DMA stores, not indexed outputs");
       return WalkResult::interrupt();
     }
-    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
     bool store = isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op);
     if (load || store) {
       auto address = provenI32AddressSpan(op->getOperand(load ? 1 : 2),op);

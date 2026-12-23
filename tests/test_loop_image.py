@@ -1,7 +1,9 @@
 """A product rectangle beyond the indexed port windows becomes one loop, judged by a run on random operands."""
 
 from collections import Counter
+from functools import lru_cache
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -12,11 +14,13 @@ import pytest
 from atlas_mlir.image_graph import BLOCK_WORDS, HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.launch_link import SLOT_BYTES
+from merlin.contracts import load_design
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import check_compiled_tile  # noqa: E402
 import compile as native  # noqa: E402
+from line_loads import split  # noqa: E402
 
 F8, BF16, ROW = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>", "tensor<32xbf16>"
 SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
@@ -103,11 +107,21 @@ def lower(directory, tile_ir, options=""):
     return (directory / "virtual.mlir").read_text(), json.loads((directory / "abi.json").read_text())
 
 
+@lru_cache
+def design():
+    return load_design(Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec")))
+
+
 def image(directory, virtual):
     (directory / "loop.mlir").write_text(virtual)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile=mxu-pack-relayout=false", "-o",
                     "machine.mlir"], cwd=directory, check=True)
-    return subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--raw-le32", "machine.mlir"], cwd=directory)
+    code, words = (subprocess.check_output([bin_dir(ROOT) / "atlas-emit", mode, "machine.mlir"], cwd=directory)
+                   for mode in ("--raw-le32", "--map-json"))
+    tagged = [pc for pc, entry in enumerate(json.loads(words)["operations"]) if "atlas.slot_load" in entry["attributes"]]
+    result, runs = split(design(), code, tagged)
+    (directory / "runs.json").write_text(json.dumps(runs))
+    return result
 
 
 @pytest.mark.parametrize("shape, options, held, fixed", [
@@ -149,14 +163,29 @@ def test_rectangle_runs_as_one_loop_equal_to_its_tiles(tmp_path, shape, options,
     expected = Counter()
     for kind, group in (("load", "inputs"), ("store", "outputs")):
         for port in abi[group]:
-            size = 32 if port["layout"] == "bf16_row" else port["bytes"]
+            streamed = 0 <= port["address"] - loop["streamed_base"] < loop["streamed_bytes"] and json.loads(
+                (tmp_path / "runs.json").read_text())
+            size = 32 if port["layout"] == "bf16_row" or streamed else port["bytes"]
             expected.update((kind, port["address"] + at, size) for at in range(0, port["bytes"], size))
     assert Counter((event["op"], event["addr"], event["bytes"]) for event in timing["dma"]) == expected
 
 
-def test_a_loop_loads_its_next_tile_beside_the_restore_of_a_held_one(tmp_path):
-    tile_ir = rectangle(2, 3, 30)
+@pytest.mark.parametrize("shape", [(3, 15, 13), (3, 14, 12), (3, 2, 30)])  # odd steps and rounds, the fewest steps, and few rounds
+def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
+    tile_ir = rectangle(*shape)
     virtual, abi = lower(tmp_path, tile_ir)
+    loop = abi["loop"]
+    timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    rounds, half = loop["rounds"], loop["steps"] * 1024 // 64
+    # Neighbors in time stand on neighboring lines: first the lower half of every line of a round, then the upper one.
+    assert [event["addr"] - loop["streamed_base"] for event in timing["dma"] if event["bytes"] == 32 and event["op"] == "load"] == [
+        r * loop["steps"] * 1024 + upper + 64 * line for r in range(rounds) for upper in (0, 32) for line in range(half)]
+
+
+def test_a_loop_loads_its_next_tile_beside_the_restore_of_a_held_one(tmp_path):
+    tile_ir = rectangle(3, 14, 11)  # too few steps for loads into slots
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert "loop" in abi and "virtual_dma_load_slot" not in virtual
     # Loads that wait for each restore keep the DMA engine busy for less than 0.9 of the cycles.
     assert native.check_loop(tile_ir, image(tmp_path, virtual), abi)["utilization"]["DMA0"] > 0.95
 

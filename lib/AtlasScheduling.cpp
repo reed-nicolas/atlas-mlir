@@ -61,6 +61,16 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
     // VLOADs issue in source order. The last one of a tile claims all its halves, so another tile may take a half's
     // register only after it, and the wait before the first one covers a half that only its prefill wrote.
     int lastLoad = -1;
+    // Loads into slots keep their places and their order.
+    for (int i = 0, last = -1; i < static_cast<int>(end - begin); ++i) {
+      if (op(i)->hasAttr(kAtlasTagSlotLoad)) {
+        for (int before = std::max(last, 0); before < i; ++before)
+          edge(before, i);
+        last = i;
+      } else if (last >= 0) {
+        edge(last, i);
+      }
+    }
     for (int i = 0; i < static_cast<int>(end - begin); ++i) {
       if (nodes[i].op->opClass == OpClass::VLoad) {
         if (lastLoad >= 0)

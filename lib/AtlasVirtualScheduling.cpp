@@ -249,6 +249,16 @@ FailureOr<BlockGraph> buildGraph(Block &block, bool enhancedVirtualScheduling,
         accessSlot(copy.getDst(), i, true);
     }
   }
+  // Loads into slots keep their places and their order, and whatever feeds one stays right before it.
+  for (int i = 0, last = -1; i < int(n); ++i) {
+    if (isa<VirtualDMALoadSlotOp>(g.nodes[i])) {
+      for (int before = std::max(last, 0); before < i; ++before)
+        edge(before, i);
+      last = i;
+    } else if (last >= 0) {
+      edge(last, i);
+    }
+  }
   auto cannotOrder = [](Operation *op, const Twine &why) {
     return op->emitError("schedule-atlas-virtual cannot order this block: ")
            << why;
@@ -473,6 +483,8 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
     cost.queuedDMA = true;
     return cost;
   }
+  if (isa<VirtualDMALoadSlotOp>(op))
+    return blocking(Unit::Dma, registerLoad);
   if (isa<VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp, VirtualDMAStoreFP8Op>(op)) {
     // VSTOREs into the staging window, then the transfer once they land.
     int registers = registersOf(isa<VirtualDMAStoreFP8Op>(op));
