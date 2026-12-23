@@ -45,9 +45,8 @@ class AuthoredStages:
         from atlas_mlir_native.export_loader import load_export
         from .deploy_placed import PlacedStages
 
-        self.source = load_export(export)
         if not self.f2_pmu:
-            placed = PlacedStages(self.design, self.source, self.jtag)
+            placed = PlacedStages(self.design, load_export(export), self.jtag)
             status['provider'] = placed.provider
             try:
                 return placed, placed.admit(export, out)
@@ -61,7 +60,9 @@ class AuthoredStages:
         return self, self.admit(export, out)
 
     def admit(self, export, out):
-        source = self.source
+        from atlas_mlir_native.export_loader import load_export
+
+        source = load_export(export)
         from atlas_mlir_native.authored_capture import capture_authored
         bundle = capture_authored(source, out / 'capture')
         return source, bundle, out
