@@ -29,6 +29,7 @@ import numpy as np
 from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
+from merlin.compiler.interface.moves import trace
 from merlin.compiler.normalize.canonical import PURE_DIALECTS
 from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
@@ -41,6 +42,7 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
 
+from atlas_mlir_native import virtual_gather
 from atlas_mlir_native.authored_host import compile_static_host, joined_rows, source_rows, without_zero_rows
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
@@ -371,6 +373,14 @@ def _loop_words(rows, chains, capacity):
             + sum(2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) for end in ends))
 
 
+def _gather(row):
+    """The windows of a move, which one generated image packs and gathers."""
+    window = virtual_gather.window(row.block, trace(row.block))
+    if window is None:
+        raise CapacityError(f"placed dispatch {row.function.sym_name.data} is no window that one image gathers")
+    return window
+
+
 def _looped(program, rows, capacity):
     """The chains of an image that is one rectangle which the native loop holds, or None.
 
@@ -393,6 +403,8 @@ def _image_cost(program, image, capacity):
     rows = [program.dispatches[i] for i in image]
     inputs, outputs = program.image_ports(rows)
     moved = _bytes(inputs) + _bytes(outputs)
+    if rows[-1].is_move:
+        return _gather(rows[-1]).words, moved
     if chains := _looped(program, rows, capacity):
         return _loop_words(rows, chains, capacity), moved + _reloads(chains, capacity)
     return (_exponent_words(rows) or _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)), moved
@@ -617,6 +629,9 @@ def plan_images(program, capacity):
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
+        if rows[end - 1].is_move:
+            selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
+            continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
         # sum of the bytes that move and WORD_BYTES for each instruction word. Loops are cut in the given order of the
         # calls. What stands between them shares tiles, so it is cut as one stretch. A product does not show which launches
@@ -645,9 +660,13 @@ def plan_images(program, capacity):
 
 def _runs(rows, capacity):
     """Yield the bounds of each run, whose calls stand side by side and can share an image."""
-    first = 0
+    def packs(row):  # for a gather, which takes them into its own image
+        return row.mapping == "pack_fp8" and all(use.operation in moves for use in row.call.results[0].uses)
+
+    first, moves = 0, {row.call for row in rows if row.is_move}
     for end, row in enumerate(rows, 1):
         if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
+                or row.is_move or packs(rows[end]) and not packs(row)
                 or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
             yield first, end
             first = end
@@ -905,12 +924,12 @@ def localize_scalars(module):
     return bool(local)
 
 
-def host_sites(region):
-    """Name the captured operations that one host region computes.
+def captured_sites(region):
+    """Name the captured operations that one host region or move computes.
 
     An allocation computes nothing, and after CSE it or a shared constant may name another region's site.
     """
-    return sorted({site.data for op in ir.parse(region).walk() if ir.op_name(op) != "tensor.empty"
+    return sorted({site.data for op in region.walk() if ir.op_name(op) != "tensor.empty"
                    for names in [op.attributes.get("prov.original_sites", ())]
                    if len(names) == 1 or ir.op_name(op) not in ("arith.constant", "tensor.splat")
                    for site in names})
@@ -933,7 +952,7 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
     verifier = native.compile_program(region, path.parent / "native", name=symbol)
     return {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
             "target_triple": profile.target_triple, "temporary_bytes": temporary, "live_rows": rows,
-            "source_rows": sources, "joined_rows": joined, "sites": host_sites(region),
+            "source_rows": sources, "joined_rows": joined, "sites": captured_sites(ir.parse(region)),
             "native_library": verifier["library"].relative_to(out).as_posix(),
             "native_sha256": sha256_file(verifier["library"]),
             "arguments": verifier["arguments"], "results": verifier["results"]}
@@ -956,7 +975,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
         rows = [program.dispatches[i] for i in indices]
-        if not _placeable(program, rows, capacity) and not _looped(program, rows, capacity):
+        if not (rows[-1].is_move or _placeable(program, rows, capacity) or _looped(program, rows, capacity)):
             raise CapacityError(f"selected image {selection[indices]} exceeds image capacity")
 
     out.mkdir(parents=True, exist_ok=True)
@@ -1015,7 +1034,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     finally:
         pool.shutdown(cancel_futures=True)
     # The digest and the dispatch indices name the program in the order of the images.
-    record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
+    moves = {i: {"moves": captured_sites(row.function)} for i, row in enumerate(program.dispatches) if row.is_move}
+    record.update(groups=[{"indices": list(indices), "symbol": symbol, **moves.get(indices[-1], {})}
+                          for indices, symbol in sorted(selection.items())],
                   source="placed.mlir", host_regions=regions)
     write_pretty_json(out / "image-graph.json", record)
     return record
