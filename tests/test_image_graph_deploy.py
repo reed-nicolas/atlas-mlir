@@ -1031,6 +1031,44 @@ def test_a_pack_reads_dense_rows_only_from_a_host_tile_that_no_other_dispatch_re
     assert marked(module) == [False, True]
 
 
+def test_an_input_has_dense_rows_exactly_where_only_marked_packs_read_it(deployed, tmp_path):
+    import sys
+
+    from atlas_mlir.image_graph import pack_dense_rows
+    from atlas_mlir.toolchain import bin_dir
+    from merlin.compiler.placement import outlined
+    from merlin.runtime.device_image import load_image
+    sys.path.insert(0, str(ROOT / "tools"))
+    import compile as image_compiler
+    from check_compiled_tile import validate_image
+
+    design, cases = deployed
+    rows = {row.mapping: row for row in outlined.dispatches(ir.parse(_chain(cases[0])))}
+    module = ir.parse(_grid(design, 1, 1, 1, pack=rows["pack_fp8"]))
+    assert pack_dense_rows(module)
+    # A ReLU on a tile of its own stands beside the pack.
+    entry, lane = ir.entry_function(module), rows["relu"]
+    block = entry.body.block
+    tile = block.insert_arg(lane.call.operands[0].type, len(block.args))
+    call = outlined.insert(module, [tile], lane.call.result_types, lane.function.body.clone(), lane.attributes)
+    block.insert_op_before(call, block.last_op)
+    block.last_op.operands = [*block.last_op.operands, *call.results]
+    entry.update_function_type()
+    (tmp_path / "slice.mlir").write_text(ir.print_generic(module))
+    context = cases[0]["source"].with_name("context.json")
+    image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "image", bin_dir())
+    image, signature = load_image(tmp_path / "image/compile.json", design), entry.function_type
+    validate_image(image, signature, design)
+    layouts = {port["index"]: port["layout"] for port in image.abi["inputs"] if port["dtype"] == "bf16"}
+    dense, = image.record["dense_inputs"]
+    assert layouts == {dense: "row_major", tile.index: "bf16_column_halves"}
+    for index, other in ((dense, "bf16_column_halves"), (tile.index, "row_major")):
+        image.abi["inputs"][index]["layout"] = other
+        with pytest.raises(ValueError, match="Atlas inputs tensor and image layout disagree"):
+            validate_image(image, signature, design)
+        image.abi["inputs"][index]["layout"] = layouts[index]
+
+
 def test_products_that_share_a_launch_as_loops_are_looped(deployed):
     """Each product alone needs one launch either way, and its loop holds more bytes. Two of them share a launch only as
     loops."""
@@ -1273,10 +1311,9 @@ def test_a_refused_image_is_halved_between_chains():
     assert pieces(_framed(capacity, 9)) == [4, 4, 4, 4]
 
 
-@pytest.mark.parametrize("reason", (
-    "spill rewrite work limit reached (limit=256, used=256)",
-    "'builtin.module' op program exceeds the 32768-word policy limit after branch relaxation"))
-def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_path, monkeypatch, reason):
+@pytest.fixture
+def refusing(deployed, tmp_path, monkeypatch):
+    """Link a chain of ten calls with a compiler that refuses each image of more than `most` calls for `reason`."""
     from atlas_mlir import image_graph
 
     design, cases = deployed
@@ -1286,17 +1323,28 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
     options = dict(design=design, design_path=SPEC, context=row["source"].with_name("context.json"))
     capacity, compile_oot = image_graph.image_capacity(design), image_graph.compile_oot
     monkeypatch.setattr(image_graph, "image_capacity", lambda *_: _framed(capacity, 4))
-    compiled, most = [], 4
 
     def compiler(root, path, *args, **kwargs):
         size = len(PlacedProgram(path.read_text(), design).dispatches)  # Images of one round compile at the same time.
-        compiled.append(size)
-        if size > most:
-            raise RuntimeError(reason)
+        state.compiled.append(size)
+        if size > state.most:
+            raise RuntimeError(state.reason)
         return compile_oot(root, path, *args, **kwargs)
 
     monkeypatch.setattr(image_graph, "compile_oot", compiler)
-    record = image_graph.link(chain, tmp_path / "linked", **options)
+    state = SimpleNamespace(compiled=[], most=4, reason=None, link=lambda name, selection=None: image_graph.link(
+        chain, tmp_path / name, selection=selection, **options))
+    return state
+
+
+@pytest.mark.parametrize("reason", (
+    "spill rewrite work limit reached (limit=256, used=256)",
+    "'builtin.module' op program exceeds the 32768-word policy limit after branch relaxation",
+    # The verifier of the timing visits each word, so its budget is a limit on the size of the image.
+    "Atlas work budget exhausted: stream-timing-verification (used=99999999, requested=2, limit=100000000)"))
+def test_a_refused_image_is_cut_and_only_its_halves_compile_again(refusing, tmp_path, reason):
+    refusing.reason, compiled = reason, refusing.compiled
+    record = refusing.link("linked")
     sizes = [len(group["indices"]) for group in record["groups"]]
     # The plan is an image of six and one of four. The one of four compiles once.
     assert sorted(compiled[:2]) == [4, 6] and sizes[-1] == 4 and sum(sizes) == 10
@@ -1304,28 +1352,24 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(deployed, tmp_
     assert sorted(path.name for path in (tmp_path / "linked").iterdir() if path.is_dir()) == [
         group["symbol"] for group in record["groups"]]
 
-    # A selection of the caller, one dispatch, and any other failure keep the reason of the compiler.
-    compiled.clear()
-    with pytest.raises(RuntimeError, match=re.escape(reason)):
-        image_graph.link(chain, tmp_path / "own", selection={tuple(range(6)): "first", tuple(range(6, 10)): "last"}, **options)
+
+def test_a_selection_one_dispatch_and_any_other_failure_keep_the_reason_of_the_compiler(refusing):
+    refusing.reason, compiled = "spill rewrite work limit reached (limit=256, used=256)", refusing.compiled
+    with pytest.raises(RuntimeError, match=re.escape(refusing.reason)):
+        refusing.link("own", {tuple(range(6)): "first", tuple(range(6, 10)): "last"})
     assert len(compiled) == 2
-    most = 0
-    with pytest.raises(RuntimeError, match=re.escape(reason)):
-        image_graph.link(chain, tmp_path / "single", **options)
+    refusing.most = 0
+    with pytest.raises(RuntimeError, match=re.escape(refusing.reason)):
+        refusing.link("single")
     assert min(compiled) == 1
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
                 "Atlas work budget exhausted: register-allocation", "step budget 100 exhausted at block 0")
     for n, reason in enumerate(failures):
         compiled.clear()
+        refusing.reason = reason
         with pytest.raises(RuntimeError, match=reason):
-            image_graph.link(chain, tmp_path / f"other-{n}", **options)
+            refusing.link(f"other-{n}")
         assert len(compiled) <= 2
-
-    # The verifier of the timing visits each word, so its budget is a limit on the size of the image.
-    most = 4
-    reason = "Atlas work budget exhausted: stream-timing-verification (used=99999999, requested=2, limit=100000000)"
-    record = image_graph.link(chain, tmp_path / "timing", **options)
-    assert [len(group["indices"]) for group in record["groups"]] == sizes
 
 
 @pytest.mark.parametrize("key", ["frame_bytes", "frame_guard_bytes"])

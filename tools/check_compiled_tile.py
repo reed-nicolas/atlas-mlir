@@ -296,19 +296,22 @@ def validate_image(image, signature, design, native_bin=None):
     for name in fields:
         if image.abi["geometry"][name] != getattr(geometry, name):
             raise ValueError(f"Atlas ABI geometry differs from the spec: {name}")
-    check_signature(image.abi, signature, geometry, mappings, design=design)
+    check_signature(image.abi, signature, geometry, mappings, design=design, dense=image.record.get("dense_inputs", ()))
     return mappings
 
 
-def check_signature(abi, signature, geometry, mappings, *, design=None):
-    """Compare the declared MLIR tensor boundaries with the physical Atlas ABI."""
+def check_signature(abi, signature, geometry, mappings, *, design=None, dense=()):
+    """Compare the declared MLIR tensor boundaries with the physical Atlas ABI.
+
+    DENSE names the inputs that only static packs of dense rows read, as the placed source has them.
+    """
     from xdsl.dialects.builtin import NoneAttr, TensorType
 
     # The design names the port types whose lanes run as generated programs over dense rows.
     separate = design.software["programming"]["separate_port_types"] if design else ()
     live = any(str(t.element_type) in separate for t in (*signature.inputs, *signature.outputs))
     for group, types in (("inputs", signature.inputs), ("outputs", signature.outputs)):
-        for slot, tensor in zip(abi[group], types, strict=True):
+        for index, (slot, tensor) in enumerate(zip(abi[group], types, strict=True)):
             if not isinstance(tensor, TensorType) or not isinstance(tensor.encoding, NoneAttr):
                 raise ValueError("Atlas device ABI expects ordinary ranked tensors")
             if slot["dtype"] == "fp8_e4m3fn":
@@ -316,8 +319,7 @@ def check_signature(abi, signature, geometry, mappings, *, design=None):
             elif live and slot["dtype"] == "i32":
                 expected = ("i32", (1, 1), 32, "row_major")
             elif (live and set(mappings) != {"peak_exponent"}  # a generated pack reads dense BF16 rows
-                  or group == "inputs" and "pack_fp8" in mappings and slot["dtype"] == "bf16"
-                  and slot["layout"] == "row_major"):  # as does a port that only static packs read
+                  or group == "inputs" and index in dense):
                 expected = ("bf16", (geometry.tile_m, geometry.tile_n), geometry.result_bytes, "row_major")
             elif slot["dtype"] == "bf16" and group == "inputs" and "bias" in mappings and slot["layout"] == "bf16_row":
                 expected = ("bf16", (geometry.tile_n,), 2 * geometry.tile_n, "bf16_row")

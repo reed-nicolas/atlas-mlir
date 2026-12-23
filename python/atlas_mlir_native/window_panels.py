@@ -18,10 +18,11 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
 _PEAK = torch.ops.atlas_contract.peak_exponent.default
 _LARGEST = torch.ops.atlas_contract.max_bf16.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
+# The calls that read more than one lane of a row at a time.
+_REDUCTIONS = tuple(f"atlas_contract.{name}.default" for name in ("row_span", "softmax", "rms_norm", "layer_norm"))
 # Beside the lanes, the calls that work on each row of a tile alone, and that Atlas defines for every word. A live
 # exponent reads the whole tile, and a transpose turns rows into columns, so neither is here.
-_ROWS = (*_PACKS, *(f"atlas_contract.{name}.default" for name in (
-    "unary", "row_span", "softmax", "rms_norm", "layer_norm")))
+_ROWS = (*_PACKS, "atlas_contract.unary.default", *_REDUCTIONS)
 _PRODUCT = "merlin_contract.tile.default"
 # A PACK gives code 0 for a zero of either sign and for a NaN, and an exponent ignores them.
 _MASKED = (torch.ops.atlas_contract.pack_fp8.default, torch.ops.atlas_contract.pack_scaled.default, _PEAK)
@@ -52,7 +53,7 @@ def _moves(node):
 
 def _reduces(node):
     """Whether a device call reads each row of one tile alone, and more than one lane of it at a time."""
-    return str(node.target) in _ROWS[3:] and (not isinstance(node.args[0], (list, tuple)) or node.args[2] <= 32)
+    return str(node.target) in _REDUCTIONS and (not isinstance(node.args[0], (list, tuple)) or node.args[2] <= 32)
 
 
 def _read(call, slot):

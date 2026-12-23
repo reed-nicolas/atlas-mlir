@@ -480,6 +480,14 @@ def check_loop(tile_ir, image, abi):
     return timing
 
 
+def dense_inputs(tile_ir):
+    """The inputs of placed tiles that only packs of dense rows read."""
+    from merlin.compiler.frontend.ir import entry_function
+
+    return [arg.index for arg in entry_function(parse(tile_ir)).body.block.args
+            if arg.uses and all("dense_rows" in use.operation.attributes for use in arg.uses)]
+
+
 def lower_live(text, base):
     """Generate the exponent image or the live pack image."""
     from merlin.compiler.frontend.ir import entry_function
@@ -601,6 +609,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         }
         if group is not None:
             record["connected_image"] = group
+        if placed and (dense := dense_inputs(tile_ir)):
+            record["dense_inputs"] = dense
         scales = {k: v for k, v in binary_words.items() if binary_sites[k][0] == "VMUL_BF16" and "load_word" in v}
         if scales:
             record["physical_scale_immediates"] = scales
