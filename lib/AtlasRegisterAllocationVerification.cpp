@@ -33,7 +33,7 @@ struct DMALaunch {
 DMALaunch dmaLaunch(Operation &op) {
   DMALaunch launch;
   llvm::TypeSwitch<Operation *>(&op)
-      .Case<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMAStoreFP8Op,
+      .Case<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp, VirtualDMAStoreFP8Op,
             VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>([&](auto x) {
         launch = {x.getNext(), x.getDramByte(), x.getSizeBytes()};
       });

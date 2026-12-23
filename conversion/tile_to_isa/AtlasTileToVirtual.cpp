@@ -21,6 +21,9 @@ namespace {
 // The linker moves a port by multiples of 4,096 bytes, which one LUI can state. A loop that keeps its results this far
 // apart leaves each one where any later image of the launch can read it.
 constexpr uint64_t kResultStep = 4096;
+// From this many steps on, a round loads its streamed tiles together into slots, where they can be loaded line by line.
+// The loop that does it takes about 45 words and then 2 for each tile, against 7 to 9 for a tile of its own.
+constexpr unsigned kSlotLoadSteps = 12;
 
 bool isTile(Type type, bool bf16) {
   auto t = dyn_cast<RankedTensorType>(type);
@@ -261,6 +264,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<std::string> abiReport{*this, "abi-report", llvm::cl::desc("Write the entry's DRAM ABI JSON")};
   Option<bool> shareInputs{*this, "share-inputs", llvm::cl::init(false),
                            llvm::cl::desc("Load each image input once, at its first use")};
+  Option<bool> slotLoads{*this, "slot-loads", llvm::cl::init(false),
+                         llvm::cl::desc("Let a round of a loop load its streamed tiles into slots first, for a caller "
+                                        "that joins these loads")};
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
@@ -496,6 +502,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   // Where a product rectangle lies in the frame, and what each round of its loop reads.
   struct LoopLayout {
     unsigned steps = 0, held = 0, streamed = 0;
+    bool slotLoads = false;  // a round loads its streamed tiles into slots first
     bool holdRows = false, fixed = true;  // the epilogue is fixed when the tails do not change along the stream
     SmallVector<Value> heldTiles, streamedTiles;
     SmallVector<const Chain *> grid;  // the chain of held line h and streamed line s, at h * streamed + s
@@ -555,6 +562,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     };
     if (!stride(at.heldTiles, at.heldBytes) || !stride(at.streamedTiles, at.streamedBytes))
       return false;
+    // They need a slot each, beside the held tiles and the room for spills that the planner leaves (_held in
+    // image_graph.py). A loop without that room keeps loading each tile where it uses it.
+    at.slotLoads = slotLoads && at.streamedBytes == kAtlasRegisterBytes && at.steps >= kSlotLoadSteps &&
+                   (at.held * (at.steps + 5) + at.steps) * uint64_t(kAtlasRegisterWords) <=
+                       atlasLoopSpillFrameWords(windowBase);
     // Every round runs the packs of the first one, so its packs take the same scales and layouts.
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
       if (Operation *pack = tile.getDefiningOp();
@@ -585,8 +597,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.heldBase + i * at.heldBytes;
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
       at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.streamedBase + i * at.streamedBytes;
-    VirtualAllocationPlan plan;
     bool packed = at.heldBytes != kAtlasRegisterBytes || at.streamedBytes != kAtlasRegisterBytes;
+    VirtualAllocationPlan plan;
     uint64_t rowWindow = (packed ? plan.fixed().packWord - plan.fixed().inputWord : plan.fixed().inputWindowWords) *
                          uint64_t(kAtlasRegisterBytes / kAtlasRegisterWords) / kAtlasBF16TileBytes;
     return !llvm::is_contained(at.address, 0) && at.rowSlot.size() <= rowWindow &&
@@ -595,16 +607,25 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   }
 
   // One round: each K step loads its streamed tile once and advances the partial of every held line.
-  SmallVector<Value> emitRound(LoopCode &c, const LoopLayout &at, ArrayRef<Value> slots, Value streamedAt) {
+  SmallVector<Value> emitRound(LoopCode &c, const LoopLayout &at, ArrayRef<Value> slots, ArrayRef<Value> streamedSlots,
+                               Value streamedAt) {
     auto wType = VirtualMXUWeightType::get(c.b.getContext(), 1);
     auto aType = VirtualMXUAccType::get(c.b.getContext(), 1);
     SmallVector<Value> partials(at.held);
+    auto restored = [&](Value slot) -> Value {
+      auto restore = VirtualRestoreOp::create(c.b, c.loc, c.token, c.fp8, c.state, slot);
+      c.state = restore.getNext();
+      return restore.getValue();
+    };
+    for (auto [k, slot] : llvm::enumerate(streamedSlots))
+      c.state = VirtualDMALoadSlotOp::create(c.b, c.loc, c.token, c.state, c.offset(streamedAt, k * at.streamedBytes),
+                                             c.constant(kAtlasRegisterBytes), slot).getNext();
     for (unsigned k = 0; k < at.steps; ++k) {
-      Value tile = c.loadTile(at.streamedTiles[k], c.offset(streamedAt, k * at.streamedBytes));
+      Value tile = at.slotLoads ? restored(streamedSlots[k])
+                                : c.loadTile(at.streamedTiles[k], c.offset(streamedAt, k * at.streamedBytes));
       for (unsigned h = 0; h < at.held; ++h) {
-        auto restore = VirtualRestoreOp::create(c.b, c.loc, c.token, c.fp8, c.state, slots[h * at.steps + k]);
-        c.state = restore.getNext();
-        Value activation = at.holdRows ? restore.getValue() : tile, weight = at.holdRows ? tile : restore.getValue();
+        Value held = restored(slots[h * at.steps + k]);
+        Value activation = at.holdRows ? held : tile, weight = at.holdRows ? tile : held;
         auto load = VirtualMXULoadWeightOp::create(c.b, c.loc, c.token, wType, c.state, weight, 1);
         c.state = load.getNext();
         Value acc;
@@ -708,10 +729,16 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // Entry: the held tiles go to their VMEM slots, and what every round reads is loaded once.
     b.setInsertionPointToStart(entry);
     c.state = VirtualStartOp::create(b, loc, token).getNext();
-    SmallVector<Value> slots;
-    for (unsigned i = 0; i < at.heldTiles.size(); ++i)
-      slots.push_back(VirtualSlotOp::create(b, loc, VirtualSpillType::get(b.getContext()), "fp8",
-                                            kAtlasRegisterWords, uint32_t(-1), "scratch").getSlot());
+    auto slotsFor = [&](size_t count) {
+      SmallVector<Value> slots;
+      for (size_t i = 0; i < count; ++i)
+        slots.push_back(VirtualSlotOp::create(b, loc, VirtualSpillType::get(b.getContext()), "fp8",
+                                              kAtlasRegisterWords, uint32_t(-1), "scratch").getSlot());
+      return slots;
+    };
+    // Allocation keeps the order of a round's slots, so they follow each other in VMEM as its tiles do in DRAM. If they
+    // did not, tools/line_loads.py would leave the loads as they are.
+    SmallVector<Value> streamedSlots = slotsFor(at.slotLoads ? at.steps : 0), slots = slotsFor(at.heldTiles.size());
     // Each held tile has its own constant, so it can move as a port of its own. The other ranges have one base each.
     c.biasAt = at.tileSlot.empty() ? Value() : c.constant(at.biasBase);
     for (auto [i, tile] : llvm::enumerate(at.heldTiles)) {
@@ -736,7 +763,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
 
     b.setInsertionPointToStart(body);
     c.state = body->getArgument(0);
-    SmallVector<Value> partials = emitRound(c, at, slots, streamedAt);
+    SmallVector<Value> partials = emitRound(c, at, slots, streamedSlots, streamedAt);
     // Finish and store every held line of one streamed line, then go on to the next round.
     auto store = [&](unsigned s) {
       llvm::DenseMap<Attribute, Value> factors;
