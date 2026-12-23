@@ -66,6 +66,15 @@ def Atlas_VirtualDMALoadBF16Op : Atlas_VirtualDMAOp<"virtual_dma_load_bf16"> {
   let results = (outs Atlas_VirtualStateType:$next, Atlas_VirtualBF16Type:$value);
 }
 
+// Loads one FP8 tile straight into its VMEM slot, for a later restore. Loads of this kind that follow each other stay
+// together, with no other transfer in flight, so that tools/line_loads.py can load them line by line.
+def Atlas_VirtualDMALoadSlotOp : Atlas_VirtualDMAOp<"virtual_dma_load_slot"> {
+  let summary = "Load an FP8 tile from DRAM into a VMEM slot";
+  let arguments = (ins Atlas_VirtualStateType:$state, I32:$dram_byte,
+                       I32:$size_bytes, Atlas_VirtualSpillType:$slot);
+  let results = (outs Atlas_VirtualStateType:$next);
+}
+
 def Atlas_VirtualDMAStoreFP8Op : Atlas_VirtualDMAOp<"virtual_dma_store_fp8"> {
   let summary = "Store an FP8 tile to DRAM, before staging and channel allocation";
   let arguments = (ins Atlas_VirtualStateType:$state, Atlas_VirtualFP8Type:$src,

@@ -473,6 +473,8 @@ Cost costOf(Operation *op, bool enhancedVirtualScheduling) {
     cost.queuedDMA = true;
     return cost;
   }
+  if (isa<VirtualDMALoadSlotOp>(op))
+    return blocking(Unit::Dma, registerLoad);
   if (isa<VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp, VirtualDMAStoreFP8Op>(op)) {
     // VSTOREs into the staging window, then the transfer once they land.
     int registers = registersOf(isa<VirtualDMAStoreFP8Op>(op));

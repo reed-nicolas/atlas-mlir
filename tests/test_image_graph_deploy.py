@@ -2118,6 +2118,55 @@ def test_the_planner_counts_the_tiles_that_the_ends_of_a_loop_load(tmp_path):
     assert "loop" in abi and words < _loop_words(rows, _looped(program, rows, capacity), capacity) < words * 1.4
 
 
+@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "native"])
+def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, monkeypatch, trouble):
+    """The word step and its record, and the loop without loads into slots where that step or the slots cannot serve."""
+    from hashlib import sha256
+    import subprocess
+    import sys
+    from atlas_mlir.toolchain import bin_dir
+    from merlin.runtime.device_image import load_image
+    sys.path.insert(0, str(ROOT / "tools"))
+    import compile as image_compiler
+
+    design, cases = deployed
+    # The program with the name of the load has too few steps for loads into slots.
+    program = PlacedProgram(_grid(design, *((3, 14, 11) if trouble == "name" else (2, 9, 24))), design)
+    _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
+    source = slices["atlas_image_0"]
+    split, run = image_compiler.split, subprocess.run
+    if trouble in ("form", "name"):
+        def no_run(design, image, tagged):
+            assert tagged, "a loop without loads into slots asks for the word step"
+            return image, []
+        monkeypatch.setattr(image_compiler, "split", no_run)
+        if trouble == "name":
+            source = source.replace('"forward"', '"atlas.virtual_dma_load_slot"')
+            assert source != slices["atlas_image_0"]
+    elif trouble == "room":
+        monkeypatch.setattr(image_compiler, "split", lambda *args: (split(*args)[0].ljust(1 << 17, b"\0") + bytes(4), [(0, 1, 1)]))
+    elif trouble == "native":
+        def refused(command, **options):
+            if command[-1] == "machine.mlir" and "load_slot" in Path(options["cwd"], "optimized.mlir").read_text():
+                raise subprocess.CalledProcessError(1, command)
+            return run(command, **options)
+        monkeypatch.setattr(subprocess, "run", refused)
+    (tmp_path / "slice.mlir").write_text(source)
+    image_compiler.compile_image(tmp_path / "slice.mlir", cases[0]["source"].with_name("context.json"),
+                                 tmp_path / "image", bin_dir())
+    image = load_image(tmp_path / "image/compile.json", design)
+    loop, rewrite = image.abi["loop"], image.record.get("word_rewrite")
+    why = {"form": "no run", "room": "instruction memory", "native": "native conversion"}
+    assert why[trouble] in image.record["loop_fallback"] if trouble in why else "loop_fallback" not in image.record
+    assert loop.get("streamed_transfer_bytes") == (None if trouble else 32) and bool(rewrite) == (not trouble)
+    if rewrite:
+        before = subprocess.check_output([bin_dir() / "atlas-emit", "--raw-le32", tmp_path / "image/machine.mlir"])
+        for code, side in ((before, "before"), (image.code, "after")):
+            assert rewrite[side] == {"sha256": sha256(code).hexdigest(), "word_count": len(code) // 4}
+        start, end = rewrite["words"]
+        assert len(before) - len(image.code) == 4 * (end - start - rewrite["new_words"]) > 0
+
+
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
     from atlas_mlir.image_graph import image_capacity, link, plan_images
     from merlin.compiler.placement import outlined
