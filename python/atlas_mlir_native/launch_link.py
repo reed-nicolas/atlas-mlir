@@ -123,17 +123,18 @@ class ConstantSlots:
         """Return (address in the image, bytes, port numbers) for each piece that holds only constants."""
         if self.moves[symbol(call)] is None:
             return []
+        values = call.arguments
         return [(start, size, members) for start, size, members in _pieces(image.abi)
-                if all(i < len(call.arguments) and call.arguments[i] in self.constants for i in members)]
+                if all(i < len(values) and values[i] in self.constants for i in members)]
 
     def _rows(self, calls, images):
         """Yield (image number, address in the image, bytes, key) for each of these pieces."""
         for number, call in enumerate(calls):
-            image = images[symbol(call)][0]
+            image, values = images[symbol(call)][0], call.arguments
             for start, size, members in self.pieces(call, image):
                 ports = [image.abi["inputs"][i] for i in members]
                 yield number, start, size, tuple(
-                    (call.arguments[i], port["address"] - start, port["dtype"], port["layout"], port["bytes"])
+                    (values[i], port["address"] - start, port["dtype"], port["layout"], port["bytes"])
                     for i, port in zip(members, ports, strict=True))
 
     def add(self, calls, images):
