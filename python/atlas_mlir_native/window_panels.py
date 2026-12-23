@@ -2,6 +2,7 @@
 
 import copy
 import math
+import operator
 import typing
 import warnings
 
@@ -20,6 +21,7 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
 _KEEPS = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default)
 _PEAK = torch.ops.atlas_contract.peak_exponent.default
 _LARGEST = torch.ops.atlas_contract.max_bf16.default
+_PACK = torch.ops.atlas_contract.pack_fp8.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
 # The calls that read more than one lane of a row at a time.
 _REDUCTIONS = tuple(f"atlas_contract.{name}.default" for name in ("row_span", "softmax", "rms_norm", "layer_norm"))
@@ -333,8 +335,11 @@ def _plan(owners, values, words, calls, returned):
     and once, the site can run on those panels, whatever layout lies between. The other operand is the panel
     that already holds the same lanes, or it is put together from its tiles. Return None when a tile would be a
     permutation, when an operand comes after the first call, when a value would lose its last reader, or when a call
-    reads what an old one made of padding, since the new one makes something else there.
+    reads what an old one made of padding, since the new one makes something else there. A ReLU of a whole value has
+    no tiles.
     """
+    if calls[0].meta["val"].shape != (32, 32):
+        return None
     own = owners[calls[0].name]
     panels, number = _numbers(values)
     reduces = _reduces(calls[0])
@@ -485,32 +490,40 @@ def _undo(steps, value):
 
 
 def _trade(graph, signature, owners, number, calls, late):
-    """Let the sum, product, or ReLU of one site trade places with the layout beside it, and say whether it did.
+    """Let the sum, product, ReLU, or PACK of one site trade places with the layout beside it, and say whether it did.
 
     For a layout L that keeps every word, L(f(x, y)) is f(L(x), L(y)). So a site on host values alone runs after the
     layout, on the tiles that a device call reads. Where L takes each element once, f(L(x), y) is L(f(x, M(y))), where
     M undoes L. So a site that reads a value of Atlas runs before the layout, on the tiles that Atlas made, unless each
     of its own tiles is put together from boxes of them, which _plan does. Neither takes more tiles than the site had.
-    The capture has checked that a site cuts whole operands and joins whole results.
+    A ReLU or a static PACK of a whole value has the tiles that other calls read of it. Zero stays zero in both.
+    The capture has checked that a site cuts whole operands and joins whole results. Only a PACK that is cut into tiles
+    joins none, since a product reads them, so it stays.
     """
     from .export_capture import _crop, _split
 
     aten, own, (target, args) = torch.ops.aten, owners[calls[0].name], (calls[0].target, calls[0].args)
     count = sum(isinstance(arg, torch.fx.Node) for arg in args)
-    if target not in _LANES or any((call.target, call.args[count:]) != (target, args[count:]) for call in calls):
+    single, most = getattr(calls[0].meta["val"], "shape", ()) != (32, 32), len(calls)  # A call may return a tuple.
+    if target not in ((*_LANES, _PACK) if single else _LANES) or any(
+            (call.target, call.args[count:]) != (target, args[count:]) for call in calls):
         return False
+    if single:
+        relu = torch.ops.atlas_contract.relu_bf16.default
+        made = _through(calls[0], lambda user: _moves(user) or user.target in (_PACK, relu))
+        most = sum(any(user not in made for user in value.users) for value in made)
     result, operands, traded = calls[0], [], None
-    while (user := next(iter(result.users), None)) and user.name in own and user.target in (
+    while not single and (user := next(iter(result.users), None)) and user.name in own and user.target in (
             aten.cat.default, aten.slice.Tensor):
         result = user
     for whole in args[:count]:
-        while whole.name in own and whole.target in (aten.slice.Tensor, aten.pad.default):
+        while not single and whole.name in own and whole.target in (aten.slice.Tensor, aten.pad.default):
             whole = whole.args[0]
         operands.append(whole)
 
     def fits(steps, node):
         shape = node.meta["val"].shape
-        return steps and len(shape) == 2 and math.prod(math.ceil(size / 32) for size in shape) <= len(calls)
+        return steps and len(shape) == 2 and math.prod(math.ceil(size / 32) for size in shape) <= most
 
     def run(*wholes):
         return _crop([target(*tiles, *args[count:]) for tiles in zip(*map(_split, wholes))], wholes[0].shape)
@@ -521,7 +534,7 @@ def _trade(graph, signature, owners, number, calls, late):
             while node.target in _KEEPS and node.meta["val"].numel() == node.args[0].meta["val"].numel():
                 steps.insert(0, node)
                 node = node.args[0]
-            if (fits(steps, node) and any(_blocks(number(call.args[slot])) is None for call in calls)
+            if (fits(steps, node) and (single or any(_blocks(number(call.args[slot])) is None for call in calls))
                     and all((blocks := _blocks(box)) and _whole(blocks)
                             for row in number(node).split(32) for box in row.split(32, 1))):
                 traded = [*operands[:slot], node, *operands[slot + 1:]], [result], lambda *wholes: [
@@ -557,20 +570,23 @@ def _trade(graph, signature, owners, number, calls, late):
 
 
 def _runs(node):
-    """Whether Atlas runs a call. All of aten runs on the host but the multiply that restores a product."""
+    """Whether Atlas runs a call. All of aten runs on the host but the multiply that restores a product. One tensor of
+    a call that returns several is where that call runs."""
+    while node.target is operator.getitem:
+        node = node.args[0]
     return node.op == "call_function" and (not str(node.target).startswith("aten.") or (
         node.target == torch.ops.aten.mul.Tensor and str(getattr(node.args[0], "target", "")) == _PRODUCT))
 
 
 def _cost(graph):
-    """Count the device steps that wait for each other, the tiles that cross to or from the host, and the host calls."""
-    steps, crossed = {}, set()
+    """Count the device steps that wait for each other, the bytes that cross to or from the host, and the host calls."""
+    steps, crossed = {}, {}
     for node in graph.nodes:
         waits = [steps[arg] + (_runs(node) and not _runs(arg)) for arg in node.all_input_nodes]
         steps[node] = max([int(_runs(node)), *waits])
-        crossed.update(arg for arg in node.all_input_nodes if _runs(arg) != _runs(node))
+        crossed.update((arg, arg.meta["val"].nbytes) for arg in node.all_input_nodes if _runs(arg) != _runs(node))
     hosts = sum(node.op == "call_function" and node.target not in _LANES for node in graph.nodes)
-    return max(steps.values()), len(crossed), hosts
+    return max(steps.values()), sum(crossed.values()), hosts
 
 
 def _sink_pooled(graph, owners):
@@ -614,11 +630,11 @@ def panelize(program, origins, shape=None):
                                                     f"them the host would make {more[-1]} calls for {less[-1]}")
 
     # All sites that can trade places do so, or none does. They do when fewer device steps wait for each other in the
-    # whole program and no more tiles cross. The host may get more layout calls.
+    # whole program or fewer bytes cross, and neither rises. The host may get more layout calls.
     cost, cut, trade, kept = choose(True)
     if trade:
         plain, *others = choose(False)
-        if cost[0] >= plain[0] or cost[1] > plain[1]:
+        if cost[:2] == plain[:2] or cost[0] > plain[0] or cost[1] > plain[1]:
             cut, trade, kept = others
     if not cut:
         warnings.warn(kept)
@@ -700,9 +716,11 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
     for node in graph.nodes if trade else ():
         if node.target == aten.view.default:  # A trade may leave its operand in another order in memory.
             node.target = aten.reshape.default
+        elif node.target == aten.flatten.using_ints:
+            node.target, node.args = aten.reshape.default, (node.args[0], [*node.meta["val"].shape])
         if _runs(node) or node.op == "call_function" and late & {*node.all_input_nodes}:
             late.add(node)
-        if node.op == "call_function" and not _moves(node):
+        if node.op == "call_function" and not _moves(node) and (node.all_input_nodes or node.users):
             sites.setdefault(id(owners[node.name]), []).append(node)
     for op in list(graph.nodes):
         # A site trades places before a ReLU or a PACK after it moves onto its tiles.

@@ -1806,7 +1806,7 @@ class _Steps(torch.nn.Module):
     """Run use(step, *inputs), where each step(run, *values) is a site of its own."""
     def __init__(self, use):
         super().__init__()
-        self.use, self.steps = use, torch.nn.ModuleList(_Step() for _ in range(14))
+        self.use, self.steps = use, torch.nn.ModuleList(_Step() for _ in range(16))
 
     def forward(self, *inputs):
         steps = iter(self.steps)
@@ -2006,6 +2006,111 @@ def test_a_lane_trades_places_with_a_layout_beside_it(use, shapes, slot, sites):
     """The lanes of these sites run on the tiles of a product, so no host step lies between them."""
     lanes = [c for c in _panelized(use, *shapes) if c]
     assert all(_on_panels(lanes[site], slot) and len(lanes[site]) == len(lanes[0]) for site in sites)
+
+
+def _windows(step, value, y, *sites, lanes=None):
+    """A product reads one row of codes as tiles of 32 lanes, as a linear layer does after a flatten."""
+    from atlas_mlir_native import mxu1_capture
+
+    identity = mxu1_capture.register_tile(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    for site in (*sites, lambda v: (_call.pack_fp8(v, 127), torch.full((), -8, dtype=torch.int32))[0]):
+        value = step(site, value)
+
+    def product(codes, y):
+        codes = codes[:, :lanes] if lanes else codes
+        row = torch.nn.functional.pad(codes, (0, -codes.shape[1] % 32, 0, 31))
+        tiles = [row] if row.shape[1] == 32 else [row[:, i:i + 32] for i in range(0, row.shape[1], 32)]
+        return [torch.ops.merlin_contract.tile(v, _call.pack_fp8(y, 127), *identity) * 1.0 for v in tiles]
+
+    return step(product, value, y)
+
+
+_flat = lambda v: v.permute(1, 0).reshape(1, 50, 40).flatten(1)  # noqa: E731
+
+
+def _flattened(step, x, y):
+    made = step(_double, x)
+    return made, _windows(step, step(_flat, made), y, _call.relu_bf16)
+
+
+def _flattened_codes(step, x, y):
+    made = step(_double, x)
+    return made, _windows(step, step(_flat, made), y)
+
+
+def _flattened_host(step, x, y):
+    """The host has every word, so Atlas would need a step of its own for the codes."""
+    return step(_double, x), _windows(step, step(_flat, x), y, _call.relu_bf16)
+
+
+def _flattened_few(step, x, y):
+    """The product reads one tile of codes, which lie on four panels."""
+    made = step(_double, x)
+    return made, _windows(step, step(_flat, made), y, _call.relu_bf16, lanes=32)
+
+
+def _flattened_part(step, x, y):
+    """A slice in the site of a whole ReLU is no cut into tiles."""
+    made = step(_double, x)
+    return made, _windows(step, step(_flat, made), y, lambda v: _call.relu_bf16(v[:, 5:1500]))
+
+
+def _flattened_then_part(step, x, y):
+    made = step(_double, x)
+    return made, _windows(step, step(_flat, made), y, lambda v: _call.relu_bf16(v)[:, 5:1500])
+
+
+def _flattened_whole(step, x, y):
+    """No layout that a trade follows lies before this ReLU, so it stays one call on the whole value."""
+    made = step(_double, x)
+    flat = step(lambda v: v.permute(1, 0)[None].flatten(1), made)
+    return made, _windows(step, flat, y, lambda v: _call.relu_bf16(v)[:, 5:1500])
+
+
+def _flattened_beside_few(step, x, y):
+    """The product of one tile keeps its codes there, and the other one still gets its codes from the panels."""
+    return _flattened(step, x, y), _flattened_few(step, step(torch.exp, x), y)
+
+
+def _flattened_beside_steps(step, x, y):
+    """On the panels of its other operand the sum would wait for the host, and the softmax after it for the sum."""
+    from atlas_mlir_native import row_capture
+
+    pin = row_capture.register_rows(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), rows)
+    first, second = step(_double, step(torch.exp, y)), step(_double, y)
+    total = step(export_capture._sum, step(_turned, first), second)
+    return _flattened(step, x, y), first, second, step(lambda v: _call.softmax(v, pin), total)
+
+
+def _cut_codes(step, x, y):
+    """The site of the PACK cuts its operand, and the product reads the tiles of codes themselves."""
+    from atlas_mlir_native import mxu1_capture
+
+    identity = mxu1_capture.register_tile(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    made = step(_double, x)
+    codes = step(lambda v: [_call.pack_fp8(tile, 127) for tile in export_capture._split(v)], step(_turned, made))
+    return made, step(lambda codes, y: [torch.ops.merlin_contract.tile(v, _call.pack_fp8(y, 127), *identity) * 1.0
+                                        for v in codes], codes, y)
+
+
+def _in_order(step, x, y):
+    """The tiles of codes are the panels already."""
+    made = step(_double, x)
+    return made, _windows(step, step(lambda v: v.reshape(1, 32), made), y, _call.relu_bf16)
+
+
+@pytest.mark.parametrize("use, shape, codes", [
+    (_flattened, (40, 50), 4), (_flattened_codes, (40, 50), 4), (_flattened_host, (40, 50), 63),
+    (_flattened_few, (40, 50), 1), (_flattened_part, (40, 50), 47), (_flattened_then_part, (40, 50), 47),
+    (_flattened_whole, (40, 50), 47), (_flattened_beside_few, (40, 50), 5), (_flattened_beside_steps, (40, 50), 63),
+    (_cut_codes, (40, 50), 4), (_in_order, (1, 32), 1)],
+    ids="relu alone host few part then whole beside steps cut order".split())
+def test_codes_are_made_on_the_panels_that_hold_their_words(use, shape, codes):
+    """The host lays out codes and no BF16 words when Atlas made the words on fewer panels than a product reads."""
+    lanes = _panelized(use, shape, (32, 32))
+    graph = next(calls[0].graph for calls in lanes if calls)
+    packs = [node for node in graph.nodes if node.target == _call.pack_fp8.default]
+    assert len({pack.args[0] for pack in packs}) == codes + 1  # and the weight
 
 
 @pytest.mark.parametrize("use, shapes, fault", [
