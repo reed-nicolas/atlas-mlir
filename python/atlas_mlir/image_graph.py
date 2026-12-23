@@ -269,6 +269,7 @@ def _loop_words(rows, chains, capacity):
 
     All rounds share one end where every held line keeps its scales and biases from round to round, as `layoutLoop`
     decides. Otherwise each round has its own. An image whose tiles fit the indexed window becomes straight code.
+    A loop that streams the packed rows has one pack for each K step, and one that holds them has one for each tile.
     """
     lines = {side: len({c[side] for c in chains}) for side in ("row", "column")}
     side, steps = min(lines, key=lines.get), len(chains[0]["row"])
@@ -276,7 +277,9 @@ def _loop_words(rows, chains, capacity):
     if (sum(lines.values()) * steps > capacity["row_input_slots"]
             and len({(c[side], c["finish"]) for c in chains}) == held):
         ends = 1
-    return 100 + 28 * held * steps + _pack_words(rows, 53) + ends * (30 + 16 * held)
+    line = {v.owner for v in chains[0]["row"]}
+    packs = rows if side == "row" else [row for row in rows if row.call in line]
+    return 100 + 28 * held * steps + _pack_words(packs, 53) + ends * (30 + 16 * held)
 
 
 def _looped(program, rows, capacity):

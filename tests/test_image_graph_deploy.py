@@ -1615,6 +1615,23 @@ def test_a_loop_that_the_compiler_refuses_is_cut_into_images_that_it_takes(deplo
         assert "loop" not in load_image(tmp_path / "mixed" / group["symbol"] / "compiled/compile.json", design).abi
 
 
+@pytest.mark.parametrize("rows, columns", [(27, 2), (3, 30)])
+def test_the_planner_counts_the_packs_that_the_compiler_makes(deployed, tmp_path, rows, columns):
+    """A loop streams 27 packed rows with one pack for each K step, and holds 3 with one for each tile."""
+    from atlas_mlir.image_graph import _looped, image_capacity
+    from test_loop_image import image, lower, native
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    program, capacity = PlacedProgram(_grid(design, rows, columns, 5, pack=pack), design), image_capacity(design)
+    _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    words = len(image(tmp_path, virtual)) // 4
+    room = [dict(capacity, imem_bytes=4 * (words * part // 10)) for part in (8, 16)]
+    assert "loop" in abi
+    assert [_looped(program, program.dispatches, size) is not None for size in room] == [False, True]
+
+
 def test_a_loop_whose_words_differ_from_its_tiles_ends_its_compile(deployed, tmp_path, monkeypatch):
     """The words of a loop have no static proof, so the image compiler runs them against a replay of the tiles."""
     import sys
