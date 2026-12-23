@@ -663,6 +663,26 @@ def _runs(rows, capacity):
             first = end
 
 
+def gather_kinds(program, capacity):
+    """The order of the calls in which those that share no image with other calls split the program least.
+
+    Between two host operations each call runs in the earliest round that its operands allow, and a round has calls of
+    one kind, the ordinary ones or one mapping with images of its own. So a power of two does not stand between the
+    product that it scales and the product's readers, and every call still comes after what it reads.
+    """
+    rows, place, stretch, last = program.dispatches, {}, 0, None
+    for row in rows:
+        stretch += row.call.prev_op is not last
+        kind = row.mapping if _separate(row, capacity) else ""
+        before = [place[v.owner] for v in row.call.operands if v.owner in place and place[v.owner][0] == stretch]
+        place[row.call] = stretch, max((level + (kind != other) for _, level, other in before), default=0), kind
+        if row.is_move:  # A gather takes its PACKs into one image, so those that only it reads wait for it.
+            place |= {v.owner: place[row.call] for v in row.call.operands
+                      if v.has_one_use() and v.owner in place and place[v.owner][0] == stretch}
+        last = row.call
+    return sorted(range(len(rows)), key=lambda i: place[rows[i].call])
+
+
 def gather_products(program, capacity):
     """The order of the calls in which the chains of each product stand side by side, so that a loop can take them.
 
@@ -966,7 +986,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
-        program, _ = _ordered(program, {tuple(gather_products(program, capacity)): "program"}, design)
+        for gather in gather_kinds, gather_products:
+            program, _ = _ordered(program, {tuple(gather(program, capacity)): "program"}, design)
         plan = plan_images(program, capacity)
         program, selection = _ordered(program, plan, design)
     if not selection:

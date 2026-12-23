@@ -2331,6 +2331,84 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     assert gather_products(alone, capacity) == list(range(len(alone.dispatches)))
 
 
+@pytest.mark.parametrize("host, separate, order", [
+    ("", ["i32"], [0, 4, 1, 5, 2, 6, 3, 7]), ("%c = arith.constant 0 : i32", ["i32"], list(range(8))),
+    ("", [], list(range(8)))], ids=["one run", "a host operation between", "no lane of its own"])
+def test_the_calls_of_a_lane_with_its_own_images_run_together(host, separate, order):
+    """Two products that each restore with a power of their own exponent. The powers stand between no other calls."""
+    from atlas_mlir.image_graph import gather_kinds
+
+    tile, cell = "tensor<32x32xbf16>", "tensor<1x1xi32>"
+    types = {"tile": f"({tile}, {tile}) -> {tile}", "peak": f"({tile}) -> {cell}", "power": f"({cell}, {cell}) -> {tile}"}
+    calls = [("tile", "%a, %b"), ("peak", "%0"), ("power", "%1, %1"), ("tile", "%0, %2"),
+             ("tile", "%b, %a"), ("peak", "%4"), ("power", "%5, %5"), ("tile", "%4, %6")]
+    lines = [f"%{n} = func.call @{name}({args}) : {types[name]}" for n, (name, args) in enumerate(calls)]
+    module = ir.parse("\n".join([*(f"func.func private @{name}{typ}" for name, typ in types.items()),
+                                 f"func.func @main(%a: {tile}, %b: {tile}) -> ({tile}, {tile}) {{", *lines[:4], host,
+                                 *lines[4:], f"func.return %3, %7 : {tile}, {tile}", "}"]))
+    functions = {op.sym_name.data: op for op in module.ops}
+    rows = [SimpleNamespace(call=op, is_move=False, mapping=op.callee.string_value(), function=functions[op.callee.string_value()])
+            for op in ir.entry_function(module).body.block.ops if op.name == "func.call"]
+    assert gather_kinds(SimpleNamespace(dispatches=rows), {"separate_port_types": separate}) == order
+
+
+def test_the_packs_of_a_gather_wait_for_it():
+    """One PACK could run before the power of two that the other needs, but the gather takes both into its image."""
+    from atlas_mlir.image_graph import _runs, gather_kinds
+
+    tile, code, cell = "tensor<32x32xbf16>", "tensor<32x32xi8>", "tensor<1x1xi32>"
+    types = {"peak": f"({tile}) -> {cell}", "power": f"({cell}) -> {tile}", "pack_fp8": f"({tile}) -> {code}",
+             "gather": f"({code}, {code}) -> {code}"}
+    calls = [("peak", "%a"), ("power", "%0"), ("pack_fp8", "%b"), ("pack_fp8", "%1"), ("gather", "%2, %3")]
+    module = ir.parse("\n".join([*(f"func.func private @{name}{typ}" for name, typ in types.items()),
+                                 f"func.func @main(%a: {tile}, %b: {tile}) -> {code} {{",
+                                 *(f"%{n} = func.call @{name}({args}) : {types[name]}" for n, (name, args) in enumerate(calls)),
+                                 f"func.return %4 : {code}", "}"]))
+    functions = {op.sym_name.data: op for op in module.ops}
+    rows = [SimpleNamespace(call=op, unit=0, is_move=name == "gather", mapping=name, function=functions[name])
+            for op in ir.entry_function(module).body.block.ops if op.name == "func.call"
+            for name in [op.callee.string_value()]]
+    capacity = {"separate_port_types": ["i32"]}
+    assert list(_runs(rows, capacity)) == [(0, 1), (1, 2), (2, 5)]
+    assert gather_kinds(SimpleNamespace(dispatches=rows), capacity) == list(range(5))
+
+
+def test_link_gathers_the_lanes_with_their_own_images(tmp_path, monkeypatch):
+    """Two exponents that each make a power of two take one image for the exponents and one for the powers."""
+    from atlas_mlir import image_graph
+    from merlin.compiler.frontend import FrontendProgram
+    from merlin.compiler.interface.functions import emit_function
+    from merlin.compiler.pipeline import lower_prepared
+    from merlin.oot.repository import forms
+    from xdsl.dialects import builtin, func
+
+    design = load_design(SPEC)
+    tile, cell = builtin.TensorType(builtin.bf16, (32, 32)), builtin.TensorType(builtin.i32, (1, 1))
+    body = func.FuncOp("forward", ([tile] * 2, [tile] * 2))
+    ops, results = [], []
+    for arg in body.args:
+        *start, peak = emit_function(design, "peak_exponent", arg)
+        *empty, power = emit_function(design, "power_of_two", *[peak.results[0]] * 2, shape=(32, 32))
+        ops += [*start, peak, *empty, power]
+        results.append(power.results[0])
+    body.body.block.add_ops([*ops, func.ReturnOp(*results)])
+    program = FrontendProgram.from_prepared_ir("powers", ir.print_generic(builtin.ModuleOp([body])))
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    lowered = lower_prepared(program, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    source, context = tmp_path / "interface.mlir", tmp_path / "context.json"
+    source.write_text(lowered.text)
+    context.write_text("{}")
+
+    def stop(_, slices):
+        raise LookupError([sliced.count('"func.call"') for sliced in slices])
+
+    monkeypatch.setattr(image_graph, "_parallel", stop)
+    with pytest.raises(LookupError) as found:
+        image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
+    assert found.value.args[0] == [2, 2]
+
+
 def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):
     """Two rows meet two columns, and a tile of the second row waits for the host. The first row could run a device
     step early, but then each step loads both columns, and no loop holds the product."""
