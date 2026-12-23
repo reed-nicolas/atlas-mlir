@@ -424,6 +424,52 @@ def test_the_host_reads_the_rows_of_a_result_that_a_later_step_needs(tmp_path, m
     assert left == [[27 * 64] * 2] * 2
 
 
+@pytest.mark.parametrize("fault", (None, "swapped", "stale"))
+def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypatch, fault):
+    from atlas_mlir.deploy import Refusal, deploy, verify_placed_kit
+    from atlas_mlir_native import authored_application
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    publish, check = authored_application._publish, PlacedStages._check_placed
+
+    def swapped(*args, arena, **kwargs):
+        return publish(*args, arena=arena[4096:8192] + arena[:4096] + arena[8192:], **kwargs)
+
+    def stale(self, context, gate):
+        base, arena = self.constants
+        self.constants = base, bytes([arena[0] ^ 1]) + arena[1:]
+        return check(self, context, gate)
+
+    if fault == "swapped":
+        monkeypatch.setattr(authored_application, "_publish", swapped)
+    if fault == "stale":
+        monkeypatch.setattr(PlacedStages, "_check_placed", stale)
+    source = _export(tmp_path / "source", module=_Turned, shapes=[(1, 5, 40)])
+    make_bundle_manifest(source.root)
+    if fault:
+        with pytest.raises(Refusal, match="bound model execution refused" if fault == "swapped" else
+                           "reads another constant than the loader writes"):
+            deploy(source.root, out=tmp_path / "deployment")
+        return
+    out = deploy(source.root, out=tmp_path / "deployment")
+    for root in (out, out / "fixtures/1"):
+        kit = root / "kit"
+        deployment = json.loads((kit / "application/deployment.json").read_text())
+        arena, window = deployment["resident"], deployment["window"]
+        assert arena["address"] == window["address"] + window["bytes"] and arena["bytes"] >= 8 * 4096
+        # The host has no constant of its own here, so the parameters are one empty line.
+        assert deployment["parameters"]["bytes"] == 64
+        assert (kit / "application/handoff/resident.bin").stat().st_size == arena["bytes"]
+        record = json.loads((kit / "qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        assert record["resident"] == {key: arena[key] for key in ("address", "bytes", "sha256")}
+        assert record["positive"]["dma"]["window"]["store"] == window["bytes"]
+        # Each launch ran with the memory up to its live ports, and with its constants apart from it.
+        assert record["positive"]["dma"]["transfers_beyond_active_prefix"] > 0
+        verify_placed_kit(kit, json.loads((root / "deploy-status.json").read_text()))
+
+
 def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
     """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale.
 

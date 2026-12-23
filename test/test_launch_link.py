@@ -585,8 +585,8 @@ def test_places_that_overlap_are_refused(design, monkeypatch):
     calls, images = loops(design, then("%x, %y"))
     add = launch_link._Places.add
 
-    def close(places, call, image):
-        addresses = add(places, call, image)
+    def close(places, call, image, fixed):
+        addresses = add(places, call, image, fixed=fixed)
         places.end -= SLOT_BYTES
         return addresses
 

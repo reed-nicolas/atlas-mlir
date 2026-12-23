@@ -294,7 +294,7 @@ def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path, unread
 
     import numpy as np
 
-    from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
+    from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _device_bytes, _placed_source
 
     launch = _launch(_PORTS * 3)
     run = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * fill + """#include "atlas_host.h"
@@ -364,6 +364,8 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
     for (_, port), tile, sent in zip(launch.inputs, given, data):
         n = size(port)
         assert np.array_equal(sent[:n], halves(tile, n) if port["layout"] == "bf16_column_halves" else tile[:n])
+        # A constant in the arena has the bytes that this copy would have put into its port.
+        assert _device_bytes(tile[:n], port, 32) == sent[:n].tobytes().ljust(port["bytes"], b"\0")
     left, table = 255 if fill else 0, made[1].reshape(32, 2, 32)
     results = data[len(given) + 1:]
     assert np.array_equal(made[0][:first], results[0][:first]) and not made[0][1024:].any()
@@ -450,3 +452,126 @@ func.func @forward() -> ({tile}, {tile}, {tile}) {{
     assert count([12, 5, 7]) == [12, 20, 7, 0, 32, 20, 1]
     assert count([]) == [32, 32, 32, 0, 32, 20, 1]
     assert _used_rows(head.args[2], {}) == 1
+
+
+def test_the_window_ends_where_the_constants_of_the_images_start(tmp_path):
+    from hashlib import sha256
+
+    from atlas_mlir.exactness.check_model import memory_windows, resident_arena
+    from atlas_mlir.exactness.model_runtime import active_dram_prefix, constant_spans
+    from atlas_mlir_native.authored_application import _layout
+
+    base, end, arena = 0x90000000, 0xC0000000, bytes(range(256)) * 32
+    first = end - len(arena)
+
+    def layout(*inputs):
+        ports = [dict(address=a, bytes=n) for a, n in inputs], [dict(address=base + 4096, bytes=2048)]
+        return _layout([], [], {}, {}, [bytes(4)], [ports], clock=1, workspace_bytes=64, calls=[], onchip=False, arena=arena)
+
+    deployment, (plan,), *_ = layout((base, 1024), (first, 1024), (first + 1024, 1024), (first + 4096, 2048))
+    assert deployment["window"] == deployment["provider"]["window"] == dict(address=base, bytes=first - base)
+    row = dict(address=first, bytes=8192, sha256=sha256(arena).hexdigest())
+    assert deployment["resident"] == dict(row, path="handoff/resident.bin", loads=[dict(row, name="constants")])
+    assert [r["address"] for r in deployment["provider"]["reservations"]] == [base, base + 4096]
+    memory_windows(deployment)
+    (tmp_path / "handoff").mkdir()
+    (tmp_path / "handoff/resident.bin").write_bytes(arena)
+    assert resident_arena(deployment, tmp_path) == arena
+    # The simulated launch sees its live ports, and each run of its constants, but nothing between them.
+    assert active_dram_prefix(plan, base, end - base, first - base) == 6144
+    assert constant_spans(plan, first, end) == [(first, first + 2048), (first + 4096, first + 6144)]
+    # A live port that the workspace overlaps would still pass the check of the kit, which keeps the two memories apart.
+    deployment["provider"]["reservations"][1]["bytes"] = 2049
+    with pytest.raises(AssertionError, match="reservation overlaps a published buffer"):
+        memory_windows(deployment)
+    for port in ((first - 32, 1024), (end - 32, 1024)):
+        with pytest.raises(ValueError, match="leaves the device window"):
+            layout((base, 1024), port)
+
+
+@pytest.mark.parametrize("address, length, refused", [
+    (0, 2048, False), (6144, 32, True), (1 << 20, 1024, False), ((1 << 20) + 1024, 32, True), ((1 << 20) - 32, 64, True)])
+def test_a_launch_with_constants_reads_nothing_between_its_live_ports_and_them(monkeypatch, address, length, refused):
+    from collections import Counter
+    from hashlib import sha256
+
+    from atlas_mlir.exactness import check_model
+    monkeypatch.syspath_prepend(str(Path(check_model.__file__).parent))
+    from penguin_runtime import PenguinFunctionalRuntime, dma_window
+
+    base, start = 0x90000000, 0x90000000 + (1 << 20)
+    runtime = object.__new__(PenguinFunctionalRuntime)
+    runtime.dma_window, runtime.starts = dma_window(base, (1 << 20) + 4096, 1 << 20, memory="dram"), 1
+    runtime.dma_beyond_active = runtime.dma_transfers = 0
+    runtime.dma_bytes, runtime.dma_spans, runtime.dma_sequence = Counter(), {}, sha256()
+    row = dict(op="load", mem="dram", addr=base + address, vmem=0, bytes=length, cycle=0)
+    if refused:
+        with pytest.raises(AssertionError, match="neither a live port nor a constant"):
+            runtime.check_dma([row], 6144, [(start, start + 1024)])
+    else:
+        runtime.check_dma([row], 6144, [(start, start + 1024)])
+        assert runtime.dma_bytes == {"load": length}
+    # Neither a launch nor the host writes a constant.
+    with pytest.raises(AssertionError, match="DMA store leaves published window"):
+        runtime.check_dma([dict(row, op="store", addr=start, bytes=32)], 6144, [(start, start + 1024)])
+    # Nor does a launch without constants store past its live ports, where the simulated memory would drop the bytes.
+    runtime.check_dma([dict(row, op="store", addr=base + 6112, bytes=32)], 6144)
+    with pytest.raises(AssertionError, match="neither a live port nor a constant"):
+        runtime.check_dma([dict(row, op="store", addr=base + 6144, bytes=32)], 6144)
+    runtime.base, runtime.staging_bytes, runtime.memory = base, 1 << 20, bytearray((1 << 20) + 4096)
+    runtime.running, runtime.immutable_loads = False, [dict(address=start, bytes=1024)]
+    with pytest.raises(AssertionError, match="host write leaves regional staging"):
+        runtime._transfer("write", start, None, 32)
+
+
+def test_each_constant_piece_of_the_images_has_one_place(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import launch_link
+    from merlin.compiler.frontend import ir
+
+    tile = "tensor<32x32xf8E4M3FN>"
+    port = lambda address, **row: dict(dict(address=address, bytes=1024, dtype="fp8_e4m3fn", layout="row_major"), **row)
+    base = 0x90000000
+    single = dict(inputs=[port(base), port(base + 4096)], outputs=[port(base + 8192)])
+    ranged = dict(inputs=[port(base), port(base + 4096), port(base + 5120)], outputs=[port(base + 8192)],
+                  loop=dict(rhs_base=base + 4096, rhs_bytes=2048))
+    other = dict(inputs=[port(base), port(base + 4096, layout="other")], outputs=[port(base + 8192)])
+    images = {name: (SimpleNamespace(code=b"", abi=dict(abi, geometry=dict(input_base=base))), None)
+              for name, abi in dict(one=single, two=ranged, three=other, four=single, stuck=single).items()}
+    entry = ir.entry_function(ir.parse(f"""
+func.func private @one({tile}, {tile}) -> {tile}
+func.func private @two({tile}, {tile}, {tile}) -> {tile}
+func.func private @three({tile}, {tile}) -> {tile}
+func.func private @four({tile}, {tile}) -> {tile}
+func.func private @stuck({tile}, {tile}) -> {tile}
+func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
+  %0 = func.call @one(%x, %a) : ({tile}, {tile}) -> {tile}
+  %1 = func.call @two(%0, %a, %b) : ({tile}, {tile}, {tile}) -> {tile}
+  %2 = func.call @three(%1, %a) : ({tile}, {tile}) -> {tile}
+  %3 = func.call @four(%2, %a) : ({tile}, {tile}) -> {tile}
+  %4 = func.call @stuck(%3, %c) : ({tile}, {tile}) -> {tile}
+  func.return %4 : {tile}
+}}""")).body.block
+    monkeypatch.setattr(launch_link, "_can_move", lambda name, image, design: None if name == "stuck" else set())
+    calls = list(entry.ops)[:-1]
+    slots, groups = launch_link.ConstantSlots(entry.args[1:], 0xC0000000), [calls[:2], *([call] for call in calls[2:])]
+    for group in groups:
+        slots.add(group, images, None)
+    # A tile, the range of a loop with this tile, and the tile in another layout. The fourth image reads the first place.
+    assert slots.bytes == 3 * 4096 and slots.base == 0xC0000000 - 3 * 4096
+    places = [slots.places(group, images, None) for group in groups]
+    at = base + 4096
+    assert places == [[{at: slots.base}, {at: slots.base + 4096}], [{at: slots.base + 8192}], [{at: slots.base}], [{}]]
+    # An image alone leaves no hole where its constants stood, and one that cannot move keeps its addresses.
+    monkeypatch.setattr(launch_link, "join_images", lambda *_: b"")
+    alone = launch_link.link_launch(groups[2], images, None, slots)
+    assert launch_link.port_addresses(alone.ports[0]) == [base, slots.base, base + 4096]
+    assert [v for v, _ in alone.inputs] == [calls[3].arguments[0]] and [v for v, _ in alone.constants] == [entry.args[1]]
+    # Two tensors at one place stay two, also when they have the same bytes.
+    clash = dict(images, four=(SimpleNamespace(code=b"", abi=dict(images["four"][0].abi, outputs=[port(base)])), None))
+    with pytest.raises(ValueError, match="two tensors of a launch overlap"):
+        launch_link.link_launch(groups[2], clash, None, slots)
+    stuck = launch_link.link_launch(groups[3], images, None, slots)
+    assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
+    assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants

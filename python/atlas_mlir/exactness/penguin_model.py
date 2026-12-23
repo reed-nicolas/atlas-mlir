@@ -236,11 +236,13 @@ def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(),
     return run
 
 
-def run_at(program: bytes, address: int, memory: bytes, **options) -> tuple[PenguinRun, bytes]:
+def run_at(program: bytes, address: int, memory: bytes, *, constants=(), **options) -> tuple[PenguinRun, bytes]:
     """One launch with memory preloaded at a bus address (DRAM, or VMEM through its bus window); returns the run and
-    that range read back after it. options go to run_program."""
+    that range read back after it. CONSTANTS are further (DRAM address, bytes). options go to run_program."""
     kind, at = bus_target(address, len(memory))
-    run = run_program(program, **{kind: [(at, bytes(memory))], f"dump_{kind}": [(at, len(memory))]}, **options)
+    if constants and kind != "dram":
+        raise ValueError("constants of their own need DRAM")
+    run = run_program(program, **{kind: [(at, bytes(memory)), *constants], f"dump_{kind}": [(at, len(memory))]}, **options)
     return run, getattr(run, kind)[0]
 
 

@@ -154,7 +154,7 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     trace = "Kanata\t0004\nL\t0\t0\t0: dma.load\nL\t1\t0\t1: dma.store\n"
     rt = runtime()
     rt.base = BASE
-    rt.active_bytes = {"image": WINDOW}
+    rt.active_bytes, rt.constants = {"image": WINDOW}, {"image": []}
     rt.ranges = {"image": []}
     rt.memory = bytearray(WINDOW)
     rt.max_cycles = rt.max_instructions = 100

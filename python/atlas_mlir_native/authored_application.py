@@ -22,8 +22,8 @@ from atlas_mlir.toolchain import data_root
 
 from .authored_host import compile_region
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
-from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, WINDOW_SECTION
-from .launch_link import launch_groups, link_launch, symbol
+from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
+from .launch_link import ConstantSlots, launch_groups, link_launch, symbol
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -165,7 +165,8 @@ def _align(size, alignment=64):
     return -(-size // alignment) * alignment
 
 
-def _layout(public_inputs, returns, constants, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None):
+def _layout(public_inputs, returns, constants, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None,
+            arena=b""):
     # Every image has its frame at one base, which is its lowest port. A looped image keeps its bias rows there, and
     # in a joined launch any port can come first.
     base = min(port["address"] for image in ports for side in image for port in side)
@@ -183,14 +184,18 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
                     dict(name="stack", bytes=HOST_STACK_BYTES), dict(name="heap", bytes=0)])
     host_map = dict(imem_address=imem.base, imem_bytes=imem.capacity_bytes,
                     csr_address=SOC.resource("atlas.csr").address)
-    window = dict(address=base, bytes=memory.end - base)
+    # The read-only constants of the images end the DDR, and the window ends where they start.
+    end = memory.end - len(arena)
+    window = dict(address=base, bytes=end - base)
     extent, reservations, image_rows, plans = 0, [], [], []
 
     for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
         folder = f"tiles/{index}"
-        extent = max(extent, *(p["address"] + p["bytes"] - base for p in [*inputs, *outputs]))
-        reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"])
-                            for i, p in enumerate([*inputs, *outputs]))
+        held = {i: p for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end}
+        if any(p["address"] + p["bytes"] > (end if i in held else memory.end) for i, p in enumerate([*inputs, *outputs])):
+            raise ValueError(f"a port of {folder} leaves the device window")
+        extent = max(extent, *(p["address"] + p["bytes"] - base for p in held.values()))
+        reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"]) for i, p in held.items())
         image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
                                capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
                                upload_convention="counted_ensure_loaded"))
@@ -224,6 +229,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         offsets[slot] = len(params)
         params.extend(value.tobytes(order="C"))
         params.extend(bytes(_align(len(params)) - len(params)))
+    params = params or bytes(64)  # The loader expects one read-only parameter load.
     parameters = dict(**allocate("parameters", len(params), "immutable_parameters"), path="handoff/parameters.bin",
                       sha256=sha256(params).hexdigest())
     image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
@@ -241,6 +247,10 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
                       window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
     if target_memory is not None:
         deployment["target_memory"] = target_memory
+    if arena:
+        provider["resident_section"] = RESIDENT_SECTION
+        row = dict(address=end, bytes=len(arena), sha256=sha256(arena).hexdigest())
+        deployment["resident"] = dict(row, path="handoff/resident.bin", loads=[dict(row, name="constants")])
     return deployment, plans, workspace, bytes(params), offsets
 
 
@@ -548,10 +558,10 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 
 
 def _publish(out, runtime, public, returns, constants, types, inputs, driver, images, ports, *,
-             clock, onchip, target_memory, calls, phases, members, implementation, identity):
+             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b""):
     placement, plans, workspace, params, offsets = _layout(public, returns, constants, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
-                                                         target_memory=target_memory)
+                                                         target_memory=target_memory, arena=arena)
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])
@@ -564,6 +574,7 @@ def _publish(out, runtime, public, returns, constants, types, inputs, driver, im
         "handoff/abi.json": {"source": "capsule_combined.c", "header": "capsule_combined.h", "host_phases": phases},
         "handoff/capsule_combined.c": source.encode(), "handoff/capsule_combined.h": combined_h.encode(),
         "handoff/deployment_adapter.h": header.encode(), "handoff/parameters.bin": params,
+        **({"handoff/resident.bin": arena} if arena else {}),
     })
     for index, (image, plan) in enumerate(zip(images, plans, strict=True)):
         members[f"tiles/{index}/program.bin"] = image
@@ -729,6 +740,16 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 """
 
 
+def _device_bytes(value, port, rows):
+    """Return the bytes of a constant VALUE as the port holds them. `transfer` gives a live tile the same form."""
+    data = value.tobytes(order="C")
+    if len(data) != port.get("logical_bytes", port["bytes"]):
+        raise ValueError(f"a constant of {len(data)} bytes does not fill its port")
+    if port["layout"] == "bf16_column_halves":
+        data = np.frombuffer(data, np.uint8).reshape(rows, 2, -1).transpose(1, 0, 2).tobytes()
+    return data.ljust(port["bytes"], b"\0")
+
+
 def _panel_places(record, panels):
     """Return the bytes of a logical row, those of a panel's row, and (top, left, rows, columns) of each panel.
 
@@ -762,7 +783,9 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
 
 
 def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip):
-    """Use the checked linked entry's SSA edges for Merlin's static board driver, and return its launches.
+    """Use the checked linked entry's SSA edges for Merlin's static board driver.
+
+    Return its launches, and the address and bytes of the constants that the loader puts in place.
 
     The scratchpad window holds the ports of one image at a time, so a launch there keeps one image.
     """
@@ -817,11 +840,19 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         return port.get("logical_bytes", port["bytes"]) * (rows - used) // rows
 
     capacity = 0 if onchip else SOC.memory_region("atlas_imem").capacity_bytes
-    for index, group in enumerate(launch_groups(list(block.ops)[:-1], images, capacity, design)):
+    groups = launch_groups(list(block.ops)[:-1], images, capacity, design)
+    # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
+    fixed = None if onchip else ConstantSlots(
+        [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"], deployment_ddr({})[0].end)
+    for group in groups if fixed else ():
+        if symbol(group[0]) in images:
+            fixed.add(group, images, design)
+    arena = bytearray(fixed.bytes if fixed else 0)
+    for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
-        launch = None if name in regions else link_launch(group, images, design)
+        launch = None if name in regions else link_launch(group, images, design, fixed)
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         reads = [slots[v] for v in used]
@@ -845,9 +876,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 receipt = images[member][1]
                 for path in (receipt, *(receipt.with_name(f) for f in ("input.mlir", "abi.json", "program.bin"))):
                     members[f"tiles/{len(launches)}/{i}/{path.name}"] = path.read_bytes()
+            for v, port in launch.constants:
+                at = port["address"] - fixed.base
+                arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
-            ports.append(([port for _, port in launch.inputs], launch.stored))
+            ports.append(([port for _, port in (*launch.inputs, *launch.constants)], launch.stored))
     returns = boundary([slots[v] for v in block.last_op.arguments], case.outputs, join=True)
+    copied = {name for _, reads, *_ in steps for name in reads} | set(returns)
+    constants = {name: value for name, value in constants.items() if name in copied}
     inputs = [*constants, *public]
     graph = link_calls(steps, inputs=inputs, returns=returns)
     driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
@@ -855,5 +891,5 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
              [launch.code for launch in launches], ports, clock=clock, onchip=onchip, target_memory=None,
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
-             identity={"placed_compile_sha256": identity})
-    return launches
+             identity={"placed_compile_sha256": identity}, arena=bytes(arena))
+    return launches, (fixed.base if fixed else 0, bytes(arena))

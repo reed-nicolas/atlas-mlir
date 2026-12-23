@@ -2,6 +2,7 @@
 
 import json
 import os
+import struct
 import subprocess
 
 import pytest
@@ -252,6 +253,14 @@ def test_the_linker_can_walk_an_instruction_memory_of_exponents(tmp_path, monkey
     share = len(code) / image_capacity(design)["imem_bytes"]
     monkeypatch.setattr(launch_link, "WALK_WORDS", int(launch_link.WALK_WORDS * share))
     assert launch_link._walk(code, abi, design)
+    # An image that moves alone is walked again, so words that kept an old address do not pass.
+    move = launch_link.move_ports
+    moved = [[address + (1 << 20) for address in launch_link.port_addresses(abi)]]
+    assert launch_link.join_images([("alone", code, abi)], moved, design) != code
+    monkeypatch.setattr(launch_link, "move_ports", lambda code, *rest: (
+        [word for word, in struct.iter_unpack("<I", code)], move(code, *rest)[1]))
+    with pytest.raises(ValueError, match="does not use its slot"):
+        launch_link.join_images([("alone", code, abi)], moved, design)
 
 
 def test_an_exponent_image_reads_a_tile_as_its_producer_stored_it_and_a_pack_reads_dense_rows(tmp_path):
