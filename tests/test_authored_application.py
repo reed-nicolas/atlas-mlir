@@ -532,6 +532,63 @@ def test_the_panels_that_stand_in_a_tensor_and_the_copies_of_the_others_give_eve
         assert np.array_equal(tile, whole[i // 3 * 32:][:32, i % 3 * 64:][:, :64])
 
 
+def test_a_launch_reads_only_whole_rows_of_an_argument_with_zeros_after_them():
+    from atlas_mlir_native.authored_host import source_rows
+
+    tile, names = "tensor<32x32xbf16>", ["cut", "padded", "last", "single", "joined", "mixed", "strided", "narrow", "minus", "turned",
+                                         "bytes", "exponent", "line", "read"]
+    types = [dict(bytes="tensor<32x32xf8E4M3FN>", exponent="tensor<1x1xi32>", line="tensor<32xbf16>").get(name, tile) for name in names]
+    text = f"""
+func.func @forward(%unused: {tile}, %x: tensor<1x50x96xbf16>, %y: tensor<50x96xbf16>, %z: tensor<40x33xf8E4M3FN>, %e: tensor<1x4xi32>) -> ({", ".join(types)}) {{
+  %zero = arith.constant 0.0 : bf16
+  %negative = arith.constant -0.0 : bf16
+  %flat = tensor.collapse_shape %x [[0, 1, 2]] : tensor<1x50x96xbf16> into tensor<4800xbf16>
+  %rows = tensor.expand_shape %flat [[0, 1]] output_shape [50, 96] : tensor<4800xbf16> into tensor<50x96xbf16>
+  %zeros = tensor.splat %zero : tensor<64x96xbf16>
+  %signed = tensor.splat %negative : tensor<64x96xbf16>
+  %all = tensor.insert_slice %rows into %zeros[0, 0] [50, 96] [1, 1] : tensor<50x96xbf16> into tensor<64x96xbf16>
+  %odd = tensor.insert_slice %rows into %signed[0, 0] [50, 96] [1, 1] : tensor<50x96xbf16> into tensor<64x96xbf16>
+  %cut = tensor.extract_slice %rows[0, 32] [32, 32] [1, 1] : tensor<50x96xbf16> to {tile}
+  %padded = tensor.extract_slice %all[32, 64] [32, 32] [1, 1] : tensor<64x96xbf16> to {tile}
+  %blank = tensor.splat %zero : {tile}
+  %end = tensor.extract_slice %y[49, 64] [1, 32] [1, 1] : tensor<50x96xbf16> to tensor<1x32xbf16>
+  %last = tensor.insert_slice %end into %blank[0, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %single = tensor.insert_slice %end into %blank[3, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %other = tensor.extract_slice %y[0, 0] [1, 32] [1, 1] : tensor<50x96xbf16> to tensor<1x32xbf16>
+  %joined = tensor.insert_slice %other into %cut[1, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %start = tensor.extract_slice %rows[0, 0] [32, 32] [1, 1] : tensor<50x96xbf16> to {tile}
+  %mixed = tensor.insert_slice %other into %start[0, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %strided = tensor.extract_slice %rows[0, 0] [32, 32] [1, 2] : tensor<50x96xbf16> to {tile}
+  %few = tensor.extract_slice %y[0, 0] [32, 9] [1, 1] : tensor<50x96xbf16> to tensor<32x9xbf16>
+  %narrow = tensor.insert_slice %few into %blank[0, 0] [32, 9] [1, 1] : tensor<32x9xbf16> into {tile}
+  %minus = tensor.extract_slice %odd[32, 64] [32, 32] [1, 1] : tensor<64x96xbf16> to {tile}
+  %empty = tensor.empty() : {tile}
+  %turned = linalg.transpose ins(%cut : {tile}) outs(%empty : {tile}) permutation = [1, 0]
+  %bytes = tensor.extract_slice %z[1, 1] [32, 32] [1, 1] : tensor<40x33xf8E4M3FN> to tensor<32x32xf8E4M3FN>
+  %exponent = tensor.extract_slice %e[0, 1] [1, 1] [1, 1] : tensor<1x4xi32> to tensor<1x1xi32>
+  %line = tensor.extract_slice %flat[96] [32] [1] : tensor<4800xbf16> to tensor<32xbf16>
+  func.return {", ".join("%" + ("cut" if name == "read" else name) for name in names)} : {", ".join(types)}
+}}"""
+    # The row of %y in the mixed tile has the same place in its tensor as the row of %x that it covers.
+    found = dict(zip(names, source_rows(text, set(range(len(names) - 1)), 32), strict=True))
+    assert {name: source for name, source in found.items() if source} == dict(
+        cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
+
+
+def test_the_rows_of_a_tile_are_steps_only_if_every_word_after_them_is_zero():
+    import numpy as np
+
+    from atlas_mlir_native.authored_host import _row_steps
+
+    places = np.full((4, 8), -1)
+    places[:2] = 5 + 20 * np.arange(2)[:, None] + np.arange(8)
+    assert _row_steps(1, places, 2) == (1, 10, 40, 2)
+    late, gap, back = places.copy(), places.copy(), places[[1, 0, 2, 3]]
+    late[3, 7], gap[1, 4] = 0, -1
+    assert [_row_steps(1, tile, 2) for tile in (late, gap, back, np.full((4, 8), -1))] == [None] * 4
+    assert _row_steps(None, places, 2) is None
+
+
 def test_the_code_of_a_launch_does_not_grow_with_its_ports():
     import re
 

@@ -41,7 +41,7 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
 
-from atlas_mlir_native.authored_host import compile_static_host, without_zero_rows
+from atlas_mlir_native.authored_host import compile_static_host, source_rows, without_zero_rows
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
 from .deployment_link import _parallel
@@ -983,14 +983,16 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
         path = out / symbol / "host.mlir"
         (path.parent / "rv64").mkdir(parents=True)
         path.write_text(region)
-        # The check of this graph compares whole tiles. The kit gets a region without the zero rows that a launch can write.
+        # The check of this graph compares whole tiles. The kit gets a region without the zero rows that a launch can write
+        # and without the tiles that a launch can read from an argument of the region.
         launched = {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
-        board, rows = without_zero_rows(region, launched)
+        sources = source_rows(region, launched, design.software["configuration"]["tile"])
+        board, rows = without_zero_rows(region, launched, {i for i, source in enumerate(sources) if source})
         (path.parent / "board.mlir").write_text(board)
         deployed, _, temporary = compile_static_host(path.parent / "board.mlir", path.parent / "rv64", profile, timeout)
         verifier = native.compile_program(region, path.parent / "native", name=symbol)
         regions[symbol] = {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
-                           "target_triple": profile.target_triple, "temporary_bytes": temporary, "live_rows": rows, "sites": host_sites(region),
+                           "target_triple": profile.target_triple, "temporary_bytes": temporary, "live_rows": rows, "source_rows": sources, "sites": host_sites(region),
                            "native_library": verifier["library"].relative_to(out).as_posix(),
                            "native_sha256": sha256_file(verifier["library"]),
                            "arguments": verifier["arguments"], "results": verifier["results"]}
