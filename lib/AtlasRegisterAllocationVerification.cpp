@@ -465,6 +465,12 @@ private:
       return success();
     }
 
+    if (auto row = dyn_cast<VirtualInputBF16RowOp>(op)) {
+      write(fixed.inputBaseReg, fixed.inputWord + row.getIndex() * kAtlasBF16TileWords + kAtlasRegisterWords);
+      write(fixed.inputDramReg, std::nullopt);
+      write(fixed.halfSizeReg, kAtlasRegisterBytes);
+      return success();
+    }
     bool input = isa<VirtualInputFP8Op, VirtualInputBF16Op>(op);
     bool output = isa<VirtualOutputBF16Op>(op);
     if (input || output) {

@@ -266,20 +266,10 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
       state = start.getNext();
       continue;
     }
-    if (auto input = dyn_cast<VirtualInputBF16Op>(operation)) {
-      if (!state || input.getState() != state) {
-        input.emitOpError("nonlinear virtual state chain");
-        return failure();
-      }
-      state = input.getNext();
-      continue;
-    }
-    if (auto input = dyn_cast<VirtualInputFP8Op>(operation)) {
-      if (!state || input.getState() != state) {
-        input.emitOpError("nonlinear virtual state chain");
-        return failure();
-      }
-      state = input.getNext();
+    if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op>(operation)) {
+      if (!state || operation.getOperand(0) != state)
+        return operation.emitOpError("nonlinear virtual state chain");
+      state = operation.getResult(0);
       continue;
     }
     if (auto output = dyn_cast<VirtualOutputBF16Op>(operation)) {
@@ -341,7 +331,8 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
     }
     if (isa<VirtualVPUUnaryOp, VirtualVPUBinaryOp, VirtualVPUReduceOp,
             VirtualVPUSplatOp, VirtualXLUTransposeOp, VirtualPackFP8Op,
-            VirtualPackRoundTripBF16Op, VirtualRawPackFP8Op, VirtualScaleConstantOp>(operation))
+            VirtualPackRoundTripBF16Op, VirtualRawPackFP8Op, VirtualStaticRawPackFP8Op,
+            VirtualScaleConstantOp>(operation))
       continue;
     if (auto scalar = verifyScalarArithmetic(operation)) {
       if (failed(*scalar)) return failure();

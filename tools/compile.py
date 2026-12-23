@@ -12,7 +12,8 @@ import subprocess
 import sys
 import tempfile
 
-from check_delay_floors import require_floors
+from check_compiled_tile import mxu0_operand_domain
+from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
@@ -21,16 +22,21 @@ from merlin.contracts import isa, load_design
 from merlin.contracts.forbidden import forbidden
 from merlin.oot.repository import hooks, manifest
 from merlin.runtime.device_image import publish_image
-from xdsl.dialects.builtin import IntegerAttr, NameLoc, StringAttr, UnitAttr, UnknownLoc, i32
+from xdsl.dialects.builtin import Float8E4M3FNType, IntegerAttr, NameLoc, StringAttr, UnitAttr, UnknownLoc, i32
+from xdsl.ir import BlockArgument
 from xdsl.printer import Printer
 from xdsl.rewriter import Rewriter
 
 ROOT = Path(__file__).resolve().parents[1]
+# The RTL VFP8PACK (atlas_mlir_native.pack_lane) clamps overflow to 0x7E or 0xFE and flushes
+# underflow and NaN to +0, so an in-image pack writes exponent fields 1 to 15 and no NaN code.
+PACK_EXPONENT_FIELDS = (1, 15)
+BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max"}
 
 
 sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir.toolchain import bin_dir
-from atlas_mlir_native.soc import SOC
+from atlas_mlir_native.soc import MXU_FP8_POP, SOC
 from atlas_mlir_native.tile_abi import TileABI
 
 
@@ -43,7 +49,6 @@ def checked_input(source: Path, context: dict):
     design = load_design(Path(selected))
     text = source.read_bytes().decode("utf-8")
     module = parse(text)
-    module.verify()
     from merlin.compiler.placement import outlined
 
     placed = outlined.UNITS in module.attributes
@@ -52,10 +57,11 @@ def checked_input(source: Path, context: dict):
         outlined.verify(module, [design])
         dispatches = outlined.dispatches(module)
         if any(not (row.is_tile or row.is_elementwise) for row in dispatches):
-            raise ValueError("Atlas native images require verified tile or unary calls")
+            raise ValueError("Atlas native images require verified tile or elementwise calls")
         tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
         vectors = [row for row in dispatches if row.is_elementwise]
     else:
+        module.verify()
         verify(module, [design])
         tiles = [(op, op.attributes) for op in module.walk() if op_name(op) == "merlin_iface.tile"]
     if not tiles and not vectors:
@@ -92,12 +98,30 @@ def checked_input(source: Path, context: dict):
         raise ValueError("Atlas vector images require verified materialized tile-reuse boundaries")
     expected = Counter()
     vector_bindings = design.software.get("elementwise_mappings", {})
-    pack_scales = {}
+    pack_scales, binary_sites, biases = {}, {}, {}
+    transposes = {row.function.sym_name.data for row in vectors if row.mapping == "transpose"}
+    scales, load_sites = {}, {}
     for vector in vectors:
-        expected[vector_bindings[vector.mapping]["instruction"]["id"]] += 1
+        instruction = vector_bindings[vector.mapping]["instruction"]["id"]
+        expected[instruction] += 1
         operation = vector.elementwise()
-        if operation.scale_code is not None:
-            pack_scales[vector.function.sym_name.data] = operation.scale_code
+        site = vector.function.sym_name.data
+        if vector.mapping == "pack_scaled" and operation.exponent != (-127, 127):
+            raise ValueError("a live pack clamps its exponent to -127 and 127, and the design declares another range")
+        if operation.operation in BINARY_KINDS:
+            index = operation.immediate_index
+            binary_sites[site] = instruction, index, operation.immediate_bits
+            if index is not None:
+                # Equal scale factors and binary literals share the first load of their bits.
+                load_sites[site] = scales.setdefault(operation.immediate_bits, site)
+        if vector.mapping == "bias" and len(vector.call.operands) == 2:
+            row = vector.call.operands[1]
+            if row.type.get_shape() == (32,) and row not in biases:
+                biases[row] = site
+                expected["VREDMAX_BF16"] += 2
+        elif vector.mapping == "pack_fp8":
+            pack_scales[site] = operation.scale_code
+    expected["VLI_ALL"] = len(set(load_sites.values())) + len(biases)
     for mapping_id, dispatched in by_mapping.items():
         mapping = design.software["mappings"][mapping_id]
         roles = {stage["role"]: stage["instruction"] for stage in mapping["stages"]}
@@ -106,12 +130,57 @@ def checked_input(source: Path, context: dict):
                         for tile, _ in dispatched)
         if mapping_id == "mxu0_matmul":
             expected[roles["load_weights"]] = len(dispatched) - len(residency)
-        elif dispatched[0][1]["contract_sha256"].data == contract_digest(design, mapping_id):
+        if dispatched[0][1]["contract_sha256"].data == contract_digest(design, mapping_id):
             selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
-    return text, design, policy, mappings, identity, expected, residency, placed, pack_scales
+    # The design names the port types whose lanes run as one generated program in an image of their own.
+    separate = set(design.software["programming"]["separate_port_types"])
+    generated = any(str(t.element_type) in separate for row in vectors
+                    for t in (*row.function.function_type.inputs, *row.function.function_type.outputs))
+    if generated:
+        if len(identity) != 1:
+            raise ValueError("a lane with a separate port type takes its own image")
+        # An integer result takes both extrema of each of its tiles by row and by tile, and the image zeroes one cell.
+        expected = (Counter(dict.fromkeys(
+            ("VREDMAX_ROW_BF16", "VREDMAX_BF16", "VREDMIN_ROW_BF16", "VREDMIN_BF16"), len(vectors)), VFP8PACK=1)
+            if vectors[0].call.results[0].type.element_type == i32 else Counter(VFP8PACK=len(vectors)))
+        pack_scales = binary_sites = None
+    operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
+    return (text, design, policy, mappings, identity, expected, residency, placed,
+            pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated, transposes)
+
+
+def mxu0_operands(module, tiles, vectors, design):
+    """Name the host inputs and in-image packs that each MXU0 contraction multiplies.
+
+    A transposed tile holds the codes of its source in another order."""
+    from merlin.compiler.frontend.ir import entry_function
+
+    domain = mxu0_operand_domain(design)
+    entry = entry_function(module).body.block
+    packs = {row.call: row.function.sym_name.data for row in vectors if row.mapping == "pack_fp8"}
+    transposes = {row.call for row in vectors if row.mapping == "transpose"}
+    inputs, sources = set(), set()
+    for tile, attrs in tiles:
+        if attrs["mapping"].data != "mxu0_matmul":
+            continue
+        for value in tile.operands:
+            if not isinstance(value.type.element_type, Float8E4M3FNType):
+                continue
+            while value.owner in transposes:
+                value = value.owner.operands[0]
+            if isinstance(value, BlockArgument) and value.block is entry:
+                inputs.add(value.index)
+            elif value.owner in packs:
+                sources.add(packs[value.owner])
+            else:
+                raise ValueError("an MXU0 operand must be a host input or an in-image pack")
+    low, high = domain["exponent_range"]
+    if sources and not low <= PACK_EXPONENT_FIELDS[0] <= PACK_EXPONENT_FIELDS[1] <= high:
+        raise ValueError("an in-image pack can write FP8 codes outside the declared MXU0 operand domain")
+    return domain | {"inputs": sorted(inputs), "packs": sorted(sources)}
 
 
 def lower_placed_tiles(text, mappings):
@@ -139,32 +208,51 @@ def lower_placed_tiles(text, mappings):
     module.attributes.pop(outlined.UNITS)
     if (requests := module.attributes.pop(outlined.REUSE, None)) is not None:
         module.attributes["atlas.tile_reuse"] = requests
-    if "mxu1_matmul" in mappings:
+    if mappings:
         module.attributes["atlas.explicit_partial_residency"] = UnitAttr()
     context = ir_context()
-    named_packs = False
+    named_vectors = False
     for dispatch in dispatches:
         op = dispatch.call
-        operation = context.get_op(f"atlas_tile.{dispatch.mapping}")
-        attrs = {}
+        tile, attrs, inputs = dispatch.mapping, {}, list(op.operands)
         location = op.location
         if dispatch.is_elementwise:
-            unary = dispatch.elementwise()
-            if unary.scale_code is not None:
-                attrs["scale_code"] = IntegerAttr(unary.scale_code, i32)
-                location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
-                named_packs = True
-        Rewriter.replace_op(op, operation.create(operands=op.operands, result_types=op.result_types,
+            lane = dispatch.elementwise()
+            location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
+            named_vectors = True
+            if lane.operation in BINARY_KINDS and not (tile == "bias" and lane.immediate_bits is None and len(inputs) == 2):
+                tile = "binary"
+                attrs["kind"] = StringAttr(BINARY_KINDS[lane.operation])
+                if lane.immediate_bits is not None:
+                    splat = context.get_op("atlas_tile.splat").create(result_types=op.result_types,
+                        attributes={"bits": IntegerAttr(lane.immediate_bits, i32)}, location=location)
+                    op.parent_block().insert_op_before(splat, op)
+                    inputs.insert(lane.immediate_index, splat.results[0])
+                elif len(inputs) == 1:
+                    inputs *= 2
+            elif tile == "pack_fp8":
+                attrs["scale_code"] = IntegerAttr(lane.scale_code, i32)
+                if "atlas.dense_rows" in dispatch.function.attributes:
+                    attrs["dense_rows"] = UnitAttr()
+            elif lane.operation in ("row_max_total_broadcast", "row_sum_f32_tree_broadcast"):
+                attrs["kind"] = StringAttr("row_max" if lane.operation == "row_max_total_broadcast" else "row_sum")
+                tile = "reduce"
+            elif lane.rounding == "table":
+                attrs["kind"] = StringAttr("recip" if lane.operation == "reciprocal" else lane.operation)
+                tile = "unary"
+        operation = context.get_op(f"atlas_tile.{tile}")
+        Rewriter.replace_op(op, operation.create(operands=inputs, result_types=op.result_types,
                                                   attributes=attrs, location=location))
-        Rewriter.erase_op(dispatch.function)
-    if not named_packs:
+    for function in dict.fromkeys(dispatch.function for dispatch in dispatches):
+        Rewriter.erase_op(function)
+    if not named_vectors:
         return print_generic(module), connected
     stream = StringIO()
     Printer(stream=stream, print_generic_format=True, print_debuginfo=True).print_op(module)
     return stream.getvalue(), connected
 
 
-def pack_sites(word_map, image):
+def vector_sites(word_map, image):
     """Bind native word indices to the source symbols retained in MLIR locations."""
     entries = word_map.get("operations", [])
     if (word_map.get("schema") != "atlas.machine_word_map.v1"
@@ -174,22 +262,29 @@ def pack_sites(word_map, image):
     for pc, (entry, (word,)) in enumerate(zip(entries, struct.iter_unpack("<I", image), strict=True)):
         if entry["word_index"] != pc or int(entry["word_hex"], 16) != word:
             raise ValueError(f"native word map differs from emitted word {pc}")
-        if entry["operation"] == "atlas.vpu_pack":
+        if entry["operation"] in ("atlas.vpu_pack", "atlas.vli", "atlas.vpu_binary", "atlas.xlu_transpose"):
             sites[pc] = entry.get("source_name")
     return sites
 
 
-def check_image(design, image, products, *, mappings, residency, pack_scales=None, sites=None):
+def check_image(design, image, products, *, mappings, residency, pack_scales=None,
+                binary_sites=None, load_sites=None, biases=(), sites=None, transposes=()):
     modes = design.isa["instructions"]
     disallowed = forbidden(design)
     counts = Counter()
     if len(image) % 4:
         raise ValueError("native image has a partial instruction word")
-    mxu0_weights, mxu0_resets = {}, []
+    mxu0_weights, mxu0_products = {}, []
     scales = {}
-    packed = {}
+    packed, loaded, spilled, binary_words = {}, {}, {}, {}
+    turned = set()
+    rows = {row["id"]: row for row in modes}
+    words = [isa.decode(modes, word) for word, in struct.iter_unpack("<I", image)]
+    ranges = _vmem_ranges(design, words) if binary_sites else None
+    # A pack converts through a free accumulator: one BF16 push read back by an FP8 pop on that accumulator.
+    pushed, conversions = set(), Counter()
     for pc, (word,) in enumerate(struct.iter_unpack("<I", image)):
-        name, operands = isa.decode(modes, word)
+        name, operands = words[pc]
         if name in disallowed:
             raise ValueError(disallowed[name].why())
         if isa.encode(modes, name, operands) != word:
@@ -200,6 +295,15 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             scales.pop(operands["scale_register"], None)
         elif name.startswith("CSR"):
             scales.clear()
+        elif name.startswith("VMATPUSH_ABF16_MXU"):
+            pushed.add((name[-1], operands["accumulator"]))
+        elif name.startswith("VMATPOP_FP8_MXU"):
+            if not MXU_FP8_POP:
+                raise ValueError(f"word {pc}: target does not support {name}")
+            if (name[-1], operands["accumulator"]) not in pushed:
+                raise ValueError(f"word {pc}: FP8 readout without a converted BF16 tile")
+            pushed.discard((name[-1], operands["accumulator"]))
+            conversions[f"VMATPUSH_ABF16_MXU{name[-1]}"] += 1
         elif name == "VFP8PACK":
             source = (sites or {}).get(pc)
             scale = scales.get(operands["scale_register"])
@@ -207,44 +311,210 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
                 if source not in pack_scales or source in packed or scale != pack_scales[source]:
                     raise ValueError(f"word {pc}: VFP8PACK scale differs from verified source {source}")
                 packed[source] = {"word": pc, "scale_code": scale}
+        elif name == "VTRPOSE_XLU":
+            source = (sites or {}).get(pc)
+            if source not in transposes or source in turned:
+                raise ValueError(f"word {pc}: VTRPOSE_XLU differs from verified source {source}")
+            turned.add(source)
+        if binary_sites is not None:
+            source = (sites or {}).get(pc)
+            if name in ("VMUL_BF16", "VADD_BF16", "VSUB_BF16", "VMAX_BF16"):
+                if source not in binary_sites or name != binary_sites[source][0] or source in binary_words:
+                    raise ValueError(f"word {pc}: {name} differs from verified source {source}")
+                _, index, bits = binary_sites[source]
+                binary_words[source] = {"word": pc}
+                if index is not None:
+                    reg = operands[("lhs", "rhs")[index]]
+                    factor = loaded.get(reg)
+                    if (not factor or factor[0] != (load_sites or {}).get(source, source)
+                            or factor[2] != 0 or loaded.get(reg + 1) != (*factor[:2], 1)):
+                        raise ValueError(f"word {pc}: {name} has no matching immediate for {source}")
+                    binary_words[source].update(load_word=factor[1], immediate_bits=bits)
+            # A BF16 factor can spill as two separate register transfers.
+            # Keep each half only through an exact reload with no aliasing write.
+            for file, reg in _registers(rows[name], operands, "write"):
+                if file == "mreg":
+                    loaded.pop(reg, None)
+            span = ranges[pc] if ranges else None
+            if name in ("VSTORE", "DMA_LOAD_ANY") or name in _SCALAR_STORES:
+                for slot in list(spilled):
+                    if span is None or (span[0] < slot[1] and slot[0] < span[1]):
+                        del spilled[slot]
+                if name == "VSTORE" and span and operands["source"] in loaded:
+                    spilled[span] = loaded[operands["source"]]
+            elif name == "VLOAD" and span in spilled:
+                loaded[operands["destination"]] = spilled[span]
+            if name == "VLI_ALL":
+                expected = 0xff80 if source in biases else binary_sites.get(source, (None, None, None))[2]
+                if operands["immediate"] != expected:
+                    raise ValueError(f"word {pc}: VLI_ALL immediate differs from verified source {source}")
+                if source not in biases:
+                    for half in range(2):
+                        loaded[operands["destination"] + half] = source, pc, half
         if "mxu0_matmul" in mappings:
             if name == "VMATPUSH_W_MXU0":
                 mxu0_weights[operands["weight_slot"]] = pc
-            elif name == "VMATMUL_MXU0":
+            elif name in ("VMATMUL_MXU0", "VMATMUL_ACC_MXU0"):
                 slot = operands["weight_slot"]
                 if slot not in mxu0_weights:
                     raise ValueError(f"word {pc}: MXU0 product has no established physical weight slot")
-                mxu0_resets.append((pc, slot, mxu0_weights[slot]))
+                mxu0_products.append((pc, slot, mxu0_weights[slot]))
         counts[name] += 1
     for name, required in products.items():
-        if counts[name] != required:
-            raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted {counts[name]}")
+        if counts[name] - conversions[name] != required:
+            raise ValueError(f"placed graph requires {required} occurrences of {name}, emitted "
+                             f"{counts[name] - conversions[name]}")
     if pack_scales is not None and pack_scales.keys() != packed.keys():
         raise ValueError("native image is missing a verified VFP8PACK source")
+    if binary_sites is not None and binary_sites.keys() != binary_words.keys():
+        raise ValueError("native image is missing a verified binary source")
     acknowledged = []
     if "mxu0_matmul" in mappings:
         selected = {row["consumer"]: row for row in residency}
         previous_pushes = set()
-        for index, (pc, slot, push) in enumerate(mxu0_resets):
+        for index, (pc, slot, push) in enumerate(mxu0_products):
             request = selected.get(index)
             if request is None:
                 if push in previous_pushes:
                     raise ValueError(f"word {pc}: physical image retains an unselected MXU0 weight")
             else:
-                producer_pc, producer_slot, producer_push = mxu0_resets[request["producer"]]
+                producer_pc, producer_slot, producer_push = mxu0_products[request["producer"]]
                 if (slot, push) != (producer_slot, producer_push):
                     raise ValueError(f"word {pc}: selected residency {request['id']} lost its original physical weight")
                 acknowledged.append({**request, "unit": 0, "weight_slot": slot, "push_word": push,
                                      "producer_word": producer_pc, "consumer_word": pc})
             previous_pushes.add(push)
+        if len(acknowledged) != len(residency):
+            raise ValueError("physical image does not acknowledge every selected MXU0 weight residency")
     else:
         acknowledged = [row for row in residency if row["kind"] == "retain_rounded_partial"]
-    return dict(sorted(counts.items())), acknowledged, packed
+    return dict(sorted(counts.items())), acknowledged, packed, binary_words
+
+
+def chain_lengths(calls):
+    """The number of exponent calls in each chain, where a second operand is the result of the call before it."""
+    lengths = []
+    for n, op in enumerate(calls):
+        _, *seed = op.operands
+        if seed and (n == 0 or seed != list(calls[n - 1].results)):
+            raise ValueError("an exponent seed is the result of the call before it")
+        lengths[-1:] = [lengths[-1] + 1] if seed else [*lengths[-1:], 1]
+    return lengths
+
+
+def replay_tiles(tile_ir):
+    """Random operands for the ports of placed tiles, and the results of the tiles on them.
+
+    The operands are random, so no two tiles are equal and the order of the K steps changes the rounding.
+    """
+    import numpy as np
+    from merlin.compiler.frontend.ir import entry_function
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    _, numerics = penguin()
+    block = entry_function(parse(tile_ir)).body.block
+    random = np.random.default_rng(0)
+    packs = {op.operands[0]: op.attributes["scale_code"].value.data for op in block.ops
+             if op_name(op) == "atlas_tile.pack_fp8"}
+    # A bias row gets the exponents of the sum that it meets, which are those of the chain's scale and above. A scale
+    # is a product with an immediate, or with a literal tile.
+    scaled, literals = {}, {op.results[0]: op.attributes["bits"].value.data for op in block.ops
+                            if op_name(op) == "atlas_tile.splat"}
+    for op in block.ops:
+        if op_name(op) == "atlas_tile.bias":
+            made, port = sorted(op.operands, key=block.args.__contains__)  # the chain is either operand of the sum
+            bits = [] if made in block.args else [
+                literals[v] for v in made.owner.operands if v in literals] or [
+                attr.value.data for key, attr in made.owner.attributes.items() if key == "immediate_bits"]
+            scaled[port] = bits[0] >> 7 & 0xFF if bits else 127
+    values = {}
+    for port in block.args:
+        shape = port.type.get_shape()
+        sign, fraction = random.integers(0, 2, shape), random.integers(0, 128, shape)
+        if isinstance(port.type.element_type, Float8E4M3FNType):
+            values[port] = (sign << 7 | random.integers(5, 11, shape) << 3 | fraction & 7).astype(np.uint8)
+        else:
+            # A pack divides by its scale, so its input lands on the same FP8 exponents.
+            exponent = (packs[port] + random.integers(-2, 4, shape) if port in packs
+                        else scaled.get(port, 127) + random.integers(3, 11, shape))
+            values[port] = (sign << 15 | exponent << 7 | fraction).astype(np.uint16)
+    for op in block.ops:
+        name, operands = op_name(op), [values[v] for v in op.operands]
+        if name == "atlas_tile.splat":
+            result = np.full(op.results[0].type.get_shape(), literals[op.results[0]], np.uint16)
+        elif name == "atlas_tile.pack_fp8":
+            result = numerics.to_fp8(operands[0], packs[op.operands[0]])
+        elif name == "atlas_tile.mxu1_matmul":
+            result = numerics.matmul("mxu1", operands[0], operands[1].T, *operands[2:])
+        elif name == "atlas_tile.scale":
+            result = numerics.binary("mul", operands[0], np.uint16(op.attributes["immediate_bits"].value.data))
+        elif name == "atlas_tile.binary":
+            result = numerics.binary(op.attributes["kind"].data, operands[0], operands[1])
+        elif name == "atlas_tile.bias":
+            result = numerics.binary("add", operands[0], operands[1])
+        elif name == "atlas_tile.relu":
+            result = numerics.unary("relu", operands[0])
+        else:
+            expected = [value.tobytes() for value in operands]
+            break
+        values[op.results[0]] = result
+    return [values[port].tobytes() for port in block.args], expected
+
+
+def check_loop(tile_ir, image, abi):
+    """Run a looped image once on random operands and compare every result with a replay of its placed tiles.
+
+    One word of a loop serves many tiles, so the words are judged by what they compute. The path of a loop does
+    not depend on its data, so one run covers every round.
+    """
+    from check_compiled_tile import _execute_penguin, _logical_output
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    model, _ = penguin()
+    operands, expected = replay_tiles(tile_ir)
+    blank = [bytes(slot["bytes"]) for slot in abi["outputs"]]
+    actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+    for index, (slot, physical, tile) in enumerate(zip(abi["outputs"], actual, expected, strict=True)):
+        if _logical_output(slot, physical) != tile:
+            raise ValueError(f"result {index} of the looped image differs from a replay of its placed tiles")
+    return timing
+
+
+def dense_inputs(tile_ir):
+    """The inputs of placed tiles that only packs of dense rows read."""
+    from merlin.compiler.frontend.ir import entry_function
+
+    return [arg.index for arg in entry_function(parse(tile_ir)).body.block.args
+            if arg.uses and all("dense_rows" in use.operation.attributes for use in arg.uses)]
+
+
+def lower_live(text, base):
+    """Generate the exponent image or the live pack image."""
+    from merlin.compiler.frontend.ir import entry_function
+    from atlas_mlir_native import virtual_quantizer
+
+    function = entry_function(parse(text))
+    entry = function.body.block
+    *calls, result = entry.ops
+    args, name = list(entry.args), function.sym_name.data
+    results = [v for op in calls for v in op.results]
+    if calls[0].results[0].type.element_type == i32:
+        # Each call reduces one tile. A seed stays on the device, and the last call of a chain returns its result.
+        chains = chain_lengths(calls)
+        ends = [v for v, later in zip(results, [*calls[1:], None]) if later is None or len(later.operands) == 1]
+        if [op.operands[0] for op in calls] != args or ends != list(result.operands):
+            raise ValueError("an exponent image requires one tile per call in order and one result per chain")
+        return virtual_quantizer.peaks(name, base, chains)
+    if results != list(result.operands) or any(v not in args for op in calls for v in op.operands):
+        raise ValueError("a live quantization image requires host operands and every result in order")
+    ports = ["i32" if v.type.element_type == i32 else "bf16" for v in args]
+    return virtual_quantizer.packs(name, base, ports, [tuple(args.index(v) for v in op.operands) for op in calls])
 
 
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
-    text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales = checked_input(source, context)
+    (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
+     binary_sites, load_sites, biases, operands, generated, transposes) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -264,7 +534,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         passes = []
 
         def lower(src, dest, names, flags=()):
-            debug_info = ["--mlir-print-debuginfo"] if pack_scales else []
+            debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
             subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                             src, "-o", dest], cwd=work, check=True)
             passes.extend(name.partition("=")[0] for name in names)
@@ -277,29 +547,50 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         else:
             lower("input.mlir", "tile.mlir", ["convert-merlin-input-to-atlas-tile"],
                   ["--allow-unregistered-dialect"])
-        lower("tile.mlir", "virtual.mlir",
-              [f"lower-atlas-tile-to-virtual=abi-report=abi.json window-base={geometry.input_base}"])
-        abi_path = work / "abi.json"
-        abi = json.loads(abi_path.read_text())
-        if len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots:
+        options = f"abi-report=abi.json window-base={geometry.input_base}"
+        if placed:
+            options += " share-inputs=true"
+        if generated:
+            virtual, abi = lower_live(tile_ir, geometry.input_base)
+            (work / "virtual.mlir").write_text(virtual)
+            passes.append("lower-atlas-tile-to-virtual")
+        else:
+            lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
+            abi = json.loads((work / "abi.json").read_text())
+        looped = "loop" in abi  # one product rectangle, with its ports at the addresses that its loop walks
+        # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
+        if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
         abi["geometry"] = asdict(geometry)
+        if operands is not None:
+            abi["mxu0_operands"] = operands
         lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
+        # The board erratum rules out MXU FP8 pop, including layout-only copies.
+        if not MXU_FP8_POP:
+            conversion += "=mxu-pack-relayout=false"
         lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
         image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
         if not image:
             raise ValueError("native emitter returned no instructions")
         sites = None
-        if pack_scales:
+        if looped:
+            # The static counts and sites describe straight-line words. A loop is run instead.
+            products, pack_scales, binary_sites = {}, None, None
+        if pack_scales or binary_sites or transposes:
             word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
-            sites = pack_sites(word_map, image)
-        counts, acknowledged, packed = check_image(
-            design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales, sites=sites,
+            sites = vector_sites(word_map, image)
+        counts, acknowledged, packed, binary_words = check_image(
+            design, image, products, mappings=mappings, residency=residency, pack_scales=pack_scales,
+            binary_sites=binary_sites, load_sites=load_sites, biases=biases, sites=sites,
+            transposes=transposes,
         )
+        # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
+        if looped:
+            check_loop((work / "tile.mlir").read_text(), image, abi)
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
@@ -318,6 +609,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         }
         if group is not None:
             record["connected_image"] = group
+        if placed and (dense := dense_inputs(tile_ir)):
+            record["dense_inputs"] = dense
+        scales = {k: v for k, v in binary_words.items() if binary_sites[k][0] == "VMUL_BF16" and "load_word" in v}
+        if scales:
+            record["physical_scale_immediates"] = scales
         if packed:
             record["physical_pack_scales"] = packed
         (work / "compile.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -334,7 +630,7 @@ def main() -> None:
     try:
         compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Atlas compile error: {error}")
+        sys.exit(f"Atlas compile error in {args.input}: {error}")
 
 
 if __name__ == "__main__":
