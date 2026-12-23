@@ -1,6 +1,6 @@
 # Results of the placed deployments
 
-32 of the 37 test models pass at atlas-mlir `4adbd8f25` with Merlin `5ef9ba0b0`, model2MLIR `9530de1`, penguin-perfmodel `6184baa`, and atlas-torchao `eea3fae`.
+32 of the 37 test models pass at atlas-mlir `2ad4f1781` with Merlin `f7d41aff8`, model2MLIR `9530de1`, penguin-perfmodel `6184baa`, and atlas-torchao `eea3fae`.
 
 A model passes when three things hold for each of its inputs. The export deploys through Merlin's placed program. Its simulation in penguin-perfmodel returns exactly the bytes of the [golden](../python/atlas_mlir/exactness/README.md). The same ELF with one input byte changed runs to its end and returns other bytes.
 
@@ -45,7 +45,7 @@ Cycles are those that penguin-perfmodel counts for Atlas, and the time of the ho
 
 These have no result at this revision:
 
-- `gelu_tanh_after_bias`, no run at this revision.
+- `gelu_tanh_after_bias`, passed at atlas-mlir `0c18a8c02` with Merlin `28d5e060d` in 26 launches and 51,931,435 cycles, and has not finished at this revision.
 - `decoder`, passed at an earlier revision and was not repeated at this one.
 - `dit_step`, passed at an earlier revision and was not repeated at this one.
 - `smolvla_denoise`, no finished run.
@@ -53,11 +53,14 @@ These have no result at this revision:
 
 ## RTL simulation
 
-Twelve of the models also passed in RTL simulation, with programs of earlier revisions. One input returned the golden bytes, and with one byte of it changed the run returned exactly the other bytes that penguin-perfmodel gives. The programs of the revision above have not run there. The twelve are:
+Three of the models also passed in RTL simulation with programs of atlas-mlir `4adbd8f25`, which are the programs of the table above. One input returned the golden bytes, and with one byte of it changed the run returned exactly the other bytes that penguin-perfmodel gives. They are:
 
-- `qlinear`
-- `rope`
 - `attention`
+- `rope`
+- `qlinear`
+
+Nine more passed in the same way with programs of earlier revisions:
+
 - `llama_attention`
 - `relu_after_residual`
 - `qconv2d`
