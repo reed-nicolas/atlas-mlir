@@ -762,7 +762,7 @@ def host_sites(region):
                    for site in names})
 
 
-def link(source, out, *, design, design_path, context, selection=None, timeout=600):
+def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
     text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows)
@@ -787,7 +787,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=6
             folder.mkdir()
             (folder / "slice.mlir").write_text(sliced)
             try:
-                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path)
+                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path,
+                            timeout_s=timeout)
             except RuntimeError as refusal:
                 if not planned or not TOO_LARGE.search(str(refusal)):
                     raise
