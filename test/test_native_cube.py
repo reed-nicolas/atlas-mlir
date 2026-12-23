@@ -4,7 +4,7 @@ import os
 import unittest
 from fractions import Fraction
 
-from atlas_mlir_native.cube_lane import vcube_bf16_bits
+from atlas_test_fixtures.cube_lane import vcube_bf16_bits
 
 
 class CubeReferenceTest(unittest.TestCase):

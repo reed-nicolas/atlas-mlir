@@ -4,7 +4,7 @@ import os
 import unittest
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
-from atlas_mlir_native.tanh_lane import TANH_LUT_Q1_16, vtanh_bf16_bits
+from atlas_test_fixtures.tanh_lane import TANH_LUT_Q1_16, vtanh_bf16_bits
 
 
 class TanhReferenceTest(unittest.TestCase):

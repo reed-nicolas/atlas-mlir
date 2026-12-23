@@ -2,7 +2,7 @@
 
 import unittest
 
-from atlas_mlir_native.bf16_stream import loaded_bf16_pairs, trace_bf16_data
+from atlas_test_fixtures.bf16_stream import loaded_bf16_pairs, trace_bf16_data
 
 from merlin.compiler.semantic.target_binding import NativeCompilationError
 

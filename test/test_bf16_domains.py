@@ -8,7 +8,7 @@ import unittest
 
 class BF16DomainsReferenceTest(unittest.TestCase):
     def test_exp_gradual_underflow_boundaries_and_legacy_refusal(self):
-        from atlas_mlir_native.bf16_domains import vexp_bf16_nonpositive_bits as exp
+        from atlas_test_fixtures.bf16_domains import vexp_bf16_nonpositive_bits as exp
         from atlas_mlir_native.exp_lane import vexp_bf16_bits as legacy
         for code, expected in ((0xc2ae,0x00b4),(0xc2af,0x006d),(0xc2b0,0x0042),(0xc2b8,1),
                                (0xc2c0,0),(0xc300,0),(0xff80,0),(0,0x3f80),(0x8000,0x3f80),(0x8001,0x3f80)):
@@ -21,7 +21,7 @@ class BF16DomainsReferenceTest(unittest.TestCase):
                 legacy(code)
 
     def test_exp_entire_admitted_domain_matches_pinned_rom_if_available(self):
-        from atlas_mlir_native.bf16_domains import vexp_bf16_nonpositive_bits as exp
+        from atlas_test_fixtures.bf16_domains import vexp_bf16_nonpositive_bits as exp
         rom = os.environ.get("ATLAS_BF16_EXP_ROM")
         if not rom:
             self.skipTest("set ATLAS_BF16_EXP_ROM for pinned original47 RTL table comparison")
@@ -33,7 +33,7 @@ class BF16DomainsReferenceTest(unittest.TestCase):
             self.assertEqual(exp(code), expected[code], hex(code))
 
     def test_finite_mul_signed_zero_ties_subnormals_overflow(self):
-        from atlas_mlir_native.bf16_domains import mul_bf16_finite_bits as mul
+        from atlas_test_fixtures.bf16_domains import mul_bf16_finite_bits as mul
         self.assertEqual(mul(0x0042,0x4380),0x0404)  # EXP(-88)*256 is normal.
         for a,b,expected in ((1,0x3f00,0),(3,0x3f00,2),(0x8001,0x3f00,0x8000),
                              (0x8000,0x3f80,0x8000),(0x8000,0xbf80,0),

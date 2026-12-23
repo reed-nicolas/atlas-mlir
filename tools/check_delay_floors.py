@@ -361,8 +361,6 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
         # A reader completing its check does not discharge an edge to another block.
         if store:
             floor = timing.scalar_store
-        elif name == "VSTORE":
-            floor = timing.banks[name]
         elif name in _MXU0_MATMULS and completion_edge:
             floor = timing.completion
         else:

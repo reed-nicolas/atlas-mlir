@@ -6,7 +6,7 @@ name the selected datapaths, rather than mathematical real SUB or EXP.
 
 from fractions import Fraction
 
-from .exp_lane import EXP2_LUT_Q1_16
+from atlas_mlir_native.exp_lane import EXP2_LUT_Q1_16
 
 
 def _pow2(exponent):

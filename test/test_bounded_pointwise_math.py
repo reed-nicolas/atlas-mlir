@@ -10,7 +10,7 @@ class BoundedPointwiseMathTest(unittest.TestCase):
             vrecip_bf16_bits,
             vrecip_bf16_bounded_bits,
         )
-        from atlas_mlir_native.sqrt_lane import vsqrt_bf16_bits
+        from atlas_test_fixtures.sqrt_lane import vsqrt_bf16_bits
         from test_softmax_primitives import _reciprocal
 
         with localcontext() as context:
@@ -43,7 +43,7 @@ class BoundedPointwiseMathTest(unittest.TestCase):
         import numpy as np
         import penguin_numerics
         from atlas_mlir_native.recip_lane import vrecip_bf16_bounded_bits
-        from atlas_mlir_native.sqrt_lane import vsqrt_bf16_bits
+        from atlas_test_fixtures.sqrt_lane import vsqrt_bf16_bits
 
         codes = np.arange(0x2000, 0x5F01, dtype=np.uint16)
         for mode, reference in (
