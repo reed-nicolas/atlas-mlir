@@ -151,10 +151,17 @@ def test_a_refused_image_is_named(monkeypatch, tmp_path):
         runpy.run_path(str(OUTPUT.parents[1] / "tools/compile.py"), run_name="__main__")
 
 
+@pytest.mark.parametrize("unit, distance", [(0, 63), (1, 32)])
+@pytest.mark.parametrize("product", ["VMATMUL", "VMATMUL_ACC"])
+def test_a_weight_slot_is_not_replaced_while_a_product_reads_it(design, product, unit, distance):
+    product, push = (f"{product}_MXU{unit}", {}), f"VMATPUSH_W_MXU{unit}"
+    boundary(design, product, (push, {}), distance)
+    assert not check_floors(design, pair(design, product, (push, {"weight_slot": 1}), 1))
+
+
 def test_mxu_specific_hazards(design):
     ports, results, _, read = MXU[0][-1]
     boundary(design, ("VMATPUSH_W_MXU0", {}), ("VMATMUL_MXU0", {}), ports[1] + 1)
-    boundary(design, ("VMATMUL_MXU0", {}), ("VMATPUSH_W_MXU0", {}), MXU[0][4])
     pop = ("VMATPOP_BF16_MXU0", {"destination": 4})
     boundary(design, pop, ("VMATPOP_BF16_MXU0", {"destination": 6}), results[1] - results[0] + 1)
     boundary(design, pop, ("VMATMUL_ACC_MXU0", {}), read[1] + 1)
