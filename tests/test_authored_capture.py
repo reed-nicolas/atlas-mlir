@@ -422,6 +422,15 @@ def test_deploy_reports_rule_refusal_and_requires_explicit_alternative(two_mlp, 
         deploy(two_mlp.root, out=tmp_path / "drift", allow_retained=True)
 
 
+def test_the_retained_route_admits_an_export_without_a_selection(two_mlp, tmp_path):
+    from atlas_mlir.deploy_authored import AuthoredStages
+
+    source, bundle, out = AuthoredStages(jtag=True).admit(two_mlp.root, tmp_path)
+    source.verify_unchanged()
+    assert json.loads((out / "capture/source.json").read_text())["source_files"] == two_mlp.inventory
+    assert (bundle / "programs/forward/model.mlir").exists()
+
+
 def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
     from atlas_mlir.deploy import deploy, digest
     from atlas_mlir.image_graph import pack_dense_rows, rewrite
