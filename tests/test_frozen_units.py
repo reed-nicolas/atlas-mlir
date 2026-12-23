@@ -20,8 +20,8 @@ from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.exactness import goldens
 from atlas_mlir.torchao import activate
 from atlas_mlir_native import export_capture
-from atlas_mlir_native.export_capture import (assemble, capture, discharge_metadata_checks, lineage, output_ports,
-                                                panels, pure_program)
+from atlas_mlir_native.export_capture import (_matrix, assemble, capture, discharge_metadata_checks, lineage, panels,
+                                                pure_program)
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.window_panels import _blocks
 from atlas_mlir_native.row_capture import design_rows, spelled
@@ -33,6 +33,14 @@ from merlin.verification.numerical import load_program
 from test_mixed_matrix_image import ROOT, check_pair
 
 rows = design_rows()
+
+
+def output_ports(value, authored):
+    """Overlay a logical result on the authored output panels. Their padded tails are layout, not results."""
+    *leading, width = value.shape
+    full = _matrix(authored, width).clone()
+    full[:math.prod(leading), :width] = value.reshape(-1, width)
+    return panels(full)
 
 
 def _export(path, *, width=32, allowed=None, sites=None, shape=None, row=None, before=False, module=None,

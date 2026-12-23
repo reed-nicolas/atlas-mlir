@@ -78,7 +78,7 @@ class QuantizePair(torch.nn.Module):
 
 
 def reference_tile(lhs, rhs, seed=None):
-    """Independent raw output words from the tile form of PR53's ordered K32 integer oracle."""
+    """Independent raw output words from the tile form of the ordered K32 integer oracle."""
     if any(x.dtype != torch.float8_e4m3fn or tuple(x.shape) != (32, 32) for x in (lhs, rhs)):
         raise ValueError("MXU1 expects two physical 32x32 E4M3FN panels")
     a, b = (x.contiguous().view(torch.uint8).numpy() for x in (lhs, rhs))

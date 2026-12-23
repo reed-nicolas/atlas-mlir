@@ -158,9 +158,7 @@ def packs(entry, base, inputs, calls):
     c = b.constant
     state = b.op('virtual_start', [], [], [STATE])
     cell, scales = b.slot('fp8', 256), {}
-    for _, port in calls:
-        if port in scales:
-            continue
+    for port in dict.fromkeys(port for _, port in calls):
         state, word = b.op('virtual_dma_load_fp8', [state, c(abi["inputs"][port]["address"]), c(CELL)],
                            [STATE, 'i32', 'i32'], [STATE, FP8])
         state, value = b.load(b.save(state, cell, word, FP8), cell, 'lw')
