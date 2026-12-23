@@ -148,8 +148,9 @@ def same_program(first, other, fixture):
         graph = json.loads((out / 'kit/application/image-graph.json').read_bytes())
         images = {f"image {image['symbol']}": (image['compile_sha256'], image['input_sha256'])
                   for image in graph['images']}
-        # The native library of a host region depends on the install, so compare the object the board runs.
-        return images | {f'host object {symbol}': region['rv64_sha256']
+        # The graph digest covers how images and host regions are wired. The native library of a host region depends on
+        # the install, so compare the object the board runs.
+        return images | {'graph': graph['graph_sha256']} | {f'host object {symbol}': region['rv64_sha256']
                          for symbol, region in graph['host_regions'].items()}
 
     ours, theirs = parts(first), parts(other)
