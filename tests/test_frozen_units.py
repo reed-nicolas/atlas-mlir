@@ -1520,6 +1520,31 @@ def test_padding_ends_where_a_call_may_write_another_word(use):
     assert torch.equal(*results)
 
 
+@pytest.mark.parametrize("factor", [0x3f80, 0xbf80], ids=["positive", "negative"])
+def test_a_lane_beside_a_tile_is_no_padding_when_another_panel_holds_a_zero_there(factor):
+    """A product that moved to the first panel would multiply the words of that panel there."""
+    from atlas_mlir_native import window_panels
+
+    class Beside(torch.nn.Module):
+        def forward(self, x, y, s):
+            first, other = _call.mul_bf16(x, None, 0x3f80), _call.mul_bf16(_first(y, 32, 16), None, factor)
+            return _call.mul_bf16(torch.cat([first[:, :16], other[:, 16:]], 1), s), other
+
+    activate()
+    program = torch.export.export(Beside(), tuple(torch.ones(3, 32, 32, dtype=torch.bfloat16)))
+    inputs = [torch.randn(32, 32, generator=torch.Generator().manual_seed(i)).bfloat16() for i in range(3)]
+    expected = program.module()(*inputs)
+    origins, site = {}, []
+    for node in program.graph.nodes:  # Each site is one product with the layout before it.
+        if node.op == "call_function":
+            site.append(node.name)
+            if node.target == _call.mul_bf16.default:
+                origins[node.name], site = site, []
+    window_panels.panelize(program, origins)
+    for kept, value in zip(expected, program.module()(*inputs), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+
+
 def test_rows_of_tiles_are_taken_once_only_with_the_same_padding():
     """The first tile holds the zeros of a pad beside its rows, and the second what Atlas left there."""
     def use(m, x, y, s):

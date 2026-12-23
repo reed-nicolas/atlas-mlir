@@ -176,7 +176,7 @@ def _replace(signature, old, new):
         signature.replace_all_uses(old.name, new.name)
 
 
-def _numbers(values, words=None):
+def _numbers(values):
     """Return the producing panels met so far, and a function that numbers the elements of a value.
 
     Each element of each producing panel has a number of its own from 1. The padding of a tile gives 0. Each
@@ -207,7 +207,6 @@ def _numbers(values, words=None):
         elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
             panels.append(node)
             value = torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
-            value = value * (words(node) == 2) if words else value
         else:
             value = other(node)
         numbered[node] = value
@@ -297,7 +296,7 @@ def _plan(owners, values, words, calls):
     permutation, when an operand comes after the first call, or when a value would lose its last reader.
     """
     own = owners[calls[0].name]
-    panels, number = _numbers(values, words)
+    panels, number = _numbers(values)
     reduces = _reduces(calls[0])
     operands = 1 if reduces else sum(isinstance(arg, torch.fx.Node) for arg in calls[0].args[:2])
     for slot in range(operands):
@@ -707,11 +706,11 @@ def _panelize(graph, signature, origins, cut, trade, shape):
             _retile(graph, signature, owners, calls, plan, start)
     # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows and
     # columns over padding, when no reader can tell the padding of the panel. Atlas clears it for a PACK or an exponent.
-    panels, number = _numbers(values, words)
+    panels, number = _numbers(values)
     # The rows of each returned panel that the result keeps, the most where one is returned twice.
     returned = graph.output_node().args[0] if shape else ()
     kept = {node: math.prod(shape[:-1]) - i // -(-shape[-1] // 32) * 32 for i, node in reversed([*enumerate(returned)])}
-    cleared, ones, (_, plain) = {}, {}, _numbers(values)
+    cleared, ones = {}, {}
 
     def clear(tile, panel, size):
         """Multiply a panel by one on its first rows and columns and by zero elsewhere, as its reader needs it."""
@@ -748,7 +747,7 @@ def _panelize(graph, signature, origins, cut, trade, shape):
                             user.target in _MASKED for user in readers)):
                         pass  # The padding of FP8 codes is code 0.
                     elif (columns == 32 or all(_masks(user, grade, rows, columns) for user in readers)) and (
-                            reached := [] if rows == 32 else _padded(node, panel, rows, plain, kept)) is not None:
+                            reached := [] if rows == 32 else _padded(node, panel, rows, number, kept)) is not None:
                         for reader in reached:  # Any word may stand in these rows now.
                             grades[reader] = torch.where(torch.arange(32)[:, None] < rows, words(reader), 2)
                     elif all(user.target in _MASKED for user in readers):
@@ -766,7 +765,7 @@ def _panelize(graph, signature, origins, cut, trade, shape):
         if _moves(node) and not node.users:
             site = owners[node.name]
             if final[id(site)] is node:
-                panels, number = _numbers(values, words)
+                panels, number = _numbers(values)
                 if number(node).min() <= 0:
                     continue
                 lanes = number(node) - 1
