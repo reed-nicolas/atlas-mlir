@@ -1654,7 +1654,7 @@ def _hardware_outputs(bundle, case, target, units, sealed=None):
     record = seal["cases"][case.index]
     _require(record["inputs"] == {t.name: t.sha256() for t in case.inputs}, "hardware fixture inputs differ")
     tensors = load_file(path)
-    return [_bytes(tensors[t.name]) for t in case.outputs], record["bf16_vpu_rows"]
+    return [_bytes(tensors[t.name]) for t in case.outputs]
 
 
 def _input_panels(model, inputs, tiled):
@@ -1787,21 +1787,19 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     with torch.no_grad():
         export.run(*exported)
         outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
-    expected, rows = _hardware_outputs(bundle, case, output / "goldens", units, sealed)
+    expected = _hardware_outputs(bundle, case, output / "goldens", units, sealed)
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
     wrong = check_sites(export, placed, origins, joined)
     _require(not wrong and [_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference (source sites {wrong})")
     # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
-    # That replay has no vector rows, so a golden with rows is left to the row checks. The source record says which.
+    # That replay rounds the vector rows as the export does, and so does the seal's second digest of each output.
     conv = any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes)
     if set(units.values()) != {"mxu1"}:
         compared = "other unit"
     elif not conv and "hw/fixtures_hw.json" not in bundle.inventory:
         compared = "no file"
-    elif rows and not conv:
-        compared = "vector rows"
     else:
         compared = "equal"
     evidence = {}
