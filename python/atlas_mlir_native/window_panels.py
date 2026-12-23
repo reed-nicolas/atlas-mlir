@@ -154,13 +154,27 @@ def _alone(reader, tile, panel):
     return reader.target in _LANES or str(reader.target) in _ROWS
 
 
-def _padded(node, panel, rows, number, kept):
-    """Return the device calls that the rows of panel below the first ones reach through node, or None.
+def _alike(node, repeated, number):
+    """Whether a device call gives 32 equal rows, since it reads equal rows and works on each one alone."""
+    if str(node.target) == _PRODUCT:
+        read = [arg for i, arg in enumerate(node.args) if i in (0, 6)]
+    elif node.target in _LANES or str(node.target) in _ROWS or (
+            node.target == torch.ops.aten.mul.Tensor and str(getattr(node.args[0], "target", "")) == _PRODUCT):
+        read = [arg for arg in node.all_input_nodes if len(arg.meta["val"].shape) > 1]  # A bias is one row for all.
+    else:
+        return False
+    return all(arg in repeated or _moves(arg) and torch.equal(rows := number(arg), rows[:1].expand_as(rows))
+               for arg in read)
+
+
+def _padded(nodes, panel, rows, number, kept):
+    """Return the device calls that the rows of panel below the first ones reach through nodes, or None.
 
     A device call that works on each row alone keeps them in the same rows, and the host crops them on every other
-    path. None says that a value holds one. A panel that the program returns has the rows in kept.
+    path. None says that a value holds one. A panel that the program returns has the rows in kept. Without a panel
+    each of the nodes stays.
     """
-    reached, values, seen = [], [(node, node)], set()
+    reached, values, seen = [], [(node, node) for node in nodes], set()
     for value, tile in values:
         if (value, tile) in seen:
             continue
@@ -170,7 +184,7 @@ def _padded(node, panel, rows, number, kept):
             if _moves(user):
                 if ((low <= number(user)) & (number(user) <= high)).any():
                     values.append((user, tile))
-            elif value is tile and _alone(user, tile, panel if tile is node else tile):
+            elif value is tile and _alone(user, tile, panel if panel and tile in nodes else tile):
                 reached.append(user)
                 values.append((user, user))
             elif user.op != "output" or value is not tile or kept.get(tile, 32) > rows:
@@ -232,7 +246,7 @@ def _replace(signature, old, new):
         signature.replace_all_uses(old.name, new.name)
 
 
-def _numbers(values):
+def _numbers(values, repeated=()):
     """Return the producing panels met so far, and a function that numbers the elements of a value.
 
     Each element of each producing panel has a number of its own from 1. The padding of a tile gives 0. Each
@@ -240,7 +254,7 @@ def _numbers(values):
     in values adds, since the model wrote it. The layout calls run on the numbers. A cast keeps them, except that
     a cast from FP32 to BF16 rounds: there only the lanes of a BF16 panel, which an earlier cast widened, and the
     padding of a tile keep theirs, and every other lane has a new number. A widened word that is no NaN rounds
-    to itself.
+    to itself. The rows of a panel in repeated hold the same words, so they have the numbers of the first one.
     """
     numbered, panels = {}, []
 
@@ -263,6 +277,8 @@ def _numbers(values):
         elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
             panels.append(node)
             value = torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
+            if node in repeated:
+                value = value[:1].expand(32, 32)
         else:
             value = other(node)
         numbered[node] = value
@@ -797,11 +813,35 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
         if plan and (cut or not plan.cuts):
             grades.update({node: words(node).masked_fill(lanes, 2) for node, lanes in plan.beside.items()})
             _retile(graph, signature, owners, calls, plan, start)
-    # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows and
-    # columns over padding, when no reader can tell the padding of the panel. Atlas clears it for a PACK or an exponent.
-    panels, number = _numbers(values)
     # The first of several places that return one panel keeps the most rows.
     kept = {node: rows for node, rows, _ in reversed(_returned(graph, shape))}
+    # A tile that starts with the one row of a value and is padding below it takes that row 32 times when each reader
+    # works on each row alone, up to where the host crops. Then the panels after it hold the row 32 times too, and a
+    # layout that repeats the row over the rows of another operand gives a panel that Atlas has already.
+    (_, number), repeated = _numbers(values), set()
+    for node in list(graph.nodes):
+        if node.target != aten.pad.default or _writes(node, values):
+            continue
+        row, size = node.args[0], node.meta["val"].shape
+        tiles = [node] if size == (32, 32) else list(node.users)
+        if (len(size) == 2 and size[0] == 32 and row.meta["val"].shape == (1, size[1])
+                and all(tile.meta["val"].shape == (32, 32) and _moves(tile) for tile in tiles)
+                and _padded(tiles, None, 1, number, kept) is not None):
+            with graph.inserting_before(node):
+                rows = graph.call_function(aten.expand.default, (row, [*size]))
+            rows.meta = dict(node.meta, val=row.meta["val"].expand(size))
+            owners[rows.name] = owners[node.name]
+            owners[node.name][owners[node.name].index(node.name)] = rows.name
+            node.replace_all_uses_with(rows)
+            graph.erase_node(node)
+    _, number = _numbers(values, repeated)
+    for node in graph.nodes:
+        if (node.op == "call_function" and not _moves(node) and getattr(node.meta["val"], "shape", None) == (32, 32)
+                and _alike(node, repeated, number)):
+            repeated.add(node)
+    # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows and
+    # columns over padding, when no reader can tell the padding of the panel. Atlas clears it for a PACK or an exponent.
+    panels, number = _numbers(values, repeated)
     cleared, ones, (_, known) = {}, {}, _words(values, constants)
 
     def clear(tile, panel, size):
@@ -839,7 +879,7 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
                 if not real.all():
                     grade, masked = known(panel), all(user.target in _MASKED for user in readers)
                     if (grade[~real] <= masked).all() or not grade[:rows, columns:].any() and (
-                            reached := _padded(node, panel, rows, number, kept)) is not None:
+                            reached := _padded([node], panel, rows, number, kept)) is not None:
                         pass  # The panel holds the word 0 there too, or no reader tells the padding apart.
                     elif masked:
                         panel = clear(node, panel, size)
