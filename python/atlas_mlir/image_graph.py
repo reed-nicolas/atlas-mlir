@@ -686,7 +686,9 @@ def order_by_plan(module, plan):
 def _ordered(text, program, plan, design):
     """The program with its calls in the order of a plan, and the images of the plan by their new places."""
     if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
-        text = rewrite(text, lambda module: order_by_plan(module, plan))
+        # The program is replaced here, so its own module takes the order and the text is not parsed for it.
+        order_by_plan(program.module, plan)
+        text = ir.print_generic(program.module)
         program = PlacedProgram(text, design)
     place = count()
     return text, program, {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
