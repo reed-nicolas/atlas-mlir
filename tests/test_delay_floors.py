@@ -176,6 +176,11 @@ def test_bank_and_disjoint_bank(design, name):
     program = image(design, ("LUI", {"rd": 1, "upper_immediate": bank >> 12}), (name, {}),
                     ("LW", {"rs1": 1}), ("DELAY", {"cycles": gap}), ("ADDI", {}), ("ECALL", {}))
     assert not check_floors(design, program)
+    # The offset of a vector access takes it from the start of the second bank to the start of the first.
+    for immediate, early in ((0, 0), (2048, 1)):
+        program = image(design, ("LUI", {"rd": 1, "upper_immediate": bank // 4 >> 12}), (name, {"rs1": 1, "immediate": immediate}),
+                        ("LW", {}), ("DELAY", {"cycles": gap}), ("ADDI", {}), ("ECALL", {}))
+        assert len(check_floors(design, program)) == early
 
 
 @pytest.mark.parametrize("name", ["VLOAD", "VSTORE", "VTRPOSE_XLU", "VREDSUM_BF16", "VREDMAX_BF16", "VREDMIN_BF16"])

@@ -58,7 +58,15 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
       g.out[from].push_back(index);
       g.in[to].push_back(index);
     };
+    // VLOADs issue in source order. The last one of a tile claims all its halves, so another tile may take a half's
+    // register only after it, and the wait before the first one covers a half that only its prefill wrote.
+    int lastLoad = -1;
     for (int i = 0; i < static_cast<int>(end - begin); ++i) {
+      if (nodes[i].op->opClass == OpClass::VLoad) {
+        if (lastLoad >= 0)
+          edge(lastLoad, i);
+        lastLoad = i;
+      }
       if (nodes[i].op->opClass == OpClass::DmaWait) {
         waits.push_back(i);
       } else if (nodes[i].op->opClass == OpClass::DmaLoad ||

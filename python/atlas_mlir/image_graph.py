@@ -272,8 +272,8 @@ def _pack_words(rows, copied):
 
 
 def _loop_words(rows, chains, capacity):
-    """About the words that a loop takes, fitted to compiled loops: 28 for each K step of a held line, 53 for a pack, and
-    for each end of a round 30 and 16 for each held line, which end its chains.
+    """About the words that a loop takes, fitted to compiled loops: 23 for each K step of a held line, 50 for a pack, and
+    for each end of a round 28 and 12 for each held line, which end its chains.
 
     All rounds share one end where every held line keeps its scales and biases from round to round, as `layoutLoop`
     decides. Otherwise each round has its own. An image whose tiles fit the indexed window becomes straight code.
@@ -287,7 +287,7 @@ def _loop_words(rows, chains, capacity):
         ends = 1
     line = {v.owner for v in chains[0]["row"]}
     packs = rows if side == "row" else [row for row in rows if row.call in line]
-    return 100 + 28 * held * steps + _pack_words(packs, 53) + ends * (30 + 16 * held)
+    return 100 + 23 * held * steps + _pack_words(packs, 50) + ends * (28 + 12 * held)
 
 
 def _looped(program, rows, capacity):
