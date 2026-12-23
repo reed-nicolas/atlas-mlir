@@ -1704,7 +1704,8 @@ def _packed_between(design, pack, rows, columns, depth):
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):
     from atlas_mlir import image_graph
-    from atlas_mlir.image_graph import _looped, _ordered, gather_products, image_capacity, plan_images
+    from atlas_mlir.image_graph import (_looped, _ordered, gather_products, image_capacity, order_by_plan, plan_images,
+                                        rewrite)
 
     design, cases = deployed
     pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
@@ -1720,7 +1721,12 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     order = gather_products(program, capacity)
     assert order == [i for i in range(540) if i % 9 != 8] + list(range(8, 540, 9))
     assert not loops(program)
-    _, program, _ = _ordered(text, program, {tuple(order): "program"}, design)
+    plan, parsed, parse = {tuple(order): "program"}, [], ir.parse
+    expected = rewrite(text, lambda module: order_by_plan(module, plan))
+    with monkeypatch.context() as patch:
+        patch.setattr(ir, "parse", lambda source, **options: parsed.append(source) or parse(source, **options))
+        ordered, program, _ = _ordered(text, program, plan, design)
+    assert parsed == [ordered] and ordered == expected != text  # Only the new text is parsed.
     assert loops(program) == [tuple(range(480))]
     assert gather_products(program, capacity) == list(range(540))
 
