@@ -318,6 +318,7 @@ def test_a_launch_needs_fewer_cycles_than_the_host_polls(cumsum, tmp_path, monke
     from atlas_mlir.exactness import penguin_model
     from atlas_mlir_native.authored_application import MAX_POLLS
 
+    assert MAX_POLLS == penguin_model.IMAGE_MAX_CYCLES
     run_at = penguin_model.run_at
 
     def slow(*args, **kwargs):

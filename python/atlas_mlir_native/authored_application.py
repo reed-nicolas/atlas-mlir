@@ -30,9 +30,9 @@ from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeAc
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
 
-# A poll takes at least one device cycle, so a launch must need fewer cycles. This is about twice the longest launch known,
-# and a hung device is reported after some 10 s, at 240 host cycles for a poll and 500 MHz.
-MAX_POLLS = 20_000_000
+# A poll takes at least one device cycle, so a launch must need fewer cycles. This equals IMAGE_MAX_CYCLES of the Penguin
+# check, and a hung device is reported after some 24 s, at 240 host cycles for a poll and 500 MHz.
+MAX_POLLS = 50_000_000
 
 
 def _native_object_flags(triple, ops):
