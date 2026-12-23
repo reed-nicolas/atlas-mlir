@@ -889,6 +889,60 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
                 for reader in reached or readers:  # The reference checks the domain of the real lanes.
                     real = rows, 32 if reached else columns
                     reader.meta["real"] = [*map(min, real, reader.meta.get("real", real))]
+    # When all tiles of a joined row lie in one part, they are cut from it and do not wait for the others. The join goes
+    # when nothing else reads it. An expand or a slice that the model wrote is a site, and keeps its value.
+    for node in list(graph.nodes):
+        if (node.target != aten.expand.default or node.name in values or node.args[0].target != aten.cat.default
+                or any(part.meta["val"].ndim != 2 for part in node.args[0].args[0])):
+            continue
+        (cat, size), first = node.args, 0
+        (parts, *dim), tiles = cat.args, [user for user in node.users if user.users]
+        if len(size) != 2 or dim not in ([1], [-1]) or any(
+                user.target != aten.slice.Tensor or user.name in values or user.args[1] != 1 for user in node.users):
+            continue
+        for part in parts:
+            width = part.meta["val"].shape[1]
+            if tiles and all(first <= tile.args[2] and tile.args[3] <= first + width for tile in tiles):
+                break
+            first += width
+        else:
+            continue
+        (panels, number), alone = _numbers(values), len(cat.users) == 1
+        # Lowering drops a call that nothing reads. So the join stays when it is all that reads a call of Atlas, or a
+        # layout that is not folded below, since it is off the panels.
+        stays, gone, pending = alone and owners[cat.name] != [cat.name], {cat}, [*parts] if alone else []
+        while pending and not stays:
+            other = pending.pop()
+            if other is not part and other.op == "call_function" and set(other.users) <= gone:
+                stays = not _moves(other) or bool(number(other).min() <= 0)
+                gone.add(other)
+                pending += other.all_input_nodes
+        if stays:
+            continue
+        for tile in list(node.users):
+            if tile in tiles:
+                tile.args = node, 1, tile.args[2] - first, tile.args[3] - first
+            else:
+                owners[tile.name].remove(tile.name)
+                graph.erase_node(tile)
+        node.args = part, [size[0], width]
+        node.meta["val"] = part.meta["val"].expand(size[0], width)
+        if alone:
+            names, places, before = [], [], 0
+            for part in parts:
+                lanes = number(part)
+                if lanes.min() > 0:
+                    used, index = ((lanes - 1) // 1024).unique(return_inverse=True)
+                    places.append(before + 1024 * index + (lanes - 1) % 1024 + 1)
+                    names += [panels[k].name for k in used.tolist()]
+                    before += 1024 * len(used)
+                else:  # The part has its words itself.
+                    places.append(before + torch.arange(lanes.numel()).reshape(lanes.shape) + 1)
+                    names.append(part.name)
+                    before += lanes.numel()
+            joined[id(owners[cat.name])] = names, torch.cat(places, 1)
+            owners[cat.name].remove(cat.name)
+            graph.erase_node(cat)
     # A layout call that nothing reads any more is folded. check_sites puts the value of its site together
     # from the panels and the element numbers returned here.
     final = {id(owners[node.name]): node for node in graph.nodes if node.name in owners}
@@ -1000,7 +1054,7 @@ def check_sites(replay, captured, lineage, joined):
     for site, (names, number) in joined.items():
         value = wide(torch.cat([panels[name].reshape(-1) for name in names])[number - 1])
         held.setdefault(site, {})[key(value)] = value
-        moved.update((site, owners[name]) for name in names)  # The panels are clamped when a ReLU holds them.
+        moved.update((site, owners.get(name)) for name in names)  # The panels are clamped when a ReLU holds them.
     sites = {n: wide(v) for n, v in replay.env.items() if n.name in lineage and isinstance(v, torch.Tensor)}
     find = {n: held.get(n.name, {}).get(key(v)) for n, v in sites.items()}
     for node, value in sites.items():
