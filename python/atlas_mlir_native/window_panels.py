@@ -961,15 +961,17 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
                 for reader in reached or readers:  # The reference checks the domain of the real lanes.
                     real = rows, 32 if reached else columns
                     reader.meta["real"] = [*map(min, real, reader.meta.get("real", real))]
-    # Where Atlas has the panels of the other parts of a joined row, its tiles are cut from the one part that they need,
-    # so the host does not wait for the others. The join goes when nothing else reads it.
+    # When all tiles of a joined row lie in one part, they are cut from it and do not wait for the others. The join goes
+    # when nothing else reads it. An expand or a slice that the model wrote is a site, and keeps its value.
     for node in list(graph.nodes):
-        if node.target != aten.expand.default or node.args[0].target != aten.cat.default:
+        if (node.target != aten.expand.default or node.name in values or node.args[0].target != aten.cat.default
+                or any(part.meta["val"].ndim != 2 for part in node.args[0].args[0])):
             continue
         (cat, size), first = node.args, 0
         (parts, *dim), tiles = cat.args, [user for user in node.users if user.users]
         if len(size) != 2 or dim not in ([1], [-1]) or any(
-                user.target != aten.slice.Tensor or user.args[1] != 1 for user in node.users):
+                user.target != aten.slice.Tensor or user.name in values or len(user.args) != 4 or user.args[1] != 1
+                for user in node.users):
             continue
         for part in parts:
             width = part.meta["val"].shape[1]
@@ -977,6 +979,12 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
                 break
             first += width
         else:
+            continue
+        (panels, number), alone = _numbers(values), len(cat.users) == 1
+        # Lowering drops a call that nothing reads. So the join stays when it would leave one, a part off the panels.
+        if alone and (owners[cat.name] != [cat.name] or any(
+                other.op == "call_function" and other is not part and len(other.users) == 1 and number(other).min() <= 0
+                for other in parts)):
             continue
         for tile in list(node.users):
             if tile in tiles:
@@ -986,8 +994,8 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
                 graph.erase_node(tile)
         node.args = part, [size[0], width]
         node.meta["val"] = part.meta["val"].expand(size[0], width)
-        if not cat.users and owners[cat.name] == [cat.name]:
-            (panels, number), names, places, before = _numbers(values), [], [], 0
+        if alone:
+            names, places, before = [], [], 0
             for part in parts:
                 lanes = number(part)
                 if lanes.min() > 0:
