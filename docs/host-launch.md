@@ -207,9 +207,6 @@ driver (`add52b0a7c96d72e0079b7938e07ca5080871e82`).
 
 ## Limits
 
-- Nothing here has run on an FPGA or on the integrated Shuttle + Atlas SoC. The
-  host ELFs have been linked and inspected; device programs have run on the
-  standalone Atlas core only.
 - No bitstream has been bound. The address map comes from RTL and SoC sources.
   The available `AtlasRocketConfig` Verilator build cannot be used: its map has
   no Atlas IMEM or CSR ranges and its DRAM ends at `0x90000000`.

@@ -673,6 +673,77 @@ int run(const void *const *in, uint8_t *data, int direct, int count, const atlas
         assert (port[size:] == 0xA5).all()
 
 
+@pytest.mark.parametrize("place, off, status", [(0, 0, 0), (0, 64, -2), (16, 0, -2)])
+@pytest.mark.parametrize("step", [64, 1536])
+def test_a_tile_that_stands_in_place_is_not_copied(tmp_path, step, place, off, status):
+    """Atlas reads it at the address in its program, so a launch with another or an odd pointer fails before it starts."""
+    import ctypes
+
+    from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
+    from atlas_mlir_native.launch_link import Launch
+
+    port = dict(address=0x90010040 + place, bytes=2048, layout="bf16_column_halves", reserved=0x90001000, step=step)
+    launch = Launch(("image",), bytes(8), (dict(inputs=[port], outputs=[]),), ((0, port),), ())
+    text = _placed_source("phase", launch, 32, (0,), (), [[(0, 128, step, 32)]])
+    assert f"{{0, 32, 32, 32, 0, 128, {step}, 2}}" in text and f"{{{port['address']}u, {31 * step + 64}u, ATLAS_HOST_DEVICE_READ}}" in text
+    library = _library(tmp_path, """#include "atlas_host.h"
+#include <string.h>
+""" + _TRANSFER % 2048 + _MOVE + text + """
+int started;
+int atlas_host_direct_memory_write(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; (void)at; (void)from; (void)n; return 0; }
+int atlas_host_direct_memory_read(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; (void)at; (void)to; (void)n; return 0; }
+uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
+atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) { (void)h; (void)b; (void)n; ++started; return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_wait(atlas_host *h, size_t n) { (void)h; (void)n; return ATLAS_HOST_OK; }
+int run(uintptr_t at) {
+  static atlas_host host;
+  atlas_authored_context ctx = {&host, {atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0}, 1};
+  return phase(&ctx, (const void *[]){(const void *)at}, 0);
+}
+""")
+    # Nothing of this process is at these addresses, so a copy would end it.
+    assert library.run(ctypes.c_size_t(port["address"] - 128 + off)) == status
+    assert ctypes.c_int.in_dll(library, "started").value == (status == 0)
+
+
+def test_only_a_tile_whose_rows_all_stand_in_one_tensor_is_read_in_place():
+    from atlas_mlir_native.authored_application import _standing
+    from merlin.compiler.frontend import ir
+
+    tile, codes = "tensor<32x32xbf16>", "tensor<32x32xi8>"
+    names = ["whole", "short", "dense", "cut", "repeated", "pieces", "odd", "entry", "view", "constant", "stored", "ranged", "codes"]
+    made = [name for name in names if name not in ("entry", "view", "constant", "stored")]
+    types = [codes if name == "codes" else tile for name in made]
+    text = f"""
+func.func private @host() -> ({", ".join(types)})
+func.func private @first({tile}) -> {tile}
+func.func private @image({", ".join([tile] * 12)}, {codes}) -> {tile}
+func.func @forward(%entry: {tile}, %view: {tile}, %constant: {tile}) -> {tile} {{
+  {", ".join("%" + name for name in made)} = func.call @host() : () -> ({", ".join(types)})
+  %stored = func.call @first(%whole) : ({tile}) -> {tile}
+  %a = func.call @image({", ".join("%" + name for name in names)}) : ({", ".join([tile] * 12)}, {codes}) -> {tile}
+  func.return %a : {tile}
+}}"""
+    ports = [dict(address=0x90000000 + 2048 * i, bytes=1024 if name == "codes" else 2048) for i, name in enumerate(names)]
+    ranged = ports[names.index("ranged")]["address"]
+    abi = dict(inputs=ports, outputs=[], loop=dict(input_base=ranged, input_bytes=4096))
+    pieces = dict(dense=[(0, 32, 1536, 32)], cut=[(0, 0, 1536, 31)], repeated=[(0, 0, 0, 32)], pieces=[(0, 0, 128, 16), (1, 0, 128, 16)],
+                  odd=[(0, 0, 144, 32)])
+
+    def found(text, short="short"):
+        block = ir.entry_function(ir.parse(text)).body.block
+        entry, view, _ = block.args
+        host, _, call, *_ = block.ops
+        made_rows = {v: 31 if name == short else 32 for name, v in zip(made, host.results, strict=True) if name not in pieces}
+        views = {view: [("input", 64, 4096, 32)]} | {v: pieces[name] for name, v in zip(made, host.results) if name in pieces}
+        return {names[i]: step for i, step in _standing(call, abi, views, {entry: 32, view: 32} | made_rows).items()}
+
+    assert found(text) == dict(whole=64, dense=1536, entry=64, view=4096)
+    assert found(text, short="whole") == dict(short=64, dense=1536, entry=64, view=4096)
+    ports[0]["logical_bytes"] = 1984  # the launch clears the last row of the port
+    assert found(text) == dict(dense=1536, entry=64, view=4096)
+
 def test_a_tile_that_a_host_step_or_an_output_needs_is_not_only_launched():
     from atlas_mlir_native.launch_link import only_launched
     from merlin.compiler.frontend import ir
@@ -1328,10 +1399,10 @@ def test_the_window_ends_where_the_constants_of_the_images_start(tmp_path):
     first = end - len(arena)
 
     def layout(*inputs):
-        ports = [dict(address=a, bytes=n) for a, n in inputs], [dict(address=base + 4096, bytes=2048)]
+        ports = [dict(address=a, bytes=n, **more) for a, n, more in inputs], [dict(address=base + 4096, bytes=2048)]
         return _layout([], [], {}, {}, [bytes(4)], [ports], clock=1, workspace_bytes=64, calls=[], onchip=False, arena=arena)
 
-    deployment, (plan,), *_ = layout((base, 1024), (first, 1024), (first + 1024, 1024), (first + 4096, 2048))
+    deployment, (plan,), *_ = layout((base, 1024, {}), (first, 1024, {}), (first + 1024, 1024, {}), (first + 4096, 2048, {}))
     assert deployment["window"] == deployment["provider"]["window"] == dict(address=base, bytes=first - base)
     row = dict(address=first, bytes=8192, sha256=sha256(arena).hexdigest())
     assert deployment["resident"] == dict(row, path="handoff/resident.bin", loads=[dict(row, name="constants")])
@@ -1347,9 +1418,12 @@ def test_the_window_ends_where_the_constants_of_the_images_start(tmp_path):
     deployment["provider"]["reservations"][1]["bytes"] = 2049
     with pytest.raises(AssertionError, match="reservation overlaps a published buffer"):
         memory_windows(deployment)
-    for port in ((first - 32, 1024), (end - 32, 1024)):
+    # The last row of a tile that is read in place stands 31 steps behind the first one.
+    rows = dict(reserved=base + 8192, step=4096, layout="row_major")
+    layout((base, 1024, {}), (first - 31 * 4096 - 64, 2048, rows))
+    for port in ((first - 32, 1024, {}), (end - 32, 1024, {}), (first - 31 * 4096, 2048, rows)):
         with pytest.raises(ValueError, match="leaves the device window"):
-            layout((base, 1024), port)
+            layout((base, 1024, {}), port)
 
 
 @pytest.mark.parametrize("address, length, refused", [

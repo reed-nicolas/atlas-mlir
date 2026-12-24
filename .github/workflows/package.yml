@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 env:
   ATEN_CPU_CAPABILITY: default
-  MERLIN_REVISION: 9c54da4c7bc68d3e7327992c2b54c373475e1ee3
+  MERLIN_REVISION: 4d1d32b50cd148c6375849bf95a234671edf5656
 jobs:
   build:
     runs-on: ubuntu-24.04
