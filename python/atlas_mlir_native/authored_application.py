@@ -24,7 +24,7 @@ from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import (
-    RELAYED, _pieces, in_place, launch_groups, link_launch, only_launched, place_launches, row_spans, symbol)
+    RELAYED, _pieces, in_place, launch_groups, link_launch, odd_inputs, only_launched, place_launches, row_spans, symbol)
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -1066,9 +1066,12 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = frozenset(() if onchip else (v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"))
 
-    # These launches read such a tensor in place. Their words are ready for any place before the launches are filled.
+    # These launches read such a tensor in place, or a tile between two others of a loop. Their words are ready for any place
+    # before the launches are filled.
+    odd = odd_inputs(list(block.ops)[:-1], images)
     for call in () if onchip else list(block.ops)[:-1]:
-        if (name := symbol(call)) in images and (stands := _standing(call, images[name][0].abi, views, live_rows)):
+        if (name := symbol(call)) in images and (
+                stands := odd.get(name, {}) | _standing(call, images[name][0].abi, views, live_rows)):
             if len((ready := in_place(images[name][0], stands, design)).code) <= capacity:
                 images = images | {name: (ready, images[name][1])}
     groups = launch_groups(list(block.ops)[:-1], images, capacity, design, moves, fixed)
@@ -1156,7 +1159,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         where.update((slot, at["address"] + first) for slot, first in firsts.items())
     for number, (index, group, entry, pointers) in enumerate(waiting):
         if buffers := {v: where[slots[at]] + first for call in group
-                       for v, port in zip(call.arguments, images[symbol(call)][0].abi["inputs"], strict=True) if "step" in port
+                       for v, port in zip(call.arguments, images[symbol(call)][0].abi["inputs"], strict=True) if port.get("step")
                        for at, first, *_ in views.get(v) or [(v, 0)]}:
             launches[number] = link_launch(group, images, design, table, buffers)
         launch = launches[number]

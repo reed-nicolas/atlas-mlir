@@ -10,7 +10,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, join_images, launch_groups, link_launch, moved_transfers, place_launches)
+    SLOT_BYTES, WINDOW, join_images, launch_groups, link_launch, moved_transfers, place_launches, symbol)
 
 BASE = 0x90000000
 GRAPH = """
@@ -527,9 +527,9 @@ def constant(register, value):
             ("ADDI", dict(rd=register, rs1=register, immediate=value & 0xFFF))][:1 + bool(value & 0xFFF)]
 
 
-def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, extra=()):
-    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand a slot of a
-    launch apart, as the compiler places them."""
+def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, apart=SLOT_BYTES, extra=()):
+    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand APART bytes from
+    each other, SIZE as the compiler places those of a product."""
     first, last = bases or (constant(18, streamed), constant(19, output))
     transfer = dict(host_address_register=7, local_address_register=4, size_register=9)
     body = [("ADDI", dict(rd=7, rs1=18, immediate=0)), ("DMA_LOAD_ANY", dict(channel=0, **transfer)),
@@ -538,13 +538,13 @@ def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SI
             ("ADD", dict(rd=18, rs1=18, rs2=22)), ("ADD", dict(rd=19, rs1=19, rs2=23)),
             ("ADDI", dict(rd=20, rs1=20, immediate=1))]
     words = [*constant(9, SIZE), ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), *constant(4, 0x20000), *first, *last,
-             *constant(22, step), *constant(23, SLOT_BYTES), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
+             *constant(22, step), *constant(23, apart), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
              ("SLTIU", dict(rd=21, rs1=20, immediate=2)), ("BNE", dict(branch(5)[1], rs1=21, rs2=0)), NOP,
              ("ADDI", dict(rd=1, rs1=0, immediate=1)), *COMPLETION, *body, jump(-len(body) - 6), NOP]
     code = b"".join(struct.pack("<I", isa.encode(design.isa["instructions"], *word)) for word in words)
-    ports = [[dict(index=i, address=base + apart * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
-             for base, apart in ((streamed, SIZE), (output, SLOT_BYTES))]
-    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * SLOT_BYTES)
+    ports = [[dict(index=i, address=base + far * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
+             for base, far in ((streamed, SIZE), (output, apart))]
+    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * apart)
     return SimpleNamespace(code=code, abi=dict(geometry=dict(input_base=BASE), inputs=ports[0], outputs=ports[1], loop=ranges))
 
 
@@ -622,6 +622,55 @@ def test_a_port_without_an_addi_needs_a_whole_slot(design, following):
     assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 2]
     with pytest.raises(ValueError, match="does not use its slot"):
         link(calls, images, design)
+
+
+@pytest.mark.parametrize("following, odd", [(both("%b, %a"), "%b"), (ones("%b"), "%b"), (ones("%y"), "%y")])
+def test_a_tile_between_two_others_of_a_loop_is_read_with_an_addi(design, following, odd):
+    from dataclasses import make_dataclass
+
+    image = make_dataclass("Image", ["code", "abi"], frozen=True)
+    calls, images = loops(design, following, apart=SIZE)
+    images = {name: (image(made.code, made.abi), None) for name, (made, _) in images.items()}
+    value = calls[0].results[1] if odd == "%b" else calls[0].arguments[1]
+    reader, number = symbol(calls[1]), list(calls[1].arguments).index(value)
+    assert launch_link.odd_inputs(calls, images) == {reader: {number: 0}}
+    full = sum(len(images[symbol(call)][0].code) for call in calls)
+    assert [len(group) for group in launch_groups(calls, images, full, design)] == [1, 2]
+    ready = images | {reader: (launch_link.in_place(images[reader][0], {number: 0}, design), None)}
+    more = sum(len(ready[symbol(call)][0].code) for call in calls) - full
+    # The new words count, so the launch ends before an image that no longer fits.
+    assert more == 4 * [symbol(call) for call in calls].count(reader)
+    assert len(launch_groups(calls, ready, full, design)) == 2 and launch_groups(calls, ready, full + more, design) == [calls]
+    launch, tiles = link(calls, ready, design), b"".join(bytes([n]) * SIZE for n in (1, 2))
+    assert launch.record["in_place"] == [[[number, 0]] if symbol(call) == reader else [] for call in calls]
+    places, after, _ = executed(launch.code, tiles.ljust(1 << 16, b"\0"))
+    # The first loop copies both tiles, and the odd one lies 2,048 bytes behind the first.
+    first = 0 if odd == "%y" else 4096
+    assert after[4096:][:2 * SIZE] == tiles and places[4:][number] == first + SIZE
+
+
+@pytest.mark.parametrize("launches", [1, 2])
+def test_one_tile_has_a_reader_in_its_port_and_one_in_place(design, launches):
+    """Both need the ADDI for a tile between two others of a loop, and only one of them loads it from the host's buffer."""
+    from dataclasses import make_dataclass
+
+    image = make_dataclass("Image", ["code", "abi"], frozen=True)
+    calls, images = loops(design, ones("%y").replace("@one(%c)", "@first(%y)"), apart=SIZE)
+    images = {name: image(made.code, made.abi) for name, (made, _) in (images | {"first": (program(design, 1), None)}).items()}
+    assert launch_link.odd_inputs(calls, {name: (made, None) for name, made in images.items()}) == {"one": {0: 0}, "first": {0: 0}}
+    for name, number in ("loop", 1), ("one", 0), ("first", 0):
+        images[name].abi["inputs"][number]["layout"] = "row_major"
+    wanted = {"loop": {}, "two": {}, "one": {0: 0}, "first": {0: 64}}
+    ready = {name: (launch_link.in_place(made, wanted[name], design), None) for name, made in images.items()}
+    place, y = BASE + 0xA340, calls[0].arguments[1]
+    groups = [calls] if launches == 1 else [calls[:2], calls[2:]]
+    linked = [link(group, ready, design, buffers={y: place}) for group in groups]
+    assert [taken for launch in linked for taken in launch.record["in_place"]] == [[], [[0, 0]], [[0, 64]]]
+    # The host writes the tile once for the loop and its reader, and the other one takes it where it stands.
+    ports = [(port["address"] - BASE, "reserved" in port) for launch in linked for value, port in launch.inputs if value is y]
+    assert ports == [(SIZE, False), (place - BASE, True)]
+    loads = [address - BASE for launch in linked for name, address in transfers(design, launch.code) if name == "DMA_LOAD_ANY"]
+    assert loads[-2:] == [SIZE, place - BASE]
 
 
 FIXED = [("SW", dict(rs1=0, rs2=7, immediate_low=0, immediate_high=0))]  # An image with this word cannot move.
