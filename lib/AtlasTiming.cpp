@@ -750,7 +750,9 @@ Footprint mlir::atlas::timing::footprintOf(const Instr &in,
     // The modeled launch takes the local VMEM port one cycle after
     // issue. Completion ownership above separately protects the data
     // until the wait. A disjoint VLOAD/VSTORE can still contend for
-    // this port when the two byte ranges are in the same bank.
+    // this port when the two byte ranges are in the same bank. The
+    // RTL then makes the DMA wait for its grant and loses nothing, so
+    // this hold is stricter than the hardware needs.
     if (addr && bytes && *addr + *bytes <= kAtlasVmemBytes) {
       int first = *addr / kVmemBankBytes;
       int last = (*addr + *bytes - 1) / kVmemBankBytes;
