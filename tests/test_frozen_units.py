@@ -1473,6 +1473,188 @@ def test_a_reader_of_each_row_alone_takes_a_tile_with_rows_of_padding(use, tile)
             _Reference(program.module(), garbage_collect_values=False).run(*inputs)
 
 
+def _row_product(m, x, y):
+    left = _call.pack_fp8(_call.unary(x, "silu", m.pin), 127)
+    right = _call.pack_fp8(y, 127)
+    first = torch.ops.merlin_contract.tile(left, right, *m.identity)
+    return _call.bias_bf16(torch.ops.merlin_contract.tile(left, right, *m.identity, first) * 0.5, m.bias)
+
+
+class _Row(_Tail):
+    """A site reads one row over padding, and a layout repeats its first row for a product with 24 rows."""
+    def __init__(self, use, design):
+        super().__init__(use, design)
+        self.register_buffer("bias", torch.arange(32).bfloat16())
+        self.register_buffer("exponent", torch.ones(1, 1, dtype=torch.int32))
+
+    def forward(self, row, y):
+        made = self.use(self, torch.nn.functional.pad(row, (0, 0, 0, 31)), y)
+        tile, *others = made if isinstance(made, tuple) else (made,)
+        repeated = tile[:1].expand(24, 32)
+        return _call.mul_bf16(y, torch.nn.functional.pad(repeated, (0, 0, 0, 8)))[:24], *others
+
+
+@pytest.mark.parametrize("use, repeats, taken", [
+    (_row_product, True, True),
+    (lambda m, x, y: _call.bias_bf16(x, None, 0x3f80), True, True),
+    (lambda m, x, y: _call.mul_bf16(x, _call.unary(x, "sigmoid", m.pin)), True, True),
+    (lambda m, x, y: _call.softmax(x, m.pin), True, True),
+    # Each reader works on a row alone, but the rows of the other operand differ.
+    (lambda m, x, y: _call.mul_bf16(_call.unary(x, "silu", m.pin), y), True, False),
+    (lambda m, x, y: _product(m, x, y, _product(m, y, y)) * 0.5, True, False),
+    # These read or write other rows, so the zeros stay.
+    (lambda m, x, y: _product(m, y, x) * 0.5, False, False),
+    (lambda m, x, y: _call.transpose_fp8(_call.pack_scaled(x, m.exponent)).to(torch.bfloat16), False, False),
+    (lambda m, x, y: (_call.unary(x, "silu", m.pin), _call.peak_exponent(x)), False, False),
+    (lambda m, x, y: (z := _call.unary(x, "sigmoid", m.pin), z), False, False),
+], ids="product one lanes softmax other partial right turned exponent returned".split())
+def test_one_row_is_repeated_when_each_reader_works_on_each_row_alone(use, repeats, taken):
+    """The panels after the row hold it 32 times then, so the product reads one of them and no layout of the host."""
+    from atlas_mlir_native import window_panels
+
+    activate()
+    model = _Row(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    row, y = (torch.randn(rows, 32, generator=torch.Generator().manual_seed(3)).bfloat16() for rows in (1, 32))
+    program = torch.export.export(model, (row, y))
+    expected = program.module()(row, y)
+    calls = [n for n in program.graph.nodes if n.op == "call_function"]
+    at = next(i for i, node in enumerate(calls) if node.target == torch.ops.aten.expand.default)
+    names = [node.name for node in calls]
+    window_panels.panelize(program, {"site": names[:at], "repeat": [names[at]], "scale": names[at + 1:]})
+    pads = [node for node in program.graph.nodes if node.target == torch.ops.aten.pad.default and node.args[1] == [0, 0, 0, 31]]
+    assert bool(pads) != repeats
+    # The product with the 24 rows is the one after which the program crops.
+    scale = next(node for node in reversed(program.graph.nodes) if node.target == _call.mul_bf16.default)
+    assert (scale.args[1].target not in window_panels._LAYOUT) == taken
+    for kept, value in zip(expected, program.module()(row, y), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+
+
+@pytest.mark.parametrize("parts, cut, held", [
+    (lambda made, more, last, y: [made[:1], more[:, :64]], "slice", ["unary", "slice"]),
+    (lambda made, more, last, y: [made[:1], more], "more", ["unary", "more"]),
+    # The numbers of the last part start after those of the input before it.
+    (lambda made, more, last, y: [made[:1], more, last], "more", ["unary", "more", "last"]),
+    # Nothing else reads this slice, so it cannot stay without the join.
+    (lambda made, more, last, y: [made[:1], more, y[:1]], "more", None),
+    # A border between two parts lies in a tile.
+    (lambda made, more, last, y: [made[:1, :16], more], "cat", None),
+    (lambda made, more, last, y: [made[:1], more[:, :48], last], "cat", None),
+], ids="slice input between left start end".split())
+@pytest.mark.parametrize("read", [False, True])
+def test_the_tiles_of_one_part_of_a_row_do_not_wait_for_the_other(parts, cut, held, read):
+    """Atlas has the first tile already. The join stays when a tile needs two parts, or when something else reads it."""
+    from atlas_mlir_native import window_panels
+
+    class Joined(_Tail):
+        def forward(self, row, more, last, y):
+            made = _call.unary(torch.nn.functional.pad(row, (0, 0, 0, 31)), "silu", self.pin)
+            whole = torch.cat(parts(made, more, last, y), -1)
+            wide = torch.nn.functional.pad(whole, (0, 0, 0, 31))
+            tiles = tuple(_call.mul_bf16(_call.unary(wide[:, i:i + 32], "silu", self.pin), y)[:1] for i in (0, 32, 64))
+            return (*tiles, whole) if read else tiles
+
+    activate()
+    model = Joined(None, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    inputs = tuple(torch.randn(rows, width, generator=torch.Generator().manual_seed(3)).bfloat16()
+                   for rows, width in ((1, 32), (1, 80), (1, 32), (32, 32)))
+    program = torch.export.export(model, inputs)
+    names, calls = [n.name for n in program.graph.nodes if n.op == "call_function"], program.graph.nodes
+    unary, cat = names.index("unary"), names.index("cat")
+    origins = {"unary": names[:unary + 1], "parts": names[unary + 1:cat], "cat": ["cat"], "rest": names[cat + 1:]}
+    replay = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    joined = window_panels.panelize(program, origins)
+    rows = [node.args[0] for node in calls if node.target == torch.ops.aten.expand.default]
+    assert rows[0].name == "row" and len(rows) == 2 and rows[1].name.rsplit("_", 1)[0] == (cut if held or read else "cat")
+    # Lowering drops a call that nothing reads, so none is left. The value of the join is known from its parts.
+    assert all(node.users for node in calls if node.op == "call_function")
+    gone = held and not read
+    assert origins["cat"] == ([] if gone else ["cat"])
+    assert ("cat" in joined) == bool(gone) and (not gone or [n.rsplit("_", 1)[0] for n in joined["cat"][0]] == held)
+    captured = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    for kept, value in zip(replay.run(*inputs), captured.run(*inputs), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+    lineage = {"cat": origins["cat"]}  # An export has no padded rows, so only the join is the same value here.
+    joined = {site: value for site, value in joined.items() if site == "cat"}
+    assert not window_panels.check_sites(replay, captured, lineage, joined)
+    if gone:
+        last = next(n for n in captured.env if n.name == joined["cat"][0][-1])
+        captured.env[last] = captured.env[last] + 1
+        assert window_panels.check_sites(replay, captured, lineage, joined) == ["cat"]
+
+
+@pytest.mark.parametrize("flat, unread, site", [
+    (False, False, None), (True, False, None), (False, True, None), (False, False, "expand"), (False, False, "slices"),
+], ids="cut flat unread expand slices".split())
+def test_a_joined_row_is_cut_only_where_the_capture_repeats_and_cuts_it(flat, unread, site):
+    """Its parts have two dimensions, no call of Atlas is left unread, and no call of the model changes its value."""
+    from atlas_mlir_native import window_panels
+
+    class Joined(_Tail):
+        def forward(self, row, more, y):
+            made = _call.unary(row.expand(32, 32), "silu", self.pin)
+            whole = torch.cat([made[0], more[0]] if flat else [made[:1], more], -1)
+            wide = whole.expand(32, 96)
+            tiles = wide[:, 64:96] if unread else wide[:, :32], wide[:, 32:64]
+            return tuple(_call.mul_bf16(_call.unary(tile, "silu", self.pin), y) for tile in tiles)
+
+    activate()
+    model = Joined(None, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    inputs = tuple(torch.randn(rows, width, generator=torch.Generator().manual_seed(3)).bfloat16()
+                   for rows, width in ((1, 32), (1, 64), (32, 32)))
+    program = torch.export.export(model, inputs)
+    expected = program.module()(*inputs)
+    names = [n.name for n in program.graph.nodes if n.op == "call_function"]
+    wide, = next(n for n in program.graph.nodes if n.name == "cat").users
+    own = {None: [], "expand": [wide.name], "slices": [n.name for n in wide.users]}[site]
+    first = names.index("cat")
+    origins = {"made": names[:first], "cat": ["cat"], **{name: [name] for name in own}}
+    origins["rest"] = [name for name in names[first + 1:] if name not in own]
+    window_panels.panelize(program, origins)
+    assert bool(origins["cat"]) == bool(flat or unread or site)
+    assert all(node.users for node in program.graph.nodes if node.op == "call_function")
+    for kept, value in zip(expected, program.module()(*inputs), strict=True):
+        assert torch.equal(kept.contiguous().view(torch.uint8), value.contiguous().view(torch.uint8))
+
+
+class _Repeated(torch.nn.Module):
+    """The model repeats a joined row and slices it itself, so each of these calls is a site."""
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, row, more):
+        silu, wide = torch.nn.functional.silu, self.join(torch.nn.functional.silu(row), more).expand(32, 96)
+        return self.linear(x) * silu(wide[:, :32]) * silu(self.cut(wide))
+
+    def join(self, *parts):
+        return torch.cat(parts, -1)
+
+    def cut(self, wide):
+        return wide[:, 32:64]
+
+
+class _RepeatedFlat(torch.nn.Module):
+    """Capture repeats this row itself, for the lanes of the product, and its parts have one dimension."""
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 96, bias=False)
+
+    def forward(self, x, row, more):
+        return self.linear(x) * torch.cat([torch.nn.functional.silu(row)[0], more[0]], -1)
+
+
+class _RepeatedStep(_Repeated):
+    def cut(self, wide):
+        return wide[:, 32:96:2]
+
+
+@pytest.mark.parametrize("module", [_Repeated, _RepeatedFlat, _RepeatedStep])
+def test_a_joined_row_that_the_model_cuts_or_joins_flat_keeps_its_calls(module, tmp_path):
+    source = _export(tmp_path / "source", module=module, shapes=[(32, 32), (1, 32), (1, 64)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+
+
 def _tail_graph(use, shape=None, tiles=3, later=0):
     """Export use over tiles, with a site for the products by one that make its operands, and panelize it.
 
@@ -1586,6 +1768,26 @@ def test_a_lane_moves_when_its_padding_keeps_its_words():
     assert any(node.target == node.args[0].target == _call.mul_bf16.default for node in program.graph.nodes
                if node.op == "call_function")
     assert torch.equal(program.module()(x, x, x).view(torch.uint8), use(None, x, x, x).view(torch.uint8))
+
+
+@pytest.mark.parametrize("lane, later", [
+    (lambda tile, y: _call.mul_bf16(tile, None, 0x4000), 3),
+    (lambda tile, y: _call.bias_bf16(tile, _first(y, 24)), 4),
+], ids=["product", "sum-with-words-of-another-panel"])
+def test_a_lane_moves_onto_a_panel_that_holds_zeros_in_the_padding(lane, later):
+    """The ReLU stays on its padded tile, since its result is returned whole. So the next lane finds zeros there.
+
+    The other operand of the sum keeps its padding, since its panel holds words there."""
+    def use(m, x, y, s):
+        inner = _call.relu_bf16(_first(x, 24))
+        return lane(_first(inner, 24), y), inner
+
+    inputs = torch.randn(3, 32, 32, generator=torch.Generator().manual_seed(3)).bfloat16()
+    program = _tail_graph(use, later=later)
+    relu, = (node for node in program.graph.nodes if node.target == _call.relu_bf16.default)
+    assert any(node.target in (_call.mul_bf16.default, _call.bias_bf16.default) for node in relu.users)
+    for found, value in zip(program.module()(*inputs), use(None, *inputs), strict=True):
+        assert torch.equal(found.view(torch.uint8), value.view(torch.uint8))
 
 
 @pytest.mark.parametrize("use", [
