@@ -781,6 +781,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         elif looped:
             # The model charges each short load, so a loop can pass its cycle limit only for that. It is refused here.
             timing = check_loop((work / "tile.mlir").read_text(), image, abi)
+            abi["loop"]["cycles"] = timing["cycles"]
             if slotted:
                 check_rounds(abi["loop"], timing["dma"])
         dma = check_binary(image)
