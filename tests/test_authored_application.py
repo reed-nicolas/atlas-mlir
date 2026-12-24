@@ -564,8 +564,48 @@ def test_the_panels_that_stand_in_a_tensor_and_the_copies_of_the_others_give_eve
         assert np.array_equal(tile, whole[i // 3 * 32:][:32, i % 3 * 64:][:, :64])
 
 
+@pytest.mark.parametrize("fill", (0xFF80, 0x7FC1, 0x8000))
+def test_a_host_region_reads_the_slices_of_a_reshaped_join_from_its_parts(tmp_path, fill):
+    import numpy as np
+    from merlin.compiler.frontend import ir
+    from merlin.verification import native
+
+    from atlas_mlir_native.authored_host import split_slices, without_zero_rows
+
+    tile, half, whole = "tensor<32x32xbf16>", "tensor<1x2x40x32xbf16>", "tensor<1x2x40x64xbf16>"
+    text = f"""
+func.func @forward(%a: {half}, %b: {half}) -> ({tile}, {tile}, {tile}) {{
+  %low = arith.constant {fill:#x} : bf16
+  %zero = arith.constant 0.0 : bf16
+  %joined = tensor.concat dim(3) %a, %b : ({half}, {half}) -> {whole}
+  %flat = tensor.collapse_shape %joined [[0, 1], [2, 3]] : {whole} into tensor<2x2560xbf16>
+  %rows = tensor.expand_shape %flat [[0], [1, 2]] output_shape [2, 40, 64] : tensor<2x2560xbf16> into tensor<2x40x64xbf16>
+  %first = tensor.extract_slice %rows[1, 0, 0] [1, 32, 32] [1, 1, 1] : tensor<2x40x64xbf16> to tensor<1x32x32xbf16>
+  %left = tensor.collapse_shape %first [[0, 1], [2]] : tensor<1x32x32xbf16> into {tile}
+  %last = tensor.extract_slice %rows[0, 32, 32] [1, 8, 32] [1, 1, 1] : tensor<2x40x64xbf16> to tensor<1x8x32xbf16>
+  %end = tensor.collapse_shape %last [[0, 1], [2]] : tensor<1x8x32xbf16> into tensor<8x32xbf16>
+  %zeros = tensor.splat %zero : {tile}
+  %lows = tensor.splat %low : {tile}
+  %padded = tensor.insert_slice %end into %zeros[0, 0] [8, 32] [1, 1] : tensor<8x32xbf16> into {tile}
+  %masked = tensor.insert_slice %end into %lows[0, 0] [8, 32] [1, 1] : tensor<8x32xbf16> into {tile}
+  func.return %left, %padded, %masked : {tile}, {tile}, {tile}
+}}"""
+    split = without_zero_rows(split_slices(text), set())[0]
+    # The split region writes no join of 40 rows and 64 columns, only the two tiles with a fill.
+    written = [op.results[0].type.get_shape() for op in ir.entry_function(ir.parse(split)).body.block.ops
+               if op.name in ("tensor.concat", "tensor.insert_slice")]
+    assert written == [(32, 32)] * 2 and "dense<" not in split
+    words = [np.random.default_rng(i).integers(0, 1 << 16, (1, 2, 40, 32), np.uint16) for i in range(2)]
+    before, after = (native.execute(native.compile_program(form, tmp_path / name, name=name), words, repeats=1)[0]
+                     for name, form in (("before", text), ("after", split)))
+    assert [value.tobytes() for value in after] == [value.tobytes() for value in before]
+    # MLIR folds the fill into a dense constant, in which xDSL's parser would read the word as a number.
+    zeros, words = (np.frombuffer(value.tobytes(), np.uint16).reshape(32, 32)[8:] for value in after[1:])
+    assert not zeros.any() and (words == fill).all()
+
+
 def test_a_launch_reads_only_whole_rows_of_an_argument_with_zeros_after_them():
-    from atlas_mlir_native.authored_host import source_rows
+    from atlas_mlir_native.authored_host import source_rows, split_slices
 
     tile, names = "tensor<32x32xbf16>", ["cut", "padded", "last", "single", "joined", "mixed", "strided", "narrow", "minus", "turned",
                                          "bytes", "exponent", "line", "read"]
@@ -602,13 +642,14 @@ func.func @forward(%unused: {tile}, %x: tensor<1x50x96xbf16>, %y: tensor<50x96xb
   func.return {", ".join("%" + ("cut" if name == "read" else name) for name in names)} : {", ".join(types)}
 }}"""
     # The row of %y in the mixed tile has the same place in its tensor as the row of %x that it covers.
-    found = dict(zip(names, source_rows(text, set(range(len(names) - 1)), 32), strict=True))
-    assert {name: source for name, source in found.items() if source} == dict(
-        cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
+    for form in (text, split_slices(text)):
+        found = dict(zip(names, source_rows(form, set(range(len(names) - 1)), 32), strict=True))
+        assert {name: source for name, source in found.items() if source} == dict(
+            cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
 
 
 def test_a_launch_reads_a_repeated_tile_from_the_argument_only_if_its_rows_stand_there():
-    from atlas_mlir_native.authored_host import source_rows
+    from atlas_mlir_native.authored_host import source_rows, split_slices
 
     tile = "tensor<32x32xbf16>"
 
@@ -653,10 +694,12 @@ func.func @forward(%line: tensor<96xbf16>, %short: tensor<90xbf16>, %mask: tenso
   %zeros = tensor.splat %zero : tensor<64x96xbf16>{"".join(steps)}
   func.return {", ".join("%" + name for name in names)} : {", ".join([tile] * len(names))}
 }}"""
-    found = dict(zip(names, source_rows(text, set(range(len(names))), 32), strict=True))
     # The rows of the edge tile after the 18 live ones are left to the launch, and a tile with zeros beside its lanes is made.
-    assert {name: source for name, source in found.items() if source} == dict(
-        row=(0, 64, 0, 32), edge=(0, 128, 0, 18), head=(2, 32 * 128 + 64, 128, 32))
+    # The split drops the operand that a step does not read, so that the tile is a copy of its other one.
+    for form, more in ((text, {}), (split_slices(text), dict(second=(6, 0, 64, 32)))):
+        found = dict(zip(names, source_rows(form, set(range(len(names))), 32), strict=True))
+        assert {name: source for name, source in found.items() if source} == dict(
+            row=(0, 64, 0, 32), edge=(0, 128, 0, 18), head=(2, 32 * 128 + 64, 128, 32), **more)
 
 
 def test_the_rows_of_a_tile_are_steps_only_if_every_word_after_them_is_zero():

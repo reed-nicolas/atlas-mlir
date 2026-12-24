@@ -1,23 +1,45 @@
 """Lower the host regions of an Atlas application."""
 
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 from m2m.ir.text import module_to_text, parse_module
 from merlin.compiler.frontend import ir
+from merlin.compiler.global_opt.host_slices import simplify_host_slices
+from merlin.compiler.schedule.transform import apply_sequence
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
 from xdsl.dialects.arith import ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
-from xdsl.dialects.builtin import bf16, f32
+from xdsl.dialects.builtin import TensorType, bf16, f32
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp
 from xdsl.dialects.memref import CopyOp, MemRef
 from xdsl.dialects.tensor import CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp, SplatOp
 from xdsl.ir.affine import AffineMap
 from xdsl.rewriter import Rewriter
+
+
+def split_slices(text):
+    """Return a host region TEXT that reads each slice of a reshaped tensor from the tensor before the reshape.
+
+    A slice then reads the parts of a joined tensor, and the region need not write the whole of it.
+    """
+    module = ir.parse_stage(apply_sequence(text, Path(__file__).with_name("split_slices.mlir")))
+    block = ir.entry_function(module).body.block
+    for op in list(block.ops):
+        # MLIR folds a splat of a constant into a dense constant, which would be an array in the kit. The rules below look
+        # for a splat, and ir.parse reads the word of an infinity in a dense constant as an integer.
+        if isinstance(op, ConstantOp) and isinstance(op.result.type, TensorType):
+            words = op.value.data.data
+            if words == words[:len(words) // len(op.value)] * len(op.value):  # As bytes, since a NaN is not equal to itself.
+                value = ConstantOp(next(op.value.iter_attrs()))
+                Rewriter.replace_op(op, [value, SplatOp(value.result, [], op.result.type)])
+    simplify_host_slices(block)
+    return module_to_text(module)
 
 
 def without_zero_rows(text, launched, dropped=()):
