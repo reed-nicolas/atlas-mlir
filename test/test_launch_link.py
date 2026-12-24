@@ -831,3 +831,35 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
         found.append((after, [sorted((row["op"], row["addr"] + at) for row in run.dma[start:start + 2048 // size]
                                      for at in range(0, size, 32)) for start in range(0, len(run.dma), 2048 // size)]))
     assert found[0] == found[1]
+
+
+def test_a_buffer_keeps_the_place_that_the_host_gave_it(design, linked):
+    """An address of one LUI gets its second word before the launches are filled, so no place changes how many images fit."""
+    from dataclasses import make_dataclass
+
+    calls, images, _ = linked
+    image = make_dataclass("Image", ["code", "abi"], frozen=True)
+    for inputs, name in enumerate("ab", 1):
+        made = program(design, inputs, first=[("BLT", dict(branch(8)[1], rs2=0)), NOP] if name == "b" else [])
+        made.abi["inputs"][0]["layout"] = "row_major"
+        images[name] = image(made.code, made.abi), None
+    full = sum(len(images[name][0].code) for name in "ab")
+    assert launch_groups(calls, images, full, design)[0] == calls[:2]
+    ready = {name: (launch_link.in_place(image, {0: 64}, design), None) for name, (image, _) in images.items()}
+    assert [len(ready[name][0].code) - len(images[name][0].code) for name in "ab"] == [4, 4]
+    # A branch over the new word still reaches the same one.
+    assert launch_link._tool("transfer_calls").distance(struct.unpack_from("<I", ready["b"][0].code)[0]) == 9
+    assert launch_groups(calls, ready, full, design)[0] == calls[:1]
+    assert launch_groups(calls, ready, full + 8, design)[0] == calls[:2]
+    x, place = calls[0].arguments[0], BASE + 0x12340
+    launch = link_launch(calls[:2], ready, design, buffers={x: place})
+    slot, load, store = [BASE + SLOT_BYTES * i for i in range(3)], "DMA_LOAD_ANY", "DMA_STORE_ANY"
+    assert transfers(design, launch.code) == [(load, place), (store, slot[1]), (load, place), (load, slot[1]), (store, slot[2])]
+    assert launch.record["in_place"] == [[[0, 64]], [[0, 64]]]
+    assert [(port["address"], port["reserved"]) for _, port in launch.inputs] == [(place, slot[0])]
+    # Without the second word the place is out of reach, and no buffer may lie on a port.
+    short = {name: (image(images[name][0].code, ready[name][0].abi), None) for name in "ab"}
+    with pytest.raises(ValueError, match="does not use its slot"):
+        link_launch(calls[:2], short, design, buffers={x: place})
+    with pytest.raises(ValueError, match="two tensors of a launch overlap"):
+        link_launch(calls[:2], ready, design, buffers={x: slot[1] - 1984})

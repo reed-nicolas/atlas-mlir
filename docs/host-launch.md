@@ -76,6 +76,13 @@ returns. A C fence is not a cache flush.
 
 The example hosts call this hook when built with `-DATLAS_PLATFORM_CACHE_SYNC=1`.
 
+A placed deployment lets Atlas load a tile directly from the host's tensor if all its
+32 rows of 64 bytes stand there at one distance that is a multiple of 32 bytes. The
+buffer in the table of the launch then reaches from the first row to the last, and the
+contract is that of a port: a coherent host, or a hook that writes its lines back. On
+the board, 64 KiB with the last 16 KiB still dirty in the host's cache arrived with
+every word right.
+
 ## Reset entry and boot capsule
 
 An Atlas program has no calling convention. It starts at IMEM word 0, must set

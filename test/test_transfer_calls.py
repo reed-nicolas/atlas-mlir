@@ -1,4 +1,5 @@
 """Transfers of blocks become calls of a routine, and each other form of such a call is refused."""
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import struct
@@ -14,7 +15,15 @@ from call_blocks import LEAST, _Program, call_blocks  # noqa: E402
 from check_delay_floors import _signed12, check_floors, decode_image  # noqa: E402
 from compile import check_calls  # noqa: E402
 from check_dma_ring import check_binary  # noqa: E402
-from transfer_calls import SIZE as ROUTINE, _distance, aimed, written_out  # noqa: E402
+from transfer_calls import SIZE as ROUTINE, aimed, distance, written_out  # noqa: E402
+
+
+
+@dataclass(frozen=True)
+class SimpleImage:
+    code: bytes
+    abi: dict
+
 
 DRAM, SIZE, VMEM = 0x90000000, 2048, 0x8000  # the first block, its bytes, and its VMEM word
 LOAD, STORE, WAIT = "DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY"
@@ -90,7 +99,7 @@ def called(design, words):
     for pc, word in enumerate(was):
         jumps = word & 0x7F in (0x63, 0x6F)
         assert pc in sites or (code[places[pc]] == word if not jumps else
-                               places[pc] + _distance(code[places[pc]]) == places[pc + _distance(word)])
+                               places[pc] + distance(code[places[pc]]) == places[pc + distance(word)])
     assert check_binary(new)["status"] == "PASS" and not check_floors(design, new)
     return SimpleNamespace(old=old, new=new, words=now, sites=sites, calls=record["calls"], routines=record["routines"],
                            link=now[record["calls"][0]] >> 7 & 31)
@@ -145,6 +154,7 @@ FAULTS = {
     "a word in the slot of the return": (lambda p: p.load + ROUTINE - 1, addi(20, 0, 1), "calls no routine"),
     "another word in it": (lambda p: p.store + 1, addi(20, 20, 0), "calls no routine"),
     "a program that runs on into it": (lambda p: p.load - 1, NOP, "runs on into it"),
+    "a routine that stays at one line": (lambda p: p.load + 8, NOP, "calls no routine"),
     "a call of its second word": (lambda p: p.calls[1], lambda p: jump("JAL", p.load + 1 - p.calls[1], rd=p.link), "calls no"),
     "a call past the end": (lambda p: p.calls[1], lambda p: jump("JAL", p.store + 9 - p.calls[1], rd=p.link), "calls no"),
     "a call with another link": (lambda p: p.calls[1], lambda p: jump("JAL", p.load - p.calls[1], rd=20), "calls no routine"),
@@ -455,6 +465,99 @@ def test_a_call_takes_longer_than_any_instruction_is_at_work(design, pair):
         if name == "ADDI":
             held[row["rd"]] = held.get(row["rs1"], 0) + _signed12(row["immediate"])
         elif name == "BNE" and held[row["rs1"]] != held.get(row["rs2"], 0):
-            target = pc + _distance(pair.words[pc])
+            target = pc + distance(pair.words[pc])
         pc, later = (pc + 1, target) if later is None else (later, target)
     assert longest == 130 < cycles
+
+
+def halves(rows):
+    """A tile as a port of column halves has it, all first halves before the second ones."""
+    return b"".join(rows[at + half:at + half + 32] for half in (0, 32) for at in range(0, len(rows), 64))
+
+
+@pytest.mark.parametrize("layout", ("bf16_column_halves", "row_major"))
+@pytest.mark.parametrize("wanted", ({1: 64, 3: 64}, dict.fromkeys(range(4), 1536), {0: 64, 1: 4096, 2: 4096}), ids=str)
+def test_a_tile_is_loaded_where_its_rows_stand(design, pair, wanted, layout):
+    """The prepared image stores what the old one stores from a port, and a tile one row lower is found."""
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native import launch_link
+
+    abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
+    abi["inputs"] = [dict(port, layout=layout) for port in abi["inputs"]]
+    old = SimpleImage(pair.new, abi)
+    image = launch_link.in_place(old, wanted, design)
+    assert {i: port["step"] for i, port in enumerate(image.abi["inputs"]) if "step" in port} == wanted
+    # A routine for each form that is used, and an ADDI more in each of its four lines where one does not reach the next row.
+    forms = {(wanted.get(i, 64), layout == "row_major" or i not in wanted) for i in range(4)}
+    assert len(image.code) - len(old.code) == sum(4 * ROUTINE + 16 * (step // 2016) for step, _ in forms) - 4 * ROUTINE
+    data = bytes((7 * at + at // 256) % 251 for at in range(4 * SIZE))
+    tiles = [data[at:at + SIZE] for at in range(0, 4 * SIZE, SIZE)]
+    # Every tile starts at half a line, none at the start of a page, and dense ones stand side by side.
+    where = {i: DRAM + (0xA020 + 64 * i if step > 64 else 0x9020 + 0x840 * i) for i, step in wanted.items()}
+    inputs = [dict(port, address=where[i], reserved=0) if i in wanted else port for i, port in enumerate(image.abi["inputs"])]
+    places = [port["address"] for port in (*inputs, *abi["outputs"])]
+    code = launch_link.join_images([("image", image.code, image.abi)], [places], design)
+    halved = halves if layout == "bf16_column_halves" else bytes
+
+    def outputs(lower=0):
+        memory = bytearray(0x2A000)
+        for port, tile in zip(inputs, tiles):
+            for at, row in launch_link.row_spans(port, halved(tile)):
+                at += lower * port.get("step", 0) - DRAM
+                memory[at:at + len(row)] = row
+        found, after = run_at(code, DRAM, bytes(memory), max_cycles=200_000)
+        assert found.halt == "ecall"
+        return found, after[4 * SIZE:8 * SIZE]
+
+    found, stored = outputs()
+    assert stored == b"".join(map(halved, tiles)) != outputs(lower=1)[1]
+    # The same transfers as from the ports, in another order in each call.
+    alone, _ = run(pair.new)
+    moved = launch_link.moved_transfers(alone.dma, launch_link.port_moves(abi, places), inputs)
+    ran = [(row["op"], row["addr"], row["vmem"], row["bytes"]) for row in found.dma]
+    turned = [port for port in inputs if "step" in port and (port["step"] != 64 or layout == "bf16_column_halves")]
+    assert launch_link.by_call(ran, inputs) == launch_link.by_call(moved, inputs)
+    assert (ran != moved) == (layout == "bf16_column_halves" and bool(turned))
+    at = {at for at, _ in launch_link.row_spans(turned[0])} if turned else {where[1]}
+    row = next(n for n, move in enumerate(ran) if move[1] in at)
+    for wrong in ((ran[row][0], ran[row][1] + wanted[1], *ran[row][2:]), (*ran[row][:2], ran[row][2] + 8, ran[row][3])):
+        assert launch_link.by_call([*ran[:row], wrong, *ran[row + 1:]], inputs) != launch_link.by_call(moved, inputs)
+
+
+def test_a_tile_that_shares_its_address_stays_in_its_port(design):
+    from atlas_mlir_native import launch_link
+
+    abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
+    def taken(image, wanted):
+        ready = launch_link.in_place(image, wanted, design)
+        assert "step" in str(ready.abi) or ready == image
+        return [i for i, port in enumerate(ready.abi["inputs"]) if "step" in port]
+
+    words, own = straight(), dict.fromkeys(range(4), 64)
+    second = next(n for n, word in enumerate(words) if word == lui(7, DRAM + SIZE + 0x800 >> 12))
+    words[second:second + 2] = [addi(7, 7, SIZE - 1), addi(7, 7, 1)]  # from the address of the first tile
+    image = SimpleImage(pack(design, words), abi)
+    assert taken(image, own) == [2, 3]
+    whole = SimpleImage(pack(design, straight()), abi)
+    assert taken(whole, own) == [0, 1, 2, 3]
+    # A command for the whole block cannot turn rows into halves, or leave bytes out between them.
+    assert taken(whole, own | {0: 128}) == [1, 2, 3]
+    turned = dict(abi, inputs=[dict(port, layout="bf16_column_halves") for port in abi["inputs"]])
+    assert not taken(SimpleImage(whole.code, turned), own)
+
+
+def test_no_word_comes_into_the_cycle_in_which_a_scalar_load_writes(design, monkeypatch):
+    """The load has the only port then, and an ADDI there would lose its result. So the tile stays in its port."""
+    import check_delay_floors
+    from atlas_mlir_native import launch_link
+
+    words = straight()
+    _, third = (pc for pc, word in enumerate(words) if word == lui(7, DRAM + 2 * SIZE >> 12))  # the second tile has it too
+    words[third - 1:third + 2] = [LW, *words[third - 1:third + 1]]  # one LUI states this address, two words behind the load
+    image = SimpleImage(pack(design, words), dict(ports(4, 4), geometry=dict(input_base=DRAM)))
+    prepared = lambda: launch_link.in_place(image, dict.fromkeys(range(4), 64), design)
+    steps = [i for i, port in enumerate(prepared().abi["inputs"]) if "step" in port]
+    assert steps == [0, 1, 3] and run(image.code)[0].halt == run(prepared().code)[0].halt == "ecall"
+    monkeypatch.setattr(check_delay_floors, "_SCALAR_LOADS", set())
+    with pytest.raises(RuntimeError, match="XrfWritePort taken"):
+        run(prepared().code)
