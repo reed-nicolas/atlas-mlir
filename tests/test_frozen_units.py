@@ -641,8 +641,7 @@ def test_in_place_sums_and_slice_writes_become_pure_operations(tmp_path):
     record = json.loads((tmp_path / "capture/source.json").read_text())
     assert [r["overload"] for r in record["reports"]].count("aten.add.Tensor") == 2
     assert [op["target"] for op in record["host_operations"]] == [
-        "aten.zeros.default", "aten.slice.Tensor", "aten.slice_scatter.default", "aten.slice.Tensor",
-        "aten.slice_scatter.default"]
+        "aten.slice.Tensor", "aten.slice.Tensor", "aten.cat.default"]
     for case in json.loads((tmp_path / "capture/goldens/seal.json").read_text())["cases"]:
         rows = case["bf16_vpu_rows"]
         assert rows["add_"]["departure"] == goldens.NAMED and rows["add_"]["words_changed"] > 0
@@ -725,6 +724,32 @@ def test_a_pure_program_has_the_values_of_its_export(body):
     assert not any(str(n.target) == "aten.to.dtype" and n.args[1] == n.args[0].meta["val"].dtype for n in calls)
     actual, expected = (v if isinstance(v, (list, tuple)) else [v] for v in (program.module()(*inputs), expected))
     assert len(actual) == len(expected) and all(map(torch.equal, actual, expected))
+
+
+@pytest.mark.parametrize("cats, writes, body", [
+    (1, 0, lambda b, x: [b[:, 5:].copy_(x[:, 5:]), b[:, :2].copy_(x[:, :2]), b[:, 2:5].copy_(x[:, 1:4])]),
+    (1, 0, lambda b, x: [b[1:].copy_(x[1:]), b[:1].copy_(x[2:3])]),
+    (0, 2, lambda b, x: [b[:, :3].copy_(x[:, :3]), b[:, 5:].copy_(x[:, 5:])]),  # a part is left out
+    (0, 2, lambda b, x: [b[:, :5].copy_(x[:, :5]), b[:, 3:].copy_(x[:, 3:])]),  # an overlap
+    (0, 3, lambda b, x: [b[:, :4].copy_(x[:, :4]), b[:, :4].copy_(x[:, 1:5]), b[:, 4:].copy_(x[:, 4:])]),
+    (1, 1, lambda b, x: [b[:, :4].copy_(x[:, :4]), b[:, 4:].copy_(x[:, 4:]), b[:, :4].copy_(x[:, 1:5])]),
+    (0, 2, lambda b, x: [b[:, ::2].copy_(x[:, :4]), b[:, 1::2].copy_(x[:, 4:])]),
+    (0, 2, lambda b, x: [b[:2].copy_(x[:2]), b[:, 2:].copy_(x[:, 2:])]),  # parts of two dimensions
+])
+def test_slice_writes_that_fill_a_value_once_are_a_concatenation(cats, writes, body):
+    class Body(torch.nn.Module):
+        def forward(self, x):
+            value = x * 2
+            body(value, x)
+            return value
+
+    x = torch.randn(4, 8, generator=torch.Generator().manual_seed(1))
+    program = pure_program(torch.export.export(Body(), (x,)))
+    program.validate()
+    targets = [n.target for n in program.graph.nodes]
+    assert targets.count(torch.ops.aten.cat.default) == cats
+    assert targets.count(torch.ops.aten.slice_scatter.default) == writes
+    assert torch.equal(program.module()(x), Body()(x))
 
 
 def test_a_pure_program_refuses_a_write_that_is_left_and_keeps_an_active_dropout():
