@@ -375,6 +375,45 @@ int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, u
                     assert np.array_equal(port, want_port) and np.array_equal(tile, want_tile), where
 
 
+def test_a_copy_reads_nothing_behind_its_source(tmp_path):
+    """The source ends right before a page that nobody may read. A copy asks for two rows early, and only for rows it has."""
+    import subprocess
+
+    from atlas_mlir.toolchain import data_root
+    from atlas_mlir_native.authored_application import _TRANSFER
+
+    source, program = tmp_path / "edge.c", tmp_path / "edge"
+    source.write_text("""#define _GNU_SOURCE
+#include <sys/mman.h>
+#include "atlas_host.c"
+""" + _TRANSFER % 8192 + """
+enum { ROOM = 1 << 16 };  /* a whole number of pages on each host */
+int main(void) {
+  static _Alignas(64) uint8_t other[ROOM];
+  uint8_t *pages = mmap(0, 2 * ROOM, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *end = pages + ROOM;
+  if (pages == MAP_FAILED || mprotect(end, ROOM, PROT_NONE)) return 2;
+  for (size_t i = 0; i < ROOM; ++i) pages[i] = i * 31 + i / 251;
+  atlas_authored_context ctx = {0, {atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0}, 1};
+  for (size_t rows = 1; rows <= 33; ++rows)
+    for (size_t step = 64; step <= 1440; step += 1376)
+      for (int whole = 0; whole < 2; ++whole)
+        for (int write = 0; write < 2; ++write) {
+          uint8_t *port = write ? other : end - rows * 64, *tile = write ? end - (rows - 1) * step - 64 : other;
+          memset(other, 0, ROOM);
+          if (transfer(&ctx, (uintptr_t)port, tile, write, rows, 32, rows, step, whole, 0, 0)) return 3;
+          for (size_t i = 0; i < rows * 64; ++i) {
+            size_t row = i / 64, at = i % 64;
+            if (tile[row * step + at] != port[whole ? i : at < 32 ? row * 32 + at : (rows + row - 1) * 32 + at]) return 1;
+          }
+        }
+  return 0;
+}
+""")
+    subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-I", str(data_root() / "runtime"), str(source),
+                    "-o", str(program)], check=True)
+    assert subprocess.run([str(program)]).returncode == 0
+
+
 def test_two_fences_order_the_direct_copies_of_each_launch(tmp_path):
     """Two launches use the same ports, with host work between them.
 

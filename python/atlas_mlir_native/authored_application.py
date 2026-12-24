@@ -600,7 +600,14 @@ typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
 /* The steps are the bytes from a row to the next and from a first half to its second. The two spans may not overlap, and
    the layout keeps ports and panels apart. Two whole rows are read before they are written, so that the host waits for
    their two cache lines together. More rows at a time are slower where rows are 4 KiB apart, since they share one set of
-   the data cache and throw each other out. That order is for speed only, and any other gives the same bytes. */
+   the data cache and throw each other out. That order is for speed only, and any other gives the same bytes.
+   Between the two, ahead asks for the lines of the next two rows, if so many are left. A load into x0 gets a line to the
+   cache, and the core never waits for it, as it would before the next use of any other register. */
+#if defined(__riscv)
+static inline void ahead(const uint8_t *at) { __asm__ volatile("lw x0, 0(%%0)" :: "r"(at)); }
+#else
+static inline void ahead(const uint8_t *at) { (void)*(const volatile uint8_t *)at; }
+#endif
 static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t *from, size_t from_row, size_t from_half,
                       size_t rows, size_t half_bytes) {
   enum { WORD = sizeof(atlas_tile_word) };
@@ -613,6 +620,10 @@ static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t 
     atlas_tile_word e = in_half[0], f = in_half[1], g = in_half[2], h = in_half[3];
     atlas_tile_word i = next[0], j = next[1], k = next[2], l = next[3];
     atlas_tile_word m = next_half[0], n = next_half[1], o = next_half[2], p = next_half[3];
+    /* Not before the reads: rows 4 KiB apart share a set of the cache, and these lines would throw out the two to read.
+       With step 0 one row fills the tile, and the cache has it. */
+    for (size_t at = 2; from_row && rows >= 4 && at < 4; ++at)
+      ahead(from + at * from_row), ahead(from + at * from_row + from_half);
     atlas_tile_word *out = (void *)to, *out_half = (void *)(to + to_half);
     out[0] = a, out[1] = b, out[2] = c, out[3] = d;
     out_half[0] = e, out_half[1] = f, out_half[2] = g, out_half[3] = h;
