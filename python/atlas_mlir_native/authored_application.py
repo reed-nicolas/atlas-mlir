@@ -169,7 +169,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
             arena=b""):
     # Every image has its frame at one base, which is its lowest port. A looped image keeps its bias rows there, and
     # in a joined launch any port can come first.
-    base = min(port["address"] for image in ports for side in image for port in side)
+    base = min(port["address"] for image in ports for side in image[:2] for port in side)
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
     memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
@@ -189,7 +189,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     window = dict(address=base, bytes=end - base)
     extent, reservations, image_rows, plans = 0, [], [], []
 
-    for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
+    for index, ((inputs, outputs, *kept), raw) in enumerate(zip(ports, images, strict=True)):
         folder = f"tiles/{index}"
         held = {i: p for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end}
         if any(p["address"] + p["bytes"] > (end if i in held else memory.end) for i, p in enumerate([*inputs, *outputs])):
@@ -203,7 +203,8 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         footprint = dict(output_bytes=sizes[0]) if len(set(sizes)) == 1 else dict(output_payload_bytes=sizes)
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
-                          output_addresses=[p["address"] for p in outputs], **footprint))
+                          output_addresses=[p["address"] for p in outputs], **footprint,
+                          **{"kept_ports": [[p["address"], p["bytes"]] for p in side] for side in kept if side}))
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -1001,13 +1002,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         join, join_source = groups.pop()[0], _turn_source
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports of the last launch that keep a tile for the join
-    placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, design, moves, fixed)
+    placed, relayed, kept = ({}, frozenset(), frozenset()) if onchip else place_launches(
+        groups, images, design, moves, fixed)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
         launch = None if name in regions else link_launch(
-            group, images, design, fixed, placed.get(index), relayed)
+            group, images, design, fixed, placed.get(index), relayed, kept)
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:
@@ -1055,7 +1057,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 at = port["address"] - fixed.base
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
-            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
+            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)],
+                          launch.stored, launch.kept))
     returns = [slots[v] for v in last.arguments] if join is None else ["out"]
     if join:
         record, = case.outputs
