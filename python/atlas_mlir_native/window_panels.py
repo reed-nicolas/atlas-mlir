@@ -670,8 +670,8 @@ def _evaluate(node, values):
     """Return the words of a host call on constants, or None when they could depend on the machine that captures."""
     args = torch.fx.node.map_arg(node.args, values.__getitem__)
     if node.target in _CURVES and args[0].dtype == torch.float32:
-        # Two processors give other words here, in FP32 and in FP64. The FP64 results round to one FP32 word, unless a
-        # border between two words lies within their error.
+        # Two processors give other words here, in FP32 and in FP64. The FP64 results round to one FP32 word, as in the
+        # host code of a deployment, unless a border between two words lies within their error.
         wide = node.target(args[0].double())
         value, high = ((wide * (1 + error)).float() for error in (-2**-50, 2**-50))
         if not torch.equal(value, high):
@@ -759,8 +759,7 @@ def check_constants(program, derived, captured):
     folded, changed, wrong = {name for row in derived.values() for name in row["from"]}, set(), set()
     for node, value in captured.env.items():
         if node.name in curves:
-            # Two to four steps of FP32, where each side is less than one from the exact value, and any word below the
-            # normal ones.
+            # Two steps of FP32, where each side is less than one from the exact value, and any word below the normal ones.
             near = _evaluate(node, captured.env)
             if near is not None and not torch.allclose(near, value, rtol=2**-22, atol=2**-126):
                 wrong.add(node.name)
