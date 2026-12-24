@@ -674,26 +674,27 @@ def _runs(rows, capacity):
             first = end
 
 
-def split_gathers(source, design):
+def split_gathers(source, design, onchip=False):
     """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
 
     Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
     codes to another call, as when two equal images became one.
     """
-    rows = dispatches(_to_plan(source))
-    images = [rows[first:end] for first, end in _runs(rows, image_capacity(design, False)) if rows[end - 1].is_move]
+    capacity = image_capacity(design, onchip)
+    rows = dispatches(_to_plan(source, capacity))
+    images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
                or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
 
 
-def gather_kinds(program, capacity):
-    """The order of the calls in which those that share no image with other calls split the program least.
+def order_by_kind(rows, capacity):
+    """The order of the calls ROWS in which those that share no image with other calls split the program least.
 
     Between two host operations each call runs in the earliest round that its operands allow, and a round has calls of
     one kind, the ordinary ones or one mapping with images of its own. So a power of two does not stand between the
     product that it scales and the product's readers, and every call still comes after what it reads.
     """
-    rows, place, stretch, last = program.dispatches, {}, 0, None
+    place, stretch, last = {}, 0, None
     for row in rows:
         stretch += row.call.prev_op is not last
         kind = row.mapping if _separate(row, capacity) else ""
@@ -706,13 +707,13 @@ def gather_kinds(program, capacity):
     return sorted(range(len(rows)), key=lambda i: place[rows[i].call])
 
 
-def gather_products(program, capacity):
-    """The order of the calls in which the chains of each product stand side by side, so that a loop can take them.
+def order_by_product(rows, capacity):
+    """The order of the calls ROWS in which the chains of each product stand side by side, so that a loop can take them.
 
     In each run a call that follows a chain and is no chain waits until a chain comes that shares no row and no column
     with the product, or that needs it or a call that waits with it. So every call still comes after what it reads.
     """
-    rows, order = program.dispatches, []
+    order = []
     for first, end in _runs(rows, capacity):
         waiting, held, product = [], set(), set()
         for a, b, chains in _products(rows[first:end]):
@@ -999,23 +1000,26 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
             "arguments": verifier["arguments"], "results": verifier["results"]}
 
 
-def _to_plan(source):
-    """Read a lowered program and put its operations in the order in which images are planned."""
+def _to_plan(source, capacity=None):
+    """Read a lowered program and put its operations in the order in which images are planned.
+
+    Without a capacity its calls keep their own order, which the indices of given images name."""
     module = ir.parse(Path(source).read_text())
     for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
         edit(module)
+    if capacity:
+        for order in order_by_kind, order_by_product:
+            order_by_plan(module, [order(dispatches(module), capacity)])
     return module
 
 
 def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
-    program = PlacedProgram(_to_plan(source), design)
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
+    program = PlacedProgram(_to_plan(source, capacity if planned else None), design)
     if planned:
-        for gather in gather_kinds, gather_products:
-            program, _ = _ordered(program, {tuple(gather(program, capacity)): "program"}, design)
         plan = plan_images(program, capacity)
         program, selection = _ordered(program, plan, design)
     if not selection:

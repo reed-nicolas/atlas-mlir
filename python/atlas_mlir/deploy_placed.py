@@ -425,7 +425,7 @@ class PlacedStages:
         marked = _read(out / 'capture/source.json')['gathers']
         placed = sum('moves' in row for row in _read(lowered / 'forward/context.json')['dispatches'])
         if placed == marked:
-            split = marked and split_gathers(lowered / 'forward/interface.mlir', self.design)
+            split = marked and split_gathers(lowered / 'forward/interface.mlir', self.design, self.jtag)
             return ['no image can hold a gather with all the PACKs of its codes'] * split
         if self.shared:
             reasons = _read(self.first / 'capture/source.json').get('refused_gathers', [])
@@ -556,6 +556,8 @@ class PlacedStages:
         moved = set().union(*self.moves.values())
         planned, self.gathers = source['host_operations'], source['gathers']
         self.refused_gathers = source.get('refused_gathers', [])
+        if len(self.moves) != (0 if self.refused_gathers else self.gathers):
+            raise Refusal(f'the capture marks {self.gathers} gathers, and {len(self.moves)} are placed')
         self.moved_ops = taken_over(planned, source['lineage'], moved)
         self.host_ops = [op for op in planned if op not in self.moved_ops]
         self.lane_ports = self._lane_ports()
