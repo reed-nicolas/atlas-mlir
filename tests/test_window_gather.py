@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -201,6 +202,17 @@ class _Shared(torch.nn.Module):
         return (self.near(x) + self.far(x) + self.both(torch.cat((x, y), 1))).flatten(1)
 
 
+class _Row(torch.nn.Module):
+    """A convolution of one tile to one row of pixels, whose windows take three tiles."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 32, (32, 3), padding=(0, 1))
+
+    def forward(self, x):
+        return self.conv(x.reshape(1, 1, 32, 32)).reshape(32, 32).t()
+
+
 class _Residual(torch.nn.Module):
     """A convolution whose image an addition also reads, in the same tiles, without packing them."""
 
@@ -361,6 +373,42 @@ def test_a_gather_that_lost_its_marks_is_refused(tmp_path):
 
     with pytest.raises(Refusal, match="the capture marks 1 gathers, 0 are placed"):
         _deploy(tmp_path, _Conv, [(1, 3, 12, 12)], spoil)
+
+
+def test_the_compiler_runs_the_check_of_a_gather(deployed, tmp_path, monkeypatch):
+    context = deployed[0] / "lowered/forward/context.json"
+    source, = (path for path in (deployed[0] / "compiled").glob("*/slice.mlir")
+               if native.checked_input(path, json.loads(context.read_text()))[-2] is not None)
+    calls, check = [], native.check_gather
+    monkeypatch.setattr(native, "check_gather", lambda *args: calls.append(args) or check(*args))
+    native.compile_image(source, context, tmp_path / "image", bin_dir(ROOT))
+    (image, _, window, _), = calls
+    record = json.loads((tmp_path / "image/compile.json").read_text())
+    assert sha256(image).hexdigest() == record["device_image"]["sha256"] and window.tiles == (2, 13, 1)
+
+
+def test_the_comparison_of_a_gather_needs_no_host_call(tmp_path, monkeypatch):
+    """The rows of the image are one tile, and no call folds away. The host still permutes the product of every
+    convolution, so this deploy does not show its records of those calls to the check."""
+    from atlas_mlir.deploy_placed import PlacedStages
+
+    bind = PlacedStages._bind
+
+    def without_hosts(self, *args):
+        invoke = bind(self, *args)
+        return lambda arguments, trace: invoke(arguments, (trace[0], []))
+    monkeypatch.setattr(PlacedStages, "_bind", without_hosts)
+    root, _ = _deploy(tmp_path, _Row, [(32, 32)])  # This asserts that the gather was compared.
+    assert json.loads((root / "kit/qualification/check.json").read_text())["placed"]["gathers"]["placed"] == 1
+
+
+def test_only_operations_with_captured_calls_are_taken_over():
+    from atlas_mlir.deploy_placed import taken_over
+
+    planned = [{"site": site} for site in ("im2col", "flatten", "both", "neg")]
+    lineage = {"im2col": ["im2col"], "flatten": [], "both": ["im2col", "neg"], "neg": ["neg"]}
+    assert taken_over(planned, lineage, {"im2col", "permute"}) == [{"site": "im2col"}]
+    assert taken_over(planned, lineage, set()) == []
 
 
 def test_nothing_is_gathered_on_chip(deployed, tmp_path):
