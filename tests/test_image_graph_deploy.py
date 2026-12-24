@@ -938,21 +938,27 @@ def test_a_tile_is_read_from_the_tensor_that_has_its_rows(tmp_path, monkeypatch)
     kit, status = out / "kit", json.loads((out / "deploy-status.json").read_text())
     launch, = json.loads((kit / "qualification/check.json").read_text())["placed"]["launches"]
     # The 16 tiles of the first input stand side by side in rows of 512 BF16 words.
-    held = [(launch["addresses"][k][i], step) for k, taken in enumerate(launch["in_place"]) for i, step in taken]
+    rows = [(launch["addresses"][k][i], step) for k, taken in enumerate(launch["in_place"]) for i, step in taken]
+    held, stated = [row for row in rows if row[1]], [at for at, step in rows if not step]
     first = min(held)[0]
     assert sorted(held) == [(first + 64 * i, 1024) for i in range(16)]
+    # Every second result of the loop stands where one LUI does not reach, so its reader got an ADDI.
+    assert sorted(stated) == [at for at in sorted(launch["addresses"][0][-16:]) if at % 4096]
     placement = json.loads((kit / "application/deployment.json").read_text())
     assert first == placement["inputs"][0]["address"]
     verify_placed_kit(kit, status)
     check = kit / "qualification/check.json"
     record, k = check.read_text(), next(k for k, taken in enumerate(launch["in_place"]) if taken)
     (i, _), *others = launch["in_place"][k]
-    for changed in (*([[i, step], *others] for step in (0, -64, 1056)), others, None):
+    (j, stays), *rest = launch["in_place"][k + 1]
+    assert not stays
+    for at, changed in (*((k, [[i, step], *others]) for step in (0, -64, 1056)), (k, others), (k, None),
+                        (k + 1, [[j, 1024], *rest]), (k + 1, rest)):
         other = json.loads(record)
         if changed is None:
             del other["placed"]["launches"][0]["in_place"]
         else:
-            other["placed"]["launches"][0]["in_place"][k] = changed
+            other["placed"]["launches"][0]["in_place"][at] = changed
         check.write_text(json.dumps(other))
         with pytest.raises(Refusal, match="placed image changed since qualification|placed launch differs from its images"):
             verify_placed_kit(kit, dict(status, placed_check_sha256=sha256(check.read_bytes()).hexdigest()))
@@ -2344,7 +2350,7 @@ def test_a_loop_is_taken_where_its_words_save_more_than_its_bytes_cost():
 def _launched(source, design, cases):
     """The launches of a program, linked with room for all its images in one."""
     from atlas_mlir.image_graph import link
-    from atlas_mlir_native.launch_link import launch_groups
+    from atlas_mlir_native.launch_link import in_place, launch_groups, odd_inputs
     from merlin.runtime.device_image import load_image
 
     out = source.parent / "linked"
@@ -2352,6 +2358,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
+    images |= {name: (in_place(images[name][0], wanted, design),) for name, wanted in odd_inputs(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 
