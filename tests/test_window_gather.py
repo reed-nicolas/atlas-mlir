@@ -111,13 +111,14 @@ def test_a_gather_without_one_of_its_vector_stores_is_refused(tmp_path):
             native.check_gather(image, abi, window, SCALE)
 
 
-def windows(size, kernel=3, *, crop=None, dense=False, count=None):
+def windows(size, kernel=3, *, stride=1, crop=None, dense=False, count=None):
     """A program that packs the first COUNT tiles of the padded windows of a BF16 image of SIZE, or of its first rows."""
     channels, height, width = size
-    high, side, depth = crop or height, width, channels * kernel ** 2  # the padding keeps the size of the image
-    pad, pixels = kernel // 2, high * side
-    image, part, room, all_ = (f"tensor<1x{channels}x{shape}xbf16>" for shape in (
-        f"{height}x{width}", f"{high}x{width}", f"{high + 2 * pad}x{width + 2 * pad}", f"{kernel}x{kernel}x{high}x{side}"))
+    high, pad, depth = crop or height, kernel // 2, channels * kernel ** 2
+    lines, side = ((n - 1) // stride + 1 for n in (high, width))  # the padding keeps the size at STRIDE one
+    pixels = lines * side
+    image, part, room, all_ = (f"tensor<1x{channels}x{'x'.join(map(str, shape))}xbf16>" for shape in (
+        (height, width), (high, width), (high + 2 * pad, width + 2 * pad), (kernel, kernel, lines, side)))
     rows, columns = (-(-n // 32) * 32 for n in (pixels, depth))
     matrix, tile = f"tensor<{rows}x{columns}xbf16>", "tensor<32x32xbf16>"
     places = [(row, column) for row in range(0, rows, 32) for column in range(0, columns, 32)][:count]
@@ -130,7 +131,7 @@ def windows(size, kernel=3, *, crop=None, dense=False, count=None):
         f"%padded = tensor.insert_slice %part into %room[0, 0, {pad}, {pad}] [1, {channels}, {high}, {width}] [1, 1, 1, 1]"
         f" : {part} into {room}",
         f"%any = tensor.empty() : {all_}",
-        f"%all = linalg.generic {{indexing_maps = [affine_map<({dims}) -> (d0, d1, d2 + d4, d3 + d5)>,"
+        f"%all = linalg.generic {{indexing_maps = [affine_map<({dims}) -> (d0, d1, d2 + d4 * {stride}, d3 + d5 * {stride})>,"
         f" affine_map<({dims}) -> ({dims})>], iterator_types = [{', '.join(['\"parallel\"'] * 6)}]}}"
         f" ins(%padded : {room}) outs(%any : {all_}) {{",
         f"^bb0(%value: bf16, %unused: bf16): linalg.yield %value : bf16 }} -> {all_}",
@@ -162,6 +163,11 @@ def windows(size, kernel=3, *, crop=None, dense=False, count=None):
 def test_the_padding_is_a_splat_or_a_dense_constant(dense):
     module = windows((3, 20, 20), dense=dense)
     assert len(packs(module)) == 13 and pack_before_windows(module, LIMITS) == 1 and len(packs(module)) == 2
+
+
+def test_an_image_with_more_tiles_than_its_windows_is_packed_first():
+    module = windows((32, 20, 20), kernel=1, stride=2)
+    assert len(packs(module)) == 4 and pack_before_windows(module, LIMITS) == 1 and len(packs(module)) == 13
 
 
 @pytest.mark.parametrize("module", [
