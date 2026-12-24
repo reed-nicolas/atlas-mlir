@@ -546,7 +546,8 @@ def test_a_tile_that_shares_its_address_stays_in_its_port(design):
     assert not taken(SimpleImage(whole.code, turned), own)
 
 
-def test_no_word_comes_into_the_cycle_in_which_a_scalar_load_writes(design, monkeypatch):
+@pytest.mark.parametrize("step", [64, 0])  # for a tile read in place, and for one that only gets the ADDI
+def test_no_word_comes_into_the_cycle_in_which_a_scalar_load_writes(design, monkeypatch, step):
     """The load has the only port then, and an ADDI there would lose its result. So the tile stays in its port."""
     import check_delay_floors
     from atlas_mlir_native import launch_link
@@ -555,9 +556,10 @@ def test_no_word_comes_into_the_cycle_in_which_a_scalar_load_writes(design, monk
     _, third = (pc for pc, word in enumerate(words) if word == lui(7, DRAM + 2 * SIZE >> 12))  # the second tile has it too
     words[third - 1:third + 2] = [LW, *words[third - 1:third + 1]]  # one LUI states this address, two words behind the load
     image = SimpleImage(pack(design, words), dict(ports(4, 4), geometry=dict(input_base=DRAM)))
-    prepared = lambda: launch_link.in_place(image, dict.fromkeys(range(4), 64), design)
+    prepared = lambda: launch_link.in_place(image, dict.fromkeys(range(4), step), design)
     steps = [i for i, port in enumerate(prepared().abi["inputs"]) if "step" in port]
-    assert steps == [0, 1, 3] and run(image.code)[0].halt == run(prepared().code)[0].halt == "ecall"
+    # The other tiles have their ADDI already, so only a tile in place changes them.
+    assert steps == ([0, 1, 3] if step else []) and run(image.code)[0].halt == run(prepared().code)[0].halt == "ecall"
     monkeypatch.setattr(check_delay_floors, "_SCALAR_LOADS", set())
     with pytest.raises(RuntimeError, match="XrfWritePort taken"):
         run(prepared().code)

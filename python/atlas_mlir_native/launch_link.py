@@ -50,7 +50,7 @@ class Launch:
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
-                    in_place=[[[i, port["step"]] for i, port in enumerate(abi["inputs"]) if "reserved" in port] for abi in self.ports],
+                    in_place=[[[i, port["step"]] for i, port in enumerate(abi["inputs"]) if "step" in port] for abi in self.ports],
                     sha256=sha256(self.code).hexdigest())
 
 
@@ -343,13 +343,32 @@ def _can_move(name, image, design):
     return bare
 
 
+def odd_inputs(calls, images):
+    """Return what `in_place` takes for the tiles that one LUI cannot state, {input: 0} for each image that reads one alone.
+
+    A loop has such a tile in one of its ranges, at an offset that is no multiple of SLOT_BYTES."""
+    odd, alone, wanted = set(), [], {}
+    for call in calls:
+        if symbol(call) in images:
+            abi, values = images[symbol(call)][0].abi, [*call.arguments, *call.results]
+            ports = [*abi["inputs"], *abi["outputs"]]
+            for start, _, members in _pieces(abi):
+                odd.update(values[i] for i in members if (ports[i]["address"] - start) % SLOT_BYTES)
+                alone += [(symbol(call), i, values[i]) for i in members if len(members) == 1 and i < len(call.arguments)]
+    for name, i, value in alone:
+        if value in odd:
+            wanted.setdefault(name, {})[i] = 0
+    return wanted
+
+
 def in_place(image, wanted, design):
     """Return IMAGE with words that can load the inputs in WANTED where the host has their rows, if it can.
 
     WANTED has the bytes from row to row for each number of an input. A port has whole rows, or the first halves of all rows
     before the second ones, so a call that loads other rows goes to a routine for them. Each address gets an ADDI and can then
     state any place. An input stays in its port if one of its words also serves another one, if an ADDI has no place there, or
-    if it needs a routine and comes by anything but one call for the tile. The port of each other one gets its STEP.
+    if it needs a routine and comes by anything but one call for the tile. The port of each other one gets its STEP. An input
+    with 0 bytes in WANTED only gets the ADDIs that it lacks, for a tile that a loop leaves where one LUI does not reach it.
     """
     transfer, sites, users, taken, turned = _tool("transfer_calls"), {}, {}, set(), {}
     words, ports = [w for w, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
@@ -369,7 +388,8 @@ def in_place(image, wanted, design):
     for i, step in wanted.items() if inside.keys() == set(range(end, len(words))) else ():
         form, loads = (step, _halves(ports[i])), sum((sites[c] for c in users.get(i, ())), Counter())
         others = {pc for n, used in users.items() if n != i for c in used for pc in (*c[0], *sites[c])}
-        own, routine = {pc for c in users.get(i, ()) for pc in c[0]}, form != (transfer.LINE, False)
+        own = {pc for c in users.get(i, ()) if step or len(c[0]) == 1 for pc in c[0]}
+        routine = step and form != (transfer.LINE, False)
         if own and not (own | (loads.keys() if routine else set())) & others and not own & barred and (
                 not routine or ports[i]["bytes"] == transfer.TILE and {c[1] for c in users[i]} == {ports[i]["address"]}
                 and all(pc in calls and n == 64 for pc, n in loads.items())):
@@ -488,7 +508,7 @@ def _walk(code, abi, design, spans=None, sites=None):
 def _homes(abi):
     """Return the addresses of the ports with a step. A call that loads other rows of such a tile goes past the end of its
     port, so the constant tells the port."""
-    return {port["address"] for port in abi["inputs"] if "step" in port}
+    return {port["address"] for port in abi["inputs"] if port.get("step")}
 
 
 def _ports(moves):
@@ -636,7 +656,7 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
             rows = [(value, dict(port, address=address))
                     for (value, port), address in zip(zip(values, image.abi[role], strict=True), new)]
             if role == "inputs" and buffers:
-                rows = [(value, dict(port, address=buffers[value], reserved=port["address"]) if "step" in port else port)
+                rows = [(value, dict(port, address=buffers[value], reserved=port["address"]) if port.get("step") else port)
                         for value, port in rows]
             if len(calls) > 1 or buffers or places != port_addresses(image.abi):
                 taken.update(((at, value), (size, "reserved" in port)) for value, port in rows for at, size in row_spans(port))
@@ -645,7 +665,7 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
                 for i, (value, port) in enumerate(rows):
                     if value.owner not in calls:
                         source = relayed if (value, call) in reads else constants if i in held else inputs
-                        source.setdefault((port["address"], port.get("step")), (value, port))
+                        source.setdefault((port["address"], port.get("step", 0)), (value, port))
             else:
                 stay += [port for value, port in rows if value in kept]
                 if any(value in kept and use.operation not in calls for value, _ in rows for use in value.uses):
