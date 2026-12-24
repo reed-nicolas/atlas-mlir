@@ -393,17 +393,24 @@ def test_an_address_may_be_used_again(design, linked, late, stores):
 READ = [("LUI", dict(rd=10, upper_immediate=128)), ("LHU", dict(rd=5, rs1=10, immediate=0)), *[NOP] * 3]
 
 
+STORE_WORD = "SW", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
+
+
 @pytest.mark.parametrize("late, uses", [
     ([], False),
     # The last tile of bank 2, one that ends a line later, and the first of bank 3.
     ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0xFF8))], False),
     ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0))], True),
     ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VSTORE", dict(source=0, rs1=10, immediate=0xFF9))], True),
-    ([("LUI", dict(rd=10, upper_immediate=0xC0)), ("SW", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0))], True),
+    ([("LUI", dict(rd=10, upper_immediate=0xC0)), STORE_WORD], True),
     ([("LUI", dict(rd=4, upper_immediate=0x30)), ("LUI", dict(rd=7, upper_immediate=BASE >> 12)),
       ("DMA_LOAD_ANY", dict(channel=5, host_address_register=7, local_address_register=4, size_register=9)),
       ("DMA_WAIT_ANY", dict(channel=5))], True),
-    # A live pack can find an address in its data.
+    # A slot at four times its index, and a shift that leaves the 32 bits of a register.
+    ([("LUI", dict(rd=10, upper_immediate=0x2F)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], False),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], True),
+    ([("LUI", dict(rd=10, upper_immediate=0x40030)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], True),
+    # An address from data.
     ([*READ, ("VLOAD", dict(destination=0, rs1=5, immediate=0))], True),
 ])
 def test_an_image_that_may_use_banks_3_to_5_says_so(design, late, uses):
