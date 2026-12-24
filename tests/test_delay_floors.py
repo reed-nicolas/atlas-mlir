@@ -183,6 +183,15 @@ def test_bank_and_disjoint_bank(design, name):
         assert len(check_floors(design, program)) == early
 
 
+@pytest.mark.parametrize("name", ["VLOAD", "VSTORE"])
+@pytest.mark.parametrize("dma", ["DMA_LOAD_ANY", "DMA_STORE_ANY"])
+def test_a_dma_beside_a_vector_access_waits_only_for_its_own_bytes(design, name, dma):
+    for line, early in ((0, 1), (1, 0)):  # The DMA has the first line of the bank.
+        code = image(design, ("ADDI", {"rd": 1, "immediate": 1024}), (name, {"immediate": 8 * line}),
+                     (dma, {"size_register": 1}), ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+        assert len(check_floors(design, code)) == early
+
+
 def test_a_store_waits_until_a_load_leaves_its_bank(design):
     store = ("VSTORE", {"source": 4, "immediate": 8})
     boundary(design, ("VLOAD", {"destination": 2}), store, 30)

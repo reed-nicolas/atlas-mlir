@@ -294,9 +294,10 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
                 if reader not in readers or distance >= least:
                     continue
                 left, right = ranges[start], ranges[at]
+                # The DMA waits until a busy bank grants it a line (VMEM.scala, DMA.scala), so only shared bytes conflict.
+                size = 1 if reader.startswith("DMA_") else bank_bytes
                 if (left is None or right is None or
-                        (left[0] // bank_bytes <= (right[1] - 1) // bank_bytes and
-                         right[0] // bank_bytes <= (left[1] - 1) // bank_bytes)):
+                        (left[0] // size <= (right[1] - 1) // size and right[0] // size <= (left[1] - 1) // size)):
                     violations.append(dict(word=offset + start, producer=name, reader_word=offset + at, reader=reader,
                                            distance=distance, floor=least))
                     break
