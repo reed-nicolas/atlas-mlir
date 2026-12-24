@@ -563,7 +563,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     if (!stride(at.heldTiles, at.heldBytes) || !stride(at.streamedTiles, at.streamedBytes))
       return false;
     // They need a slot each, beside the held tiles and the room for spills that the planner leaves (_held in
-    // image_graph.py). A loop without that room loads each tile where it uses it.
+    // image_graph.py). A loop without that room keeps loading each tile where it uses it.
     at.slotLoads = slotLoads && at.streamedBytes == kAtlasRegisterBytes && at.steps >= kSlotLoadSteps &&
                    (at.held * (at.steps + 5) + at.steps) * uint64_t(kAtlasRegisterWords) <=
                        atlasLoopSpillFrameWords(windowBase);

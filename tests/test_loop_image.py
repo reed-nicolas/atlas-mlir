@@ -118,7 +118,7 @@ def image(directory, virtual):
                     "machine.mlir"], cwd=directory, check=True)
     code, words = (subprocess.check_output([bin_dir(ROOT) / "atlas-emit", mode, "machine.mlir"], cwd=directory)
                    for mode in ("--raw-le32", "--map-json"))
-    tagged = [pc for pc, entry in enumerate(json.loads(words)["operations"]) if "atlas.dma_slot_load" in entry["attributes"]]
+    tagged = [pc for pc, entry in enumerate(json.loads(words)["operations"]) if "atlas.slot_load" in entry["attributes"]]
     result, runs = split(design(), code, tagged)
     (directory / "runs.json").write_text(json.dumps(runs))
     return result

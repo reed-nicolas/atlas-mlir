@@ -171,7 +171,7 @@ public:
             if (isa<VirtualPackFP8Op>(op))
               planned[n]->setAttr(kAtlasTagCFGHelper, str("pack"));
             if (isa<VirtualDMALoadSlotOp>(op))
-              planned[n]->setAttr(kAtlasTagDMASlotLoad, attrs.getUnitAttr());
+              planned[n]->setAttr(kAtlasTagSlotLoad, attrs.getUnitAttr());
           }
           planned.back()->setAttr(kAtlasTagCFGOperation, i32(cfgOperations.lookup(&op)));
           for (Value result : op.getResults()) {

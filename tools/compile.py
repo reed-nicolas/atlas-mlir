@@ -620,7 +620,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             # One loop of short commands loads all streamed tiles of a round.
             word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
             vector_sites(word_map, image)
-            tagged = [pc for pc, entry in enumerate(word_map["operations"]) if "atlas.dma_slot_load" in entry["attributes"]]
+            tagged = [pc for pc, entry in enumerate(word_map["operations"]) if "atlas.slot_load" in entry["attributes"]]
             before, (image, runs) = image, split(design, image, tagged)
             if not runs:
                 return plain_loop("the loads into slots are no run that a loop can replace")
@@ -647,7 +647,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         if looped:
-            # The model charges each short load, so a loop can pass its cycle limit only for that. It is refused here.
+            # The model charges each short load. A loop that passes its cycle limit only for that is refused here, and not
+            # compiled again without them.
             timing = check_loop((work / "tile.mlir").read_text(), image, abi)
             if rewrite:
                 check_rounds(abi["loop"], timing["dma"])
