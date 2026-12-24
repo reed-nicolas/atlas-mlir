@@ -656,6 +656,8 @@ def _written_parts(node):
     parts, shape = [], node.meta["val"].shape
     dim = [*node.args, 0][2] % len(shape)
     while node.target is torch.ops.aten.slice_scatter.default:
+        if node.kwargs:
+            return None
         node, part, at, start, end, step = *node.args, *(0, None, None, 1)[len(node.args) - 2:]
         if at % len(shape) != dim or step != 1 or part.meta["val"].dtype != node.meta["val"].dtype:
             return None

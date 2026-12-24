@@ -752,6 +752,14 @@ def test_slice_writes_that_fill_a_value_once_are_a_concatenation(cats, writes, b
     assert torch.equal(program.module()(x), Body()(x))
 
 
+def test_a_slice_write_that_gives_its_place_by_keyword_is_no_concatenation():
+    graph = torch.fx.Graph()
+    value, part = graph.placeholder("value"), graph.placeholder("part")
+    write = graph.call_function(torch.ops.aten.slice_scatter.default, (value, part), {"dim": 1, "start": 0, "end": 4})
+    value.meta["val"], part.meta["val"], write.meta["val"] = torch.zeros(4, 8), torch.zeros(4, 4), torch.zeros(4, 8)
+    assert export_capture._written_parts(write) is None
+
+
 def test_a_pure_program_refuses_a_write_that_is_left_and_keeps_an_active_dropout():
     class Body(torch.nn.Module):
         def forward(self, x):
