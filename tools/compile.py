@@ -579,7 +579,8 @@ def check_calls(design, before, after, abi):
 def check_gather(image, abi, window, scale):
     """Run a gather on images whose codes number their places, and compare every tile with the numbers of its body.
 
-    The path of the image does not depend on its codes, so these runs show where it takes each code from.
+    The path of the image does not depend on its codes, so these runs show where it takes each code from, and all take the
+    same cycles. Return the timing of one.
     """
     from check_compiled_tile import _execute_penguin
     from atlas_mlir_native.reference_eval.device import penguin
@@ -587,9 +588,10 @@ def check_gather(image, abi, window, scale):
     model, _ = penguin()
     for operands, expected in virtual_gather.numbered(window, scale):
         blank = [bytes([0x5d]) * len(tile) for tile in expected]
-        actual, _ = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+        actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
         if wrong := sum(a != b for a, b in zip(actual, expected, strict=True)):
             raise ValueError(f"{wrong} tiles of the gather image differ from the windows of its body")
+    return timing
 
 
 def check_rounds(loop, transfers):
@@ -777,10 +779,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             for row in (*acknowledged, *packed.values(), *binary_words.values()):
                 row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
         if gather:
-            check_gather(image, abi, *gather[:2])
+            abi["loop"]["cycles"] = check_gather(image, abi, *gather[:2])["cycles"]
         elif looped:
             # The model charges each short load, so a loop can pass its cycle limit only for that. It is refused here.
             timing = check_loop((work / "tile.mlir").read_text(), image, abi)
+            abi["loop"]["cycles"] = timing["cycles"]
             if slotted:
                 check_rounds(abi["loop"], timing["dma"])
         dma = check_binary(image)

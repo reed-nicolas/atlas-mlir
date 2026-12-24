@@ -14,7 +14,7 @@ import operator
 import struct
 import sys
 
-from atlas_mlir.exactness.penguin_model import bus_target
+from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, bus_target
 from atlas_mlir.toolchain import data_root
 from xdsl.dialects.func import CallOp
 
@@ -289,10 +289,11 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
 
     An image that needs a tensor of the launch in another layout or in another range starts the next one, since the host
     carries it there. One that reads the same tensor in two layouts or places runs alone, where each port has a place
-    of its own. One whose addresses cannot be followed runs alone and keeps them. MOVES takes what `_can_move` returns
-    for each image. A constant in SLOTS ends no launch, since each of its layouts has a place of its own.
+    of its own. One whose addresses cannot be followed runs alone and keeps them. The loops of a launch, which alone run
+    long, stay below the cycles that a launch may take. MOVES takes what `_can_move` returns for each image. A constant in
+    SLOTS ends no launch, since each of its layouts has a place of its own.
     """
-    groups, room, forms, places = [], 0, {}, _Places()
+    groups, room, cycles, forms, places = [], 0, 0, {}, _Places()
     moves, walked = {} if moves is None else moves, {}
     for call in calls:
         if symbol(call) not in images:
@@ -311,12 +312,13 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
         fixed, held = {start: 0 for start, *_ in own}, {i for *_, members in own for i in members}
         rows = [row for i, row in enumerate(_forms(call, image)) if i not in held]
         alone = len(set(rows)) != len(dict(rows)) or bare is None
-        if (not alone and len(image.code) <= room and all(forms.get(value, form) == form for value, form in rows)
-                and places.add(call, image, bare, fixed)):
+        cycles += (own_cycles := image.abi.get("loop", {}).get("cycles", 0))
+        if (not alone and len(image.code) <= room and cycles < IMAGE_MAX_CYCLES
+                and all(forms.get(value, form) == form for value, form in rows) and places.add(call, image, bare, fixed)):
             groups[-1].append(call)
         else:
             groups.append([call])
-            forms, places = {}, _Places()
+            forms, places, cycles = {}, _Places(), own_cycles
             room = 0 if alone or not places.add(call, image, bare, fixed) else capacity
         forms.update(rows)
         room -= len(image.code)

@@ -1382,6 +1382,32 @@ func.func @forward(%x: {tile}) -> {tile} {{
     assert launch_link.launch_groups([first, second, join, reader], images, 1 << 17, None) == [[first, second], [join], [reader]]
 
 
+def test_the_loops_of_a_launch_stay_below_the_cycles_that_it_may_take(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES
+    from atlas_mlir_native import launch_link
+    from merlin.compiler.frontend import ir
+
+    tile, base = "tensor<32x32xbf16>", 0x90000000
+    port = lambda address: dict(address=address, bytes=2048, dtype="bf16", layout="row_major")
+    abi = dict(inputs=[port(base)], outputs=[port(base + 4096)], geometry=dict(input_base=base))
+    third = dict(abi, loop=dict(cycles=IMAGE_MAX_CYCLES // 3))
+    images = dict(loop=(SimpleNamespace(code=b"code", abi=third), None), image=(SimpleNamespace(code=b"code", abi=abi), None))
+    monkeypatch.setattr(launch_link, "_can_move", lambda *_: set())
+    names = "loop", "image", "loop", "loop", "loop", "image"
+    calls = "\n".join(f"  %{n + 1} = func.call @{name}(%{n}) : ({tile}) -> {tile}" for n, name in enumerate(names))
+    block = ir.entry_function(ir.parse(f"""
+func.func private @loop({tile}) -> {tile}
+func.func private @image({tile}) -> {tile}
+func.func @forward(%0: {tile}) -> {tile} {{
+{calls}
+  func.return %{len(names)} : {tile}
+}}""")).body.block
+    groups = launch_link.launch_groups(list(block.ops)[:-1], images, 1 << 17, None)
+    assert [len(group) for group in groups] == [4, 2]  # Three thirds are below the limit by one cycle, and four are not.
+
+
 def test_each_constant_piece_of_the_images_has_one_place(monkeypatch):
     from types import SimpleNamespace
 

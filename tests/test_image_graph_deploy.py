@@ -2525,6 +2525,8 @@ def test_a_loop_whose_packs_no_run_can_check_gives_them_back(deployed, tmp_path,
                   context=cases[0]["source"].with_name("context.json"))
     assert "is cut again, the compiler refused it: " in (err := capsys.readouterr().err) and "no operands show" in err
     assert [len(group["indices"]) for group in record["groups"]] == [256, 96]
+    # The launches are filled by the cycles that this check of the loop took.
+    assert json.loads((tmp_path / "linked/atlas_image_0/compiled/abi.json").read_text())["loop"]["cycles"] > 0
 
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):

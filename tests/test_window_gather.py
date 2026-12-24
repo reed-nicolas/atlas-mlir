@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -533,6 +534,30 @@ def test_the_compiler_runs_the_check_of_a_gather(deployed, tmp_path, monkeypatch
     (image, _, window, _), = calls
     record = json.loads((tmp_path / "image/compile.json").read_text())
     assert sha256(image).hexdigest() == record["device_image"]["sha256"] and window.tiles == (2, 13, 1)
+
+
+def test_a_launch_ends_before_its_gathers_reach_the_cycles_that_it_may_take(deployed, monkeypatch):
+    context = json.loads((deployed[0] / "lowered/forward/context.json").read_text())
+    source, = (path for path in (deployed[0] / "compiled").glob("*/slice.mlir")
+               if native.checked_input(path, context)[-2] is not None)
+    abi = json.loads((source.parent / "compiled/abi.json").read_text())
+    images = {"gather": (SimpleNamespace(code=b"code", abi=abi), None)}
+    entry = ir.entry_function(ir.parse(source.read_text()))
+    ins, outs = (", ".join(map(str, kinds)) for kinds in (entry.function_type.inputs, entry.function_type.outputs))
+    names = [f"%x{n}" for n in range(len(entry.function_type.inputs))]
+    call = f"func.call @gather({', '.join(names)}) : ({ins}) -> ({outs})"
+    count = len(entry.function_type.outputs)
+    calls = list(ir.entry_function(ir.parse(f"""
+func.func private @gather({ins}) -> ({outs})
+func.func @forward({', '.join(f'{name}: {kind}' for name, kind in zip(names, entry.function_type.inputs))}) -> () {{
+  %a:{count} = {call}
+  %b:{count} = {call}
+  func.return
+}}""")).body.block.ops)[:-1]
+    monkeypatch.setattr(launch_link, "_can_move", lambda *_: set())
+    for limit, sizes in ((2 * abi["loop"]["cycles"] + 1, [2]), (2 * abi["loop"]["cycles"], [1, 1])):
+        monkeypatch.setattr(launch_link, "IMAGE_MAX_CYCLES", limit)
+        assert [len(group) for group in launch_link.launch_groups(calls, images, 1 << 17, None)] == sizes
 
 
 def test_the_comparison_of_a_gather_needs_no_host_call(tmp_path, monkeypatch):
