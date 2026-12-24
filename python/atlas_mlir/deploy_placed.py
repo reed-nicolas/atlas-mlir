@@ -686,10 +686,14 @@ class PlacedStages:
                 if (bound.compile_sha256 != image.compile_sha256 or run['executable_sha256'] != runner_sha
                         or run['image_sha256'] != image.record['device_image']['sha256']):
                     raise Refusal(f'placed {label} launch differs from the deployed image')
-                expected_dma = Counter()
+                expected_dma, loop = Counter(), image.abi.get('loop', {})
+                # A loop may load its streamed tiles by shorter transfers.
+                streamed = (range(loop['streamed_base'], loop['streamed_base'] + loop['streamed_bytes'])
+                            if 'streamed_transfer_bytes' in loop else ())
                 for op, role in [('load', 'inputs'), ('store', 'outputs')]:
                     for port in image.abi[role]:
-                        size = BF16_HALF_ROW_BYTES if port['layout'] == 'bf16_row' else port['bytes']
+                        size = (BF16_HALF_ROW_BYTES if port['layout'] == 'bf16_row' else
+                                loop['streamed_transfer_bytes'] if port['address'] in streamed else port['bytes'])
                         for offset in range(0, port['bytes'], size):
                             expected_dma[op, port['address'] + offset, size] += 1
                 if Counter((d['op'], d['addr'], d['bytes']) for d in run['dma']) != expected_dma:

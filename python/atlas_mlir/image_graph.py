@@ -285,8 +285,9 @@ def _held(program, rows, chains, capacity):
 
     Its tiles and biases come from outside the image, or from a pack in it that alone reads its input. Its results
     are the only values that leave. The smaller operand fits the VMEM slots with a partial and a bias for each held
-    line, the bias rows fit the indexed input window, every port fits the frame of a loop at its own size, and the
-    words fit the instruction memory, where a launch joins images.
+    line (native code loads the other one into slots too if K more fit, and tile by tile if not), the bias rows fit
+    the indexed input window, every port fits the frame of a loop at its own size, and the words fit the instruction
+    memory, where a launch joins images.
     """
     inside = {row.call: row.mapping == "pack_fp8" and row.call.operands[0].has_one_use() for row in rows}
     held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])

@@ -181,11 +181,15 @@ std::optional<RegisterKind> mlir::atlas::registerKindOf(Value value) {
 }
 
 uint32_t mlir::atlas::atlasSpillFrameWords(Operation *program) {
-  FixedResourcePlacement fixed = selectedResources();
   auto ports = program->getAttrOfType<IntegerAttr>("atlas.input_dram_base");
-  if (!program->hasAttr(kAtlasProductLoop) || !ports || atlasVmemBusSpan(ports.getInt(), 1))
-    return fixed.spillWindowWords;
-  return fixed.loopSpillWindowWords;
+  if (!program->hasAttr(kAtlasProductLoop) || !ports)
+    return selectedResources().spillWindowWords;
+  return atlasLoopSpillFrameWords(ports.getInt());
+}
+
+uint32_t mlir::atlas::atlasLoopSpillFrameWords(uint64_t inputBase) {
+  FixedResourcePlacement fixed = selectedResources();
+  return atlasVmemBusSpan(inputBase, 1) ? fixed.spillWindowWords : fixed.loopSpillWindowWords;
 }
 
 RegisterCapacities mlir::atlas::registerCapacities(func::FuncOp function) {
@@ -366,7 +370,7 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
     if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op>(op))
       for (InFlight &t : inFlight)
         completeDMA(t);
-    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op>(op);
+    bool load = isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp>(op);
     if (!load && !isa<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
       release();
       continue;
@@ -391,6 +395,13 @@ LogicalResult VirtualAllocationPlan::placeDMA(Block &block,
       InFlight &oldest = *llvm::find_if(inFlight, [](const InFlight &t) { return t.holdsChannel; });
       channel = oldest.channel;
       completeDMA(oldest);
+    }
+    if (auto direct = dyn_cast<VirtualDMALoadSlotOp>(op)) {
+      release();
+      dmaTransfers[op.getResult(0)] = {channel, 1, nextTransfer++, direct.getSlot().getDefiningOp<VirtualSlotOp>().getSlotWord(),
+                                       fixedResources.dmaBaseReg, fixedResources.dmaDramReg, fixedResources.dmaSizeReg};
+      inFlight.push_back({&op, Value(), channel, 0, /*holdsChannel=*/true, /*holdsWindow=*/false});
+      continue;
     }
     unsigned window = 0;
     while (window < kAtlasDMAChannels && windowHeld(window))

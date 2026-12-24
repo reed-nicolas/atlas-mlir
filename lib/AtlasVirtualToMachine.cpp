@@ -170,6 +170,8 @@ public:
             planned[n]->setAttr(kAtlasTagCFGSource, i32(cfgOperations.lookup(&op)));
             if (isa<VirtualPackFP8Op>(op))
               planned[n]->setAttr(kAtlasTagCFGHelper, str("pack"));
+            if (isa<VirtualDMALoadSlotOp>(op))
+              planned[n]->setAttr(kAtlasTagDMASlotLoad, attrs.getUnitAttr());
           }
           planned.back()->setAttr(kAtlasTagCFGOperation, i32(cfgOperations.lookup(&op)));
           for (Value result : op.getResults()) {
@@ -212,7 +214,7 @@ public:
       for (Operation &op : block) {
         for (Value result : op.getResults())
           recordPlacement(result);
-        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
+        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp, VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
           Value transfer = op.getResult(0);
           dmaAssignments.push_back({transfer, allocation.dma(transfer)});
         }
@@ -344,7 +346,7 @@ private:
     SmallVector<VirtualDMAAssignment> assignments;
     for (Block &block : function.getBody())
       for (Operation &op : block)
-        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
+        if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
                 VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
           Value transfer = op.getResult(0);
           assignments.push_back({transfer, allocation.dma(transfer)});
@@ -987,6 +989,11 @@ private:
         else
           emit<VLoadOp>(loc, /*dst=*/reg + half, base, offset, "raw");
       }
+      return success();
+    }
+    if (auto load = dyn_cast<VirtualDMALoadSlotOp>(op)) {
+      launchDMA(op.getResult(0), load.getDramByte(), load.getSizeBytes(), std::nullopt, loc);
+      ++nextTileCommand; // its DMA.WAIT, which insert-atlas-dma-waits issues
       return success();
     }
     if (auto load = dyn_cast<VirtualDMALoadFP8Op>(op)) {

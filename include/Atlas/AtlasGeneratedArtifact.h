@@ -43,6 +43,8 @@ constexpr llvm::StringLiteral kAtlasTagCFGBranch = "atlas.virtual_cfg_branch";
 constexpr llvm::StringLiteral kAtlasTagCFGSource = "atlas.virtual_cfg_source";
 constexpr llvm::StringLiteral kAtlasTagCFGOperation = "atlas.virtual_cfg_operation";
 constexpr llvm::StringLiteral kAtlasTagCFGHelper = "atlas.virtual_cfg_helper";
+// The words of a load into a slot. They keep their order, and no other transfer is in flight beside them.
+constexpr llvm::StringLiteral kAtlasTagDMASlotLoad = "atlas.dma_slot_load";
 constexpr llvm::StringLiteral kAtlasTagScalarResult = "atlas.virtual_scalar_result";
 constexpr llvm::StringLiteral kAtlasTagTensorResult = "atlas.virtual_tensor_result";
 constexpr llvm::StringLiteral kAtlasTagScalarArgument = "atlas.virtual_scalar_argument";
