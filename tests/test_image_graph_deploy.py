@@ -618,7 +618,7 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     write, read = authored_application._placed_source, []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
-        read.extend((first, step) for _, first, step in sources if step)
+        read.extend((first, step) for pieces in sources for _, first, step, _ in pieces if step)
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
@@ -694,19 +694,17 @@ def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_pat
     write, read = authored_application._placed_source, []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
-        read.append((sources, cleared))
+        read.extend(piece for pieces in sources for piece in pieces)
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     source = _export(tmp_path / "source", module=lambda: _Line(made), shapes=[(1, 40, 64)] * 2)
     make_bundle_manifest(source.root)
     out = deploy(source.root, out=tmp_path / "deployment")
-    # The 8 rows of the second tile end 1,536 bytes early, and the region that repeated the row has no work left. A region
-    # makes the two tiles that repeat one element of each row.
-    repeated = [(first, step, zeros) for sources, cleared in read
-                for (_, first, step), zeros in zip(sources, cleared, strict=True) if step == 0]
-    assert repeated == [(7 * 64 if made else 39 * 128 + 64, 0, zeros) for zeros in (0, 1536)]
-    assert sum(step is None for sources, _ in read for *_, step in sources) >= 2 * made
+    # The second tile has 8 rows, and the region that repeated the row has no work left. A region makes the two tiles that
+    # repeat one element of each row.
+    assert [piece[1:] for piece in read if piece[2] == 0] == [(7 * 64 if made else 39 * 128 + 64, 0, rows) for rows in (32, 8)]
+    assert sum(step is None for _, _, step, _ in read) >= 2 * made
     assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
 
 
@@ -828,9 +826,10 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
     write, cut = authored_application._placed_source, []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
-        places = [source[1:] for source in sources]
-        cut.extend(zeros for place, zeros in zip(places, cleared, strict=True) if place == (3 * 64, 64))
-        return write(entry, launch, rows, cleared if clear else [0] * len(cleared), unread, sources, **more)
+        cut.extend(piece for pieces in sources for _, *piece in pieces if piece[:2] == [3 * 64, 64])
+        if not clear:  # The launch then takes 32 rows from where the tile starts, and no zeros.
+            sources = [[(*place, step, step and rows) for *place, step, _ in pieces] for pieces in sources]
+        return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     cases = [(torch.randn(1, 32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),)
@@ -847,7 +846,7 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
         assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
     # One launch takes the exponents of the keys and of the values and packs them, so it reads the 12 rows of each once,
     # where the first launch left them.
-    assert cut == [20 * 64] * 2
+    assert cut == [[3 * 64, 64, 12]] * 2
 
 
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))

@@ -47,17 +47,20 @@ def without_zero_rows(text, launched, dropped=()):
 
 
 def source_rows(text, launched, rows):
-    """Return (argument, first byte, bytes from row to row, live rows) for each LAUNCHED tile of ROWS rows cut from an argument.
+    """Return the pieces of each LAUNCHED tile of ROWS rows, or None for a result that the host makes.
 
-    The rows of such a tile stand in the argument whole, and the rows after the live ones are zero. A tile that repeats one
-    row has 0 bytes from row to row. Any other result is None.
+    A piece is (argument, first byte, bytes from row to row, rows). Its rows stand in the argument whole, and one row that
+    repeats has 0 bytes from row to row. The rows after the last piece are zero. In a tile of several pieces, each row stands
+    at a multiple of its own bytes. The driver has every argument in memory before the region, so before the launch.
     """
     block = ir.entry_function(ir.parse(text)).body.block
     found, places = [], _places(block)
     for index, value in enumerate(block.last_op.arguments):
         shape = value.type.get_shape()
         tile = places.get(value) if index in launched and len(shape) == 2 and shape[0] == rows else None
-        found.append(None if tile is None else _row_steps(tile, value.type.element_type.size))
+        pieces = None if tile is None else _row_pieces(tile, value.type.element_type.size)
+        aligned = pieces and not any(at % (shape[1] * value.type.element_type.size) for _, *ats, _ in pieces for at in ats)
+        found.append(pieces if aligned or pieces and len(pieces) == 1 else None)
     return found
 
 
@@ -183,15 +186,27 @@ def _repeats(op):
 
 
 def _row_steps(places, size):
-    live = int(np.count_nonzero(places[:, 0] >= 0))
-    if not live or (places[live:] != -1).any():
+    """Return the only piece of a tile, or None."""
+    pieces = _row_pieces(places, size)
+    return pieces[0] if pieces and len(pieces) == 1 else None
+
+
+def _row_pieces(places, size):
+    """Return (argument, first byte, bytes from row to row, rows) for each run of live rows, or None if a row is not whole."""
+    live, columns = int(np.count_nonzero(places[:, 0] >= 0)), places.shape[1]
+    starts, pieces = places[:live, :1], []
+    if not live or (places[live:] != -1).any() or (places[:live] != starts + np.arange(columns)).any():
         return None
-    (argument, first), columns = divmod(int(places[0, 0]), 1 << _ARGUMENT), places.shape[1]
-    step = int(places[1, 0] - places[0, 0]) if live > 1 else columns
-    if (step and step < columns or int(places[live - 1, -1]) >> _ARGUMENT != argument
-            or (places[:live] != places[0, 0] + step * np.arange(live)[:, None] + np.arange(columns)).any()):
-        return None
-    return argument, first * size, step * size, live
+    for start in starts[:, 0].tolist():
+        argument, at = divmod(start, 1 << _ARGUMENT)
+        if pieces and pieces[-1][0] == argument:
+            _, first, step, rows = pieces[-1]
+            ahead = at - first - (rows - 1) * step
+            if ahead == step or rows == 1 and (ahead == 0 or ahead > columns):
+                pieces[-1] = argument, first, ahead, rows + 1
+                continue
+        pieces.append((argument, at, columns, 1))
+    return [(argument, first * size, step * size, rows) for argument, first, step, rows in pieces]
 
 
 def _is_zero(value):

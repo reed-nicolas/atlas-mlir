@@ -197,7 +197,7 @@ int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, u
   atlas_authored_context ctx = {0, {put, get, 0}, 1};
   if (direct) ctx.io = (atlas_tile_memory_io){atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0};
   calls = 0;
-  return transfer(&ctx, (uintptr_t)port, tile, write, rows, half, used, 2 * half, 0) ? -1 : calls;
+  return transfer(&ctx, (uintptr_t)port, tile, write, rows, half, used, 2 * half, 0, 0, 0) ? -1 : calls;
 }
 """)
     random, room = np.random.default_rng(0), 8192 + 1024
@@ -409,7 +409,7 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
         assert trace.tolist() == moves[:refuse + 1] + [[0, 0, 0]] * (count - refuse - 1)
 
 
-@pytest.mark.parametrize("cut", ["", "beside", "narrow", "repeated"])
+@pytest.mark.parametrize("cut", ["", "beside", "narrow", "repeated", "pieces"])
 @pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("layout, size", [("row_major", 1024), ("row_major", 2048), ("bf16_column_halves", 1024),
                                           ("bf16_column_halves", 2048)])
@@ -417,8 +417,9 @@ def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size,
     """A port holds what an earlier launch left there, and the tile's memory ends with its last live row.
 
     With CUT the rows stand in one tensor, those of all tiles beside each other, or the same ones for all in a tensor that is
-    50 BF16 words wide, or one row there is every row of all tiles. The host of the board traps on a word that is not
-    aligned, and this one counts them.
+    50 BF16 words wide, or one row there is every row of all tiles. Or a tile comes in pieces from two tensors, and only
+    after the last one the port is cleared and sent. The host of the board traps on a word that is not aligned, and this one
+    counts them.
     """
     import ctypes
 
@@ -429,16 +430,20 @@ def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size,
 
     base, used, row = 0x90000000, [1, 13, 24, 31, 32, 4], size // 32
     step = dict(beside=len(used) * row, narrow=100).get(cut, 0)
-    sources = [(0, row * i if cut == "beside" else 0, step) for i in range(len(used))] if cut else None
+    sources = [[(0, row * i if cut == "beside" else 0, step, n)] for i, n in enumerate(used)] if cut else None
+    if cut == "pieces":  # The first rows of a tile come from tensor 0, one row after them from tensor 1, and the rest from 0.
+        step = 2 * row
+        sources = [[piece for piece in ((0, row * (i % 2), step, n // 2), (1, row * i, 0, min(n, 1)), (0, row, step, n - n // 2 - 1))
+                    if piece[-1]] for i, n in enumerate(used)]
     ports = [dict(address=base + 2048 * i, bytes=size, layout=layout) for i in range(len(used))]
     launch = Launch(("image",), bytes(8), (dict(inputs=ports, outputs=[]),), tuple(enumerate(ports)), ())
     library = _library(tmp_path, """#include "atlas_host.h"
 #include <string.h>
 """ + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [row * (32 - n) for n in used], (), sources) + f"""
 static uint8_t *memory;
-int misaligned;
+int misaligned, sent;
 void __ubsan_handle_type_mismatch_v1(void *what, void *at) {{ (void)what; (void)at; ++misaligned; }}
-static int plain(void *c, uintptr_t at, const uint8_t *from, size_t n) {{ (void)c; memcpy(memory + at - {base}u, from, n); return 0; }}
+static int plain(void *c, uintptr_t at, const uint8_t *from, size_t n) {{ (void)c; ++sent; memcpy(memory + at - {base}u, from, n); return 0; }}
 """ + """
 int atlas_host_direct_memory_write(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; memcpy((void *)at, from, n); return 0; }
 int atlas_host_direct_memory_read(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; memcpy(to, (void *)at, n); return 0; }
@@ -446,13 +451,14 @@ uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
 atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
 atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) { (void)h; (void)b; (void)n; return ATLAS_HOST_OK; }
 atlas_host_result atlas_host_wait(atlas_host *h, size_t n) { (void)h; (void)n; return ATLAS_HOST_OK; }
-int run(const void *const *in, uint8_t *data, int direct, int count, const atlas_operand *moves) {
+int run(const void *const *in, uint8_t *data, int direct, int count, const atlas_operand *moves, int active) {
   static atlas_host host;
+  host.active = active;
   atlas_authored_context ctx = {&host, {direct ? atlas_host_direct_memory_write : plain, atlas_host_direct_memory_read, 0}, 1};
   memory = data;
   if (!direct) return phase(&ctx, in, 0);
-  atlas_host_buffer ports[16];
-  for (int i = 0; i < count; ++i) ports[i].address = (uintptr_t)data + 2048 * i;
+  atlas_host_buffer ports[6];
+  for (int i = 0; i < 6; ++i) ports[i].address = (uintptr_t)data + 2048 * i;
   return move(&ctx, ports, moves, count, (void *const *)in, 1);
 }
 """, "-fsanitize=alignment")
@@ -463,16 +469,22 @@ int run(const void *const *in, uint8_t *data, int direct, int count, const atlas
     data = backing[-backing.ctypes.data % 64:][:len(used) * 2048]
     held = tiles
     if cut:
-        held = [random.integers(1, 256, (32, step) if step else (1, row), np.uint8)]
-        tiles = [held[0].repeat(1 if step else 32, 0)[:n, first:first + row] for n, (_, first, _) in zip(used, sources)]
+        held = [random.integers(1, 256, (32, step) if step else (1, row), np.uint8), random.integers(1, 256, (1, 8 * row), np.uint8)]
+        tiles = [np.concatenate([held[i].ravel()[first + step * k:][:row] for i, first, step, n in pieces for k in range(n)]).reshape(-1, row)
+                 for pieces in sources]
     pointers = (ctypes.c_void_p * len(held))(*(t.ctypes.data for t in held))
     # The direct copies take the same table at the addresses that this process has.
-    table = np.array([(i, 32, row // 2, n, *(sources[i] if cut else (i, 0, row)), not halved) if halved or cut
-                      else (i, 0, size, n * row, i, 0, row, 1) for i, n in enumerate(used)], np.uint32)
+    table = np.array([(i, 32, row // 2, rows, *place, not halved) if halved or cut else (i, 0, size, n * row, i, 0, row, 1)
+                      for i, n in enumerate(used) for *place, rows in (sources[i] if cut else [(i, 0, row, n)])], np.uint32)
     text = _placed_source("phase", launch, 32, [row * (32 - n) for n in used], (), sources)
     assert f"reads[] = {{{', '.join('{' + ', '.join(map(str, move)) + '}' for move in table.tolist())}}}" in text
-    assert library.run(pointers, data.ctypes.data_as(ctypes.c_void_p), int(direct), len(used), table.ctypes.data_as(ctypes.c_void_p)) == 0
+    run = lambda active: library.run(pointers, data.ctypes.data_as(ctypes.c_void_p), int(direct), len(table),
+                                     table.ctypes.data_as(ctypes.c_void_p), active)
+    # A row may be the result of a launch, so none moves while one still runs.
+    assert run(1) == -2 and (data == 0xA5).all()
+    assert run(0) == 0
     assert ctypes.c_int.in_dll(library, "misaligned").value == 0
+    assert ctypes.c_int.in_dll(library, "sent").value == (0 if direct else len(used))
     for port, tile, n in zip(data.reshape(-1, 2048), tiles, used):
         whole = np.zeros((32, size // 32), np.uint8)
         whole[:n] = tile
@@ -604,7 +616,8 @@ func.func @forward(%unused: {tile}, %x: tensor<1x50x96xbf16>, %y: tensor<50x96xb
     # The row of %y in the mixed tile has the same place in its tensor as the row of %x that it covers.
     found = dict(zip(names, source_rows(text, set(range(len(names) - 1)), 32), strict=True))
     assert {name: source for name, source in found.items() if source} == dict(
-        cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
+        cut=[(1, 64, 192, 32)], padded=[(1, 32 * 192 + 128, 192, 18)], last=[(2, 49 * 192 + 128, 64, 1)], bytes=[(3, 34, 33, 32)],
+        mixed=[(2, 0, 64, 1), (1, 192, 192, 31)], joined=[(1, 64, 64, 1), (2, 0, 64, 1), (1, 64 + 2 * 192, 192, 30)])
 
 
 def test_a_launch_reads_a_repeated_tile_from_the_argument_only_if_its_rows_stand_there():
@@ -656,7 +669,48 @@ func.func @forward(%line: tensor<96xbf16>, %short: tensor<90xbf16>, %mask: tenso
     found = dict(zip(names, source_rows(text, set(range(len(names))), 32), strict=True))
     # The rows of the edge tile after the 18 live ones are left to the launch, and a tile with zeros beside its lanes is made.
     assert {name: source for name, source in found.items() if source} == dict(
-        row=(0, 64, 0, 32), edge=(0, 128, 0, 18), head=(2, 32 * 128 + 64, 128, 32))
+        row=[(0, 64, 0, 32)], edge=[(0, 128, 0, 18)], head=[(2, 32 * 128 + 64, 128, 32)])
+
+
+def test_a_launch_reads_a_tile_of_a_join_from_each_tensor_that_has_its_rows():
+    """The host makes a tile whose pieces are not whole rows at multiples of their bytes, or not all moves."""
+    from atlas_mlir_native.authored_host import source_rows
+
+    tile, names = "tensor<32x32xbf16>", ["old", "two", "three", "end", "shifted", "beside", "computed", "bytes"]
+    types = [dict(bytes="tensor<32x32xf8E4M3FN>").get(name, tile) for name in names]
+    text = f"""
+func.func @forward(%x: tensor<40x64xbf16>, %y: {tile}, %z: tensor<4x64xbf16>, %w: tensor<20x33xbf16>, %b: tensor<30x64xf8E4M3FN>, %c: tensor<8x64xf8E4M3FN>) -> ({", ".join(types)}) {{
+  %zero = arith.constant 0.0 : bf16
+  %blank = tensor.splat %zero : tensor<96x32xbf16>
+  %left = tensor.extract_slice %x[0, 32] [40, 32] [1, 1] : tensor<40x64xbf16> to tensor<40x32xbf16>
+  %few = tensor.extract_slice %z[0, 0] [4, 32] [1, 1] : tensor<4x64xbf16> to tensor<4x32xbf16>
+  %some = tensor.extract_slice %y[0, 0] [22, 32] [1, 1] : {tile} to tensor<22x32xbf16>
+  %join = tensor.concat dim(0) %left, %few, %some : (tensor<40x32xbf16>, tensor<4x32xbf16>, tensor<22x32xbf16>) -> tensor<66x32xbf16>
+  %all = tensor.insert_slice %join into %blank[0, 0] [66, 32] [1, 1] : tensor<66x32xbf16> into tensor<96x32xbf16>
+  %old = tensor.extract_slice %all[0, 0] [32, 32] [1, 1] : tensor<96x32xbf16> to {tile}
+  %three = tensor.extract_slice %all[32, 0] [32, 32] [1, 1] : tensor<96x32xbf16> to {tile}
+  %end = tensor.extract_slice %all[64, 0] [32, 32] [1, 1] : tensor<96x32xbf16> to {tile}
+  %half = tensor.extract_slice %y[16, 0] [16, 32] [1, 1] : {tile} to tensor<16x32xbf16>
+  %other = tensor.extract_slice %x[1, 0] [16, 32] [1, 1] : tensor<40x64xbf16> to tensor<16x32xbf16>
+  %two = tensor.concat dim(0) %half, %other : (tensor<16x32xbf16>, tensor<16x32xbf16>) -> {tile}
+  %odd = tensor.extract_slice %w[0, 1] [16, 32] [1, 1] : tensor<20x33xbf16> to tensor<16x32xbf16>
+  %shifted = tensor.concat dim(0) %half, %odd : (tensor<16x32xbf16>, tensor<16x32xbf16>) -> {tile}
+  %lanes = tensor.extract_slice %y[0, 0] [32, 16] [1, 1] : {tile} to tensor<32x16xbf16>
+  %others = tensor.extract_slice %x[0, 0] [32, 16] [1, 1] : tensor<40x64xbf16> to tensor<32x16xbf16>
+  %beside = tensor.concat dim(1) %lanes, %others : (tensor<32x16xbf16>, tensor<32x16xbf16>) -> {tile}
+  %empty = tensor.empty() : tensor<16x32xbf16>
+  %sum = linalg.add ins(%half, %other : tensor<16x32xbf16>, tensor<16x32xbf16>) outs(%empty : tensor<16x32xbf16>) -> tensor<16x32xbf16>
+  %computed = tensor.concat dim(0) %half, %sum : (tensor<16x32xbf16>, tensor<16x32xbf16>) -> {tile}
+  %codes = tensor.extract_slice %b[0, 32] [30, 32] [1, 1] : tensor<30x64xf8E4M3FN> to tensor<30x32xf8E4M3FN>
+  %more = tensor.extract_slice %c[6, 0] [2, 32] [1, 1] : tensor<8x64xf8E4M3FN> to tensor<2x32xf8E4M3FN>
+  %bytes = tensor.concat dim(0) %codes, %more : (tensor<30x32xf8E4M3FN>, tensor<2x32xf8E4M3FN>) -> tensor<32x32xf8E4M3FN>
+  func.return {", ".join("%" + name for name in names)} : {", ".join(types)}
+}}"""
+    found = dict(zip(names, source_rows(text, set(range(len(names))), 32), strict=True))
+    assert {name: pieces for name, pieces in found.items() if pieces} == dict(
+        old=[(0, 64, 128, 32)], two=[(1, 16 * 64, 64, 16), (0, 128, 128, 16)],
+        three=[(0, 32 * 128 + 64, 128, 8), (2, 0, 128, 4), (1, 0, 64, 20)], end=[(1, 20 * 64, 64, 2)],
+        bytes=[(4, 32, 64, 30), (5, 6 * 64, 64, 2)])
 
 
 def test_the_rows_of_a_tile_are_steps_only_if_every_word_after_them_is_zero():
@@ -1083,6 +1137,40 @@ def test_a_launch_with_constants_reads_nothing_between_its_live_ports_and_them(m
     runtime.running, runtime.immutable_loads = False, [dict(address=start, bytes=1024)]
     with pytest.raises(AssertionError, match="host write leaves regional staging"):
         runtime._transfer("write", start, None, 32)
+
+
+def test_a_launch_never_makes_a_row_that_it_reads_through_a_host_region(monkeypatch):
+    """The host region stays between them, even when launches read all of its results from its arguments."""
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import launch_link
+    from atlas_mlir_native.authored_host import source_rows
+    from merlin.compiler.frontend import ir
+
+    tile, base = "tensor<32x32xbf16>", 0x90000000
+    port = lambda address: dict(address=address, bytes=2048, dtype="bf16", layout="row_major")
+    abi = dict(inputs=[port(base)], outputs=[port(base + 4096)], geometry=dict(input_base=base))
+    images = dict(image=(SimpleNamespace(code=b"code", abi=abi), None))
+    monkeypatch.setattr(launch_link, "_can_move", lambda *_: set())
+    region = f"""
+func.func @region(%x: {tile}, %y: {tile}) -> {tile} {{
+  %a = tensor.extract_slice %x[8, 0] [24, 32] [1, 1] : {tile} to tensor<24x32xbf16>
+  %b = tensor.extract_slice %y[0, 0] [8, 32] [1, 1] : {tile} to tensor<8x32xbf16>
+  %join = tensor.concat dim(0) %a, %b : (tensor<24x32xbf16>, tensor<8x32xbf16>) -> {tile}
+  func.return %join : {tile}
+}}"""
+    assert source_rows(region, {0}, 32) == [[(0, 512, 64, 24), (1, 0, 64, 8)]]
+    first, second, join, reader = list(ir.entry_function(ir.parse(f"""
+func.func private @image({tile}) -> {tile}
+func.func private @region({tile}, {tile}) -> {tile}
+func.func @forward(%x: {tile}) -> {tile} {{
+  %0 = func.call @image(%x) : ({tile}) -> {tile}
+  %1 = func.call @image(%0) : ({tile}) -> {tile}
+  %2 = func.call @region(%0, %1) : ({tile}, {tile}) -> {tile}
+  %3 = func.call @image(%2) : ({tile}) -> {tile}
+  func.return %3 : {tile}
+}}""")).body.block.ops)[:-1]
+    assert launch_link.launch_groups([first, second, join, reader], images, 1 << 17, None) == [[first, second], [join], [reader]]
 
 
 def test_each_constant_piece_of_the_images_has_one_place(monkeypatch):
