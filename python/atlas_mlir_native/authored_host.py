@@ -5,19 +5,21 @@ from dataclasses import replace
 import numpy as np
 from m2m.ir.text import module_to_text, parse_module
 from merlin.compiler.frontend import ir
+from merlin.compiler.ir.xdsl_io import DenseFloatPrinter
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
-from xdsl.dialects.arith import ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr
-from xdsl.dialects.builtin import BoolAttr
+from xdsl.dialects.arith import (AddfOp, ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr, SIToFPOp,
+                                 UIToFPOp)
+from xdsl.dialects.builtin import BoolAttr, FloatAttr, f32, f64
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
 from xdsl.dialects.tensor import CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp, SplatOp
 from xdsl.ir.affine import AffineMap
-from xdsl.rewriter import Rewriter
+from xdsl.rewriter import InsertPoint, Rewriter
 
 
 def without_zero_rows(text, launched, dropped=()):
@@ -221,6 +223,28 @@ UNDEFINED_PROPERTIES = {"arith.extf": ("fastmath", CONTRACT), "arith.truncf": ("
                         "memref.load": ("invariant", BoolAttr.from_bool(False))}
 
 
+def _keep_roundings(source):
+    """Return SOURCE, or a copy of it that adds 0.0 to each integer that it converts to f32 or f64.
+
+    Canonicalization folds such a conversion and a truncf behind it into one conversion. That rounds once in place of
+    twice, and LLVM lowers a conversion to BF16 to a call. A converted integer is never -0.0, so the sum is exact.
+    Canonicalization removes only a sum with -0.0, and the LLVM optimizer removes this one later.
+    """
+    module = ir.parse(source.read_text())
+    conversions = [op for op in module.walk() if isinstance(op, (SIToFPOp, UIToFPOp)) and op.result.type in (f32, f64)]
+    if not conversions:
+        return source
+    for op in conversions:
+        zero = ConstantOp(FloatAttr(0.0, op.result.type))
+        value = AddfOp(op.result, zero)
+        Rewriter.insert_op([zero, value], InsertPoint.after(op))
+        op.result.replace_uses_with_if(value.result, lambda use: use.operation is not value)
+    path = source.with_name("host.conversions.mlir")
+    with path.open("w") as stream:  # xDSL's own printer changes some words of dense constants.
+        DenseFloatPrinter(stream=stream, print_generic_format=True).print_op(module)
+    return path
+
+
 def static_host_ir(ir):
     """Bufferize a synchronous host phase for the allocator-free RV64 leaf ABI."""
     pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0]
@@ -262,6 +286,6 @@ def compile_region(directory, entry, reads, writes, operations, profile):
 def compile_static_host(source, directory, profile, timeout=120):
     params = signature(source.read_text())
     profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
-    buffered, temporary_bytes = static_host_ir(source)
+    buffered, temporary_bytes = static_host_ir(_keep_roundings(source))
     artifact = compile_host(buffered, directory, 2 + bool(temporary_bytes), timeout, profile=profile, abi=POINTER_LIST_ABI)
     return artifact, params, temporary_bytes

@@ -155,6 +155,66 @@ def test_a_promise_that_xdsl_does_not_define_stops_every_host_region(tmp_path, c
         static_host_ir(region)
 
 
+@pytest.mark.parametrize("convert", ["sitofp", "uitofp"])
+@pytest.mark.parametrize("wide, narrow, value, word", [
+    ("f32", "bf16", (1 << 32) + (1 << 24) + 1, 0x4f80), ("f64", "f32", (1 << 60) + (1 << 36) + 1, 0x5d800000)])
+def test_a_converted_integer_keeps_both_roundings_without_a_call(tmp_path, convert, wide, narrow, value, word):
+    """Each VALUE is one above the midpoint of two results, so one rounding gives the word after WORD."""
+    import ctypes
+    import subprocess
+
+    import numpy as np
+    from atlas_mlir.deployment_link import PHASE_CALLS, phase_stack_usage
+    from atlas_mlir_native.authored_host import compile_static_host
+    from merlin.runtime.abi import POINTER_LIST_ABI
+    from merlin.runtime.host_phase import HostProfile, compile_host
+
+    source, rv64, native = tmp_path / "host.mlir", tmp_path / "rv64", tmp_path / "native"
+    rv64.mkdir(), native.mkdir()
+    source.write_text(f"""#id = affine_map<(d0) -> (d0)>
+    func.func @forward(%a: tensor<8xi64>) -> tensor<8x{narrow}> {{
+      %e = tensor.empty() : tensor<8x{narrow}>
+      %r = linalg.generic {{indexing_maps = [#id, #id], iterator_types = ["parallel"]}}
+          ins(%a : tensor<8xi64>) outs(%e : tensor<8x{narrow}>) {{
+      ^bb0(%x: i64, %o: {narrow}):
+        %w = arith.{convert} %x : i64 to {wide}
+        %n = arith.truncf %w : {wide} to {narrow}
+        linalg.yield %n : {narrow}
+      }} -> tensor<8x{narrow}>
+      return %r : tensor<8x{narrow}>
+    }}""")
+    profile = HostProfile.load(Path(__file__).parents[1])
+    assert phase_stack_usage(compile_static_host(source, rv64, profile)[0], "forward", admitted=PHASE_CALLS)[1] == set()
+    here = HostProfile(expand_bf16=True, target_triple=subprocess.check_output(["cc", "-dumpmachine"], text=True).strip(),
+                       object_flags=("-relocation-model=pic",), optimize_host_ir=True)
+    built = compile_host(tmp_path / "host.buffers.mlir", native, 2, 120, profile=here, abi=POINTER_LIST_ABI)
+    subprocess.run(["cc", "-shared", str(built), "-o", str(tmp_path / "host.so")], check=True)
+    memory, offsets, pointer = np.zeros(16, np.int64), np.array([0, 64], np.int64), ctypes.c_void_p
+    memory[:8] = value
+    ctypes.CDLL(str(tmp_path / "host.so")).forward(pointer(memory.ctypes.data), pointer(offsets.ctypes.data))
+    assert memory[8:].view({"bf16": np.uint16, "f32": np.uint32}[narrow])[:8].tolist() == [word] * 8
+
+
+def test_a_converted_integer_changes_no_word_of_a_constant(tmp_path):
+    import numpy as np
+    from atlas_mlir_native.authored_host import _keep_roundings
+    from merlin.compiler.frontend import ir
+
+    source = tmp_path / "host.mlir"
+    source.write_text("""func.func @forward(%a: tensor<i64>) -> (f32, tensor<2xbf16>, tensor<2xbf16>) {
+      %zeros = arith.constant dense<[0.0, -0.0]> : tensor<2xbf16>
+      %nans = arith.constant dense<[0x7F81, 0xFFC1]> : tensor<2xbf16>
+      %x = tensor.extract %a[] : tensor<i64>
+      %n = arith.sitofp %x : i64 to f32
+      return %n, %zeros, %nans : f32, tensor<2xbf16>, tensor<2xbf16>
+    }""")
+    result = _keep_roundings(source)
+    constants = [op.value.data.data for op in ir.parse(result.read_text()).walk()
+                 if op.name == "arith.constant" and isinstance(op.value, builtin.DenseIntOrFPElementsAttr)]
+    assert result != source
+    assert constants == [np.array(words, np.uint16).tobytes() for words in ([0, 0x8000], [0x7F81, 0xFFC1])]
+
+
 def test_a_host_region_takes_one_pointer_list_and_records_it(tmp_path):
     import json
 
