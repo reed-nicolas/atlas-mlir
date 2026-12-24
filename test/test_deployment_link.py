@@ -264,6 +264,16 @@ class SizingLinkTests(unittest.TestCase):
                 d._sizing_link(root, command, root, None)
 
 
+class ObjectOptionTests(unittest.TestCase):
+    def test_generated_objects_skip_the_indentation_warning_that_wall_enables(self):
+        compiler = shutil.which('riscv64-unknown-elf-gcc')
+        self.assertTrue(compiler, 'RISC-V GCC is required')
+        listed = subprocess.run([compiler, '-Wall', '-Wextra', *d.OBJECT_OPTIONS, '-Q', '--help=warnings'],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertRegex(listed, r'-Wmisleading-indentation\s+\[disabled\]')
+        self.assertRegex(listed, r'-Wunused-variable\s+\[enabled\]')
+
+
 class GeneratedStackTests(unittest.TestCase):
     """The stack bound covers generated C only, from GCC's -fstack-usage/-fcallgraph-info=su data."""
 
