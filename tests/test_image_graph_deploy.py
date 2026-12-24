@@ -1064,7 +1064,8 @@ def test_the_workers_of_a_killed_deploy_end(stop):
         time.sleep(0.05)
 
 
-def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path):
+def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
     from atlas_mlir.image_graph import image_capacity, link, plan_images
 
     design, cases = deployed
@@ -1099,7 +1100,16 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
         link(chain, tmp_path / "partial", selection={tuple(range(5)): "first"}, **options)
     assert list(split) == [tuple(range(6)), tuple(range(6, 10))]
     selection = {tuple(range(5)): "first", tuple(range(5, 10)): "second"}
-    record = link(chain, tmp_path / "chain", selection=selection, **options)
+    parsed, parse, bound, graph = [], ir.parse, image_graph.link_runtime_calls, program.image_graph(selection)[0]
+
+    def bind(*args, **kwargs):
+        assert parsed.count(graph) == 1  # The verifier after this step reads the graph for itself.
+        return bound(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ir, "parse", lambda source, **options: parsed.append(source) or parse(source, **options))
+        patch.setattr(image_graph, "link_runtime_calls", bind)
+        record = link(chain, tmp_path / "chain", selection=selection, **options)
     assert [g["indices"] for g in record["groups"]] == [list(range(5)), list(range(5, 10))]
     assert [image["symbol"] for image in record["images"]] == ["first", "second"] and record["hosts"] == []
 
