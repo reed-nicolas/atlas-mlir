@@ -2308,7 +2308,7 @@ class _Steps(torch.nn.Module):
     """Run use(step, *inputs), where each step(run, *values) is a site of its own."""
     def __init__(self, use):
         super().__init__()
-        self.use, self.steps = use, torch.nn.ModuleList(_Step() for _ in range(16))
+        self.use, self.steps = use, torch.nn.ModuleList(_Step() for _ in range(24))
 
     def forward(self, *inputs):
         steps = iter(self.steps)
@@ -2508,6 +2508,49 @@ def test_a_lane_trades_places_with_a_layout_beside_it(use, shapes, slot, sites):
     """The lanes of these sites run on the tiles of a product, so no host step lies between them."""
     lanes = [c for c in _panelized(use, *shapes) if c]
     assert all(_on_panels(lanes[site], slot) and len(lanes[site]) == len(lanes[0]) for site in sites)
+
+
+def _in_turn(step, x, y, steps=0):
+    """A rotary reads the rows of three heads in turn, and each head reads the same rows, which the host rounds. Each
+    panel holds rows of one head, so a tile takes many boxes of it."""
+    total, product = export_capture._sum, export_capture._product
+    made = step(_double, x)
+    left, right = (step(lambda v: v.reshape(10, 3, 64)[..., half], made) for half in (slice(32), slice(32, 64)))
+    cos, sin = (step(lambda v: call(v.float()).expand(10, 3, 32).bfloat16(), y) for call in (torch.cos, torch.sin))
+    first = step(total, step(product, left, cos), step(product, right, sin))
+    second = step(total, step(product, right, cos), step(product, left, sin))
+    result = step(_double, step(lambda a, b: torch.cat([a, b], -1).reshape(10, 192), first, second))
+    return (result, *_waited(step, x, x.reshape(192, 10), steps)) if steps else result
+
+
+def test_heads_in_turn_run_on_their_panels_when_a_step_goes():
+    with pytest.warns(UserWarning, match="heads in turn, where the host makes 53 calls for 47"):
+        lanes = [c for c in _panelized(_in_turn, (10, 192), (10, 1, 32)) if c]
+    assert [len(calls) for calls in lanes] == [6, 3, 3, 3, 3, 3, 3, 6] and all(map(_on_panels, lanes[1:]))
+    # Each product reads one tile of its table for all heads.
+    assert all(len({call.args[1] for call in lanes[site]}) == 1 for site in (1, 2, 4, 5))
+
+
+def test_heads_in_turn_keep_their_tiles_when_no_step_goes():
+    """Another chain of the program is longer, so nothing waits less."""
+    lanes = [c for c in _panelized(partial(_in_turn, steps=3), (10, 192), (10, 1, 32)) if c]
+    assert len(lanes[1]) == 1 and not _on_panels(lanes[1])
+
+
+def test_a_site_with_heads_in_turn_still_counts_the_tiles_that_it_cuts():
+    """One product of the site reads heads in turn and one reads halves across the panels. The tiles of the site need
+    39 host calls and the cut halves 63, so the heads in turn are compared with the 39."""
+    def both(v, w):
+        return (export_capture._product(v.reshape(10, 3, 64)[..., :32].reshape(30, 32)),
+                export_capture._product(torch.cat([w[:, 100:], w[:, :100]], -1), 3.0))
+
+    def use(step, x, y):
+        made, other = step(_double, x), step(_double, y)
+        return *step(both, made, other), made, other
+
+    with pytest.warns(UserWarning, match="the host makes 91 calls for 39"):
+        lanes = [c for c in _panelized(use, (10, 192), (20, 200)) if c]
+    assert len(lanes) == 3 and _on_panels(lanes[2])
 
 
 def _windows(step, value, y, *sites, lanes=None):
