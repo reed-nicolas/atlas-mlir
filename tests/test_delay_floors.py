@@ -10,6 +10,7 @@ from merlin.contracts import isa, load_design
 from tools import transfer_calls
 from tools.atlas_issue_rules_table import OUTPUT, RELEASES, check_releases, read_table, render, verify
 from tools.check_delay_floors import check_floors, floors
+from tools.transfer_calls import LOAD, SLOT, call, routine
 
 
 @pytest.fixture(scope="module")
@@ -116,7 +117,7 @@ def test_mreg(design, unit):
 
 
 @pytest.mark.parametrize("reader, distance", [("VSTORE", 35), ("VTRPOSE_XLU", 34), ("VMOV", 64), ("VFP8UNPACK", 32)])
-@pytest.mark.parametrize("writer", ["VMATPOP_BF16_MXU1", "VADD_BF16", "VREDMIN_BF16", "VFP8PACK", "VFP8UNPACK", "VLI_ALL", "VLI_ONE"])
+@pytest.mark.parametrize("writer", ["VMATPOP_BF16_MXU1", "VRELU", "VREDMIN_BF16", "VFP8PACK", "VFP8UNPACK", "VLI_ALL", "VLI_ONE"])
 def test_a_register_is_not_written_while_the_rtl_reports_it_as_read(design, reader, distance, writer):
     """The distances are plain numbers from the RTL lines that RELEASES names, and not from the table."""
     destination = {} if reader == "VSTORE" else {"destination": 8}
@@ -130,12 +131,135 @@ def test_a_register_is_not_written_while_the_rtl_reports_it_as_read(design, read
 def test_a_register_is_not_written_twice_at_once(design, first, distance, second):
     boundary(design, (first, {"destination": 2}), (second, {"destination": 2}), distance)
     # Two loads share the path to memory, so they cannot be close together in any case.
-    other = pair(design, (first, {"destination": 2}), (second, {"destination": 4}), 1)
+    source = {"source": 6} if second == "VFP8PACK" else {}
+    other = pair(design, (first, {"destination": 2}), (second, {"destination": 4} | source), 1)
     assert first == second or not check_floors(design, other)
+
+
+# Two registers of one bank, with the gaps between which the second access meets the first at a port of the bank.
+BANK = [
+    (("VMOV", {"source": 0, "destination": 4}), ("VSTORE", {"source": 33}), 0, 63),
+    (("VMATMUL_MXU1", {"activation": 1}), ("VSTORE", {"source": 33}), 0, 31),
+    (("VSTORE", {"source": 33}), ("VMATPUSH_ABF16_MXU1", {"source": 0}), 0, 33),
+    (("VMOV", {"source": 2, "destination": 4}), ("VRELU", {"source": 2, "destination": 8}), 0, 32),
+    (("VLOAD", {"destination": 33}), ("VMATPOP_FP8_MXU1", {"destination": 1}), 0, 34),
+    (("VMATPOP_BF16_MXU1", {"destination": 0}), ("VLOAD", {"destination": 33}), 0, 30),
+    (("VMOV", {"destination": 0}), ("VMATPOP_FP8_MXU1", {"destination": 33}), 1, 65),
+    (("VFP8PACK", {"source": 2, "destination": 1}), ("VLOAD", {"destination": 33}), 0, 63),
+    (("VTRPOSE_XLU", {"destination": 1}), ("VLOAD", {"destination": 33}), 0, 63),
+    # Last, since the table holds the RTL's ages of a column reduction. Penguin reads its source once and not twice, and
+    # writes one cycle earlier.
+    (("VREDMIN_BF16", {"source": 0, "destination": 4}), ("VSTORE", {"source": 32}), 31, 95),
+    (("VREDMIN_BF16", {"destination": 0}), ("VLOAD", {"destination": 32}), 31, 95),
+]
+
+
+@pytest.mark.parametrize("first, second, before, after", BANK)
+def test_registers_of_one_bank_share_its_ports(design, first, second, before, after):
+    boundary(design, first, second, after)
+    if before:
+        assert not check_floors(design, pair(design, first, second, before))
+        assert check_floors(design, pair(design, first, second, before + 1))
+    other = second[0], {name: value + 4 for name, value in second[1].items()}
+    assert not check_floors(design, pair(design, first, other, after - 1))
+
+
+def test_one_instruction_reads_two_rows_of_one_bank_only_if_they_are_the_same(design):
+    for second, bad in ((0, False), (32, True), (34, False)):
+        code = image(design, ("VADD_BF16", {"lhs": 0, "rhs": second, "destination": 4}), ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+        assert check_floors(design, code) == bad * [dict(
+            word=0, producer="VADD_BF16", reader_word=0, reader="VADD_BF16",
+            reason="one instruction needs a port of a register bank twice in one cycle")]
+
+
+def test_a_dma_wait_can_move_an_access_into_a_conflict(design):
+    """The unpack writes m1 from +35 to +66, and the pop writes from +1. At a gap of 2 they meet only if the wait lasts."""
+    def program(gap, middle, register=33):
+        return image(design, ("VFP8UNPACK", {"source": 8}), *[("ADDI", {})] * (gap - 2), middle,
+                     ("VMATPOP_FP8_MXU1", {"destination": register}), ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+    wait = ("DMA_WAIT_ANY", {})
+    assert not check_floors(design, program(2, ("ADDI", {}))) and not check_floors(design, program(2, wait, 34))
+    for gap in (2, 65):
+        (record,) = check_floors(design, program(gap, wait))
+        assert (record["distance"], record["floor"]) == (gap, 66) and "DMA wait" in record["reason"]
+    assert not check_floors(design, program(66, wait))
+    # The reduction writes m1 from +98 to +129. The pop between ends long before, and the wait still has to see the reduction.
+    pop = ("VMATPOP_FP8_MXU1", {"destination": 33})
+    for middle, bad in ((("ADDI", {}), False), (wait, True)):
+        code = image(design, ("VREDMIN_BF16", {"source": 8}), ("ADDI", {}), pop, ("DELAY", {"cycles": 31}), middle, pop,
+                     ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+        assert [r["producer"] for r in check_floors(design, code)] == bad * ["VREDMIN_BF16"]
+
+
+@pytest.mark.parametrize("write", [("ADDI", {"rd": 6}), ("SELI", {})], ids=("register", "scale"))
+@pytest.mark.parametrize("load", ["LW", "SELD"])
+def test_nothing_writes_a_scalar_while_the_word_of_a_load_arrives(design, load, write):
+    """Strict Penguin refuses these pairs except LW and SELI, which the RTL asserts (ScalarCore.scala:458). With a DMA wait
+    between the two, the rule follows from Penguin's port and was not seen on RTL. Penguin has one speed of the DMA, so it
+    refused 1 of 160 such programs."""
+    nop, wait = ("ADDI", {}), ("DMA_WAIT_ANY", {})
+
+    def program(*words):
+        return image(design, (load, {}), *words, ("DELAY", {"cycles": 8}), ("ECALL", {}))
+    for words, distance in (((), 1), ((nop,), 2), ((nop, nop), 3), ((("DELAY", {"cycles": 1}),), 3), ((("DELAY", {"cycles": 2}),), 4)):
+        found = check_floors(design, program(*words, write))
+        assert found == (distance == 3) * [dict(word=0, producer=load, reader_word=len(words) + 1, reader=write[0], distance=3, floor=4)]
+    assert not check_floors(design, program(wait, nop)) and not check_floors(design, program(nop, nop, wait, write))
+    for words in ((wait, write), (nop, wait, write)):
+        record, = check_floors(design, program(*words))
+        assert record["floor"] == 4 and "DMA wait" in record["reason"]
+
+
+def test_a_scalar_load_ends_before_its_block(design):
+    """The first word behind a jump may write a register, so the word of a load has to arrive before."""
+    for gap, bad in ((0, True), (1, False)):
+        code = image(design, ("LW", {}), *[("ADDI", {})] * gap, ("JAL", {"immediate_10_1": 4}), ("ADDI", {}), ("ADDI", {"rd": 6}),
+                     ("DELAY", {"cycles": 8}), ("ECALL", {}))
+        assert check_floors(design, code) == bad * [dict(word=0, producer="LW", block_end=3, distance=3, floor=4)]
+
+
+def test_a_call_writes_its_link_register(design):
+    for gap, bad in ((2, False), (3, True), (4, False)):
+        code = image(design, ("LW", {}), *[("ADDI", {})] * (gap + 1), ("DELAY", {"cycles": 8}), ("ECALL", {}))
+        words = [word for word, in struct.iter_unpack("<I", code)]
+        words[gap:gap + 2] = call(4, len(words) - gap), SLOT
+        words += routine(LOAD, range(1, 10))
+        found = check_floors(design, struct.pack(f"<{len(words)}I", *words))
+        assert found == bad * [dict(word=0, producer="LW", reader_word=gap, reader="JAL", distance=3, floor=4)]
+
+
+def test_a_call_can_move_an_access_into_a_conflict(design):
+    """A call takes as long as its routine, and the checker counts one pass through it."""
+    for register, bad in ((33, True), (34, False)):
+        code = image(design, ("VREDMIN_BF16", {"source": 8}), ("ADDI", {}), ("ADDI", {}),
+                     ("VMATPOP_FP8_MXU1", {"destination": register}), ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+        words = [word for word, in struct.iter_unpack("<I", code)]
+        words[1:3] = call(4, len(words) - 1), SLOT
+        words += routine(LOAD, range(1, 10))
+        assert [r["producer"] for r in check_floors(design, struct.pack(f"<{len(words)}I", *words))] == bad * ["VREDMIN_BF16"]
+
+
+@pytest.mark.parametrize("source, gap, bad", [(2, 64, False), (2, 65, True), (34, 64, True)])
+def test_two_vpu_instructions_may_read_the_same_row_together(design, source, gap, bad):
+    """A column reduction reads its source again from +64."""
+    first, second = ("VREDMIN_BF16", {"source": 2, "destination": 8}), ("VMOV", {"source": source, "destination": 16})
+    assert bool(check_floors(design, pair(design, first, second, gap))) == bad
 
 
 def test_a_load_may_replace_a_register_that_is_still_read(design):
     boundary(design, ("VTRPOSE_XLU", {"source": 2, "destination": 8}), ("VLOAD", {"destination": 2}), 1)
+
+
+@pytest.mark.parametrize("reader, register, distance", [("VMOV", 2, 1), ("VMOV", 3, 30), ("VREDMIN_BF16", 2, 62), ("VREDMIN_BF16", 3, 94)])
+def test_a_load_does_not_replace_a_row_before_it_is_read(design, reader, register, distance):
+    """A move reads its second register from +32, a column reduction reads both again from +64, and a load writes from +3."""
+    boundary(design, (reader, {"source": 2, "destination": 8}), ("VLOAD", {"destination": register}), distance)
+
+
+@pytest.mark.parametrize("first, second, distance", [("VADD_BF16", "VFP8PACK", 65), ("VMOV", "VADD_BF16", 65),
+                                                     ("VREDSUM_ROW_BF16", "VLI_ONE", 38), ("VFP8UNPACK", "VREDMAX_ROW_BF16", 66)])
+def test_a_lane_with_two_operands_has_the_vpu_alone(design, first, second, distance):
+    boundary(design, (first, {"destination": 8}), (second, {"destination": 16}), distance)
 
 
 def test_a_scalar_register_may_be_written_again_at_once(design):
@@ -167,8 +291,8 @@ def test_a_refused_image_is_named(monkeypatch, tmp_path):
 @pytest.mark.parametrize("product", ["VMATMUL", "VMATMUL_ACC"])
 def test_a_weight_slot_is_not_replaced_while_a_product_reads_it(design, product, unit, distance):
     product, push = (f"{product}_MXU{unit}", {}), f"VMATPUSH_W_MXU{unit}"
-    boundary(design, product, (push, {}), distance)
-    assert not check_floors(design, pair(design, product, (push, {"weight_slot": 1}), 1))
+    boundary(design, product, (push, {"source": 1}), distance)
+    assert not check_floors(design, pair(design, product, (push, {"source": 1, "weight_slot": 1}), 1))
 
 
 def test_mxu_specific_hazards(design):
@@ -307,6 +431,7 @@ def test_redirect_slot_and_branch_target(design):
     (("VMATMUL_MXU1", {}), ("VMATPUSH_AFP8_MXU1", {"source": 2}),
      MXU[1][0][0] + MXU[1][-1][2][1] - 1 - TABLE["kMxuPushResultAge"]),
     (("VMATMUL_MXU1", {}), ("VMATMUL_MXU1", {"activation": 2, "accumulator": 1}), MXU[1][-1][0][1] + 1),
+    *((first, second, after) for first, second, _, after in BANK[:-2]),
 ])
 def test_strict_penguin_pair(design, producer, reader, gap):
     from atlas_mlir.exactness.penguin_model import run_program
