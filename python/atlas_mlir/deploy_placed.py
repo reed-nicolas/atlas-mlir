@@ -664,13 +664,13 @@ class PlacedStages:
             written since, and a tensor that this launch reads in place must be there.
             """
             from atlas_mlir_native.authored_application import MAX_POLLS
-            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
+            from atlas_mlir_native.launch_link import by_call, moved_transfers, port_addresses, port_moves, row_spans
             from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_FILL, run_at
 
             initial, expected, moved = {}, {}, []
             arena, constants = self.constants
-            host = {(port['address'], port['bytes']) for _, port in launch.inputs}
+            host = {span for _, port in launch.inputs for span in row_spans(port)}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
 
             def overwrite(spans):
@@ -683,22 +683,23 @@ class PlacedStages:
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
-                for address, data in preloads:
-                    if (at := place[address] - arena) >= 0 and constants:
-                        if constants[at:at + len(data)] != data:
+                inputs = {port['address']: new for port, new in zip(image.abi['inputs'], abi['inputs'], strict=True)}
+                for at, data in [row for address, data in preloads for row in row_spans(inputs[address], data)]:
+                    if at >= arena and constants:
+                        if constants[at - arena:at - arena + len(data)] != data:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
-                    if (place[address], len(data)) in relayed:
-                        if stored.get((place[address], len(data))) != data:
+                    if (at, len(data)) in relayed:
+                        if stored.get((at, len(data))) != data:
                             raise Refusal(f'placed {label} launch reads a place where no earlier launch stored this tensor')
-                    elif (place[address], len(data)) not in host and place[address] not in expected:
+                    elif (at, len(data)) not in host and at not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
-                    if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
+                    if initial.setdefault(at, data) != data and expected.get(at) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
                 for address, data in stores:
                     expected[place[address]] = data
                     initial[place[address]] = bytes(byte ^ 255 for byte in data)
-                moved += moved_transfers(run['dma'], moves)
+                moved += moved_transfers(run['dma'], moves, abi['inputs'])
             base = min(initial)
             before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
             after = bytearray(before)
@@ -716,13 +717,15 @@ class PlacedStages:
             if run.cycles >= MAX_POLLS:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and the host waits for fewer than {MAX_POLLS}')
+            tiles = [port for abi in launch.ports for port in abi['inputs']]
+            transfers = [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma]
             if (not run.halted or run.halt != 'ecall' or actual != after
-                    or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
+                    or by_call(transfers, tiles) != by_call(moved, tiles)):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             overwrite([(at, len(data)) for at, data in expected.items()])
             stored.update(((at, len(data)), data) for at, data in expected.items())
             return (run.cycles, sha256(actual).hexdigest(),
-                    [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
+                    [dict(op=op, addr=address, bytes=size) for op, address, _, size in transfers])
 
         def frames(i):
             call = trace[i]
