@@ -73,13 +73,13 @@ def _through(node, passes):
 
 
 def _reduces(node):
-    """Whether a device call reads each row of one tile alone, and more than one lane of it at a time."""
-    return str(node.target) in _REDUCTIONS and (not isinstance(node.args[0], (list, tuple)) or node.args[2] <= 32)
+    """Whether a device call reads each row of its tiles alone, and more than one lane of it at a time."""
+    return str(node.target) in _REDUCTIONS
 
 
 def _read(call, slot):
-    """Return an operand of a lane call, or the one tile of values that a row call reads."""
-    return call.args[slot][0] if isinstance(call.args[slot], (list, tuple)) else call.args[slot]
+    """Return an operand of a lane call, or the tile of values in whose place a row call writes."""
+    return call.args[slot][call.args[4]] if isinstance(call.args[slot], (list, tuple)) else call.args[slot]
 
 
 def _writes(node, values):
@@ -364,6 +364,7 @@ class _Plan(typing.NamedTuple):
     prepared: list  # the layout calls that made the old operands
     cuts: bool  # whether the host cuts a tile for it
     beside: dict  # the lanes of each value that hold another word then, since nobody reads them
+    spans: dict  # for each panel of a row over several tiles, the panels of the row and its place among them
 
 
 def _plan(owners, values, words, calls, returned):
@@ -396,15 +397,34 @@ def _plan(owners, values, words, calls, returned):
     seconds = [call.args[1 - slot] for call in calls] if operands == 2 else []
     place = torch.zeros(1024 * len(panels) + 1, dtype=torch.long)
     place[lanes] = torch.nonzero(held > 0).reshape(-1) + 1  # for each panel lane, where it lies in the old tiles
+    spans = {}
     if reduces:  # Each row of a panel must be one whole row of an old tile, over padding that the reduction masks.
-        width = calls[0].args[2] if isinstance(calls[0].args[0], (list, tuple)) else 32
+        spelled = isinstance(calls[0].args[0], (list, tuple))
+        width, heads, groups = calls[0].args[2] if spelled else 32, {}, {}
+        count = math.ceil(width / 32)
+        # For each call, which tiles its rows span, and in the place of which of them it writes.
+        places = [(heads.setdefault(tuple(call.args[0][:count]) if spelled else call, len(heads)),
+                   call.args[4] if spelled else 0) for call in calls]
         for k in used:
             tile, panel = place[1024 * k + 1:1024 * k + 1025].reshape(32, 32), panels[k]
             rows = tile[:, 0] > 0
-            whole = (tile[:, :1] + torch.arange(32)) * (torch.arange(32) < width)
-            if (tile[~rows].any() or (tile[rows, 0] % 32 != 1).any() or not torch.equal(tile[rows], whole[rows])
-                    or words(panel)[rows, width:].any()):
+            starts = tile[rows, 0] - 1
+            sources = [places[i] for i in (starts // 1024).tolist()]
+            if len({index for _, index in sources}) != 1:
                 return None
+            index = sources[0][1]
+            real = torch.arange(32) < width - 32 * index
+            whole = (tile[:, :1] + torch.arange(32)) * real
+            if (tile[~rows].any() or (starts % 32).any() or not torch.equal(tile[rows], whole[rows])
+                    or words(panel)[rows][:, ~real].any()):
+                return None
+            # The panels of one row hold the same rows of the same old tiles in the same places.
+            key = *rows.tolist(), *(head for head, _ in sources), *(starts % 1024 // 32).tolist()
+            groups.setdefault(key, {})[index] = panel
+        if any(len(group) != count for group in groups.values()):
+            return None
+        spans = {panel: ([group[i] for i in range(count)], index)
+                 for group in groups.values() for index, panel in group.items()}
     rank = torch.zeros(len(panels), dtype=torch.long)
     rank[used] = torch.arange(len(used))  # for each panel, which new call runs on it
     # For each lane of the old tiles, where it lies in the new results.
@@ -438,7 +458,8 @@ def _plan(owners, values, words, calls, returned):
     if beside is None:
         return None
     cuts = not all(map(_whole, results + [blocks for _, blocks in gathered]))
-    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds), cuts, beside)
+    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds), cuts, beside,
+                 spans)
 
 
 def _retile(graph, signature, owners, calls, plan, start):
@@ -480,8 +501,11 @@ def _retile(graph, signature, owners, calls, plan, start):
                 key, blocks = other
                 other = shared.get(key) or shared.setdefault(key, gather(blocks, plan.seconds))
             first = calls[0].args[0]
-            args = ([panel, *first[1:]],) if isinstance(first, (list, tuple)) else (
-                panel, *([other] if plan.others else []))[::-1 if plan.slot else 1]
+            if isinstance(first, (list, tuple)):
+                row, index = plan.spans[panel]
+                args = [*row, *first[len(row):]], *calls[0].args[1:4], index
+            else:
+                args = (panel, *([other] if plan.others else []))[::-1 if plan.slot else 1]
             fresh.append(graph.call_function(calls[0].target, (*args, *calls[0].args[len(args):])))
             fresh[-1].meta = dict(calls[0].meta)
         results = [gather(blocks, fresh) for blocks in plan.results]
@@ -504,11 +528,14 @@ def _retile(graph, signature, owners, calls, plan, start):
             last = max(last, *node.all_input_nodes)
             last.append(node)
             last = node
+    behind = {}  # The calls of a row over several tiles read the same panels, and each follows the one before it.
     for node in fresh:
         # A ReLU already on this panel moves with it.
         for node in (node, *(user for user in node.users if user.target in _LANES and user.all_input_nodes == [node])):
             where = max(last, *node.all_input_nodes)
-            where.append(node)
+            behind.get(where, where).append(node)
+            if plan.spans:
+                behind[where] = node
             last = node if where is last else last
 
 
@@ -919,9 +946,12 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
     start = [node for node in graph.nodes if node.op == "placeholder"][-1]
     for node in graph.nodes:
         if node.target in _LANES or _reduces(node):
-            # The new calls of a group are all like its first one, so its calls differ in nothing but their tiles.
-            fixed = tuple(torch.fx.Node if isinstance(arg, torch.fx.Node) else tuple(arg[1:])
-                          if isinstance(arg, (list, tuple)) else arg for arg in node.args)
+            # The new calls of a group are all like its first one, so its calls differ in nothing but their tiles, and
+            # for a row in the place where they write.
+            if isinstance(node.args[0], (list, tuple)):
+                fixed = tuple(node.args[0][math.ceil(node.args[2] / 32):]), *node.args[1:4], *node.args[5:]
+            else:
+                fixed = tuple(torch.fx.Node if isinstance(arg, torch.fx.Node) else arg for arg in node.args)
             lanes.setdefault((id(owners[node.name]), node.target, fixed), []).append(node)
     names, cutting = {id(calls): site for site, calls in origins.items()}, []
     grades, words = _words(values, constants)
