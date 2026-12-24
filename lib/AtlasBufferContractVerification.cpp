@@ -36,7 +36,7 @@ struct Derived {
   std::vector<Read> reads;
   std::vector<Pack> packs;
   std::map<int32_t, SlotWrite> slotWrites, copyWrites;
-  std::map<int32_t, int32_t> slotLoads;  // the writer that a launch into a slot stands for
+  std::map<int32_t, int32_t> dmaSlotLoads;  // the writer that a launch into a slot stands for
   std::map<int32_t, uint32_t> scalarSlotLoads, scalarSlotStores;
   std::set<int32_t> zeroStores, indexedStores;
   struct Initialization { int32_t block; uint32_t first, bytes; };
@@ -237,7 +237,7 @@ FailureOr<Derived> derive(Operation *program, DictionaryAttr cfg, ArrayAttr reco
       if (kind != "fp8" || commands.size() != 2 || commands[0] < 0 || commands[0] >= int32_t(tiles.size()) ||
           tiles[commands[0]].kind != "dma_load" || tiles[commands[0]].vmem != uint32_t(*word) * 4 ||
           tiles[commands[0]].bytes != kAtlasRegisterBytes) return failure();
-      d.slotLoads[commands[0]] = -*word - 1;
+      d.dmaSlotLoads[commands[0]] = -*word - 1;
       continue;
     }
     if (byteLoad || byteStore) {
@@ -703,8 +703,8 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
         for (uint32_t i = 0; i < t.bytes; ++i) state.initialized.erase(t.vmem + i);
       }
       if (t.kind == "dma_wait" && t.after.size() == 1 && tiles[t.after[0]].kind == "dma_load") {
-        auto direct = derived->slotLoads.find(t.after[0]);
-        write(state, direct == derived->slotLoads.end() ? t.after[0] : direct->second, tiles[t.after[0]]);
+        auto direct = derived->dmaSlotLoads.find(t.after[0]);
+        write(state, direct == derived->dmaSlotLoads.end() ? t.after[0] : direct->second, tiles[t.after[0]]);
       }
     }
     unsigned zeroReg = 0, zeroWidth = 0;

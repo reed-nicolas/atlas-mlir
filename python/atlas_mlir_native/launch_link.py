@@ -171,7 +171,7 @@ def _relayed(groups, images, moves):
     its images, and one LUI without an ADDI reaches only a multiple of a slot. A launch that cannot move may lie on any
     place, so no relay goes past it.
     """
-    stored, reads, last, stuck = {}, set(), {}, -1
+    written, reads, last, stuck = {}, set(), {}, -1
     for number, calls in enumerate(groups):
         if symbol(calls[0]) not in images:
             continue
@@ -181,8 +181,8 @@ def _relayed(groups, images, moves):
             values = call.arguments
             for start, _, members in _pieces(abi):
                 for i in members:
-                    if i < len(values) and (value := values[i]) in stored:
-                        launch, form, offset = stored[value]
+                    if i < len(values) and (value := values[i]) in written:
+                        launch, form, offset = written[value]
                         port = abi["inputs"][i]
                         fits[value] = (fits.get(value, True) and not stays and launch >= stuck and len(members) == 1
                                        and port["address"] == start and _form(port) == form
@@ -196,7 +196,7 @@ def _relayed(groups, images, moves):
             last.update(dict.fromkeys(relayed, number))
             ports = [*abi["inputs"], *abi["outputs"]]
             # A launch that moves has its pieces at whole slots.
-            stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
+            written.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
                           for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
     return reads, last
 

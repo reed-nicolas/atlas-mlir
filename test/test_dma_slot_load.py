@@ -76,7 +76,7 @@ def lowered():
 @pytest.mark.parametrize("change", ["other slot", "no wait"])
 def test_a_changed_machine_program_is_refused(change):
     lines = lowered().splitlines()
-    at = [n for n, line in enumerate(lines) if "atlas.slot_load" in line and "wait" in line and "dma" in line]
+    at = [n for n, line in enumerate(lines) if "atlas.dma_slot_load" in line and "wait" in line and "dma" in line]
     assert len(at) == COUNT
     if change == "no wait":
         del lines[at[2]]

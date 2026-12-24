@@ -599,8 +599,8 @@ typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atla
 typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
 /* The steps are the bytes from a row to the next and from a first half to its second. The two spans may not overlap, and
    the layout keeps ports and panels apart. Two whole rows are read before they are written, so that the host waits for
-   their two cache lines together. More rows at a time are slower where rows are 4 KiB apart, since they share one set of
-   the data cache and throw each other out. That order is for speed only, and any other gives the same bytes. */
+   their two cache lines together. Two is the limit, since rows that are 4 KiB apart share one set of the data cache.
+   That order is for speed only, and any other gives the same bytes. */
 static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t *from, size_t from_row, size_t from_half,
                       size_t rows, size_t half_bytes) {
   enum { WORD = sizeof(atlas_tile_word) };

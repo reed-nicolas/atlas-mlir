@@ -60,7 +60,7 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
     };
     // Loads into slots keep their places and their order.
     for (int i = 0, last = -1; i < static_cast<int>(end - begin); ++i) {
-      if (op(i)->hasAttr(kAtlasTagSlotLoad)) {
+      if (op(i)->hasAttr(kAtlasTagDMASlotLoad)) {
         for (int before = std::max(last, 0); before < i; ++before)
           edge(before, i);
         last = i;
