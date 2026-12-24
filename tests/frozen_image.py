@@ -15,7 +15,7 @@ from merlin.verification.numerical import load_program
 from safetensors.torch import load_file
 from xdsl.dialects.builtin import ArrayAttr
 
-from atlas_mlir.deploy_placed import BF16_HALF_ROW_BYTES
+from atlas_mlir.deploy_placed import HALF_LINE_BYTES
 from test_hardware_goldens import goldens
 from test_mixed_matrix_image import ROOT, check_pair
 
@@ -25,15 +25,15 @@ def _compile(source, context, root):
 
 
 def _transfers(abi, timing):
-    expected = Counter()
-    for name, operation in (("inputs", "load"), ("outputs", "store")):
-        for slot in abi[name]:
-            if slot["layout"] == "bf16_row":
-                for offset in (0, BF16_HALF_ROW_BYTES):
-                    expected[operation, slot["address"] + offset, BF16_HALF_ROW_BYTES] += 1
-            else:
-                expected[operation, slot["address"], slot["bytes"]] += 1
-    actual = Counter((t["op"], t["addr"], t["bytes"]) for t in timing["dma"])
+    """The pieces of half a line that a run moved, and those of the ports. A block may move by shorter transfers."""
+    expected = Counter((operation, slot["address"] + offset)
+                       for name, operation in (("inputs", "load"), ("outputs", "store")) for slot in abi[name]
+                       for offset in range(0, slot["bytes"], HALF_LINE_BYTES))
+    assert all(t["bytes"] % HALF_LINE_BYTES == 0 for t in timing["dma"])
+    actual = Counter((t["op"], t["addr"] + offset) for t in timing["dma"] for offset in range(0, t["bytes"], HALF_LINE_BYTES))
+    rows = {slot["address"] + offset for slot in abi["inputs"] + abi["outputs"] if slot["layout"] == "bf16_row"
+            for offset in (0, HALF_LINE_BYTES)}
+    assert all(t["bytes"] == HALF_LINE_BYTES for t in timing["dma"] if t["addr"] in rows)
     return actual, expected
 
 

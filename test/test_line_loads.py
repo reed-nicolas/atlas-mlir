@@ -258,7 +258,7 @@ def test_a_change_outside_the_runs_is_refused(design, pair, edit, reason):
 ])
 def test_a_command_of_another_shape_is_refused(offset, size, reason):
     with pytest.raises(ValueError, match=reason):
-        line_loads._pieces([(None, offset, 0, size)], line_loads.HALF)
+        line_loads._pieces([("DMA_LOAD_ANY", None, offset, None, 0, size)], line_loads.HALF)
 
 
 def test_a_run_in_a_delay_slot_is_refused(design, pair):
