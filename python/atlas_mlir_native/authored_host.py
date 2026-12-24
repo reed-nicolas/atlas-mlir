@@ -10,8 +10,8 @@ from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
-from xdsl.dialects.arith import ConstantOp, ExtFOp, TruncFOp
-from xdsl.dialects.builtin import bf16, f32
+from xdsl.dialects.arith import ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr
+from xdsl.dialects.builtin import BoolAttr
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
@@ -212,6 +212,15 @@ def _is_zero(value):
     return value.value.data == 0 and not str(value.value.data).startswith("-")
 
 
+# mlir-opt writes these properties, and xDSL does not define them. static_host_ir drops each one when it has this value, and
+# its verify() refuses every other value. The emulation of BF16 marks its casts contract, with which a later fold would skip
+# the BF16 rounding between two operations. The values of the other two promise nothing.
+CONTRACT = FastMathFlagsAttr([FastMathFlag.ALLOW_CONTRACT])
+UNDEFINED_PROPERTIES = {"arith.extf": ("fastmath", CONTRACT), "arith.truncf": ("fastmath", CONTRACT),
+                        "arith.trunci": ("overflowFlags", IntegerOverflowAttr("none")),
+                        "memref.load": ("invariant", BoolAttr.from_bool(False))}
+
+
 def static_host_ir(ir):
     """Bufferize a synchronous host phase for the allocator-free RV64 leaf ABI."""
     pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0]
@@ -231,10 +240,11 @@ def static_host_ir(ir):
     for op in list(mod.walk()):
         if isinstance(op, CopyOp):
             Rewriter.replace_op(op, LinalgCopyOp([op.source], [op.destination], res=[]))
-        elif isinstance(op, (ExtFOp, TruncFOp)) and {op.input.type, op.result.type} == {bf16, f32}:
-            # The emulation marks its casts contract, so a later fold would skip the BF16 rounding between two operations.
-            # A cast without the property is strict. xDSL does not define it on these two, and verify() would refuse it.
-            op.properties.pop("fastmath", None)
+        elif op.name in UNDEFINED_PROPERTIES:
+            name, value = UNDEFINED_PROPERTIES[op.name]
+            if op.properties.get(name) == value:
+                del op.properties[name]
+    mod.verify()
     header, body = module_to_text(mod).split("\n", 1)
     path.write_text("\n".join([header, *globals_, body]))
     return path, temporary_bytes

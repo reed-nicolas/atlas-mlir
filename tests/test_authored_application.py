@@ -91,30 +91,68 @@ def test_fused_host_operations_round_each_bf16_result(tmp_path):
     assert output.read_text().count("arith.truncf") == 2
 
 
-def test_a_host_region_with_a_bf16_sum_and_an_exponential_compiles(tmp_path):
+def _verified_host_region(directory, inputs, body):
+    """Compile an elementwise host region of BODY over INPUTS and return the IR that Merlin rewrote."""
     from atlas_mlir_native.authored_host import compile_static_host
     from merlin.runtime.host_phase import HostProfile
 
-    source, directory = tmp_path / "host.mlir", tmp_path / "rv64"
-    directory.mkdir()
-    source.write_text("""#id = affine_map<(d0) -> (d0)>
-    func.func @forward(%a: tensor<4xbf16>, %b: tensor<4xbf16>) -> tensor<4xbf16> {
+    (directory / "rv64").mkdir()
+    types = [f"tensor<4x{t}>" for t in inputs]
+    (directory / "host.mlir").write_text(f"""#id = affine_map<(d0) -> (d0)>
+    func.func @forward({", ".join(f"%a{i}: {t}" for i, t in enumerate(types))}) -> tensor<4xbf16> {{
       %e = tensor.empty() : tensor<4xbf16>
-      %r = linalg.generic {indexing_maps = [#id, #id, #id], iterator_types = ["parallel"]}
-          ins(%a, %b : tensor<4xbf16>, tensor<4xbf16>) outs(%e : tensor<4xbf16>) {
-      ^bb0(%x: bf16, %y: bf16, %o: bf16):
-        %s = arith.addf %x, %y : bf16
-        %w = arith.extf %s : bf16 to f32
+      %r = linalg.generic {{indexing_maps = [{", ".join(["#id"] * (len(types) + 1))}], iterator_types = ["parallel"]}}
+          ins({", ".join(f"%a{i}" for i in range(len(types)))} : {", ".join(types)}) outs(%e : tensor<4xbf16>) {{
+      ^bb0({", ".join(f"%x{i}: {t}" for i, t in enumerate(inputs))}, %o: bf16):
+        {body}
         %p = math.exp %w : f32
         %t = arith.truncf %p : f32 to bf16
         linalg.yield %t : bf16
-      } -> tensor<4xbf16>
+      }} -> tensor<4xbf16>
       return %r : tensor<4xbf16>
-    }""")
-    compile_static_host(source, directory, HostProfile.load(Path(__file__).parents[1]))
-    # Merlin widens the exponential and verifies the region. The sum keeps its rounding, and no cast may contract.
-    widened = (directory / "widened-math.mlir").read_text()
-    assert "f64" in widened and "contract" not in widened
+    }}""")
+    compile_static_host(directory / "host.mlir", directory / "rv64", HostProfile.load(Path(__file__).parents[1]))
+    return directory / "rv64/widened-math.mlir"
+
+
+def test_a_bf16_sum_keeps_its_rounding_before_an_exponential(tmp_path):
+    from merlin.infra.processes import run
+    from merlin.runtime.artifact import llvm_tool
+
+    source, output = _verified_host_region(tmp_path, ["bf16", "bf16"], """%m = arith.mulf %x0, %x1 : bf16
+        %s = arith.addf %m, %x0 : bf16
+        %w = arith.extf %s : bf16 to f32"""), tmp_path / "canonical.mlir"
+    run([llvm_tool("mlir-opt"), source, "--canonicalize", "-o", output], timeout=60, log=tmp_path / "opt.log")
+    # One cast each for the product, the sum, the f64 exponential, and the result.
+    assert output.read_text().count("arith.truncf") == 4
+
+
+@pytest.mark.parametrize("body", ["""%n = "arith.trunci"(%x0) : (i32) -> i8
+        %w = arith.sitofp %n : i8 to f32""", """%c = arith.constant 1 : index
+        %n = tensor.extract %a0[%c] : tensor<4xi32>
+        %w = arith.sitofp %n : i32 to f32"""], ids=["trunci", "extract"])
+def test_a_default_that_xdsl_does_not_define_stops_no_host_region(tmp_path, body):
+    assert _verified_host_region(tmp_path, ["i32"], body).exists()
+
+
+@pytest.mark.parametrize("cast, source, result", [
+    ("trunci %x overflow<nsw>", "i32", "i8"), ("extf %x fastmath<nnan>", "bf16", "f32"),
+    ("truncf %x fastmath<nnan,contract>", "f32", "bf16")])
+def test_a_promise_that_xdsl_does_not_define_stops_every_host_region(tmp_path, cast, source, result):
+    from atlas_mlir_native.authored_host import static_host_ir
+    from xdsl.utils.exceptions import VerifyException
+
+    region = tmp_path / "host.mlir"
+    region.write_text(f"""func.func @forward(%a: tensor<4x{source}>) -> tensor<4x{result}> {{
+      %e = tensor.empty() : tensor<4x{result}>
+      %r = linalg.map ins(%a : tensor<4x{source}>) outs(%e : tensor<4x{result}>) (%x: {source}, %o: {result}) {{
+        %n = arith.{cast} : {source} to {result}
+        linalg.yield %n : {result}
+      }}
+      return %r : tensor<4x{result}>
+    }}""")
+    with pytest.raises(VerifyException, match="is not defined by the operation"):
+        static_host_ir(region)
 
 
 def test_a_host_region_takes_one_pointer_list_and_records_it(tmp_path):
