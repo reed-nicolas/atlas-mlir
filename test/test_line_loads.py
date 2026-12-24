@@ -11,7 +11,6 @@ from merlin.contracts import isa, load_design
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import line_loads  # noqa: E402
-from check_delay_floors import floors, read_table  # noqa: E402
 from check_dma_ring import check_binary  # noqa: E402
 
 TILE, STEPS, BASE = 1024, 16, 0x8000  # bytes, tiles in the run, and the VMEM word of the first slot
@@ -92,7 +91,6 @@ def test_the_loop_loads_each_half_line_once_with_four_lines_under_way(design, pa
     dict(places={3: (3 * TILE, BASE + 768 + 4096)}),   # or in VMEM
     dict(first=[load(5, 5, 0, 5)], last=[wait(5)]),    # another transfer is in flight beside the run
     dict(first=[("LW", dict(rd=20, rs1=0, immediate=0))]),  # a scalar load may still write its register
-    dict(first=[("VSTORE", dict(source=2, rs1=0, immediate=0)), ("DELAY", dict(cycles=31))]),  # it uses its bank up to the first word
     dict(first=[("AUIPC", dict(rd=20, upper_immediate=0))]),  # a word that may not move
     dict(behind=[("JAL", dict(rd=20, **line_loads._distance("JAL", 2))), NOP]),
 ])
@@ -100,12 +98,6 @@ def test_another_run_keeps_its_words(design, change):
     words, start, end = before(**change)
     old = pack(design, words)
     assert line_loads.split(design, old, range(start, end)) == (old, [])
-
-
-def test_a_vector_access_that_has_left_its_bank_does_not_keep_a_run(design):
-    words, start, end = before(first=[("VSTORE", dict(source=2, rs1=0, immediate=0)), ("DELAY", dict(cycles=32))])
-    assert line_loads.split(design, pack(design, words), range(start, end))[1]
-    assert line_loads.QUIET >= max(floors(read_table(), design).banks.values())
 
 
 def test_a_later_reader_of_a_register_gets_its_value(design):

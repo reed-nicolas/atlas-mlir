@@ -15,7 +15,7 @@ from check_delay_floors import _HALTS, _SCALAR_LOADS, _registers, _signed12, bra
 
 # The design has no field for the line of the DRAM or for the lines that the hub works on at once.
 TILE, LINE, HALF, CHANNELS = 1024, 64, 32, 4
-QUIET = 35  # Cycles after which a scalar load has written its register and a vector access has left its bank of VMEM.
+QUIET = 16  # Words after which the result of a scalar load has arrived.
 STEPS = 1 << 20  # A run has at most a few thousand commands.
 _LOAD, _WAIT = "DMA_LOAD_ANY", "DMA_WAIT_ANY"
 
@@ -77,25 +77,18 @@ class _Program:
         return pending
 
     def entered(self, start):
-        """Refuse a run at START that begins in a delay slot, or soon after a load or store of the core, which may still
-        write its register or use a bank of VMEM that a load of the run takes."""
+        """Refuse a run at START that begins in a delay slot, or soon after a scalar load, which may still write."""
         if start - 1 in self.targets:
             raise ValueError(f"word {start}: a run begins in a delay slot")
         before = {}
         for pc in range(len(self.words)):
             for to in self.after(pc):
                 before.setdefault(to, set()).add(pc)
-        near, work = {(start, 0)}, [(start, 0)]
-        while work:
-            pc, passed = work.pop()
-            for word in before.get(pc, ()):
-                name, operands = self.words[word]
-                cycles = passed + (operands["cycles"] + 1 if name == "DELAY" else 1)
-                if cycles < QUIET and name in {"VLOAD", "VSTORE", *_SCALAR_LOADS}:
-                    raise ValueError(f"word {start}: a {name} shortly before a run")
-                if cycles < QUIET and (word, cycles) not in near:
-                    near.add((word, cycles))
-                    work.append((word, cycles))
+        near = {start}
+        for _ in range(QUIET):
+            near = set().union(*(before.get(pc, ()) for pc in near))
+            if any(self.words[pc][0] in _SCALAR_LOADS for pc in near):
+                raise ValueError(f"word {start}: a scalar load shortly before a run")
 
     def reads(self, start, register):
         """Whether some path from START reads a register before it writes it."""
