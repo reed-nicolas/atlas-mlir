@@ -136,7 +136,8 @@ def pack_before_windows(module):
 
     A fixed PACK works on each element alone and packs zero to zero, so it gives the same codes before a move and after
     it. All the tiles need one exponent, there have to be fewer tiles before the moves, and the moves have to be windows
-    that one Atlas image gathers. That image holds the PACKs of its codes, so nothing else may pack elements of the value.
+    that one Atlas image gathers. They read one value, which the host cuts into tiles, or the tiles of an image that Atlas
+    made. The Atlas image holds the PACKs of its codes, so nothing else may pack elements of these values.
     The exponent of a live PACK is a peak over the tiles that it reads, so such a PACK stays where it is.
     The moves of the codes are marked as one region for the gather mapping of the design.
     """
@@ -148,12 +149,12 @@ def pack_before_windows(module):
         sources = list(dict.fromkeys(value for op in moves for value in op.operands if value.owner not in inside))
         packs = sorted({use.operation for op in members for value in op.results for use in value.uses} - inside,
                        key=lambda op: positions.get(op, -1))
-        if len(sources) != 1 or _packed_elsewhere(sources[0], inside, groups, positions):
+        if not sources or any(_packed_elsewhere(source, inside, groups, positions) for source in sources):
             continue
-        source, = sources
-        tiles = -(-math.prod(source.type.get_shape()) // TILE)
+        tiles = sum(-(-math.prod(source.type.get_shape()) // TILE) for source in sources)
         scales = {_scale(op, positions) for op in packs} if 0 < tiles < len(packs) else set()
-        if len(scales) != 1 or None in scales or positions.get(source.owner, -1) > positions[packs[0]]:
+        if (len(scales) != 1 or None in scales
+                or any(positions.get(source.owner, -1) > positions[packs[0]] for source in sources)):
             continue
         try:
             body = computation(members, [op.inputs[0] for op in packs])[1].block
@@ -179,9 +180,9 @@ def pack_before_windows(module):
             insert(empty)
             return insert(lane)
 
-        codes = [pack(tile) for tile in _cut(source, insert)]
+        codes = {source: [pack(tile) for tile in _cut(source, insert)] for source in sources}
         made.clear()
-        values = {source: _joined(codes, source.type.get_shape(), insert)}
+        values = {source: _joined(tiles, source.type.get_shape(), insert) for source, tiles in codes.items()}
         for op in moves:
             values[op.results[0]] = insert(_on_codes(op, values))
         outputs = [values[op.inputs[0]] for op in packs]
