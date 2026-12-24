@@ -1,8 +1,10 @@
 """Check the physical ports for a two-panel contraction."""
 
+import re
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import pytest
 from xdsl.dialects import arith, builtin, math
 
@@ -564,8 +566,249 @@ def test_the_panels_that_stand_in_a_tensor_and_the_copies_of_the_others_give_eve
         assert np.array_equal(tile, whole[i // 3 * 32:][:32, i % 3 * 64:][:, :64])
 
 
+@pytest.mark.parametrize("fill", (0xFF80, 0x7FC1, 0x8000))
+def test_a_host_region_reads_the_slices_of_a_reshaped_join_from_its_parts(tmp_path, fill):
+    from merlin.compiler.frontend import ir
+    from merlin.verification import native
+
+    from atlas_mlir_native.authored_host import split_slices, without_zero_rows
+
+    tile, half, whole = "tensor<32x32xbf16>", "tensor<1x2x40x32xbf16>", "tensor<1x2x40x64xbf16>"
+    text = f"""
+func.func @forward(%a: {half}, %b: {half}) -> ({tile}, {tile}, {tile}) {{
+  %low = arith.constant {fill:#x} : bf16
+  %zero = arith.constant 0.0 : bf16
+  %joined = tensor.concat dim(3) %a, %b : ({half}, {half}) -> {whole}
+  %flat = tensor.collapse_shape %joined [[0, 1], [2, 3]] : {whole} into tensor<2x2560xbf16>
+  %rows = tensor.expand_shape %flat [[0], [1, 2]] output_shape [2, 40, 64] : tensor<2x2560xbf16> into tensor<2x40x64xbf16>
+  %first = tensor.extract_slice %rows[1, 0, 0] [1, 32, 32] [1, 1, 1] : tensor<2x40x64xbf16> to tensor<1x32x32xbf16>
+  %left = tensor.collapse_shape %first [[0, 1], [2]] : tensor<1x32x32xbf16> into {tile}
+  %last = tensor.extract_slice %rows[0, 32, 32] [1, 8, 32] [1, 1, 1] : tensor<2x40x64xbf16> to tensor<1x8x32xbf16>
+  %end = tensor.collapse_shape %last [[0, 1], [2]] : tensor<1x8x32xbf16> into tensor<8x32xbf16>
+  %zeros = tensor.splat %zero : {tile}
+  %lows = tensor.splat %low : {tile}
+  %padded = tensor.insert_slice %end into %zeros[0, 0] [8, 32] [1, 1] : tensor<8x32xbf16> into {tile}
+  %masked = tensor.insert_slice %end into %lows[0, 0] [8, 32] [1, 1] : tensor<8x32xbf16> into {tile}
+  func.return %left, %padded, %masked : {tile}, {tile}, {tile}
+}}"""
+    split = without_zero_rows(split_slices(text), set())[0]
+    # The split region writes no join of 40 rows and 64 columns, only the two tiles with a fill.
+    written = [op.results[0].type.get_shape() for op in ir.entry_function(ir.parse(split)).body.block.ops
+               if op.name in ("tensor.concat", "tensor.insert_slice")]
+    assert written == [(32, 32)] * 2 and "dense<" not in split
+    words = [np.random.default_rng(i).integers(0, 1 << 16, (1, 2, 40, 32), np.uint16) for i in range(2)]
+    before, after = (native.execute(native.compile_program(form, tmp_path / name, name=name), words, repeats=1)[0]
+                     for name, form in (("before", text), ("after", split)))
+    assert [value.tobytes() for value in after] == [value.tobytes() for value in before]
+    zeros, words = (np.frombuffer(value.tobytes(), np.uint16).reshape(32, 32)[8:] for value in after[1:])
+    assert not zeros.any() and (words == fill).all()
+
+
+@pytest.mark.parametrize("shape, steps", (
+    ("3xbf16", """%s = "tensor.from_elements"(%minus, %plus, %minus) : (bf16, bf16, bf16) -> tensor<3xbf16>"""),
+    ("3xbf16", """%s = "tensor.from_elements"(%low, %one, %low) : (bf16, bf16, bf16) -> tensor<3xbf16>"""),
+    ("4xbf16", """%word = arith.constant 32641 : i16
+  %nan = arith.bitcast %word : i16 to bf16
+  %s = tensor.splat %nan : tensor<4xbf16>"""),
+    ("0x3xi8", """%five = arith.constant 5 : i8
+  %s = tensor.splat %five : tensor<0x3xi8>"""),
+    ("4xbf16", """%to = tensor.empty() : tensor<4xbf16>
+  %s = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%y : tensor<4xbf16>) outs(%to : tensor<4xbf16>) {
+  ^bb0(%e: bf16, %o: bf16):
+    %sum = arith.addf %e, %minus : bf16
+    %wide = arith.extf %sum : bf16 to f32
+    %back = arith.truncf %wide : f32 to bf16
+    linalg.yield %back : bf16
+  } -> tensor<4xbf16>""")), ids=("zero signs", "infinity", "signaling NaN", "no elements", "casts"))
+def test_the_split_of_the_slices_leaves_every_other_operation_as_it_was(shape, steps):
+    """MLIR would fold each of these steps, and with that change a word, stop, or differ between its versions 23 and 24."""
+    from merlin.compiler.frontend import ir
+
+    from atlas_mlir_native import authored_host
+
+    text = f"""
+func.func @forward(%x: tensor<1x2x40x32xbf16>, %y: tensor<4xbf16>) -> (tensor<32x32xbf16>, tensor<{shape}>) {{
+  %plus = arith.constant 0.0 : bf16
+  %minus = arith.constant -0.0 : bf16
+  %one = arith.constant 1.0 : bf16
+  %low = arith.constant 0xFF80 : bf16
+  {steps}
+  %rows = tensor.collapse_shape %x [[0, 1], [2], [3]] : tensor<1x2x40x32xbf16> into tensor<2x40x32xbf16>
+  %cut = tensor.extract_slice %rows[1, 0, 0] [1, 32, 32] [1, 1, 1] : tensor<2x40x32xbf16> to tensor<1x32x32xbf16>
+  %tile = tensor.collapse_shape %cut [[0, 1], [2]] : tensor<1x32x32xbf16> into tensor<32x32xbf16>
+  func.return %tile, %s : tensor<32x32xbf16>, tensor<{shape}>
+}}"""
+
+    def others(form):
+        return [re.sub(r"%\w+", "%", str(op)) for op in ir.entry_function(ir.parse(form)).body.block.ops
+                if ir.op_name(op).split(".")[1] not in ("collapse_shape", "empty", "expand_shape", "extract_slice", "return")]
+
+    split = authored_host.split_slices(text)
+    assert "tensor<2x40x32xbf16>" not in split and others(split) == others(text)
+
+
+def _moves(random, count, adds):
+    """Return a host region of COUNT random operations that move elements, and the shapes of its arguments. With ADDS it also computes."""
+    kind = lambda shape: f"tensor<{''.join(f'{size}x' for size in shape)}i32>"
+    pick = lambda items: items[int(random.integers(len(items)))]
+    given = [tuple(pick((2, 3, 4, 6)) for _ in range(rank)) for rank in (3, 4)]
+    values, lines = [(f"%x{i}", shape) for i, shape in enumerate(given)], []
+
+    def add(line, shape):
+        lines.append(f"  %v{len(lines)} = {line}")
+        values.append((f"%v{len(lines) - 1}", tuple(shape)))
+
+    def cut(shape):
+        """A place in SHAPE as offsets, sizes, and strides, and the shape of its elements without some dimensions of one."""
+        steps = [pick((1, 1, 2)) for _ in shape]
+        sizes = [pick(range(1, (size - 1) // step + 2)) for size, step in zip(shape, steps)]
+        starts = [pick(range(size - (n - 1) * step)) for size, n, step in zip(shape, sizes, steps)]
+        return f"{starts} {sizes} {steps}", tuple(n for n in sizes if n > 1 or pick((0, 1)))
+
+    while len(lines) < count:
+        name, shape = pick(values[-6:])  # Mostly a late value, so that the operations form chains.
+        choice, rank = pick(("collapse", "expand", "cut", "cut", "insert", "join", "turn", "back", *["add"] * adds)), len(shape)
+        if choice == "collapse" and rank > 1:
+            at = pick(range(rank - 1))
+            groups = [[i] for i in range(at)] + [[at, at + 1]] + [[i] for i in range(at + 2, rank)]
+            to = (*shape[:at], shape[at] * shape[at + 1], *shape[at + 2:])
+            add(f"tensor.collapse_shape {name} {groups} : {kind(shape)} into {kind(to)}", to)
+        elif choice == "expand" and 0 < rank < 6:
+            at = pick(range(rank))
+            first = pick([n for n in range(1, shape[at] + 1) if shape[at] % n == 0])
+            groups = [[i] for i in range(at)] + [[at, at + 1]] + [[i + 1] for i in range(at + 1, rank)]
+            to = [*shape[:at], first, shape[at] // first, *shape[at + 1:]]
+            add(f"tensor.expand_shape {name} {groups} output_shape {to} : {kind(shape)} into {kind(to)}", to)
+        elif choice == "cut" and rank:
+            place, to = cut(shape)
+            add(f"tensor.extract_slice {name}{place} : {kind(shape)} to {kind(to)}", to)
+        elif choice == "insert" and rank:
+            place, part = cut(shape)
+            for source in [value for value, other in values if other == part][-1:]:
+                add(f"tensor.insert_slice {source} into {name}{place} : {kind(part)} into {kind(shape)}", shape)
+        elif choice == "join" and rank and max(shape) < 9:
+            axis = pick(range(rank))
+            to = (*shape[:axis], 2 * shape[axis], *shape[axis + 1:])
+            other = pick([value for value, other in values if other == shape])
+            add(f"tensor.concat dim({axis}) {name}, {other} : ({kind(shape)}, {kind(shape)}) -> {kind(to)}", to)
+        elif choice in ("turn", "back") and rank > 1:
+            order = random.permutation(rank).tolist()
+            for turn in (order, np.argsort(order).tolist())[:1 + (choice == "back")]:
+                to = [shape[i] for i in turn]
+                lines.append(f"  %v{len(lines)} = tensor.empty() : {kind(to)}")
+                add(f"linalg.transpose ins({name} : {kind(shape)}) outs(%v{len(lines) - 1} : {kind(to)}) permutation = {turn}", to)
+                name, shape = values[-1]
+        elif choice == "add":
+            add(f"arith.addi {name}, {name} : {kind(shape)}", shape)
+    names, shapes = zip(*values[-8:])
+    types = ", ".join(map(kind, shapes))
+    text = "\n".join((f"func.func @forward({', '.join(f'%x{i}: {kind(shape)}' for i, shape in enumerate(given))}) -> ({types}) {{",
+                      *lines, f"  func.return {', '.join(names)} : {types}", "}"))
+    return text, given
+
+
+def test_the_split_of_the_slices_moves_each_element_to_the_same_place():
+    from atlas_mlir_native.authored_host import split_slices
+
+    # The split compares the elements that each operation reads before and after it, and refuses a difference.
+    for seed in range(50):
+        split_slices(_moves(np.random.default_rng(seed), 40, adds=True)[0])
+
+
+def test_the_numbers_of_the_elements_are_those_that_a_host_region_moves(tmp_path):
+    from merlin.compiler.frontend import ir
+    from merlin.verification import native
+
+    from atlas_mlir_native.authored_host import _elements_read, split_slices
+
+    for seed in (0, 3, 4):  # mlir-opt stops at 1 and 2, in expand-strided-metadata, for slices with strides that drop a dimension.
+        text, given = _moves(np.random.default_rng(seed), 60, adds=False)
+        ends = np.cumsum([0, *map(np.prod, given)])
+        words = [np.arange(*pair, dtype=np.int32).reshape(shape) for *pair, shape in zip(ends, ends[1:], given)]
+        for name, form in (("before", text), ("after", split_slices(text))):
+            numbers = _elements_read(ir.entry_function(ir.parse(form)).body.block)
+            made, *_ = native.execute(native.compile_program(form, tmp_path / f"{name}{seed}", name=name), words, repeats=1)
+            assert len(made) == len(numbers) == 8
+            for value, expected in zip(made, numbers):
+                assert np.frombuffer(value.tobytes(), np.int32).tolist() == expected.ravel().tolist()
+
+
+def test_a_slice_at_a_place_that_only_the_run_knows_stays_as_it_was(tmp_path, monkeypatch):
+    from merlin.verification import native
+
+    from atlas_mlir_native import authored_host
+
+    row, rows = "tensor<1x4xi32>", "tensor<8x4xi32>"
+    text = f"""
+func.func @forward(%row: {row}, %rows: {rows}, %places: tensor<2xi32>) -> ({rows}, {row}) {{
+  %zero = arith.constant 0 : index
+  %one = arith.constant 1 : index
+  %v = tensor.extract %places[%zero] : tensor<2xi32>
+  %w = tensor.extract %places[%one] : tensor<2xi32>
+  %i = arith.index_cast %v : i32 to index
+  %j = arith.index_cast %w : i32 to index
+  %first = tensor.insert_slice %row into %rows[%i, 0] [1, 4] [1, 1] : {row} into {rows}
+  %both = tensor.insert_slice %row into %first[%j, 0] [1, 4] [1, 1] : {row} into {rows}
+  %cut = tensor.extract_slice %rows[%j, 0] [1, 4] [1, 1] : {rows} to {row}
+  func.return %both, %cut : {rows}, {row}
+}}"""
+    words = [np.arange(4, dtype=np.int32)[None], np.arange(100, 132, dtype=np.int32).reshape(8, 4), np.array([2, 5], np.int32)]
+    program = native.compile_program(authored_host.split_slices(text), tmp_path / "split", name="split")
+    (both, cut), _ = native.execute(program, words, repeats=1)
+    expected = words[1].copy()
+    expected[[2, 5]] = words[0]
+    assert np.array_equal(both, expected) and np.array_equal(cut, words[1][5:6])
+
+    # The second insert at the place of the first one, or no second insert, is refused.
+    apply = authored_host.apply_sequence
+    for dropped in (False, True):
+        def fault(*args, dropped=dropped):
+            made = apply(*args)
+            first, second = re.finditer(r'(%\w+) = "(?:host.step|tensor.insert_slice)"\((%\w+), (%\w+), (%\w+)\).*\n', made)
+            assert second[3] == first[1] and second[4] != first[4]
+            if dropped:
+                return made.replace(second[0], "").replace(f"({second[1]}, ", f"({first[1]}, ")
+            return made.replace(second[0], second[0].replace(f"{second[4]})", f"{first[4]})"))
+
+        monkeypatch.setattr(authored_host, "apply_sequence", fault)
+        with pytest.raises(ValueError, match="host region changed"):
+            authored_host.split_slices(text)
+
+
+def test_a_split_that_changes_what_a_host_region_computes_is_refused(monkeypatch):
+    from atlas_mlir_native import authored_host
+
+    whole = "tensor<1x40x40x64xbf16>"
+    text = f"""
+func.func @forward(%x: {whole}) -> (tensor<32x32xbf16>, {whole}, bf16, bf16) {{
+  %one = arith.constant 1.0 : bf16
+  %two = arith.constant 2.0 : bf16
+  %to = tensor.empty() : {whole}
+  %turned = linalg.transpose ins(%x : {whole}) outs(%to : {whole}) permutation = [0, 2, 1, 3]
+  %back = linalg.transpose ins(%turned : {whole}) outs(%to : {whole}) permutation = [0, 2, 1, 3]
+  %tile = tensor.extract_slice %back[0, 3, 0, 32] [1, 1, 32, 32] [1, 1, 1, 1] : {whole} to tensor<32x32xbf16>
+  %other = linalg.transpose ins(%x : {whole}) outs(%to : {whole}) permutation = [0, 2, 1, 3]
+  func.return %tile, %other, %one, %two : tensor<32x32xbf16>, {whole}, bf16, bf16
+}}"""
+    # The tensor that is turned and turned back is read as it was, and the other one is still turned.
+    assert authored_host.split_slices(text).count("linalg.transpose") == 1
+    apply, step = authored_host.apply_sequence, r'(.*"host.step"\(\).*\n)'
+    for wrong, right, message in ((r"(permutation = array<i64: 0), 2, 1, 3>", r"\1, 1, 2, 3>", "elements that an operation reads"),
+                                  (r"(static_offsets = array<i64: 0), 3,", r"\1, 4,", "elements that an operation reads"),
+                                  (step + step, r"\2\1", "elements that an operation reads"),
+                                  (step, r"\1%new = arith.constant 1 : i8\n", "operations that compute")):
+        def fault(*args, wrong=wrong, right=right):
+            made, count = re.subn(wrong, right, apply(*args), count=1)
+            assert count == 1
+            return made
+
+        monkeypatch.setattr(authored_host, "apply_sequence", fault)
+        with pytest.raises(ValueError, match=message):
+            authored_host.split_slices(text)
+
+
 def test_a_launch_reads_only_whole_rows_of_an_argument_with_zeros_after_them():
-    from atlas_mlir_native.authored_host import source_rows
+    from atlas_mlir_native.authored_host import source_rows, split_slices
 
     tile, names = "tensor<32x32xbf16>", ["cut", "padded", "last", "single", "joined", "mixed", "strided", "narrow", "minus", "turned",
                                          "bytes", "exponent", "line", "read"]
@@ -602,13 +845,14 @@ func.func @forward(%unused: {tile}, %x: tensor<1x50x96xbf16>, %y: tensor<50x96xb
   func.return {", ".join("%" + ("cut" if name == "read" else name) for name in names)} : {", ".join(types)}
 }}"""
     # The row of %y in the mixed tile has the same place in its tensor as the row of %x that it covers.
-    found = dict(zip(names, source_rows(text, set(range(len(names) - 1)), 32), strict=True))
-    assert {name: source for name, source in found.items() if source} == dict(
-        cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
+    for form in (text, split_slices(text)):
+        found = dict(zip(names, source_rows(form, set(range(len(names) - 1)), 32), strict=True))
+        assert {name: source for name, source in found.items() if source} == dict(
+            cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
 
 
 def test_a_launch_reads_a_repeated_tile_from_the_argument_only_if_its_rows_stand_there():
-    from atlas_mlir_native.authored_host import source_rows
+    from atlas_mlir_native.authored_host import source_rows, split_slices
 
     tile = "tensor<32x32xbf16>"
 
@@ -653,10 +897,11 @@ func.func @forward(%line: tensor<96xbf16>, %short: tensor<90xbf16>, %mask: tenso
   %zeros = tensor.splat %zero : tensor<64x96xbf16>{"".join(steps)}
   func.return {", ".join("%" + name for name in names)} : {", ".join([tile] * len(names))}
 }}"""
-    found = dict(zip(names, source_rows(text, set(range(len(names))), 32), strict=True))
     # The rows of the edge tile after the 18 live ones are left to the launch, and a tile with zeros beside its lanes is made.
-    assert {name: source for name, source in found.items() if source} == dict(
-        row=(0, 64, 0, 32), edge=(0, 128, 0, 18), head=(2, 32 * 128 + 64, 128, 32))
+    for form in (text, split_slices(text)):
+        found = dict(zip(names, source_rows(form, set(range(len(names))), 32), strict=True))
+        assert {name: source for name, source in found.items() if source} == dict(
+            row=(0, 64, 0, 32), edge=(0, 128, 0, 18), head=(2, 32 * 128 + 64, 128, 32))
 
 
 def test_the_rows_of_a_tile_are_steps_only_if_every_word_after_them_is_zero():

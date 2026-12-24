@@ -41,7 +41,7 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
 
-from atlas_mlir_native.authored_host import compile_static_host, joined_rows, source_rows, without_zero_rows
+from atlas_mlir_native.authored_host import compile_static_host, joined_rows, source_rows, split_slices, without_zero_rows
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
 from .deployment_link import _parallel, step_workers, worker_pool
@@ -934,10 +934,11 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
     path = out / symbol / "host.mlir"
     (path.parent / "rv64").mkdir(parents=True)
     path.write_text(region)
-    # The check of this graph compares whole tiles. The kit gets a region without the zero rows that a launch can write
-    # and without the tiles that a launch can read from an argument of the region.
-    sources = source_rows(region, launched, tile)
-    board, rows = without_zero_rows(region, launched, {i for i, source in enumerate(sources) if source})
+    # The check of this graph compares whole tiles. The kit gets a region that reads each slice from the parts of a join,
+    # without the zero rows that a launch can write and the tiles that a launch can read from an argument of the region.
+    split = split_slices(region)
+    sources = source_rows(split, launched, tile)
+    board, rows = without_zero_rows(split, launched, {i for i, source in enumerate(sources) if source})
     (path.parent / "board.mlir").write_text(board)
     profile = HostProfile.load(ROOT)
     deployed, _, temporary = compile_static_host(path.parent / "board.mlir", path.parent / "rv64", profile, timeout)
