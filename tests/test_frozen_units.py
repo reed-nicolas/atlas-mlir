@@ -1439,6 +1439,10 @@ def test_a_cast_keeps_the_number_of_a_lane_that_a_bf16_panel_holds_and_of_no_oth
     rounded = cast(wide, bf16)
     assert number(wide).min() > 0 and number(rounded).max() < 0 and not same(cast(rounded, fp32), wide)
     assert same(cast(rounded, fp32), rounded)
+    # Lanes that hold one FP32 word round to one word, and no other lane shares its number.
+    row = call(aten.slice.Tensor, wide, 0, 0, 1, shape=(1, 32))
+    copies = number(cast(call(aten.expand.default, row, [32, 32]), bf16))
+    assert torch.equal(copies, copies[:1].expand(32, 32)) and len(copies.unique()) == 32
     # Two roundings of one FP32 tile are two calls, and each has numbers of its own.
     assert not same(cast(wide, bf16), rounded)
     # A cast to any other type is no layout.

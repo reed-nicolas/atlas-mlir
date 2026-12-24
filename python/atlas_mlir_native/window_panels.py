@@ -259,8 +259,8 @@ def _numbers(values, repeated=()):
     element of any other value has a negative number of its own, and so has each lane that a pad call named
     in values adds, since the model wrote it. The layout calls run on the numbers. A cast keeps them, except that
     a cast from FP32 to BF16 rounds: there only the lanes of a BF16 panel, which an earlier cast widened, and the
-    padding of a tile keep theirs, and every other lane has a new number. A widened word that is no NaN rounds
-    to itself. The rows of a panel in repeated hold the same words, so they have the numbers of the first one.
+    padding of a tile keep theirs, and every other lane has a new number, one for all lanes that hold the same
+    word. A widened word that is no NaN rounds to itself. The rows of a panel in repeated hold the same words, so they have the numbers of the first one.
     """
     numbered, panels = {}, []
 
@@ -279,7 +279,8 @@ def _numbers(values, repeated=()):
             elif _casts(node) and node.meta["val"].dtype != node.args[0].meta["val"].dtype == torch.float32:
                 narrow = torch.tensor([False] + [panel.meta["val"].dtype == torch.bfloat16 for panel in panels])
                 kept = (value == 0) | narrow[(value.clamp(min=0) + 1023) // 1024]
-                value = torch.where(kept, value, other(node))
+                same = value.unique(return_inverse=True)[1].reshape(value.shape)
+                value = torch.where(kept, value, -1 - same - (len(numbered) << 32))
         elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
             panels.append(node)
             value = torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
