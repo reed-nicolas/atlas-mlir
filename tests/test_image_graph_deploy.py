@@ -1104,6 +1104,54 @@ def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path
     assert [image["symbol"] for image in record["images"]] == ["first", "second"] and record["hosts"] == []
 
 
+@pytest.mark.parametrize("compiler, error", (("exit 3", "clang exited with 3"), ("kill -9 $PPID", "terminated abruptly")))
+def test_a_host_region_that_does_not_compile_stops_the_link(deployed, tmp_path, monkeypatch, compiler, error):
+    from atlas_mlir.image_graph import image_capacity, link, plan_images
+
+    design, cases = deployed
+    source = cases[0]["source"]
+    selection = plan_images(PlacedProgram(source.read_text(), design), image_capacity(design))
+    clang = tmp_path / "clang"
+    clang.write_text(f"#!/bin/sh\n{compiler}\n")
+    clang.chmod(0o755)
+    monkeypatch.setenv("MERLIN_CLANG", str(clang))
+    with pytest.raises(RuntimeError, match=error):
+        link(source, tmp_path / "linked", design=design, design_path=SPEC, selection=selection,
+             context=source.with_name("context.json"))
+    assert not (tmp_path / "linked/image-graph.json").exists()
+
+
+def test_a_link_that_fails_starts_no_region_that_still_waits(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    # The host adds in front of each of eight scales, so the program has eight host regions.
+    module = ir.parse(_with_lanes(design, _grid(design, 1, 1, 1), [("scale", place, "port") for place in range(8)]))
+    block = ir.entry_function(module).body.block
+    calls = [op for op in block.ops if isinstance(op, CallOp)]
+    for call in calls[1:]:
+        host = arith.AddfOp(call.operands[0], call.operands[0])
+        block.insert_op_before(host, call)
+        call.operands[0] = host.result
+    source, clang = tmp_path / "interface.mlir", tmp_path / "clang"
+    source.write_text(ir.print_generic(module))
+    clang.write_text("#!/bin/sh\nexit 3\n")
+    clang.chmod(0o755)
+
+    def refuse(*args, **options):
+        raise LookupError("the check of the link")
+
+    monkeypatch.setenv("MERLIN_CLANG", str(clang))
+    monkeypatch.setattr(image_graph, "step_workers", lambda: 1)
+    monkeypatch.setattr(image_graph, "link_runtime_calls", refuse)
+    with pytest.raises(LookupError, match="the check of the link"):
+        image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
+                         context=cases[0]["source"].with_name("context.json"),
+                         selection={(i,): f"image_{i}" for i in range(len(calls))})
+    # One region runs and the pool holds two more for its worker.
+    assert len(calls) == 9 and len(list((tmp_path / "linked").glob("__merlin_host_*"))) <= 3
+
+
 @pytest.mark.parametrize("planted", (False, True))
 def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, monkeypatch, planted):
     from atlas_mlir import image_graph
