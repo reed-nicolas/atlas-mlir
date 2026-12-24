@@ -894,6 +894,35 @@ def test_a_later_fixture_takes_the_build_of_the_first_only_if_it_is_the_same(cum
     assert str(first) not in (out / "lowered/forward/context.json").read_text()
 
 
+@pytest.mark.parametrize("fixtures, listed", [(1, []), (2, ["build_inputs", "announce", "publish", "publish"])])
+def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures, listed):
+    from atlas_mlir import image_graph, shared_build
+    from merlin.oot import repository
+
+    def lower(root, bundle, designs, out, **_):
+        (out / "forward").mkdir(parents=True)
+        (out / "forward/interface.mlir").touch()
+        (out / "forward/context.json").write_text(json.dumps(dict(designs=dict(atlas=str(SPEC)))))
+        return dict(ok=True, quantization=dict(admitted=True), programs=dict(forward=dict(check=True)))
+
+    def link(interface, out, **_):
+        out.mkdir()
+        for name in ("image-graph.json", "linked.mlir"):
+            (out / name).touch()
+        return dict(groups=[], host_regions={})
+
+    called = []
+    for name in ("build_inputs", "announce", "publish"):
+        monkeypatch.setattr(shared_build, name, lambda *_, name=name: called.append(name))
+    monkeypatch.setattr(repository.hooks, "lower", lower)
+    monkeypatch.setattr(image_graph, "link", link)
+    monkeypatch.setattr(PlacedStages, "_bind", lambda *_: None)
+    stages = PlacedStages(None, SimpleNamespace(fixtures=[None] * fixtures), False)
+    with pytest.raises(FileNotFoundError, match="bundle.json"):  # The step after the build reads the capture.
+        stages.build(tmp_path)
+    assert called == listed
+
+
 def test_the_key_of_a_build_holds_each_file_that_lowering_reads(cumsum, tmp_path, monkeypatch):
     from atlas_mlir import shared_build, toolchain
 
