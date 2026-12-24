@@ -690,15 +690,14 @@ def order_by_plan(module, plan):
     return order != calls
 
 
-def _ordered(text, program, plan, design):
+def _ordered(program, plan, design):
     """The program with its calls in the order of a plan, and the images of the plan by their new places."""
     if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
-        # The program is replaced here, so its own module takes the order and the text is not parsed for it.
+        # The program is replaced here, so its own module takes the order. The new program checks a copy of it.
         order_by_plan(program.module, plan)
-        text = ir.print_generic(program.module)
-        program = PlacedProgram(text, design)
+        program = PlacedProgram(program.module, design)
     place = count()
-    return text, program, {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
+    return program, {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
 
 
 def _recut(program, selection, refused, capacity):
@@ -733,13 +732,6 @@ def _recut(program, selection, refused, capacity):
             cuts = _cuts(program, half, capacity)
             groups += [indices[first + a:first + b] for a, b in zip(cuts, cuts[1:])]
     return {indices: f"atlas_image_{n}" for n, indices in enumerate(groups)}
-
-
-def rewrite(text, *edits):
-    """Apply each edit to one parse of a placed program. A program no edit changes keeps its text."""
-    module = ir.parse(text)
-    changed = [edit(module) for edit in edits]
-    return ir.print_generic(module) if any(changed) else text
 
 
 def order_by_dependency(module):
@@ -950,14 +942,16 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
 def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
     """Compile every image and host region of a placed program and check the linked graph."""
     out = Path(out).resolve()
-    text = rewrite(Path(source).read_text(), order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows)
-    program = PlacedProgram(text, design)
+    module = ir.parse(Path(source).read_text())
+    for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
+        edit(module)
+    program = PlacedProgram(module, design)
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
-        text, program, _ = _ordered(text, program, {tuple(gather_products(program, capacity)): "program"}, design)
+        program, _ = _ordered(program, {tuple(gather_products(program, capacity)): "program"}, design)
         plan = plan_images(program, capacity)
-        text, program, selection = _ordered(text, program, plan, design)
+        program, selection = _ordered(program, plan, design)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
@@ -996,7 +990,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
             for symbol, refusal in refused.items():
                 reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
                 print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
-            text, program, selection = _ordered(text, program, _recut(program, selection, refused, capacity), design)
+            program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
@@ -1005,6 +999,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
+    text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)
     # Processes, because the Python part of a region's compile holds the GIL, as the check of the link does.
     pool = worker_pool(max(1, min(step_workers(), len(hosts))))
@@ -1014,7 +1009,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
                                          tile, timeout)
                      for symbol, region in hosts.items()}
         link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
-        record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
+        record = verify_image_graph(text, selection, out / "linked.mlir", design=design, program=program)
         regions = {symbol: region.result() for symbol, region in compiling.items()}
     finally:
         pool.shutdown(cancel_futures=True)

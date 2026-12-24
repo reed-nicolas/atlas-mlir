@@ -457,7 +457,8 @@ def test_the_retained_route_admits_an_export_without_a_selection(two_mlp, tmp_pa
 
 def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
     from atlas_mlir.deploy import deploy, digest
-    from atlas_mlir.image_graph import pack_dense_rows, rewrite
+    from atlas_mlir.image_graph import pack_dense_rows
+    from placed_text import rewrite
     from atlas_mlir_native.launch_link import _walk
     from frozen_image import _compile
     from merlin.oot.placement import PlacedProgram
