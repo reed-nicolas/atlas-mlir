@@ -1,5 +1,6 @@
 """Check the physical ports for a two-panel contraction."""
 
+import re
 from dataclasses import asdict
 from pathlib import Path
 
@@ -88,7 +89,7 @@ def test_fused_host_operations_round_each_bf16_result(tmp_path):
     }""")
     buffered, _ = static_host_ir(source)
     run([llvm_tool("mlir-opt"), buffered, "--canonicalize", "-o", output], timeout=60, log=tmp_path / "opt.log")
-    assert output.read_text().count("arith.truncf") == 2
+    assert len(re.findall(r"arith\.trunci .* to i16", output.read_text())) == 2
 
 
 def _verified_host_region(directory, inputs, body):
@@ -123,8 +124,8 @@ def test_a_bf16_sum_keeps_its_rounding_before_an_exponential(tmp_path):
         %s = arith.addf %m, %x0 : bf16
         %w = arith.extf %s : bf16 to f32"""), tmp_path / "canonical.mlir"
     run([llvm_tool("mlir-opt"), source, "--canonicalize", "-o", output], timeout=60, log=tmp_path / "opt.log")
-    # One cast each for the product, the sum, the f64 exponential, and the result.
-    assert output.read_text().count("arith.truncf") == 4
+    # The product, the sum, and the result are rounded to BF16 by integer code.
+    assert len(re.findall(r"arith\.trunci .* to i16", output.read_text())) == 3
 
 
 @pytest.mark.parametrize("body", ["""%n = "arith.trunci"(%x0) : (i32) -> i8
@@ -135,15 +136,11 @@ def test_a_default_that_xdsl_does_not_define_stops_no_host_region(tmp_path, body
     assert _verified_host_region(tmp_path, ["i32"], body).exists()
 
 
-@pytest.mark.parametrize("cast, source, result", [
-    ("trunci %x overflow<nsw>", "i32", "i8"), ("extf %x fastmath<nnan>", "bf16", "f32"),
-    ("truncf %x fastmath<nnan,contract>", "f32", "bf16")])
-def test_a_promise_that_xdsl_does_not_define_stops_every_host_region(tmp_path, cast, source, result):
+def _buffers(path, cast, source, result):
+    """Return the buffers of a host region that applies CAST to each element."""
     from atlas_mlir_native.authored_host import static_host_ir
-    from xdsl.utils.exceptions import VerifyException
 
-    region = tmp_path / "host.mlir"
-    region.write_text(f"""func.func @forward(%a: tensor<4x{source}>) -> tensor<4x{result}> {{
+    path.write_text(f"""func.func @forward(%a: tensor<4x{source}>) -> tensor<4x{result}> {{
       %e = tensor.empty() : tensor<4x{result}>
       %r = linalg.map ins(%a : tensor<4x{source}>) outs(%e : tensor<4x{result}>) (%x: {source}, %o: {result}) {{
         %n = arith.{cast} : {source} to {result}
@@ -151,8 +148,69 @@ def test_a_promise_that_xdsl_does_not_define_stops_every_host_region(tmp_path, c
       }}
       return %r : tensor<4x{result}>
     }}""")
+    return static_host_ir(path)[0].read_text()
+
+
+@pytest.mark.parametrize("cast, source, result", [
+    ("trunci %x overflow<nsw>", "i32", "i8"), ("extf %x fastmath<nnan>", "f32", "f64")])
+def test_a_promise_that_xdsl_does_not_define_stops_every_host_region(tmp_path, cast, source, result):
+    from xdsl.utils.exceptions import VerifyException
+
     with pytest.raises(VerifyException, match="is not defined by the operation"):
-        static_host_ir(region)
+        _buffers(tmp_path / "host.mlir", cast, source, result)
+
+
+@pytest.mark.parametrize("cast, source, result", [("extf", "bf16", "f32"), ("truncf", "f32", "bf16")])
+def test_a_promise_on_a_bf16_cast_changes_no_operation(tmp_path, cast, source, result):
+    """The integer code of a cast is right for every word, so it uses no promise."""
+    path = tmp_path / "host.mlir"
+    strict = _buffers(path, f"{cast} %x", source, result)
+    assert all(_buffers(path, f"{cast} %x fastmath<{flags}>", source, result) == strict for flags in ("nnan", "nnan,contract"))
+
+
+def test_a_large_host_region_keeps_each_bf16_rounding(tmp_path):
+    """mlir-opt maps a file of 16 KB or more into memory, and dies if its output goes to the same file."""
+    from atlas_mlir_native.authored_host import static_host_ir
+
+    path = tmp_path / "host.mlir"
+    sums = "\n".join(f"        %s{i + 1} = arith.addf %s{i}, %s0 : bf16" for i in range(100))
+    path.write_text(f"""#id = affine_map<(d0) -> (d0)>
+    func.func @forward(%a: tensor<4xbf16>) -> tensor<4xbf16> {{
+      %e = tensor.empty() : tensor<4xbf16>
+      %r = linalg.generic {{indexing_maps = [#id, #id], iterator_types = ["parallel"]}}
+          ins(%a : tensor<4xbf16>) outs(%e : tensor<4xbf16>) {{
+      ^bb0(%s0: bf16, %o: bf16):
+{sums}
+        linalg.yield %s100 : bf16
+      }} -> tensor<4xbf16>
+      return %r : tensor<4xbf16>
+    }}""")
+    buffers = static_host_ir(path)[0]
+    assert (tmp_path / "host.emulated.mlir").stat().st_size > 1 << 14
+    assert len(re.findall(r'"arith\.trunci".* -> i16', buffers.read_text())) == 100
+
+
+def test_an_integer_becomes_bf16_without_a_call(tmp_path):
+    from atlas_mlir.deployment_link import PHASE_CALLS, phase_stack_usage
+    from atlas_mlir_native.authored_host import compile_static_host
+    from merlin.runtime.host_phase import HostProfile
+
+    source, directory = tmp_path / "host.mlir", tmp_path / "rv64"
+    directory.mkdir()
+    source.write_text("""#id = affine_map<(d0) -> (d0)>
+    func.func @forward(%a: tensor<4xi64>) -> tensor<4xbf16> {
+      %e = tensor.empty() : tensor<4xbf16>
+      %r = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]}
+          ins(%a : tensor<4xi64>) outs(%e : tensor<4xbf16>) {
+      ^bb0(%x: i64, %o: bf16):
+        %w = arith.sitofp %x : i64 to f32
+        %n = arith.truncf %w : f32 to bf16
+        linalg.yield %n : bf16
+      } -> tensor<4xbf16>
+      return %r : tensor<4xbf16>
+    }""")
+    rv64, *_ = compile_static_host(source, directory, HostProfile.load(Path(__file__).parents[1]))
+    assert phase_stack_usage(rv64, "forward", admitted=PHASE_CALLS)[1] == set()
 
 
 def test_a_host_region_takes_one_pointer_list_and_records_it(tmp_path):

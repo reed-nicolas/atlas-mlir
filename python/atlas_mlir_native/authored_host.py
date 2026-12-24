@@ -1,5 +1,6 @@
 """Lower the host regions of an Atlas application."""
 
+import re
 from dataclasses import replace
 
 import numpy as np
@@ -10,7 +11,7 @@ from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
-from xdsl.dialects.arith import ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr
+from xdsl.dialects.arith import ConstantOp, IntegerOverflowAttr
 from xdsl.dialects.builtin import BoolAttr
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
@@ -212,23 +213,27 @@ def _is_zero(value):
     return value.value.data == 0 and not str(value.value.data).startswith("-")
 
 
-# mlir-opt writes these properties, and xDSL does not define them. static_host_ir drops each one when it has this value, and
-# its verify() refuses every other value. The emulation of BF16 marks its casts contract, with which a later fold would skip
-# the BF16 rounding between two operations. The values of the other two promise nothing.
-CONTRACT = FastMathFlagsAttr([FastMathFlag.ALLOW_CONTRACT])
-UNDEFINED_PROPERTIES = {"arith.extf": ("fastmath", CONTRACT), "arith.truncf": ("fastmath", CONTRACT),
-                        "arith.trunci": ("overflowFlags", IntegerOverflowAttr("none")),
-                        "memref.load": ("invariant", BoolAttr.from_bool(False))}
+# mlir-opt writes these properties, and xDSL does not define them. Each value promises nothing, so static_host_ir drops it,
+# and its verify() refuses every other value.
+UNDEFINED_DEFAULTS = {"arith.trunci": ("overflowFlags", IntegerOverflowAttr("none")),
+                      "memref.load": ("invariant", BoolAttr.from_bool(False))}
 
 
 def static_host_ir(ir):
     """Bufferize a synchronous host phase for the allocator-free RV64 leaf ABI."""
     pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0]
-    # The common LLVM lowering expands the resulting BF16 casts.
     pipeline += ",func.func(arith-emulate-unsupported-floats{source-types=bf16 target-type=f32}))"
-    path = ir.with_name("host.buffers.mlir")
-    run([llvm_tool("mlir-opt"), ir, f"--pass-pipeline={pipeline}", "--mlir-print-op-generic", "-o", path],
+    emulated, path = ir.with_name("host.emulated.mlir"), ir.with_name("host.buffers.mlir")
+    run([llvm_tool("mlir-opt"), ir, f"--pass-pipeline={pipeline}", "--mlir-print-op-generic", "-o", emulated],
         timeout=120, log=ir.with_name("bufferize.log"))
+    # The emulation marks its casts contract, and in one call of mlir-opt the expansion below would fold two casts with
+    # that mark and skip a BF16 rounding. So the mark goes here, and the expansion is a second call.
+    emulated.write_text(re.sub(r'("arith\.(?:extf|truncf)"\([^)]*\)) <\{fastmath = #arith\.fastmath<contract>\}>'
+                               r"(?= : \((?:bf16\) -> f32|f32\) -> bf16))", r"\1", emulated.read_text()))
+    # Without the expansion Merlin's canonicalize can fold a BF16 cast into a conversion from an integer, which LLVM
+    # lowers to a call. mlir-opt cannot write over the file that it reads.
+    run([llvm_tool("mlir-opt"), emulated, "--pass-pipeline=builtin.module(func.func(arith-expand{include-bf16}))",
+         "--mlir-print-op-generic", "-o", path], timeout=120, log=ir.with_name("expand.log"))
     # Keep upstream dense initializers byte-for-byte. xDSL's dense BF16 parser
     # reads a hex infinity splat as an integer magnitude.
     lines = path.read_text().splitlines()
@@ -240,8 +245,8 @@ def static_host_ir(ir):
     for op in list(mod.walk()):
         if isinstance(op, CopyOp):
             Rewriter.replace_op(op, LinalgCopyOp([op.source], [op.destination], res=[]))
-        elif op.name in UNDEFINED_PROPERTIES:
-            name, value = UNDEFINED_PROPERTIES[op.name]
+        elif op.name in UNDEFINED_DEFAULTS:
+            name, value = UNDEFINED_DEFAULTS[op.name]
             if op.properties.get(name) == value:
                 del op.properties[name]
     mod.verify()
