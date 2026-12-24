@@ -375,22 +375,21 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
 
 
 @pytest.mark.parametrize("spare", [0, 1])
-def test_a_launch_needs_fewer_cycles_than_the_host_polls(cumsum, tmp_path, monkeypatch, spare):
+def test_a_launch_needs_fewer_cycles_than_the_limit(cumsum, tmp_path, monkeypatch, spare):
     from atlas_mlir.deploy import deploy, Refusal
     from atlas_mlir.exactness import penguin_model
-    from atlas_mlir_native.authored_application import MAX_POLLS
 
-    assert MAX_POLLS == penguin_model.IMAGE_MAX_CYCLES
+    limit = penguin_model.IMAGE_MAX_CYCLES
     run_at = penguin_model.run_at
 
     def slow(*args, **kwargs):
         run, memory = run_at(*args, **kwargs)
-        return replace(run, cycles=MAX_POLLS - spare), memory
+        return replace(run, cycles=limit - spare), memory
 
     monkeypatch.setattr(penguin_model, "run_at", slow)
     # One cycle below the bound passes this check, and then differs from the cycles of the application.
     reason = ("launch took other cycles than in the application" if spare else
-              rf"launch of \w+ ran for {MAX_POLLS} cycles, and the host waits for fewer than {MAX_POLLS}")
+              rf"launch of \w+ ran for {limit} cycles, and a launch may take fewer than {limit}")
     with pytest.raises(Refusal, match=reason):
         deploy(cumsum.root, out=tmp_path / "deployment")
 

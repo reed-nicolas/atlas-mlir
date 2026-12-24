@@ -31,8 +31,8 @@ from .source_ops import PVMatmulOp, QConv2DOp, QKMatmulOp, QLinearOp, QuantizeAc
 from .tile_abi import TileABI
 from .static_quantize import emit_pack
 
-# A poll takes at least one device cycle, so a launch must need fewer cycles. This equals IMAGE_MAX_CYCLES of the Penguin
-# check, and a hung device is reported after some 24 s, at 240 host cycles for a poll and 500 MHz.
+# A poll takes about 240 host cycles, so the host waits some 24 s for a launch at 500 MHz. All launches of dit_step together
+# take 2.3 s on the chip (1.13 G cycles). IMAGE_MAX_CYCLES bounds a launch in Penguin.
 MAX_POLLS = 50_000_000
 
 

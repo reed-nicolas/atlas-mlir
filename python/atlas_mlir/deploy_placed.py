@@ -663,7 +663,6 @@ class PlacedStages:
             run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
             written since, and a tensor that this launch reads in place must be there.
             """
-            from atlas_mlir_native.authored_application import MAX_POLLS
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_FILL, run_at
@@ -713,9 +712,9 @@ class PlacedStages:
             run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
                                  vmem_fill=VMEM_FILL ^ 0xFF, scratch=root,
                                  constants=[(at, constants[at - arena:end - arena]) for at, end in spans])
-            if run.cycles >= MAX_POLLS:
+            if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
-                              f'and the host waits for fewer than {MAX_POLLS}')
+                              f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
             if (not run.halted or run.halt != 'ecall' or actual != after
                     or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
