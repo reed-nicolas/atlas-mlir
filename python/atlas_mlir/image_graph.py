@@ -29,7 +29,6 @@ import numpy as np
 from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
-from merlin.compiler.interface.moves import trace
 from merlin.compiler.normalize.canonical import PURE_DIALECTS
 from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
@@ -42,7 +41,6 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
 
-from atlas_mlir_native import virtual_gather
 from atlas_mlir_native.authored_host import compile_static_host, joined_rows, source_rows, without_zero_rows
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
@@ -373,14 +371,6 @@ def _loop_words(rows, chains, capacity):
             + sum(2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) for end in ends))
 
 
-def _gather(row):
-    """The windows of a move, which one generated image packs and gathers."""
-    window = virtual_gather.window(row.block, trace(row.block))
-    if window is None:
-        raise CapacityError(f"placed dispatch {row.function.sym_name.data} is no window that one image gathers")
-    return window
-
-
 def _looped(program, rows, capacity):
     """The chains of an image that is one rectangle which the native loop holds, or None.
 
@@ -403,8 +393,6 @@ def _image_cost(program, image, capacity):
     rows = [program.dispatches[i] for i in image]
     inputs, outputs = program.image_ports(rows)
     moved = _bytes(inputs) + _bytes(outputs)
-    if rows[-1].is_move:
-        return _gather(rows[-1]).words, moved
     if chains := _looped(program, rows, capacity):
         return _loop_words(rows, chains, capacity), moved + _reloads(chains, capacity)
     return (_exponent_words(rows) or _pack_words(rows, 60) + 8 * len(rows) + 7 * len(inputs) + 14 * len(outputs)), moved
@@ -629,7 +617,7 @@ def plan_images(program, capacity):
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
-        if rows[end - 1].is_move:
+        if rows[end - 1].is_move:  # A gather takes its PACKs into one image. There is no other plan to compare it with.
             selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
             continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
