@@ -994,7 +994,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
-    entry = ir.entry_function(ir.parse(graph))
+    unlinked = ir.parse(graph)
+    entry = ir.entry_function(unlinked)
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
@@ -1008,7 +1009,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
         compiling = {symbol: pool.submit(compile_host_region, out, symbol, region, launched[symbol], symbol in returned,
                                          tile, timeout)
                      for symbol, region in hosts.items()}
-        link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
+        link_runtime_calls(unlinked, images, out / "linked.mlir", design=design)
         record = verify_image_graph(text, selection, out / "linked.mlir", design=design, program=program)
         regions = {symbol: region.result() for symbol, region in compiling.items()}
     finally:
