@@ -146,10 +146,14 @@ def _fits(program, rows, capacity):
 
 
 def _exponent_words(rows):
-    """An estimate of the words of an image that reduces tiles to exponents, or 0 for any other image."""
-    if rows[0].mapping != "peak_exponent":
-        return 0
-    return 13 + 21 * len(rows) + 98 * sum(len(row.call.operands) == 1 for row in rows)
+    """An estimate of the words of an image that makes or reads exponents, or 0 for any other image."""
+    kind, calls = rows[0].mapping, len(rows)
+    if kind == "peak_exponent":
+        return 13 + 21 * calls + 98 * sum(len(row.call.operands) == 1 for row in rows)
+    # These are within 8 percent of the compiled words, for packs on 57 shapes of up to 460 calls.
+    ports, scales = len({v for row in rows for v in row.call.operands}), len({row.call.operands[-1] for row in rows})
+    return {"power_of_two": 27 * ports + 79 * calls,
+            "pack_scaled": 170 + 10 * ports + 20 * scales + 39 * calls}.get(kind, 0)
 
 
 def _largest(fits, size, most):
@@ -694,6 +698,23 @@ def _runs(rows, capacity):
             first = end
 
 
+def order_by_kind(rows, capacity):
+    """The order of the calls ROWS in which those that share no image with other calls split the program least.
+
+    Between two host operations each call runs in the earliest round that its operands allow, and a round has calls of
+    one kind, the ordinary ones or one mapping with images of its own. So a power of two does not stand between the
+    product that it scales and the product's readers, and every call still comes after what it reads.
+    """
+    place, stretch, last = {}, 0, None
+    for row in rows:
+        stretch += row.call.prev_op is not last
+        kind = row.mapping if _separate(row, capacity) else ""
+        before = [place[v.owner] for v in row.call.operands if v.owner in place and place[v.owner][0] == stretch]
+        place[row.call] = stretch, max((level + (kind != other) for _, level, other in before), default=0), kind
+        last = row.call
+    return sorted(range(len(rows)), key=lambda i: place[rows[i].call])
+
+
 def order_by_product(rows, capacity):
     """The order of the calls ROWS in which the chains of each product stand side by side, so that a loop can take them.
 
@@ -993,7 +1014,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:
-        program, _ = _ordered(program, {tuple(order_by_product(program.dispatches, capacity)): "program"}, design)
+        for order in order_by_kind, order_by_product:
+            program, _ = _ordered(program, {tuple(order(program.dispatches, capacity)): "program"}, design)
         plan = plan_images(program, capacity)
         program, selection = _ordered(program, plan, design)
     if not selection:
