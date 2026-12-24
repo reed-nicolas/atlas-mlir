@@ -45,6 +45,8 @@ def gather(directory, window, dense=True):
     Window(40, (6, 7), (3, 3), (1, 1), (0, 0), (1, 1)),   # 360 codes in a window, 12 tiles in a band
     Window(1, (40, 40), (5, 5), (2, 2), (0, 0), (1, 1)),  # an image of two tiles, and a last band that is not full
     SPREAD,
+    Window(5, (7, 45), (2, 3), (1, 2), (1, 0), (1, 1), (0, 2), cut=True),  # 35 lines in two by two tiles
+    Window(32, (49, 49), (3, 3), (2, 2), (1, 1), (1, 1), cut=True),  # an image of more than half of the slots
 ])
 @pytest.mark.parametrize("dense", [True, False], ids=["host", "image"])
 def test_every_code_reaches_its_place(tmp_path, window, dense):
@@ -265,7 +267,7 @@ def test_the_windows_before_a_maximum_are_gathered(tmp_path):
     assert window.spread.grid == (12, 2) and window.tiles == (3, 24, 1)
 
 
-@pytest.mark.parametrize("shape, tiles", [((1, 32, 32), (1, 32, 1))], ids=["one"])
+@pytest.mark.parametrize("shape, tiles", [((4, 13, 40), (4, 17, 2)), ((1, 32, 32), (1, 32, 1))], ids=["lines", "one"])
 def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, shape, tiles):
     root, _ = _deploy(tmp_path, lambda: _Lines(shape[0]), [(1, *shape)])
     record = json.loads((root / "kit/qualification/check.json").read_text())
@@ -274,7 +276,7 @@ def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, shape, tile
     context = json.loads((root / "lowered/forward/context.json").read_text())
     (window, _, dense), = filter(None, (native.checked_input(path, context)[-2]
                                         for path in (root / "compiled").glob("*/slice.mlir")))
-    assert window.tiles == tiles and not dense
+    assert window.tiles == tiles and window.cut == (tiles[0] > 1) and not dense
 
 
 def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
