@@ -1159,32 +1159,40 @@ def check_sites(replay, captured, lineage, joined):
         return value.float() if value.dtype == torch.bfloat16 else value
 
     owners = {name: site for site, calls in lineage.items() for name in calls}
-    held, clamped, moved = {}, {}, set()
-    for node, value in captured.env.items():
+    held, last = {}, {}
+    for at, (node, value) in enumerate(captured.env.items()):
         if isinstance(value, torch.Tensor) and node.name in owners:
             site, value = owners[node.name], wide(value)
             values = held.setdefault(site, {})
             if not str(node.target).startswith("aten."):
                 values.clear()  # Only layout after the last contract call holds the result.
+                last[site] = at
             values[key(value)] = value
-            moved.add((site, clamped.get(site)))  # A site that goes on after a clamp reads it is clamped.
-            if node.target == torch.ops.atlas_contract.relu_bf16.default:
-                clamped[owners.get(node.args[0].name)] = site
     panels = {node.name: value for node, value in captured.env.items()}
+    order = {name: at for at, name in enumerate(panels)}
     for site, (names, number) in joined.items():
+        # A ReLU that a PACK takes onto its tiles has no value. Its last call reads the panels, so it comes after them.
+        if last.get(site, -1) > max(map(order.get, names)):
+            continue
         value = wide(torch.cat([panels[name].reshape(-1) for name in names])[number - 1])
         held.setdefault(site, {})[key(value)] = value
-        moved.update((site, owners.get(name)) for name in names)  # The panels are clamped when a ReLU holds them.
     sites = {n: wide(v) for n, v in replay.env.items() if n.name in lineage and isinstance(v, torch.Tensor)}
     find = {n: held.get(n.name, {}).get(key(v)) for n, v in sites.items()}
-    for node, value in sites.items():
-        for operand in node.all_input_nodes:
-            if (operand.name, node.name) in moved:
-                sites[operand] = value
+
+    # A clamp works on each word alone, so panelize may put it before layout. A trade makes a flatten a reshape first.
+    # The value itself is clamped only where nothing else reads it. It may be the export's or its clamp, as a whole.
+    relus, early = (torch.ops.aten.relu.default, torch.ops.atlas_contract.relu_bf16.default), set()
+    for node in reversed(list(replay.env)):
+        if all(user.target in relus or user in early and (
+                _moves(user) or user.target == torch.ops.aten.flatten.using_ints) for user in node.users):
+            early.add(node)
+
+    def same(node, value):
+        return torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (find[node], value)))
 
     def differs(node, value):
         if find[node] is None:  # Only a value left on panels, or on parts of them, has nothing to compare.
             return any(v.ndim != 2 or max(v.shape) > 32 for v in held.get(node.name, {}).values())
-        return not torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (find[node], value)))
+        return not (same(node, value) or node in early and same(node, value.masked_fill(value.signbit(), 0)))
 
     return [n.name for n, v in sites.items() if differs(n, v)]

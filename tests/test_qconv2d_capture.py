@@ -461,6 +461,22 @@ def test_deploy_places_each_window_by_its_own_edges(design, tmp_path, monkeypatc
         assert check["byte_flip"]["changed_byte_count"] == 1
 
 
+class _Residual(torch.nn.Module):
+    """A sum beside the ReLU of a convolution. The host crops its windows for both."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(32, 32, 3, padding=1)
+
+    def forward(self, x):
+        return torch.relu(self.conv(x)) + x
+
+
+def test_a_sum_reads_the_relu_of_a_convolution(design, tmp_path, monkeypatch):
+    source = _export(tmp_path, monkeypatch, lambda: _Residual().bfloat16(), (1, 32, 6, 6))
+    capture.capture(ROOT, design, source, tmp_path / "capture", panels=True)  # EXACT or raises
+
+
 @pytest.mark.parametrize("target", ["aten._to_copy.default", "aten.expand.default"])
 def test_host_layout_exemption_follows_the_authored_site(target):
     from atlas_mlir.deploy_placed import unplanned_host_calls
