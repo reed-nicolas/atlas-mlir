@@ -5,7 +5,7 @@ from dataclasses import replace
 import numpy as np
 from m2m.ir.text import module_to_text, parse_module
 from merlin.compiler.frontend import ir
-from merlin.compiler.ir.xdsl_io import DenseFloatPrinter
+from merlin.compiler.ir.certificates import ir_text
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
@@ -223,26 +223,22 @@ UNDEFINED_PROPERTIES = {"arith.extf": ("fastmath", CONTRACT), "arith.truncf": ("
                         "memref.load": ("invariant", BoolAttr.from_bool(False))}
 
 
-def _keep_roundings(source):
-    """Return SOURCE, or a copy of it that adds 0.0 to each integer that it converts to f32 or f64.
+def keep_roundings(text):
+    """Return the host region TEXT with 0.0 added to each integer that it converts to f32 or f64.
 
     Canonicalization folds such a conversion and a truncf behind it into one conversion. That rounds once in place of
     twice, and LLVM lowers a conversion to BF16 to a call. A converted integer is never -0.0, so the sum is exact.
-    Canonicalization removes only a sum with -0.0, and the LLVM optimizer removes this one later.
+    Canonicalization folds the sum of a constant integer at once, which keeps the rounding. The LLVM optimizer removes
+    the other sums later.
     """
-    module = ir.parse(source.read_text())
+    module = ir.parse(text)
     conversions = [op for op in module.walk() if isinstance(op, (SIToFPOp, UIToFPOp)) and op.result.type in (f32, f64)]
-    if not conversions:
-        return source
     for op in conversions:
         zero = ConstantOp(FloatAttr(0.0, op.result.type))
         value = AddfOp(op.result, zero)
         Rewriter.insert_op([zero, value], InsertPoint.after(op))
         op.result.replace_uses_with_if(value.result, lambda use: use.operation is not value)
-    path = source.with_name("host.conversions.mlir")
-    with path.open("w") as stream:  # xDSL's own printer changes some words of dense constants.
-        DenseFloatPrinter(stream=stream, print_generic_format=True).print_op(module)
-    return path
+    return ir_text(module) if conversions else text
 
 
 def static_host_ir(ir):
@@ -284,8 +280,10 @@ def compile_region(directory, entry, reads, writes, operations, profile):
 
 
 def compile_static_host(source, directory, profile, timeout=120):
-    params = signature(source.read_text())
+    text = source.read_text()
+    kept = source.with_name("host.conversions.mlir")
+    kept.write_text(keep_roundings(text))
     profile = replace(profile, object_flags=(*profile.object_flags, "-stack-size-section"))
-    buffered, temporary_bytes = static_host_ir(_keep_roundings(source))
+    buffered, temporary_bytes = static_host_ir(kept)
     artifact = compile_host(buffered, directory, 2 + bool(temporary_bytes), timeout, profile=profile, abi=POINTER_LIST_ABI)
-    return artifact, params, temporary_bytes
+    return artifact, signature(text), temporary_bytes
