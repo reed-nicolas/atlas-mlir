@@ -330,7 +330,7 @@ def test_a_delay_in_the_slot_that_is_too_short_is_refused(design, block):
 
 
 @pytest.mark.parametrize("words, reason", [
-    (straight(blocks=1, size=1024), "more words cost more than half of what the calls save"),
+    (straight(blocks=1, size=1024)[:-12] + straight()[-5:], "fewer than 2 blocks of 1024 bytes"),
     (straight(size=512), "no command that a call can replace"),
     (straight(first=[("AUIPC", dict(rd=20, upper_immediate=0))]), "a word depends on its own place"),
     (straight()[:-1], "the last word runs on"),
@@ -393,3 +393,103 @@ def test_a_loop_of_loads_and_calls_stand_in_one_image(design):
     code[places[start + size - 1]] = NOP
     with pytest.raises(ValueError):
         line_loads.check_calls(design, looped, pack(design, code), record)
+
+
+def test_a_loop_whose_branch_could_not_span_its_calls_keeps_its_commands(design):
+    import test_line_loads as loops
+
+    for count in (8, 40):
+        words, _, _ = loops.before(behind=[word for step in range(count) for word in (
+            lui(4, 8), lui(7, (DRAM >> 12) + step), delay(8), move(STORE, step % 4), wait(step % 4))])
+        inside, blocks = len(words) - 4, straight()[1:]
+        old = pack(design, [*words[:-2], *blocks])  # The blocks behind the loop are called in both images.
+        _, record, _ = line_loads.call_blocks(design, old)
+        assert {pc > inside for pc, _ in record["calls"]} == ({True, False} if count == 8 else {True})
+        assert len(record["calls"]) == (8 + 16 + 8 if count == 8 else 8)
+    alone = pack(design, words[:-1])
+    assert line_loads.call_blocks(design, alone) == (
+        alone, "no command that a call can replace, since a branch would not reach over its calls", None)
+
+
+def test_the_word_in_the_slot_may_use_a_register_that_nothing_reads_later(design):
+    """The JAL sets the link before the slot, so a register that the slot uses is not the link, or the slot gets a NOP."""
+    for registers in ((1,), (2,), range(1, 32)):
+        used = [r for r in registers if r not in (4, 7, 9)]
+        # More blocks than registers, so that in the last case each register of the routine is in some slot.
+        many = straight(blocks=4 if len(used) == 1 else 16)
+        sites = [pc for pc, (name, _) in enumerate(many) if name in (LOAD, STORE)]
+        for count, pc in enumerate(sites):
+            many[pc - 1] = addi(used[count % len(used)], 0, 5)
+        old = pack(design, many)
+        new, record, _ = line_loads.call_blocks(design, old)
+        assert len(record["calls"]) == len(sites)
+        slots = [line_loads.decode_image(design, new)[at + 1] for _, at in record["calls"]]
+        assert all(row["rd"] != record["registers"][3] for _, row in slots)
+        assert (NOP in slots) == (len(used) > 1)
+
+
+def test_a_size_that_differs_by_path_is_not_known(design):
+    """The size is 2,048 on one path, and another multiple of a group or none of them on the other."""
+    for other in (1056, 3072):
+        words = straight()
+        # Branch over the word that sets the other size.
+        words[5:8] = [jump("BEQ", 3, rs1=1, rs2=2), NOP, addi(9, 0, other) if other < 2048 else lui(9, 1)]
+        program = line_loads._Program(design, pack(design, words))
+        first = next(pc for pc, (name, _) in enumerate(words) if name == LOAD)
+        assert line_loads._number(program, first, 9) is None and line_loads._number(program, 5, 9) == SIZE
+        assert line_loads.call_blocks(design, pack(design, words))[1] == "no command that a call can replace"
+
+
+def test_a_wait_frees_its_own_channel_only(design):
+    words = [("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), move(LOAD, 5), move(STORE, 6)]
+    words += [wait(5), NOP, wait(6), HALT]
+    pending = line_loads._Program(design, pack(design, words)).pending()
+    assert [set(now) for now in pending[:7]] == [set(), set(), {5}, {5, 6}, {6}, {6}, set()]
+
+
+def test_a_block_of_another_shape_stays_a_command(design):
+    first = next(pc for pc, (name, _) in enumerate(straight()) if name == LOAD)
+    for at, word in ((first - 5, addi(9, 0, 1152)),  # no multiple of a group of lines, although of 128
+                     (first - 2, addi(7, 0, -32))):  # the block would pass the end of the addresses
+        words = straight()
+        words[at] = word
+        _, record, _ = line_loads.call_blocks(design, pack(design, words))
+        assert type(record) is str or first not in dict(record["calls"])
+
+
+def test_a_register_that_many_words_add_up_is_not_known_and_does_not_end_the_compile(design):
+    words = straight(first=[addi(9, 0, 0), *[addi(9, 9, 1)] * 1500])
+    assert len(line_loads.call_blocks(design, pack(design, words))[1]["calls"]) == 8
+    at = next(pc for pc, (name, _) in enumerate(words) if name == "DMA_CONFIG_ANY")
+    program = line_loads._Program(design, pack(design, words))
+    assert line_loads._number(program, at, 9) is None and line_loads._number(program, 50, 9) == 49
+
+
+def test_a_register_that_is_read_only_behind_a_jump_is_not_taken(design):
+    """The program ends on one path of a branch and reads the registers on the other one."""
+    held = 2, 3, 5, 6, 8, 10  # straight() itself sets x1 at its end.
+    end = [jump("BEQ", 4, rs1=20, rs2=21), NOP, HALT, NOP, *[addi(0, register, 0) for register in held], HALT]
+    words = [*[addi(register, 0, register) for register in held], *straight()[:-1], *end]
+    new, record, _ = line_loads.call_blocks(design, pack(design, words))
+    assert len(record["calls"]) == 8 and not set(held) & set(record["registers"])
+
+
+def test_a_command_with_a_transfer_in_flight_stays(design):
+    words = straight()
+    first = next(pc for pc, (name, _) in enumerate(words) if name == LOAD)
+    words[first - 5:first - 5] = [addi(22, 0, 32), lui(4, 12), lui(7, DRAM >> 12), move(LOAD, 6, size=22)]
+    words[first + 6:first + 6] = [wait(6)]  # behind the wait of the first block
+    assert words[first + 4][0] == LOAD and words[first + 5][0] == WAIT
+    _, record, _ = line_loads.call_blocks(design, pack(design, words))
+    assert len(record["calls"]) == 7 and first + 4 not in dict(record["calls"])
+
+
+def test_a_wait_before_a_place_that_another_path_reaches_stays(design):
+    small = [addi(22, 0, 32), move(STORE, 3, size=22)]
+    # One path moves a block and waits for it. The other one arrives behind that wait with the store still in flight.
+    paths = [jump("BEQ", 6, rs1=20, rs2=21), NOP, wait(3), delay(8), move(LOAD, 3), wait(3), NOP, wait(3)]
+    words = straight(last=[*small, *paths])
+    at = len(straight(last=small)) - 5 + 5
+    assert words[at] == wait(3) and words[at - 1][0] == LOAD
+    _, record, _ = line_loads.call_blocks(design, pack(design, words))
+    assert at - 1 in dict(record["calls"]) and at not in record["waits"] and len(record["waits"]) == 8

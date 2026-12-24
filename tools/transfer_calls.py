@@ -13,6 +13,10 @@ _ADDI, _ADD, _JALR, _DELAY, _BNE = 0x13, 0x33, 0x67, 0x1067, 0x1063  # With the 
 _HALTS = 0x73, 0x100073
 
 
+class TooFar(ValueError):
+    """A conditional branch that would leave its range. The image is legal, but no tool could follow it with its calls."""
+
+
 def _rd(word):
     return word >> 7 & 31
 
@@ -39,7 +43,7 @@ def _aimed(word, distance):
         fields, bits = (distance & 15) << 8 | (distance >> 4 & 63) << 25 | (distance >> 10 & 1) << 7, 12
         fields, kept = fields | (distance >> 11 & 1) << 31, word & 0x1FFF07F
     if not -(1 << bits - 1) <= distance < 1 << bits - 1:
-        raise ValueError(f"a branch over {distance} words, with the calls written out")
+        raise TooFar(f"a branch over {distance} words, with the calls written out")
     return kept | fields
 
 

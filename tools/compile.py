@@ -648,10 +648,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # pay, so an image whose tiles never leave the chip keeps its words.
         before, called, places = image, None, None
         if placed and context.get("atlas_placement") != "onchip":
-            try:
-                image, called, places = call_blocks(design, image)
-            except ValueError as error:
-                called = str(error)
+            image, called, places = call_blocks(design, image)
             if len(image) > geometry.imem_bytes:
                 image, called, places = before, "the words with calls exceed the instruction memory", None
         if looped:
@@ -695,7 +692,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             # The machine IR stands for the words before this step.
             record["word_rewrite"] = rewrite
         if called:
-            record["transfer_calls_refused" if places is None else "transfer_calls"] = called
+            record["transfer_calls_kept" if places is None else "transfer_calls"] = called
         if fallback is not None:
             record["loop_fallback"] = fallback
         if group is not None:

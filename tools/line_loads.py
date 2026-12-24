@@ -4,12 +4,15 @@ The hub takes one access of a 64-byte DRAM line at a time and works on four line
 a line one after the other, so a command longer than half a line waits for itself. A loop of commands of half a line, each
 on another line, keeps four lines under way. The compiler writes one command for each tile and all of its checks know that
 form. This step replaces such a run in the final words, and `check` compares the two forms. It shares the decoder with the
-code that writes the loop, and neither its choice of registers nor its liveness. The model moves the data when a load issues,
+code that writes the loop, and neither its choice of registers nor `live`. The model moves the data when a load issues,
 so a run on it does not show a missing wait. Only `check` and check_dma_ring.py do.
 
 In straight code nothing is a run. There `call_blocks` replaces a command of 1 KiB or more by a call of a routine that moves
 the block in the same order. The word right before the command, a scalar word or its DELAY, moves into the delay slot of the
-call, and the wait of the command goes, since the routine waits for its own. `check_calls` compares both forms.
+call, and the wait of the command goes, since the routine waits for its own. `check_calls` compares both forms. Its
+liveness is its own (`reads`), and it finds the moves of a call by running the words. The order of the words (`after`), the
+transfers in flight (`pending`), the scalar loads (`_near_loads`), and the size of a block (`_number`) come from functions
+that the step uses too. A fault in one of those is found by its tests, and not by this check.
 """
 from __future__ import annotations
 
@@ -18,7 +21,7 @@ from itertools import combinations
 import struct
 
 from check_delay_floors import _HALTS, _SCALAR_LOADS, _registers, _signed12, branch_targets, check_floors, decode_image
-from transfer_calls import NOP, written_out
+from transfer_calls import NOP, TooFar, written_out
 
 TILE, LINE, HALF, CHANNELS = 1024, 64, 32, 4
 QUIET = 16  # Words after which the result of a scalar load has arrived.
@@ -26,8 +29,10 @@ STEPS = 1 << 20  # A run has at most a few thousand commands.
 _LOAD, _STORE, _WAIT = "DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY"
 _PLAIN = "LUI", "ADDI", "ADD"
 GROUP = LINE * CHANNELS  # The bytes whose half lines one pass of a routine's loop moves.
-SAVED = {_LOAD: 5.24, _STORE: 3.56}  # Cycles a byte that the order by lines saves, measured on the chip at 500 MHz.
-WORD_CYCLES = 76  # About what the host takes to write one word into the instruction memory.
+_MOVES = _LOAD, _STORE
+# The fewest blocks of 1 KiB for which a routine pays. On the chip (probe 7 and 24 cases at 500 MHz) one block saves 3,500 to
+# 5,200 cycles, and the 33 words of a routine take 2,100 to 3,600 to load.
+FEWEST = 2
 
 
 class _Program:
@@ -39,7 +44,11 @@ class _Program:
         self.code = [word for word, in struct.iter_unpack("<I", image)]
         self.words = decode_image(design, image)
         self.targets = branch_targets(self.words, image)
-        self.seen = {}
+        self.seen, self.numbers = {}, {}
+        self.before = defaultdict(set)  # The words that may come right before each word.
+        for pc in range(len(self.words)):
+            for to in self.after(pc):
+                self.before[to].add(pc)
 
     def scalars(self, pc, access):
         if (pc, access) not in self.seen:
@@ -94,19 +103,12 @@ class _Program:
         """Refuse a run at START that begins in a delay slot, or soon after a scalar load, which may still write."""
         if start - 1 in self.targets:
             raise ValueError(f"word {start}: a run begins in a delay slot")
-        before = {}
-        for pc in range(len(self.words)):
-            for to in self.after(pc):
-                before.setdefault(to, set()).add(pc)
-        near = {start}
-        for _ in range(QUIET):
-            near = set().union(*(before.get(pc, ()) for pc in near))
-            if any(self.words[pc][0] in _SCALAR_LOADS for pc in near):
-                raise ValueError(f"word {start}: a scalar load shortly before a run")
+        if start in _near_loads(self):
+            raise ValueError(f"word {start}: a scalar load shortly before a run")
 
-    def reads(self, start, register):
-        """Whether some path from START reads a register before it writes it."""
-        seen, work = set(), [start]
+    def reads(self, starts, register):
+        """Whether some path from one of the words STARTS reads a register before it writes it."""
+        seen, work = set(), list(starts)
         while work:
             pc = work.pop()
             if pc in seen or pc >= len(self.words):
@@ -160,7 +162,7 @@ class _Program:
                 target = self.targets[pc] if number(row["rs1"]) != number(row["rs2"]) else pc + 2
             elif name == _WAIT:
                 flying.discard(row["channel"])
-            elif name in SAVED:
+            elif name in _MOVES:
                 if row["channel"] in flying:
                     raise ValueError(f"word {pc}: channel {row['channel']} is used again before its wait")
                 flying.add(row["channel"])
@@ -215,18 +217,12 @@ def _loop(program, start, end, live):
     free = [r for r in range(1, 32) if r not in used]
     if len(free) < 6:
         return None
-    length, words = free[0], [program.code[pc] for pc in setup]
-    drams, vmems, stop = free[1:3], free[3:5], free[5]
-
-    def emit(name, **operands):
-        words.append(_encode(program.modes, name, operands))
-
-    def add(rd, rs1, immediate):
-        emit("ADDI", rd=rd, rs1=rs1, immediate=immediate & 0xFFF)
+    length, code = free[0], _Words(program.modes, [program.code[pc] for pc in setup])
+    drams, vmems, stop, add = free[1:3], free[3:5], free[5], code.add
 
     def number(rd, value):
         if upper := value + 0x800 >> 12:
-            emit("LUI", rd=rd, upper_immediate=upper)
+            code.emit("LUI", rd=rd, upper_immediate=upper)
         if value & 0xFFF or not upper:
             add(rd, rd if upper else 0, value)
 
@@ -239,18 +235,42 @@ def _loop(program, start, end, live):
     for half, (host, local) in enumerate(zip(drams, vmems)):
         if half:
             add(stop, stop, HALF // 4)
-        top = len(words)
+        top = len(code.words)
+        code.lines(_LOAD, host, local, length)
+        code.again(local, stop, top)
+        add(host, host, LINE)  # in the delay slot
+    code.drain()
+    return code.words + [program.code[pc] for pc in kept]
+
+
+class _Words:
+    """Words that are written one after the other."""
+
+    def __init__(self, modes, words=()):
+        self.modes, self.words = modes, list(words)
+
+    def emit(self, name, **operands):
+        self.words.append(_encode(self.modes, name, operands))
+
+    def add(self, rd, rs1, immediate):
+        self.emit("ADDI", rd=rd, rs1=rs1, immediate=immediate & 0xFFF)
+
+    def lines(self, name, host, local, size):
+        """Commands of half a line on CHANNELS lines, each behind the wait for the one before on its channel."""
         for channel in range(CHANNELS):
             if channel:
-                add(host, host, LINE)
-            emit(_WAIT, channel=channel)
-            emit(_LOAD, channel=channel, local_address_register=local, host_address_register=host, size_register=length)
-            add(local, local, LINE // 4)
-        emit("BNE", rs1=local, rs2=stop, **_distance("BNE", top - len(words)))
-        add(host, host, LINE)  # in the delay slot
-    for channel in range(CHANNELS):
-        emit(_WAIT, channel=channel)
-    return words + [program.code[pc] for pc in kept]
+                self.add(host, host, LINE)
+            self.emit(_WAIT, channel=channel)
+            self.emit(name, channel=channel, local_address_register=local, host_address_register=host, size_register=size)
+            self.add(local, local, LINE // 4)
+
+    def again(self, rs1, rs2, top):
+        """A branch back to the word TOP while two registers differ."""
+        self.emit("BNE", rs1=rs1, rs2=rs2, **_distance("BNE", top - len(self.words)))
+
+    def drain(self):
+        for channel in range(CHANNELS):
+            self.emit(_WAIT, channel=channel)
 
 
 def _encode(modes, name, operands):
@@ -265,7 +285,7 @@ def _distance(name, words):
         return {"immediate_10_1": words & 0x3FF, "immediate_11": words >> 10 & 1, "immediate_19_12": words >> 11 & 0xFF,
                 "immediate_20": words >> 19 & 1}
     if not -(1 << 11) <= words < 1 << 11:
-        raise ValueError(f"a branch over {words} words")
+        raise TooFar(f"a branch over {words} words")
     return {"immediate_4_1": words & 0xF, "immediate_10_5": words >> 4 & 0x3F, "immediate_11": words >> 10 & 1,
             "immediate_12": words >> 11 & 1}
 
@@ -332,7 +352,7 @@ def check(design, before, after, runs):
             raise ValueError(f"word {at}: the loop does not load each piece of its run once")
         if most > CHANNELS:
             raise ValueError(f"word {at}: {most} loads in flight")
-        if wrong := [r for r in range(1, 32) if was(r) != now(r) and new.reads(at + size, r)]:
+        if wrong := [r for r in range(1, 32) if was(r) != now(r) and new.reads([at + size], r)]:
             raise ValueError(f"word {at}: x{wrong[0]} is read behind the loop and has another value")
     outside += range(last, len(old.code))
     if len(new.code) != moved(len(old.code)):
@@ -364,88 +384,72 @@ def _near_loads(program, passed=()):
     return near
 
 
-def _number(program, before, pc, register, seen=()):
-    """The number that a register holds before a word on every path, or None if that is not known. BEFORE has the words
-    that may come before each word."""
+def _number(program, pc, register, seen=()):
+    """The number that a register holds before a word on every path, or None if that is not known."""
     if not register:
         return 0
-    if (pc, register) in seen:
+    if (pc, register) in program.numbers:
+        return program.numbers[pc, register]
+    if (pc, register) in seen or len(seen) > 100:  # An address or a size takes a few words.
         return None
     found, work, passed = set(), [pc], {pc}
-    while work:
+    while work and None not in found:
         at = work.pop()
-        if not before[at]:
-            return None
-        for last in before[at]:
+        if not at or not program.before[at]:
+            found.add(None)
+        for last in program.before[at]:
             name, row = program.words[last]
             if register in program.scalars(last, "write"):
                 if name == "LUI":
                     found.add(row["upper_immediate"] << 12)
-                elif name == "ADDI" and (
-                        value := _number(program, before, last, row["rs1"], (*seen, (pc, register)))) is not None:
-                    found.add(value + _signed12(row["immediate"]) & 0xFFFFFFFF)
                 else:
-                    return None
+                    value = _number(program, last, row["rs1"], (*seen, (pc, register))) if name == "ADDI" else None
+                    found.add(None if value is None else value + _signed12(row["immediate"]) & 0xFFFFFFFF)
+            elif (last, register) in program.numbers:  # From an earlier site, so that no word is passed for each of them.
+                found.add(program.numbers[last, register])
             elif last not in passed:
                 passed.add(last)
                 work.append(last)
-        if 0 in passed:
-            return None
-    return found.pop() if len(found) == 1 else None
-
-
-def _before(program):
-    before = defaultdict(set)
-    for pc in range(len(program.words)):
-        for to in program.after(pc):
-            before[to].add(pc)
-    return before
+    value = found.pop() if len(found) == 1 else None
+    if not seen:
+        program.numbers[pc, register] = value
+    return value
 
 
 def _routine(modes, name, registers):
     """The words that move a block of a multiple of GROUP bytes in the order by lines. They change only the REGISTERS."""
     (dram, vmem, size), (link, half, host, local, left, again) = registers
-    words = []
-
-    def emit(name, **operands):
-        words.append(_encode(modes, name, operands))
-
-    def add(rd, rs1, immediate):
-        emit("ADDI", rd=rd, rs1=rs1, immediate=immediate & 0xFFF)
-
+    code = _Words(modes)
+    add = code.add
     add(half, 0, HALF)
     add(host, dram, 0)
     add(local, vmem, 0)
     add(again, 0, 1)
-    block = len(words)
+    block = len(code.words)
     add(left, size, 0)
-    top = len(words)
-    for channel in range(CHANNELS):
-        if channel:
-            add(host, host, LINE)
-        emit(_WAIT, channel=channel)
-        emit(name, channel=channel, local_address_register=local, host_address_register=host, size_register=half)
-        add(local, local, LINE // 4)
+    top = len(code.words)
+    code.lines(name, host, local, half)
     add(left, left, -GROUP)
-    emit("BNE", rs1=left, rs2=0, **_distance("BNE", top - len(words)))
+    code.again(left, 0, top)
     add(host, host, LINE)  # in the delay slot
     add(host, dram, HALF)  # Then the upper half of each line.
     add(local, vmem, HALF // 4)
-    emit("BNE", rs1=again, rs2=0, **_distance("BNE", block - len(words)))
+    code.again(again, 0, block)
     add(again, 0, 0)  # in the delay slot
-    for channel in range(CHANNELS):
-        emit(_WAIT, channel=channel)
-    emit("JALR", rd=0, rs1=link, immediate=1)  # The link names the delay slot of the call, which has run.
-    return [*words, NOP]
+    code.drain()
+    code.emit("JALR", rd=0, rs1=link, immediate=1)  # The link names the delay slot of the call, which has run.
+    return [*code.words, NOP]
 
 
-def call_blocks(design, image):
+def call_blocks(design, image, barred=frozenset()):
     """Replace commands in straight code by calls. Return the new image, its record, and the new place of each word.
 
-    An image that keeps its form comes back with the reason in place of the record.
+    An image that keeps its form comes back with the reason in place of the record. One that `check_calls` refuses is a
+    fault of this step, and raises. The commands BARRED stay.
     """
     program = _Program(design, image)
-    words, before, live = program.words, _before(program), program.live()
+    words, live = program.words, program.live()
+    none = "no command that a call can replace" + ", since a branch would not reach over its calls" * bool(barred)
     slots, targets = {pc + 1 for pc in program.targets}, set(program.targets.values())
     if program.fixed():
         return image, "a word depends on its own place", None
@@ -454,18 +458,18 @@ def call_blocks(design, image):
     near, sites = _near_loads(program, (_WAIT,)), {}
     for pc, (name, row) in enumerate(words):
         # The word before a command may move behind the call, which then begins at its place.
-        if name in SAVED and pc not in slots and not near & {pc - 1, pc}:
-            size = _number(program, before, pc, row["size_register"])
-            if size and size >= TILE and size % GROUP == 0:
-                sites[pc] = size
+        if name in _MOVES and pc not in slots | barred and not near & {pc - 1, pc}:
+            count, dram = (_number(program, pc, row[f"{field}_register"]) for field in ("size", "host_address"))
+            if count and count >= TILE and count % GROUP == 0 and (dram or 0) + count <= 1 << 32:
+                sites[pc] = count
     triples = Counter()
-    for pc, size in sites.items():
+    for pc, count in sites.items():
         row = words[pc][1]
-        triples[tuple(row[f"{field}_register"] for field in ("host_address", "local_address", "size"))] += size
+        triples[tuple(row[f"{field}_register"] for field in ("host_address", "local_address", "size"))] += count
     if not triples:
-        return image, "no command that a call can replace", None
+        return image, none, None
     triple = triples.most_common(1)[0][0]
-    sites = {pc: size for pc, size in sites.items() if triple == tuple(
+    sites = {pc: count for pc, count in sites.items() if triple == tuple(
         words[pc][1][f"{field}_register"] for field in ("host_address", "local_address", "size"))}
 
     def moved(pc):
@@ -473,15 +477,15 @@ def call_blocks(design, image):
         name, _ = words[pc - 1]
         return (pc and (name in _PLAIN or name == "DELAY") and pc not in targets and pc - 1 not in slots)
 
-    def saved(some):
-        return sum(SAVED[words[pc][0]] * sites[pc] for pc in some)
+    def size(some):
+        return sum(sites[pc] for pc in some)
 
     # Six registers that no word behind a site reads, and no transfer in flight at a site, once the others are calls.
     while True:
-        busy = {register: {pc for pc in sites if register in live[pc + 1] | live[max(pc - 1, 0)]}
+        busy = {register: {pc for pc in sites if register in live[pc + 1]}
                 for register in range(1, 32) if register not in triple}
-        least = sorted(busy, key=lambda register: (saved(busy[register]), register))[:9]
-        chosen = min(combinations(least, 6), key=lambda some: (saved(set().union(*(busy[r] for r in some))), some))
+        least = sorted(busy, key=lambda register: (size(busy[register]), register))[:9]
+        chosen = min(combinations(least, 6), key=lambda some: (size(set().union(*(busy[r] for r in some))), some))
         kept = sites.keys() - set().union(*(busy[r] for r in chosen))
         flying = program.pending(kept)
         kept = {pc for pc in kept if not flying[pc]}
@@ -489,12 +493,20 @@ def call_blocks(design, image):
             break
         sites = {pc: sites[pc] for pc in kept}
     if not sites:
-        return image, "no command that a call can replace", None
+        return image, none, None
+    if sum(sites.values()) < FEWEST * TILE:
+        return image, f"fewer than {FEWEST} blocks of {TILE} bytes", None
+    # A wait right before the target of a branch stays, since another path may reach that target with its channel in flight.
     was = program.pending()
-    gone = {pc for pc, (name, row) in enumerate(words) if name == _WAIT and pc not in slots and flying[pc] is not None
-            and row["channel"] in was[pc] - flying[pc]}
+    gone = {pc for pc, (name, row) in enumerate(words) if name == _WAIT and pc not in slots and pc + 1 not in targets
+            and flying[pc] is not None and row["channel"] in was[pc] - flying[pc]}
     lead = {pc - 1 for pc in sites if moved(pc)}
-    # Words around a wait may need the cycle that it takes. A DELAY beside it takes that one over.
+    # The word in the slot runs behind the JAL, so it may not touch the link, even if nothing reads what it writes.
+    touched = {pc: program.scalars(pc, "read") | program.scalars(pc, "write") for pc in lead}
+    chosen = sorted(chosen, key=lambda register: any(register in some for some in touched.values()))
+    lead = {pc for pc in lead if chosen[0] not in touched[pc]}
+    # Words around a wait may need the cycle that it takes. A DELAY beside it takes that one over, up to the longest DELAY.
+    # The floors below show where a cycle is still missing.
     longer = Counter()
     for pc in gone:
         if words[pc + 1][0] == "DELAY":
@@ -504,10 +516,16 @@ def call_blocks(design, image):
     code = [_encode(program.modes, "DELAY", {"cycles": min(words[pc][1]["cycles"] + longer[pc], 4095)}) if pc in longer
             else word for pc, word in enumerate(program.code)]
     while True:
-        result, record, places = _with_calls(program, code, sites, gone, lead, (triple, chosen))
-        extra = (len(result) - len(image)) // 4
-        if saved(sites) < 2 * WORD_CYCLES * extra:
-            return image, f"{extra} more words cost more than half of what the calls save", None
+        try:
+            result, record, places = _with_calls(program, code, sites, gone, lead, (triple, chosen))
+            written_out([word for word, in struct.iter_unpack("<I", result)])
+        except TooFar:
+            # The commands stay that the branch over the most words with calls goes around.
+            spans = [{at for at in sites if min(pc, target) <= at <= max(pc, target)}
+                     for pc, target in program.targets.items() if words[pc][0] != "JAL"]
+            if not any(spans):
+                raise
+            return call_blocks(design, image, barred | max(spans, key=len))
         # Where no DELAY can, the wait stays.
         short = check_floors(design, result)
         if not short:
@@ -589,7 +607,7 @@ def check_calls(design, before, after, record):
     for pc, code in enumerate(old.code):
         starts[pc] = at
         if pc in sites:
-            need(old.words[pc][0] in SAVED and sites[pc] == at and pc not in slots, pc, "no command, or a call elsewhere")
+            need(old.words[pc][0] in _MOVES and sites[pc] == at and pc not in slots, pc, "no command, or a call elsewhere")
             need(word(at) is not None and word(at) & 0x7F == 0x6F and word(at) >> 7 & 31, at, "a call that does not link")
             need(same(pc - 1, at + 1) if pc - 1 in lead else word(at + 1) == NOP, at + 1,
                  "another word in the delay slot of a call")
@@ -610,31 +628,32 @@ def check_calls(design, before, after, record):
         name, operands = old.words[pc]
         need(word(starts[pc]) == _encode(old.modes, name, operands | _distance(name, starts[target] - starts[pc])),
              starts[pc], "a jump to another word")
-    pending, live, near, reached = new.pending(), new.live(), _near_loads(new), _before(new)
-    came = _before(old)
+    pending, near = new.pending(), _near_loads(new)
     for pc in gone:
         flying = pending[first[starts[pc]]] if starts[pc] in first else ()
         need(flying is None or old.words[pc][1]["channel"] not in flying, pc, "a wait is gone whose channel is in flight")
+    # The words written out do not show that a call sets the link.
+    for link in {raw[call] >> 7 & 31 for call in sites.values()}:
+        calls = [first[call] for call in sites.values() if raw[call] >> 7 & 31 == link]
+        need(not new.reads(calls, link), min(sites.values()), f"x{link}, the link of a call, is read behind it")
     for pc, call in sites.items():
         name, row = old.words[pc]
         start, held = first[call], pc - (pc - 1 in lead)
         end = first.get(call + 2)
         need(end is not None and not pending[start] and start not in near, call,
              "a transfer in flight or a scalar load shortly before a call")
-        # The words written out do not show that a call sets the link.
-        link = raw[call] >> 7 & 31
-        need(link not in live[start], call, f"x{link}, the link of a call, is read behind it")
         # The word in the delay slot may set the size, so this is its register before that word.
-        value = _number(new, reached, start, row["size_register"])
-        need(value == _number(old, came, held, row["size_register"]), pc, "another size")
+        value, dram = _number(new, start, row["size_register"]), _number(old, pc, row["host_address_register"])
+        need(value == _number(old, held, row["size_register"]), pc, "another size")
         known = {} if value is None else {row["size_register"]: value}
         (move,), was, _ = old.run(held, pc + 1, known, waited=False)
         moves, now, most = new.run(start, end, known)
+        need((dram or 0) + move[-1] <= 1 << 32, pc, "a block that passes the end of the addresses")
         _, base, dram, place, vmem, count = move
         pieces = Counter(moves)
         need(count and count % HALF == 0 and pieces == Counter(
             (name, base, dram + at, place, vmem + at, HALF) for at in range(0, count, HALF)),
             call, f"a call moves other pieces than {name}")
         need(most <= CHANNELS, call, f"{most} transfers in flight")
-        wrong = [r for r in range(1, 32) if was(r) != now(r) and r in live[end]]
+        wrong = [r for r in range(1, 32) if was(r) != now(r) and new.reads([end], r)]
         need(not wrong, call, f"x{wrong and wrong[0]} is read behind a call and has another value")
