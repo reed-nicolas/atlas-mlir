@@ -88,7 +88,7 @@ def prepare_binding(context):
         inputs = session.inputs
     elif source := context.get('authored_export'):
         source.verify_unchanged()
-        inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[0].inputs]
+        inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[context.get('fixture', 0)].inputs]
     else:
         from atlas_mlir_native.reference_eval.source_io import capture_inputs, capture_sources
 
@@ -152,6 +152,11 @@ def _reference(context, deployment):
         if (record.get('mode') != 'independent_checkpoint'
                 or record.get('implementation_sha256') != {session.evaluator.name: digest(session.evaluator)}):
             raise Refusal('session requires its bound independent checkpoint evaluator')
+    elif context.get('placed'):
+        if (record.get('mode') != 'hardware_fixture' or record.get('fixture') != context['fixture']
+                or record.get('inventory') != context['authored_export'].inventory
+                or record.get('placed_compile_sha256') != context['placed']):
+            raise Refusal('placed fixture or compile identity differs')
     elif record.get('ordinary_framework_kernels_called') is not False:
         raise Refusal('independent source reference authentication missing')
     elif source := context.get('authored_export'):
@@ -251,6 +256,8 @@ def bind(context):
     from atlas_mlir_native import reference_eval
     session = context.get('session_invocation')
     evaluator_root = session.evaluator.parent if session else Path(reference_eval.__file__).parent
+    if context.get('placed'):
+        evaluator_root = CHECKER
     members = {'expected.npz': digest(reference / 'expected.npz'),
                'source-reference.json': digest(reference / 'source-reference.json')}
     if not record.get('implementation_sha256'):
@@ -270,6 +277,8 @@ def bind(context):
         original_deployment_sha256=digest(application / 'deployment.json'),
         platform_deployment=prepared['platform_deployment'], objects_receipt_sha256=digest(objects['receipt'])))
     scope = ('authenticated checkpoint session' if session else 'unchanged authenticated source export fixture zero')
+    if context.get('placed'):
+        scope = f"authenticated placed fixture {context['fixture']}"
     bundle_manifest = dict(deployment=deployment, scope=scope + '; no hardware claim',
         expected_hashes=expected_hashes, window_sha256=digest(bundle / 'window.bin'),
         binding_sha256=digest(bundle / 'binding.json'))
