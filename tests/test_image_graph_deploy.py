@@ -682,6 +682,119 @@ def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_pat
     assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
 
 
+class _Kept(torch.nn.Module):
+    """A loop makes both columns of a product, and the lanes and the last sum read its tiles."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = torch.nn.Linear(33 * 32, 64, bias=False), torch.nn.Linear(64, 32, bias=False)
+
+    def forward(self, x):
+        x = self.linear(x)
+        return self.second(torch.nn.functional.silu(x) * x) + x[..., :32]
+
+
+def _deploy_first(path, **export):
+    """Deploy the first fixture of an export alone."""
+    from atlas_mlir.deploy import deploy
+    from atlas_mlir_native.export_loader import load_export
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    root = _export(path / "source", **export).root
+    make_bundle_manifest(root)
+    source = load_export(root)
+    return deploy(root, out=path / "deployment", stages=PlacedStages(
+        load_design(SPEC), replace(source, fixtures=source.fixtures[:1]), False))
+
+
+def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_through(tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+    from atlas_mlir_native import authored_application
+
+    capacity, groups = image_graph.image_capacity, authored_application.launch_groups
+    write, launches = authored_application._placed_source, []
+
+    def kept(entry, launch, *args, left):
+        launches.append((launch, left))
+        return write(entry, launch, *args, left=left)
+
+    # Straight code has ports for 5 tiles, and each image has a launch of its own.
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *args: dict(
+        capacity(*args), frame_bytes=_framed(capacity(*args), 5)["frame_bytes"]))
+    monkeypatch.setattr(authored_application, "launch_groups",
+                        lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
+    monkeypatch.setattr(authored_application, "_placed_source", kept)
+    out = _deploy_first(tmp_path, module=_Kept, shapes=[(33, 33 * 32)])
+    record = json.loads((out / "kit/qualification/check.json").read_text())
+    assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    loop = json.loads((out / "kit/application/tiles/0/0/abi.json").read_text())["loop"]
+    assert loop["streamed_transfer_bytes"] == 32
+    (first, _), *between, (last, left) = launches
+    places = lambda ports: {port["address"] for port in ports}
+    waiting = places(first.stored) & places(port for _, port in last.relayed)
+    assert between and waiting and not any(waiting & places(launch.stored) for launch, _ in between)
+    assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
+
+
+class _CutAttention(torch.nn.Module):
+    """The keys and values are 12 rows from the middle of a tile, and the rows after them hold larger numbers."""
+
+    def __init__(self):
+        super().__init__()
+        from transformers import LlamaConfig
+
+        self.config = LlamaConfig(hidden_size=32, num_attention_heads=1, num_key_value_heads=1, head_dim=32)
+        self.config._attn_implementation, self.num_key_value_groups = "eager", 1
+        self.q_proj, self.k_proj, self.v_proj = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+
+    def forward(self, x):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from transformers.models.llama.modeling_llama import eager_attention_forward
+
+        attention = ALL_ATTENTION_FUNCTIONS.get(self.config._attn_implementation, eager_attention_forward)
+        states = self.q_proj(x), self.k_proj(x)[:, 3:15], self.v_proj(x)[:, 3:15]
+        return attention(self, *(state[:, None] for state in states), None, scaling=32 ** -0.5)[0]
+
+
+class _Cut(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear, self.attn = torch.nn.Linear(32, 32, bias=False), _CutAttention()
+
+    def forward(self, x):
+        return self.attn(self.linear(x))
+
+
+@pytest.mark.parametrize("clear", (True, False))
+def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(tmp_path, monkeypatch, clear):
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    write, cut = authored_application._placed_source, []
+
+    def kept(entry, launch, rows, cleared, unread, sources, **more):
+        places = [source[1:] for source in sources]
+        cut.extend(zeros for place, zeros in zip(places, cleared, strict=True) if place == (3 * 64, 64))
+        return write(entry, launch, rows, cleared if clear else [0] * len(cleared), unread, sources, **more)
+
+    monkeypatch.setattr(authored_application, "_placed_source", kept)
+    cases = [(torch.randn(1, 32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),)
+             for seed in (41, 42)]
+    for x, in cases:
+        x[:, 15:] *= 16
+    if clear:
+        out = _deploy_first(tmp_path, module=_Cut, cases=cases)
+        record = json.loads((out / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    else:
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, module=_Cut, cases=cases)
+        assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    # The exponents and the packs of the keys and of the values read the 12 rows where the first launch left them.
+    assert cut == [20 * 64] * 4
+
+
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
 def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypatch, fault):
     from atlas_mlir.deploy import Refusal, deploy, verify_placed_kit
