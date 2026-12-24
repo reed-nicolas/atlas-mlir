@@ -759,3 +759,29 @@ def test_a_range_takes_as_many_slots_as_it_needs(design):
     images["loop"][0].abi["loop"]["streamed_bytes"] = 3 * SIZE
     assert link_launch(calls, images, design).record["addresses"][0] == [
         BASE, BASE + SIZE, BASE + 8192, BASE + 8192 + SLOT_BYTES]
+
+
+def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
+    """The routines of an image stand behind its last word, and the launch jumps over them to the next image."""
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    calls, images, _ = linked
+    call_blocks = launch_link._tool("call_blocks").call_blocks
+    plain, called = link_launch(calls[:2], images, design), {}
+    for name, (image, group) in images.items():
+        code, record, _ = call_blocks(design, image.code)
+        assert len(record["calls"]) == len(image.abi["inputs"]) + 1
+        called[name] = SimpleNamespace(code=code, abi=image.abi), group
+        assert launch_link._can_move(name, called[name][0], design) == launch_link._can_move(name, image, design)
+    assert launch_groups(calls, called, 1 << 17, design) == launch_groups(calls, images, 1 << 17, design)
+    launch = link_launch(calls[:2], called, design)
+    assert launch.record["addresses"] == plain.record["addresses"]
+    # One jump and its NOP stand in place of the two words that publish the completion of the first image.
+    assert len(launch.code) == sum(len(called[name][0].code) for name in "ab")
+    memory, found = bytes(at * 31 % 253 for at in range(4 * SLOT_BYTES)), []
+    for code, size in ((plain.code, 2048), (launch.code, 32)):
+        run, after = run_at(code, BASE, memory, max_cycles=200_000)
+        assert run.halt == "ecall" and {row["bytes"] for row in run.dma} == {size}
+        found.append((after, [sorted((row["op"], row["addr"] + at) for row in run.dma[start:start + 2048 // size]
+                                     for at in range(0, size, 32)) for start in range(0, len(run.dma), 2048 // size)]))
+    assert found[0] == found[1]

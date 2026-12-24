@@ -2898,9 +2898,66 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
     assert ("load-atlas-lines" in image.record["passes"]) == (not trouble)
 
 
+@pytest.mark.parametrize("trouble, reason", [
+    (None, None), ("loop", None), ("onchip", None), ("cycles", "the image takes more than"),
+    ("room", "exceed the instruction memory"), ("refused", "computes something else"),
+])
+def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch, trouble, reason):
+    """An image keeps its words where the calls do not fit, and its record says why. A refused call stops the build."""
+    import subprocess
+    import sys
+    from atlas_mlir.toolchain import bin_dir
+    from merlin.runtime.device_image import load_image
+    sys.path.insert(0, str(ROOT / "tools"))
+    import compile as image_compiler
+
+    design, cases = deployed
+    grid = _grid(design, *((2, 9, 24) if trouble in ("loop", "cycles") else (2, 2, 8)))
+    program = PlacedProgram(grid, design)
+    _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
+    context = json.loads(cases[0]["source"].with_name("context.json").read_text())
+    if trouble == "onchip":
+        context["atlas_placement"] = "onchip"
+    (tmp_path / "context.json").write_text(json.dumps(context))
+    call_blocks = image_compiler.call_blocks
+    if trouble == "room":
+        monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
+    elif trouble == "refused":
+        # The runs find another result, and the build stops.
+        def refused(*args):
+            raise ValueError(reason)
+        monkeypatch.setattr(image_compiler, "check_calls", refused)
+    elif trouble == "cycles":
+        monkeypatch.setattr(image_compiler, "check_calls", lambda *args: f"{reason} 1 cycles in the model")
+    (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
+    build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
+                    bin_dir())
+    if trouble == "refused":
+        with pytest.raises(ValueError, match=reason):
+            build()
+        assert not (tmp_path / "image").exists()
+        return
+    build()
+    image = load_image(tmp_path / "image/compile.json", design)
+    record, called = image.record, image.record.get("transfer_calls")
+    assert ("loop" in image.abi) == (trouble in ("loop", "cycles")) and bool(called) == (trouble in (None, "loop"))
+    assert reason in record["transfer_calls_kept"] if reason else "transfer_calls_kept" not in record
+    before = subprocess.check_output([bin_dir() / "atlas-emit", "--raw-le32", tmp_path / "image/machine.mlir"])
+    words = image_compiler.decode_image(design, image.code)
+    names, linked = [name for name, _ in words], sum(name == "JAL" and row["rd"] > 0 for name, row in words)
+    assert record["device_image"]["instruction_counts"] == {name: names.count(name) for name in sorted(set(names))}
+    if called:
+        assert called["words_before"] == len(before) // 4 and called["calls"] == linked > 0
+        assert names.count("JALR") == len(called["routines"])
+    else:
+        assert image.code == before
+
+
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
     from atlas_mlir.image_graph import image_capacity, link, plan_images
     from merlin.compiler.placement import outlined
+    sys.path.insert(0, str(ROOT / "tools"))
+    from check_delay_floors import decode_image
 
     design, cases = deployed
     row = cases[0]
@@ -2932,6 +2989,10 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
         record = json.loads((tmp_path / symbol / "compiled/compile.json").read_text())
         factors = record["physical_scale_immediates"]
         assert len(factors) == count and len({v["load_word"] for v in factors.values()}) == 1
+        # They name words of the image with calls.
+        words = decode_image(design, (tmp_path / symbol / "compiled/program.bin").read_bytes())
+        assert record["transfer_calls"]["calls"] and all(
+            (words[v["word"]][0], words[v["load_word"]][0]) == ("VMUL_BF16", "VLI_ALL") for v in factors.values())
         counts = record["device_image"]["instruction_counts"]
         assert counts["VLI_ALL"] == 2  # One scale and one padding value for the shared bias.
         assert counts["VREDMAX_BF16"] == 2
@@ -2979,7 +3040,7 @@ def test_fixtures_must_compile_to_one_program(tmp_path):
         same_program(tmp_path / "first", kit("swapped operands", "image", "host", "other"), 1)
 
 
-def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, monkeypatch):
+def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, capsys, monkeypatch):
     from atlas_mlir import image_graph
 
     design, cases = deployed
@@ -2996,14 +3057,20 @@ def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, monkeypatc
     assert len(straight) > 1 and [i for image in straight for i in image] != list(loop)
     assert list(image_graph._recut(program, {loop: "refused"}, {"refused"}, capacity)) == straight
 
-    def compiler(root, path, *args, **kwargs):
+    def compiler(root, path, out, **kwargs):
         if len(PlacedProgram(path.read_text(), design).dispatches) == len(loop):
             raise RuntimeError("insufficient non-spillable working registers")
-        return compile_oot(root, path, *args, **kwargs)
+        record = compile_oot(root, path, out, **kwargs)
+        assert "transfer_calls_kept" not in record
+        (out / "compile.json").write_text(json.dumps({**record, "transfer_calls_kept": "the\nreason"}))
+        return record
 
     monkeypatch.setattr(image_graph, "compile_oot", compiler)
     record = image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC,
                               context=cases[0]["source"].with_name("context.json"))
+    lines = capsys.readouterr().err.splitlines()
+    assert [f"{group['symbol']} moves its blocks without calls: the reason" in lines for group in record["groups"]] == [
+        True] * len(straight)
     assert [len(group["indices"]) for group in record["groups"]] == list(map(len, straight))
     assert [i for group in record["groups"] for i in group["indices"]] == list(loop)
 
