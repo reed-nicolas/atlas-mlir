@@ -64,6 +64,25 @@ def source_rows(text, launched, rows):
     return found
 
 
+def constant_results(text, launched, constants):
+    """Return {number: places} of the LAUNCHED results that hold only fills and elements of the arguments whose numbers are
+    in CONSTANTS. The program knows such a tile before it runs."""
+    block = ir.entry_function(ir.parse(text)).body.block
+    found = _places(block)
+    tiles = {i: found.get(value) for i, value in enumerate(block.last_op.arguments) if i in launched}
+    return {i: places for i, places in tiles.items()
+            if places is not None and constants.issuperset(np.unique(places[places >= 0] >> _ARGUMENT))}
+
+
+def constant_values(places, arguments, dtype):
+    """Return the tile of DTYPE with these PLACES, from the arrays that a region has as its ARGUMENTS."""
+    tile = np.where(places < 0, -1 - places, 0).astype(f"u{dtype.itemsize}").view(dtype)
+    for number in np.unique(places[places >= 0] >> _ARGUMENT):
+        at = places >> _ARGUMENT == number
+        tile[at] = arguments[number].reshape(-1)[places[at] & (1 << _ARGUMENT) - 1]
+    return tile
+
+
 def joined_rows(text):
     """Return (first byte, bytes from row to row, rows, bytes of a row) in the result of a host region for each argument.
 
@@ -146,13 +165,13 @@ _ARGUMENT = 40  # The bits of a place above the number of the element have the n
 def _places(block):
     """Return for each value that only cuts, joins, reshapes, permutes, and repeats arguments which of their elements stand in it.
 
-    A zero is -1, and so is an element that nothing wrote.
+    A zero is -1, and so is an element that nothing wrote. Another fill is as far below -1 as its word says.
     """
     places = {arg: (arg.index << _ARGUMENT) + np.arange(np.prod(arg.type.get_shape(), dtype=np.int64)).reshape(arg.type.get_shape())
               for arg in block.args}
     for op in block.ops:
-        if isinstance(op, EmptyOp) or isinstance(op, SplatOp) and isinstance(op.input.owner, ConstantOp) and _is_zero(op.input.owner.value):
-            places[op.results[0]] = np.full(op.results[0].type.get_shape(), -1)
+        if isinstance(op, EmptyOp | SplatOp) and (word := _fill(op)) is not None:
+            places[op.results[0]] = np.full(op.results[0].type.get_shape(), -1 - word)
         elif isinstance(op, CollapseShapeOp | ExpandShapeOp) and op.src in places:
             places[op.result] = places[op.src].reshape(op.result.type.get_shape())
         elif ir.op_name(op) == "bufferization.materialize_in_destination" and op.results and op.operands[0] in places:
@@ -209,9 +228,15 @@ def _row_pieces(places, size):
     return [(argument, first * size, step * size, rows) for argument, first, step, rows in pieces]
 
 
-def _is_zero(value):
-    # A negative zero is another word.
-    return value.value.data == 0 and not str(value.value.data).startswith("-")
+def _fill(op):
+    """Return the word in each element of an empty tensor or a splat, or None if it is not known or has more than 32 bits."""
+    if isinstance(op, EmptyOp):
+        return 0
+    if not isinstance(op.input.owner, ConstantOp):
+        return None
+    value = op.input.owner.value
+    word = int.from_bytes(value.type.pack((value.value.data,)), "little")
+    return word if not word or getattr(value.type, "bitwidth", 64) in (8, 16, 32) else None
 
 
 # mlir-opt writes these properties, and xDSL does not define them. static_host_ir drops each one when it has this value, and

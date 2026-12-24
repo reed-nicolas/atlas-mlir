@@ -41,8 +41,8 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
 
-from atlas_mlir_native.authored_host import (compile_static_host, joined_rows, keep_roundings, source_rows, turned_rows,
-                                           without_zero_rows)
+from atlas_mlir_native.authored_host import (compile_static_host, constant_results, joined_rows, keep_roundings, source_rows,
+                                             turned_rows, without_zero_rows)
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
 from .deployment_link import _parallel, step_workers, worker_pool
@@ -1004,16 +1004,17 @@ def captured_sites(region):
                    for site in names})
 
 
-def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
+def compile_host_region(out, symbol, region, launched, constants, returned, tile, timeout):
     """Compile one host region for the board and for this host, and return its record. Launches alone read the results
-    LAUNCHED, and with RETURNED the results are those of the program."""
+    LAUNCHED, the arguments CONSTANTS never change, and with RETURNED the results are those of the program."""
     path = out / symbol / "host.mlir"
     (path.parent / "rv64").mkdir(parents=True)
     path.write_text(region)
     # The check of this graph compares whole tiles. The kit gets a region without the zero rows that a launch can write
-    # and without the tiles that a launch can read from an argument of the region.
+    # and without the tiles that a launch can read from an argument of the region or that the loader can write.
+    fixed = sorted(constant_results(region, launched, constants))
     sources = source_rows(region, launched, tile)
-    board, rows = without_zero_rows(region, launched, {i for i, source in enumerate(sources) if source})
+    board, rows = without_zero_rows(region, launched, {*fixed, *(i for i, source in enumerate(sources) if source)})
     (path.parent / "board.mlir").write_text(board)
     profile = HostProfile.load(ROOT)
     deployed, _, temporary = compile_static_host(path.parent / "board.mlir", path.parent / "rv64", profile, timeout)
@@ -1022,7 +1023,8 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
     verifier = native.compile_program(keep_roundings(region), path.parent / "native", name=symbol)
     return {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
             "target_triple": profile.target_triple, "temporary_bytes": temporary, "live_rows": rows,
-            "source_rows": sources, "joined_rows": joined, "turned_rows": turned, "sites": captured_sites(ir.parse(region)),
+            "constant_results": fixed, "source_rows": sources, "joined_rows": joined, "turned_rows": turned,
+            "sites": captured_sites(ir.parse(region)),
             "native_library": verifier["library"].relative_to(out).as_posix(),
             "native_sha256": sha256_file(verifier["library"]),
             "arguments": verifier["arguments"], "results": verifier["results"]}
@@ -1097,6 +1099,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
+    constants = {arg for arg, row in zip(entry.args, entry.arg_attrs or ())
+                 if (kind := row.data.get("prov.arg_kind")) and kind.data != "input"}
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
     text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)
@@ -1104,8 +1108,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     pool = worker_pool(max(1, min(step_workers(), len(hosts))))
     try:
         tile = design.software["configuration"]["tile"]
-        compiling = {symbol: pool.submit(compile_host_region, out, symbol, region, launched[symbol], symbol in returned,
-                                         tile, timeout)
+        compiling = {symbol: pool.submit(compile_host_region, out, symbol, region, launched[symbol],
+                                         {i for i, value in enumerate(calls[symbol].arguments) if value in constants},
+                                         symbol in returned, tile, timeout)
                      for symbol, region in hosts.items()}
         link_runtime_calls(unlinked, images, out / "linked.mlir", design=design)
         record = verify_image_graph(text, selection, out / "linked.mlir", design=design, program=program)
