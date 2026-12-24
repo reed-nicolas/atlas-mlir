@@ -2713,10 +2713,71 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
     assert loop.get("streamed_transfer_bytes") == (None if trouble else 32) and bool(rewrite) == (not trouble)
     if rewrite:
         before = subprocess.check_output([bin_dir() / "atlas-emit", "--raw-le32", tmp_path / "image/machine.mlir"])
-        for code, side in ((before, "before"), (image.code, "after")):
-            assert rewrite[side] == {"sha256": sha256(code).hexdigest(), "word_count": len(code) // 4}
+        # The transfers outside the loop become calls after it.
+        called = image.record["transfer_calls"]
+        assert called["calls"] > 0 and rewrite["after"] == called["before"]
+        for code, side in ((before, rewrite["before"]), (image.code, called["after"])):
+            assert side == {"sha256": sha256(code).hexdigest(), "word_count": len(code) // 4}
         start, end = rewrite["words"]
-        assert len(before) - len(image.code) == 4 * (end - start - rewrite["new_words"]) > 0
+        assert len(before) // 4 - rewrite["after"]["word_count"] == end - start - rewrite["new_words"] > 0
+
+
+@pytest.mark.parametrize("trouble, reason", [
+    (None, None), ("onchip", None), ("cycles", "with calls, the image takes more than"), ("room", "exceed the instruction memory"),
+    ("refused", "computes something else"),
+])
+def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch, trouble, reason):
+    """An image keeps its words where the calls do not fit, and its record says why. A refused call stops the build."""
+    import struct
+    import subprocess
+    import sys
+    from atlas_mlir.toolchain import bin_dir
+    from merlin.runtime.device_image import load_image
+    sys.path.insert(0, str(ROOT / "tools"))
+    import compile as image_compiler
+
+    design, cases = deployed
+    grid = _grid(design, *((2, 9, 24) if trouble == "cycles" else (2, 2, 8)))
+    program = PlacedProgram(grid, design)
+    _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
+    context = json.loads(cases[0]["source"].with_name("context.json").read_text())
+    if trouble == "onchip":
+        context["atlas_placement"] = "onchip"
+    (tmp_path / "context.json").write_text(json.dumps(context))
+    call_blocks = image_compiler.call_blocks
+    if trouble == "room":
+        monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
+    elif trouble == "refused":
+        # The runs find another result, and the build stops.
+        def refused(*args):
+            raise ValueError(reason)
+        monkeypatch.setattr(image_compiler, "check_calls", refused)
+    elif trouble == "cycles":
+        monkeypatch.setattr(image_compiler, "check_calls", lambda *args: f"{reason} 1 cycles in the model")
+    (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
+    build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
+                    bin_dir())
+    if trouble == "refused":
+        with pytest.raises(ValueError, match=reason):
+            build()
+        assert not (tmp_path / "image").exists()
+        return
+    build()
+    image = load_image(tmp_path / "image/compile.json", design)
+    record, called = image.record, image.record.get("transfer_calls")
+    assert ("loop" in image.abi) == (trouble == "cycles") and bool(called) == (trouble is None)
+    assert reason in record["transfer_calls_kept"] if reason else "transfer_calls_kept" not in record
+    code = subprocess.check_output([bin_dir() / "atlas-emit", "--raw-le32", tmp_path / "image/machine.mlir"])
+    before = {"sha256": sha256(code).hexdigest(), "word_count": len(code) // 4}
+    names = [name for name, _ in image_compiler.decode_image(design, image.code)]
+    assert record["device_image"]["instruction_counts"] == {name: names.count(name) for name in sorted(set(names))}
+    if called:
+        assert called["unreached"] == 0 and called["before"] == before and called["after"]["sha256"] == sha256(image.code).hexdigest()
+        assert called["calls"] == sum(name == "JAL" for name in names) > 0 and names.count("JALR") == len(called["routines"])
+    elif trouble == "cycles":
+        assert sha256(image.code).hexdigest() == record["word_rewrite"]["after"]["sha256"]
+    else:
+        assert image.code == code
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
