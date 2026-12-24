@@ -843,10 +843,11 @@ class _Modulate(torch.nn.Module):
 
 
 def test_a_case_of_the_roster_loads_its_tiles_line_by_line(tmp_path):
-    """A build that keeps the loads of whole tiles is right but slower, so nothing else would show it."""
+    """A build that keeps the transfers of whole tiles or blocks is right but slower, so nothing else would show it."""
     image = _deploy_first(tmp_path, module=_Modulate, shapes=[(1, 24, 512), (1, 1, 512), (1, 1, 512)]) / "kit/application/tiles/0/0"
     record, abi = (json.loads((image / name).read_text()) for name in ("compile.json", "abi.json"))
     assert "loop_fallback" not in record and (abi["loop"]["steps"], abi["loop"]["streamed_transfer_bytes"]) == (16, 32)
+    assert "transfer_calls_kept" not in record and record["transfer_calls"]["calls"]
 
 
 class _CutAttention(torch.nn.Module):
@@ -2927,20 +2928,22 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
 
 
 @pytest.mark.parametrize("trouble, reason", [
-    (None, None), ("loop", None), ("onchip", None), ("cycles", "the image takes more than"),
-    ("room", "exceed the instruction memory"), ("refused", "computes something else"),
+    (None, None), ("loop", None), ("onchip", None), ("room", "exceed the instruction memory"),
+    ("before", "the words before the calls: a refusal"), ("after", "the words with calls: a refusal"),
+    ("result", "computes something else"),
 ])
 def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch, trouble, reason):
-    """An image keeps its words where the calls do not fit, and its record says why. A refused call stops the build."""
+    """An image keeps its words where the calls do not fit, and its record says why. A refused run stops the build."""
     import subprocess
     import sys
     from atlas_mlir.toolchain import bin_dir
     from merlin.runtime.device_image import load_image
     sys.path.insert(0, str(ROOT / "tools"))
+    import check_compiled_tile
     import compile as image_compiler
 
     design, cases = deployed
-    grid = _grid(design, *((2, 9, 24) if trouble in ("loop", "cycles") else (2, 2, 8)))
+    grid = _grid(design, *((2, 9, 24) if trouble == "loop" else (2, 2, 8)))
     program = PlacedProgram(grid, design)
     _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
     context = json.loads(cases[0]["source"].with_name("context.json").read_text())
@@ -2950,17 +2953,21 @@ def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch
     call_blocks = image_compiler.call_blocks
     if trouble == "room":
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
-    elif trouble == "refused":
-        # The runs find another result, and the build stops.
-        def refused(*args):
-            raise ValueError(reason)
-        monkeypatch.setattr(image_compiler, "check_calls", refused)
-    elif trouble == "cycles":
-        monkeypatch.setattr(image_compiler, "check_calls", lambda *args: f"{reason} 1 cycles in the model")
+    elif trouble in ("before", "after", "result"):
+        execute, strict = check_compiled_tile._execute_penguin, []
+
+        def run(*args, **options):
+            """The strict runs are of the words without transfers, those before the calls, and those with calls."""
+            strict.append(options.get("strict", False))
+            if (trouble, sum(strict)) in (("before", 2), ("after", 3)):
+                raise check_compiled_tile.Refused("a refusal")
+            tiles, timing = execute(*args, **options)
+            return ([bytes(len(tile)) for tile in tiles] if sum(strict) == 3 else tiles), timing
+        monkeypatch.setattr(check_compiled_tile, "_execute_penguin", run)
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
                     bin_dir())
-    if trouble == "refused":
+    if trouble in ("before", "after", "result"):
         with pytest.raises(ValueError, match=reason):
             build()
         assert not (tmp_path / "image").exists()
@@ -2968,7 +2975,7 @@ def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch
     build()
     image = load_image(tmp_path / "image/compile.json", design)
     record, called = image.record, image.record.get("transfer_calls")
-    assert ("loop" in image.abi) == (trouble in ("loop", "cycles")) and bool(called) == (trouble in (None, "loop"))
+    assert ("loop" in image.abi) == (trouble == "loop") and bool(called) == (trouble in (None, "loop"))
     assert reason in record["transfer_calls_kept"] if reason else "transfer_calls_kept" not in record
     before = subprocess.check_output([bin_dir() / "atlas-emit", "--raw-le32", tmp_path / "image/machine.mlir"])
     words = image_compiler.decode_image(design, image.code)

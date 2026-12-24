@@ -188,8 +188,9 @@ The driver then replaces the DMA commands of 1 KiB or more, also in a loop, by c
 the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
 `transfer_calls` in `compile.json` gives the number of calls, the first words of the routines, and the number of
 words before. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before this step. An
-image that keeps its commands has `transfer_calls_kept` with the reason, for example the timing or the cycle
-limit, and a deploy prints it. An image whose tiles stay on the chip has neither. `abi.json` gives the address, size,
+image that keeps its commands has `transfer_calls_kept` with the reason, for example the instruction memory, and a
+deploy prints it. A build stops if strict Penguin refuses the words before or after this step, or if the results
+differ. An image whose tiles stay on the chip has neither. `abi.json` gives the address, size,
 order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
 declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
 refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack

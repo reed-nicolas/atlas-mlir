@@ -116,6 +116,13 @@ def run(code, **options):
     return run_at(code, DRAM, data[:4 * SIZE] + bytes(12 * SIZE), max_cycles=200_000, **options)
 
 
+def refusal(*args):
+    """Why the build of an image stops at its calls."""
+    with pytest.raises(ValueError) as error:
+        check_calls(*args)
+    return str(error.value)
+
+
 def test_calls_move_the_same_bytes_line_by_line(design, pair):
     (was, wanted), (now, found) = run(pair.old), run(pair.new)
     assert was.halt == now.halt == "ecall" and wanted == found and wanted[:4 * SIZE] == wanted[4 * SIZE:8 * SIZE]
@@ -190,7 +197,7 @@ def test_a_fault_in_the_routine_that_we_write_is_refused(design, monkeypatch, ch
         monkeypatch.setattr(module, "routine", lambda *args: change(good(*args)))
     old = pack(design, straight(last=[wait(channel) for channel in range(4)]))
     new, why, places = call_blocks(design, old)
-    assert reason in (why if places is None else check_calls(design, old, new, ports(4, 4)))
+    assert reason in (why if places is None else refusal(design, old, new, ports(4, 4)))
 
 
 def test_a_refusal_names_a_word_of_the_image_with_calls(design):
@@ -220,11 +227,11 @@ def test_calls_that_compute_something_else_stop_the_build(design, pair):
         check_calls(design, pair.old, pack(design, words), ports(4, 4))
 
 
-def test_calls_that_pass_the_cycle_limit_keep_the_words(design, pair, monkeypatch):
+def test_calls_that_pass_the_cycle_limit_are_refused(design, pair, monkeypatch):
     from atlas_mlir_native.reference_eval.device import penguin
 
     monkeypatch.setattr(penguin()[0], "IMAGE_MAX_CYCLES", 100)
-    assert "takes more than 100 cycles" in check_calls(design, pair.old, pair.new, ports(4, 4))
+    assert "takes more than 100 cycles" in refusal(design, pair.old, pair.new, ports(4, 4))
 
 
 def test_a_register_that_is_read_later_is_not_taken(design):
@@ -349,7 +356,7 @@ def test_another_transfer_in_flight_at_a_call(design):
     assert was.halt == now.halt == "ecall" and wanted == found and any(wanted[0x5000:0x5020]) and any(wanted[0x6000:0x6800])
     old = pack(design, words(6))
     assert check_binary(old)["status"] == "PASS" and run(old)[1] == wanted
-    assert "channel 6) is not known complete" in check_calls(design, old, call_blocks(design, old)[0], ports(4, 4))
+    assert "channel 6) is not known complete" in refusal(design, old, call_blocks(design, old)[0], ports(4, 4))
 
 
 def between(*row, first=("VLI_ALL", dict(destination=32, immediate=1)), last=("VLOAD", dict(destination=0, rs1=0, immediate=0))):
@@ -382,7 +389,7 @@ def test_the_words_between_two_instructions_keep_their_distance(design, row, pai
     assert not check_floors(design, bad)
     with pytest.raises(RuntimeError, match=r"MrfBankWrite\(0\) taken"):
         run(bad)
-    assert "MrfBankWrite(0) taken" in check_calls(design, new.old, bad, ports(6, 1))
+    assert "MrfBankWrite(0) taken" in refusal(design, new.old, bad, ports(6, 1))
 
 
 VLI, VL = ("VLI_ALL", dict(destination=32, immediate=5)), lambda to: ("VLOAD", dict(destination=to, rs1=15, immediate=32))
@@ -394,7 +401,7 @@ SMALL = [lui(4, 12), lui(7, (DRAM >> 12) + 16), delay(8), move(STORE, 6, size=22
     (VLI, VL(0), False, "MrfBankWrite"), (VL(2), VL(4), False, "VmemReadPort"), (*WIDE, False, "MrfReadPort"),
     (VLI, VL(0), True, "MrfBankWrite"),
 ), ids=("bank of the registers", "port of a unit", "lanes", "a small transfer"))
-def test_an_image_that_needs_a_stall_keeps_its_words(design, first, then, small, taken):
+def test_an_image_that_needs_a_stall_is_refused(design, first, then, small, taken):
     """Only a wait keeps two instructions apart, and behind a call it does not stall. Behind a small transfer the model still
     has the stall, but nothing says that the chip has it too."""
     words = straight(blocks=1, first=[lui(15, 16), addi(22, 0, 32)])
@@ -405,16 +412,16 @@ def test_an_image_that_needs_a_stall_keeps_its_words(design, first, then, small,
     assert len(record["calls"]) == 2 and run(old)[0].halt == "ecall"
     if small:
         assert run(new)[0].halt == "ecall"
-    assert taken in check_calls(design, old, new, ports(1, 1))
+    assert taken in refusal(design, old, new, ports(1, 1))
 
 
-def test_a_call_that_starts_while_a_store_holds_its_bank_keeps_the_words(design):
+def test_a_call_that_starts_while_a_store_holds_its_bank_is_refused(design):
     """The command takes the bank of its block before the store in front of it writes, and a call would come in its middle."""
     unit = lui(15, 16), ("VSTORE", dict(source=2, rs1=15, immediate=0)), lui(4, 16), addi(4, 4, 1024), lui(7, DRAM >> 12)
     words = straight(blocks=1, last=[unit[0], *unit[2:], *[NOP] * 20, unit[1], move(LOAD, 1), wait(1), delay(140)])
     old = pack(design, words)
     new, record, _ = call_blocks(design, old)
-    assert len(record["calls"]) == 3 and "VmemBank(1) taken" in check_calls(design, old, new, ports(1, 1))
+    assert len(record["calls"]) == 3 and "VmemBank(1) taken" in refusal(design, old, new, ports(1, 1))
 
 
 @pytest.mark.parametrize("between, taken", [
@@ -438,8 +445,8 @@ def test_a_scalar_load_in_the_slot_of_a_branch_to_a_command(design):
 
 def test_the_reason_names_the_words_that_strict_penguin_refuses(design, pair):
     bad = pack(design, between(delay(2)))  # VLOAD follows VLI_ALL too soon.
-    assert check_calls(design, bad, pair.new, ports(4, 4)).startswith("the words before the calls: ")
-    assert check_calls(design, pair.old, bad, ports(4, 4)).startswith("the words with calls and without transfers: ")
+    assert refusal(design, bad, pair.new, ports(4, 4)).startswith("the words before the calls: ")
+    assert refusal(design, pair.old, bad, ports(4, 4)).startswith("the words with calls and without transfers: ")
 
 
 def test_a_call_takes_longer_than_any_instruction_is_at_work(design, pair):
