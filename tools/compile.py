@@ -573,7 +573,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
                   ["--allow-unregistered-dialect"])
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if placed:
-            options += " share-inputs=true" + " slot-loads=false" * (fallback is not None)
+            options += " share-inputs=true" + " slot-loads=true" * (fallback is None)
         if generated:
             virtual, abi = lower_live(tile_ir, geometry.input_base)
             (work / "virtual.mlir").write_text(virtual)
@@ -584,7 +584,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         looped = "loop" in abi  # one product rectangle, with its ports at the addresses that its loop walks
         # A loop that loads its streamed tiles into slots pays only with the word step below. Without it, or if it does
         # not fit, the loop loads each tile where it uses it.
-        slotted = looped and "atlas.virtual_dma_load_slot" in (work / "virtual.mlir").read_text()
+        # Each operation starts a line, so a name or a location with this text does not count.
+        slotted = looped and fallback is None and any(
+            line.partition(" = ")[2].startswith('"atlas.virtual_dma_load_slot"(')
+            for line in (work / "virtual.mlir").read_text().split("\n"))
 
         def plain_loop(reason):
             compile_image(source, context_path, out, binaries, fallback=reason)

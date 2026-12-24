@@ -102,8 +102,8 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
 def lower(directory, tile_ir, options=""):
     (directory / "tile.mlir").write_text(tile_ir)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
-                    f"--lower-atlas-tile-to-virtual=abi-report=abi.json share-inputs=true{options}"], cwd=directory,
-                   check=True)
+                    f"--lower-atlas-tile-to-virtual=abi-report=abi.json share-inputs=true slot-loads=true{options}"],
+                   cwd=directory, check=True)
     return (directory / "virtual.mlir").read_text(), json.loads((directory / "abi.json").read_text())
 
 
@@ -259,6 +259,24 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     assert held <= HELD_LINES and held * (steps + 5) * limits["register_bytes"] <= limits["loop_spill_window_bytes"]
     virtual, abi = lower(tmp_path, rectangle(held + 1, held, steps, bias=bias, relu=True))
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
+
+
+@pytest.mark.parametrize("shape, slots", [
+    ((4, 3, 56), True),   # 3 * (56 + 5) + 56 of the 240 tiles
+    ((4, 3, 57), False),  # 3 * 57 + 57 would still fit without the 5 for each held line
+    ((4, 3, 65), False),
+    ((3, 2, 90), False),
+])
+def test_a_loop_with_its_ports_on_chip_has_a_smaller_frame_for_slots(tmp_path, shape, slots):
+    virtual, abi = lower(tmp_path, rectangle(*shape), f" window-base={0x200C0000}")
+    assert "loop" in abi and ("virtual_dma_load_slot" in virtual) == slots
+    assert image(tmp_path, virtual)
+
+
+@pytest.mark.parametrize("steps, slots", [(72, True), (73, False)])  # 12 * (steps + 5) + steps of 1,008 tiles
+def test_a_loop_keeps_five_slots_free_for_each_held_line(tmp_path, steps, slots):
+    virtual, abi = lower(tmp_path, rectangle(13, 12, steps))
+    assert abi["loop"]["held_lines"] == HELD_LINES and ("virtual_dma_load_slot" in virtual) == slots
 
 
 def test_a_tail_can_need_more_spills_than_its_loop(tmp_path):

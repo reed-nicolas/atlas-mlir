@@ -264,8 +264,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<std::string> abiReport{*this, "abi-report", llvm::cl::desc("Write the entry's DRAM ABI JSON")};
   Option<bool> shareInputs{*this, "share-inputs", llvm::cl::init(false),
                            llvm::cl::desc("Load each image input once, at its first use")};
-  Option<bool> slotLoads{*this, "slot-loads", llvm::cl::init(true),
-                         llvm::cl::desc("Let a round of a loop load its streamed tiles into slots first")};
+  Option<bool> slotLoads{*this, "slot-loads", llvm::cl::init(false),
+                         llvm::cl::desc("Let a round of a loop load its streamed tiles into slots first, for a caller "
+                                        "that joins these loads")};
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
@@ -563,9 +564,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       return false;
     // They need a slot each, beside the held tiles and the room for spills that the planner leaves (_held in
     // image_graph.py). A loop without that room keeps loading each tile where it uses it.
-    VirtualAllocationPlan plan;
     at.slotLoads = slotLoads && at.streamedBytes == kAtlasRegisterBytes && at.steps >= kSlotLoadSteps &&
-                   (at.held * (at.steps + 5) + at.steps) * uint64_t(kAtlasRegisterWords) <= plan.fixed().loopSpillWindowWords;
+                   (at.held * (at.steps + 5) + at.steps) * uint64_t(kAtlasRegisterWords) <=
+                       atlasLoopSpillFrameWords(windowBase);
     // Every round runs the packs of the first one, so its packs take the same scales and layouts.
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
       if (Operation *pack = tile.getDefiningOp();
@@ -597,6 +598,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
       at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.streamedBase + i * at.streamedBytes;
     bool packed = at.heldBytes != kAtlasRegisterBytes || at.streamedBytes != kAtlasRegisterBytes;
+    VirtualAllocationPlan plan;
     uint64_t rowWindow = (packed ? plan.fixed().packWord - plan.fixed().inputWord : plan.fixed().inputWindowWords) *
                          uint64_t(kAtlasRegisterBytes / kAtlasRegisterWords) / kAtlasBF16TileBytes;
     return !llvm::is_contained(at.address, 0) && at.rowSlot.size() <= rowWindow &&
@@ -734,7 +736,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                                               kAtlasRegisterWords, uint32_t(-1), "scratch").getSlot());
       return slots;
     };
-    // The slots of a round come first, so they follow each other in VMEM as its tiles do in DRAM.
+    // Allocation keeps the order of a round's slots, so they follow each other in VMEM as its tiles do in DRAM. If they
+    // did not, tools/line_loads.py would leave the loads as they are.
     SmallVector<Value> streamedSlots = slotsFor(at.slotLoads ? at.steps : 0), slots = slotsFor(at.heldTiles.size());
     // Each held tile has its own constant, so it can move as a port of its own. The other ranges have one base each.
     c.biasAt = at.tileSlot.empty() ? Value() : c.constant(at.biasBase);

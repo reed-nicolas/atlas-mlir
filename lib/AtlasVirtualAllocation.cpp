@@ -181,11 +181,15 @@ std::optional<RegisterKind> mlir::atlas::registerKindOf(Value value) {
 }
 
 uint32_t mlir::atlas::atlasSpillFrameWords(Operation *program) {
-  FixedResourcePlacement fixed = selectedResources();
   auto ports = program->getAttrOfType<IntegerAttr>("atlas.input_dram_base");
-  if (!program->hasAttr(kAtlasProductLoop) || !ports || atlasVmemBusSpan(ports.getInt(), 1))
-    return fixed.spillWindowWords;
-  return fixed.loopSpillWindowWords;
+  if (!program->hasAttr(kAtlasProductLoop) || !ports)
+    return selectedResources().spillWindowWords;
+  return atlasLoopSpillFrameWords(ports.getInt());
+}
+
+uint32_t mlir::atlas::atlasLoopSpillFrameWords(uint64_t inputBase) {
+  FixedResourcePlacement fixed = selectedResources();
+  return atlasVmemBusSpan(inputBase, 1) ? fixed.spillWindowWords : fixed.loopSpillWindowWords;
 }
 
 RegisterCapacities mlir::atlas::registerCapacities(func::FuncOp function) {
