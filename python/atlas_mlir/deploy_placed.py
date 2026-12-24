@@ -493,7 +493,8 @@ class PlacedStages:
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
         moved = set().union(*self.moves.values())
         planned, self.gathers = source['host_operations'], source['gathers']
-        self.moved_ops = [op for op in planned if moved.issuperset(source['lineage'][op['site']])]
+        # An operation without a captured call, such as a flatten, stays with the host.
+        self.moved_ops = [op for op in planned if (names := source['lineage'][op['site']]) and moved.issuperset(names)]
         self.host_ops = [op for op in planned if op not in self.moved_ops]
         self.lane_ports = self._lane_ports()
         unplanned = unplanned_host_calls(source, self.host_sites)

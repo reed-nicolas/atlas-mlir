@@ -112,7 +112,7 @@ class _Shared(torch.nn.Module):
         self.both = torch.nn.Conv2d(4, 8, 3, padding=1)
 
     def forward(self, x, y):
-        return self.near(x) + self.far(x) + self.both(torch.cat((x, y), 1))
+        return (self.near(x) + self.far(x) + self.both(torch.cat((x, y), 1))).flatten(1)
 
 
 class _Residual(torch.nn.Module):
@@ -246,7 +246,8 @@ def test_windows_of_a_shared_or_a_joined_image_stay_on_the_host(tmp_path):
     assert packs(ir.parse(program)) and pack_before_windows(ir.parse(program)) == 0
     record = json.loads((root / "kit/qualification/check.json").read_text())
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
-    assert not record["placed"]["moves_on_atlas"]
+    placed = record["placed"]
+    assert not placed["moves_on_atlas"] and "flatten" in {op["site"] for op in placed["host_ops"]}
 
 
 def test_an_image_that_an_addition_also_reads_is_gathered(tmp_path):
