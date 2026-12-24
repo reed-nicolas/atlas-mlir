@@ -1138,8 +1138,8 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
 
     def link(interface, out, **_):
         out.mkdir()
-        for name in ("image-graph.json", "linked.mlir"):
-            (out / name).touch()
+        (out / "image-graph.json").touch()
+        (out / "linked.mlir").write_text("func.func @forward() { return }")
         return dict(groups=[], host_regions={})
 
     called = []

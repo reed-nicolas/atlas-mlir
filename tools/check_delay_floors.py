@@ -172,17 +172,18 @@ def _registers(row, operands, access):
     return found
 
 
-def _vmem_ranges(design, words):
+def _vmem_ranges(design, words, block=None):
     """Return VMEM byte ranges, with None for ranges that may alias anywhere.
 
     Scalar addresses name bytes. Vector and DMA addresses name words, and
-    vector transfers align the start to a line.
+    vector transfers align the start to a line. If the words are the block that starts at word BLOCK, a DMA is refused
+    where the registers that the block itself sets show that it leaves the VMEM.
     """
     configuration = design.software["configuration"]
     line_bytes = configuration["vmem_line_bytes"]
     register_bytes = configuration["tile"] * line_bytes
     scalars, ranges = {0: 0}, []
-    for name, operands in words:
+    for at, (name, operands) in enumerate(words):
         rd = operands.get("rd")
         value = None
         if name == "LUI":
@@ -196,9 +197,14 @@ def _vmem_ranges(design, words):
             address = scalars[operands["rs1"]] + _signed12(operands["immediate"]) * configuration["tile"]
             start = ((address >> 3) & 0xFFFF) * line_bytes
             span = (start, start + register_bytes)
-        elif name in ("DMA_STORE_ANY", "DMA_LOAD_ANY") and {operands["local_address_register"], operands["size_register"]} <= set(scalars):
-            start = scalars[operands["local_address_register"]] * 4
-            span = (start, start + (scalars[operands["size_register"]] & 0x1FFF))
+        elif name in ("DMA_STORE_ANY", "DMA_LOAD_ANY") and operands["local_address_register"] in scalars:
+            start, size = scalars[operands["local_address_register"]] * 4, scalars.get(operands["size_register"])
+            span = None if size is None else (start, start + (size & 0x1FFF))
+            # AtlasCore.scala cuts the address to the bits of the VMEM, so a larger one would reach other lines. This sees
+            # only the registers that the block itself sets. The native timing check follows them across blocks.
+            end = span[1] if span else start + 1
+            if block is not None and end > configuration["vmem_banks"] * configuration["vmem_bank_bytes"]:
+                raise ValueError(f"word {block + at}: {name} leaves the VMEM")
         elif name in _SCALAR_ACCESSES and operands["rs1"] in scalars:
             if name in _SCALAR_STORES:
                 immediate = (operands["immediate_high"] << 5) | operands["immediate_low"]
@@ -263,12 +269,8 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
         # delay imm holds the next word for imm cycles after its own (atlas-npu ScalarCore.scala:320-329).
         issues.append(issues[-1] + (operands["cycles"] + 1 if name == "DELAY" else 1))
     end = len(words) - bool(words and words[-1][0] in _HALTS)
-    ranges = _vmem_ranges(design, words)
-    bank_bytes, banks = (design.software["configuration"][key] for key in ("vmem_bank_bytes", "vmem_banks"))
-    for at, ((name, _), span) in enumerate(zip(words, ranges, strict=True)):
-        # AtlasCore.scala cuts the address to the bits of the VMEM, so a larger one would reach other lines.
-        if name.startswith("DMA_") and span is not None and span[1] > banks * bank_bytes:
-            raise ValueError(f"word {offset + at}: {name} leaves the VMEM")
+    ranges = _vmem_ranges(design, words, offset)
+    bank_bytes = design.software["configuration"]["vmem_bank_bytes"]
     for start, (name, operands) in enumerate(words):
         store = name in _SCALAR_STORES
         if name not in timing.uses and name not in timing.pairs and not store:

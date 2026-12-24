@@ -171,6 +171,19 @@ def gathered(nodes, env, regions, moves, raw, size):
     return found
 
 
+def gather_ports(block, moves):
+    """Return for each image of moves the call results that it reads, with the place of the operand and whether only such images read it.
+
+    BLOCK is the body of the linked program. A result is named by the symbol of its call and its index.
+    """
+    def callee(op):
+        return op.callee.root_reference.data if hasattr(op, 'callee') else None
+
+    return {callee(op): {(callee(value.owner), value.index): (place, all(callee(use.operation) in moves for use in value.uses))
+                         for place, value in enumerate(op.operands) if value.owner is not block}
+            for op in block.ops if callee(op) in moves}
+
+
 def taken_over(planned, lineage, moved):
     """Return the planned host operations whose captured calls all belong to moves that Atlas makes.
 
@@ -185,8 +198,9 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
     take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
     region names is not read, because lowering writes it inside each region that uses it. A wrong one shows only where
-    it changes a result on the inputs that are run. No captured call names the cuts for the images of moves. A region
-    returns the tiles of a cut side by side, and the value itself only to its other readers.
+    it changes a result on the inputs that are run. No captured call names the cuts for the images of moves, so each of
+    the CUTS has the ports that its image reads. A region returns the tiles there, and the value itself only to its other
+    readers.
 
     Lowering may merge the first operation of a call with an equal one of an earlier region, which then names the call
     too. So a region has to match without the calls that a later region names, or without only those of them that others
@@ -206,12 +220,13 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
 
     differ, later = [], set()
     for symbol, args, results in reversed(hosts):
-        region, results, cut = regions[symbol], list(results), {}
-        for value, tiles, moved in cuts:
-            at = next((i for i in range(len(results)) if results[i:i + len(tiles)] == tiles), None)
-            if at is not None:
-                del results[at:at + len(tiles)]
-                cut[value] = moved
+        region, taken, cut = regions[symbol], set(), {}
+        for value, tiles, moved, ports in cuts:
+            for (host, at), (place, alone) in ports.items():
+                if host == symbol and results[at:at + 1] == tiles[place:place + 1]:
+                    cut[value] = cut.get(value, set()) | moved
+                    taken |= {at} if alone else set()
+        results = [data for at, data in enumerate(results) if at not in taken]
         begun = {n.name for n in nodes if n.name in region & later and read_outside(n, region, cut)
                  and not (isinstance(env[n], torch.Tensor) and raw(env[n]) in results)}
         for names in (region - later, region - begun):
@@ -322,6 +337,7 @@ class PlacedStages:
         return out
 
     def _compile(self, interface, compiled):
+        from merlin.compiler.frontend import ir
         from merlin.runtime.device_image import load_image
         from . import image_graph
 
@@ -351,6 +367,7 @@ class PlacedStages:
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
         self.host_sites = set().union(*self.regions.values())
         self.moves = {group['symbol']: set(group['moves']) for group in self.groups if 'moves' in group}
+        self.ports = gather_ports(ir.entry_function(ir.parse(linked.read_text())).body.block, self.moves)
         self.images = {}
         for group in self.groups:
             symbol = group['symbol']
@@ -766,7 +783,7 @@ class PlacedStages:
                 cuts = gathered(nodes, engine.env, self.regions, self.moves, raw,
                                 self.design.software['programming']['image_capacity']['slot_bytes'])
                 differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
-                                            [cut for cut, _ in cuts.values() if cut[0] is not None])
+                                            [(*cut, self.ports[image]) for image, (cut, _) in cuts.items() if cut[0] is not None])
                 for group, call in zip(self.groups, trace, strict=True):
                     if group['symbol'] in cuts:
                         (_, tiles, _), codes = cuts[group['symbol']]

@@ -209,6 +209,16 @@ def test_a_dma_stays_in_the_vmem(design, dma):
         else:
             with pytest.raises(ValueError, match=f"word 3: {dma} leaves the VMEM"):
                 check_floors(design, code)
+    # The size is set before a jump, so the block of the transfer states only where it starts.
+    for start in (end - 8, end):
+        code = image(design, ("ADDI", {"rd": 1, "immediate": 32}), ("JAL", {"immediate_10_1": 2}), ("ADDI", {}),
+                     ("LUI", {"rd": 2, "upper_immediate": end >> 12}), ("ADDI", {"rd": 2, "rs1": 2, "immediate": start - end & 4095}),
+                     (dma, {"local_address_register": 2, "size_register": 1}), ("ADDI", {}), ("ECALL", {}))
+        if start < end:
+            assert not check_floors(design, code)
+        else:
+            with pytest.raises(ValueError, match=f"word 5: {dma} leaves the VMEM"):
+                check_floors(design, code)
 
 
 def test_a_store_waits_until_a_load_leaves_its_bank(design):
