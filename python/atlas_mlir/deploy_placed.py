@@ -181,6 +181,14 @@ def gathered(nodes, env, regions, moves, raw):
     return found
 
 
+def taken_over(planned, lineage, moved):
+    """Return the planned host operations whose captured calls all belong to moves that Atlas makes.
+
+    An operation without a captured call, such as a flatten that became two reshapes, stays with the host.
+    """
+    return [op for op in planned if (names := lineage[op['site']]) and moved.issuperset(names)]
+
+
 def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     """Return the host regions whose reads or results differ from the captured program.
 
@@ -523,8 +531,7 @@ class PlacedStages:
         self.refused_gathers = source.get('refused_gathers', [])
         if len(self.moves) != self.gathers:
             raise Refusal(f'the capture marks {self.gathers} gathers, and {len(self.moves)} are placed')
-        # An operation without a captured call, such as a flatten, stays with the host.
-        self.moved_ops = [op for op in planned if (names := source['lineage'][op['site']]) and moved.issuperset(names)]
+        self.moved_ops = taken_over(planned, source['lineage'], moved)
         self.host_ops = [op for op in planned if op not in self.moved_ops]
         self.lane_ports = self._lane_ports()
         unplanned = unplanned_host_calls(source, self.host_sites)

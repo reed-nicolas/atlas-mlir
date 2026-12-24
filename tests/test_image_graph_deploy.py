@@ -2338,10 +2338,17 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
             return run(command, **options)
         monkeypatch.setattr(subprocess, "run", refused)
     (tmp_path / "slice.mlir").write_text(source)
+    calls = []
+    for name in ("check_loop", "check_rounds"):
+        def called(*args, name=name, check=getattr(image_compiler, name)):
+            calls.append(name)
+            return check(*args)
+        monkeypatch.setattr(image_compiler, name, called)
     image_compiler.compile_image(tmp_path / "slice.mlir", cases[0]["source"].with_name("context.json"),
                                  tmp_path / "image", bin_dir())
     image = load_image(tmp_path / "image/compile.json", design)
     loop, rewrite = image.abi["loop"], image.record.get("word_rewrite")
+    assert calls == ["check_loop"] + ["check_rounds"] * bool(rewrite)  # each on the words that the image keeps
     why = {"form": "no run", "room": "instruction memory", "native": "native conversion"}
     assert why[trouble] in image.record["loop_fallback"] if trouble in why else "loop_fallback" not in image.record
     assert loop.get("streamed_transfer_bytes") == (None if trouble else 32) and bool(rewrite) == (not trouble)
