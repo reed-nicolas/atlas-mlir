@@ -13,6 +13,7 @@ import sys
 import pytest
 import torch
 from atlas_mlir.deploy import Refusal
+from atlas_mlir.deploy_placed import gather_ports
 from atlas_mlir.toolchain import bin_dir, data_root
 from atlas_mlir.torchao import activate
 from atlas_mlir_native import export_capture, launch_link, virtual_gather, window_moves
@@ -375,7 +376,7 @@ def test_the_host_gathers_the_windows_if_the_placement_refuses_them(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         placed, model = record["placed"], (folder / "capture/bundle/forward/model.mlir").read_text()
         assert {"im2col", "permute"} <= {op["site"] for op in placed["host_ops"]} and not placed["moves_on_atlas"]
-        assert (placed["gathers"]["marked"], placed["gathers"]["placed"]) == (0, 0)
+        assert (placed["gathers"]["marked"], placed["gathers"]["placed"]) == (1, 0)
         assert ["copy other elements" in reason for reason in placed["gathers"]["refused"]] == [True]
         assert len(packs(ir.parse(model))) == len(packs(ir.parse(program)))
 
@@ -410,7 +411,7 @@ def test_the_host_gathers_the_windows_if_no_image_can_hold_their_packs(tmp_path,
         record = json.loads((folder / "kit/qualification/check.json").read_text())
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         gathers, reasons = record["placed"]["gathers"], record["placed"]["gathers"]["refused"]
-        assert (gathers["marked"], gathers["placed"], len(reasons)) == (0, 0, count)
+        assert (gathers["marked"], gathers["placed"], len(reasons)) == (count, 0, count)
         assert {*reasons} == {"no image can hold a gather with all the PACKs of its codes"}
         assert not record["placed"]["moves_on_atlas"]
 
@@ -452,6 +453,23 @@ def test_a_gather_whose_packs_trade_places_is_refused(tmp_path):
 
     with pytest.raises(ValueError, match="differs from the prepared one: .*'cpu_golden_bit_exact': .False"):
         _deploy(tmp_path, _Conv, [(1, 3, 20, 20)], spoil)
+
+
+class _Masked(_Conv):
+    """No output shows which codes the windows hold."""
+
+    def forward(self, x):
+        return torch.clamp(super().forward(x), min=1e3), torch.clamp(x, max=1.5)
+
+
+def test_packs_that_read_the_tiles_of_each_other_are_refused_without_an_output_that_shows_it(tmp_path):
+    def spoil(marked):
+        join = next(op for op in marked if len({value.owner for value in op.operands}) == 2 and op.name == "tensor.concat")
+        first, last = (value.owner for value in join.operands)
+        first.operands, last.operands = [last.operands[0], *first.operands[1:]], [first.operands[0], *last.operands[1:]]
+
+    with pytest.raises(Refusal, match="linked host boundaries differ from the captured program in .*'atlas_image_0'"):
+        _deploy(tmp_path, _Masked, [(1, 3, 20, 20)], spoil)
 
 
 def test_the_compiler_runs_the_check_of_a_gather(deployed, tmp_path, monkeypatch):
@@ -576,12 +594,55 @@ def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
 
         def differ(results, args=args):
             return region_differences(nodes, engine.env, regions, [("host", args, [*results, *more])], raw,
-                                      [(value, cut, moved)])
+                                      [(value, cut, moved, {("host", n): (n, True) for n in range(2)})])
 
         assert differ(cut) == []
         # The value itself only where a call outside reads it, once.
         assert differ([*cut, negated]) == ["host"] and (more != [negated] or differ([*cut, twice]) == ["host"])
-        # Tiles in another order, a wrong, a missing, or one more tile, and a cut of another value are refused.
-        for wrong in (cut[::-1], [cut[0], cut[0]], cut[:1], [*cut, cut[0]]):
+        # Tiles in another order, a wrong, or one more tile, and a cut of another value are refused.
+        for wrong in (cut[::-1], [cut[0], cut[0]], [*cut, cut[0]]):
             assert differ(wrong) == ["host"]
         assert differ(cut, packed[:1]) == ["host"]
+
+
+def test_a_cut_belongs_to_the_region_whose_ports_the_gather_reads():
+    """An identity convolution of ones with a single two, whose last region returns the bytes of the image again."""
+    from atlas_mlir.deploy_placed import region_differences
+
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    windows = graph.call_function(aten.permute.default, (x, [1, 0]))
+    product = graph.call_function(aten.neg.default, (windows,))
+    back = graph.call_function(aten.neg.default, (product,))
+    joined = graph.call_function(aten.permute.default, (back, [1, 0]))
+    graph.output((joined, graph.call_function(aten.abs.default, (x,))))
+    image = torch.ones(32, 32, dtype=torch.bfloat16)
+    image[0, 1] = 2
+    engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
+    engine.run(image)
+    cut, between = (engine.env[n].contiguous().view(torch.uint8).numpy().tobytes() for n in (x, product))
+
+    def differ(first, last, alone=True):
+        regions = {"cut": set(), "join": {back.name, joined.name}}
+        return region_differences(list(graph.nodes), engine.env, regions, [("cut", [cut], first), ("join", [between], last)],
+                                  lambda value: value.contiguous().view(torch.uint8).numpy().tobytes(),
+                                  [(x, [cut], {windows.name}, {("cut", 0): (0, alone)})])
+
+    assert differ([cut], [cut]) == []
+    assert differ([between], [cut]) == ["cut"] and differ([cut], [between]) == ["join"] and differ([cut], []) == ["join"]
+    assert differ([cut], [cut], alone=False) == ["cut"]  # Another image reads the port, and no captured call explains it.
+
+
+def test_the_ports_of_a_gather_come_from_the_linked_program():
+    tile = "tensor<32x32xbf16>"
+    block = ir.entry_function(ir.parse(f"""module {{
+        func.func private @host({tile}) -> ({tile}, {tile})
+        func.func private @gather({tile}, {tile}, {tile}) -> {tile}
+        func.func private @other({tile}) -> {tile}
+        func.func @forward(%x: {tile}) -> ({tile}, {tile}) {{
+          %a, %b = func.call @host(%x) : ({tile}) -> ({tile}, {tile})
+          %c = func.call @gather(%b, %x, %a) : ({tile}, {tile}, {tile}) -> {tile}
+          %d = func.call @other(%a) : ({tile}) -> {tile}
+          return %c, %d : {tile}, {tile} }} }}""")).body.block
+    assert gather_ports(block, {"gather": set()}) == {"gather": {("host", 1): (0, True), ("host", 0): (2, False)}}

@@ -1745,7 +1745,7 @@ def restore_windows(output, reasons):
     bundle["programs"][0]["files"][model.name] = {"sha256": sha256_file(model), "bytes": model.stat().st_size}
     write_manifest(manifest.parent, bundle)
     write_pretty_json(record, json.loads(record.read_text()) | {
-        "gathers": 0, "refused_gathers": reasons, "bundle_sha256": sha256_file(manifest)})
+        "refused_gathers": reasons, "bundle_sha256": sha256_file(manifest)})
 
 
 def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None, onchip=False):
