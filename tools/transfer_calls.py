@@ -9,6 +9,7 @@ calls out first, and then needs no rule for a call or a return.
 """
 from __future__ import annotations
 
+from itertools import takewhile
 import json
 from pathlib import Path
 
@@ -18,12 +19,14 @@ _HOST = json.loads((Path(__file__).resolve().parents[1] / "runtime/selected-host
 LINE, CHANNELS = _HOST["dram_line_bytes"], _HOST["dram_lines_in_flight"]  # The lines that the hub works on at once.
 HALF = LINE // 2  # The loop of load-atlas-lines loads this much at a time too.
 GROUP = LINE * CHANNELS  # The bytes whose half lines one pass of the loop of a routine moves.
+TILE = 32 * LINE  # The rows of a tile, a line each.
+REACH = 2048 - HALF  # The most half lines, in bytes, that one ADDI goes ahead, since it adds less than 2 KiB.
 LOAD, STORE = 0x7B, 0x200007B  # The commands without their fields.
 _JAL, _BRANCH, _BNE, _JALR, _WAIT = 0x6F, 0x63, 0x1063, 0x67, 0x200007F
 _HALTS = 0x73, 0x100073
 
 
-def _distance(word):
+def distance(word):
     """The words from a JAL or a branch to its target."""
     if word & 0x7F == _JAL:
         value, bits = (word >> 21 & 0x3FF) | (word >> 20 & 1) << 10 | (word >> 12 & 0xFF) << 11 | (word >> 31) << 19, 20
@@ -48,21 +51,27 @@ def call(link, distance):
     return aimed(_JAL | link << 7, distance)
 
 
-def routine(command, registers):
-    """The words that move a block of a multiple of GROUP bytes. They change the last six of the REGISTERS."""
+def routine(command, registers, step=LINE, halves=False):
+    """The words that move a block of a multiple of GROUP bytes. They change the last six of the REGISTERS.
+
+    A line in DRAM starts STEP bytes after the one before. With HALVES the block is one tile with a row in each line, and
+    VMEM has the first halves of all rows before the second ones.
+    """
     dram, vmem, size, link, half, host, local, left, again = registers
+    ahead, second = (HALF // 4, TILE // 8) if halves else (LINE // 4, HALF // 4)
     fields = (host << 15 | local << 7 if command == LOAD else host << 7 | local << 15) | half << 20
 
     def add(rd, rs1, immediate):
         return NOP | rd << 7 | rs1 << 15 | (immediate & 0xFFF) << 20
 
+    steps = [add(host, host, min(REACH, step - at)) for at in range(0, step, REACH)]
     waits = [_WAIT | channel << 12 for channel in range(CHANNELS)]
     lines = [word for channel, wait in enumerate(waits) for word in (
-        add(host, host, LINE), wait, command | channel << 12 | fields, add(local, local, LINE // 4))][1:]
-    inner = [*lines, add(left, left, -GROUP), aimed(_BNE | left << 15, -len(lines) - 1), add(host, host, LINE)]
+        *steps, wait, command | channel << 12 | fields, add(local, local, ahead))][len(steps):]
+    inner = [*lines, *steps[1:], add(left, left, -GROUP), aimed(_BNE | left << 15, -len(lines) - len(steps)), steps[0]]
     # Once from the first byte, and once more for the upper half of each line. The word behind a branch is in its delay slot.
     return [add(half, 0, HALF), add(host, dram, 0), add(local, vmem, 0), add(again, 0, 1),
-            add(left, size, 0), *inner, add(host, dram, HALF), add(local, vmem, HALF // 4),
+            add(left, size, 0), *inner, add(host, dram, HALF), add(local, vmem, second),
             aimed(_BNE | again << 15, -len(inner) - 3), add(again, 0, 0),
             *waits, _JALR | link << 15 | 1 << 20, NOP]
 
@@ -70,30 +79,39 @@ def routine(command, registers):
 SIZE = len(routine(LOAD, range(1, 10)))
 
 
-def _routines(words):
+def routine_form(body, link):
+    """The registers, the step, and the halves of the routine that BODY can only be, if a call with LINK goes there."""
+    half, host, local, again, left = (word >> 7 & 31 for word in body[:5])
+    dram, vmem, size = (body[at] >> 15 & 31 for at in (1, 2, 4))
+    step = sum(word >> 20 for word in takewhile(lambda word: word & 0x7F == NOP, body[8:]))
+    return (dram, vmem, size, link, half, host, local, left, again), step, body[7] >> 20 == HALF // 4
+
+
+def call_sites(words):
     """Return {call: first word of its routine}, and refuse every other use of a link or a JALR."""
-    jumps = {pc: pc + _distance(word) for pc, word in enumerate(words) if word & 0x7F in (_JAL, _BRANCH)}
+    jumps = {pc: pc + distance(word) for pc, word in enumerate(words) if word & 0x7F in (_JAL, _BRANCH)}
     calls = {pc: target for pc, target in jumps.items() if words[pc] & 0x7F == _JAL and words[pc] >> 7 & 31}
-    returns = {pc for pc, word in enumerate(words) if word & 0x707F == _JALR}
+    returns, last = {pc for pc, word in enumerate(words) if word & 0x707F == _JALR}, {}
 
     def need(good, pc, why):
         if not good:
             raise ValueError(f"word {pc}: {why}")
 
     for pc, first in calls.items():
-        body = words[max(first, 0):first + SIZE]
-        need(len(body) == SIZE, pc, "a JAL that links calls no routine")
-        half, host, local, again, left = (word >> 7 & 31 for word in body[:5])
-        dram, vmem, size = (body[at] >> 15 & 31 for at in (1, 2, 4))
-        registers = dram, vmem, size, words[pc] >> 7 & 31, half, host, local, left, again
-        need(len({0, *registers}) == 10 and body == routine(body[6] & STORE, registers), pc, "a JAL that links calls no routine")
+        body = words[max(first, 0):]
+        need(len(body) >= SIZE, pc, "a JAL that links calls no routine")
+        registers, *form = routine_form(body, words[pc] >> 7 & 31)
+        need(len({0, *registers}) == 10 and form[0], pc, "a JAL that links calls no routine")
+        good = routine(body[6] & STORE, registers, *form)
+        body, last[first] = body[:len(good)], first + len(good)
+        need(body == good, pc, "a JAL that links calls no routine")
         # In numbers of its own, since the comparison above would follow a fault in `routine`.
         need(body[-2] == 0x100067 | (words[pc] >> 7 & 31) << 15, pc, "a routine returns to another word than the one behind the slot")
         need(words[pc + 1:pc + 2] == [SLOT] and not {pc - 1} & {*jumps, *returns}, pc, "a call has another word in its delay slot, or is in one")
         ends = first and words[first - 1] in _HALTS and first - 2 not in jumps
         need(ends or first > 1 and (first - 2 in returns or words[first - 2] & 0xFFF == _JAL), first,
              "the word before a routine runs on into it")
-    inside = {pc: first for first in calls.values() for pc in range(first, first + SIZE)}
+    inside = {pc: first for first, end in last.items() for pc in range(first, end)}
     for pc in returns:
         need(pc in inside, pc, "JALR target is unknown")
     for pc, target in jumps.items():
@@ -110,7 +128,7 @@ def written_out(words, once=False):
     """
     if not any(word & 0x707F == _JALR for word in words):
         return list(words), range(len(words))
-    calls, inside = _routines(words)
+    calls, inside = call_sites(words)
     flat, origin, starts = [], [], {}
     for pc, word in enumerate(words):
         if pc in inside:
@@ -119,13 +137,13 @@ def written_out(words, once=False):
         flat.append(NOP if pc in calls else word)
         origin.append(pc)
         if first := calls.get(pc - 1):
-            body = range(first, first + SIZE)
+            body = [at for at, start in inside.items() if start == first]
             flat += [NOP if words[at] & 0x7F == _JALR or once and words[at] & 0x7F == _BRANCH else words[at] for at in body]
             origin += body
     starts[len(words)] = len(flat)
     for pc, at in starts.items():
         if pc < len(words) and pc not in calls and words[pc] & 0x7F in (_JAL, _BRANCH):
-            target = pc + _distance(words[pc])
+            target = pc + distance(words[pc])
             if target not in starts:
                 raise ValueError(f"word {pc}: redirect leaves the program")
             try:
