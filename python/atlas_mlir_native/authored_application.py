@@ -688,6 +688,30 @@ static void join(uint8_t *out, void *const *tiles, const atlas_joined *part, siz
 """
 
 
+# As join, for tiles whose columns are planes of the output. Each run of rows goes to its places in the planes.
+_TURN = """
+typedef struct { uint32_t port, whole, row, all; } atlas_turned_tile;
+typedef struct { uint32_t tile, row, rows, plane, columns, place, step; } atlas_turned;
+static void turn(uint16_t *out, size_t size, void *const *tiles, const atlas_turned_tile *tile, const atlas_turned *run,
+                 size_t count) {
+  for (; count; --count, ++run) {
+    const atlas_turned_tile *t = tile + run->tile;
+    const uint16_t *from = tiles[run->tile];
+    size_t half = t->row / 2, row = t->row, apart = half;
+#ifndef ATLAS_FILL_UNREAD
+    if (t->port) from = (const uint16_t *)(uintptr_t)t->port;
+    if (t->port && !t->whole) row = half, apart = t->all * half;
+#endif
+    for (size_t column = 0; column < run->columns; ++column) {
+      const uint16_t *in = from + run->row * row + (column < half ? column : apart + column - half);
+      uint16_t *to = out + (run->plane + column) * size + run->place;
+      for (size_t left = run->rows; left; --left, in += row, to += run->step) *to = *in;
+    }
+  }
+}
+"""
+
+
 # One table and one loop for all operands of a launch. A statement for each would take the launch's function past the
 # reach of a jump, 1 MiB on RV64. The check of the kit fills what a result leaves out with NaN.
 _MOVE = """
@@ -862,6 +886,21 @@ void join_outputs(void *context, void *const *list) {{
 """
 
 
+def _turn_source(tiles, size, runs):
+    """As `_join_source`, for the planes of SIZE elements and the RUNS that `turned_rows` returns."""
+    table = [(port["address"] if port else 0, int(not port or port["layout"] != "bf16_column_halves"), *reversed(tile.shape))
+             for port, tile in tiles]
+    rows = [", ".join("{" + ", ".join(map(str, part)) + "}" for part in part_table) for part_table in (table, runs)]
+    return f"""{_TURN}
+void join_outputs(void *context, void *const *list) {{
+  static const atlas_turned_tile tiles[] = {{{rows[0]}}};
+  static const atlas_turned runs[] = {{{rows[1]}}};
+  (void)context;
+  turn(list[{len(table)}], {size}, list, tiles, runs, {len(runs)});
+}}
+"""
+
+
 def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip,
                    last_steps):
     """Use the checked linked entry's SSA edges for Merlin's static board driver.
@@ -942,13 +981,15 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         if symbol(group[0]) in images:
             fixed.add(group, images)
     arena = bytearray(fixed.bytes if fixed else 0)
-    # The step that only joins tiles into the output, with (first byte, bytes from row to row, rows, bytes of a row) of each.
-    join = None
+    # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
+    join, join_source = None, _join_source
     if not direct_ports(case.outputs, returned):
         width, _, places = _panel_places(*case.outputs, returned)
-        join, parts = last, [(top * width + left, width, rows, cols) for top, left, rows, cols in places]
+        join, parts = last, ([(top * width + left, width, rows, cols) for top, left, rows, cols in places],)
     elif parts := regions.get(symbol(groups[-1][0]), {}).get("joined_rows"):
-        join = groups.pop()[0]
+        join, parts = groups.pop()[0], (parts,)
+    elif parts := regions.get(symbol(groups[-1][0]), {}).get("turned_rows"):
+        join, join_source = groups.pop()[0], _turn_source
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports of the last launch that keep a tile for the join
     placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, design, moves, fixed)
@@ -1012,7 +1053,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         record, = case.outputs
         types["out"] = Param("out", record.dtype.lower(), record.shape)
         tiles = [types[slots[v]] for v in join.arguments]
-        sources.append(_join_source([(held.get(v), tile) for v, tile in zip(join.arguments, tiles, strict=True)], parts))
+        sources.append(join_source([(held.get(v), tile) for v, tile in zip(join.arguments, tiles, strict=True)], *parts))
         steps.append(("join_outputs", [tile.name for tile in tiles], returns, None))
         entries.append(("join_outputs", (*tiles, replace(types["out"], output=True))))
     copied = {name for _, reads, *_ in steps for name in reads} | set(returns)
