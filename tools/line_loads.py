@@ -13,6 +13,7 @@ import struct
 
 from check_delay_floors import _HALTS, _SCALAR_LOADS, _registers, _signed12, branch_targets, decode_image
 
+# The design has no field for the line of the DRAM or for the lines that the hub works on at once.
 TILE, LINE, HALF, CHANNELS = 1024, 64, 32, 4
 QUIET = 16  # Words after which the result of a scalar load has arrived.
 STEPS = 1 << 20  # A run has at most a few thousand commands.

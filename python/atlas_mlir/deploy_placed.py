@@ -557,11 +557,11 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls, stored):
+        def joined(label, launch, calls, device):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
-            run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
+            run checks its values. DEVICE holds {(address, bytes): data} of what earlier launches stored and nothing has
             written since, and a tensor that this launch reads in place must be there.
             """
             from atlas_mlir_native.authored_application import MAX_POLLS
@@ -575,9 +575,9 @@ class PlacedStages:
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
 
             def overwrite(spans):
-                for at, size in [(at, size) for at, size in stored if any(
+                for at, size in [(at, size) for at, size in device if any(
                         at < start + count and start < at + size for start, count in spans)]:
-                    del stored[at, size]
+                    del device[at, size]
 
             overwrite(host)
             for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
@@ -590,7 +590,7 @@ class PlacedStages:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
                     if (place[address], len(data)) in relayed:
-                        if stored.get((place[address], len(data))) != data:
+                        if device.get((place[address], len(data))) != data:
                             raise Refusal(f'placed {label} launch reads a place where no earlier launch stored this tensor')
                     elif (place[address], len(data)) not in host and place[address] not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
@@ -621,7 +621,7 @@ class PlacedStages:
                     or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             overwrite([(at, len(data)) for at, data in expected.items()])
-            stored.update(((at, len(data)), data) for at, data in expected.items())
+            device.update(((at, len(data)), data) for at, data in expected.items())
             return (run.cycles, sha256(actual).hexdigest(),
                     [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
 

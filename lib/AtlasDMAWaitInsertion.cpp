@@ -214,7 +214,7 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
   auto all = [](const Transfer &) { return true; };
   for (size_t pc = 0; pc < n; ++pc) {
     Operation *op = ops[pc];
-    bool slotLoad = op->hasAttr(kAtlasTagSlotLoad);
+    bool slotLoad = op->hasAttr(kAtlasTagDMASlotLoad);
     complete(pc, [&](const Transfer &t) { return t.slotLoad != slotLoad; });
     // An analyzed loop's only other entry is its own back-edge, so transfers stay
     // in flight through it unless it touches their staging windows.
@@ -297,7 +297,7 @@ LogicalResult mlir::atlas::insertAtlasDMAWaits(ModuleOp module) {
       wait->setAttr(kAtlasTagCFGBlock, rewriter.getI32IntegerAttr(t.ownerBlock));
       wait->setAttr(kAtlasTagCFGSource, rewriter.getI32IntegerAttr(t.ownerOperation));
       if (t.slotLoad)
-        wait->setAttr(kAtlasTagSlotLoad, rewriter.getUnitAttr());
+        wait->setAttr(kAtlasTagDMASlotLoad, rewriter.getUnitAttr());
       op->setOperand(0, wait.getResult());
     }
   }
