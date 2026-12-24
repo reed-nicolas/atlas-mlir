@@ -789,6 +789,97 @@ int run(const uint8_t *ports, void *const *list) {{
     assert (out[47 * step:] == 0xA5).all() and (grid[32:45, 148:] == 0xA5).all() and (grid[45:, 33:] == 0xA5).all()
 
 
+def _planes(permutation=(4, 2, 0, 3, 1), first="%in0"):
+    """Planes of 3 by 5 pixels in 40 channels from a grid of 2 by 2 places. The 6 rows of a tile are pixels in 2 lines of 3,
+    two apart, and each place has a tile of 32 channels and one of which 8 are kept. The crop leaves out 9 pixels."""
+    tile, sizes = "tensor<6x32xbf16>", (2, 2, 2, 3, 40)
+    turned = "x".join(str(sizes[axis]) for axis in permutation)
+    rows = "\n".join(f"""  %pair{n} = tensor.concat dim(1) {first if n == 0 else f"%in{2 * n}"}, %in{2 * n + 1} : ({tile}, {tile}) -> tensor<6x64xbf16>
+  %cut{n} = tensor.extract_slice %pair{n}[0, 0] [6, 40] [1, 1] : tensor<6x64xbf16> to tensor<6x40xbf16>""" for n in range(4))
+    return f"""
+func.func @forward({", ".join(f"%in{n}: {tile}" for n in range(8))}) -> tensor<1x40x3x5xbf16> {{
+{rows}
+  %all = tensor.concat dim(0) %cut0, %cut1, %cut2, %cut3 : ({", ".join(["tensor<6x40xbf16>"] * 4)}) -> tensor<24x40xbf16>
+  %grid = tensor.expand_shape %all [[0, 1, 2, 3], [4]] output_shape [2, 2, 2, 3, 40] : tensor<24x40xbf16> into tensor<2x2x2x3x40xbf16>
+  %empty = tensor.empty() : tensor<{turned}xbf16>
+  %turned = linalg.transpose ins(%grid : tensor<2x2x2x3x40xbf16>) outs(%empty : tensor<{turned}xbf16>) permutation = {list(permutation)}
+  %flat = tensor.collapse_shape %turned [[0, 1, 2, 3, 4]] : tensor<{turned}xbf16> into tensor<960xbf16>
+  %whole = tensor.expand_shape %flat [[0, 1, 2, 3]] output_shape [1, 40, 4, 6] : tensor<960xbf16> into tensor<1x40x4x6xbf16>
+  %out = tensor.extract_slice %whole[0, 0, 0, 0] [1, 40, 3, 5] [1, 1, 1, 1] : tensor<1x40x4x6xbf16> to tensor<1x40x3x5xbf16>
+  func.return %out : tensor<1x40x3x5xbf16>
+}}"""
+
+
+def test_a_region_that_turns_tiles_into_planes_tells_where_their_columns_go():
+    from atlas_mlir_native.authored_host import joined_rows, turned_rows
+
+    size, runs = turned_rows(_planes())
+    # (tile, first row, rows, first place) in the order of the places, with a step of two pixels.
+    first = [(0, 0, 3, 0), (2, 0, 2, 1), (4, 0, 3, 5), (6, 0, 2, 6), (0, 3, 3, 10), (2, 3, 2, 11)]
+    assert size == 15 and runs == [[tile + side, row, rows, plane, columns, place, 2]
+                                   for side, plane, columns in ((0, 0, 32), (1, 32, 8)) for tile, row, rows, place in first]
+    assert joined_rows(_planes()) is None
+    assert turned_rows(_planes((0, 2, 1, 3, 4))) is None  # The rows stay rows.
+    assert turned_rows(_planes((2, 4, 0, 3, 1))) is None  # Two lines of one pixel stand in two planes of one channel.
+    zeros = "  %z = arith.constant 0.0 : bf16\n  %zeros = tensor.splat %z : tensor<6x32xbf16>\n  %pair0"
+    assert turned_rows(_planes(first="%zeros").replace("  %pair0", zeros, 1)) is None
+    other = """  %column = tensor.extract_slice %in2[0, 5] [6, 1] [1, 1] : tensor<6x32xbf16> to tensor<6x1xbf16>
+  %mixed = tensor.insert_slice %column into %cut0[0, 3] [6, 1] [1, 1] : tensor<6x1xbf16> into tensor<6x40xbf16>
+  %all = tensor.concat dim(0) %mixed"""
+    assert turned_rows(_planes().replace("  %all = tensor.concat dim(0) %cut0", other)) is None  # The first plane is right.
+    shifted = """
+func.func @forward(%a: tensor<2x5xbf16>) -> tensor<5x2xbf16> {
+  %zero = arith.constant 0.0 : bf16
+  %zeros = tensor.splat %zero : tensor<2x5xbf16>
+  %first = tensor.extract_slice %a[0, 0] [1, 4] [1, 1] : tensor<2x5xbf16> to tensor<1x4xbf16>
+  %second = tensor.extract_slice %a[1, 0] [1, 5] [1, 1] : tensor<2x5xbf16> to tensor<1x5xbf16>
+  %one = tensor.insert_slice %first into %zeros[0, 1] [1, 4] [1, 1] : tensor<1x4xbf16> into tensor<2x5xbf16>
+  %rows = tensor.insert_slice %second into %one[1, 0] [1, 5] [1, 1] : tensor<1x5xbf16> into tensor<2x5xbf16>
+  %empty = tensor.empty() : tensor<5x2xbf16>
+  %out = linalg.transpose ins(%rows : tensor<2x5xbf16>) outs(%empty : tensor<5x2xbf16>) permutation = [1, 0]
+  func.return %out : tensor<5x2xbf16>
+}"""
+    assert turned_rows(shifted) is None  # A zero stands before the first column, where a column of its own would stand.
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_the_output_is_turned_from_the_ports_on_the_board_and_from_the_tiles_in_the_check(tmp_path, check):
+    """Each place holds other bytes, so that the planes show where they come from. Two tiles have no port."""
+    import ctypes
+
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _TRANSFER, _turn_source
+    from atlas_mlir_native.authored_host import turned_rows
+    from merlin.runtime.abi import Param
+
+    base, random = 0x90000000, np.random.default_rng(0)
+    layouts = ["bf16_column_halves", "row_major", None, "bf16_column_halves", "row_major", "bf16_column_halves", None, "row_major"]
+    kinds = [(layout and dict(address=base + 512 * n, layout=layout), Param("", "bf16", (6, 32))) for n, layout in enumerate(layouts)]
+    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * check + f"""#define _GNU_SOURCE
+#include <sys/mman.h>
+#include "atlas_host.c"
+{_TRANSFER % 2048}{_turn_source(kinds, *turned_rows(_planes()))}
+int run(const uint8_t *ports, void *const *list) {{
+  void *at = mmap((void *){base}ul, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (at != (void *){base}ul) return -1;
+  memcpy(at, ports, 4096);
+  join_outputs(0, list);
+  munmap(at, 4096);
+  return 0;
+}}
+""")
+    ports, tiles = random.integers(0, 1 << 16, (8, 256), np.uint16), random.integers(0, 1 << 16, (8, 6, 32), np.uint16)
+    out = np.full(40 * 15 + 32, 0xA5A5, np.uint16)
+    pointers = (ctypes.c_void_p * 9)(*(tile.ctypes.data for tile in tiles), out.ctypes.data)
+    assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
+    read = [tile if check or layout is None else port[:192].reshape(6, 32) if layout == "row_major"
+            else port[:192].reshape(2, 6, 16).transpose(1, 0, 2).reshape(6, 32) for layout, port, tile in zip(layouts, ports, tiles)]
+    grid = np.concatenate([np.concatenate(read[n:n + 2], 1)[:, :40] for n in range(0, 8, 2)]).reshape(2, 2, 2, 3, 40)
+    assert np.array_equal(out[:600].reshape(40, 3, 5), grid.transpose(4, 2, 0, 3, 1).reshape(40, 4, 6)[:, :3, :5])
+    assert (out[600:] == 0xA5A5).all()
+
+
 def test_a_launch_leaves_the_tiles_of_the_join_in_their_ports():
     from atlas_mlir_native.authored_application import _placed_source
 
