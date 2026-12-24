@@ -91,6 +91,32 @@ def test_fused_host_operations_round_each_bf16_result(tmp_path):
     assert output.read_text().count("arith.truncf") == 2
 
 
+def test_a_host_region_with_a_bf16_sum_and_an_exponential_compiles(tmp_path):
+    from atlas_mlir_native.authored_host import compile_static_host
+    from merlin.runtime.host_phase import HostProfile
+
+    source, directory = tmp_path / "host.mlir", tmp_path / "rv64"
+    directory.mkdir()
+    source.write_text("""#id = affine_map<(d0) -> (d0)>
+    func.func @forward(%a: tensor<4xbf16>, %b: tensor<4xbf16>) -> tensor<4xbf16> {
+      %e = tensor.empty() : tensor<4xbf16>
+      %r = linalg.generic {indexing_maps = [#id, #id, #id], iterator_types = ["parallel"]}
+          ins(%a, %b : tensor<4xbf16>, tensor<4xbf16>) outs(%e : tensor<4xbf16>) {
+      ^bb0(%x: bf16, %y: bf16, %o: bf16):
+        %s = arith.addf %x, %y : bf16
+        %w = arith.extf %s : bf16 to f32
+        %p = math.exp %w : f32
+        %t = arith.truncf %p : f32 to bf16
+        linalg.yield %t : bf16
+      } -> tensor<4xbf16>
+      return %r : tensor<4xbf16>
+    }""")
+    compile_static_host(source, directory, HostProfile.load(Path(__file__).parents[1]))
+    # Merlin widens the exponential and verifies the region. The sum keeps its rounding, and no cast may contract.
+    widened = (directory / "widened-math.mlir").read_text()
+    assert "f64" in widened and "contract" not in widened
+
+
 def test_a_host_region_takes_one_pointer_list_and_records_it(tmp_path):
     import json
 

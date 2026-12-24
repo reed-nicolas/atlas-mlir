@@ -10,7 +10,7 @@ from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
-from xdsl.dialects.arith import ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
+from xdsl.dialects.arith import ConstantOp, ExtFOp, TruncFOp
 from xdsl.dialects.builtin import bf16, f32
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
@@ -233,8 +233,8 @@ def static_host_ir(ir):
             Rewriter.replace_op(op, LinalgCopyOp([op.source], [op.destination], res=[]))
         elif isinstance(op, (ExtFOp, TruncFOp)) and {op.input.type, op.result.type} == {bf16, f32}:
             # The emulation marks its casts contract, so a later fold would skip the BF16 rounding between two operations.
-            if flags := op.properties.get("fastmath"):
-                op.properties["fastmath"] = FastMathFlagsAttr([f for f in flags.data if f != FastMathFlag.ALLOW_CONTRACT])
+            # A cast without the property is strict. xDSL does not define it on these two, and verify() would refuse it.
+            op.properties.pop("fastmath", None)
     header, body = module_to_text(mod).split("\n", 1)
     path.write_text("\n".join([header, *globals_, body]))
     return path, temporary_bytes
