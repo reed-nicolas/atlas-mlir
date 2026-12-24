@@ -249,7 +249,7 @@ def test_the_linker_can_walk_an_instruction_memory_of_exponents(tmp_path, monkey
     _lane_image(design, tmp_path, "peak_exponent", 4, chain=4)
     code = (tmp_path / "peak_exponent_4/program.bin").read_bytes()
     abi = json.loads((tmp_path / "peak_exponent_4/abi.json").read_text())
-    # An exponent runs its words most often, so a small image may take its share of the limit.
+    # A small image may take its share of the limit.
     share = len(code) / image_capacity(design)["imem_bytes"]
     monkeypatch.setattr(launch_link, "WALK_WORDS", int(launch_link.WALK_WORDS * share))
     assert launch_link._walk(code, abi, design)
@@ -306,6 +306,51 @@ def test_an_exponent_image_reads_a_tile_as_its_producer_stored_it_and_a_pack_rea
         abi["inputs"][0].update(layout=other[abi["inputs"][0]["layout"]], dtype="i8")
         with pytest.raises(ValueError, match="unsupported Atlas buffer type"):
             check_signature(abi, signatures[name], geometry, (name,), design=design)
+
+
+def test_the_exponent_image_keeps_the_magnitude_of_every_finite_bf16_word(tmp_path):
+    """Every BF16 word through the vector words of one lane, and chains whose lanes that are not finite must not count."""
+    import numpy as np
+
+    from check_compiled_tile import _execute_penguin
+    from atlas_mlir.exactness.penguin_model import penguin_binary
+    from atlas_mlir_native import virtual_quantizer as quantizer
+    from test_loop_image import image
+
+    base, bf16, state_type = 0x90000000, quantizer.BF16, quantizer.STATE
+    abi = quantizer._abi("forward", base, ["bf16"] * 8, ["bf16"] * 8)
+    b = quantizer.Builder()
+    state = b.op("virtual_start", [], [], [state_type])
+    zero = b.op("virtual_vpu_splat", [], [], [bf16], "bits = 0 : i32")
+    for source, result in zip(abi["inputs"], abi["outputs"]):
+        state, tile = b.op("virtual_dma_load_bf16", [state, b.constant(source["address"]), b.constant(2048)],
+                           [state_type, "i32", "i32"], [state_type, bf16])
+        state = b.op("virtual_dma_store_bf16",
+                     [state, quantizer.magnitudes(b, tile, zero), b.constant(result["address"]), b.constant(2048)],
+                     [state_type, bf16, "i32", "i32"], [state_type])
+
+    def run(code, abi, tiles):
+        poison = [b"\xa5" * port.get("logical_bytes", port["bytes"]) for port in abi["outputs"]]
+        inputs = [tile.astype(np.uint16).tobytes() for tile in tiles]
+        results, timing = _execute_penguin(penguin_binary(), code, abi, inputs, poison, 2_000_000, 600)
+        return [data[:len(fill)] for data, fill in zip(results, poison, strict=True)], timing["cycles"]
+
+    code, words = image(tmp_path, b.module(state, abi)), np.arange(65536).reshape(8, 8, 1024)
+    found = np.concatenate([np.frombuffer(b"".join(run(code, abi, tiles)[0]), np.uint16) for tiles in words])
+    magnitude = np.arange(65536) & 0x7fff
+    assert np.array_equal(found, np.where(magnitude < 0x7f80, magnitude, 0))
+    # Every lane of a chain holds one word that must not count, but for one lane of three chains, in the first
+    # tile, in both tiles, and in a middle tile. A sum of the two equal words would have the next exponent.
+    chains, special = (3, 1, 2, 9), (0x7f80, 0xff80, 0x7fc0, 0xffff, 0x7f81, 0x8000)
+    text, abi = quantizer.peaks("forward", base, chains)
+    code, cycles = image(tmp_path, text), set()
+    for word in special:
+        tiles = np.full((sum(chains), 1024), word)
+        tiles[[0, 4, 5, 10], [7, 1023, 1023, 512]] = 0x8003, 0x0080, 0x0080, 0xff7f
+        results, taken = run(code, abi, tiles)
+        assert [int.from_bytes(result, "little", signed=True) for result in results] == [-132, -1 << 31, -126, 127]
+        cycles.add(taken)
+    assert len(cycles) == 1
 
 
 def test_live_pack_operators_on_every_bf16_word():

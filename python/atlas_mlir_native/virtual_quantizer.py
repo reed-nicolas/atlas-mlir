@@ -1,8 +1,8 @@
 """The two live quantization lanes through the ordinary virtual Atlas IR.
 
 `peak_exponent` reduces each BF16 tile to the exponent of its largest finite
-magnitude. Vector extrema handle 1,024 lanes at a time, and a tile that holds
-an infinity or a NaN takes a counted finite-only scan. `pack_scaled` packs each
+magnitude. Vector words take 1,024 lanes at a time and clear those that hold an
+infinity or a NaN, so the image has no branch. `pack_scaled` packs each
 tile with the signed exponent read from its second port. Every port owns one
 2,048-byte slot. The standard compiler owns resource placement, waits,
 scheduling, and contracts.
@@ -93,58 +93,53 @@ def exponent(b, maximum):
     return b.select(selected, b.constant(ABSENT), b.compare('ne', maximum, zero))
 
 
+def magnitudes(b, tile, zero):
+    """The magnitude of each finite lane of a BF16 tile, and a zero in any other lane.
+
+    `tile - tile` is +0 in a finite lane and NaN in any other one, and its reciprocal is +inf or a zero. The minimum
+    and the maximum compare raw bits, in which each finite magnitude lies between the two.
+    """
+    two = lambda kind, lhs, rhs: b.op('virtual_vpu_binary', [lhs, rhs], [BF16, BF16], [BF16], f'kind = "{kind}"')
+    limit = b.op('virtual_vpu_unary', [two('sub', tile, tile)], [BF16], [BF16], 'kind = "recip"')
+    return two('min', two('max', tile, two('sub', zero, tile)), limit)
+
+
 def peaks(entry, base, chains):
     """Store the exponent of the largest finite magnitude of each chain of BF16 tiles, one tile after another.
 
-    `chains` gives the number of tiles in each chain, in port order. A chain keeps its largest magnitude in a
-    register and stores the exponent after its last tile. The largest magnitude does not depend on the order of
-    the words, so each tile is read as a product or a lane stores it, and the host does not turn it between them.
+    `chains` gives the number of tiles in each chain, in port order. A chain keeps the largest magnitude of each lane
+    in one register pair and reduces that pair after its last tile. The largest magnitude does not depend on the order
+    of the words, so each tile is read as a product or a lane stores it, and the host does not turn it between them.
     """
     abi = _abi(entry, base, ["bf16"] * sum(chains), ["i32"] * len(chains), "bf16_column_halves")
     b = Builder()
-    c, add = b.constant, lambda lhs, rhs: b.binary('add', lhs, rhs)
+    c = b.constant
     state = b.op('virtual_start', [], [], [STATE])
     scratch, cell = b.slot('bf16', 512), b.slot('fp8', 256)
-    zeros = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), c(127)],
-                 [BF16, 'i32'], [FP8])
-    state = b.save(state, cell, zeros, FP8)
+    zero = b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32')
+    state = b.save(state, cell, b.op('virtual_raw_pack_fp8', [zero, c(127)], [BF16, 'i32'], [FP8]), FP8)
     ends = dict(zip(accumulate(chains), abi["outputs"], strict=True))
-    held = None
+    held = zero
     for n, source in enumerate(abi["inputs"]):
-        ds, tile = b.op('virtual_dma_load_bf16', [state, c(source["address"]), c(PORT)], [STATE, 'i32', 'i32'],
-                        [STATE, BF16])
-        extrema = []
-        for kind in ('max', 'min'):
-            row = b.op('virtual_vpu_reduce', [tile], [BF16], [BF16], f'kind = "row_{kind}"')
-            ds = b.save(ds, scratch, b.op('virtual_vpu_reduce', [row], [BF16], [BF16], f'kind = "col_{kind}"'), BF16)
-            ds, value = b.load(ds, scratch, 'lhu')
-            extrema.append(b.binary('and', value, c(0x7fff)))
-        vmax, vmin = extrema
-        absmax = b.select(vmin, vmax, b.compare('ult', vmax, vmin))
-        finite = b.cmp('ult', absmax, c(0x7f80))
-        b.emit(f'cf.cond_br {finite}, ^join{n}({ds}, {absmax} : {STATE}, i32), ^exception{n}({ds} : {STATE})')
-        b.emit(f'^exception{n}(%es{n}: {STATE}):')
-        es = b.save(f'%es{n}', scratch, tile, BF16)
-        b.emit(f'cf.br ^lane{n}({es}, {c(0)}, {c(0)} : {STATE}, i32, i32)')
-        b.emit(f'^lane{n}(%ls{n}: {STATE}, %li{n}: i32, %lm{n}: i32):')
-        more = b.cmp('ult', f'%li{n}', c(1024))
-        b.emit(f'cf.cond_br {more}, ^lane_body{n}(%ls{n} : {STATE}), ^join{n}(%ls{n}, %lm{n} : {STATE}, i32)')
-        b.emit(f'^lane_body{n}(%lbs{n}: {STATE}):')
-        ls, val = b.load(f'%lbs{n}', scratch, 'lhu', f'%li{n}')
-        val = b.binary('and', val, c(0x7fff))
-        update = b.binary('and', b.compare('ult', f'%lm{n}', val), b.compare('ult', val, c(0x7f80)))
-        b.emit(f'cf.br ^lane{n}({ls}, {add(f"%li{n}", c(1))}, {b.select(val, f"%lm{n}", update)} : {STATE}, i32, i32)')
-        b.emit(f'^join{n}(%js{n}: {STATE}, %jm{n}: i32):')
-        state = f'%js{n}'
-        # Magnitudes order as their exponents do, and a tile with no finite value holds zero.
-        held = f'%jm{n}' if held is None else b.select(f'%jm{n}', held, b.compare('ult', held, f'%jm{n}'))
+        state, tile = b.op('virtual_dma_load_bf16', [state, c(source["address"]), c(PORT)], [STATE, 'i32', 'i32'],
+                           [STATE, BF16])
+        held = b.op('virtual_vpu_binary', [held, magnitudes(b, tile, zero)], [BF16, BF16], [BF16], 'kind = "max"')
         if n + 1 in ends:
-            state = b.op('virtual_slot_store', [state, cell, exponent(b, held), c(0)],
+            for kind in ('row_max', 'col_max'):
+                held = b.op('virtual_vpu_reduce', [held], [BF16], [BF16], f'kind = "{kind}"')
+            # Magnitudes order as their exponents do, and a chain with no finite value holds +0.
+            state, peak = b.load(b.save(state, scratch, held, BF16), scratch, 'lhu')
+            state = b.op('virtual_slot_store', [state, cell, exponent(b, peak), c(0)],
                          [STATE, SLOT, 'i32', 'i32'], [STATE], 'kind = "sw", byte_offset = 0 : i32')
             state, word = b.op('virtual_restore', [state, cell], [STATE, SLOT], [STATE, FP8])
             state = b.op('virtual_dma_store_fp8', [state, word, c(ends[n + 1]["address"]), c(CELL)],
                          [STATE, FP8, 'i32', 'i32'], [STATE])
-            held = None
+            held = zero
+            # A block for each chain keeps the work of the scheduler small.
+            if n + 1 < len(abi["inputs"]):
+                b.emit(f'cf.br ^chain{n}({state} : {STATE})')
+                b.emit(f'^chain{n}(%chain{n}: {STATE}):')
+                state = f'%chain{n}'
     return b.module(state, abi), abi
 
 
