@@ -898,12 +898,18 @@ def pack_dense_rows(module):
     """Let each pack read dense rows where the host writes its tile and no other dispatch reads it.
 
     A pack of dense rows needs no copy loop after it. A tensor has one layout in a launch, so a tile that an image
-    makes, or that another lane or a product reads too, keeps its column halves.
+    makes, or that another lane or a product reads too, keeps its column halves. So does each tile that a gather reads
+    beside such a one.
     """
     rows = {row.call: row for row in dispatches(module)}
     packs = {call for call, row in rows.items() if row.mapping == "pack_fp8"}
     dense = [rows[call] for call in packs if call.operands[0].owner not in rows
              and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)]
+    # A gather reads all its tiles in one layout.
+    mixed = [row for row in rows.values() if row.mapping == "gather"
+             and not {rows[value.owner].call for value in row.call.operands} <= {row.call for row in dense}]
+    held = {value.owner for row in mixed for value in row.call.operands}
+    dense = [row for row in dense if row.call not in held]
     for row in dense:
         row.function.attributes[DENSE_ROWS] = UnitAttr()
     return bool(dense)
