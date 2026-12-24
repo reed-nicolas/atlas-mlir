@@ -192,7 +192,11 @@ def _check_operands(mappings, abi, inputs, design=None):
                 raise ValueError(f"input {index}: FP8 code {code:#04x} is outside the declared MXU0 operand domain")
 
 
-def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout):
+class Refused(ValueError):
+    """A run that the model stopped at its limit of cycles, or since it is strict and two instructions are too close."""
+
+
+def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout, strict=False):
     """Run one pinned device image through Penguin's native binary interface."""
     from merlin.common import cpu_pool
 
@@ -209,15 +213,18 @@ def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout
         (root / "input.bin").write_bytes(frame)
         # VMEM starts as it does for a kit, so a word that the program reads and never wrote is no zero.
         (root / "vmem.bin").write_bytes(bytes([VMEM_FILL]) * VMEM_BYTES)
-        command = [str(executable), "program.bin", "--interlocked", "--max-cycles", str(max_cycles), "--vmem", "vmem.bin@0",
-                   f"--{kind}", f"input.bin@{offset}", f"--dump-{kind}", f"output.bin@{offset}:{len(frame)}",
+        command = [str(executable), "program.bin", *["--interlocked"] * (not strict), "--max-cycles", str(max_cycles),
+                   "--vmem", "vmem.bin@0", f"--{kind}", f"input.bin@{offset}", f"--dump-{kind}", f"output.bin@{offset}:{len(frame)}",
                    "--json", "timing.json"]
         with cpu_pool.slot(1, label="Atlas Penguin image"):
             result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=timeout,
                                     env=cpu_pool.child_env(), check=False)
         if result.returncode:
-            raise ValueError(f"Atlas Penguin model failed: {result.stderr[-2000:]}")
+            kind = Refused if strict and "schedule error" in result.stderr else ValueError
+            raise kind(f"Atlas Penguin model failed: {result.stderr[-2000:]}")
         timing = json.loads((root / "timing.json").read_text())
+        if timing.get("stop") == "max_cycles":
+            raise Refused(f"the image takes more than {max_cycles} cycles in the model")
         if (timing.get("stop") != "halt" or timing.get("halt") != "ecall" or timing.get("error") is not None
                 or timing.get("hardware") != "atlas" or timing.get("numerics") != "rtl"
                 or type(timing.get("cycles")) is not int or timing["cycles"] < 1):

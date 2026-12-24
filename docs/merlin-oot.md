@@ -182,7 +182,14 @@ time, and compares the two. If the native conversion refuses the loads into slot
 or the image does not fit the instruction memory, the loop loads each tile where it uses it, and
 `loop_fallback` in `compile.json` says why. A loop that differs from its run, or that a check refuses, stops
 the compile. The model charges each short load, so the modeled cycles of such an image rise. If they pass the
-cycle limit of an image, the compile fails and does not fall back. `abi.json` gives the address, size,
+cycle limit of an image, the compile fails and does not fall back.
+
+The driver then replaces the DMA commands of 1 KiB or more, also in a loop, by calls of a routine that moves
+the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
+`transfer_calls` in `compile.json` gives the number of calls, the first words of the routines, and the number of
+words before. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before this step. An
+image that keeps its commands has `transfer_calls_kept` with the reason, for example the timing or the cycle
+limit, and a deploy prints it. An image whose tiles stay on the chip has neither. `abi.json` gives the address, size,
 order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
 declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
 refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack

@@ -8,14 +8,16 @@ from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+from random import Random
 import re
 import struct
 import subprocess
 import sys
 import tempfile
 
-from check_compiled_tile import mxu0_operand_domain
-from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require_floors
+from call_blocks import call_blocks
+from check_compiled_tile import Refused, mxu0_operand_domain
+from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_image, require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
@@ -526,6 +528,37 @@ def check_loop(tile_ir, image, abi):
     return timing
 
 
+def check_calls(design, before, after, abi):
+    """Return why the words AFTER with calls are not legal, or None. Raise if they compute something else than BEFORE.
+
+    A wait behind a call no longer stalls. So strict Penguin runs AFTER with a NOP for each transfer and each wait first,
+    and the scheduler has allowed for every longer wait, and `call_blocks` for the link that a call writes. Then it runs
+    both images on random operands. Their path and addresses do not depend on data, or `call_blocks` would have kept the
+    words.
+    """
+    from check_compiled_tile import _execute_penguin
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    if (ring := check_binary(after))["status"] != "PASS":
+        return f"with calls, {ring['reason']}"  # A transfer that is in flight at a call.
+    model, found = penguin()[0], []
+    nop = isa.encode(design.isa["instructions"], "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})
+    bare = [nop if name in ("DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY") else word
+            for (name, _), (word,) in zip(decode_image(design, after), struct.iter_unpack("<I", after), strict=True)]
+    inputs, outputs = ([slot.get("logical_bytes", slot["bytes"]) for slot in abi[side]] for side in ("inputs", "outputs"))
+    operands, blank = [Random(index).randbytes(size) for index, size in enumerate(inputs)], [bytes(size) for size in outputs]
+    for which, image in (("with calls and without transfers", struct.pack(f"<{len(bare)}I", *bare)),
+                         ("before the calls", before), ("with calls", after)):
+        try:
+            found.append(_execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600,
+                                          strict=True)[0])
+        except Refused as error:
+            return f"the words {which}: {error}"
+    if found[1] != found[2]:
+        raise ValueError("the image with calls computes something else")
+    return None
+
+
 def check_gather(image, abi, window, scale):
     """Run a gather on images whose codes number their places, and compare every tile with the numbers of its body.
 
@@ -711,6 +744,20 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
+        # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
+        # pay, so an image whose tiles never leave the chip keeps its words.
+        called = places = None
+        if placed and context.get("atlas_placement") != "onchip":
+            after, called, places = call_blocks(design, image)
+            if len(after) > geometry.imem_bytes:
+                called, places = "the words with calls exceed the instruction memory", None
+            elif places is not None and (reason := check_calls(design, image, after, abi)):
+                called, places = reason, None
+        if places is not None:
+            called, image = {**called, "calls": len(called["calls"]), "words_before": len(image) // 4}, after
+            counts = dict(sorted(Counter(name for name, _ in decode_image(design, image)).items()))
+            for row in (*acknowledged, *packed.values(), *binary_words.values()):
+                row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
         if gather:
             check_gather(image, abi, *gather[:2])
         elif looped:
@@ -736,6 +783,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         }
         if fallback is not None:
             record["loop_fallback"] = fallback
+        if called:
+            # The machine IR stands for the words before this step.
+            record["transfer_calls_kept" if places is None else "transfer_calls"] = called
         if group is not None:
             record["connected_image"] = group
         if placed and (dense := dense_inputs(tile_ir)):
