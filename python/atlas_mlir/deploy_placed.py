@@ -507,7 +507,8 @@ class PlacedStages:
         from atlas_mlir_native.row_capture import row_programs
 
         try:
-            programs = row_programs(self.design, torch.export.load(saved))
+            self.captured = torch.export.load(saved)  # The placed check runs it, after another check of its digest.
+            programs = row_programs(self.design, self.captured)
         except ValueError as error:
             raise Refusal(str(error)) from error
         if source['row_programs'] != programs:
@@ -613,7 +614,9 @@ class PlacedStages:
 
     def exact(self, context):
         gate = deployment_gate.exact(context)
-        return self._check_placed(context, gate)
+        gate = self._check_placed(context, gate)
+        self.captured = None  # It can be large, and no later stage reads it.
+        return gate
 
     def _check_placed(self, context, gate):
         import torch
@@ -764,7 +767,7 @@ class PlacedStages:
             if hosts or self.folded or self.lane_ports or self.moves:
                 # The captured program must itself reproduce the independent replay.
                 if deployed is None:
-                    deployed = torch.export.load(context['out'] / 'capture/deployed.pt2')
+                    deployed = self.captured
                     names = set(deployed.graph_signature.user_inputs)  # torch builds this list again on every read
                     live = [n.meta['val'] for n in deployed.graph.nodes if n.name in names]
                 engine = torch.fx.Interpreter(deployed.module(), garbage_collect_values=False)

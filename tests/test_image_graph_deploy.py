@@ -333,11 +333,15 @@ def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, 
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
-def test_deploy_packages_linked_images_and_host(cumsum, tmp_path):
+def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
     from atlas_mlir.deploy import deploy, digest, Refusal, verify_placed_kit
 
+    loaded, load = [], torch.export.load
+    monkeypatch.setattr(torch.export, "load", lambda path, **options: loaded.append(Path(path).name) or load(path, **options))
     with _limit(300):
         out = deploy(cumsum.root, out=tmp_path / "deployment")
+    monkeypatch.undo()
+    assert loaded.count("deployed.pt2") == 2  # The capture reads its file back, and all checks after it share one read.
     # A copy keeps the time of its source, so the second fixture took the seal of the first.
     seals = [root / "capture/goldens/seal.json" for root in (out, out / "fixtures/1")]
     assert seals[0].stat().st_mtime_ns == seals[1].stat().st_mtime_ns
