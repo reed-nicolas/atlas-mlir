@@ -1,5 +1,6 @@
 """Atlas packs an image once and gathers the windows of a convolution from its codes."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 
 import pytest
 import torch
+from atlas_mlir.deploy import Refusal
 from atlas_mlir.toolchain import bin_dir, data_root
 from atlas_mlir.torchao import activate
 from atlas_mlir_native import export_capture, launch_link, virtual_gather
@@ -19,6 +21,7 @@ from merlin.common.placed_ir import REGION
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface.unary import emit
 from merlin.contracts import isa, load_design
+from xdsl.dialects.builtin import DictionaryAttr, StringAttr
 from xdsl.rewriter import Rewriter
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,19 +152,30 @@ class _Lines(torch.nn.Module):
         return self.conv(torch.nn.functional.relu(x))
 
 
-def _deploy(path, build, shapes):
-    """Deploy a model, and also return its imported program before the PACKs trade places with the windows."""
+def _deploy(path, build, shapes, spoil=None):
+    """Deploy a model, and also return its imported program before the PACKs trade places with the windows.
+
+    SPOIL changes the marks of every fixture. The deploy has to compare each gather with the captured program.
+    """
     activate()
+    from atlas_mlir import deploy_placed, deployment_link, image_graph
     from atlas_mlir.deploy import deploy
     from scripts.tile_flow import hw_fixtures
     from scripts.tile_flow.export_module import export_module
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
 
-    programs = []
+    programs, compared, gathered = [], [], deploy_placed.gathered
 
     def trade(module):
         programs.append(ir.print_generic(module))
-        return pack_before_windows(module)
+        count = pack_before_windows(module)
+        if spoil:
+            spoil([op for op in ir.entry_function(module).walk() if REGION in op.attributes])
+        return count
+
+    def compare(nodes, env, regions, moves, raw):
+        compared.append(bool(moves))
+        return gathered(nodes, env, regions, moves, raw)
 
     with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patch:
         torch.manual_seed(17)
@@ -173,7 +187,14 @@ def _deploy(path, build, shapes):
         hw_fixtures.main(["--bundle", str(path / "source"), "--out", str(path / "source/hw"), "--units", "mxu1",
                           "--threads", "1", "--no-compile"])
         patch.setattr(export_capture, "pack_before_windows", trade)
-        return deploy(path / "source", out=path / "deployment"), programs[0]
+        patch.setattr(deploy_placed, "gathered", compare)
+        if spoil:  # A new process would not see the changes that this one makes to its modules.
+            for module in (deployment_link, image_graph):
+                patch.setattr(module, "worker_pool", ThreadPoolExecutor)
+        root = deploy(path / "source", out=path / "deployment")
+    placed = json.loads((root / "kit/qualification/check.json").read_text())["placed"]
+    assert any(compared) == bool(placed["moves_on_atlas"])
+    return root, programs[0]
 
 
 @pytest.fixture(scope="module")
@@ -212,7 +233,7 @@ def test_a_small_convolution_deploys_in_one_launch_with_its_windows_on_atlas(dep
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         assert record["positive"]["launch_count"] == 1 and not placed["host_ops"]
         assert {"im2col", "permute"} <= {op["site"] for op in placed["moves_on_atlas"]}
-        assert placed["gathers"] == {"marked": 1, "placed": 1}
+        assert placed["gathers"] == {"marked": 1, "placed": 1, "refused": []}
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0), (0, 0)])
@@ -231,6 +252,32 @@ def test_a_gather_takes_each_tile_from_the_port_of_its_place(deployed, tmp_path,
         return
     with pytest.raises(ValueError, match="each on the port of its place"):
         native.checked_input(tmp_path / "slice.mlir", context)
+
+
+def test_the_host_gathers_the_windows_if_the_placement_refuses_them(tmp_path):
+    def spoil(marked):
+        for op in marked:
+            op.attributes[REGION] = DictionaryAttr(op.attributes[REGION].data | {"sha256": StringAttr("0" * 64)})
+
+    root, program = _deploy(tmp_path, _Conv, [(1, 3, 12, 12)], spoil)
+    assert (root / "fixtures/1/shared-lowered.json").is_file()  # The second fixture takes the program of the first one.
+    for folder in (root, root / "fixtures/1"):
+        record = json.loads((folder / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        placed, model = record["placed"], (folder / "capture/bundle/forward/model.mlir").read_text()
+        assert {"im2col", "permute"} <= {op["site"] for op in placed["host_ops"]} and not placed["moves_on_atlas"]
+        assert (placed["gathers"]["marked"], placed["gathers"]["placed"]) == (0, 0)
+        assert ["copy other elements" in reason for reason in placed["gathers"]["refused"]] == [True]
+        assert len(packs(ir.parse(model))) == len(packs(ir.parse(program)))
+
+
+def test_a_gather_that_lost_its_marks_is_refused(tmp_path):
+    def spoil(marked):
+        for op in marked:
+            del op.attributes[REGION]
+
+    with pytest.raises(Refusal, match="the capture marks 1 gathers, 0 are placed"):
+        _deploy(tmp_path, _Conv, [(1, 3, 12, 12)], spoil)
 
 
 def test_nothing_is_gathered_on_chip(deployed, tmp_path):
@@ -261,7 +308,7 @@ def test_the_windows_before_a_maximum_are_gathered(tmp_path):
     root, program = _deploy(tmp_path, _Pooled, [(1, 1, 48, 48)])
     record = json.loads((root / "kit/qualification/check.json").read_text())
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
-    assert record["placed"]["gathers"] == {"marked": 1, "placed": 1}
+    assert record["placed"]["gathers"] == {"marked": 1, "placed": 1, "refused": []}
     context = json.loads((root / "lowered/forward/context.json").read_text())
     (window, *_), = filter(None, (native.checked_input(path, context)[-2]
                                  for path in (root / "compiled").glob("*/slice.mlir")))
@@ -273,7 +320,7 @@ def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, shape, tile
     root, _ = _deploy(tmp_path, lambda: _Lines(shape[0]), [(1, *shape)])
     record = json.loads((root / "kit/qualification/check.json").read_text())
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
-    assert record["placed"]["gathers"] == {"marked": 1, "placed": 1}
+    assert record["placed"]["gathers"] == {"marked": 1, "placed": 1, "refused": []}
     context = json.loads((root / "lowered/forward/context.json").read_text())
     (window, _, dense), = filter(None, (native.checked_input(path, context)[-2]
                                         for path in (root / "compiled").glob("*/slice.mlir")))
