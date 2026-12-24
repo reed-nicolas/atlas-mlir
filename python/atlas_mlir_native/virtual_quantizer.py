@@ -2,7 +2,7 @@
 
 `peak_exponent` reduces each BF16 tile to the exponent of its largest finite
 magnitude. Vector words take 1,024 lanes at a time and clear those that hold an
-infinity or a NaN, so the image has no branch. `pack_scaled` packs each
+infinity or a NaN, so the image has no conditional branch. `pack_scaled` packs each
 tile with the signed exponent read from its second port. Every port owns one
 2,048-byte slot. The standard compiler owns resource placement, waits,
 scheduling, and contracts.

@@ -14,7 +14,6 @@ from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
 BF16_HALF_ROW_BYTES = 64 // 2
-BF16_TILE_BYTES = 32 * 64
 
 
 def direct_ports(tensors, ports):
@@ -160,11 +159,11 @@ def _lowered_values(nodes, env, regions):
     return folded, source
 
 
-def gathered(nodes, env, regions, moves, raw):
+def gathered(nodes, env, regions, moves, raw, size):
     """Return for each image of moves its cut, which is a captured value with its tiles and readers, and its codes.
 
-    Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles that zeros
-    complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
+    Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles of SIZE bytes
+    that zeros complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
     tiles, and there is no cut.
     """
     _, source = _lowered_values(nodes, env, regions)
@@ -175,8 +174,8 @@ def gathered(nodes, env, regions, moves, raw):
         values = list(dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                                     if a.name not in names and a not in constants))
         packs = {user for n in inside for user in n.users if user.name not in names}
-        tiles = [data[at:at + BF16_TILE_BYTES].ljust(BF16_TILE_BYTES, b'\0') for data in (raw(env[v]) for v in values)
-                 for at in range(0, len(data), BF16_TILE_BYTES)]
+        tiles = [data[at:at + size].ljust(size, b'\0') for data in (raw(env[v]) for v in values)
+                 for at in range(0, len(data), size)]
         found[symbol] = (values[0] if len(values) == 1 else None, tiles, names), [raw(env[n]) for n in nodes if n in packs]
     return found
 
@@ -199,7 +198,8 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     returns the tiles of a cut side by side, and the value itself only to its other readers.
 
     Lowering may merge the first operation of a call with an equal one of an earlier region, which then names the call
-    too. So a region has to match without the calls that a later region names, or with those of them that it returns.
+    too. So a region has to match without the calls that a later region names, or without only those of them that others
+    read and it does not return. Values with equal bytes are not told apart.
     """
     import torch
 
@@ -411,11 +411,14 @@ class PlacedStages:
         return link_image_calls(linked, design=self.design, bind=bind, bind_host=bind_host)
 
     def _refused_gathers(self, out, lowered):
-        """Return why the placement left marked gathers on the host. Refuse if one is missing without a reason."""
+        """Return why marked gathers have to stay on the host. Refuse if one is missing without a reason."""
+        from .image_graph import split_gathers
+
         marked = _read(out / 'capture/source.json')['gathers']
         placed = sum('moves' in row for row in _read(lowered / 'forward/context.json')['dispatches'])
         if placed == marked:
-            return []
+            split = marked and split_gathers(lowered / 'forward/interface.mlir', self.design)
+            return ['no image can hold a gather with all the PACKs of its codes'] * split
         if self.shared:
             reasons = _read(self.first / 'capture/source.json').get('refused_gathers', [])
             missing = not reasons
@@ -459,7 +462,7 @@ class PlacedStages:
         if reasons := self._refused_gathers(out, lowered):
             # A gather that stays on the host would hand on codes there, which no captured value holds. So the host
             # gathers every window of this deploy, from the program before the PACKs traded places.
-            print(f'the host gathers the windows, the placement refused a gather: {reasons}', file=sys.stderr)
+            print(f'the host gathers the windows: {reasons}', file=sys.stderr)
             restore_windows(out / 'capture', reasons)
             if not self.shared:  # The first fixture has lowered the restored program.
                 shutil.rmtree(lowered)
@@ -545,8 +548,6 @@ class PlacedStages:
         moved = set().union(*self.moves.values())
         planned, self.gathers = source['host_operations'], source['gathers']
         self.refused_gathers = source.get('refused_gathers', [])
-        if len(self.moves) != self.gathers:
-            raise Refusal(f'the capture marks {self.gathers} gathers, and {len(self.moves)} are placed')
         self.moved_ops = taken_over(planned, source['lineage'], moved)
         self.host_ops = [op for op in planned if op not in self.moved_ops]
         self.lane_ports = self._lane_ports()
@@ -647,11 +648,11 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls, device):
+        def joined(label, launch, calls, stored):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
-            run checks its values. DEVICE holds {(address, bytes): data} of what earlier launches stored and nothing has
+            run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
             written since, and a tensor that this launch reads in place must be there.
             """
             from atlas_mlir_native.authored_application import MAX_POLLS
@@ -665,9 +666,9 @@ class PlacedStages:
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
 
             def overwrite(spans):
-                for at, size in [(at, size) for at, size in device if any(
+                for at, size in [(at, size) for at, size in stored if any(
                         at < start + count and start < at + size for start, count in spans)]:
-                    del device[at, size]
+                    del stored[at, size]
 
             overwrite(host)
             for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
@@ -680,7 +681,7 @@ class PlacedStages:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
                     if (place[address], len(data)) in relayed:
-                        if device.get((place[address], len(data))) != data:
+                        if stored.get((place[address], len(data))) != data:
                             raise Refusal(f'placed {label} launch reads a place where no earlier launch stored this tensor')
                     elif (place[address], len(data)) not in host and place[address] not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
@@ -711,7 +712,7 @@ class PlacedStages:
                     or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             overwrite([(at, len(data)) for at, data in expected.items()])
-            device.update(((at, len(data)), data) for at, data in expected.items())
+            stored.update(((at, len(data)), data) for at, data in expected.items())
             return (run.cycles, sha256(actual).hexdigest(),
                     [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
 
@@ -771,7 +772,8 @@ class PlacedStages:
                 changed = changed_calls(nodes, engine.env, self.regions, self.folded)
                 if changed:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
-                cuts = gathered(nodes, engine.env, self.regions, self.moves, raw)
+                cuts = gathered(nodes, engine.env, self.regions, self.moves, raw,
+                                self.design.software['programming']['image_capacity']['slot_bytes'])
                 differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
                                             [cut for cut, _ in cuts.values() if cut[0] is not None])
                 for group, call in zip(self.groups, trace, strict=True):
@@ -802,14 +804,10 @@ class PlacedStages:
                 if (bound.compile_sha256 != image.compile_sha256 or run['executable_sha256'] != runner_sha
                         or run['image_sha256'] != image.record['device_image']['sha256']):
                     raise Refusal(f'placed {label} launch differs from the deployed image')
-                expected_dma, loop = Counter(), image.abi.get('loop', {})
-                # A loop may load its streamed tiles by shorter transfers.
-                streamed = (range(loop['streamed_base'], loop['streamed_base'] + loop['streamed_bytes'])
-                            if 'streamed_transfer_bytes' in loop else ())
+                expected_dma = Counter()
                 for op, role in [('load', 'inputs'), ('store', 'outputs')]:
                     for port in image.abi[role]:
-                        size = (BF16_HALF_ROW_BYTES if port['layout'] == 'bf16_row' else
-                                loop['streamed_transfer_bytes'] if port['address'] in streamed else port['bytes'])
+                        size = BF16_HALF_ROW_BYTES if port['layout'] == 'bf16_row' else port['bytes']
                         for offset in range(0, port['bytes'], size):
                             expected_dma[op, port['address'] + offset, size] += 1
                 if Counter((d['op'], d['addr'], d['bytes']) for d in run['dma']) != expected_dma:

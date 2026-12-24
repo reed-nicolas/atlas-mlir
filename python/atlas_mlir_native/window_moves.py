@@ -4,10 +4,10 @@ import math
 
 import numpy as np
 from merlin.compiler.discovery import elementwise
-from merlin.compiler.discovery.moves import computation, mark
+from merlin.compiler.discovery.moves import closure, computation, mark
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
-from merlin.compiler.interface.moves import SETUP, is_move, trace
+from merlin.compiler.interface.moves import is_move, trace
 from xdsl.dialects import arith, tensor
 from xdsl.dialects.builtin import (ArrayAttr, DenseIntOrFPElementsAttr, Float8E4M3FNType, FloatAttr, IntegerAttr,
                                    TensorType, bf16, i64)
@@ -16,7 +16,7 @@ from xdsl.rewriter import InsertPoint, Rewriter
 
 from . import virtual_gather
 
-FP8, TILE = Float8E4M3FNType(), 1024
+FP8, TILE = Float8E4M3FNType(), virtual_gather.CODES
 
 
 def _scale(op, positions):
@@ -31,7 +31,7 @@ def _scale(op, positions):
 
 
 def _groups(ops):
-    """Connected BF16 moves, each group in operation order with the constants that it fills with."""
+    """Connected BF16 moves, each group in operation order."""
     parent = {op: op for op in ops if is_move(op) and op.results[0].type.element_type == bf16}
 
     def find(op):
@@ -46,13 +46,7 @@ def _groups(ops):
                 parent[find(op)] = find(value.owner)
     for op in parent:
         found.setdefault(find(op), []).append(op)
-    for members in found.values():
-        setup, pending = {}, [value for op in members for value in op.operands]
-        for value in pending:  # The operands of the setup join the list while it is read.
-            if isinstance(value.owner, SETUP):
-                setup[value.owner] = None
-                pending.extend(value.owner.operands)
-        yield members, list(setup)
+    return list(found.values())
 
 
 def _packed_elsewhere(source, inside, groups, positions):
@@ -61,10 +55,10 @@ def _packed_elsewhere(source, inside, groups, positions):
     Such a PACK can equal one of the image that the group gathers from. The two are then merged into one, and no image
     holds all the PACKs of its codes.
     """
-    others = {op for members, _ in groups if members[0] not in inside for op in members
+    others = {op for members in groups if members[0] not in inside for op in members
               if any(source in member.operands for member in members)}
     readers = {use.operation for value in (source, *(value for op in others for value in op.results)) for use in value.uses}
-    return any(_scale(op, positions) is not None for op in readers - inside)
+    return any(_scale(op, positions) is not None for op in readers - inside.keys())
 
 
 def _on_codes(op, values):
@@ -143,23 +137,21 @@ def _in_order(tiles, sources, cut):
     return reads == sources and np.array_equal(places, np.pad(np.arange(1, size + 1), (0, len(places) - size)))
 
 
-def pack_before_windows(module):
+def pack_before_windows(module, limits):
     """Let the PACKs of gathered tiles trade places with the moves that gather them, and return how many groups did.
 
     A fixed PACK works on each element alone and packs zero to zero, so it gives the same codes before a move and after
-    it. All the tiles need one exponent, there have to be fewer tiles before the moves, and the moves have to be windows
-    that one Atlas image gathers. They read one value, which the host cuts into tiles, or the tiles of an image that Atlas
-    made. The Atlas image holds the PACKs of its codes, so nothing else may pack elements of these values.
-    The exponent of a live PACK is a peak over the tiles that it reads, so such a PACK stays where it is.
-    The moves of the codes are marked as one region for the gather mapping of the design.
+    it. The exponent of a live PACK is a peak over the tiles that it reads, so such a PACK stays where it is. The moves
+    read one value, which the host cuts into tiles, or the tiles of an image that Atlas made, and there have to be fewer
+    tiles before them. The moves of the codes are marked as one region for the gather mapping of the design.
     """
     ops = list(ir.entry_function(module).body.block.ops)
     positions, regions = {op: index for index, op in enumerate(ops)}, 0
-    groups = list(_groups(ops))
-    for members, setup in groups:
-        inside, moves = {*members, *setup}, sorted((*members, *setup), key=positions.__getitem__)
-        sources = list(dict.fromkeys(value for op in moves for value in op.operands if value.owner not in inside))
-        packs = sorted({use.operation for op in members for value in op.results for use in value.uses} - inside,
+    groups = _groups(ops)
+    for members in groups:
+        inside, sources = closure(members)
+        moves = sorted(inside, key=positions.__getitem__)
+        packs = sorted({use.operation for op in members for value in op.results for use in value.uses} - inside.keys(),
                        key=lambda op: positions.get(op, -1))
         if not sources or any(_packed_elsewhere(source, inside, groups, positions) for source in sources):
             continue
@@ -169,9 +161,9 @@ def pack_before_windows(module):
                 or any(positions.get(source.owner, -1) > positions[packs[0]] for source in sources)):
             continue
         try:
-            reads, body = computation(members, [op.inputs[0] for op in packs])
+            body = computation(members, [op.inputs[0] for op in packs])[1]
             before = trace(body.block)
-            if reads != sources or virtual_gather.window(body.block, before) is None:
+            if virtual_gather.window(body.block, before, limits) is None:
                 continue
         except InterfaceError:
             continue

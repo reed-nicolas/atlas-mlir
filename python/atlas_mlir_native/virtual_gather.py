@@ -1,38 +1,46 @@
 """One image that packs a BF16 image and gathers the windows of a convolution from its codes.
 
-The vector unit packs each tile once. The scalar core then lays the codes out in VMEM with zero padding and copies the
-codes of one window after another into a band of 32 rows, which goes out as complete tiles. The codes reach no address,
-no size, and no branch, so one path serves every input.
+The scalar core lays the packed codes out in VMEM with zero padding and copies the codes of one window after another into
+a band of 32 rows, which goes out as complete tiles. The codes reach no address, no size, and no branch.
 """
 from dataclasses import dataclass, replace
 from math import prod
 
 import numpy as np
 
+from .launch_link import SLOT_BYTES as SPACING  # A product image can share each tile's address.
 from .virtual_quantizer import BF16, FP8, PORT, SLOT, STATE, Builder
 
-CODES = PORT // 2     # the bytes of one tile of codes
-SPACING = 4096        # one LUI states each tile's address, so a product image can share it
-SLOT_WINDOW = 245760  # the bytes of VMEM that a straight image has for its slots
-OFFSETS = 2048        # a scalar access adds up to this many bytes to its register
-IMAGE_BYTES = 65536   # half of the instruction memory, so that images of products share its launch
+CODES = PORT // 2  # the bytes of one tile of codes
+
+
+def limits(design):
+    """The bytes that an image can use for its slots and for its words, and that a scalar load can add to its register.
+
+    The words get half of the instruction memory, so that images of products share the launch.
+    """
+    from atlas_mlir.image_graph import image_capacity
+
+    capacity, load = image_capacity(design), next(row for row in design.isa["instructions"] if row["id"] == "LBU")
+    if capacity["slot_bytes"] != PORT or capacity["tile_bytes"] != CODES:
+        raise ValueError("a gather is written for tiles of another size than those of the design")
+    return capacity["spill_bytes"], capacity["imem_bytes"] // 2, load["operand_domains"][0]["maximum"] + 1
 
 
 @dataclass(frozen=True)
 class Spread:
     """Rows of output pixels that lie apart, so that the same row of neighbouring tiles holds neighbouring pixels.
 
-    A tile holds LINES of pixels, the STEP apart, from its first pixel on, which is its place in the GRID. A pixel
-    beyond the output leaves its row blank. ORDER names the place of each tile that comes out.
+    A tile holds LINES of pixels, the STEP apart, from its place in the GRID on, and ORDER names these places. A pixel
+    beyond the output leaves its row blank.
     """
     lines: tuple[int, int]
     step: tuple[int, int]
     grid: tuple[int, int]
     order: tuple[int, ...]
 
-    def fits(self, out):
-        return (prod(self.lines) <= 32 and sorted(self.order) == list(range(prod(self.grid)))
-                and all(grid <= size for grid, size in zip(self.grid, out)))
+    def fits(self):
+        return prod(self.lines) <= 32 and sorted(self.order) == list(range(prod(self.grid)))
 
     def rows(self, out):
         """The output pixel of each row of the tiles, or -1 for a blank row."""
@@ -46,9 +54,8 @@ class Spread:
 class Window:
     """The windows of one image in rows, each in channel, height, and width order. Zeros complete the tiles.
 
-    PAD counts the zeros before the image, and AFTER the zeros behind it where they differ. The rows follow the output
-    pixels unless they are spread. The image comes as tiles in memory order. If it is CUT, they are the tiles of a
-    matrix whose rows are the lines of the image, one channel after another.
+    AFTER counts the zeros behind the image where PAD, those before it, differs. The image comes as tiles in memory
+    order. If it is CUT, they are the tiles of a matrix whose rows are the lines of the image, channel after channel.
     """
     channels: int
     size: tuple[int, int]
@@ -96,7 +103,7 @@ class Window:
 
     @property
     def whole(self):
-        """The mask of an index into all padded planes, as PLANE is for one."""
+        """As PLANE, for all padded planes."""
         return (1 << (self.channels * prod(self.padded) - 1).bit_length()) - 1
 
     @property
@@ -114,14 +121,16 @@ class Window:
 
     @property
     def words(self):
-        """No fewer than the words of the image. A code takes one load and one store, with their addresses."""
-        return (6 * self.depth + 600 + (220 * self.across if self.cut else 0)
+        """No fewer than the words of the image. A code takes one load and one store, with their addresses, and a channel
+        takes the address of its plane."""
+        return (6 * self.depth + 3 * self.channels + 600 + (220 * self.across if self.cut else 0)
                 + (8 * sum(self.spread.lines) if self.spread else 0))
 
-    def fits(self):
+    def fits(self, limits):
+        slots, words, offsets = limits
         stages = self.across if self.cut else 1
-        return (sum(self.slots) + CODES * (stages + self.tiles[2]) <= SLOT_WINDOW and self.reach < OFFSETS
-                and 4 * self.words <= IMAGE_BYTES and (self.spread is None or self.spread.fits(self.out)))
+        return (sum(self.slots) + CODES * (stages + self.tiles[2]) <= slots and self.reach < offsets
+                and 4 * self.words <= words and (self.spread is None or self.spread.fits()))
 
     def numbers(self):
         """The number of the code at each place of the tiles, from 1 in the order of the image, or 0 for a zero."""
@@ -167,8 +176,8 @@ def _spread(found, maps):
                                         tuple((order[0] * grid[1] + order[1]).tolist())))
 
 
-def window(block, maps):
-    """The windows that a body of static moves gathers, or None if this image cannot gather them.
+def window(block, maps, limits):
+    """The windows that a body of static moves gathers, or None if no image within the LIMITS gathers them.
 
     MAPS are the numbers that Merlin traced through the body. The sizes read from its operations have to give them too.
     """
@@ -200,10 +209,10 @@ def window(block, maps):
         return None
     count = sum(-(-prod(shape) // CODES) for shape in shapes)
     for one in (found, replace(found, cut=True)):
-        if one.fits() and one.tiles[0] == count:  # An image that the moves crop has more tiles than its windows read.
+        if one.fits(limits) and one.tiles[0] == count:  # An image that the moves crop has more tiles than its windows read.
             if np.array_equal(one.numbers(), maps):
                 return one
-            if (one := _spread(one, maps)) and one.fits() and np.array_equal(one.numbers(), maps):
+            if (one := _spread(one, maps)) and one.fits(limits) and np.array_equal(one.numbers(), maps):
                 return one
     return None
 
@@ -280,7 +289,7 @@ class Program(Builder):
         return self.choose(self.cmp('ult', value, self.constant(most)), [value], [self.constant(most)])[0]
 
 
-def program(entry, base, window, scale, dense=True):
+def program(entry, base, window, scale, dense, limits):
     """The virtual program and its ports. The host writes DENSE tiles row by row, and an image writes column halves."""
     (count, rows, columns), (stride, _), (_, width) = window.tiles, window.stride, window.padded
     plane, spreads, out = prod(window.padded), window.spread, base + -(-count * PORT // SPACING) * SPACING
@@ -291,7 +300,7 @@ def program(entry, base, window, scale, dense=True):
     band = [b.slot('fp8', CODES // 4) for _ in range(columns)]
 
     def clear(slot, size):
-        words = 16 if size // 64 < OFFSETS else 32  # a launch follows a loop whose count is in its comparison
+        words = 16 if size // 64 < limits[2] else 32  # a launch follows a loop whose count is in its comparison
 
         def line(index):
             zero = c(0)

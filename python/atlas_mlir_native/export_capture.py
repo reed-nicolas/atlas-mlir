@@ -37,7 +37,7 @@ from atlas_mlir.exactness.goldens import (
     SOURCES, cumulative, hardware, last_steps, product_site, replay, resolve_unit, select_units, timestep)
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
-from . import mxu1_capture, vector_capture
+from . import mxu1_capture, vector_capture, virtual_gather
 from .export_loader import _fixtures, _json, _member, _tensors, load_export
 from .window_moves import pack_before_windows
 
@@ -1793,10 +1793,11 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
                       split=split, kept=kept, spelled=spelled)
-    from .window_panels import check_constants, check_sites, derive, panelize
+    from .window_panels import check_sites, panelize
     joined = {}
     if panels:
         joined = panelize(deployed, origins, case.outputs[0].shape if panelled else None)
+        torch.export.save(deployed, saved)
     hw, graph = hardware(), original.module()
     export = replay(hw, graph, select_units(hw, graph, bundle.metadata["fx_policy"], units))
     placed = _Reference(deployed.module(), garbage_collect_values=False)
@@ -1811,12 +1812,6 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     wrong = check_sites(export, placed, origins, joined)
     _require(not wrong and [_bytes(value) for value in logical] == expected,
              f"fixture {fixture}: authored output differs from sealed reference (source sites {wrong})")
-    derived = {}
-    if panels:
-        derived = derive(deployed, origins)
-        wrong = check_constants(deployed, derived, placed)
-        _require(not wrong, f"fixture {fixture}: derived constants differ from the captured run ({wrong})")
-        torch.export.save(deployed, saved)
     # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
     # That replay rounds the vector rows as the export does, and so does the seal's second digest of each output.
     conv = any(n.target is torch.ops.atlas.qconv2d.default for n in original.graph.nodes)
@@ -1841,7 +1836,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     row_programs = row_capture.expand_rows(converted, design)
     # On chip all images and the host share one small memory, and gathered tiles would take room there.
-    if gathers := 0 if onchip else pack_before_windows(converted.module):
+    if gathers := 0 if onchip else pack_before_windows(converted.module, virtual_gather.limits(design)):
         (output / WINDOWS).write_text(converted.mlir_text)
         converted.mlir_text = module_to_text(converted.module)
     root = output / "bundle"
@@ -1860,7 +1855,6 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "golden_seal_sha256": sha256_file(output / "goldens/seal.json"), "mxu1_replay": compared,
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
-        "derived_constants": derived,
         # The run refuses a step outside 0 to this one, by the index of its input. Atlas has no measured sine for it.
         "last_steps": [last.get(node.name) for node in graph.graph.nodes if node.op == "placeholder"],
         "host_operations": _host_operations(original, reports), "row_programs": row_programs, "gathers": gathers,
