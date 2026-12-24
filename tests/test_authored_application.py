@@ -505,7 +505,7 @@ def test_the_panels_that_stand_in_a_tensor_and_the_copies_of_the_others_give_eve
     import numpy as np
     from merlin.runtime.abi import Param
 
-    from atlas_mlir_native.authored_application import _panel_copy, _standing_panels
+    from atlas_mlir_native.authored_application import _split_source, _standing_panels
 
     record = Param("input", "bf16", (1, 50, 80))
     record = type("Record", (), dict(shape=record.shape, dtype="BF16", nbytes=record.nbytes))
@@ -518,7 +518,7 @@ def test_the_panels_that_stand_in_a_tensor_and_the_copies_of_the_others_give_eve
     whole[:50, :160] = given
     tiles = np.full((len(kept), 32, 64), 0xA5, np.uint8)
     library = _library(tmp_path, "#include <stdint.h>\n#include <string.h>\n"
-                       + _panel_copy("split_inputs", record, panels, join=False, kept=kept))
+                       + _split_source(record, panels, kept))
     pointers = (ctypes.c_void_p * len(kept))(*(tile.ctypes.data for tile in tiles))
     assert library.split_inputs(None, (ctypes.c_void_p * 1)(given.ctypes.data), pointers) == 0
     for i, place in enumerate(standing):
@@ -530,6 +530,208 @@ def test_the_panels_that_stand_in_a_tensor_and_the_copies_of_the_others_give_eve
         else:
             tile = tiles[kept.index(i)]
         assert np.array_equal(tile, whole[i // 3 * 32:][:32, i % 3 * 64:][:, :64])
+
+
+def test_a_launch_reads_only_whole_rows_of_an_argument_with_zeros_after_them():
+    from atlas_mlir_native.authored_host import source_rows
+
+    tile, names = "tensor<32x32xbf16>", ["cut", "padded", "last", "single", "joined", "mixed", "strided", "narrow", "minus", "turned",
+                                         "bytes", "exponent", "line", "read"]
+    types = [dict(bytes="tensor<32x32xf8E4M3FN>", exponent="tensor<1x1xi32>", line="tensor<32xbf16>").get(name, tile) for name in names]
+    text = f"""
+func.func @forward(%unused: {tile}, %x: tensor<1x50x96xbf16>, %y: tensor<50x96xbf16>, %z: tensor<40x33xf8E4M3FN>, %e: tensor<1x4xi32>) -> ({", ".join(types)}) {{
+  %zero = arith.constant 0.0 : bf16
+  %negative = arith.constant -0.0 : bf16
+  %flat = tensor.collapse_shape %x [[0, 1, 2]] : tensor<1x50x96xbf16> into tensor<4800xbf16>
+  %rows = tensor.expand_shape %flat [[0, 1]] output_shape [50, 96] : tensor<4800xbf16> into tensor<50x96xbf16>
+  %zeros = tensor.splat %zero : tensor<64x96xbf16>
+  %signed = tensor.splat %negative : tensor<64x96xbf16>
+  %all = tensor.insert_slice %rows into %zeros[0, 0] [50, 96] [1, 1] : tensor<50x96xbf16> into tensor<64x96xbf16>
+  %odd = tensor.insert_slice %rows into %signed[0, 0] [50, 96] [1, 1] : tensor<50x96xbf16> into tensor<64x96xbf16>
+  %cut = tensor.extract_slice %rows[0, 32] [32, 32] [1, 1] : tensor<50x96xbf16> to {tile}
+  %padded = tensor.extract_slice %all[32, 64] [32, 32] [1, 1] : tensor<64x96xbf16> to {tile}
+  %blank = tensor.splat %zero : {tile}
+  %end = tensor.extract_slice %y[49, 64] [1, 32] [1, 1] : tensor<50x96xbf16> to tensor<1x32xbf16>
+  %last = tensor.insert_slice %end into %blank[0, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %single = tensor.insert_slice %end into %blank[3, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %other = tensor.extract_slice %y[0, 0] [1, 32] [1, 1] : tensor<50x96xbf16> to tensor<1x32xbf16>
+  %joined = tensor.insert_slice %other into %cut[1, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %start = tensor.extract_slice %rows[0, 0] [32, 32] [1, 1] : tensor<50x96xbf16> to {tile}
+  %mixed = tensor.insert_slice %other into %start[0, 0] [1, 32] [1, 1] : tensor<1x32xbf16> into {tile}
+  %strided = tensor.extract_slice %rows[0, 0] [32, 32] [1, 2] : tensor<50x96xbf16> to {tile}
+  %few = tensor.extract_slice %y[0, 0] [32, 9] [1, 1] : tensor<50x96xbf16> to tensor<32x9xbf16>
+  %narrow = tensor.insert_slice %few into %blank[0, 0] [32, 9] [1, 1] : tensor<32x9xbf16> into {tile}
+  %minus = tensor.extract_slice %odd[32, 64] [32, 32] [1, 1] : tensor<64x96xbf16> to {tile}
+  %empty = tensor.empty() : {tile}
+  %turned = linalg.transpose ins(%cut : {tile}) outs(%empty : {tile}) permutation = [1, 0]
+  %bytes = tensor.extract_slice %z[1, 1] [32, 32] [1, 1] : tensor<40x33xf8E4M3FN> to tensor<32x32xf8E4M3FN>
+  %exponent = tensor.extract_slice %e[0, 1] [1, 1] [1, 1] : tensor<1x4xi32> to tensor<1x1xi32>
+  %line = tensor.extract_slice %flat[96] [32] [1] : tensor<4800xbf16> to tensor<32xbf16>
+  func.return {", ".join("%" + ("cut" if name == "read" else name) for name in names)} : {", ".join(types)}
+}}"""
+    # The row of %y in the mixed tile has the same place in its tensor as the row of %x that it covers.
+    found = dict(zip(names, source_rows(text, set(range(len(names) - 1)), 32), strict=True))
+    assert {name: source for name, source in found.items() if source} == dict(
+        cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
+
+
+def test_the_rows_of_a_tile_are_steps_only_if_every_word_after_them_is_zero():
+    import numpy as np
+
+    from atlas_mlir_native.authored_host import _ARGUMENT, _row_steps
+
+    places = np.full((4, 8), -1)
+    places[:2] = (1 << _ARGUMENT) + 5 + 20 * np.arange(2)[:, None] + np.arange(8)
+    assert _row_steps(places, 2) == (1, 10, 40, 2)
+    late, gap, back, other = places.copy(), places.copy(), places[[1, 0, 2, 3]], places.copy()
+    late[3, 7], gap[1, 4] = 0, -1
+    other[1] += 1 << _ARGUMENT
+    assert [_row_steps(tile, 2) for tile in (late, gap, back, other, np.full((4, 8), -1))] == [None] * 5
+
+
+def test_a_region_that_only_joins_tiles_tells_where_their_rows_go():
+    from atlas_mlir_native.authored_host import joined_rows
+    from merlin.compiler.frontend import ir
+    from merlin.runtime.host_phase import outline_host
+
+    tile = "tensor<32x32xbf16>"
+
+    def region(result, body, shape="1x40x64"):
+        return f"""
+func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}, %d: {tile}) -> tensor<{shape}xbf16> {{
+  %top = tensor.concat dim(1) %a, %b : ({tile}, {tile}) -> tensor<32x64xbf16>
+  %empty = tensor.empty() : tensor<32x64xbf16>
+  %half = tensor.insert_slice %c into %empty[0, 0] [32, 32] [1, 1] : {tile} into tensor<32x64xbf16>
+  %low = tensor.insert_slice %d into %half[0, 32] [32, 32] [1, 1] : {tile} into tensor<32x64xbf16>
+  %all = tensor.concat dim(0) %top, %low : (tensor<32x64xbf16>, tensor<32x64xbf16>) -> tensor<64x64xbf16>
+{body}
+  func.return {result} : tensor<{shape}xbf16>
+}}"""
+
+    cut = "  %cut = tensor.extract_slice %all[0, 0] [40, 64] [1, 1] : tensor<64x64xbf16> to tensor<40x64xbf16>\n"
+    view = "  %out = tensor.expand_shape %{} [[0, 1], [2]] output_shape [1, 40, 64] : tensor<40x64xbf16> into tensor<1x40x64xbf16>"
+    assert joined_rows(region("%out", cut + view.format("cut"))) == [
+        (0, 128, 32, 64), (64, 128, 32, 64), (32 * 128, 128, 8, 64), (32 * 128 + 64, 128, 8, 64)]
+    # Merlin returns a reshaped join in the memory of the result, and its parser does not know this operation.
+    text = region("%out", cut + view.format("cut"))
+    block = ir.entry_function(ir.parse(text)).body.block
+    *steps, last = block.ops
+    outlined = outline_host(block.args, last.operands, steps)
+    assert "bufferization.materialize_in_destination" in outlined and joined_rows(outlined) == joined_rows(text)
+    # Its other form writes into a buffer and returns nothing.
+    into = ("  %m = \"memref.alloc\"() : () -> memref<40x64xbf16>\n"
+            "  \"bufferization.materialize_in_destination\"(%cut, %m) : (tensor<40x64xbf16>, memref<40x64xbf16>) -> ()\n")
+    assert joined_rows(region("%out", cut + into + view.format("cut"))) == joined_rows(text)
+    narrow = "  %out = tensor.extract_slice %all[0, 0] [64, 40] [1, 1] : tensor<64x64xbf16> to tensor<64x40xbf16>"
+    assert joined_rows(region("%out", narrow, "64x40")) == [(0, 80, 32, 64), (64, 80, 32, 16), (2560, 80, 32, 64), (2624, 80, 32, 16)]
+    late = "  %out = tensor.extract_slice %all[8, 0] [40, 64] [1, 1] : tensor<64x64xbf16> to tensor<40x64xbf16>"
+    turned = ("  %e = tensor.empty() : tensor<64x64xbf16>\n"
+              "  %out = linalg.transpose ins(%all : tensor<64x64xbf16>) outs(%e : tensor<64x64xbf16>) permutation = [1, 0]")
+    twice = "  %out = tensor.concat dim(0) %top, %top : (tensor<32x64xbf16>, tensor<32x64xbf16>) -> tensor<64x64xbf16>"
+    padded = ("  %zero = arith.constant 0.0 : bf16\n  %zeros = tensor.splat %zero : tensor<65x64xbf16>\n"
+              "  %out = tensor.insert_slice %all into %zeros[0, 0] [64, 64] [1, 1] : tensor<64x64xbf16> into tensor<65x64xbf16>")
+    for body, shape in ((late, "40x64"), (turned, "64x64"), (twice, "64x64"), (padded, "65x64")):
+        assert joined_rows(region("%out", body, shape)) is None
+    assert joined_rows(region("%top", "", "32x64")) is None  # Two tiles are not in it.
+    more = region("%all", "", "64x64").replace("-> tensor<64x64xbf16> {", f"-> (tensor<64x64xbf16>, {tile}) {{")
+    assert joined_rows(more.replace("return %all : tensor<64x64xbf16>", f"return %all, %a : tensor<64x64xbf16>, {tile}")) is None
+
+
+def test_a_chain_of_inserts_keeps_one_array_and_changes_no_join_that_is_read_again():
+    import numpy as np
+
+    from atlas_mlir_native.authored_host import _places
+    from merlin.compiler.frontend import ir
+
+    row, all_ = "tensor<1x4xbf16>", "tensor<4x4xbf16>"
+    steps = "\n".join(f"  %{i + 1} = tensor.insert_slice %r{i} into %{i}[{i}, 0] [1, 4] [1, 1] : {row} into {all_}" for i in range(4))
+    block = ir.entry_function(ir.parse(f"""
+func.func @forward({", ".join(f"%r{i}: {row}" for i in range(4))}) -> ({all_}, {all_}) {{
+  %0 = tensor.empty() : {all_}
+{steps}
+  %again = tensor.insert_slice %r0 into %2[3, 0] [1, 4] [1, 1] : {row} into {all_}
+  func.return %4, %again : {all_}, {all_}
+}}""")).body.block
+    places, values = _places(block), [op.results[0] for op in block.ops if op.results]
+    # Two steps read the second join, so it stays. The third one goes on in the array of the last one.
+    assert [value in places for value in values] == [True, False, True, False, True, True]
+    rows = [place[:, 0] >> 40 for place in (places[values[k]] for k in (2, 4, 5))]
+    assert np.array_equal(rows, [[0, 1, -1, -1], [0, 1, 2, 3], [0, 1, -1, 0]])
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_the_output_is_joined_from_the_ports_on_the_board_and_from_the_tiles_in_the_check(tmp_path, check):
+    """Each place holds other bytes, so that the join shows where it reads. One tile has no port, one has rank 3, and two are
+    not whole, of which one is narrower than half a row. The last one has rows of 33 bytes."""
+    import ctypes
+
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _TRANSFER, _join_source
+    from merlin.runtime.abi import Param
+
+    base, random = 0x90000000, np.random.default_rng(0)
+    halves, plain = (dict(layout=layout) for layout in ("bf16_column_halves", "row_major"))
+    ports = [dict(halves, address=base), dict(plain, address=base + 2048), None, dict(halves, address=base + 4096),
+             dict(plain, address=base + 6144), dict(halves, address=base + 8192)]
+    kinds = [(port, Param("", "bf16", (1, 32, 32) if port is ports[3] else (32, 32))) for port in ports] + [(None, Param("", "f8E4M3FN", (2, 33)))]
+    step = 2 * 64 + 40  # two whole tiles beside one with 20 of 32 columns in 32 rows, and with 10 in the 13 rows below
+    parts = [(top * step + left, step, rows, cols) for top, rows, end in ((0, 32, 40), (32, 13, 20))
+             for left, cols in ((0, 64), (64, 64), (128, end))] + [(45 * step, step, 2, 33)]
+    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * check + f"""#define _GNU_SOURCE
+#include <sys/mman.h>
+#include "atlas_host.c"
+{_TRANSFER % 2048}{_join_source(kinds, parts)}
+int run(const uint8_t *ports, void *const *list) {{
+  void *at = mmap((void *){base}ul, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (at != (void *){base}ul) return -1;
+  memcpy(at, ports, 16384);
+  join_outputs(0, list);
+  munmap(at, 16384);
+  return 0;
+}}
+""")
+    ports = random.integers(0, 256, 16384, np.uint8)
+    tiles = [random.integers(0, 256, (rows, 64 if rows == 32 else 33), np.uint8) for rows in (32,) * 6 + (2,)]
+    out = np.full(47 * step + 64, 0xA5, np.uint8)
+    pointers = (ctypes.c_void_p * 8)(*(tile.ctypes.data for tile in tiles), out.ctypes.data)
+    assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
+    grid = out[:47 * step].reshape(47, step)
+    for (port, _), tile, (first, _, rows, cols) in zip(kinds, tiles, parts, strict=True):
+        if port and not check:
+            tile = ports[port["address"] - base:][:2048]
+            tile = tile.reshape(2, 32, 32).transpose(1, 0, 2).reshape(32, 64) if port["layout"] == "bf16_column_halves" else tile.reshape(32, 64)
+        assert np.array_equal(grid[first // step:][:rows, first % step:][:, :cols], tile[:rows, :cols])
+    assert (out[47 * step:] == 0xA5).all() and (grid[32:45, 148:] == 0xA5).all() and (grid[45:, 33:] == 0xA5).all()
+
+
+def test_a_launch_leaves_the_tiles_of_the_join_in_their_ports():
+    from atlas_mlir_native.authored_application import _placed_source
+
+    launch = _launch(_PORTS)
+    plain, left = (_placed_source("phase", launch, 32, [0] * 4, (0, 0), left=which) for which in ((), (0,)))
+    table = plain.split("writes[] = {{")[1].split("}};")[0].split("}, {")
+    assert f"writes[] = {{{{{table[1]}}}, {{{table[0]}}}}};" in left
+    board, check = left.split("#ifdef ATLAS_FILL_UNREAD")[0], left.split("#ifdef ATLAS_FILL_UNREAD")[1]
+    assert "move(ctx, ports, writes, 1, outputs, 0)" in board and "move(ctx, ports, writes + 1, 1, outputs, 0)" in check
+
+
+def test_a_tile_that_another_step_or_the_output_reads_leaves_its_port():
+    from atlas_mlir_native.authored_application import _held_ports
+    from merlin.compiler.frontend import ir
+
+    tile, names = "tensor<32x32xbf16>", ["joined", "twice", "both", "host", "returned"]
+    block = ir.entry_function(ir.parse(f"""
+func.func private @region({tile}, {tile}) -> {tile}
+func.func private @join({", ".join([tile] * 5)}) -> {tile}
+func.func @forward({", ".join(f"%{name}: {tile}" for name in names)}) -> ({tile}, {tile}) {{
+  %a = func.call @region(%both, %host) : ({tile}, {tile}) -> {tile}
+  %b = func.call @join(%joined, %twice, %twice, %both, %a) : ({", ".join([tile] * 5)}) -> {tile}
+  func.return %b, %returned : {tile}, {tile}
+}}""")).body.block
+    results = list(zip(block.args, names, strict=True))
+    assert list(_held_ports(results, list(block.ops)[1]).values()) == ["joined", "twice"]
+    assert list(_held_ports(results, block.last_op).values()) == ["returned"]
 
 
 def test_the_code_of_a_launch_does_not_grow_with_its_ports():
