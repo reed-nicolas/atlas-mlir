@@ -398,7 +398,7 @@ def _plan(owners, values, words, calls, returned):
     place = torch.zeros(1024 * len(panels) + 1, dtype=torch.long)
     place[lanes] = torch.nonzero(held > 0).reshape(-1) + 1  # for each panel lane, where it lies in the old tiles
     spans = {}
-    if reduces:  # Each row of a panel must be one whole row of an old tile, over padding that the reduction masks.
+    if reduces:  # Each row of a panel must hold a row of the old tiles from its start, and the word 0 beside it.
         spelled = isinstance(calls[0].args[0], (list, tuple))
         width, heads, groups = calls[0].args[2] if spelled else 32, {}, {}
         count = math.ceil(width / 32)
