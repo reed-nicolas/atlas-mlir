@@ -5,7 +5,7 @@ reads what an earlier one stored, and moves the port addresses to these places. 
 VMEM for a tensor that only this launch reads. A counted loop steps through its ports from one constant, so the ports of
 a range that `loop` names in the ABI move as one piece.
 """
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
@@ -236,8 +236,9 @@ def place_launches(groups, images, design, moves, slots=None):
             free += [(k, i, ports[i]["bytes"]) for start, _, piece in _pieces(image.abi) if start not in still for i in piece]
         while True:
             placed[number] = _addresses(calls, members, fixed, base, whole)
-            spans = [(at, at + size) for k, i, size in free for at in [placed[number][k][i]]]
-            taken = [end for begin, end in live.values() if any(begin < stop and start < end for start, stop in spans)]
+            spans = sorted({(at, at + size) for k, i, size in free for at in [placed[number][k][i]]})
+            # The spans do not overlap, so only the last one that starts before a tensor ends can reach it.
+            taken = [end for begin, end in live.values() if (n := bisect_left(spans, (end,))) and spans[n - 1][1] > begin]
             if not taken:
                 break
             base = -(-max(taken) // SLOT_BYTES) * SLOT_BYTES
