@@ -4,7 +4,8 @@ from merlin.compiler.frontend import ir
 import pytest
 
 from atlas_mlir import image_graph
-from atlas_mlir.image_graph import host_sites, localize_scalars, order_by_dependency, rewrite, sink_allocations
+from atlas_mlir.image_graph import host_sites, localize_scalars, order_by_dependency, sink_allocations
+from placed_text import rewrite
 
 TEXT = '''"builtin.module"() ({
   "func.func"() <{sym_name = "forward", function_type = (tensor<2xf32>) -> tensor<2xf32>}> ({
@@ -279,8 +280,8 @@ def test_an_operation_that_is_not_pure_keeps_the_order():
 
 
 def test_the_linked_graph_uses_the_order(tmp_path, monkeypatch):
-    def read(text, design):
-        raise LookupError(_steps(ir.parse(text)))
+    def read(module, design):
+        raise LookupError(_steps(module))
 
     monkeypatch.setattr(image_graph, "PlacedProgram", read)
     monkeypatch.setattr(image_graph, "pack_dense_rows", lambda module: False)  # It reads dispatches, and these are stubs.
