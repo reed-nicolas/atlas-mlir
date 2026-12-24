@@ -6,6 +6,8 @@ import json
 from math import prod
 from pathlib import Path
 import runpy
+import shutil
+import sys
 
 from . import deployment_gate, deployment_kit, deployment_link, shared_build
 from .deploy import Refusal, check_hashes, digest
@@ -390,8 +392,27 @@ class PlacedStages:
 
         return link_image_calls(linked, design=self.design, bind=bind, bind_host=bind_host)
 
+    def _refused_gathers(self, out, lowered):
+        """Return why the placement left marked gathers on the host. Refuse if one is missing without a reason."""
+        marked = _read(out / 'capture/source.json')['gathers']
+        placed = sum('moves' in row for row in _read(lowered / 'forward/context.json')['dispatches'])
+        if placed == marked:
+            return []
+        if self.shared:
+            reasons = _read(self.first / 'capture/source.json').get('refused_gathers', [])
+            missing = not reasons
+        else:
+            rows = _read(lowered / 'forward/dispatch-search.json')['refusals']
+            reasons = [row.get('reason', row['code']) for row in rows
+                       if row['code'] == 'marked_moves' or row.get('mapping') == 'gather']
+            missing = placed + len(reasons) != marked
+        if missing:
+            raise Refusal(f'the capture marks {marked} gathers, {placed} are placed, and the refusals are {reasons}')
+        return reasons
+
     def build(self, out):
         from atlas_mlir_native.authored_application import publish_placed
+        from atlas_mlir_native.export_capture import restore_windows
         from merlin.oot.repository import hooks
         from merlin.runtime.abi import signature
         from merlin.verification.numerical import load_program
@@ -408,11 +429,23 @@ class PlacedStages:
             context = lowered / 'forward/context.json'
             context.write_text(context.read_text().replace(f'{self.first}/', f'{out}/'))
             shared_build.check_values(bundle, lowered, self.design)
-        if not self.shared:
+
+        def lower():
             report = hooks.lower(root, bundle, [self.design], lowered, check_level='final',
                                  elements=frozenset({'bf16', 'f8E4M3FN'}))
             if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
                 raise Refusal('authored placement did not pass final verification')
+
+        if not self.shared:
+            lower()
+        if reasons := self._refused_gathers(out, lowered):
+            # A gather that stays on the host would hand on codes there, which no captured value holds. So the host
+            # gathers every window of this deploy, from the program before the PACKs traded places.
+            print(f'the host gathers the windows, the placement refused a gather: {reasons}', file=sys.stderr)
+            restore_windows(out / 'capture', reasons)
+            if not self.shared:  # The first fixture has lowered the restored program.
+                shutil.rmtree(lowered)
+                lower()
         interface = lowered / 'forward/interface.mlir'
         linked, regions = self._compile(interface, compiled)
         self.invoke = self._bind(linked, regions)
@@ -493,6 +526,9 @@ class PlacedStages:
         sites = [r['site'] for r in source['reports'] if r['status'] == 'replaced']
         moved = set().union(*self.moves.values())
         planned, self.gathers = source['host_operations'], source['gathers']
+        self.refused_gathers = source.get('refused_gathers', [])
+        if len(self.moves) != self.gathers:
+            raise Refusal(f'the capture marks {self.gathers} gathers, and {len(self.moves)} are placed')
         # An operation without a captured call, such as a flatten, stays with the host.
         self.moved_ops = [op for op in planned if (names := source['lineage'][op['site']]) and moved.issuperset(names)]
         self.host_ops = [op for op in planned if op not in self.moved_ops]
@@ -699,7 +735,7 @@ class PlacedStages:
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
-            if hosts or self.folded or self.lane_ports:
+            if hosts or self.folded or self.lane_ports or self.moves:
                 # The captured program must itself reproduce the independent replay.
                 if deployed is None:
                     deployed = torch.export.load(context['out'] / 'capture/deployed.pt2')
@@ -787,7 +823,7 @@ class PlacedStages:
         gate.verify()
         placed = dict(fixture=self.fixture, compile_sha256=self.identity, groups=self.groups,
                       sites_on_atlas=self.sites, moves_on_atlas=self.moved_ops, host_ops=self.host_ops,
-                      gathers=dict(marked=self.gathers, placed=len(self.moves)),
+                      gathers=dict(marked=self.gathers, placed=len(self.moves), refused=self.refused_gathers),
                       launch_ceiling=len(programs), runs=runs,
                       launches=[dict(launch.record, strict_memory_sha256=strict[i]) for i, launch in enumerate(self.launches)],
                       units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
