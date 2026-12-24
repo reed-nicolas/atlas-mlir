@@ -18,7 +18,7 @@ from itertools import combinations
 import struct
 
 from check_delay_floors import _HALTS, _SCALAR_LOADS, _registers, _signed12, branch_targets, check_floors, decode_image
-from transfer_calls import NOP, written_out
+from transfer_calls import NOP, TooFar, written_out
 
 TILE, LINE, HALF, CHANNELS = 1024, 64, 32, 4
 QUIET = 16  # Words after which the result of a scalar load has arrived.
@@ -265,7 +265,7 @@ def _distance(name, words):
         return {"immediate_10_1": words & 0x3FF, "immediate_11": words >> 10 & 1, "immediate_19_12": words >> 11 & 0xFF,
                 "immediate_20": words >> 19 & 1}
     if not -(1 << 11) <= words < 1 << 11:
-        raise ValueError(f"a branch over {words} words")
+        raise TooFar(f"a branch over {words} words")
     return {"immediate_4_1": words & 0xF, "immediate_10_5": words >> 4 & 0x3F, "immediate_11": words >> 10 & 1,
             "immediate_12": words >> 11 & 1}
 
@@ -442,7 +442,8 @@ def _routine(modes, name, registers):
 def call_blocks(design, image):
     """Replace commands in straight code by calls. Return the new image, its record, and the new place of each word.
 
-    An image that keeps its form comes back with the reason in place of the record.
+    An image that keeps its form comes back with the reason in place of the record. One that `check_calls` refuses is a
+    fault of this step, and raises.
     """
     program = _Program(design, image)
     words, before, live = program.words, _before(program), program.live()
@@ -504,7 +505,11 @@ def call_blocks(design, image):
     code = [_encode(program.modes, "DELAY", {"cycles": min(words[pc][1]["cycles"] + longer[pc], 4095)}) if pc in longer
             else word for pc, word in enumerate(program.code)]
     while True:
-        result, record, places = _with_calls(program, code, sites, gone, lead, (triple, chosen))
+        try:
+            result, record, places = _with_calls(program, code, sites, gone, lead, (triple, chosen))
+            written_out([word for word, in struct.iter_unpack("<I", result)])
+        except TooFar as error:
+            return image, str(error), None
         extra = (len(result) - len(image)) // 4
         if saved(sites) < 2 * WORD_CYCLES * extra:
             return image, f"{extra} more words cost more than half of what the calls save", None

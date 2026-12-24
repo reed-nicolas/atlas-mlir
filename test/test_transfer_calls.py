@@ -393,3 +393,17 @@ def test_a_loop_of_loads_and_calls_stand_in_one_image(design):
     code[places[start + size - 1]] = NOP
     with pytest.raises(ValueError):
         line_loads.check_calls(design, looped, pack(design, code), record)
+
+
+def test_a_loop_whose_branch_could_not_span_its_calls_keeps_its_words(design):
+    import test_line_loads as loops
+
+    for count in (8, 40):
+        words, _, _ = loops.before(behind=[word for step in range(count) for word in (
+            lui(4, 8), lui(7, (DRAM >> 12) + step), delay(8), move(STORE, step % 4), wait(step % 4))])
+        old = pack(design, words[:-1])
+        new, record, places = line_loads.call_blocks(design, old)
+        if count == 8:
+            assert places and len(record["calls"]) == 24
+        else:
+            assert new == old and places is None and "a branch over -" in record and "with the calls written out" in record

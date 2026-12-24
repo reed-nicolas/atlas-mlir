@@ -2268,7 +2268,7 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
     ("refused", "word 7: another size"),
 ])
 def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch, trouble, reason):
-    """An image keeps its words where the calls do not fit, or do not pay, and its record says why."""
+    """An image keeps its words where the calls do not fit, and its record says why. A refused call stops the build."""
     import struct
     import subprocess
     import sys
@@ -2290,9 +2290,10 @@ def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch
     if trouble == "room":
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
     elif trouble == "refused":
-        def refused(design, image):
+        # The check of the step finds a fault in it, and the build stops.
+        def refused(*args):
             raise ValueError(reason)
-        monkeypatch.setattr(image_compiler, "call_blocks", refused)
+        monkeypatch.setattr(sys.modules["line_loads"], "check_calls", refused)
     elif trouble == "cycles":
         def limited(tiles, image, abi):
             if any(word & 0x707F == 0x67 for word, in struct.iter_unpack("<I", image)):
@@ -2300,7 +2301,14 @@ def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch
             return check_loop(tiles, image, abi)
         monkeypatch.setattr(image_compiler, "check_loop", limited)
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
-    image_compiler.compile_image(tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image", bin_dir())
+    build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
+                    bin_dir())
+    if trouble == "refused":
+        with pytest.raises(ValueError, match=reason):
+            build()
+        assert not (tmp_path / "image").exists()
+        return
+    build()
     image = load_image(tmp_path / "image/compile.json", design)
     record, called = image.record, image.record.get("transfer_calls")
     assert ("loop" in image.abi) == (trouble == "cycles") and bool(called) == (trouble is None)
