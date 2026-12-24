@@ -12,7 +12,6 @@ from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from . import row_capture, vector_capture  # register the row and lane calls
-from .export_capture import _MINUS_ONE
 
 _LANES = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.atlas_contract.sub_bf16.default, torch.ops.atlas_contract.relu_bf16.default)
@@ -101,12 +100,6 @@ def _one_nan(value):
     return all(v.target in _ONE_NAN for v in made) and not any(map(_rounds, layout))
 
 
-def _negated(node):
-    """Return the operand that a call multiplies by minus one, or None."""
-    if node.target == torch.ops.atlas_contract.mul_bf16.default and node.args[1:] == (None, _MINUS_ONE):
-        return node.args[0]
-
-
 def _words(values, constants=()):
     """Return the grades met so far, and a function that grades the word that may stand on each lane of a value.
 
@@ -120,11 +113,8 @@ def _words(values, constants=()):
             return held[0].t()
         if target in ("pack_fp8", "pack_scaled"):
             return held[0] // 2 * 2
-        # The minimum of a power and a mask. No power is below zero, so it is the word 0 where the mask is.
-        if (largest := _negated(node)) is not None and largest.target == _LARGEST:
-            power, mask = map(_negated, largest.args)
-            if power is not None and power.target == _POWER and mask is not None:
-                return 2 * (words(mask) > 0).to(torch.uint8)
+        if target == "min_bf16" and node.args[0].target == _POWER:  # No power is below zero.
+            return 2 * (held[1] > 0).to(torch.uint8)
         if target == "mul_bf16" and len(held) == 2:  # Zero takes the other sign, and with an infinity it is a NaN.
             low, high = torch.minimum(*held), torch.maximum(*held)
             return torch.where(low < 2, high.clamp(max=1), 2)

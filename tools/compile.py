@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The RTL VFP8PACK (atlas_mlir_native.pack_lane) clamps overflow to 0x7E or 0xFE and flushes
 # underflow and NaN to +0, so an in-image pack writes exponent fields 1 to 15 and no NaN code.
 PACK_EXPONENT_FIELDS = (1, 15)
-BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max"}
+BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max", "minimum": "min"}
 
 
 sys.path.insert(0, str(ROOT / "python"))
@@ -355,7 +355,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             turned.add(source)
         if binary_sites is not None:
             source = (sites or {}).get(pc)
-            if name in ("VMUL_BF16", "VADD_BF16", "VSUB_BF16", "VMAX_BF16"):
+            if name in ("VMUL_BF16", "VADD_BF16", "VSUB_BF16", "VMAX_BF16", "VMIN_BF16"):
                 if source not in binary_sites or name != binary_sites[source][0] or source in binary_words:
                     raise ValueError(f"word {pc}: {name} differs from verified source {source}")
                 _, index, bits = binary_sites[source]

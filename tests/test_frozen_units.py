@@ -2165,8 +2165,7 @@ def test_a_power_reads_the_peak_itself_only_behind_the_marker_of_the_quantizer(c
 def _beside_minus_zero(scale, rows, columns):
     """The minimum with a mask that holds -0.0 beside the product, so the scale is no word 0 there."""
     limit = _first(torch.full((rows, columns), -math.inf, dtype=torch.bfloat16), rows, columns)
-    negated = [_call.mul_bf16(x, None, 0xbf80) for x in (scale, _call.mul_bf16(limit, None, 0xbf80))]
-    return _call.mul_bf16(_call.max_bf16(*negated), None, 0xbf80)
+    return _call.min_bf16(scale, _call.mul_bf16(limit, None, 0xbf80))
 
 
 @pytest.mark.parametrize("factor, keys, taken", [

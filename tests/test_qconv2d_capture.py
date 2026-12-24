@@ -1049,12 +1049,13 @@ def test_another_pool_stays_on_the_host(design, tmp_path, monkeypatch, options, 
     assert [reason in host["reason"] for host in hosts if host["site"] == site.name] == [True]
 
 
-def test_the_maximum_orders_words_as_the_vpu_does():
-    from atlas_mlir_native.vector_capture import max_bf16
+def test_the_maximum_and_the_minimum_order_words_as_the_vpu_does():
+    from atlas_mlir_native.vector_capture import max_bf16, min_bf16
 
     words = torch.tensor([0, -0x8000, 1, -0x7fff, 0x7f80, -0x80, 0x7fc0, -0x40, 0x3f80, -0x4080], dtype=torch.int16)
     x, y = (w.contiguous().view(torch.bfloat16) for w in torch.meshgrid(words, words, indexing="ij"))
     signed = [w.view(torch.int16).int() for w in (x, y)]
     keys = [torch.where(w < 0, -(w & 0x7fff) - 1, w) for w in signed]  # sign and magnitude, -0 below +0
-    expected = torch.where(keys[0] >= keys[1], signed[0], signed[1])
-    assert torch.equal(max_bf16(x, y).view(torch.int16).int(), expected)
+    larger = keys[0] >= keys[1]
+    assert torch.equal(max_bf16(x, y).view(torch.int16).int(), torch.where(larger, signed[0], signed[1]))
+    assert torch.equal(min_bf16(x, y).view(torch.int16).int(), torch.where(larger, signed[1], signed[0]))

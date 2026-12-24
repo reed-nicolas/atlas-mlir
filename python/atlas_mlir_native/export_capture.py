@@ -43,7 +43,6 @@ from .window_moves import pack_before_windows
 
 FP8 = torch.float8_e4m3fn
 BF16 = torch.bfloat16
-_MINUS_ONE = 0xbf80  # as a BF16 word
 _WINDOWS = (torch.ops.aten.im2col.default, torch.ops.aten.permute.default, torch.ops.aten.reshape.default)
 _LANES = {torch.ops.aten.mul.Tensor: torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.aten.neg.default: torch.ops.atlas_contract.mul_bf16.default,
@@ -315,12 +314,13 @@ class _HostPanels(torch.nn.Module):
 
 
 def _beside(scale, rows, columns):
-    """Zero a scale beside the rows and columns of a product, where an infinite one would leave a NaN."""
-    # The minimum with infinity inside and zero beside it, as the negative of the maximum of the negatives.
+    """Zero a scale beside the rows and columns of a product, where an infinite one would leave a NaN.
+
+    One NaN beside a short softmax row makes the whole row NaN.
+    """
     limit = torch.nn.functional.pad(torch.ops.aten.full.default([rows, columns], math.inf, dtype=BF16),
                                     (0, 32 - columns, 0, 32 - rows))
-    negatives = (vector_capture.mul_bf16(value, None, _MINUS_ONE) for value in (scale, limit))
-    return vector_capture.mul_bf16(vector_capture.max_bf16(*negatives), None, _MINUS_ONE)
+    return vector_capture.min_bf16(scale, limit)
 
 
 class HeadProduct(torch.nn.Module):
@@ -1170,12 +1170,7 @@ def lineage(source, deployed, reports, bindings, design, *, ports=False, panelle
             head, place = divmod(index, len(scales) // heads)
             size = min(32, rows - place // -(-columns // 32) * 32), min(32, columns - place % -(-columns // 32) * 32)
             if size != (32, 32):
-                def negated(value):
-                    value, *minus = claim(value, torch.ops.atlas_contract.mul_bf16.default)
-                    _require(minus == [None, _MINUS_ONE], "changed live scale beside the product")
-                    return value
-
-                scale, limit = map(negated, claim(negated(scale), torch.ops.atlas_contract.max_bf16.default))
+                scale, limit = claim(scale, torch.ops.atlas_contract.min_bf16.default)
                 limit, *padding = claim(limit, aten.pad.default)
                 _require(padding == [[0, 32 - size[1], 0, 32 - size[0]]]
                          and claim(limit, aten.full.default, {"dtype": BF16}) == ([*size], math.inf),
