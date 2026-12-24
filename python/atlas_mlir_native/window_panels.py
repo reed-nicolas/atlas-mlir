@@ -114,7 +114,8 @@ def _words(values, constants=()):
         if str(node.target) == _PRODUCT:  # Lane (i, j) sums row i of the left codes times row j of the right ones.
             grade = 2 * (held[0].int() @ held[1].int().t() > 0).to(torch.uint8)
             return torch.maximum(grade, held[2]) if len(held) == 3 else grade
-        if target == "aten.mul.Tensor" and str(getattr(node.args[0], "target", "")) == _PRODUCT:
+        if target == "relu_bf16" or target == "aten.mul.Tensor" and (
+                str(getattr(node.args[0], "target", "")) == _PRODUCT):
             return held[0]  # The literal that restores a product is a power of two.
         if target == "mul_bf16" and node.args[2] & 0x7f80 != 0x7f80:  # A finite literal gives zero its sign.
             return held[0].clamp(min=node.args[2] >> 15)
@@ -213,7 +214,7 @@ def _beside(held, words, returned):
             lanes = sum(map(mask, node.all_input_nodes), mask(node))
         elif str(node.target) == _PRODUCT:
             (left, right), partial = map(mask, node.args[:2]), map(mask, node.args[6:])
-            codes, weights = left | (words(node.args[0]) > 0), right | (words(node.args[1]) > 0)
+            codes, weights = words(node.args[0]) > 0, right | (words(node.args[1]) > 0)
             lanes = sum(partial, left.int() @ weights.int().t() + codes.int() @ right.int().t()) > 0
         else:
             return None
