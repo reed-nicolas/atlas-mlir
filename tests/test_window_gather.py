@@ -304,6 +304,8 @@ def _deploy(path, build, shapes, spoil=None):
         if spoil:  # A new process would not see the changes that this one makes to its modules.
             for module in (deployment_link, image_graph):
                 patch.setattr(module, "worker_pool", ThreadPoolExecutor)
+            loads, load = ThreadPoolExecutor(1), torch.export.load  # Torch refuses two loads at a time in one process.
+            patch.setattr(torch.export, "load", lambda path: loads.submit(load, path).result())
         root = deploy(path / "source", out=path / "deployment")
     placed = json.loads((root / "kit/qualification/check.json").read_text())["placed"]
     assert any(compared) == bool(placed["moves_on_atlas"])
