@@ -13,7 +13,7 @@ from . import deployment_gate, deployment_kit, deployment_link, shared_build
 from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
-BF16_HALF_ROW_BYTES = 64 // 2
+HALF_LINE_BYTES = 64 // 2  # Of DRAM, and half a row of BF16.
 
 
 def direct_ports(tensors, ports):
@@ -812,17 +812,13 @@ class PlacedStages:
                 if (bound.compile_sha256 != image.compile_sha256 or run['executable_sha256'] != runner_sha
                         or run['image_sha256'] != image.record['device_image']['sha256']):
                     raise Refusal(f'placed {label} launch differs from the deployed image')
-                expected_dma, loop = Counter(), image.abi.get('loop', {})
-                # A loop may load its streamed tiles by shorter transfers.
-                streamed = (range(loop['streamed_base'], loop['streamed_base'] + loop['streamed_bytes'])
-                            if 'streamed_transfer_bytes' in loop else ())
-                for op, role in [('load', 'inputs'), ('store', 'outputs')]:
-                    for port in image.abi[role]:
-                        size = (BF16_HALF_ROW_BYTES if port['layout'] == 'bf16_row' else
-                                loop['streamed_transfer_bytes'] if port['address'] in streamed else port['bytes'])
-                        for offset in range(0, port['bytes'], size):
-                            expected_dma[op, port['address'] + offset, size] += 1
-                if Counter((d['op'], d['addr'], d['bytes']) for d in run['dma']) != expected_dma:
+                # A block may move by shorter transfers, so both sides are cut into the shortest ones.
+                expected_dma = Counter((op, port['address'] + offset)
+                                       for op, role in [('load', 'inputs'), ('store', 'outputs')]
+                                       for port in image.abi[role] for offset in range(0, port['bytes'], HALF_LINE_BYTES))
+                if (any(d['bytes'] % HALF_LINE_BYTES for d in run['dma'])
+                        or Counter((d['op'], d['addr'] + offset) for d in run['dma']
+                                   for offset in range(0, d['bytes'], HALF_LINE_BYTES)) != expected_dma):
                     raise Refusal('placed DMA traffic differs from the bound ports')
                 timings.append(run)
             for rows in deployment_link._parallel(frames, range(len(trace))).values():

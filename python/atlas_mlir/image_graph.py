@@ -1088,6 +1088,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
+    for symbol, (_, record) in images.items():
+        if kept := json.loads(record.read_text()).get("transfer_calls_kept"):
+            print(f"{symbol} moves its blocks without calls: {' '.join(kept.split())}", file=sys.stderr)
     unlinked = ir.parse(graph)
     entry = ir.entry_function(unlinked)
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
