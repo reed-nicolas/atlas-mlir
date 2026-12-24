@@ -122,15 +122,17 @@ Value portOf(Value tile) {
   return pack ? pack.getInput() : tile;
 }
 
-// Whether two chains end alike: the same lanes on the same literals, the same ports, and the same places of the tail.
-bool sameTail(const Chain &a, const Chain &b) {
+// Whether two chains end alike: the same lanes on the same literals, equal ports, and the same places of the tail.
+bool sameTail(const Chain &a, const Chain &b, llvm::function_ref<bool(Value, Value)> samePort) {
   auto place = [](const Chain &chain, Value v) {
     return v == chain.product ? chain.tail.size() : llvm::find(chain.tail, v.getDefiningOp()) - chain.tail.begin();
   };
   auto same = [&](Value v, Value w) {
     auto one = v.getDefiningOp<SplatOp>(), other = w.getDefiningOp<SplatOp>();
+    if (isa<BlockArgument>(v) && isa<BlockArgument>(w))
+      return samePort(v, w);
     if (one || other || isa<BlockArgument>(v) || isa<BlockArgument>(w))
-      return v == w || (one && other && one.getBits() == other.getBits());
+      return one && other && one.getBits() == other.getBits();
     return place(a, v) == place(b, w);
   };
   return same(a.result, b.result) && llvm::equal(a.tail, b.tail, [&](Operation *x, Operation *y) {
@@ -383,7 +385,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       if (auto arg = dyn_cast<BlockArgument>(v)) {
         unsigned i = arg.getArgNumber();
         if (isRow(v.getType())) {
-          auto load = VirtualInputBF16RowOp::create(b, loc, token, bf16, state, i);
+          auto load = VirtualInputBF16RowOp::create(b, loc, token, bf16, state, i, Value());
           state = load.getNext();
           return load.getValue();
         }
@@ -509,6 +511,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     uint64_t heldBytes = 0, streamedBytes = 0, heldBase = 0, streamedBase = 0, biasBase = 0, outputBase = 0;
     llvm::DenseMap<Value, unsigned> rowSlot, tileSlot;  // a tail reads a row in an indexed slot, or a whole tile
     SmallVector<uint64_t> address;                      // of each port, by argument
+    uint64_t of(Value port) const { return address[cast<BlockArgument>(port).getArgNumber()]; }
   };
 
   // The builder of a looped image, with the state token that its operations thread.
@@ -517,6 +520,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     Location loc;
     Type token, fp8, bf16;
     Value state, biasAt;
+    uint64_t biasBase = 0;               // the place in the frame that biasAt stands for
+    llvm::DenseMap<Value, Value> rowAt;  // the address of a row that does not come from its indexed slot
     Value constant(uint64_t value) { return arith::ConstantIntOp::create(b, loc, int64_t(value), 32); }
     Value offset(Value base, uint64_t bytes) {
       return bytes ? Value(arith::AddIOp::create(b, loc, base, constant(bytes))) : base;
@@ -574,7 +579,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
         return false;
     for (unsigned h = 0; h < at.held; ++h)
       for (unsigned s = 1; s < at.streamed; ++s)
-        at.fixed &= sameTail(*at.grid[h * at.streamed], *at.grid[h * at.streamed + s]);
+        at.fixed &= sameTail(*at.grid[h * at.streamed], *at.grid[h * at.streamed + s], std::equal_to<Value>());
     at.address.assign(source.getNumArguments(), 0);
     for (const Chain &chain : chains)
       for (Operation *op : chain.tail)
@@ -588,8 +593,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
           }
     at.heldBase = windowBase + at.rowSlot.size() * kAtlasBF16TileBytes;
     at.streamedBase = llvm::alignTo(at.heldBase + at.heldTiles.size() * at.heldBytes, at.streamedBytes);
-    at.biasBase =
-        llvm::alignTo(at.streamedBase + at.streamedTiles.size() * at.streamedBytes, kAtlasBF16TileBytes);
+    // The linker moves an address that a LUI alone states only by multiples of 4 KiB, so the bias tiles start at one.
+    at.biasBase = llvm::alignTo(at.streamedBase + at.streamedTiles.size() * at.streamedBytes,
+                                at.tileSlot.empty() ? kAtlasBF16TileBytes : kResultStep);
     at.outputBase = at.biasBase + at.tileSlot.size() * uint64_t(kAtlasBF16TileBytes);
     for (auto [tile, slot] : at.tileSlot)
       at.address[cast<BlockArgument>(tile).getArgNumber()] = at.biasBase + slot * uint64_t(kAtlasBF16TileBytes);
@@ -648,14 +654,60 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     return partials;
   }
 
-  // A row that a tail reads comes from its indexed slot, and a tile from its port.
+  // An ending that serves each round whose tails differ from those of `round` only in the ports they read: the rows,
+  // since the linker moves each row alone, and the bias tile with the lowest address. Its block takes what differs.
+  struct Ending {
+    unsigned round;
+    SmallVector<Value> ports;
+    llvm::SetVector<unsigned> passed = {};  // the places in `ports` whose addresses the rounds pass
+    Block *block = nullptr;
+  };
+
+  Ending endingOf(const LoopLayout &at, unsigned round) {
+    llvm::SetVector<Value> ports;
+    Value tile;
+    for (unsigned h = 0; h < at.held; ++h)
+      for (Operation *op : at.grid[h * at.streamed + round]->tail)
+        for (Value port : llvm::make_filter_range(op->getOperands(), llvm::IsaPred<BlockArgument>)) {
+          if (isRow(port.getType()))
+            ports.insert(port);
+          else if (!tile || at.of(port) < at.of(tile))
+            tile = port;
+        }
+    if (tile)
+      ports.insert(tile);
+    return {round, ports.takeVector()};
+  }
+
+  // The addresses with which an ending serves a round, or nothing if it does not. The bias tiles of a round keep their
+  // distances, and no two of its rows are one.
+  std::optional<SmallVector<uint64_t>> servedAt(const LoopLayout &at, const Ending &ending, unsigned round) {
+    llvm::DenseMap<Value, Value> rows, back;
+    std::optional<uint64_t> shift;
+    auto samePort = [&](Value v, Value w) {
+      if (isRow(v.getType()) || isRow(w.getType()))
+        return isRow(v.getType()) && isRow(w.getType()) && rows.try_emplace(v, w).first->second == w &&
+               back.try_emplace(w, v).first->second == v;
+      shift = shift.value_or(at.of(w) - at.of(v));
+      return *shift == at.of(w) - at.of(v);
+    };
+    for (unsigned h = 0; h < at.held; ++h)
+      if (!sameTail(*at.grid[h * at.streamed + ending.round], *at.grid[h * at.streamed + round], samePort))
+        return std::nullopt;
+    return llvm::map_to_vector(ending.ports, [&](Value port) {
+      return isRow(port.getType()) ? at.of(rows.lookup(port)) : at.of(port) + *shift;
+    });
+  }
+
+  // A row that a tail reads comes from its indexed slot or its address, and a tile from its port.
   Value loadPort(LoopCode &c, const LoopLayout &at, Value port, Location loc) {
     if (isRow(port.getType())) {
-      auto load = VirtualInputBF16RowOp::create(c.b, loc, c.token, c.bf16, c.state, at.rowSlot.lookup(port));
+      auto load = VirtualInputBF16RowOp::create(c.b, loc, c.token, c.bf16, c.state, at.rowSlot.lookup(port),
+                                                c.rowAt.lookup(port));
       c.state = load.getNext();
       return load.getValue();
     }
-    Value from = c.offset(c.biasAt, at.tileSlot.lookup(port) * uint64_t(kAtlasBF16TileBytes));
+    Value from = c.offset(c.biasAt, at.of(port) - c.biasBase);
     auto load = VirtualDMALoadBF16Op::create(c.b, loc, c.token, c.bf16, c.state, from, c.constant(kAtlasBF16TileBytes));
     c.state = load.getNext();
     return load.getValue();
@@ -705,7 +757,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     Location loc = source.getLoc();
     OpBuilder builder(source);
     LoopCode c{builder, loc, VirtualStateType::get(builder.getContext()), VirtualFP8Type::get(builder.getContext()),
-               VirtualBF16Type::get(builder.getContext()), Value(), Value()};
+               VirtualBF16Type::get(builder.getContext())};
     OpBuilder &b = c.b;
     Type token = c.token, i32 = b.getI32Type();
     auto lowered = func::FuncOp::create(b, loc, name, b.getFunctionType({}, {token}));
@@ -721,9 +773,27 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     };
     Block *entry = lowered.addEntryBlock();
     Block *header = block({token, i32, i32, i32}), *body = block({token});
-    SmallVector<Block *> cases;  // one epilogue block for each streamed line, and the test after each but the last
+    SmallVector<Block *> cases;  // the block that picks the ending of each round, and the test after each but the last
     for (unsigned s = 0; !at.fixed && s + 1 < at.streamed; ++s)
       cases.append({block({token}), block({token})});
+    // Rounds that end alike share an ending, since the words of one for each round are most of a long image.
+    SmallVector<Ending> endings;
+    SmallVector<std::pair<unsigned, SmallVector<uint64_t>>> served;  // for each round, its ending and the addresses
+    for (unsigned s = 0; !at.fixed && s < at.streamed; ++s) {
+      std::optional<SmallVector<uint64_t>> addresses;
+      unsigned e = 0;
+      while (e < endings.size() && !(addresses = servedAt(at, endings[e], s)))
+        ++e;
+      if (e == endings.size()) {
+        endings.push_back(endingOf(at, s));
+        endings[e].block = block({token});
+        addresses = servedAt(at, endings[e], s);
+      }
+      served.push_back({e, *addresses});
+      for (auto [i, port] : llvm::enumerate(endings[e].ports))
+        if (served[s].second[i] != at.of(port) && endings[e].passed.insert(i))
+          endings[e].block->addArgument(i32, loc);
+    }
     Block *next = block({token}), *done = block({token});
 
     // Entry: the held tiles go to their VMEM slots, and what every round reads is loaded once.
@@ -740,7 +810,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // did not, tools/line_loads.py would leave the loads as they are.
     SmallVector<Value> streamedSlots = slotsFor(at.slotLoads ? at.steps : 0), slots = slotsFor(at.heldTiles.size());
     // Each held tile has its own constant, so it can move as a port of its own. The other ranges have one base each.
-    c.biasAt = at.tileSlot.empty() ? Value() : c.constant(at.biasBase);
+    Value biasAt = c.biasAt = at.tileSlot.empty() ? Value() : c.constant(c.biasBase = at.biasBase);
     for (auto [i, tile] : llvm::enumerate(at.heldTiles)) {
       Value held = c.loadTile(tile, c.constant(at.heldBase + i * at.heldBytes));
       c.state = VirtualSaveOp::create(b, loc, token, c.state, slots[i], held).getNext();
@@ -776,16 +846,37 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       }
       cf::BranchOp::create(b, loc, next, ValueRange{c.state});
     };
+    auto pick = [&](unsigned s) {
+      SmallVector<Value> operands{c.state};
+      for (unsigned i : endings[served[s].first].passed)
+        operands.push_back(c.constant(served[s].second[i]));
+      cf::BranchOp::create(b, loc, endings[served[s].first].block, operands);
+    };
     for (unsigned s = 0; !at.fixed && s + 1 < at.streamed; ++s) {
       Value is = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, round, c.constant(s));
       cf::CondBranchOp::create(b, loc, is, cases[2 * s], ValueRange{c.state}, cases[2 * s + 1], ValueRange{c.state});
       b.setInsertionPointToStart(cases[2 * s]);
       c.state = cases[2 * s]->getArgument(0);
-      store(s);
+      pick(s);
       b.setInsertionPointToStart(cases[2 * s + 1]);
       c.state = cases[2 * s + 1]->getArgument(0);
     }
-    store(at.fixed ? 0 : at.streamed - 1);
+    if (at.fixed)
+      store(0);
+    else
+      pick(at.streamed - 1);
+    for (const Ending &ending : endings) {
+      b.setInsertionPointToStart(ending.block);
+      c.state = ending.block->getArgument(0);
+      c.rowAt.clear();
+      c.biasAt = biasAt, c.biasBase = at.biasBase;
+      for (auto [n, i] : llvm::enumerate(ending.passed))
+        if (Value port = ending.ports[i], from = ending.block->getArgument(n + 1); isRow(port.getType()))
+          c.rowAt[port] = from;
+        else
+          c.biasAt = from, c.biasBase = at.of(port);
+      store(ending.round);
+    }
 
     b.setInsertionPointToStart(next);
     Value one = arith::AddIOp::create(b, loc, round, c.constant(1));

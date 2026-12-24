@@ -732,7 +732,15 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
           if (v.type != "bf16" || v.def != name || unsigned(v.reg) >= tmp) return error("invalid BF16 row result");
           // Keep intermediate origins distinct from complete SSA values and unknown (-1).
           auto partial = [&](unsigned i) { return -2 - commands[i]; };
-          if (auto fill = dyn_cast<VLIOp>(op)) {
+          if (auto dma = dyn_cast<DMAOp>(op)) {
+            // A row at a given address comes from that value. The tile contract checks the constant of any other row.
+            auto tiles = module->getAttrOfType<ArrayAttr>(kAtlasTileContract);
+            auto tile = command && tiles ? dyn_cast<DictionaryAttr>(tiles[*command]) : DictionaryAttr();
+            if (!tile || bool(tile.get("dram_span_bytes")) != !operands.empty() ||
+                (!operands.empty() && !same(before.x[dma.getDram()], binary("add", origin(operands[0]),
+                    literal(command == commands[Row::HighDMA] ? kAtlasBF16RowBytes / 2 : 0)))))
+              return error("BF16 row address differs from its source scalar origin");
+          } else if (auto fill = dyn_cast<VLIOp>(op)) {
             if (fill.getDst() != tmp || fill.getMode() != "all" || fill.getImmediate() != Row::PadBits)
               return error("BF16 row padding differs");
             s.tensor[tmp] = s.tensor[tmp + 1] = partial(Row::Pad);

@@ -350,8 +350,8 @@ def _beyond(chains, capacity):
 def _ends(chains, capacity):
     """The chains that each end of a round finishes, and the side whose lines the loop holds.
 
-    All rounds share one end where every held line keeps its lanes and what they read from round to round, as `layoutLoop`
-    decides. Otherwise each round has its own, and so it is in straight code.
+    All rounds have one end where every held line keeps its lanes and what they read from round to round, as `layoutLoop`
+    decides. Otherwise each round loads what its own end reads, and so it is in straight code.
     """
     lines = {side: len({c[side] for c in chains}) for side in ("row", "column")}
     side = min(lines, key=lines.get)
@@ -363,6 +363,33 @@ def _ends(chains, capacity):
     return list(ends.values()), side
 
 
+def _shared(ends, chains, capacity):
+    """One end of each kind, with how many addresses all its rounds pass to it, as `lowerLoop` shares them.
+
+    Two ends are of one kind if they differ only in the ports that they read: a row for each row, and tiles at the same
+    distances in the range of the loop, which has them in the order of the chains. Straight code shares no end.
+    """
+    if not _beyond(chains, capacity):
+        return [(end, 0) for end in ends]
+    is_row = lambda v: len(v.type.get_shape()) == 1  # noqa: E731
+    ports = [v for c in chains for lane in c["finish"] for v in lane[2:] if not isinstance(v, int)]
+    slot, kinds = {v: n for n, v in enumerate(dict.fromkeys(v for v in ports if not is_row(v)))}, {}
+    for end in ends:
+        rows, tiles = {}, []
+
+        def place(v):
+            if isinstance(v, int):
+                return v
+            if is_row(v):
+                return "row", rows.setdefault(v, len(rows))
+            tiles.append(slot[v])
+            return "tile", tiles[-1] - tiles[0]
+
+        kind = tuple((mapping, lane, *map(place, operands)) for c in end for mapping, lane, *operands in c["finish"])
+        kinds.setdefault(kind, (end, []))[1].append((*rows, *tiles[:1]))
+    return [(end, len(reads) * sum(len(set(read)) > 1 for read in zip(*reads))) for end, reads in kinds.values()]
+
+
 def _reloads(chains, capacity):
     """The bytes that a loop loads again, since each of its ends loads what its lanes read."""
     if not _beyond(chains, capacity):
@@ -371,9 +398,9 @@ def _reloads(chains, capacity):
 
 
 def _loop_words(rows, chains, capacity):
-    """About the words that a loop takes, fitted to compiled loops: 23 for each K step of a held line, 50 for a pack, and
-    for each end of a round 28 and 12 for each held line, which end its chains, and 2 more for each lane behind a chain.
-    Each tile that these lanes load takes 10.
+    """About the words that a loop takes, fitted to compiled loops: 23 for each K step of a held line, 50 for a pack, 8 for
+    each round and 2 for each address that it passes. Each kind of end takes 20 and 12 for each held line, which end its
+    chains, and 2 more for each lane behind a chain. Each tile that these lanes load takes 10.
 
     A loop that streams the packed rows has one pack for each K step, and one that holds them has one for each tile.
     """
@@ -381,8 +408,9 @@ def _loop_words(rows, chains, capacity):
     held, steps = len({c[side] for c in chains}), len(chains[0]["row"])
     line = {v.owner for v in chains[0]["row"]}
     packs = rows if side == "row" else [row for row in rows if row.call in line]
-    return (100 + 23 * held * steps + _pack_words(packs, 50) + len(ends) * (28 + 12 * held)
-            + sum(2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) for end in ends))
+    return (100 + 23 * held * steps + _pack_words(packs, 50) + 8 * len(ends)
+            + sum(20 + 12 * held + 2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) + 2 * passed
+                  for end, passed in _shared(ends, chains, capacity)))
 
 
 def _looped(program, rows, capacity):
