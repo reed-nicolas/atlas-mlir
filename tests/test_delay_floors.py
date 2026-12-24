@@ -196,6 +196,21 @@ def test_a_dma_beside_a_vector_access_waits_only_for_its_own_bytes(design, name,
             assert len(check_floors(design, code)) == (early if size == 1 else 1)
 
 
+@pytest.mark.parametrize("dma", ["DMA_LOAD_ANY", "DMA_STORE_ANY"])
+def test_a_dma_stays_in_the_vmem(design, dma):
+    cfg = design.software["configuration"]
+    end = cfg["vmem_banks"] * cfg["vmem_bank_bytes"] // 4
+    for start in (end - 256, end - 248):  # One line more leaves the VMEM.
+        code = image(design, ("ADDI", {"rd": 1, "immediate": 1024}), ("LUI", {"rd": 2, "upper_immediate": end >> 12}),
+                     ("ADDI", {"rd": 2, "rs1": 2, "immediate": start - end & 4095}),
+                     (dma, {"local_address_register": 2, "size_register": 1}), ("ADDI", {}), ("ECALL", {}))
+        if start + 256 <= end:
+            assert not check_floors(design, code)
+        else:
+            with pytest.raises(ValueError, match=f"word 3: {dma} leaves the VMEM"):
+                check_floors(design, code)
+
+
 def test_a_store_waits_until_a_load_leaves_its_bank(design):
     store = ("VSTORE", {"source": 4, "immediate": 8})
     boundary(design, ("VLOAD", {"destination": 2}), store, 30)

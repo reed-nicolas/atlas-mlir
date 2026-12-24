@@ -264,7 +264,11 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
         issues.append(issues[-1] + (operands["cycles"] + 1 if name == "DELAY" else 1))
     end = len(words) - bool(words and words[-1][0] in _HALTS)
     ranges = _vmem_ranges(design, words)
-    bank_bytes = design.software["configuration"]["vmem_bank_bytes"]
+    bank_bytes, banks = (design.software["configuration"][key] for key in ("vmem_bank_bytes", "vmem_banks"))
+    for at, ((name, _), span) in enumerate(zip(words, ranges, strict=True)):
+        # AtlasCore.scala cuts the address to the bits of the VMEM, so a larger one would reach other lines.
+        if name.startswith("DMA_") and span is not None and span[1] > banks * bank_bytes:
+            raise ValueError(f"word {offset + at}: {name} leaves the VMEM")
     for start, (name, operands) in enumerate(words):
         store = name in _SCALAR_STORES
         if name not in timing.uses and name not in timing.pairs and not store:
