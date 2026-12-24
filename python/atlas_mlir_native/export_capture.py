@@ -48,6 +48,7 @@ _LANES = {torch.ops.aten.mul.Tensor: torch.ops.atlas_contract.mul_bf16.default,
           torch.ops.aten.add.Tensor: torch.ops.atlas_contract.bias_bf16.default,
           torch.ops.aten.sub.Tensor: torch.ops.atlas_contract.sub_bf16.default}
 _ANGLES = (torch.ops.aten.sin.default, torch.ops.aten.cos.default)
+WINDOWS = "host-windows.mlir"  # the program of a capture before its PACKs trade places with the windows
 _READOUT = "Atlas matrix readout requires finite normal BF16 or zero"
 _RESTORE = "Atlas matrix restoration requires finite normal BF16 or zero"
 
@@ -1734,6 +1735,18 @@ def _mxu1_outputs(bundle, case):
     }
 
 
+def restore_windows(output, reasons):
+    """Give a finished capture the program in which the host gathers every window, for a placement that refused one."""
+    output = Path(output)
+    model, manifest, record = output / "bundle/forward/model.mlir", output / "bundle/bundle.json", output / "source.json"
+    model.write_bytes((output / WINDOWS).read_bytes())
+    bundle = json.loads(manifest.read_text())
+    bundle["programs"][0]["files"][model.name] = {"sha256": sha256_file(model), "bytes": model.stat().st_size}
+    write_manifest(manifest.parent, bundle)
+    write_pretty_json(record, json.loads(record.read_text()) | {
+        "gathers": 0, "refused_gathers": reasons, "bundle_sha256": sha256_file(manifest)})
+
+
 def capture(oot, design, source, output, *, fixture=0, selected=None, panels=False, sealed=None, onchip=False):
     """Capture one authenticated fixture and record operand identities before placement.
 
@@ -1820,6 +1833,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     row_programs = row_capture.expand_rows(converted, design)
     # On chip all images and the host share one small memory, and gathered tiles would take room there.
     if gathers := 0 if onchip else pack_before_windows(converted.module):
+        (output / WINDOWS).write_text(converted.mlir_text)
         converted.mlir_text = module_to_text(converted.module)
     root = output / "bundle"
     entry = write_program(root / "forward", mlir_text=converted.mlir_text, arguments=converted.arguments,
