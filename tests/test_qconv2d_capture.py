@@ -876,8 +876,12 @@ def test_panelize_error_shows_at_its_source_site(design, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("pool", [False, True])
-def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
-    """Cross a row boundary with a partial K panel and check the device epilogue."""
+@pytest.mark.parametrize("shape", [(1, 1, 6, 6), (2, 1, 6, 3)], ids=["gathered", "batch"])
+def test_deploy_window_panels(design, tmp_path, monkeypatch, pool, shape):
+    """Cross a row boundary with a partial K panel and check the device epilogue.
+
+    Atlas gathers the 36 windows of one image. Those of two images come packed from the host.
+    """
     from atlas_mlir.deploy import verify_placed_kit
     from atlas_mlir.image_graph import image_capacity, plan_images
     from merlin.oot.placement import PlacedProgram
@@ -888,7 +892,7 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
             layers.append(torch.nn.MaxPool2d(3, stride=2, padding=1))  # A padded pool stays on the host.
         return torch.nn.Sequential(*layers).bfloat16()
 
-    out = _deploy(tmp_path, monkeypatch, build, (1, 1, 6, 6))
+    out, gathers = _deploy(tmp_path, monkeypatch, build, shape), shape[0] == 1
     status = json.loads((out / "deploy-status.json").read_text())
     assert status["provider"] == "placed" and status["status"] == "PACKAGED"
     receipt = json.loads((out / "capture/source.json").read_text())
@@ -901,13 +905,21 @@ def test_deploy_window_panels(design, tmp_path, monkeypatch, pool):
     assert check["positive"]["result"] == "EXACT" and check["negative"]["result"] == "MISMATCH"
     assert check["byte_flip"]["changed_byte_count"] == 1
     assert any(op["target"] == "aten.max_pool2d.default" for op in check["placed"]["host_ops"]) == pool
-    assert [g["indices"] for g in check["placed"]["groups"]] == [list(range(8))]
-    image = kit / "application/tiles/0/0"
+    assert [g["indices"] for g in check["placed"]["groups"]] == ([[0, 1], list(range(2, 8))] if gathers else [list(range(8))])
+    assert bool(check["placed"]["moves_on_atlas"]) == gathers and check["positive"]["launch_count"] == 1
+    images = kit / "application/tiles/0"
+    if gathers:
+        assert json.loads((images / "0/compile.json").read_text())["mappings"] == ["pack_fp8", "gather"]
+        abi = json.loads((images / "0/abi.json").read_text())
+        assert [[port["bytes"] for port in abi[side]] for side in ("inputs", "outputs")] == [[2048], [1024, 1024]]
+    image = images / ("1" if gathers else "0")
     assert set(json.loads((image / "compile.json").read_text())["mappings"]) == {
-        "pack_fp8", "mxu1_matmul", "scale", "bias"}
+        "mxu1_matmul", "scale", "bias", *([] if gathers else ["pack_fp8"])}
     abi = json.loads((image / "abi.json").read_text())
-    assert [port["bytes"] for port in abi["inputs"]] == [2048, 1024, 64, 2048]
+    assert [port["bytes"] for port in abi["inputs"]] == [1024 if gathers else 2048, 1024, 64, 1024 if gathers else 2048]
     assert len(abi["outputs"]) == 2
+    if gathers:
+        return
 
     program = PlacedProgram((out / "lowered/forward/interface.mlir").read_text(), design)
     capacity = image_capacity(design)

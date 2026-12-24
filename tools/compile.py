@@ -36,6 +36,7 @@ BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "
 
 sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir.toolchain import bin_dir
+from atlas_mlir_native import virtual_gather
 from atlas_mlir_native.soc import MXU_FP8_POP, SOC
 from atlas_mlir_native.tile_abi import TileABI
 
@@ -52,19 +53,20 @@ def checked_input(source: Path, context: dict):
     from merlin.compiler.placement import outlined
 
     placed = outlined.UNITS in module.attributes
-    vectors = []
+    vectors, gathers = [], []
     if placed:
         outlined.verify(module, [design])
         dispatches = outlined.dispatches(module)
-        if any(not (row.is_tile or row.is_elementwise) for row in dispatches):
-            raise ValueError("Atlas native images require verified tile or elementwise calls")
+        if any(not (row.is_tile or row.is_elementwise or row.is_move) for row in dispatches):
+            raise ValueError("Atlas native images require verified tile, elementwise, or move calls")
         tiles = [(row.call, row.attributes) for row in dispatches if row.is_tile]
         vectors = [row for row in dispatches if row.is_elementwise]
+        gathers = [row for row in dispatches if row.is_move]
     else:
         module.verify()
         verify(module, [design])
         tiles = [(op, op.attributes) for op in module.walk() if op_name(op) == "merlin_iface.tile"]
-    if not tiles and not vectors:
+    if not (tiles or vectors or gathers):
         raise ValueError("input has no placed tile computations")
     policy = hooks.load(ROOT, manifest.load(ROOT))
     if policy.problems:
@@ -137,7 +139,8 @@ def checked_input(source: Path, context: dict):
             selected = {row["producer"] for row in residency if row["kind"] == "retain_rounded_partial"}
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
-    identity = tuple(dict.fromkeys((*mappings, *(vector.mapping for vector in vectors))))
+    identity = tuple(dict.fromkeys((*mappings, *(row.mapping for row in (*vectors, *gathers)))))
+    gather = gathered_windows(dispatches, gathers, design) if gathers else None
     # The design names the port types whose lanes run as one generated program in an image of their own.
     separate = set(design.software["programming"]["separate_port_types"])
     generated = any(str(t.element_type) in separate for row in vectors
@@ -154,7 +157,28 @@ def checked_input(source: Path, context: dict):
         pack_scales = binary_sites = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
     return (text, design, policy, mappings, identity, expected, residency, placed,
-            pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated, transposes)
+            pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated, gather, transposes)
+
+
+def gathered_windows(dispatches, gathers, design):
+    """The windows that an image gathers, the exponent byte and layout of its PACKs, which are all that it holds, and its limits."""
+    from merlin.compiler.interface.moves import trace
+
+    (*packs, last), (gather, *more) = dispatches, gathers
+    block = gather.call.parent
+    scales = {row.elementwise().scale_code for row in packs if row.mapping == "pack_fp8"}
+    if (more or last is not gather or any(row.mapping != "pack_fp8" for row in packs) or len(scales) != 1
+            or [value for row in packs for value in row.call.results] != list(gather.call.operands)
+            or [value for row in packs for value in row.call.operands] != list(block.args)
+            or not all(value.has_one_use() for value in gather.call.operands)
+            or list(block.last_op.operands) != list(gather.call.results)):
+        raise ValueError("a gather image takes the PACKs of its codes, all with one exponent and each on the port of its "
+                         "place, and returns its tiles")
+    limits = virtual_gather.limits(design)
+    window = virtual_gather.window(gather.block, trace(gather.block), limits)
+    if window is None:
+        raise ValueError("a gather image takes the windows of one image that fits its slots")
+    return window, *scales, all("atlas.dense_rows" in row.function.attributes for row in packs), limits
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -245,6 +269,8 @@ def lower_placed_tiles(text, mappings):
             elif lane.rounding == "table":
                 attrs["kind"] = StringAttr("recip" if lane.operation == "reciprocal" else lane.operation)
                 tile = "unary"
+        elif dispatch.is_move:
+            attrs["sources_sha256"] = StringAttr(dispatch.moves().sha256)
         operation = context.get_op(f"atlas_tile.{tile}")
         Rewriter.replace_op(op, operation.create(operands=inputs, result_types=op.result_types,
                                                   attributes=attrs, location=location))
@@ -490,12 +516,35 @@ def check_loop(tile_ir, image, abi):
     return timing
 
 
+def check_gather(image, abi, window, scale):
+    """Run a gather on images whose codes number their places, and compare every tile with the numbers of its body.
+
+    The path of the image does not depend on its codes, so these runs show where it takes each code from.
+    """
+    from check_compiled_tile import _execute_penguin
+    from atlas_mlir_native.reference_eval.device import penguin
+
+    model, _ = penguin()
+    for operands, expected in virtual_gather.numbered(window, scale):
+        blank = [bytes([0x5d]) * len(tile) for tile in expected]
+        actual, _ = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+        if wrong := sum(a != b for a, b in zip(actual, expected, strict=True)):
+            raise ValueError(f"{wrong} tiles of the gather image differ from the windows of its body")
+
+
 def dense_inputs(tile_ir):
     """The inputs of placed tiles that only packs of dense rows read."""
     from merlin.compiler.frontend.ir import entry_function
 
     return [arg.index for arg in entry_function(parse(tile_ir)).body.block.args
             if arg.uses and all("dense_rows" in use.operation.attributes for use in arg.uses)]
+
+
+def tile_entry(text):
+    """The name of the function that an image computes."""
+    from merlin.compiler.frontend.ir import entry_function
+
+    return entry_function(parse(text)).sym_name.data
 
 
 def lower_live(text, base):
@@ -524,7 +573,7 @@ def lower_live(text, base):
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
-     binary_sites, load_sites, biases, operands, generated, transposes) = checked_input(source, context)
+     binary_sites, load_sites, biases, operands, generated, gather, transposes) = checked_input(source, context)
     geometry = TileABI.selected(design, binaries, **({"mapping": mappings[0]} if mappings else {}))
     if any(TileABI.selected(design, binaries, mapping=mapping) != geometry for mapping in mappings[1:]):
         raise ValueError("Atlas mappings disagree on their native tile ABI")
@@ -560,14 +609,15 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if placed:
             options += " share-inputs=true"
-        if generated:
-            virtual, abi = lower_live(tile_ir, geometry.input_base)
+        if generated or gather:
+            virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather) if gather
+                            else lower_live(tile_ir, geometry.input_base))
             (work / "virtual.mlir").write_text(virtual)
             passes.append("lower-atlas-tile-to-virtual")
         else:
             lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
             abi = json.loads((work / "abi.json").read_text())
-        looped = "loop" in abi  # one product rectangle, with its ports at the addresses that its loop walks
+        looped = "loop" in abi  # a product rectangle or a gather, with its ports at the addresses that its loops walk
         # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
         if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
@@ -599,7 +649,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
-        if looped:
+        if gather:
+            check_gather(image, abi, *gather[:2])
+        elif looped:
             check_loop((work / "tile.mlir").read_text(), image, abi)
         dma = check_binary(image)
         if dma["status"] != "PASS":
