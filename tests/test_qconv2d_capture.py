@@ -665,6 +665,64 @@ def test_constant_shared_by_host_regions_is_not_read():
     assert differ(regions, ([value], [fill, value - 8]), ([minus], [minus - 8])) == ["second"]
 
 
+def test_a_host_region_may_begin_a_call_that_a_later_region_finishes():
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    wide = graph.call_function(aten.expand.default, (x, [4, 2]))
+    other = graph.call_function(aten.neg.default, (wide,))
+    flat = graph.call_function(aten.reshape.default, (wide, [8]))
+    total = graph.call_function(aten.cumsum.default, (wide, 0))
+    last = graph.call_function(aten.add.Tensor, (total, other))
+    graph.output([graph.call_function(aten.abs.default, (value,)) for value in (flat, last)])
+    engine, differ = _region_check(graph, torch.tensor([[1., 2.]]))
+
+    # The sum flattens its input first. Lowering merges that with the reshape, so the first region names the sum too.
+    first = {n.name for n in (wide, other, flat, total)}
+    regions = {"first": first, "second": {total.name, last.name}}
+    made, reads = [wide, other, flat], [wide, other]
+    assert differ(regions, ([x], made), (reads, [last])) == []
+    # So may a region that does not stand right before the one that finishes it.
+    apart = {"first": first - {other.name}, "between": {other.name}, "second": regions["second"]}
+    assert differ(apart, ([x], [wide, flat]), ([wide], [other]), (reads, [last])) == []
+    # A wrong result or read of the first region, one of its two values in place of the other, and a wrong result
+    # of the second region are refused.
+    assert differ(regions, ([x], [wide, other, engine.env[flat] + 1]), (reads, [last])) == ["first"]
+    assert differ(regions, ([wide], made), (reads, [last])) == ["first"]
+    assert differ(regions, ([x], made), ([other, other], [last])) == ["second"]
+    assert differ(regions, ([x], made), (reads, [engine.env[wide] + engine.env[other]])) == ["second"]
+    # A sum that no region finishes is refused, also when the second region reads it.
+    assert differ(regions, ([x], made), ([total, other], [last])) == ["second"]
+    assert differ({"first": first}, ([x], made)) == ["first"]
+    assert differ({"second": {last.name}, "first": first}, ([total, other], [last]), ([x], made)) == ["first"]
+
+
+def test_a_host_region_may_return_a_call_that_a_later_region_names():
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    flat = graph.call_function(aten.reshape.default, (x, [8]))
+    other = graph.call_function(aten.neg.default, (flat,))
+    last = graph.call_function(aten.abs.default, (other,))
+    graph.output(last)
+    engine, differ = _region_check(graph, torch.arange(1., 9.).reshape(2, 4))
+
+    # The reshape is lowered to two operations, and each region has one of them.
+    regions = {"first": {flat.name}, "second": {flat.name, other.name}}
+    assert differ(regions, ([x], [flat]), ([flat], [other])) == []
+    assert differ(regions, ([x], [engine.env[flat] + 1]), ([flat], [other])) == ["first"]
+    assert differ(regions, ([other], [flat]), ([flat], [other])) == ["first"]
+    assert differ(regions, ([x], [flat]), ([other], [other])) == ["second"]
+    assert differ(regions, ([x], [flat]), ([flat], [flat])) == ["second"]
+    # So are a region that returns the reshape and does not name it, one that returns it twice, and later regions that
+    # name it and have no part of it.
+    assert differ({"first": set(), "second": regions["second"]}, ([x], [flat]), ([flat], [other])) == ["first"]
+    assert differ(regions, ([x], [flat, flat]), ([flat], [other])) == ["first"]
+    apart = {"first": {flat.name}, "second": {flat.name, other.name}, "third": {flat.name, last.name}}
+    assert differ(apart, ([x], [flat]), ([flat], [other]), ([other], [last])) == ["third"]
+    assert differ({**apart, "third": {last.name}}, ([x], [flat]), ([flat], [other]), ([other], [last])) == []
+
+
 def test_equal_calls_of_a_host_region_return_one_value():
     aten = torch.ops.aten
     graph = torch.fx.Graph()
