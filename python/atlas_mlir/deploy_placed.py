@@ -398,7 +398,8 @@ class PlacedStages:
         settings = board_settings('onchip' if self.jtag else 'ddr')
         self.launches, self.constants = publish_placed(
             compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
-            design=self.design, clock=settings['clock_hz'], onchip=self.jtag)
+            design=self.design, clock=settings['clock_hz'], onchip=self.jtag,
+            last_steps=_read(out / 'capture/source.json')['last_steps'])
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
             compiled / 'application/manifest.json', self.runner)})

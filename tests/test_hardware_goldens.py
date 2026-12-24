@@ -219,16 +219,19 @@ def test_a_timestep_is_a_live_integer_step_times_fixed_frequencies(last, edge, c
             column, fixed = steps[:, None], self.fixed.clone()
             angles = [column * fixed, fixed * column, column * live, column.float() * fixed, column * fixed,
                       torch.arange(5)[:, None] * fixed, column * fixed[:, :1], column * 2,
-                      steps * fixed[0, :5]]
+                      steps * fixed[0, :5], (steps + 1)[:, None] * fixed]
             return *(a.sin() for a in angles), angles[1].cos(), angles[4] + 1
 
     model, args = Forms(), (torch.tensor([0, 1, 50, 97, last]), torch.rand(1, 40))
     graph = torch.export.export(model, args).module()
     products = [n for n in graph.graph.nodes if n.target == torch.ops.aten.mul.Tensor]
-    assert len(products) == 9
-    assert [goldens.timestep(n) for n in products] == [True, True] + [False] * 7
+    assert len(products) == 10
+    assert [str(goldens.timestep(n)) for n in products] == ['steps', 'steps'] + ['None'] * 8
     engine = goldens.replay(goldens.hardware(), graph)
+    engine.garbage_collect_values = False
     actual, exported = engine.run(*args), model(*args)
+    # The run accepts the steps that keep each angle in the measured range.
+    assert goldens.last_steps(engine.env) == {'steps': 66 if edge > 1 else 99}
     taken = {name: row for name, row in engine.rows.items() if row['departure'].startswith(goldens.STEP)}
     assert taken.keys() == {'mul', 'mul_1', 'sin', 'sin_1', 'cos'}
     # Only a fixture whose steps and frequencies all lie in the measured range is approved.
@@ -237,12 +240,12 @@ def test_a_timestep_is_a_live_integer_step_times_fixed_frequencies(last, edge, c
         assert ('approved for steps 0 to 99 and frequencies above 0 and at most 1, the range that was '
                 'measured') in row['departure']
     # The rounding of the angle counts as well.
-    for name, index in (('sin', 0), ('sin_1', 1), ('cos', 9)):
+    for name, index in (('sin', 0), ('sin_1', 1), ('cos', 10)):
         assert taken[name]['largest_difference'] == float((actual[index] - exported[index]).abs().max()) > 0
     replayed = goldens.replay(goldens.hardware(), graph, depart=False).run(*args)
     assert all(torch.equal(a, b) for a, b in zip(replayed, exported, strict=True))
     assert not any(row['approved_departure'] for name, row in engine.rows.items() if name not in taken)
-    assert not engine.rows.keys() & {f'sin_{n}' for n in range(2, 9)}
+    assert not engine.rows.keys() & {f'sin_{n}' for n in range(2, 10)}
 
 
 @pytest.mark.parametrize('fixed', [(.5, math.inf), (.5, math.nan), (math.inf, math.nan)])

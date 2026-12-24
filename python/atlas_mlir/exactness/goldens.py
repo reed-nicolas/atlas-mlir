@@ -47,6 +47,7 @@ WIDE = ('FP32 operands of a sum, difference, or product rounded once to BF16, '
         f'{RULE}, here and in outputs_against_export')
 CUMULATED = f'BF16 cumulative sums add each row prefix pairwise in FP32 and round once, and a NaN fills its row, {RULE}'
 STEP = 'timestep on VMUL, VSIN, and VCOS with BF16 angles'
+LAST_STEP, HIGHEST_FREQUENCY = 99, 1  # the ends of the range that was measured
 EQUAL = 'none, the Penguin and FX products are equal on every pair of BF16 words except in the bytes of a NaN'
 
 
@@ -181,26 +182,40 @@ def named_adds(graph):
 
 
 def timestep(node, fixed=()):
-    """Whether a product scales live integer steps by frequencies that no input reaches, for sines and cosines alone.
+    """Return the input whose steps a product scales by frequencies that no input reaches, for sines and cosines alone.
 
-    fixed names the placeholders that hold weights and buffers.
+    fixed names the placeholders that hold weights and buffers. The steps are the integers of the input themselves, so
+    that a run can check them before it starts. For any other product the result is None.
     """
     aten = torch.ops.aten
     if (node.target != aten.mul.Tensor or node.meta['val'].ndim < 2 or node.meta['val'].shape[-1] < 2 or any(
             user.target not in (aten.sin.default, aten.cos.default) for user in node.users)):
-        return False
+        return None
     operands = {arg.meta['val'].dtype: arg for arg in node.args if isinstance(arg, torch.fx.Node)}
     if operands.keys() != {torch.int64, torch.float32}:
-        return False
+        return None
+    steps, above, pending = operands[torch.int64], {operands[torch.float32]}, [operands[torch.float32]]
+    while steps.target in (aten.unsqueeze.default, aten.view.default, aten.reshape.default, aten.expand.default):
+        steps = steps.args[0]
+    while pending:
+        pending += (new := set(pending.pop().all_input_nodes) - above)
+        above |= new
+    live = [n.op == 'placeholder' and n.name not in fixed for n in (steps, *above)]
+    return steps if live[0] and not any(live[1:]) else None
 
-    def live(value):
-        above, pending = {value}, [value]
-        while pending:
-            pending += (new := set(pending.pop().all_input_nodes) - above)
-            above |= new
-        return any(n.op == 'placeholder' and n.name not in fixed for n in above)
 
-    return live(operands[torch.int64]) and not live(operands[torch.float32])
+def last_steps(values):
+    """Return the last step that keeps every angle in the measured range, by the name of each input with steps.
+
+    values holds the words of each node of a run.
+    """
+    last = {}
+    for node in values:
+        if node.op == 'call_function' and (steps := timestep(node)):
+            frequencies, = (values[arg] for arg in node.args if arg.meta['val'].dtype == torch.float32)
+            end = LAST_STEP // max(HIGHEST_FREQUENCY, float(frequencies.abs().max()))
+            last[steps.name] = min(int(end), last.get(steps.name, LAST_STEP))
+    return last
 
 
 def cumulative(node, fixed=()):
@@ -218,8 +233,10 @@ def cumulative(node, fixed=()):
 
 def _step_row(steps, frequencies):
     """Give the seal's basis for a timestep. Only these steps and frequencies are approved."""
-    covered = bool(0 <= steps.min() and steps.max() <= 99 and 0 < frequencies.min() and frequencies.max() <= 1)
-    domain = 'approved for steps 0 to 99 and frequencies above 0 and at most 1, the range that was measured'
+    covered = bool(0 <= steps.min() and steps.max() <= LAST_STEP
+                   and 0 < frequencies.min() and frequencies.max() <= HIGHEST_FREQUENCY)
+    domain = (f'approved for steps 0 to {LAST_STEP} and frequencies above 0 and at most {HIGHEST_FREQUENCY}, '
+              'the range that was measured')
     return {'approved_departure': covered,
             'departure': f'{STEP}, {domain}' if covered else f'{STEP}, {RULE}, outside what was {domain}'}
 

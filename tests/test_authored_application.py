@@ -149,6 +149,37 @@ def _library(directory, text, *flags):
     return ctypes.CDLL(str(library))
 
 
+def test_a_run_refuses_a_step_outside_the_measured_range(tmp_path):
+    """The host checks every step where the input lies, before it calls the first phase."""
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _TRANSFER, _driver
+
+    steps = np.zeros(3, np.int64)
+    deployment = {"inputs": [dict(address=steps.ctypes.data, bytes=24, last_step=99)], "max_polls": 1,
+                  "outputs": [dict(address=0, bytes=0, id="", role="")],
+                  "host_map": dict(imem_address=0, csr_address=0, imem_bytes=0)}
+    header, source = _driver(deployment, dict(address=0, bytes=0), [steps.ctypes.data])
+    text = header.replace("#pragma once", "").replace("capsule_combined.h", "atlas_host.c") + _TRANSFER % 2048 + """
+static int calls;
+static int merlin_forward(void *c, const void *const *in, void *const *out, void *w, size_t n) {
+  (void)c; (void)in; (void)out; (void)w; (void)n;
+  return ++calls, 0;
+}
+""" + source + """
+int run(void) {
+  static atlas_host host;
+  driver.host = &host, calls = 0;
+  int status = merlin_deployment_run();
+  return status ? status - 100 * calls : calls;
+}
+"""
+    run = _library(tmp_path, text).run
+    for row, status in (([0, 1, 99], 1), ([0, 1, 100], -4), ([100, 1, 2], -4), ([0, -1, 2], -4), ([0, 2**40, 2], -4)):
+        steps[:] = row
+        assert run() == status, row
+
+
 def test_a_panel_moves_at_any_size_and_offset(tmp_path):
     """The model check has callbacks of its own and gets the halves through a buffer. The linked ELF makes the direct copies."""
     import ctypes
