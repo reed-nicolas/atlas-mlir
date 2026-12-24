@@ -118,7 +118,8 @@ def _holds(rows, capacity):
             first.setdefault(value, n)
             last[value] = n
     spilled, held = 0, Counter()
-    for value in sorted(first, key=lambda v: first[v] - last[v]):
+    # A tile that only one call has takes no room between calls, and the order would put it last.
+    for value in sorted((v for v in first if first[v] < last[v]), key=lambda v: first[v] - last[v]):
         size = -(-_bytes([value]) // capacity["tile_bytes"]) * capacity["tile_bytes"]
         spilled += size
         if spilled > capacity["spill_bytes"]:
@@ -129,11 +130,21 @@ def _holds(rows, capacity):
 
 def _placeable(program, rows, capacity):
     """Whether the ports of an image fit its frame, and its BF16 rows the input window of the compiler."""
+    def frame(ports):
+        return _slots((v.type for v in ports), capacity) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
+
+    # What the first calls read from outside is an input of the whole image too. So they can show that a long image is
+    # too big, and a search over a run of many calls asks about such images again and again.
+    size = 1024
+    while size < len(rows) // 2:
+        if frame(program.image_ports(rows[:size])[0]) > capacity["frame_bytes"]:
+            return False
+        size *= 2
     inputs, outputs = program.image_ports(rows)
-    frame = _slots((v.type for v in (*inputs, *outputs)), capacity) * capacity["slot_bytes"] + capacity["frame_guard_bytes"]
     # Tiles load through DMA staging. Only a BF16 row stays in the input window, which the PACK scratch splits.
     window = capacity["pack_input_slots" if any(row.mapping == "pack_fp8" for row in rows) else "row_input_slots"]
-    return frame <= capacity["frame_bytes"] and not any(len(v.type.get_shape()) == 1 for v in inputs[window:])
+    return (frame((*inputs, *outputs)) <= capacity["frame_bytes"]
+            and not any(len(v.type.get_shape()) == 1 for v in inputs[window:]))
 
 
 def _fits(program, rows, capacity):

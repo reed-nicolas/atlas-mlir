@@ -1600,6 +1600,30 @@ def test_native_host_binder_checks_the_recorded_build(deployed):
         native_host_binder(out, record)("__merlin_host_0", signature)
 
 
+def test_the_first_calls_of_a_long_image_show_that_it_is_too_big():
+    """Only the inputs of the first calls count for that. Their results can have all their readers in the image."""
+    from atlas_mlir.image_graph import _placeable, image_capacity
+
+    half, asked = 1300, []
+
+    def ports(rows):
+        asked.append(len(rows))
+        return PlacedProgram.image_ports(rows)
+
+    def rows(tiles):
+        calls = [f"%{n} = func.call @f(%t{n % tiles}, %t0) : (T, T) -> T" for n in range(half)]
+        calls += [f"%{n} = func.call @f(%{n - half}, %{n - 1}) : (T, T) -> T" for n in range(half, 2 * half)]
+        text = (f"func.func private @f(T, T) -> T\nfunc.func @main({', '.join(f'%t{n}: T' for n in range(tiles))}) -> T {{\n"
+                + "\n".join(calls) + f"\nreturn %{2 * half - 1} : T\n}}").replace("T", "tensor<32x32xbf16>")
+        body = ir.entry_function(ir.parse(text)).body.block
+        return [SimpleNamespace(call=op, mapping="add") for op in body.ops if op.name == "func.call"]
+
+    program, capacity = SimpleNamespace(image_ports=ports), image_capacity(load_design(SPEC))
+    assert _placeable(program, rows(8), capacity) and max(asked) == 2 * half
+    asked.clear()
+    assert not _placeable(program, rows(half), capacity) and max(asked) < half
+
+
 def test_balance_independent_chains_with_a_shared_weight():
     from atlas_mlir.image_graph import image_capacity, plan_images
     from merlin.compiler.interface.tiles import PINS, tile_program
