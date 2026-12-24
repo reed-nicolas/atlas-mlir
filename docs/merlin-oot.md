@@ -83,7 +83,7 @@ change its design digest while leaving the hardware contract unchanged.
 | --- | --- |
 | `merlin-oot.json` | Merlin discovers the target, accepted forms and mappings, compiler entry point, and lowering stages. |
 | `global-opt/` | Merlin reads the shared pass order, fusion policy and numerical admission schemes. |
-| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered functional matrix, BF16 ReLU and fixed-scale FP8 pack operations and verifiers. |
+| `dialect/tile/AtlasTileOps.td` | MLIR TableGen generates the registered functional matrix, BF16 scale, bias, ReLU, and fixed-scale FP8 pack operations and verifiers. |
 | `conversion/input_to_tile/` | The input pass rewrites actual dispatches to the registered operation with the same SSA operands and results. |
 | `conversion/tile_to_isa/` | The first pass binds function arguments and returns to DRAM slots. It creates virtual MXU, load, seed, readout and store operations. The established Atlas pipeline allocates resources, emits instructions, inserts waits and verifies timing. |
 | `dialect/isa/` | The Atlas dialect defines the final machine IR. `atlas-emit` encodes it directly. |
@@ -133,7 +133,11 @@ python tools/compile.py interface.mlir --context context.json --out compiled
 `tile.mlir`, `virtual.mlir`, `optimized.mlir` and `machine.mlir`
 show the successive stages. `atlas-emit --raw-le32` writes `program.bin` as a sequence of
 little-endian 32-bit device words. `abi.json` gives the address, size,
-order and layout of each argument and result. FP8 arguments are row-major
+order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
+declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
+refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack
+whose codes can leave the domain. The checkers refuse an MXU0 image whose ABI has no
+`mxu0_operands`, so recompile MXU0 images built before it was added. FP8 arguments are row-major
 A[M,K] and W[N,K]. BF16 tensors place each 16-column half in its own
 1024-byte register image. `compile.json` records the pass order, input and
 image digests, and the number of words. Before publication the driver decodes
