@@ -430,12 +430,13 @@ def test_a_wrong_loop_differs_from_its_tiles(tmp_path):
     _, exchanged = lower(tmp_path, rectangle(2, 7, 30, order=[0, 2, 1, *range(3, 30)], **options))
     assert exchanged != abi
     # A round passes the addresses of its bias row and of its first tile to its ending.
-    address, ending = r"arith.constant (-\d+) : i32\n +", r"cf.br \^bb\d+\(%\w+, %\S+, %\S+ : !atlas.virtual_state, i32, i32\)"
+    address, ending = r"arith.constant (-\d+) : i32\n +", r"cf.br (\^bb\d+)\(%\w+, %\S+, %\S+ : !atlas.virtual_state, i32, i32\)"
     wrong = {
         "two slots read for each other": swap(virtual, restore, 0, 1),
         "two scale immediates exchanged": swap(virtual, r"virtual_vpu_splat\"\(\) <\{bits = (\d+) : i32\}>", 0, 1),
         "two bias rows exchanged": swap(virtual, rf"{address}%\S+ = arith.constant -\d+ : i32\n +{ending}", 0, 1),
         "two bias tiles exchanged": swap(virtual, rf"{address}{ending}", 0, 1),
+        "two endings exchanged": swap(virtual, ending, 0, 1),
     }
     for fault, text in (*wrong.items(), ("two K steps exchanged", virtual)):
         with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
