@@ -573,7 +573,7 @@ class _Split(torch.nn.Module):
         return self.last(self.attn.eager_attention_forward(None, 1, 64, states[0], states[1], states[2]))
 
 
-def test_attention_leaves_the_device_only_for_its_exponents(tmp_path):
+def test_an_attention_over_padding_stays_on_the_device(tmp_path):
     """No tile of 24 rows or columns is padded on the host between two device calls."""
     source = _export(tmp_path / "source", module=_Split, shapes=[(1, 24, 40)])
     out = tmp_path / "capture"
@@ -584,8 +584,8 @@ def test_attention_leaves_the_device_only_for_its_exponents(tmp_path):
         device = "_contract." in str(node.target) or node.target == torch.ops.aten.mul.Tensor and (
             "_contract.tile" in str(node.args[0].target))
         steps[node] = step + (step % 2 != device) if step or device else 0
-    # The exponents become scales in the one host step between two device steps. Another crops the result.
-    assert max(steps.values()) == 4
+    # The one host step after the device step crops the result.
+    assert max(steps.values()) == 2
 
 
 class _InPlace(torch.nn.Module):
@@ -1462,6 +1462,7 @@ def _product(m, left, right, *partial):
 
 
 _call = torch.ops.atlas_contract
+_peak = partial(_call.peak_exponent, offset=0)
 
 
 @pytest.mark.parametrize("use, tile", [
@@ -1477,8 +1478,8 @@ _call = torch.ops.atlas_contract
     (lambda m, x, y, s: _call.layer_norm(x, 1e-6, m.pin)[:24], "panel"),
     (lambda m, x, y, s: _call.bias_bf16(_product(m, x, y) * 2.0 ** 120, y)[:24], "panel"),
     (lambda m, x, y, s: (_product(m, y, x) * 0.5)[:24], "cleared"),
-    (lambda m, x, y, s: _call.peak_exponent(x), "cleared"),
-    (lambda m, x, y, s: (_call.pack_scaled(z := _call.unary(x, "silu", m.pin), s)[:24], _call.peak_exponent(z)), "host"),
+    (lambda m, x, y, s: _peak(x), "cleared"),
+    (lambda m, x, y, s: (_call.pack_scaled(z := _call.unary(x, "silu", m.pin), s)[:24], _peak(z)), "host"),
     (lambda m, x, y, s: _call.transpose_fp8(_call.pack_scaled(x, s))[:, :24], "cleared"),
     (lambda m, x, y, s: torch.exp(_call.unary(x, "silu", m.pin).reshape(16, 64))[:12], "host"),
     (lambda m, x, y, s: (x * 0.5)[:24], "host"),
@@ -1551,7 +1552,7 @@ class _Row(_Tail):
     # These read or write other rows, so the zeros stay.
     (lambda m, x, y: _product(m, y, x) * 0.5, False, False),
     (lambda m, x, y: _call.transpose_fp8(_call.pack_scaled(x, m.exponent)).to(torch.bfloat16), False, False),
-    (lambda m, x, y: (_call.unary(x, "silu", m.pin), _call.peak_exponent(x)), False, False),
+    (lambda m, x, y: (_call.unary(x, "silu", m.pin), _peak(x)), False, False),
     (lambda m, x, y: (z := _call.unary(x, "sigmoid", m.pin), z), False, False),
 ], ids="product one lanes softmax other partial right turned exponent returned".split())
 def test_one_row_is_repeated_when_each_reader_works_on_each_row_alone(use, repeats, taken):
@@ -1734,14 +1735,14 @@ def _zeroed(x):
 
 @pytest.mark.parametrize("use", [
     # Values stand beside the padding of the other operand, so the exponent needs a tile with padding of its own.
-    lambda m, x, y, s: _call.peak_exponent(_first(_call.bias_bf16(_zeroed(x), y), 24)),
+    lambda m, x, y, s: _peak(_first(_call.bias_bf16(_zeroed(x), y), 24)),
     # A partial sum holds values where the codes of its product are padding.
-    lambda m, x, y, s: _call.peak_exponent(_first(
+    lambda m, x, y, s: _peak(_first(
         _product(m, s, _first(y, 24), _product(m, s, y)) * 2.0 ** -14, 32, 24)),
     # A unary call tells a NaN from a zero.
     lambda m, x, y, s: _call.unary(_first(_zeroed(x), 24), "silu", m.pin),
     # The PACK may read the panel in place, and then it writes no padding for the transpose.
-    lambda m, x, y, s: _call.transpose_fp8(_first(_call.pack_scaled(_first(x, 24), _call.peak_exponent(s)), 24)),
+    lambda m, x, y, s: _call.transpose_fp8(_first(_call.pack_scaled(_first(x, 24), _peak(s)), 24)),
     # Every row of the sum is returned.
     lambda m, x, y, s: _call.bias_bf16(_first(_zeroed(x), 24), s),
 ], ids="sum seed nan turn kept".split())
@@ -1758,7 +1759,7 @@ def test_padding_ends_where_a_call_may_write_another_word(use):
     lambda m, x, y, s: _call.bias_bf16(_first(x, 24), s), lambda m, x, y, s: _call.relu_bf16(_first(x, 24)),
     lambda m, x, y, s: _call.sub_bf16(_call.mul_bf16(_first(x, 24), None, 0xbf80), y),
     lambda m, x, y, s: _call.pack_scaled(
-        _call.sub_bf16(_call.mul_bf16(_first(x, 24), None, 0xbf80), y), _call.peak_exponent(s)),
+        _call.sub_bf16(_call.mul_bf16(_first(x, 24), None, 0xbf80), y), _peak(s)),
     lambda m, x, y, s: _product(m, _call.relu_bf16(_first(x, 32, 24)), s),
     lambda m, x, y, s: _product(m, _call.relu_bf16(_first(x, 24)), s),
     lambda m, x, y, s: torch.ops.aten._to_copy(torch.ops.aten._to_copy(
@@ -1921,10 +1922,10 @@ def _update(m, x, y):
     (lambda m, x, y: [_silu(m, x), _first(x, 32, 16)], {}, True),
     (_row, {}, True),
     (lambda m, x, y: _silu(m, _call.sub_bf16(x, _first(y, 32, 16))), {}, True),
-    (lambda m, x, y: [_silu(m, x), _call.peak_exponent(_first(x, 32, 16))], {}, True),
+    (lambda m, x, y: [_silu(m, x), _peak(_first(x, 32, 16))], {}, True),
     (lambda m, x, y: _silu(m, x), {"empty": (5, 15)}, True),
     (lambda m, x, y: _silu(m, x), {"full": True}, False),
-    (lambda m, x, y: [_silu(m, z := _call.mul_bf16(x, y)), _call.peak_exponent(_first(z, 32, 16))], {}, False),
+    (lambda m, x, y: [_silu(m, z := _call.mul_bf16(x, y)), _peak(_first(z, 32, 16))], {}, False),
     (lambda m, x, y: _silu(m, _call.mul_bf16(x, m.signed)), {}, False),
     (lambda m, x, y: _row(m, _call.mul_bf16(x, None, 0xbf80), y), {}, False),
     (lambda m, x, y: _silu(m, _call.mul_bf16(x, None, 0x7f80)), {}, False),
@@ -2022,9 +2023,52 @@ def test_a_repeated_value_stays_whole_beside_a_reader_of_its_storage_or_when_emp
     assert torch.equal(program.module()(x), expected)
 
 
+@pytest.mark.parametrize("words", [(0xbf80, 0x0080), (0xbf80, 0x4000)])
+def test_calls_with_another_constant_do_not_share_their_new_calls(words):
+    """Each of the two calls reads one half of both panels."""
+    def use(m, x, y, s=None):
+        tiles = torch.cat([x[:16], y[:16]]), torch.cat([x[16:], y[16:]])
+        return [_call.mul_bf16(tile, None, word) for tile, word in zip(tiles, words)]
+
+    x, y = torch.randn(2, 32, 32, generator=torch.Generator().manual_seed(5)).bfloat16()
+    for found, value in zip(_tail_graph(use).module()(x, y, x), use(None, x, y), strict=True):
+        assert torch.equal(found, value)
+
+
+def _power(x):
+    exponent = _peak(x)
+    return _call.power_of_two(exponent, exponent)
+
+
+@pytest.mark.parametrize("cell, taken", [
+    (lambda peak: peak * (peak != -1 << 31), True), (lambda peak: peak * (peak != 0), False),
+    (lambda peak: peak * peak, False), (lambda peak: peak * 2, False), (lambda peak: peak + 1, False)],
+    ids=["quantizer", "other marker", "square", "double", "sum"])
+def test_a_power_reads_the_peak_itself_only_behind_the_marker_of_the_quantizer(cell, taken):
+    """The power counts the absent exponent as 0, so it needs that product alone not."""
+    def use(m, x):
+        return _call.power_of_two(cell(_peak(x)), torch.ones((1, 1), dtype=torch.int32))
+
+    program = _tail_graph(use, tiles=1)
+    power, = (n for n in program.graph.nodes if n.target == _call.power_of_two.default)
+    assert (power.args[0].target == _call.peak_exponent.default) == taken
+    for x in (torch.full((32, 32), 24.0, dtype=torch.bfloat16), torch.zeros((32, 32), dtype=torch.bfloat16)):
+        assert torch.equal(program.module()(x), use(None, x))
+
+
+def _beside_minus_zero(scale, rows, columns):
+    """The minimum with a mask that holds -0.0 beside the product, so the scale is no word 0 there."""
+    limit = _first(torch.full((rows, columns), -math.inf, dtype=torch.bfloat16), rows, columns)
+    return _call.min_bf16(scale, _call.mul_bf16(limit, None, 0xbf80))
+
+
 @pytest.mark.parametrize("factor, keys, taken", [
     (lambda s: [_first(s, 24, 24)], 24, True), (lambda s: [s], 24, False), (lambda s: [None, 0x7f80], 24, False),
-    (lambda s: [_first(s, 24, 24)], 32, False)], ids=["zeros", "factor", "literal", "values"])
+    (lambda s: [_first(s, 24, 24)], 32, False),
+    (lambda s: [export_capture._beside(_power(s), 24, 24)], 24, True),
+    (lambda s: [_beside_minus_zero(_power(s), 24, 24)], 24, False),
+    (lambda s: [export_capture._beside(s, 24, 24)], 24, False), (lambda s: [_power(s)], 24, False)],
+    ids=["zeros", "factor", "literal", "values", "power", "minus zero", "any scale", "whole power"])
 def test_a_softmax_reads_padding_that_its_product_made(factor, keys, taken):
     """An infinite factor makes NaN of the zeros beside the product, unless it is zero there itself."""
     def use(m, x, y, s):
@@ -2040,7 +2084,7 @@ def test_a_softmax_reads_padding_that_its_product_made(factor, keys, taken):
     lambda m, x: (torch.arange(32)[:, None] * torch.arange(32)[None]).reshape(16, 64) + x.reshape(16, 64),
     lambda m, x: _call.unary(torch.nn.functional.pad(x[:, :24], (0, 8), "reflect"), "silu", m.pin),
     lambda m, x: _call.unary(torch.nn.functional.pad(x[:, :24], (0, 8), "replicate"), "silu", m.pin),
-    lambda m, x: _call.pack_scaled(torch.nn.functional.pad(x[:, :24], (0, 8), value=0.5), _call.peak_exponent(x)),
+    lambda m, x: _call.pack_scaled(torch.nn.functional.pad(x[:, :24], (0, 8), value=0.5), _peak(x)),
     lambda m, x: _call.unary(torch.cat([x, x]).split(32)[1], "silu", m.pin),
 ], ids="outer reflect replicate half split".split())
 def test_host_calls_beside_the_panels_stay(use):
@@ -2067,7 +2111,7 @@ def test_a_returned_panel_may_hold_padding_that_its_crop_drops(rows, shape, alon
     (lambda m, x, s: _call.pack_scaled(x, s), False),
     (lambda m, x, s: _call.pack_scaled(x, s)[:24], True)], ids=["nan", "row", "padding", "neither"])
 def test_a_padded_tile_that_a_cast_rounds_meets_both_rules(use, taken):
-    program = _tail_graph(lambda m, x, y: use(m, _first(x.float(), 24).to(torch.bfloat16), _call.peak_exponent(y)), tiles=2)
+    program = _tail_graph(lambda m, x, y: use(m, _first(x.float(), 24).to(torch.bfloat16), _peak(y)), tiles=2)
     panel = next(n for n in program.graph.nodes if n.target == _call.mul_bf16.default)
     reader, = (n for n in program.graph.nodes if n.target in (
         _call.unary.default, _call.row_span.default, _call.pack_scaled.default))
@@ -2075,7 +2119,7 @@ def test_a_padded_tile_that_a_cast_rounds_meets_both_rules(use, taken):
 
 
 def _live(x):
-    return _call.pack_scaled(x, _call.peak_exponent(x))
+    return _call.pack_scaled(x, _peak(x))
 
 
 @pytest.mark.parametrize("read, gone", [
@@ -2124,14 +2168,14 @@ def test_each_reader_that_masks_nans_gives_every_nan_word_the_result_of_zero():
         return torch.equal(*(read(tile, *args).view(torch.uint8) for tile in (nans, zeros)))
 
     def low(tile):  # The exponent of a tile in which a signaling NaN counts as a small number
-        return _PEAK(torch.where(tile.isnan() & (tile.view(torch.int16) & 0x40 == 0), 2.0**-20, tile))
+        return _peak(torch.where(tile.isnan() & (tile.view(torch.int16) & 0x40 == 0), 2.0**-20, tile))
 
     cells = [(torch.full((1, 1), e, dtype=torch.int32),) for e in range(-128, 129)]
     cases = {_call.pack_fp8.default: [(scale,) for scale in range(255)], _call.pack_scaled.default: cells,
              _PEAK: [(), *cells]}
     assert cases.keys() == set(_MASKED)
     for target, options in cases.items():
-        assert all(masks(target, *args) for args in options)
+        assert all(masks(partial(target, offset=-8) if target is _PEAK else target, *args) for args in options)
     assert not masks(low)
 
 

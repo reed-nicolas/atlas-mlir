@@ -31,7 +31,7 @@ from merlin.verification.numerical import load_program
 from merlin.verification.reference import storage_dtype
 from safetensors.torch import load_file, save_file
 from xdsl.dialects import arith
-from xdsl.dialects.builtin import IntegerAttr, StringAttr, SymbolRefAttr, UnitAttr
+from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, StringAttr, SymbolRefAttr, UnitAttr
 from xdsl.dialects.func import CallOp, FuncOp
 
 from test_hardware_goldens import goldens
@@ -908,8 +908,9 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
         with pytest.raises(Refusal, match="bound model execution refused"):
             _deploy_first(tmp_path, module=_Cut, cases=cases)
         assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
-    # The exponents and the packs of the keys and of the values read the 12 rows where the first launch left them.
-    assert cut == [[3 * 64, 64, 12]] * 4
+    # One launch takes the exponents of the keys and of the values and packs them, so it reads the 12 rows of each once,
+    # where the first launch left them.
+    assert cut == [[3 * 64, 64, 12]] * 2
 
 
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
@@ -958,8 +959,60 @@ def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypa
         verify_placed_kit(kit, json.loads((root / "deploy-status.json").read_text()))
 
 
+class _CutTable(torch.nn.Module):
+    """Add a table that the host would cut and pad for each launch. Its two halves are equal, and so are their tiles."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, 32, bias=False)
+        self.register_buffer("table", torch.randn(1, 21, 32, generator=torch.Generator().manual_seed(5)).repeat(1, 1, 2))
+
+    def forward(self, x):
+        return self.linear(x + self.table[:, 1:])
+
+
+@pytest.mark.parametrize("fault", (None, "seen", "unseen"))
+def test_the_loader_puts_a_tile_that_the_host_would_make_of_constants_in_place(tmp_path, monkeypatch, fault):
+    from atlas_mlir.deploy import Refusal, deploy
+    from atlas_mlir_native import authored_application, launch_link
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    values, tiles = authored_application.constant_values, []
+
+    def seen(*args):
+        tiles.append(values(*args))
+        if fault:
+            tiles[-1].view(np.uint16)[0 if fault == "seen" else 20, 0] ^= 1 << 14
+        return tiles[-1]
+
+    monkeypatch.setattr(authored_application, "constant_values", seen)
+    if fault == "unseen":  # No output has row 20, and the host copies the tile since no image moves.
+        monkeypatch.setattr(launch_link.ConstantSlots, "pieces", lambda *_: [])
+    source = _export(tmp_path / "source", module=_CutTable, shapes=[(1, 20, 64)])
+    make_bundle_manifest(source.root)
+    if fault:
+        message = "bound model execution refused" if fault == "seen" else "host regions make other constants than the link"
+        with pytest.raises(Refusal, match=message):
+            deploy(source.root, out=tmp_path / "deployment")
+        return
+    out = deploy(source.root, out=tmp_path / "deployment")
+    first, second = tiles
+    assert first.tobytes() == second.tobytes() and first[19].all() and not first[20:].any()
+    for root in (out, out / "fixtures/1"):
+        regions = json.loads((root / "compiled/image-graph.json").read_text())["host_regions"]
+        assert [len(region["constant_results"]) for region in regions.values() if region["constant_results"]] == [2]
+        kit = root / "kit"
+        assert json.loads((kit / "application/deployment.json").read_text())["parameters"]["bytes"] == 64
+        arena = (kit / "application/handoff/resident.bin").read_bytes()
+        halves = first.view(np.uint8).reshape(32, 2, 32).transpose(1, 0, 2).tobytes()
+        assert arena.count(first.tobytes()) + arena.count(halves) == 1
+        record = json.loads((kit / "qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
-    """Both heads pack the same key tile, so lowering keeps one exponent call for them, and each pack has its scale.
+    """Both heads pack the same key tile with the same exponent, so lowering keeps one call of each lane for them.
 
     The input is token ids, so only the other fixture moves an exponent.
     """
@@ -1014,8 +1067,8 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
     monkeypatch.setattr(PlacedStages, "_check_placed", twice)
     out = deploy(tmp_path / "source", out=tmp_path / "deployment")
     lowered = (out / "lowered/forward/interface.mlir").read_text()
-    # Two of the six exponent calls repeat another. No pack repeats one.
-    assert [lowered.count(f'mapping = "{name}"') for name in ("peak_exponent", "pack_scaled")] == [4, 6]
+    # Two of the six exponent calls repeat another, and so do the packs that read them.
+    assert [lowered.count(f'mapping = "{name}"') for name in ("peak_exponent", "pack_scaled")] == [4, 4]
     for root in (out, out / "fixtures/1"):
         record = json.loads((root / "kit/qualification/check.json").read_text())
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
@@ -2021,6 +2074,7 @@ def _with_lanes(design, text, lanes, returned=()):
     """A grid with lanes behind its chains, lane by lane over all chains as Merlin places them. The values at the places in
     `returned` leave the program beside the last ones."""
     from merlin.compiler.interface.elementwise import emit_binary
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.interface.unary import emit
     from merlin.compiler.placement import outlined
     from merlin.contracts.numerics.elementwise import reference_table
@@ -2046,6 +2100,7 @@ def _with_lanes(design, text, lanes, returned=()):
             inner = [v if isinstance(v, int) else next(args) for v in read]
             extra = {"table": reference_table(semantics)} if semantics["rounding"] == "table" else {"nan": semantics.get("nan")}
             ops = (emit_binary(semantics, *inner) if len(inner) == 2 else
+                   emit_function(design, name, *inner) if semantics["rounding"] == "function" else
                    emit(*inner, semantics["operations"][0], **extra))
             body.add_ops([*ops, ReturnOp(ops[-1].results[0])])
             call = outlined.insert(module, tiles, [kind], Region(body), attributes)
@@ -2448,6 +2503,63 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     # One chain with other calls around it keeps its order.
     alone = PlacedProgram(_chain(cases[0]), design)
     assert order_by_product(alone.dispatches, capacity) == list(range(len(alone.dispatches)))
+
+
+@pytest.mark.parametrize("host, separate, order", [
+    ("", ["i32"], [0, 4, 1, 5, 2, 6, 3, 7]), ("%c = arith.constant 0 : i32", ["i32"], list(range(8))),
+    ("", [], list(range(8)))], ids=["one run", "a host operation between", "no lane of its own"])
+def test_the_calls_of_a_lane_with_its_own_images_run_together(host, separate, order):
+    """Two products that each restore with a power of their own exponent. The powers stand between no other calls."""
+    from atlas_mlir.image_graph import order_by_kind
+
+    tile, cell = "tensor<32x32xbf16>", "tensor<1x1xi32>"
+    types = {"tile": f"({tile}, {tile}) -> {tile}", "peak": f"({tile}) -> {cell}", "power": f"({cell}, {cell}) -> {tile}"}
+    calls = [("tile", "%a, %b"), ("peak", "%0"), ("power", "%1, %1"), ("tile", "%0, %2"),
+             ("tile", "%b, %a"), ("peak", "%4"), ("power", "%5, %5"), ("tile", "%4, %6")]
+    lines = [f"%{n} = func.call @{name}({args}) : {types[name]}" for n, (name, args) in enumerate(calls)]
+    module = ir.parse("\n".join([*(f"func.func private @{name}{typ}" for name, typ in types.items()),
+                                 f"func.func @main(%a: {tile}, %b: {tile}) -> ({tile}, {tile}) {{", *lines[:4], host,
+                                 *lines[4:], f"func.return %3, %7 : {tile}, {tile}", "}"]))
+    functions = {op.sym_name.data: op for op in module.ops}
+    rows = [SimpleNamespace(call=op, mapping=op.callee.string_value(), function=functions[op.callee.string_value()])
+            for op in ir.entry_function(module).body.block.ops if op.name == "func.call"]
+    assert order_by_kind(rows, {"separate_port_types": separate}) == order
+
+
+def test_link_gathers_the_lanes_with_their_own_images(tmp_path, monkeypatch):
+    """Two exponents that each make a power of two take one image for the exponents and one for the powers."""
+    from atlas_mlir import image_graph
+    from merlin.compiler.frontend import FrontendProgram
+    from merlin.compiler.interface.functions import emit_function
+    from merlin.compiler.pipeline import lower_prepared
+    from merlin.oot.repository import forms
+    from xdsl.dialects import builtin, func
+
+    design = load_design(SPEC)
+    tile, cell = builtin.TensorType(builtin.bf16, (32, 32)), builtin.TensorType(builtin.i32, (1, 1))
+    body = func.FuncOp("forward", ([tile] * 2, [tile] * 2))
+    ops, results = [], []
+    for arg in body.args:
+        *start, peak = emit_function(design, "peak_exponent", arg)
+        *empty, power = emit_function(design, "power_of_two", *[peak.results[0]] * 2, shape=(32, 32))
+        ops += [*start, peak, *empty, power]
+        results.append(power.results[0])
+    body.body.block.add_ops([*ops, func.ReturnOp(*results)])
+    program = FrontendProgram.from_prepared_ir("powers", ir.print_generic(builtin.ModuleOp([body])))
+    capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
+    lowered = lower_prepared(program, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
+                             supports_region=lambda region: forms.supports_region(capability, region))
+    source, context = tmp_path / "interface.mlir", tmp_path / "context.json"
+    source.write_text(lowered.text)
+    context.write_text("{}")
+
+    def stop(_, slices):
+        raise LookupError([sliced.count('"func.call"') for sliced in slices])
+
+    monkeypatch.setattr(image_graph, "_parallel", stop)
+    with pytest.raises(LookupError) as found:
+        image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
+    assert found.value.args[0] == [2, 2]
 
 
 def test_a_product_waits_for_the_step_that_loads_its_columns_anyway(tmp_path, monkeypatch):
@@ -3097,12 +3209,28 @@ def test_an_exponent_image_that_fills_its_frame_fits_the_instruction_memory(depl
     capacity = graph.image_capacity(deployed[0])
     room = (capacity["frame_bytes"] - capacity["frame_guard_bytes"]) // capacity["slot_bytes"]
     assert room == 511  # A tile and a chain take a port each, so 255 chains of one tile have the most words.
-    text, _ = peaks("forward", 0x90000000, chains)
+    text, _ = peaks("forward", 0x90000000, chains, 0)
     words = len(image(tmp_path, text)) // 4
     assert 4 * words <= capacity["imem_bytes"]
     rows = [SimpleNamespace(mapping="peak_exponent", call=SimpleNamespace(operands=[None] * (1 + (tile > 0))))
             for tiles in chains for tile in range(tiles)]
     assert abs(graph._exponent_words(rows) - words) <= words // 25
+
+
+@pytest.mark.parametrize("mapping, tiles, reads", [
+    ("power_of_two", 0, [(0, 1), (2, 3), (4, 5), (4, 6)]), ("power_of_two", 0, [(0, n + 1) for n in range(16)]),
+    ("pack_scaled", 24, [(n, 24 + n // 4) for n in range(24)]), ("pack_scaled", 1, [(0, 1), (0, 2), (0, 3)]),
+    ("pack_scaled", 210, [(n, 210 + n // 14) for n in range(210)]), ("pack_scaled", 4, [(n % 4, 4 + n // 4) for n in range(240)])])
+def test_the_planner_estimates_the_words_of_powers_and_live_packs(tmp_path, mapping, tiles, reads):
+    from atlas_mlir import image_graph as graph
+    from atlas_mlir_native.virtual_quantizer import packs, powers
+    from test_loop_image import image
+
+    base, ports = 0x90000000, 1 + max(max(row) for row in reads)
+    made = (packs("forward", base, ["bf16"] * tiles + ["i32"] * (ports - tiles), reads) if tiles
+            else powers("forward", base, ports, reads))
+    rows = [SimpleNamespace(mapping=mapping, call=SimpleNamespace(operands=row)) for row in reads]
+    assert graph._exponent_words(rows) == pytest.approx(len(image(tmp_path, made[0])) // 4, rel=0.08)
 
 
 def test_the_planner_streams_packed_rows_only_where_each_k_step_packs_alike(deployed):
@@ -3120,8 +3248,8 @@ def test_the_planner_streams_packed_rows_only_where_each_k_step_packs_alike(depl
 
     def scale(row):
         code = row.elementwise().scale_code
-        bits = next(op for op in row.function.body.walk() if isinstance(op, arith.SubiOp)).rhs.owner
-        bits.properties["value"] = IntegerAttr(bits.value.value.data + 1, bits.value.type)
+        literal = next(op for op in row.function.body.block.ops if isinstance(op, arith.ConstantOp))
+        literal.properties["value"] = DenseIntOrFPElementsAttr.from_list(literal.value.type, [code + 1])
         assert row.elementwise().scale_code != code
 
     def dense(row):

@@ -194,6 +194,7 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch, tur
     from atlas_mlir_native.tile_reference import ordered_fp8_tile
     from atlas_mlir_native.vector_capture import pack_fp8
     from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.interface.tiles import reference_recipe
     from merlin.compiler.interface.unary import emit
     from merlin.compiler.placement import outlined
@@ -203,8 +204,8 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch, tur
     design = load(design_path)
     bf16, fp8 = (builtin.TensorType(element, (32, 32)) for element in (builtin.bf16, builtin.f8E4M3FN))
     block = Block(arg_types=[bf16])
-    empty, pack = emit(block.args[0], "scaled_e4m3_rne", scale_code=127)
-    block.add_ops([empty, pack, func.ReturnOp(pack.results[0])])
+    *setup, pack = emit_function(design, "pack_fp8", block.args[0], 127)
+    block.add_ops([*setup, pack, func.ReturnOp(pack.results[0])])
     module = builtin.ModuleOp([])
     outlined.stamp(module, {design.name: design.sha256})
     entry = func.FuncOp("forward", ([bf16, fp8], [bf16]))
@@ -549,7 +550,7 @@ def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, rep
 def test_vector_image_checks_signature_and_live_input(tmp_path):
     import torch
     from merlin.compiler.frontend import ir
-    from merlin.compiler.interface.unary import emit
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.placement import outlined
     from merlin.contracts import load_design
     from merlin.oot.grading.probe import compile as compile_oot
@@ -561,9 +562,9 @@ def test_vector_image_checks_signature_and_live_input(tmp_path):
     design = load_design(spec)
     typ = builtin.TensorType(builtin.bf16, (32, 32))
     block = Block(arg_types=[typ])
-    empty, pack = emit(block.args[0], "scaled_e4m3_rne", scale_code=127)
+    *setup, pack = emit_function(design, "pack_fp8", block.args[0], 127)
     result = pack.results[0]
-    block.add_ops([empty, pack, func.ReturnOp(result)])
+    block.add_ops([*setup, pack, func.ReturnOp(result)])
     module = builtin.ModuleOp([])
     outlined.stamp(module, {design.name: design.sha256})
     entry = func.FuncOp("forward", ([typ], [result.type]))
@@ -696,10 +697,10 @@ def test_standalone_witness(tmp_path, mapping):
 # Capture runs a timestep's product as the scale lane.
 # The row sum and row maximum run below as stages of rms_norm, layer_norm, and softmax.
 UNPLACED = {"phase": "operand"}
-# The two live pack lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py
-# runs their operators on every BF16 word and their images on heads of four tiles.
+# These lanes carry an i32 exponent, which the 16-bit feeds of this test cannot hold. test_activation_pack.py runs the
+# exponent and the pack on every BF16 word, and the power on every sum of two exponents.
 # The transpose reads E4M3 codes and no BF16 word. test_activation_pack.py runs its image on every code.
-SEPARATE = {"peak_exponent", "pack_scaled", "transpose"}
+SEPARATE = {"peak_exponent", "pack_scaled", "power_of_two", "transpose"}
 EPSILON, SCALE = 1e-5, 1.125
 # One softmax row of 50 lanes, a whole tile and 18 lanes of a second, goes through capture's spelled branch.
 SPELLED, WIDTH = ("softmax over 50 lanes, tile 0", "softmax over 50 lanes, tile 1"), 50
@@ -794,7 +795,7 @@ def compile_lanes(root, design, spec, names, *, fault=None):
 def lane_references(design):
     """Each placed lane's words, from sequences written here over atlas-torchao's Torch port of the VPU.
 
-    The port's add, subtract, multiply, maximum, and row reductions share no code with Penguin or the design.
+    The port's add, subtract, multiply, maximum, minimum, and row reductions share no code with Penguin or the design.
     The unary tables are the design's sealed Penguin words, and the pack is this repository's port of the RTL lane.
     """
     import importlib.util
@@ -832,7 +833,7 @@ def lane_references(design):
     def rounded(number):
         return float(torch.tensor(number, dtype=torch.bfloat16))
 
-    add, sub, mul, maximum = (binary(name) for name in ("add", "sub", "mul", "pairwise_max"))
+    add, sub, mul, maximum, minimum = (binary(name) for name in ("add", "sub", "mul", "pairwise_max", "pairwise_min"))
     tables = {name: table(name) for name in ("exp", "reciprocal", "square", "sqrt", "tanh", "sin", "cos")}
     exp, reciprocal, square, sqrt, tanh = (tables[name] for name in ("exp", "reciprocal", "square", "sqrt", "tanh"))
     packed = torch.tensor([pack_bf16_lane(word, 127) for word in range(65536)], dtype=torch.uint8)
@@ -883,8 +884,9 @@ def lane_references(design):
         "sigmoid": sigmoid, "silu": lambda x, y: mul(x, sigmoid(x)), "gelu_tanh": gelu, "residual_add": add,
         "rms_norm": lambda x, y: normalize(x, False), "layer_norm": lambda x, y: normalize(x, True),
         "softmax": softmax, "relu": lambda x, y: chip.bf16_bits_to_f32(torch.where(words(x) < 0x8000, words(x), 0)),
-        "peak": peak, "sum": total, "maximum": maximum, "subtract": sub, "scale": lambda x, y: mul(x, SCALE),
-        "bias": bias, **tables, **{name: lambda x, y, i=i: spelled(x, y)[i] for i, name in enumerate(SPELLED)},
+        "peak": peak, "sum": total, "maximum": maximum, "minimum": minimum, "subtract": sub,
+        "scale": lambda x, y: mul(x, SCALE), "bias": bias, **tables,
+        **{name: lambda x, y, i=i: spelled(x, y)[i] for i, name in enumerate(SPELLED)},
     }
     references = {name: lambda x, y, lane=lane: words(lane(chip.bf16_bits_to_f32(x), chip.bf16_bits_to_f32(y)))
                   for name, lane in lanes.items()}
