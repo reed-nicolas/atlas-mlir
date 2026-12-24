@@ -162,27 +162,20 @@ def decompositions(design):
     from m2m.ir.decompositions import DecompResult
 
     from merlin.compiler.interface.elementwise import emit_binary
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.interface.unary import emit
 
-    def lower(operation, operands, metadata, _):
-        source, = operands
-        scale = None
-        if operation == "scaled_e4m3_rne":
+    def transpose(operands, metadata, _):
+        ops = emit(*operands, "transpose_e4m3")
+        return DecompResult(ops=[*ops], result=ops[-1].results[0], pattern_hint="unary_lane")
+
+    def function(name, operands, metadata, _):
+        # The scale of a literal pack is no operand. A peak exponent may read a seed.
+        if name == "pack_fp8":
             args = metadata["_fx_args"]
-            scale = args[1] if len(args) > 1 else metadata["_fx_kwargs"]["scale_code"]
-        init, body = emit(source, operation, scale_code=scale)
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
-
-    def peak(operands, metadata, _):
-        # A seeded reduction starts from its second operand and needs no initial value of its own.
-        init, body = emit(operands[0], "finite_peak_exponent", exponent=operands[1] if len(operands) > 1 else None)
-        return DecompResult(ops=[op for op in (init, body) if op is not None], result=body.results[0],
-                            pattern_hint="unary_lane")
-
-    def scaled(operands, metadata, _):
-        init, body = emit(operands[0], "exponent_scaled_e4m3_rne", exponent=operands[1],
-                          limits=design.numerics["elementwise"]["pack_scaled"]["exponent"])
-        return DecompResult(ops=[init, body], result=body.results[0], pattern_hint="unary_lane")
+            operands = *operands, args[1] if len(args) > 1 else metadata["_fx_kwargs"]["scale_code"]
+        ops = emit_function(design, name, *operands)
+        return DecompResult(ops=[*ops], result=ops[-1].results[0], pattern_hint="unary_lane")
 
     def binary(semantics, hint, operands, metadata, _):
         init, body = emit_binary(design.numerics["elementwise"][semantics], *operands, *metadata["_fx_args"][2:])
@@ -193,9 +186,9 @@ def decompositions(design):
         "atlas_contract.sub_bf16.default": partial(binary, "subtract", "sub"),
         "atlas_contract.bias_bf16.default": partial(binary, "bias", "bias"),
         "atlas_contract.max_bf16.default": partial(binary, "maximum", "max"),
-        "atlas_contract.relu_bf16.default": partial(lower, "clear_negative_bf16"),
-        "atlas_contract.pack_fp8.default": partial(lower, "scaled_e4m3_rne"),
-        "atlas_contract.peak_exponent.default": peak,
-        "atlas_contract.pack_scaled.default": scaled,
-        "atlas_contract.transpose_fp8.default": partial(lower, "transpose_e4m3"),
+        "atlas_contract.relu_bf16.default": partial(function, "relu"),
+        "atlas_contract.pack_fp8.default": partial(function, "pack_fp8"),
+        "atlas_contract.peak_exponent.default": partial(function, "peak_exponent"),
+        "atlas_contract.pack_scaled.default": partial(function, "pack_scaled"),
+        "atlas_contract.transpose_fp8.default": transpose,
     }
