@@ -1,23 +1,123 @@
 """Lower the host regions of an Atlas application."""
 
 from dataclasses import replace
+from math import prod
+from pathlib import Path
 
 import numpy as np
 from m2m.ir.text import module_to_text, parse_module
 from merlin.compiler.frontend import ir
+from merlin.compiler.global_opt.host_slices import simplify_host_slices
+from merlin.compiler.schedule.transform import apply_sequence
 from merlin.infra.mlir import tensor_to_llvm
 from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
 from xdsl.dialects.arith import ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
-from xdsl.dialects.builtin import bf16, f32
-from xdsl.dialects.func import FuncOp
+from xdsl.dialects.builtin import TensorType, UnregisteredOp, bf16, f32
+from xdsl.dialects.func import FuncOp, ReturnOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
 from xdsl.dialects.tensor import CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp, SplatOp
 from xdsl.ir.affine import AffineMap
-from xdsl.rewriter import Rewriter
+from xdsl.rewriter import InsertPoint, Rewriter
+
+
+def split_slices(text):
+    """Return a host region TEXT that reads each slice of a reshaped tensor from the tensor before the reshape.
+
+    A slice then reads the parts of a joined tensor, and the region need not write the whole of it. MLIR sees only the
+    operations that move elements. Its folds of the others could change the word of a NaN or the sign of a zero, so each
+    of those is an unknown operation there and comes back as it was. simplify_host_slices then rewrites only joins, slices,
+    inserts, and reshapes. The comparison at the end covers which elements each operation reads, not the operations.
+    """
+    module, steps = ir.parse(text), []
+    block = ir.entry_function(module).body.block
+    before = _elements_read(block)
+    for op in list(block.ops):
+        if _moves(op):
+            continue
+        reads = _reads(op)
+        step = _STEP.create(operands=reads, result_types=op.result_types)
+        steps.append((op, reads))
+        Rewriter.insert_op(step, InsertPoint.before(op))
+        for value, new in zip(op.results, step.results, strict=True):
+            value.replace_all_uses_with(new)
+        op.detach()
+    module = ir.parse(apply_sequence(module_to_text(module), Path(__file__).with_name("split_slices.mlir")))
+    block = ir.entry_function(module).body.block
+    kept = [op for op in block.ops if not _moves(op)]
+    if len(kept) != len(steps) or any(ir.op_name(op) != "host.step" for op in kept):
+        raise ValueError("the slices of a host region changed the operations that compute")
+    for step, (op, reads) in zip(kept, steps, strict=True):
+        Rewriter.replace_op(step, op.clone(dict(zip(reads, step.operands, strict=True))))
+    simplify_host_slices(block)
+    after = _elements_read(block)
+    if len(after) != len(before) or not all(map(np.array_equal, after, before)):
+        raise ValueError("the slices of a host region changed the elements that an operation reads")
+    return module_to_text(module)
+
+
+_STEP = UnregisteredOp.with_name("host.step")
+
+
+def _moves(op):
+    """Return whether OP only moves elements, or returns them. A slice at a place that only the run knows counts as computing."""
+    if isinstance(op, ExtractSliceOp | InsertSliceOp):
+        return not (op.offsets or op.sizes or op.strides)
+    return isinstance(op, CollapseShapeOp | EmptyOp | ExpandShapeOp | ReturnOp | TransposeOp)
+
+
+def _reads(op):
+    """Return the values that OP reads, and its body from outside of it."""
+    return [value for part in op.walk() for value in part.operands if not op.is_ancestor(value.owner)]
+
+
+def _elements_read(block):
+    """Return the numbers of the elements that each computing operation of BLOCK reads, and those that BLOCK returns.
+
+    Each argument and each result of a computing operation numbers its own elements, and an element of an empty tensor is
+    -1. The other operations only move the numbers. So two blocks whose computing operations are the same, in the same
+    order, and read equal numbers give equal words for every input. A slice at a place that only the run knows is one of
+    the computing operations, and it reads that place too.
+    """
+    numbers, total, read = {}, 0, []
+
+    def number(values):
+        nonlocal total
+        for value in values:
+            shape = value.type.get_shape() if isinstance(value.type, TensorType) else ()
+            numbers[value] = np.arange(total, total + prod(shape)).reshape(shape)
+            total += prod(shape)
+
+    def place(op):
+        return tuple(slice(at, at + (size - 1) * step + 1 if size else at, step) for at, size, step in zip(
+            *(sizes.get_values() for sizes in (op.static_offsets, op.static_sizes, op.static_strides)), strict=True))
+
+    number(block.args)
+    for op in block.ops:
+        if isinstance(op, ConcatOp):
+            moved = np.concatenate([numbers[value] for value in op.inputs], op.dim.value.data)
+        elif ir.op_name(op) == "bufferization.materialize_in_destination" and op.results:
+            moved = numbers[op.operands[0]]
+        elif not _moves(op) or isinstance(op, ReturnOp):
+            read += [numbers[value] for value in _reads(op)]
+            number(op.results)
+            continue
+        elif isinstance(op, EmptyOp):
+            moved = np.broadcast_to(-1, op.results[0].type.get_shape())
+        elif isinstance(op, TransposeOp):
+            moved = numbers[op.inputs[0]].transpose(op.permutation.get_values())
+        elif isinstance(op, ExtractSliceOp):
+            moved = numbers[op.source][place(op)]
+        elif isinstance(op, InsertSliceOp):
+            moved = numbers[op.dest].copy()
+            moved[place(op)] = numbers[op.source].reshape(op.static_sizes.get_values())
+        else:
+            moved = numbers[op.src]
+        numbers[op.results[0]] = moved.reshape(op.results[0].type.get_shape())
+    return read
 
 
 def without_zero_rows(text, launched, dropped=()):

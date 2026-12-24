@@ -849,6 +849,32 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
     assert cut == [20 * 64] * 4
 
 
+class _Rotated(torch.nn.Module):
+    """Two halves of the lanes of each head change places, one of them negated, as in a rotary position."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = torch.nn.Linear(64, 64, bias=False), torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x):
+        heads = self.linear(x).view(1, 32, 2, 32).transpose(1, 2)
+        return self.second(torch.cat((-heads[..., 16:], heads[..., :16]), -1))
+
+
+def test_the_kit_joins_the_halves_of_each_tile_and_not_of_the_whole_tensor(tmp_path):
+    from atlas_mlir.deploy import deploy
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    source = _export(tmp_path / "source", module=_Rotated, shapes=[(1, 32, 64)])
+    make_bundle_manifest(source.root)
+    region = deploy(source.root, out=tmp_path / "deployment") / "compiled/__merlin_host_0"
+    # The deploy compares the kit's region with the whole one, which the check of the graph runs.
+    joins = [re.findall(r'"tensor.insert_slice".*-> tensor<(1x.x32x32)xbf16>', (region / name).read_text())
+             for name in ("host.mlir", "board.mlir")]
+    assert joins == [["1x2x32x32"] * 2, ["1x1x32x32"] * 4]
+
+
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
 def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypatch, fault):
     from atlas_mlir.deploy import Refusal, deploy, verify_placed_kit
