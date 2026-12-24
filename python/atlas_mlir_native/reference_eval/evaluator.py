@@ -127,7 +127,7 @@ _VIEW_OPS = frozenset({"aten.slice.Tensor", "aten.select.int", "aten.view.defaul
                        "aten.unsqueeze.default", "aten.transpose.int", "aten.permute.default", "aten.expand.default",
                        "aten.alias.default", "aten.detach.default", "aten._assert_tensor_metadata.default"})
 _FRESH_RESULT_OPS = frozenset({"aten.add.Tensor", "aten.clone.default", "aten.lift_fresh_copy.default",
-                               "atlas.qlinear.default"})
+                               "aten.mul.Tensor", "atlas.qlinear.default"})
 
 
 def _out_of_place(target):
@@ -633,8 +633,8 @@ def evaluate(nodes: Sequence[Mapping], constants: Mapping, inputs: Mapping,
 
     Bindings may use ``input_target``, placeholder ``target``, or node id.
     The source metadata controls the logical dtype; unsigned BF16/F32 inputs
-    remain raw bits. ``target_rules`` declares source arithmetic order, host-math
-    supplier, and selected device unit independently of compiler outputs.
+    remain raw bits. ``target_rules`` declares source arithmetic order
+    and selected device unit independently of compiler outputs.
     """
     if not isinstance(constants, Mapping) or not isinstance(inputs, Mapping):
         raise TypeError("constants and inputs must be source binding mappings")
