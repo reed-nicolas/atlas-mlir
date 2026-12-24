@@ -625,8 +625,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
 
         def lower(src, dest, names, flags=()):
             debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
-            subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
-                            src, "-o", dest], cwd=work, check=True)
+            run = subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
+                                  src, "-o", dest], cwd=work, stderr=subprocess.PIPE, text=True)
+            sys.stderr.write(run.stderr)
+            run.check_returncode()
             passes.extend(name.partition("=")[0] for name in names)
 
         group = None
@@ -678,7 +680,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
         except subprocess.CalledProcessError as error:
             if slotted and error.returncode == 1:  # a refusal, and no crash
-                return plain_loop("the native conversion refuses the loads into slots")
+                why = error.stderr.partition("error: ")[2].partition("\n")[0]
+                return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
             raise
         if slotted:
             # One loop of short commands loads all streamed tiles of a round. A failure of this step is a fault in it.

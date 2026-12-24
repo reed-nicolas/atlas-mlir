@@ -252,6 +252,16 @@ static LogicalResult verifyVirtualDMATransfer(Operation *op, Value dramByte,
   return success();
 }
 
+LogicalResult VirtualInputBF16RowOp::verify() {
+  if (!getDramByte())
+    return success();
+  auto address = provenI32AddressSpan(getDramByte(), getOperation());
+  if (!address || address->first % 32 || address->last % 32 ||
+      !atlasDMAMemorySpan(address->first, uint64_t(address->last) - address->first + kAtlasBF16RowBytes))
+    return emitOpError("row address must be a proven 32-byte-aligned selected-memory address");
+  return success();
+}
+
 LogicalResult VirtualDMALoadFP8Op::verify() {
   return verifyVirtualDMATransfer(getOperation(), getDramByte(), getSizeBytes(), kAtlasRegisterBytes);
 }

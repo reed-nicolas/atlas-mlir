@@ -660,7 +660,7 @@ private:
     emit<VLoadOp>(loc, dst, /*base=*/fixed().inputBaseReg, /*offset=*/0, "raw");
   }
 
-  void inputRow(unsigned dst, unsigned index, Location loc) {
+  void inputRow(unsigned dst, unsigned index, Value at, Location loc) {
     uint32_t word = fixed().inputWord + index * kAtlasBF16TileWords;
     unsigned base = fixed().inputBaseReg, dram = fixed().inputDramReg;
     unsigned tmp = fixed().tensorTemporary;
@@ -672,7 +672,10 @@ private:
     materializeScalar(fixed().halfSizeReg, bytes, loc);
     for (unsigned half : {1u, 0u}) {
       materializeScalar(base, word, loc);
-      materializeScalar(dram, abi.inputAddress(index) + half * bytes, loc);
+      if (at)
+        emit<ALUImmOp>(loc, "addi", dram, scalar(at), half * bytes);
+      else
+        materializeScalar(dram, abi.inputAddress(index) + half * bytes, loc);
       emit<DMAOp>(loc, "load", fixed().loadChannel, base, dram, fixed().halfSizeReg);
       emit<DMAWaitOp>(loc, fixed().loadChannel);
       emit<VLoadOp>(loc, tmp, base, 0, "raw");
@@ -1013,7 +1016,7 @@ private:
       return success();
     }
     if (auto row = dyn_cast<VirtualInputBF16RowOp>(op)) {
-      inputRow(tile(row.getValue()), row.getIndex(), loc);
+      inputRow(tile(row.getValue()), row.getIndex(), row.getDramByte(), loc);
       return success();
     }
     if (auto input = dyn_cast<VirtualInputBF16Op>(op)) {
