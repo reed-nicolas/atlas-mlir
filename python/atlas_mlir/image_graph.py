@@ -41,7 +41,7 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
 
-from atlas_mlir_native.authored_host import compile_static_host, joined_rows, source_rows, without_zero_rows
+from atlas_mlir_native.authored_host import compile_static_host, joined_rows, source_rows, turned_rows, without_zero_rows
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
 from .deployment_link import _parallel, step_workers, worker_pool
@@ -943,10 +943,11 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
     profile = HostProfile.load(ROOT)
     deployed, _, temporary = compile_static_host(path.parent / "board.mlir", path.parent / "rv64", profile, timeout)
     joined = joined_rows(region) if returned else None
+    turned = turned_rows(region) if returned and joined is None else None
     verifier = native.compile_program(region, path.parent / "native", name=symbol)
     return {"rv64_object": deployed.relative_to(out).as_posix(), "rv64_sha256": sha256_file(deployed),
             "target_triple": profile.target_triple, "temporary_bytes": temporary, "live_rows": rows,
-            "source_rows": sources, "joined_rows": joined, "sites": captured_sites(ir.parse(region)),
+            "source_rows": sources, "joined_rows": joined, "turned_rows": turned, "sites": captured_sites(ir.parse(region)),
             "native_library": verifier["library"].relative_to(out).as_posix(),
             "native_sha256": sha256_file(verifier["library"]),
             "arguments": verifier["arguments"], "results": verifier["results"]}
