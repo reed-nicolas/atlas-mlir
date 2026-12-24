@@ -39,7 +39,7 @@ from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
-from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
+from xdsl.dialects.builtin import ModuleOp, StringAttr, TensorType, UnitAttr, bf16
 
 from atlas_mlir_native.authored_host import (compile_static_host, joined_rows, keep_roundings, source_rows, turned_rows,
                                            without_zero_rows)
@@ -707,10 +707,10 @@ def split_gathers(source, design):
     """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
 
     Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
-    codes to another call, as when two equal images became one.
+    codes to another call, as when two equal images became one. A module is copied, since link still needs its order.
     """
     capacity = image_capacity(design)
-    rows = dispatches(_to_plan(source, capacity))
+    rows = dispatches(_to_plan(source.clone() if isinstance(source, ModuleOp) else source, capacity))
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
                or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
@@ -1030,10 +1030,10 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
 
 
 def _to_plan(source, capacity=None):
-    """Read a lowered program and put its operations in the order in which images are planned.
+    """Put the operations of a lowered program, a file or its module, in the order in which images are planned.
 
     Without a capacity its calls keep their own order, which the indices of given images name."""
-    module = ir.parse(Path(source).read_text())
+    module = source if isinstance(source, ModuleOp) else ir.parse(Path(source).read_text())
     for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
         edit(module)
     if capacity:
@@ -1043,11 +1043,15 @@ def _to_plan(source, capacity=None):
 
 
 def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
-    """Compile every image and host region of a placed program and check the linked graph."""
+    """Compile every image and host region of a placed program and check the linked graph.
+
+    source is the file of the program, or its module, which link changes.
+    """
     out = Path(out).resolve()
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     program = PlacedProgram(_to_plan(source, capacity if planned else None), design)
+    del source  # The placed program holds its own copy.
     if planned:
         plan = plan_images(program, capacity)
         program, selection = _ordered(program, plan, design)

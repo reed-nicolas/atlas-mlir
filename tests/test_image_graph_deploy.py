@@ -31,7 +31,7 @@ from merlin.verification.numerical import load_program
 from merlin.verification.reference import storage_dtype
 from safetensors.torch import load_file, save_file
 from xdsl.dialects import arith
-from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, StringAttr, SymbolRefAttr, UnitAttr
+from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, ModuleOp, StringAttr, SymbolRefAttr, UnitAttr
 from xdsl.dialects.func import CallOp, FuncOp
 
 from test_hardware_goldens import goldens
@@ -333,15 +333,47 @@ def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, 
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
+def test_the_link_refuses_a_module_that_differs_from_its_file(tmp_path, monkeypatch):
+    """The link takes the module that the lowering read, so any change to it or to the file in between must show."""
+    from atlas_mlir import image_graph
+    from atlas_mlir.deploy import Refusal
+
+    class Linked(Exception):
+        pass
+
+    def link(source, *args, **options):
+        assert type(source) is ModuleOp
+        raise Linked
+
+    monkeypatch.setattr(image_graph, "link", link)
+    interface = tmp_path / "interface.mlir"
+    interface.with_name("context.json").write_text('{"designs": {"atlas": "spec"}}')
+    module = ir.parse("func.func @main(%a: i32, %b: i32) -> i32 { %0 = arith.subi %a, %b : i32 func.return %0 : i32 }")
+    interface.write_text(ir.print_generic(module))
+    stages = object.__new__(PlacedStages)
+    monkeypatch.setattr(PlacedStages, "gives", False)
+    stages.__dict__.update(jtag=False, design=None, shared={})
+    with pytest.raises(Linked):
+        stages._compile(interface, tmp_path, {"forward": module})
+    call = ir.entry_function(module).body.block.first_op
+    call.operands = list(reversed(call.operands))
+    with pytest.raises(Refusal, match="the lowered program in memory differs from its file"):
+        stages._compile(interface, tmp_path, {"forward": module})
+
+
 def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
     from atlas_mlir.deploy import deploy, digest, Refusal, verify_placed_kit
 
+    planned, to_plan = [], image_graph._to_plan
+    monkeypatch.setattr(image_graph, "_to_plan", lambda source, *rest: planned.append(type(source)) or to_plan(source, *rest))
     loaded, load = [], torch.export.load
     monkeypatch.setattr(torch.export, "load", lambda path, **options: loaded.append(Path(path).name) or load(path, **options))
     with _limit(300):
         out = deploy(cumsum.root, out=tmp_path / "deployment")
     monkeypatch.undo()
     assert loaded.count("deployed.pt2") == 2  # The capture reads its file back, and all checks after it share one read.
+    assert planned == [ModuleOp]  # The link takes the module that the lowering read.
     # A copy keeps the time of its source, so the second fixture took the seal of the first.
     seals = [root / "capture/goldens/seal.json" for root in (out, out / "fixtures/1")]
     assert seals[0].stat().st_mtime_ns == seals[1].stat().st_mtime_ns
@@ -2488,7 +2520,10 @@ def test_a_gather_is_judged_in_the_order_of_the_images(tmp_path, monkeypatch):
     monkeypatch.setattr(image_graph, "image_capacity", lambda design: capacity)
     assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]
     assert list(image_graph._runs(_named_rows(image_graph._to_plan(source, capacity)), capacity)) == [(0, 1), (1, 2), (2, 5)]
-    assert not image_graph.split_gathers(source, None)
+    module = ir.parse(source.read_text())
+    for form in source, module:  # The module keeps its order, so that link can plan it after this check.
+        assert not image_graph.split_gathers(form, None)
+    assert ir.print_generic(module) == ir.print_generic(ir.parse(source.read_text()))
 
 
 def test_the_calls_take_the_order_by_kind_before_the_order_by_product(tmp_path, monkeypatch):

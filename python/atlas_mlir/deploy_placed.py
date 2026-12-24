@@ -336,7 +336,7 @@ class PlacedStages:
         self.sealed = out / 'capture/goldens'
         return out
 
-    def _compile(self, interface, compiled):
+    def _compile(self, interface, compiled, modules):
         from merlin.compiler.frontend import ir
         from merlin.runtime.device_image import load_image
         from . import image_graph
@@ -351,7 +351,9 @@ class PlacedStages:
             self.shared['compiled'] = taken
             graph = _read(compiled / 'image-graph.json')
         else:
-            graph = image_graph.link(interface, compiled, design=self.design, context=context,
+            if modules and ir.print_generic(modules['forward']) != interface.read_text():
+                raise Refusal('the lowered program in memory differs from its file')
+            graph = image_graph.link(modules.pop('forward', interface), compiled, design=self.design, context=context,
                                      design_path=Path(_read(context)['designs']['atlas']))
             if self.gives:
                 shared_build.publish(compiled)
@@ -418,14 +420,15 @@ class PlacedStages:
 
         return link_image_calls(linked, design=self.design, bind=bind, bind_host=bind_host)
 
-    def _refused_gathers(self, out, lowered):
+    def _refused_gathers(self, out, lowered, modules):
         """Return why marked gathers have to stay on the host. Refuse if one is missing without a reason."""
         from .image_graph import split_gathers
 
         marked = _read(out / 'capture/source.json')['gathers']
         placed = sum('moves' in row for row in _read(lowered / 'forward/context.json')['dispatches'])
         if placed == marked:
-            split = marked and split_gathers(lowered / 'forward/interface.mlir', self.design)
+            source = modules.get('forward', lowered / 'forward/interface.mlir')
+            split = marked and split_gathers(source, self.design)
             return ['no image can hold a gather with all the PACKs of its codes'] * split
         if self.shared:
             reasons = _read(self.first / 'capture/source.json').get('refused_gathers', [])
@@ -459,15 +462,17 @@ class PlacedStages:
             context.write_text(context.read_text().replace(f'{self.first}/', f'{out}/'))
             shared_build.check_values(bundle, lowered, self.design)
 
+        modules = {}  # The lowered program as the lowering read it, so that the link does not read it again.
+
         def lower():
             report = hooks.lower(root, bundle, [self.design], lowered, check_level='final',
-                                 elements=frozenset({'bf16', 'f8E4M3FN'}))
+                                 elements=frozenset({'bf16', 'f8E4M3FN'}), modules=modules)
             if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
                 raise Refusal('authored placement did not pass final verification')
 
         if not self.shared:
             lower()
-        if reasons := self._refused_gathers(out, lowered):
+        if reasons := self._refused_gathers(out, lowered, modules):
             # A gather that stays on the host would hand on codes there, which no captured value holds. So the host
             # gathers every window of this deploy, from the program before the PACKs traded places.
             print(f'the host gathers the windows: {reasons}', file=sys.stderr)
@@ -476,7 +481,7 @@ class PlacedStages:
                 shutil.rmtree(lowered)
                 lower()
         interface = lowered / 'forward/interface.mlir'
-        linked, regions = self._compile(interface, compiled)
+        linked, regions = self._compile(interface, compiled, modules)
         self.invoke = self._bind(linked, regions)
         manifest, = _read(bundle / 'bundle.json')['programs']
         rows = manifest['arguments']
