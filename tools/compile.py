@@ -73,6 +73,11 @@ def checked_input(source: Path, context: dict):
     policy = hooks.load(ROOT, manifest.load(ROOT))
     if policy.problems:
         raise ValueError(str(policy.problems))
+    # An image without a recipe still computes the lane functions of its design, and only an admitted design has checked ones.
+    if design.sha256 not in policy.schemes["designs"]:
+        raise ValueError(f"global-opt/quantization/schemes.json does not admit design {design.sha256}. After a change of the "
+                         "specification run python global-opt/quantization/capture.py SPEC --out "
+                         "global-opt/quantization/schemes.json, and then tests/test_activation_pack.py")
     if context.get("knobs", {}) != policy.knob_values():
         raise ValueError("unsupported OOT knob selection")
     by_mapping = {}
@@ -110,8 +115,6 @@ def checked_input(source: Path, context: dict):
         expected[instruction] += 1
         operation = vector.elementwise()
         site = vector.function.sym_name.data
-        if vector.mapping == "pack_scaled" and operation.exponent != (-127, 127):
-            raise ValueError("a live pack clamps its exponent to -127 and 127, and the design declares another range")
         if operation.operation in BINARY_KINDS:
             index = operation.immediate_index
             binary_sites[site] = instruction, index, operation.immediate_bits

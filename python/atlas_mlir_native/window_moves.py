@@ -8,7 +8,6 @@ from merlin.compiler.discovery.moves import computation, mark
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.moves import SETUP, is_move, trace
-from merlin.compiler.interface.unary import emit
 from xdsl.dialects import arith, tensor
 from xdsl.dialects.builtin import (ArrayAttr, DenseIntOrFPElementsAttr, Float8E4M3FNType, FloatAttr, IntegerAttr,
                                    TensorType, bf16, i64)
@@ -176,7 +175,6 @@ def pack_before_windows(module):
                 continue
         except InterfaceError:
             continue
-        scale, = scales
         attributes = {key: value for key, value in packs[0].attributes.items() if key.startswith("prov.")}
         attributes["prov.original_sites"] = ArrayAttr(
             dict.fromkeys(site for op in packs for site in op.attributes.get("prov.original_sites", ())))
@@ -188,9 +186,8 @@ def pack_before_windows(module):
             return op.results[0]
 
         def pack(tile):
-            empty, lane = emit(tile, "scaled_e4m3_rne", scale_code=scale)
+            lane = packs[0].clone({packs[0].inputs[0]: tile})
             lane.attributes.update(attributes)
-            insert(empty)
             return insert(lane)
 
         codes = {source: [pack(tile) for tile in _cut(source, insert)] for source in sources}

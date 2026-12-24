@@ -20,7 +20,7 @@ from atlas_mlir_native.virtual_gather import Spread, Window
 from atlas_mlir_native.window_moves import pack_before_windows
 from merlin.common.placed_ir import REGION
 from merlin.compiler.frontend import ir
-from merlin.compiler.interface.unary import emit
+from merlin.compiler.interface.functions import emit_function
 from merlin.contracts import isa, load_design
 from xdsl.dialects.builtin import DictionaryAttr, StringAttr
 from xdsl.rewriter import Rewriter
@@ -33,6 +33,11 @@ BASE, SCALE = 0x90000000, 121
 # 9 by 14 pixels in tiles of 3 by 5, some of which lack one or two lines or columns. A window has 36 codes.
 SPREAD = Window(3, (17, 15), (4, 3), (2, 1), (1, 0), (1, 1), (2, 1),
                 Spread((3, 5), (4, 4), (5, 4), (4, 0, 9, 14, 1, 13, 2, 3, 19, 5, 6, 11, 18, 7, 8, 10, 15, 12, 17, 16)))
+
+
+def pack(value, scale):
+    """The operations of a PACK of one tile with a fixed exponent byte."""
+    return emit_function(load_design(os.environ["MERLIN_OOT_DESIGN"]), "pack_fp8", value, scale)
 
 
 def gather(directory, window, dense=True):
@@ -136,9 +141,9 @@ def windows(size, kernel=3, *, crop=None, dense=False, count=None):
     entry = ir.entry_function(module)
     end, codes = entry.body.block.last_op, []
     for value in end.operands:
-        room, lane = emit(value, "scaled_e4m3_rne", scale_code=SCALE)
-        entry.body.block.insert_ops_before([room, lane], end)
-        codes.append(lane.results[0])
+        ops = pack(value, SCALE)
+        entry.body.block.insert_ops_before(ops, end)
+        codes.append(ops[-1].results[0])
     end.operands = codes
     entry.function_type = type(entry.function_type).from_lists(
         list(entry.function_type.inputs), [value.type for value in codes])
@@ -315,8 +320,7 @@ def test_a_fixed_pack_trades_places_with_the_windows(deployed):
 def test_packs_with_two_exponents_stay_behind_the_windows(deployed):
     module = ir.parse(deployed[1])
     last = packs(module)[-1]
-    room, other = emit(last.inputs[0], "scaled_e4m3_rne", scale_code=99)
-    Rewriter.replace_op(last, [room, other])
+    Rewriter.replace_op(last, pack(last.inputs[0], 99))
     text = ir.print_generic(module)
     assert len(packs(module)) == 13 and pack_before_windows(module) == 0 and ir.print_generic(module) == text
 
