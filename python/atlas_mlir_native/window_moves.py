@@ -142,8 +142,8 @@ def pack_before_windows(module, limits):
 
     A fixed PACK works on each element alone and packs zero to zero, so it gives the same codes before a move and after
     it. The exponent of a live PACK is a peak over the tiles that it reads, so such a PACK stays where it is. The moves
-    read one value, which the host cuts into tiles, or whole tiles of 32 by 32, and there have to be fewer tiles before
-    them. The moves of the codes are marked as one region for the gather mapping of the design.
+    read one value, which the host cuts into tiles, or whole tiles of 32 by 32. The image may have more tiles than its
+    windows. The moves of the codes are marked as one region for the gather mapping of the design.
     """
     ops = list(ir.entry_function(module).body.block.ops)
     positions, regions = {op: index for index, op in enumerate(ops)}, 0
@@ -155,8 +155,7 @@ def pack_before_windows(module, limits):
                        key=lambda op: positions.get(op, -1))
         if not sources or any(_packed_elsewhere(source, inside, groups, positions) for source in sources):
             continue
-        tiles = sum(-(-math.prod(source.type.get_shape()) // TILE) for source in sources)
-        scales = {_scale(op, positions) for op in packs} if 0 < tiles < len(packs) else set()
+        scales = {_scale(op, positions) for op in packs}
         if (len(scales) != 1 or None in scales
                 or any(positions.get(source.owner, -1) > positions[packs[0]] for source in sources)):
             continue
