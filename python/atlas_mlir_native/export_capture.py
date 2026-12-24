@@ -658,13 +658,27 @@ def discharge_metadata_checks(program):
     program.graph_module.recompile()
 
 
+def _written_parts(node):
+    """Return the parts of a value that a chain of slice writes makes, in order, or None unless each is written once."""
+    parts, shape = [], node.meta["val"].shape
+    dim = [*node.args, 0][2] % len(shape)
+    while node.target is torch.ops.aten.slice_scatter.default:
+        node, part, at, start, end, step = *node.args, *(0, None, None, 1)[len(node.args) - 2:]
+        if at % len(shape) != dim or step != 1 or part.meta["val"].dtype != node.meta["val"].dtype:
+            return None
+        parts.append((*slice(start, end).indices(shape[dim])[:2], part))
+    parts.sort(key=lambda part: part[:2])
+    starts, ends, parts = zip(*parts)
+    return [*parts] if (*starts, shape[dim]) == (0, *ends) else None
+
+
 def pure_program(program):
     """Return the export with one call for each value, so that a host region can name what it reads and returns.
 
     torch.export makes in-place operations pure and follows their aliases and order. It cannot keep a cast or a
     reshape, because each may return its operand, so they come back under other names and get their own here. No
     call writes a value then, so a clone, an alias, or a cast to the same type is its operand, and each result
-    of a split or chunk is a slice.
+    of a split or chunk is a slice. A value whose slices are all written, each one once, is their concatenation.
     """
     aten = torch.ops.aten
 
@@ -696,6 +710,8 @@ def pure_program(program):
                 node.target = aten.reshape.default
             elif node.target is aten.copy.default and node.args[1].meta["val"].shape == node.meta["val"].shape:
                 node.target, node.args = aten.to.dtype, (node.args[1], node.meta["val"].dtype)
+            elif node.target is aten.slice_scatter.default and (parts := _written_parts(node)):
+                node.target, node.args, node.kwargs = aten.cat.default, (parts, [*node.args, 0][2]), {}
         program.graph.eliminate_dead_code()
     graph = program.graph
     for node in list(graph.nodes):
