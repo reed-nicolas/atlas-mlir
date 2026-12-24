@@ -2355,6 +2355,34 @@ def _packed_between(design, pack, rows, columns, depth):
     return module, [row.call for row in placed], made
 
 
+@pytest.mark.parametrize("rows, columns", [(2, 16), (16, 2)])
+def test_a_loop_packs_its_results_where_only_their_codes_leave(deployed, tmp_path, rows, columns):
+    from atlas_mlir.image_graph import _loop_words, _looped, _ordered, _recut, gather_products, image_capacity, plan_images
+    from test_loop_image import image, lower, native
+
+    design, cases = deployed
+    capacity, products = image_capacity(design), rows * columns * 8
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+
+    def program_of(module):
+        program = PlacedProgram(ir.print_generic(module), design)
+        program, _ = _ordered(program, {tuple(gather_products(program, capacity)): "program"}, design)
+        return program, _looped(program, program.dispatches, capacity)
+
+    module, _, made = _packed_between(design, pack, rows, columns, 8)
+    assert program_of(module)[1] is None  # a loop stores one result for each chain, and here the products leave too
+    ir.entry_function(module).body.block.last_op.operands = made
+    ir.entry_function(module).update_function_type()
+    program, chains = program_of(module)
+    loop, = plan_images(program, capacity)
+    _, slices, _ = program.image_graph({loop: "atlas_image_0"})
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    words = len(image(tmp_path, virtual)) // 4
+    assert "loop" in abi and words < _loop_words(program.dispatches, chains, capacity) < words * 1.4
+    # If the compiler refuses this loop, the packs get images of their own.
+    assert _spans(_recut(program, {loop: "loop"}, {"loop"}, capacity))[0] == [(0, products)]
+
+
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):
     from atlas_mlir import image_graph
     from atlas_mlir.image_graph import _looped, _ordered, gather_products, image_capacity, order_by_plan, plan_images
@@ -3197,15 +3225,15 @@ def test_a_loop_whose_words_differ_from_its_tiles_ends_its_compile(deployed, tmp
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     context, replay, replays = cases[0]["source"].with_name("context.json"), image_compiler.replay_tiles, []
 
-    def replayed(tile_ir, wrong=0):
-        operands, (first, *rest) = replay(tile_ir)
+    def replayed(tile_ir, shift, wrong=0):
+        operands, (first, *rest) = replay(tile_ir, shift)
         replays.append(wrong)
         return operands, [bytes([first[0] ^ wrong]) + first[1:], *rest]
 
     monkeypatch.setattr(image_compiler, "replay_tiles", replayed)
     image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "right", bin_dir())
     assert replays == [0]  # the image is a loop, and it is run once
-    monkeypatch.setattr(image_compiler, "replay_tiles", lambda tile_ir: replayed(tile_ir, 1))
+    monkeypatch.setattr(image_compiler, "replay_tiles", lambda tile_ir, shift: replayed(tile_ir, shift, 1))
     with pytest.raises(ValueError, match="result 0 of the looped image differs from a replay of its placed tiles"):
         image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "wrong", bin_dir())
     assert replays == [0, 1]

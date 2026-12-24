@@ -32,7 +32,7 @@ SILU = (("sub", 0x8000, 0), ("max", 1, 0xC2B0), ("exp", 2), ("add", 3, 0x3F80), 
 
 
 def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None, literal=False,
-              turned=False, dense=False, tail=()):
+              turned=False, dense=False, tail=(), codes=()):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
     A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is the
@@ -41,7 +41,8 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
     ports. With `literal` the scale is a product with a literal tile, as a placed scale arrives. With `turned` every
     weight tile is transposed on the device before its product. With `dense` the packs read dense rows, as a placed
     program marks them. `tail` lists further lanes, each a kind and its operands: a literal's bits, "port" for a
-    tile of the chain's own, or the place of an earlier value, 0 for what the chain made before them."""
+    tile of the chain's own, or the place of an earlier value, 0 for what the chain made before them. With `codes` each
+    chain ends with a pack, with one of these exponents for each column in turn."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -95,8 +96,9 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
                         op("splat", [], [], BF16, f" {{bits = {v} : i32}}") for v in operands]
                 name = "binary" if len(read) == 2 else "unary"
                 values.append(op(name, read, [BF16] * len(read), BF16, f' {{kind = "{kind}"}}'))
-            results.append(values[-1])
-    returned = ", ".join([BF16] * len(results))
+            results.append(op("pack_fp8", values[-1:], [BF16], F8, f" {{scale_code = {codes[column % len(codes)]} : i32}}")
+                           if codes else values[-1])
+    returned = ", ".join([F8 if codes else BF16] * len(results))
     return "\n".join([
         '"builtin.module"() ({',
         f'  "func.func"() <{{sym_name = "forward", function_type = ({", ".join(types)}) -> ({returned})}}> ({{',
@@ -509,6 +511,51 @@ def test_rounds_that_differ_only_in_their_ports_share_an_ending(tmp_path, monkey
     native.check_loop(tile_ir, words, abi)
     without_interlocks(monkeypatch)
     native.check_loop(tile_ir, words, abi)
+
+
+CODES = (127, 113, 125)  # the exponents that spread the products of the three scales over FP8
+
+
+@pytest.mark.parametrize("shape, options, endings", [
+    ((4, 2, 24), {}, 1),                                     # two held columns, each with an exponent of its own
+    ((2, 7, 24), {}, 3),                                     # each round has an exponent, and three endings serve them
+    ((2, 7, 24), {"bias": "residual", "relu": True}, 3),     # behind a tile of its own for each chain
+    ((4, 2, 24), {"bias": True, "tail": SILU}, 1),
+    ((4, 2, 24), {"bias": True, "pack": 121}, 1),            # packs at both ends
+])
+def test_a_loop_packs_its_results(tmp_path, shape, options, endings):
+    tile_ir = rectangle(*shape, codes=CODES, **options)
+    virtual, abi = lower(tmp_path, tile_ir)
+    loop = abi["loop"]
+    assert virtual.count('"atlas.virtual_dma_store_fp8"') == loop["held_lines"] * endings
+    assert {(port["dtype"], port["bytes"]) for port in abi["outputs"]} == {("fp8_e4m3fn", 1024)}
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    # The last pack stands in the last ending. Another exponent there changes the results.
+    head, code, rest = re.split(r"(?s)(.*virtual_pack_fp8[^\n]*scale_code = )(\d+)", virtual, maxsplit=1)[1:]
+    with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
+        native.check_loop(tile_ir, image(tmp_path, f"{head}{int(code) + 1}{rest}"), abi)
+
+
+@pytest.mark.parametrize("up", [0, 23])
+def test_the_check_of_a_loop_sees_its_packs_also_where_they_flush_most_results(tmp_path, up):
+    tile_ir = rectangle(2, 7, 24, bias=True, codes=[code + up for code in CODES])
+    virtual, abi = lower(tmp_path, tile_ir)
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    pack = r'(virtual_pack_fp8"\()(%\w+)(\)[^\n]*scale_code = )(\d+)'
+    (_, line, *_), *_ = re.findall(pack, virtual)
+    exponent = re.sub(pack, lambda m: m[1] + m[2] + m[3] + str(int(m[4]) + 1), virtual)
+    second = re.sub(pack, lambda m, n=iter(range(99)): m[1] + (line if next(n) == 1 else m[2]) + m[3] + m[4], virtual)
+    for wrong in (exponent, second):  # the second held line packs the tile of the first one
+        assert wrong != virtual
+        with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
+            native.check_loop(tile_ir, image(tmp_path, wrong), abi)
+
+
+def test_a_loop_whose_packs_flush_every_result_is_refused(tmp_path):
+    tile_ir = rectangle(2, 7, 24, codes=(250,))
+    virtual, abi = lower(tmp_path, tile_ir)
+    with pytest.raises(ValueError, match="no operands show whether the looped image packs its result 0 right"):
+        native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
 @pytest.mark.parametrize("row, message", [
