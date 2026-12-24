@@ -945,6 +945,29 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     assert sorted(walked) == sorted(images)
 
 
+def test_ranges_with_one_constant_in_common_have_two_places():
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import launch_link
+    from merlin.compiler.frontend import ir
+
+    tile = "tensor<32x32xf8E4M3FN>"
+    ports = [dict(address=address, bytes=1024, dtype="fp8_e4m3fn", layout="row_major") for address in (4096, 5120, 8192)]
+    image = SimpleNamespace(abi=dict(inputs=ports[:2], outputs=ports[2:], loop=dict(rhs_base=4096, rhs_bytes=2048)))
+    entry = ir.entry_function(ir.parse(f"""
+func.func private @image({tile}, {tile}) -> {tile}
+func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
+  %0 = func.call @image(%a, %b) : ({tile}, {tile}) -> {tile}
+  %1 = func.call @image(%a, %c) : ({tile}, {tile}) -> {tile}
+  %2 = func.call @image(%a, %b) : ({tile}, {tile}) -> {tile}
+  func.return %2 : {tile}
+}}""")).body.block
+    calls, images = list(entry.ops)[:-1], {"image": (image, None)}
+    slots = launch_link.ConstantSlots(entry.args, 0xC0000000, {"image": set()})
+    slots.add(calls, images)
+    assert slots.places(calls, images) == [{4096: slots.base}, {4096: slots.base + 4096}, {4096: slots.base}]
+
+
 def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     from types import SimpleNamespace
 
