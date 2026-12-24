@@ -19,7 +19,7 @@ simulation uses the packaged inputs.
 Authored exports use placed capture by default.
 A connected device entry runs as one image. Merlin links separate images and compiled host regions when the graph crosses a host operation.
 On DDR, adjacent images with no host region between them run back to back in one launch if they fit instruction memory, the tensors that they share have fitting layouts, and the linker finds room for them in device memory. Each image is compiled and checked alone, and the joined program is checked again.
-For example, two MLPs around a cumulative sum over columns run as two images and one host region.
+For example, two MLPs around a cumulative sum along the first dimension run as two images and one host region. With a sum along the last dimension they run as one image without a host region.
 The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
 The required two-MLP test compares both packaged images with independent OOT builds. It uses the workflow's `ATLAS_BAREMETAL_IDE` checkout and RISC-V GCC on `PATH`.
 Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
