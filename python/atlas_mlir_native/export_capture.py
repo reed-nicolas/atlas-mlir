@@ -1,6 +1,7 @@
 """Bind a frozen atlas-torchao export to authored tiles and vector operations."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import reduce, wraps
@@ -1767,6 +1768,8 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     check_recipe(oot, design, recipe, units.values())
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
+    # The hardware replay reads nothing that the capture writes, so it runs beside the rest of the capture.
+    golden = ThreadPoolExecutor(1).submit(_hardware_outputs, bundle, case, output / "goldens", units, sealed)
     saved = output / "deployed.pt2"
     tiled = _panel_paths(model)
     split, kept, spelled = _host_panels(model, tiled, design.sha256)
@@ -1787,7 +1790,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     with torch.no_grad():
         export.run(*exported)
         outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
-    expected = _hardware_outputs(bundle, case, output / "goldens", units, sealed)
+    expected = golden.result()
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
     wrong = check_sites(export, placed, origins, joined)
