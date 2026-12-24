@@ -114,7 +114,8 @@ def _words(values, constants=()):
         if str(node.target) == _PRODUCT:  # Lane (i, j) sums row i of the left codes times row j of the right ones.
             grade = 2 * (held[0].int() @ held[1].int().t() > 0).to(torch.uint8)
             return torch.maximum(grade, held[2]) if len(held) == 3 else grade
-        if target == "aten.mul.Tensor" and str(getattr(node.args[0], "target", "")) == _PRODUCT:
+        if target == "relu_bf16" or target == "aten.mul.Tensor" and (
+                str(getattr(node.args[0], "target", "")) == _PRODUCT):
             return held[0]  # The literal that restores a product is a power of two.
         if target == "mul_bf16" and node.args[2] & 0x7f80 != 0x7f80:  # A finite literal gives zero its sign.
             return held[0].clamp(min=node.args[2] >> 15)
@@ -213,7 +214,7 @@ def _beside(held, words, returned):
             lanes = sum(map(mask, node.all_input_nodes), mask(node))
         elif str(node.target) == _PRODUCT:
             (left, right), partial = map(mask, node.args[:2]), map(mask, node.args[6:])
-            codes, weights = left | (words(node.args[0]) > 0), right | (words(node.args[1]) > 0)
+            codes, weights = words(node.args[0]) > 0, right | (words(node.args[1]) > 0)
             lanes = sum(partial, left.int() @ weights.int().t() + codes.int() @ right.int().t()) > 0
         else:
             return None
@@ -406,11 +407,16 @@ def _plan(owners, values, words, calls, returned):
     if _stranded(_layout(firsts if gathered else firsts + seconds), set(calls), kept, number, own):
         return None
     # A result put together from boxes has the word 0 beside them. One that is a panel has what the call makes there of
-    # the panel. A reduction masks the columns beside its rows, so only whole rows differ then.
+    # the panel, which is the old word where one operand alone is 0. A reduction masks the columns beside its rows, so
+    # only whole rows differ then.
     changed = {}
     for call, tile, blocks in zip(calls, held.reshape(-1, 32, 32) == 0, results):
-        rows = tile[:, :1].expand(32, 32) if reduces else tile
-        changed[call] = rows if _whole(blocks) else tile & (words(call) > 0)
+        if not _whole(blocks):
+            changed[call] = tile & (words(call) > 0)
+        elif reduces or seconds:
+            changed[call] = tile[:, :1].expand(32, 32) if reduces else tile
+        else:
+            changed[call] = tile & (words(panels[used[blocks[0][0][0] // 1024]]) > 0)
     beside = _beside(changed, words, returned)
     if beside is None:
         return None

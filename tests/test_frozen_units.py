@@ -1588,6 +1588,20 @@ def test_a_lane_moves_when_its_padding_keeps_its_words():
     assert torch.equal(program.module()(x, x, x).view(torch.uint8), use(None, x, x, x).view(torch.uint8))
 
 
+def test_a_lane_moves_onto_a_panel_that_holds_zeros_in_the_padding():
+    """The ReLU stays on its padded tile, since its result is returned whole. So the product finds zeros on its panel."""
+    def use(m, x, y, s):
+        inner = _call.relu_bf16(_first(x, 24))
+        return _call.mul_bf16(_first(inner, 24), None, 0x4000), inner
+
+    x = torch.ones(32, 32, dtype=torch.bfloat16)
+    program = _tail_graph(use, later=3)
+    relu, = (node for node in program.graph.nodes if node.target == _call.relu_bf16.default)
+    assert any(node.target == _call.mul_bf16.default for node in relu.users)
+    for found, value in zip(program.module()(x, x, x), use(None, x, x, x), strict=True):
+        assert torch.equal(found.view(torch.uint8), value.view(torch.uint8))
+
+
 @pytest.mark.parametrize("use", [
     lambda m, x, y, s: _call.bias_bf16(x, s[0]), lambda m, x, y, s: _call.bias_bf16(_first(x, 24), s[0])[:24],
     lambda m, x, y, s: _call.relu_bf16(torch.cat([x, y])),
