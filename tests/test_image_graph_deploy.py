@@ -1152,6 +1152,21 @@ def test_a_link_that_fails_starts_no_region_that_still_waits(deployed, tmp_path,
     assert len(calls) == 9 and len(list((tmp_path / "linked").glob("__merlin_host_*"))) <= 3
 
 
+def test_the_program_in_the_kit_reads_back_as_the_one_that_was_compiled(deployed, tmp_path, monkeypatch):
+    from atlas_mlir import image_graph
+
+    design, cases = deployed
+    source, verify = cases[0]["source"], image_graph.verify_image_graph
+    selection = image_graph.plan_images(PlacedProgram(source.read_text(), design), image_graph.image_capacity(design))
+    site = 'prov.original_sites = ["'
+    monkeypatch.setattr(image_graph, "verify_image_graph", lambda text, *args, **options:
+                        verify(text.replace(site, site + "another_", 1), *args, **options))
+    with pytest.raises(ValueError, match="does not read back as the program that was compiled"):
+        image_graph.link(source, tmp_path / "linked", design=design, design_path=SPEC, selection=selection,
+                         context=source.with_name("context.json"))
+    assert not (tmp_path / "linked/image-graph.json").exists()
+
+
 @pytest.mark.parametrize("planted", (False, True))
 def test_equal_images_compile_once_and_keep_their_records(deployed, tmp_path, monkeypatch, planted):
     from atlas_mlir import image_graph
@@ -1985,8 +2000,8 @@ def _packed_between(design, pack, rows, columns, depth):
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):
     from atlas_mlir import image_graph
-    from atlas_mlir.image_graph import (_looped, _ordered, gather_products, image_capacity, order_by_plan, plan_images,
-                                        rewrite)
+    from atlas_mlir.image_graph import _looped, _ordered, gather_products, image_capacity, order_by_plan, plan_images
+    from placed_text import rewrite
 
     design, cases = deployed
     pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
@@ -2006,8 +2021,8 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     expected = rewrite(text, lambda module: order_by_plan(module, plan))
     with monkeypatch.context() as patch:
         patch.setattr(ir, "parse", lambda source, **options: parsed.append(source) or parse(source, **options))
-        ordered, program, _ = _ordered(text, program, plan, design)
-    assert parsed == [ordered] and ordered == expected != text  # Only the new text is parsed.
+        program, _ = _ordered(program, plan, design)
+    assert not parsed and ir.print_generic(program.module) == expected != text  # The calls move without a new parse.
     assert loops(program) == [tuple(range(480))]
     assert gather_products(program, capacity) == list(range(540))
 
@@ -2101,7 +2116,8 @@ def test_a_pack_stays_with_what_makes_its_input(deployed):
 
 
 def test_neighbouring_chains_split_k_to_load_each_tile_once(straight):
-    from atlas_mlir.image_graph import _cuts, image_capacity, order_by_plan, plan_images, rewrite
+    from atlas_mlir.image_graph import _cuts, image_capacity, order_by_plan, plan_images
+    from placed_text import rewrite
 
     design = load_design(SPEC)
     depth = 16
@@ -2463,7 +2479,8 @@ def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):
 
 
 def test_padding_constant_stays_in_each_host_region():
-    from atlas_mlir.image_graph import localize_scalars, rewrite
+    from atlas_mlir.image_graph import localize_scalars
+    from placed_text import rewrite
 
     text = """builtin.module {
       func.func private @device(tensor<32xbf16>) -> tensor<32xbf16>
