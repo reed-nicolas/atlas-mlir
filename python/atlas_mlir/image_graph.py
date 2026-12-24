@@ -158,10 +158,11 @@ def _exponent_words(rows):
     kind, calls = rows[0].mapping, len(rows)
     if kind == "peak_exponent":
         return 13 + 21 * calls + 98 * sum(len(row.call.operands) == 1 for row in rows)
-    # These are within 8 percent of 31 compiled images, of 1 to 120 calls.
+    # The words of powers are within 8 percent of the compiled ones. Those of packs are 0 to 5 percent above them, on 46
+    # images of 1 to 250 calls.
     ports, scales = len({v for row in rows for v in row.call.operands}), len({row.call.operands[-1] for row in rows})
     return {"power_of_two": 27 * ports + 79 * calls,
-            "pack_scaled": 160 + 9 * ports + 26 * scales + 51 * calls}.get(kind, 0)
+            "pack_scaled": 170 + 10 * ports + 20 * scales + 39 * calls}.get(kind, 0)
 
 
 def _largest(fits, size, most):
