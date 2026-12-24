@@ -491,7 +491,7 @@ class PlacedStages:
         if tuple(self.arguments[i] for i in self.live) != live:
             raise Refusal('placed live input differs from the selected fixture')
         settings = board_settings('onchip' if self.jtag else 'ddr')
-        self.launches, self.constants = publish_placed(
+        self.launches, self.constants, self.constant_tiles = publish_placed(
             compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
             design=self.design, clock=settings['clock_hz'], onchip=self.jtag,
             last_steps=_read(out / 'capture/source.json')['last_steps'])
@@ -761,6 +761,10 @@ class PlacedStages:
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
+            wrong = [name for name, _, results in hosts for number, data in enumerate(results)
+                     if self.constant_tiles.get((name, number), data) != data]
+            if wrong:
+                raise Refusal(f'placed {label} host regions make other constants than the link: {wrong}')
             if hosts or self.folded or self.lane_ports or self.moves:
                 # The captured program must itself reproduce the independent replay.
                 if deployed is None:

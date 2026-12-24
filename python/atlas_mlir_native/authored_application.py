@@ -20,7 +20,7 @@ from xdsl.dialects.tensor import ExtractSliceOp, InsertSliceOp
 from atlas_mlir.deploy_placed import direct_ports, panel_grid
 from atlas_mlir.toolchain import data_root
 
-from .authored_host import compile_region
+from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import ConstantSlots, launch_groups, link_launch, only_launched, place_launches, symbol
@@ -911,6 +911,36 @@ void join_outputs(void *context, void *const *list) {{
 """
 
 
+def _with_constant_tiles(block, linked, regions, arguments, values):
+    """Give the entry BLOCK an argument for each tile that a host region makes of constants alone, and one for equal tiles.
+
+    Return the rows and the arrays of all arguments, and the bytes of each such result by region and number. The region on the
+    board has no such result, so a tile that would hold a word of an input stops the link.
+    """
+    from merlin.verification.reference import storage_dtype
+
+    arrays = {v: value for v, row, value in zip(block.args, arguments, values, strict=True) if row["kind"] != "input"}
+    known, made, results = {}, {}, {}
+    for call in list(block.ops)[:-1]:
+        if not (numbers := regions.get(symbol(call), {}).get("constant_results")):
+            continue
+        text = (linked.parent / symbol(call) / "host.mlir").read_text()
+        operands = [arrays.get(value) for value in call.arguments]
+        found = constant_results(text, set(numbers), {i for i, array in enumerate(operands) if array is not None})
+        if list(found) != numbers:
+            raise ValueError(f"{symbol(call)} has a tile that is recorded as constant and depends on an input")
+        for number, places in found.items():
+            value = call.results[number]
+            tile = constant_values(places, operands, np.dtype(storage_dtype(str(value.type.element_type))))
+            results[symbol(call), number] = tile.tobytes()
+            key = value.type, tile.tobytes()
+            if key not in known:
+                known[key] = block.insert_arg(value.type, len(block.args))
+                made[f"constant_tile_{len(made)}"] = tile
+            value.replace_all_uses_with(known[key])
+    return [*arguments, *(dict(name=name, kind="constant") for name in made)], [*values, *made.values()], results
+
+
 def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip,
                    last_steps):
     """Use the checked linked entry's SSA edges for Merlin's static board driver.
@@ -925,6 +955,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     from merlin.runtime.graph import link_calls
 
     block = ir.entry_function(ir.parse(linked.read_text())).body.block
+    arguments, values, constant_tiles = _with_constant_tiles(block, linked, regions, arguments, values)
     slots = {v: arg["name"] for v, arg in zip(block.args, arguments, strict=True)}
     constants = {arg["name"]: value for arg, value in zip(arguments, values, strict=True) if arg["kind"] != "input"}
     live = [arg["name"] for arg in arguments if arg["kind"] == "input"]
@@ -1014,7 +1045,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             for v, pieces in zip(made, regions[name]["source_rows"], strict=True):
                 if pieces:
                     views[v] = [(slots[used[argument]], *piece) for argument, *piece in pieces]
-            made = [v for v in made if v not in views]
+            made = [v for i, v in enumerate(made) if v not in views and i not in regions[name]["constant_results"]]
             if not made:
                 continue
         reads = list(dict.fromkeys(slot for v in used for slot, *_ in views.get(v) or [(slots[v],)]))
@@ -1026,7 +1057,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             root = linked.parent / name
             params = signature((root / "board.mlir").read_text())
             for v, kept_rows in zip(op.results, regions[name]["live_rows"], strict=True):
-                if v in views:
+                if v not in made:
                     continue
                 slot, live_rows[v] = slots[v], kept_rows
                 if v.type.get_shape():
@@ -1075,4 +1106,4 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
              identity={"placed_compile_sha256": identity}, arena=bytes(arena),
              last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
-    return launches, (fixed.base if fixed else 0, bytes(arena))
+    return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles

@@ -183,7 +183,7 @@ def test_a_converted_integer_keeps_both_roundings_without_a_call(tmp_path, conve
     from merlin.runtime.host_phase import HostProfile, compile_host
 
     region = _converting(f"%w = arith.{convert} %x : i64 to {wide}", f"%n = arith.truncf %w : {wide} to {narrow}", narrow=narrow)
-    record = compile_host_region(tmp_path, "host", region, set(), False, 32, 120)
+    record = compile_host_region(tmp_path, "host", region, set(), set(), False, 32, 120)
     assert phase_stack_usage(tmp_path / record["rv64_object"], "forward", admitted=PHASE_CALLS)[1] == set()
     here = HostProfile(expand_bf16=True, target_triple=subprocess.check_output(["cc", "-dumpmachine"], text=True).strip(),
                        object_flags=("-relocation-model=pic",), optimize_host_ir=True)
@@ -916,6 +916,73 @@ func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}, %d: {tile}) -> tensor<{sh
     assert joined_rows(more.replace("return %all : tensor<64x64xbf16>", f"return %all, %a : tensor<64x64xbf16>, {tile}")) is None
 
 
+def test_a_tile_of_constants_has_the_words_that_the_host_would_write():
+    import numpy as np
+    from merlin.verification.reference import storage_dtype
+
+    from atlas_mlir_native.authored_host import constant_results, constant_values
+
+    row, tile = "tensor<1x4xbf16>", "tensor<2x4xbf16>"
+    region = f"""
+func.func @forward(%a: {tile}, %x: {tile}, %b: tensor<4x2xbf16>) -> ({tile}, {tile}, {tile}, {tile}, {tile}) {{
+  %inf = arith.constant 0x7F80 : bf16
+  %minus = arith.constant -0.0 : bf16
+  %masked = tensor.splat %inf : {tile}
+  %signed = tensor.splat %minus : {tile}
+  %cut = tensor.extract_slice %a[1, 1] [1, 3] [1, 1] : {tile} to tensor<1x3xbf16>
+  %mixed = tensor.insert_slice %cut into %masked[0, 0] [1, 3] [1, 1] : tensor<1x3xbf16> into {tile}
+  %turned = linalg.transpose ins(%b : tensor<4x2xbf16>) outs(%signed : {tile}) permutation = [1, 0]
+  %live = tensor.extract_slice %x[0, 0] [1, 4] [1, 1] : {tile} to {row}
+  %other = tensor.insert_slice %live into %signed[1, 0] [1, 4] [1, 1] : {row} into {tile}
+  func.return %mixed, %signed, %turned, %other, %a : {tile}, {tile}, {tile}, {tile}, {tile}
+}}"""
+    # The fourth tile has a row of an input, and the host reads the fifth.
+    found = constant_results(region, {0, 1, 2, 3}, {0, 2})
+    assert list(found) == [0, 1, 2]
+    dtype = np.dtype(storage_dtype("bf16"))
+    a, x, b = (np.arange(at, at + 8, dtype=np.uint16).view(dtype).reshape(shape) for at, shape in ((16, (2, 4)), (32, (2, 4)), (48, (4, 2))))
+    words = [constant_values(places, [a, x, b], dtype).view(np.uint16).tolist() for places in found.values()]
+    assert words == [[[21, 22, 23, 0x7F80], [0x7F80] * 4], [[0x8000] * 4] * 2, [[48, 50, 52, 54], [49, 51, 53, 55]]]
+
+
+def test_a_tile_with_a_word_of_an_input_is_never_a_constant(tmp_path):
+    import numpy as np
+
+    from atlas_mlir_native.authored_application import _with_constant_tiles
+    from merlin.compiler.frontend import ir
+
+    tile = "tensor<2x2xi32>"
+    (tmp_path / "host").mkdir()
+    (tmp_path / "host/host.mlir").write_text(f"""
+func.func @forward(%a: {tile}, %b: {tile}) -> ({tile}, {tile}) {{
+  %row = tensor.extract_slice %b[0, 0] [1, 2] [1, 1] : {tile} to tensor<1x2xi32>
+  %both = tensor.insert_slice %row into %a[1, 0] [1, 2] [1, 1] : tensor<1x2xi32> into {tile}
+  func.return %both, %both : {tile}, {tile}
+}}""")
+
+    def entry():
+        return ir.entry_function(ir.parse(f"""
+func.func private @host({tile}, {tile}) -> ({tile}, {tile})
+func.func private @image({tile}, {tile}) -> {tile}
+func.func @forward(%a: {tile}, %b: {tile}) -> {tile} {{
+  %0:2 = func.call @host(%a, %b) : ({tile}, {tile}) -> ({tile}, {tile})
+  %1 = func.call @image(%0#0, %0#1) : ({tile}, {tile}) -> {tile}
+  func.return %1 : {tile}
+}}""")).body.block
+
+    values, regions = [np.arange(at, at + 4, dtype=np.int32).reshape(2, 2) for at in (0, 4)], {"host": {"constant_results": [0, 1]}}
+    rows = [dict(name="a", kind="parameter"), dict(name="b", kind="buffer")]
+    block = entry()
+    named, arrays, results = _with_constant_tiles(block, tmp_path / "linked.mlir", regions, rows, values)
+    # The two equal tiles are one argument, and the image reads it twice.
+    assert [row["name"] for row in named] == ["a", "b", "constant_tile_0"] and arrays[2].tolist() == [[0, 1], [4, 5]]
+    assert results == {("host", number): arrays[2].tobytes() for number in (0, 1)}
+    assert [list(op.operands) for op in block.ops][1] == [block.args[2]] * 2
+    rows[1]["kind"] = "input"
+    with pytest.raises(ValueError, match="host has a tile that is recorded as constant and depends on an input"):
+        _with_constant_tiles(entry(), tmp_path / "linked.mlir", regions, rows, values)
+
+
 def test_a_chain_of_inserts_keeps_one_array_and_changes_no_join_that_is_read_again():
     import numpy as np
 
@@ -1371,6 +1438,10 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     stuck = launch_link.link_launch(groups[3], images, None, slots)
     assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
+    launch_link.place_launches(groups, images, None, moves, slots)
+    slots.end = base + 4 * 4096  # One slot stays below the constants.
+    with pytest.raises(ValueError, match="12288 bytes of constants leave too little device memory for a launch"):
+        launch_link.place_launches(groups, images, None, moves, slots)
     assert sorted(walked) == sorted(images)
 
 

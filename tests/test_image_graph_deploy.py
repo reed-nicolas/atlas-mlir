@@ -955,6 +955,58 @@ def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypa
         verify_placed_kit(kit, json.loads((root / "deploy-status.json").read_text()))
 
 
+class _CutTable(torch.nn.Module):
+    """Add a table that the host would cut and pad for each launch. Its two halves are equal, and so are their tiles."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, 32, bias=False)
+        self.register_buffer("table", torch.randn(1, 21, 32, generator=torch.Generator().manual_seed(5)).repeat(1, 1, 2))
+
+    def forward(self, x):
+        return self.linear(x + self.table[:, 1:])
+
+
+@pytest.mark.parametrize("fault", (None, "seen", "unseen"))
+def test_the_loader_puts_a_tile_that_the_host_would_make_of_constants_in_place(tmp_path, monkeypatch, fault):
+    from atlas_mlir.deploy import Refusal, deploy
+    from atlas_mlir_native import authored_application, launch_link
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    values, tiles = authored_application.constant_values, []
+
+    def seen(*args):
+        tiles.append(values(*args))
+        if fault:
+            tiles[-1].view(np.uint16)[0 if fault == "seen" else 20, 0] ^= 1 << 14
+        return tiles[-1]
+
+    monkeypatch.setattr(authored_application, "constant_values", seen)
+    if fault == "unseen":  # No output has row 20, and the host copies the tile since no image moves.
+        monkeypatch.setattr(launch_link.ConstantSlots, "pieces", lambda *_: [])
+    source = _export(tmp_path / "source", module=_CutTable, shapes=[(1, 20, 64)])
+    make_bundle_manifest(source.root)
+    if fault:
+        message = "bound model execution refused" if fault == "seen" else "host regions make other constants than the link"
+        with pytest.raises(Refusal, match=message):
+            deploy(source.root, out=tmp_path / "deployment")
+        return
+    out = deploy(source.root, out=tmp_path / "deployment")
+    first, second = tiles
+    assert first.tobytes() == second.tobytes() and first[19].all() and not first[20:].any()
+    for root in (out, out / "fixtures/1"):
+        regions = json.loads((root / "compiled/image-graph.json").read_text())["host_regions"]
+        assert [len(region["constant_results"]) for region in regions.values() if region["constant_results"]] == [2]
+        kit = root / "kit"
+        assert json.loads((kit / "application/deployment.json").read_text())["parameters"]["bytes"] == 64
+        arena = (kit / "application/handoff/resident.bin").read_bytes()
+        halves = first.view(np.uint8).reshape(32, 2, 32).transpose(1, 0, 2).tobytes()
+        assert arena.count(first.tobytes()) + arena.count(halves) == 1
+        record = json.loads((kit / "qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
     """Both heads pack the same key tile with the same exponent, so lowering keeps one call of each lane for them.
 

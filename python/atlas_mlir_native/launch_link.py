@@ -233,6 +233,8 @@ def place_launches(groups, images, design, moves, slots=None):
             if not taken:
                 break
             base = -(-max(taken) // SLOT_BYTES) * SLOT_BYTES
+        if slots and any(end > slots.base for _, end in spans):
+            raise ValueError(f"{slots.bytes} bytes of constants leave too little device memory for a launch")
         for call, image, at in zip(calls, members, placed[number], strict=True):
             live.update((value, (address, address + port["bytes"])) for value, port, address in zip(
                 call.results, image.abi["outputs"], at[len(call.arguments):], strict=True) if value in last)
