@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import asdict, replace
-from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
@@ -16,7 +15,6 @@ import tempfile
 from check_compiled_tile import mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require_floors
 from check_dma_ring import check_binary
-from line_loads import HALF, TILE, split
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
@@ -489,22 +487,6 @@ def check_loop(tile_ir, image, abi):
     return timing
 
 
-def check_rounds(loop, transfers):
-    """Refuse a run in which a round did not load each of its streamed tiles into the slot of its step, piece by piece."""
-    base, size = loop["streamed_base"], loop["streamed_bytes"]
-    pieces = [(row["addr"] - base, row["vmem"]) for row in transfers
-              if row["op"] == "load" and base <= row["addr"] < base + size and row["bytes"] == HALF]
-    length = loop["steps"] * TILE
-    first = min((vmem for _, vmem in pieces), default=0)
-    for start in range(0, size, length):
-        count = length // HALF
-        got, pieces = pieces[:count], pieces[count:]
-        if sorted(got) != [(start + at, first + at) for at in range(0, length, HALF)]:
-            raise ValueError(f"round {start // length} of the loop loads its streamed tiles into other places")
-    if pieces:
-        raise ValueError(f"{len(pieces)} loads of streamed tiles follow the last round")
-
-
 def dense_inputs(tile_ir):
     """The inputs of placed tiles that only packs of dense rows read."""
     from merlin.compiler.frontend.ir import entry_function
@@ -536,8 +518,7 @@ def lower_live(text, base):
     return virtual_quantizer.packs(name, base, ports, [tuple(args.index(v) for v in op.operands) for op in calls])
 
 
-def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, fallback: str | None = None) -> None:
-    """Compile one image into OUT. FALLBACK says why its loop must load each tile where it uses it, and is recorded."""
+def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -> None:
     context = json.loads(context_path.read_text())
     (text, design, policy, mappings, image_mappings, products, residency, placed, pack_scales,
      binary_sites, load_sites, biases, operands, generated, transposes) = checked_input(source, context)
@@ -575,7 +556,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
                   ["--allow-unregistered-dialect"])
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if placed:
-            options += " share-inputs=true" + " slot-loads=true" * (fallback is None)
+            options += " share-inputs=true"
         if generated:
             virtual, abi = lower_live(tile_ir, geometry.input_base)
             (work / "virtual.mlir").write_text(virtual)
@@ -584,16 +565,6 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
             abi = json.loads((work / "abi.json").read_text())
         looped = "loop" in abi  # one product rectangle, with its ports at the addresses that its loop walks
-        # A loop that loads its streamed tiles into slots pays only with the word step below. Without it, or if it does
-        # not fit, the loop loads each tile where it uses it.
-        # Each operation starts a line, so a name or a location with this text does not count.
-        slotted = looped and fallback is None and any(
-            line.partition(" = ")[2].startswith('"atlas.virtual_dma_load_slot"(')
-            for line in (work / "virtual.mlir").read_text().split("\n"))
-
-        def plain_loop(reason):
-            compile_image(source, context_path, out, binaries, fallback=reason)
-
         # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
         if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
@@ -606,32 +577,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # The board erratum rules out MXU FP8 pop, including layout-only copies.
         if not MXU_FP8_POP:
             conversion += "=mxu-pack-relayout=false"
-        try:
-            lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
-        except subprocess.CalledProcessError:
-            if slotted:
-                return plain_loop("the native conversion refuses the loads into slots")
-            raise
+        lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
         image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
         if not image:
             raise ValueError("native emitter returned no instructions")
-        sites = rewrite = None
-        if slotted:
-            # One loop of short commands loads all streamed tiles of a round.
-            word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
-            vector_sites(word_map, image)
-            tagged = [pc for pc, entry in enumerate(word_map["operations"]) if "atlas.slot_load" in entry["attributes"]]
-            before, (image, runs) = image, split(design, image, tagged)
-            if not runs:
-                return plain_loop("the loads into slots are no run that a loop can replace")
-            if len(image) > geometry.imem_bytes:
-                return plain_loop("the words with the loop of short loads exceed the instruction memory")
-            (start, end, size), = runs
-            abi["loop"]["streamed_transfer_bytes"] = HALF
-            rewrite = {"pass": "line_loads", "words": [start, end], "new_words": size,
-                       "before": {"sha256": sha256(before).hexdigest(), "word_count": len(before) // 4},
-                       "after": {"sha256": sha256(image).hexdigest(), "word_count": len(image) // 4},
-                       "checks": ["line_loads.check", "check_rounds", "check_loop", "check_dma_ring", "require_floors"]}
+        sites = None
         if looped:
             # The static counts and sites describe straight-line words. A loop is run instead.
             products, pack_scales, binary_sites = {}, None, None
@@ -647,11 +597,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         if looped:
-            # The model charges each short load. A loop that passes its cycle limit only for that is refused here, and not
-            # compiled again without them.
-            timing = check_loop((work / "tile.mlir").read_text(), image, abi)
-            if rewrite:
-                check_rounds(abi["loop"], timing["dma"])
+            check_loop((work / "tile.mlir").read_text(), image, abi)
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
@@ -668,11 +614,6 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"}],
         }
-        if rewrite:
-            # The machine IR stands for the words before this step.
-            record["word_rewrite"] = rewrite
-        if fallback is not None:
-            record["loop_fallback"] = fallback
         if group is not None:
             record["connected_image"] = group
         if placed and (dense := dense_inputs(tile_ir)):

@@ -272,7 +272,6 @@ AtlasTileExpansion mlir::atlas::atlasTileExpansion(StringRef sourceOp) {
       // Atomic DMA owns its launch, its wait and its staging VLOADs or VSTOREs.
       .Case(VirtualDMALoadFP8Op::getOperationName(), {3, 1})
       .Case(VirtualDMALoadBF16Op::getOperationName(), {4, 1})
-      .Case(VirtualDMALoadSlotOp::getOperationName(), {2, 1})
       .Case(VirtualDMAStoreFP8Op::getOperationName(), {3, 1})
       .Case(VirtualDMAStoreBF16Op::getOperationName(), {4, 1})
       .Case(VirtualDMAStoreBF16SliceOp::getOperationName(), {3, 1})
@@ -463,7 +462,7 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
               return failure();
           }
         }
-      } else if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
+      } else if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
                      VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) {
         // A transfer is keyed by its operation's state result.
         Value handle = op.getResult(0);
@@ -507,7 +506,7 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
         auto wait = addWait(*launch, p.channel, p.id);
         if (failed(wait))
           return failure();
-        if (!store && !isa<VirtualDMALoadSlotOp>(op)) {
+        if (!store) {
           auto reg = tensorReg(op.getResult(1));
           if (failed(reg))
             return failure();

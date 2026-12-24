@@ -291,9 +291,8 @@ FailureOr<DictionaryAttr> mlir::atlas::buildAtlasCFGContract(
           record.push_back(field("scale_code", pack.getScaleCodeAttr()));
         if (auto store = dyn_cast<VirtualDMAStoreBF16SliceOp>(op))
           record.push_back(field("tile_byte_offset", store.getTileByteOffsetAttr()));
-        auto direct = dyn_cast<VirtualDMALoadSlotOp>(op);
-        if (direct || isAtlasSlotAccess(&op)) {
-          auto slot = (direct ? direct.getSlot() : atlasAccessedSlot(&op)).getDefiningOp<VirtualSlotOp>();
+        if (isAtlasSlotAccess(&op)) {
+          auto slot = atlasAccessedSlot(&op).getDefiningOp<VirtualSlotOp>();
           record.push_back(field("slot_word", slot.getSlotWordAttr()));
           record.push_back(field("slot_words", slot.getWordsAttr()));
           record.push_back(field("slot_kind", slot.getKindAttr()));
@@ -424,8 +423,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedCFGContract(
                               sourceName == "atlas.virtual_dma_store_bf16_slice" ? 8 :
         sourceName == "atlas.virtual_slot_copy" ? 11 :
         sourceName == "atlas.virtual_slot_load" || sourceName == "atlas.virtual_slot_store" ? 12 :
-        sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore" ||
-                              sourceName == "atlas.virtual_dma_load_slot" ? 10 : 7;
+        sourceName == "atlas.virtual_save" || sourceName == "atlas.virtual_restore" ? 10 : 7;
     if (d.size() != fields) return bad();
     auto id = contractI32(d,"id"), owner = contractI32(d,"block");
     if (!id || !expectedOperations.count(*id) || !owner || *owner < 0 || *owner >= int32_t(blocks.size()) || contractString(d,"name").empty() || !d.getAs<DenseI32ArrayAttr>("operands") || !d.getAs<DenseI32ArrayAttr>("results") || !d.getAs<DenseI32ArrayAttr>("tile_commands") || !d.getAs<DenseI32ArrayAttr>("mxu_commands") || !sourceOperations.emplace(*id,d).second) return bad();

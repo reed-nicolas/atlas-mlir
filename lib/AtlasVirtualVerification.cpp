@@ -288,7 +288,7 @@ LogicalResult verifyVirtualBlock(Block &block, bool entry, bool cfg,
     }
     // Atomic: a load returns its tile and a store completes in place, in
     // state order. Physical waits come after lowering.
-    if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
+    if (isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op,
             VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(operation)) {
       if (!state || operation.getOperand(0) != state)
         return operation.emitOpError("nonlinear virtual state chain");
@@ -509,9 +509,6 @@ mlir::atlas::virtualDMATransfer(Operation *op) {
         return VirtualDMATransfer{&load.getDramByteMutable(),
                                   &load.getSizeBytesMutable(), load.getValue(),
                                   false};
-      })
-      .Case([](VirtualDMALoadSlotOp load) {
-        return VirtualDMATransfer{&load.getDramByteMutable(), &load.getSizeBytesMutable(), load.getSlot(), false};
       })
       .Case<VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op>([](auto store) {
         return VirtualDMATransfer{&store.getDramByteMutable(),
