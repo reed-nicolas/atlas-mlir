@@ -200,6 +200,24 @@ def test_a_score_chain_stays_in_bf16_between_atlas_sites(tmp_path):
                for name, row in record["derived_constants"].items())
 
 
+def test_capture_refuses_a_derived_constant_with_another_word(tmp_path, monkeypatch):
+    """No output shows this word, a zero of the mask that becomes 4.7e-10."""
+    from atlas_mlir_native import window_panels
+
+    derive = window_panels.derive
+
+    def changed(program, origins):
+        derived = derive(program, origins)
+        name = next(name for name in derived if (program.state_dict[name][:8, :8] == 0).any())
+        program.state_dict[name].view(torch.uint16)[0, 0] = 0x3000
+        return derived
+
+    source = _export(tmp_path / "source", module=_Scores, shapes=[(1, 40, 40)], dtype=torch.float32)
+    monkeypatch.setattr(window_panels, "derive", changed)
+    with pytest.raises(ValueError, match="derived constants differ from the captured run"):
+        capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "capture", panels=True)
+
+
 class _MixedInPlace(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -1639,15 +1657,25 @@ class _Table(torch.nn.Module):
 
 
 def test_the_host_calls_on_constants_run_once_in_capture():
-    from atlas_mlir_native.window_panels import derive
+    from atlas_mlir_native.window_panels import check_constants, derive
 
     activate()
     model, x, t = _Table(), torch.ones(32, 32, dtype=torch.bfloat16), torch.tensor([[3.0]])
     program = torch.export.export(model, (x, t))
     expected, before = program.module()(x, t), {name: value.clone() for name, value in program.state_dict.items()}
     names = [node.name for node in program.graph.nodes if node.op == "call_function"]
-    origins = {"all": names}
+    origins, captured = {"all": names}, torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    captured.run(x, t)
     derived = derive(program, origins)
+    assert not check_constants(program, derived, captured)
+    for name in derived:  # One step of one word is found, also behind the curve.
+        word = program.state_dict[name].reshape(-1).view(torch.uint8)[:1]
+        word ^= 1
+        assert check_constants(program, derived, captured) == [name]
+        word ^= 1
+    table = next(value for node, value in captured.env.items() if node.name == "exp")
+    table *= 1 + 2 ** -20
+    assert check_constants(program, derived, captured) == [next(iter(derived))]
     left = [node for node in program.graph.nodes if node.op == "call_function"]
     assert [str(node.target) for node in left] == ["atlas_contract.mul_bf16.default"] * 3 + [
         "atlas_contract.bias_bf16.default", "aten.mul.Tensor"]
@@ -1667,6 +1695,42 @@ def test_the_host_calls_on_constants_run_once_in_capture():
     again = program.run_decompositions({})
     assert {spec.arg.name for spec in again.graph_signature.input_specs} == {
         spec.arg.name for spec in program.graph_signature.input_specs}
+
+
+class _Other(torch.nn.Module):
+    """Each call has constant operands, and a word that another processor may not give."""
+    def __init__(self, use, *values):
+        super().__init__()
+        self.use = use
+        for name, value in zip("ab", values):
+            self.register_buffer(name, torch.tensor(value))
+
+    def forward(self, x):
+        return x * self.use(self)
+
+
+@pytest.mark.parametrize("use, values, stays", [
+    (lambda m: torch.add(m.a, m.b, alpha=0.1), ([1.5, 2.5], [0.3, 0.7]), True),
+    (lambda m: torch.add(m.a, m.b), ([1.5, 2.5], [0.3, 0.7]), False),
+    (lambda m: m.a * m.b, ([math.inf, 1.0], [0.0, 1.0]), True),
+    (lambda m: m.a.bfloat16(), ([math.nan, 1.0],), True),
+    (lambda m: m.a.bfloat16(), ([math.inf, 1.0],), False),
+    (lambda m: m.a.int(), ([1e10, 1.0],), True),
+    (lambda m: m.a.int(), ([2.0 ** 31, 1.0],), True),
+    (lambda m: m.a.int(), ([math.nan, 1.0],), True),
+    (lambda m: m.a.int(), ([-(2.0 ** 31), 1.5],), False),
+    (lambda m: m.a.to(torch.uint8), ([-0.5, 255.5],), False),
+    (lambda m: m.a.to(torch.uint8), ([-1.0, 1.0],), True),
+], ids="factor sum product nan inf large border nan_int least byte negative".split())
+def test_a_call_whose_word_depends_on_the_processor_stays_on_the_host(use, values, stays):
+    from atlas_mlir_native.window_panels import derive
+
+    activate()
+    program = torch.export.export(_Other(use, *values), (torch.ones(2),))
+    discharge_metadata_checks(program)
+    names = [node.name for node in program.graph.nodes if node.op == "call_function"]
+    assert len(names) == 2
+    assert bool(derive(program, {"all": names})) != stays and len(names) == 1 + stays
 
 
 def test_a_curve_on_constants_gives_the_same_words_on_every_machine(monkeypatch):

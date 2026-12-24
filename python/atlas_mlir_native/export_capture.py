@@ -1777,7 +1777,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     deployed = torch.export.load(saved)
     origins = lineage(original, deployed, reports, bindings, design, ports=layout is not None, panelled=panelled,
                       split=split, kept=kept, spelled=spelled)
-    from .window_panels import check_sites, derive, panelize
+    from .window_panels import check_constants, check_sites, derive, panelize
     joined = {}
     if panels:
         joined = panelize(deployed, origins, case.outputs[0].shape if panelled else None)
@@ -1797,6 +1797,8 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     derived = {}
     if panels:
         derived = derive(deployed, origins)
+        wrong = check_constants(deployed, derived, placed)
+        _require(not wrong, f"fixture {fixture}: derived constants differ from the captured run ({wrong})")
         torch.export.save(deployed, saved)
     # A convolution requires atlas-torchao's separate MXU1 replay. Any other export is compared when it has one.
     # That replay rounds the vector rows as the export does, and so does the seal's second digest of each output.

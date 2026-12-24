@@ -21,7 +21,7 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
            torch.ops.aten.unsqueeze.default, torch.ops.aten.select.int)
 # The layout calls that take every element of one operand and add no padding. All but expand take each one once.
 _KEEPS = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default)
-# The host calls that give the same words on every machine: they move words, count, or round one exact result.
+# The host calls that move words, count, or round one exact result. See _evaluate for what they leave to the host.
 _EXACT = (*_LAYOUT, torch.ops.aten.to.dtype, torch.ops.aten._to_copy.default, torch.ops.aten.arange.default,
           torch.ops.aten.full.default, torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor)
 _CURVES = (torch.ops.aten.exp.default, torch.ops.aten.sin.default, torch.ops.aten.cos.default)
@@ -634,18 +634,25 @@ def _cost(graph):
 def _evaluate(node, values):
     """Return the words of a host call on constants, or None when they could depend on the machine that captures."""
     args = torch.fx.node.map_arg(node.args, values.__getitem__)
-    if node.target in _EXACT:
-        return node.target(*args, **node.kwargs)
     if node.target in _CURVES and args[0].dtype == torch.float32:
-        # Torch takes these from a library that has other words on another processor, in FP32 and in FP64, whatever
-        # ATEN_CPU_CAPABILITY says. Of 128 FP32 words of exp, 3 differ from the rounded FP64 ones on an Intel host and 1
-        # on an AMD host, and no BF16 word. The FP64 result rounds to one FP32 word on both unless a border lies
-        # within its error. The host code of a deployment evaluates exp in FP64 and rounds it once too.
+        # Two processors give other words here, in FP32 and in FP64. The FP64 results round to one FP32 word, as in the
+        # host code of a deployment, unless a border between two words lies within their error.
         wide = node.target(args[0].double())
-        low, high = ((wide * (1 + error)).float() for error in (-2**-50, 2**-50))
-        if torch.equal(low, high):
-            return low
-    return None
+        value, high = ((wide * (1 + error)).float() for error in (-2**-50, 2**-50))
+        if not torch.equal(value, high):
+            return None
+    elif node.target in _EXACT and node.kwargs.get("alpha", 1) == 1:  # A factor is rounded or fused.
+        value = node.target(*args, **node.kwargs)
+    else:
+        return None
+    # Processors differ in the word of a NaN, and in the integer for a value outside the range of its type.
+    if value.is_floating_point():
+        return None if value.float().isnan().any() else value
+    if node.all_input_nodes and args[0].is_floating_point() and value.dtype != torch.bool:
+        limits, whole = torch.iinfo(value.dtype), args[0].double().trunc()
+        if not ((whole >= float(limits.min)) & (whole < float(limits.max + 1))).all():
+            return None
+    return value
 
 
 def derive(program, origins):
@@ -700,6 +707,32 @@ def derive(program, origins):
     graph.lint()
     program.graph_module.recompile()
     return derived
+
+
+def check_constants(program, derived, captured):
+    """Return the derived constants whose words are not those that the captured run gave before they were derived.
+
+    Behind a curve they are made again from the calls of that run, and the curve has to lie beside the one of Torch.
+    """
+    nodes, values = {node.name: node for node in captured.env}, dict(captured.env)
+    curves = {name for row in derived.values() for name in row.get("fp64_rounded_once", ())}
+    folded, changed, wrong = {name for row in derived.values() for name in row["from"]}, set(), set()
+    for node, value in captured.env.items():
+        if node.name in curves:
+            near = _evaluate(node, captured.env)
+            if near is not None and not torch.allclose(near, value, rtol=2**-22, atol=2**-126):
+                wrong.add(node.name)
+            values[node] = _evaluate(node, values)
+            changed.add(node)
+        elif node.name in folded and changed & set(node.all_input_nodes):
+            values[node] = node.target(*torch.fx.node.map_arg(node.args, values.__getitem__), **node.kwargs)
+            changed.add(node)
+
+    def words(value):
+        return value.dtype, value.shape, value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+    return [name for name, row in derived.items() if wrong & set(row["from"])
+            or words(program.state_dict[name]) != words(values[nodes[name.removeprefix("derived_")]])]
 
 
 def _sink_pooled(graph, owners):
