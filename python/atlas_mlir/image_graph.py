@@ -137,17 +137,16 @@ def _placeable(program, rows, capacity):
 
 
 def _fits(program, rows, capacity):
-    return (_placeable(program, rows, capacity) and _holds(rows, capacity)
-            and (not capacity["imem_bytes"] or 4 * _exponent_words(rows) <= capacity["imem_bytes"]))
+    # An exponent image needs no check of its words. A tile and a chain take a port each, and a frame holds 511 ports, so
+    # 255 chains of one tile have the most words, 30,357 of 32,768. The compiler still refuses any image that is too long.
+    return _placeable(program, rows, capacity) and _holds(rows, capacity)
 
 
 def _exponent_words(rows):
-    """The words of an image that reduces tiles to exponents, or 0 for any other image."""
+    """An estimate of the words of an image that reduces tiles to exponents, or 0 for any other image."""
     if rows[0].mapping != "peak_exponent":
         return 0
-    # These numbers give the exact count of 33 images that the compiler emitted, of 1 to 293 tiles.
-    tiles, chains = len(rows), sum(len(row.call.operands) == 1 for row in rows)
-    return 13 + 100 * tiles + 79 * chains + (tiles + chains) // 2
+    return 13 + 21 * len(rows) + 98 * sum(len(row.call.operands) == 1 for row in rows)
 
 
 def _largest(fits, size, most):

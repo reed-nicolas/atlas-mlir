@@ -391,7 +391,7 @@ def test_an_address_may_be_used_again(design, linked, late, stores):
 
 # The first lane that the image loaded, which scalar loads find at four times its VMEM address.
 READ = [("LUI", dict(rd=10, upper_immediate=128)), ("LHU", dict(rd=5, rs1=10, immediate=0)), *[NOP] * 3]
-# Three rounds of a counter, as an exponent image reads the lanes of a tile that holds an infinity.
+# Three rounds of a counter.
 LANES = [("ADDI", dict(rd=6, rs1=0, immediate=0)), ("ADDI", dict(rd=6, rs1=6, immediate=1)),
          ("SLTIU", dict(rd=8, rs1=6, immediate=3)), ("BNE", dict(branch(-2)[1], rs1=8, rs2=0)), NOP]
 

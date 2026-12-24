@@ -16,7 +16,7 @@ from atlas_mlir.toolchain import data_root
 from xdsl.dialects.func import CallOp
 
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
-WALK_WORDS = 1 << 24  # Twice what an instruction memory of exponent peaks takes, and 34 seconds of walking.
+WALK_WORDS = 1 << 24  # The most words that an image may execute, 34 seconds of walking.
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
 _DMA = "DMA_LOAD", "DMA_STORE"
 # The branches and other scalar words of a counted loop, on values that are not DRAM addresses.
