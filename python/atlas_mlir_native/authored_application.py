@@ -747,7 +747,7 @@ def _result_rows(value, group, last, joined, formals, seen, relayed=frozenset())
 def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=()):
     """Move the logical operands of one launch through its physical ports.
 
-    SOURCES has (pointer, first byte, bytes from row to row) for each input, where a step of 0 is a tile of its own.
+    SOURCES has (pointer, first byte, bytes from row to row) for each input. The last is None for a tile of its own.
     The last CLEARED bytes of each input are zero and not in the host's tile. Nothing reads the last UNREAD bytes of a result.
     The results whose numbers are in LEFT stay in their ports for the join of the output.
     """
@@ -762,10 +762,10 @@ def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=()):
             size = port.get("logical_bytes", port["bytes"])
             halves = port["layout"] == "bf16_column_halves"
             # A row of column halves moves as a whole, and so does one that stands in a larger tensor.
-            row = (rows, size // (2 * rows), rows - skip // (size // rows)) if halves or step else (0, size, size - skip)
-            yield f"{{{', '.join(map(str, (i, *row, tile, first, step or size // rows, int(not halves))))}}}"
+            row = (rows, size // (2 * rows), rows - skip // (size // rows)) if halves or step is not None else (0, size, size - skip)
+            yield f"{{{', '.join(map(str, (i, *row, tile, first, size // rows if step is None else step, int(not halves))))}}}"
 
-    results, alone = [port for _, port in launch.outputs], lambda ports: [(i, 0, 0) for i in range(len(ports))]
+    results, alone = [port for _, port in launch.outputs], lambda ports: [(i, 0, None) for i in range(len(ports))]
     writes = list(operands(results, [place[port["address"]] for port in results], unread, alone(results)))
     writes, held = [w for i, w in enumerate(writes) if i not in left], [writes[i] for i in left]
     symbol = f"{entry}_image"
@@ -986,7 +986,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],
                                           [(pointers[slot], first, step) for slot, first, step in (
-                                              views[v] if v in views else (slots[v], 0, 0) for v in used)],
+                                              views[v] if v in views else (slots[v], 0, None) for v in used)],
                                           left=[i for i, (v, _) in enumerate(launch.outputs) if v in held]))
             entries.append((entry, None))
             calls.append(dict(placement="accelerator", launches_per_invocation=1))
