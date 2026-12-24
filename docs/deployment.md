@@ -16,6 +16,8 @@ live SPI DDR runs currently refuse. Omit `-o` to use `EXPORT-deployment`.
 `--simulate` runs the packaged positive and negative in Spike. Single-ELF
 simulation uses the packaged inputs.
 
+Every deploy needs a Baremetal-IDE checkout, named by `ATLAS_BAREMETAL_IDE`, and CMake and RISC-V GCC on `PATH`.
+
 Use the refactor Merlin and model2MLIR source environment with xDSL 0.75,
 Torch 2.10, and `ml-dtypes`. Set `MERLIN_OOT_DESIGN` to Merlin's
 `examples/designs/atlas/spec` and `ATLAS_OOT_BIN_DIR` to the Atlas native
