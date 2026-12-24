@@ -710,6 +710,32 @@ def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_pat
     assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
 
 
+class _Merged(torch.nn.Module):
+    """Add one repeated row to a product in a launch, and sum it on the host, which flattens it for both."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+        self.second = torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, y):
+        row = y[..., 32:].expand(1, 40, 32)
+        added = self.linear(x) + row
+        return self.second(torch.cumsum(row, -2)) + added
+
+
+def test_deploy_accepts_a_call_that_two_host_regions_share(tmp_path):
+    from atlas_mlir.deploy import deploy
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    source = _export(tmp_path / "source", module=_Merged, shapes=[(1, 40, 32), (1, 1, 64)])
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    regions = json.loads((out / "kit/application/image-graph.json").read_text())["host_regions"].values()
+    assert sum("cumsum" in region["sites"] for region in regions) == 2
+
+
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
 def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypatch, fault):
     from atlas_mlir.deploy import Refusal, deploy, verify_placed_kit
