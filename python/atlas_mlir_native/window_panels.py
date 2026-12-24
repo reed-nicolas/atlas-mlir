@@ -594,6 +594,12 @@ def _trade(graph, signature, owners, number, calls, late):
                 made := run(*(_lay(steps, value) for value in wholes)), _undo(steps, made)]
     if traded is None:
         return False
+    for at, whole in enumerate(() if single else operands):  # The new calls must read what the old ones read.
+        lanes = number(whole).reshape(-1, whole.meta["val"].shape[-1])
+        lanes = torch.nn.functional.pad(lanes, (0, -lanes.shape[1] % 32, 0, -lanes.shape[0] % 32))
+        tiles = [tile for row in lanes.split(32) for tile in row.split(32, 1)]
+        if len(tiles) != len(calls) or not all(map(torch.equal, tiles, (number(call.args[at]) for call in calls))):
+            return False
     sources, olds, function = traded
     dead = {*calls, *_layout([result, *(arg for call in calls for arg in call.all_input_nodes)])}
     trace = make_fx(function, pre_dispatch=True)(*(node.meta["val"] for node in sources)).graph
