@@ -2658,6 +2658,23 @@ def test_a_trade_changes_no_word_and_adds_no_tile(use, shapes, slot):
     assert slot is None or not _on_panels(calls[-1], slot)
 
 
+def test_a_site_that_cuts_a_part_of_an_operand_keeps_its_place():
+    """The slice of the model lies in the site itself, so a trade would read the first rows of y instead."""
+    from atlas_mlir_native import window_panels
+
+    class Part(torch.nn.Module):
+        def forward(self, x, y):
+            return _call.mul_bf16(_call.mul_bf16(x, y[32:64]).permute(1, 0), x)
+
+    activate()
+    x, y = (torch.randn(32 * n, 32, generator=torch.Generator().manual_seed(n)).bfloat16() for n in (1, 2))
+    program = torch.export.export(Part(), (x, y))
+    want, names = program.module()(x, y), [node.name for node in program.graph.nodes if node.op == "call_function"]
+    at = names.index("permute")
+    window_panels.panelize(program, {"site": names[:at], "layout": names[at:at + 1], "last": names[at + 1:]})
+    assert torch.equal(program.module()(x, y), want)
+
+
 def _swap(program, origins, joined, site, slot):
     first, second = [n for n in program.graph.nodes
                      if n.name in origins[site] and not str(n.target).startswith("aten.")][:2]
