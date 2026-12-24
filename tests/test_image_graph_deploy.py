@@ -27,7 +27,7 @@ from merlin.verification.numerical import load_program
 from merlin.verification.reference import storage_dtype
 from safetensors.torch import load_file, save_file
 from xdsl.dialects import arith
-from xdsl.dialects.builtin import IntegerAttr, StringAttr, SymbolRefAttr, UnitAttr
+from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, StringAttr, SymbolRefAttr, UnitAttr
 from xdsl.dialects.func import CallOp, FuncOp
 
 from test_hardware_goldens import goldens
@@ -1446,6 +1446,7 @@ def _with_lanes(design, text, lanes, returned=()):
     """A grid with lanes behind its chains, lane by lane over all chains as Merlin places them. The values at the places in
     `returned` leave the program beside the last ones."""
     from merlin.compiler.interface.elementwise import emit_binary
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.interface.unary import emit
     from merlin.compiler.placement import outlined
     from merlin.contracts.numerics.elementwise import reference_table
@@ -1471,6 +1472,7 @@ def _with_lanes(design, text, lanes, returned=()):
             inner = [v if isinstance(v, int) else next(args) for v in read]
             extra = {"table": reference_table(semantics)} if semantics["rounding"] == "table" else {"nan": semantics.get("nan")}
             ops = (emit_binary(semantics, *inner) if len(inner) == 2 else
+                   emit_function(design, name, *inner) if semantics["rounding"] == "function" else
                    emit(*inner, semantics["operations"][0], **extra))
             body.add_ops([*ops, ReturnOp(ops[-1].results[0])])
             call = outlined.insert(module, tiles, [kind], Region(body), attributes)
@@ -2337,8 +2339,8 @@ def test_the_planner_streams_packed_rows_only_where_each_k_step_packs_alike(depl
 
     def scale(row):
         code = row.elementwise().scale_code
-        bits = next(op for op in row.function.body.walk() if isinstance(op, arith.SubiOp)).rhs.owner
-        bits.properties["value"] = IntegerAttr(bits.value.value.data + 1, bits.value.type)
+        literal = next(op for op in row.function.body.block.ops if isinstance(op, arith.ConstantOp))
+        literal.properties["value"] = DenseIntOrFPElementsAttr.from_list(literal.value.type, [code + 1])
         assert row.elementwise().scale_code != code
 
     def dense(row):
