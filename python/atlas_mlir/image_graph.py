@@ -978,7 +978,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
     regions = {}
     profile = HostProfile.load(ROOT)
-    calls = {call_symbol(op): op for op in ir.entry_function(ir.parse(graph)).walk() if isinstance(op, func.CallOp)}
+    module = ir.parse(graph)
+    calls = {call_symbol(op): op for op in ir.entry_function(module).walk() if isinstance(op, func.CallOp)}
     for symbol, region in hosts.items():
         path = out / symbol / "host.mlir"
         (path.parent / "rv64").mkdir(parents=True)
@@ -995,7 +996,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
                            "native_sha256": sha256_file(verifier["library"]),
                            "arguments": verifier["arguments"], "results": verifier["results"]}
     (out / "placed.mlir").write_text(text)
-    link_runtime_calls(ir.parse(graph), images, out / "linked.mlir", design=design)
+    link_runtime_calls(module, images, out / "linked.mlir", design=design)
     record = verify_image_graph(text, selection, out / "linked.mlir", design=design)
     # The digest and the dispatch indices name the program in the order of the images.
     record.update(groups=[{"indices": list(indices), "symbol": symbol} for indices, symbol in sorted(selection.items())],
