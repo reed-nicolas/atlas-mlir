@@ -444,6 +444,48 @@ def test_an_image_that_its_own_host_region_reads_again_is_gathered(tmp_path):
         assert record["placed"]["gathers"] == {"marked": 2, "placed": 2, "refused": []}
 
 
+class _BesideHeads(torch.nn.Module):
+    """A convolution of an image of two tiles, and an attention whose exponents run on Atlas."""
+
+    def __init__(self):
+        from test_frozen_units import SmolVLMWithExpertModel
+
+        super().__init__()
+        self.conv, self.attn = torch.nn.Conv2d(1, 8, 3, padding=1), SmolVLMWithExpertModel()
+        self.linears = torch.nn.ModuleList(torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+
+    def forward(self, x, y):
+        image = torch.nn.functional.relu(x)
+        heads = (linear(y).view(1, 32, 1, 32) for linear in self.linears)
+        y = self.attn.eager_attention_forward(None, 1, 32, *heads)
+        return self.conv(image.reshape(1, 1, 64, 32)), y
+
+
+def test_a_gather_keeps_its_packs_when_a_power_of_two_stands_between_them(tmp_path):
+    """The capture puts the PACKs side by side, so this test moves one. The planned order brings them together again."""
+    from atlas_mlir.image_graph import _runs, _to_plan, image_capacity
+    from merlin.compiler.placement.outlined import dispatches
+
+    def part(marked):
+        join, = (op for op in marked if op.name == "tensor.concat")
+        lane = join.operands[0].owner
+        *_, power = (op for op in lane.parent.ops if any(str(v.type) == "tensor<1x1xi32>" for v in op.operands))
+        for op in (*(v.owner for v in lane.operands[1:]), lane):
+            op.detach()
+            power.parent.insert_op_before(op, power)
+
+    root, _ = _deploy(tmp_path, _BesideHeads, [(64, 32), (32, 32)], part)
+    capacity = image_capacity(load_design(os.environ["MERLIN_OOT_DESIGN"]))
+    for order, packs in ((None, 1), (capacity, 2)):
+        rows = dispatches(_to_plan(root / "lowered/forward/interface.mlir", order))
+        (first, end), = (run for run in _runs(rows, capacity) if rows[run[1] - 1].is_move)
+        assert end - first == packs + 1
+    for folder in (root, root / "fixtures/1"):
+        record = json.loads((folder / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        assert record["placed"]["gathers"] == {"marked": 1, "placed": 1, "refused": []}
+
+
 def test_a_gather_that_lost_its_marks_is_refused(tmp_path):
     def spoil(marked):
         for op in marked:

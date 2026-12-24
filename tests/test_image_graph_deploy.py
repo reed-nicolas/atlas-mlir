@@ -2361,7 +2361,7 @@ def _packed_between(design, pack, rows, columns, depth):
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):
     from atlas_mlir import image_graph
-    from atlas_mlir.image_graph import _looped, _ordered, gather_products, image_capacity, order_by_plan, plan_images
+    from atlas_mlir.image_graph import _looped, _ordered, image_capacity, order_by_plan, order_by_product, plan_images
     from placed_text import rewrite
 
     design, cases = deployed
@@ -2375,7 +2375,7 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
 
     text = ir.print_generic(_packed_between(design, pack, 2, 30, 8)[0])
     program = PlacedProgram(text, design)
-    order = gather_products(program, capacity)
+    order = order_by_product(program.dispatches, capacity)
     assert order == [i for i in range(540) if i % 9 != 8] + list(range(8, 540, 9))
     assert not loops(program)
     plan, parsed, parse = {tuple(order): "program"}, [], ir.parse
@@ -2385,7 +2385,7 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
         program, _ = _ordered(program, plan, design)
     assert not parsed and ir.print_generic(program.module) == expected != text  # The calls move without a new parse.
     assert loops(program) == [tuple(range(480))]
-    assert gather_products(program, capacity) == list(range(540))
+    assert order_by_product(program.dispatches, capacity) == list(range(540))
 
     def stop(_, slices):
         raise LookupError(max(sliced.count('"func.call"') for sliced in slices))
@@ -2400,7 +2400,7 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
 
     def gathered(module):
         ir.entry_function(module).update_function_type()
-        return gather_products(PlacedProgram(ir.print_generic(module), design), capacity)
+        return order_by_product(PlacedProgram(ir.print_generic(module), design).dispatches, capacity)
 
     # The fourth chain reads the first PACK, so the calls that wait run before it.
     module, calls, made = _packed_between(design, pack, 1, 4, 2)
@@ -2415,7 +2415,7 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     assert gathered(module) == [0, 1, 3, 4, 2, 5, 6, 7, 9, 10, 8, 11]
     # One chain with other calls around it keeps its order.
     alone = PlacedProgram(_chain(cases[0]), design)
-    assert gather_products(alone, capacity) == list(range(len(alone.dispatches)))
+    assert order_by_product(alone.dispatches, capacity) == list(range(len(alone.dispatches)))
 
 
 @pytest.mark.parametrize("host, separate, order", [
@@ -2423,7 +2423,7 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     ("", [], list(range(8)))], ids=["one run", "a host operation between", "no lane of its own"])
 def test_the_calls_of_a_lane_with_its_own_images_run_together(host, separate, order):
     """Two products that each restore with a power of their own exponent. The powers stand between no other calls."""
-    from atlas_mlir.image_graph import gather_kinds
+    from atlas_mlir.image_graph import order_by_kind
 
     tile, cell = "tensor<32x32xbf16>", "tensor<1x1xi32>"
     types = {"tile": f"({tile}, {tile}) -> {tile}", "peak": f"({tile}) -> {cell}", "power": f"({cell}, {cell}) -> {tile}"}
@@ -2436,12 +2436,12 @@ def test_the_calls_of_a_lane_with_its_own_images_run_together(host, separate, or
     functions = {op.sym_name.data: op for op in module.ops}
     rows = [SimpleNamespace(call=op, is_move=False, mapping=op.callee.string_value(), function=functions[op.callee.string_value()])
             for op in ir.entry_function(module).body.block.ops if op.name == "func.call"]
-    assert gather_kinds(SimpleNamespace(dispatches=rows), {"separate_port_types": separate}) == order
+    assert order_by_kind(rows, {"separate_port_types": separate}) == order
 
 
 def test_the_packs_of_a_gather_wait_for_it():
     """One PACK could run before the power of two that the other needs, but the gather takes both into its image."""
-    from atlas_mlir.image_graph import _runs, gather_kinds
+    from atlas_mlir.image_graph import _runs, order_by_kind
 
     tile, code, cell = "tensor<32x32xbf16>", "tensor<32x32xi8>", "tensor<1x1xi32>"
     types = {"peak": f"({tile}) -> {cell}", "power": f"({cell}) -> {tile}", "pack_fp8": f"({tile}) -> {code}",
@@ -2457,7 +2457,56 @@ def test_the_packs_of_a_gather_wait_for_it():
             for name in [op.callee.string_value()]]
     capacity = {"separate_port_types": ["i32"]}
     assert list(_runs(rows, capacity)) == [(0, 1), (1, 2), (2, 5)]
-    assert gather_kinds(SimpleNamespace(dispatches=rows), capacity) == list(range(5))
+    assert order_by_kind(rows, capacity) == list(range(5))
+
+
+def _named_rows(module):
+    """The calls of a program as the planner reads them, each with the name of its function as its mapping."""
+    functions = {op.sym_name.data: op for op in module.ops}
+    return [SimpleNamespace(call=op, unit=0, is_move=name == "gather", is_elementwise=False, mapping=name,
+                            function=functions[name])
+            for op in ir.entry_function(module).body.block.ops if op.name == "func.call"
+            for name in [op.callee.string_value()]]
+
+
+def test_a_gather_is_judged_in_the_order_of_the_images(tmp_path, monkeypatch):
+    """One PACK stands before the power of two that the other needs. It waits for the gather when images are planned."""
+    from atlas_mlir import image_graph
+
+    tile, code, cell = "tensor<32x32xbf16>", "tensor<32x32xi8>", "tensor<1x1xi32>"
+    types = {"peak": f"({tile}) -> {cell}", "power": f"({cell}) -> {tile}", "pack_fp8": f"({tile}) -> {code}",
+             "gather": f"({code}, {code}) -> {code}"}
+    calls = [("pack_fp8", "%b"), ("peak", "%a"), ("power", "%1"), ("pack_fp8", "%2"), ("gather", "%0, %3")]
+    source = tmp_path / "interface.mlir"
+    source.write_text("\n".join([*(f"func.func private @{name}{typ}" for name, typ in types.items()),
+                                 f"func.func @main(%a: {tile}, %b: {tile}) -> {code} {{",
+                                 *(f"%{n} = func.call @{name}({args}) : {types[name]}" for n, (name, args) in enumerate(calls)),
+                                 f"func.return %4 : {code}", "}"]))
+
+    capacity = {"separate_port_types": ["i32"]}
+    monkeypatch.setattr(image_graph, "dispatches", _named_rows)
+    monkeypatch.setattr(image_graph, "image_capacity", lambda design: capacity)
+    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]
+    assert list(image_graph._runs(_named_rows(image_graph._to_plan(source, capacity)), capacity)) == [(0, 1), (1, 2), (2, 5)]
+    assert not image_graph.split_gathers(source, None)
+
+
+def test_the_calls_take_the_order_by_kind_before_the_order_by_product(tmp_path, monkeypatch):
+    """The exponent stands between two chains of one product. They come together only once it has left their run."""
+    from atlas_mlir import image_graph
+
+    tile, code, cell = "tensor<32x32xbf16>", "tensor<32x32xi8>", "tensor<1x1xi32>"
+    types = {"mxu1_matmul": f"({code}, {code}) -> {tile}", "silu": f"({tile}) -> {tile}", "peak": f"({tile}) -> {cell}"}
+    calls = [("mxu1_matmul", "%a, %b"), ("silu", "%0"), ("peak", "%x"), ("mxu1_matmul", "%a, %c")]
+    source = tmp_path / "interface.mlir"
+    source.write_text("\n".join([
+        *(f"func.func private @{name}{typ}" for name, typ in types.items()),
+        f"func.func @main(%a: {code}, %b: {code}, %c: {code}, %x: {tile}) -> ({tile}, {cell}, {tile}) {{",
+        *(f"%{n} = func.call @{name}({args}) : {types[name]}" for n, (name, args) in enumerate(calls)),
+        f"func.return %1, %2, %3 : {tile}, {cell}, {tile}", "}"]))
+    monkeypatch.setattr(image_graph, "dispatches", _named_rows)
+    planned = image_graph._to_plan(source, {"separate_port_types": ["i32"]})
+    assert [row.mapping for row in _named_rows(planned)] == ["mxu1_matmul", "mxu1_matmul", "silu", "peak"]
 
 
 def test_link_gathers_the_lanes_with_their_own_images(tmp_path, monkeypatch):
