@@ -616,10 +616,11 @@ def plan_images(program, capacity):
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
-        # A product takes its loops where they need fewer launches than its straight-line images, or as many and fewer
-        # bytes. Loops are cut in the given order of the calls. What stands between them shares tiles, so it is cut as one
-        # stretch. A product does not show which launches it shares, so the run is also compared as straight-line images
-        # and with every loop, and each of these plans with the packs in the loops that read them.
+        # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
+        # sum of the bytes that move and WORD_BYTES for each instruction word. Loops are cut in the given order of the
+        # calls. What stands between them shares tiles, so it is cut as one stretch. A product does not show which launches
+        # it shares, so the run is also compared as straight-line images and with every loop. Each of these plans is also
+        # compared with the packs in the loops that read them, and with the lanes that follow a loop in its image.
         plan, every, start, after = [], [], first, first
         for a, b, chains in _products(rows[first:end]):
             a, b = first + a, first + b
