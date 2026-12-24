@@ -177,12 +177,12 @@ python tools/compile.py interface.mlir --context context.json --out compiled
 `tile.mlir`, `virtual.mlir`, `optimized.mlir` and `machine.mlir`
 show the successive stages. `atlas-emit --raw-le32` writes `program.bin` as a sequence of
 little-endian 32-bit device words. For a product loop that loads its streamed tiles into VMEM slots,
-`tools/line_loads.py` then replaces the run of these loads by a loop of 32-byte loads, four DRAM lines
-at a time. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before this
-step. `word_rewrite` in `compile.json` names its word range, its checks, and the hashes before and after. If the
-native conversion or this step refuses the image, the loop loads each tile where it uses it, and `loop_fallback` in
-`compile.json` says why. The model charges each short load, so the modeled cycles of such an image rise. If they
-pass the cycle limit of an image, the compile fails and does not fall back. `abi.json` gives the address, size,
+the pass `load-atlas-lines` replaces the run of these loads by a loop of 32-byte loads, four DRAM lines at a
+time, and compares the two. If the native conversion refuses the loads into slots, the run has another form,
+or the image does not fit the instruction memory, the loop loads each tile where it uses it, and
+`loop_fallback` in `compile.json` says why. A loop that differs from its run, or that a check refuses, stops
+the compile. The model charges each short load, so the modeled cycles of such an image rise. If they pass the
+cycle limit of an image, the compile fails and does not fall back. `abi.json` gives the address, size,
 order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
 declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
 refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack
