@@ -164,6 +164,9 @@ def region_differences(nodes, env, regions, hosts, raw):
     take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
     region names is not read, because lowering writes it inside each region that uses it. A wrong one shows only where
     it changes a result on the inputs that are run.
+
+    Lowering may merge the first operation of a call with an equal one of an earlier region, which then names the call
+    too. The call belongs to the last region that names it, since no lowering step computes a whole call in two regions.
     """
     folded, source = _lowered_values(nodes, env, regions)
     constants = unnamed_constants(nodes, regions)
@@ -172,16 +175,17 @@ def region_differences(nodes, env, regions, hosts, raw):
         for user in node.users:
             yield from readers(user) if user.name in folded else (user,)
 
-    differ = []
-    for symbol, args, results in hosts:
-        names = regions[symbol]
+    differ, later = [], set()
+    for symbol, args, results in reversed(hosts):
+        names = regions[symbol] - later
         inside = [n for n in nodes if n.name in names]
         reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                               if a.name not in names and a not in constants)
         returned = {source(n) for n in inside if any(u.name not in names for u in readers(n))}
         leaves = [n for n in inside if n in returned]
         if Counter(raw(env[n]) for n in reads) != Counter(args) or [raw(env[n]) for n in leaves] != list(results):
-            differ.append(symbol)
+            differ.insert(0, symbol)
+        later |= names
     return differ
 
 
