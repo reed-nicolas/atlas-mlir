@@ -20,6 +20,7 @@ _LAYOUT = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch
 # The layout calls that take every element of one operand and add no padding. All but expand take each one once.
 _KEEPS = (torch.ops.aten.reshape.default, torch.ops.aten.permute.default, torch.ops.aten.expand.default)
 _PEAK = torch.ops.atlas_contract.peak_exponent.default
+_POWER = torch.ops.atlas_contract.power_of_two.default
 _LARGEST = torch.ops.atlas_contract.max_bf16.default
 _PACK = torch.ops.atlas_contract.pack_fp8.default
 _PACKS = ("atlas_contract.pack_fp8.default", "atlas_contract.pack_scaled.default")
@@ -106,6 +107,8 @@ def _words(values, constants=()):
             return held[0].t()
         if target in ("pack_fp8", "pack_scaled"):
             return held[0] // 2 * 2
+        if target == "min_bf16" and node.args[0].target == _POWER:  # No power is below zero.
+            return 2 * (held[1] > 0).to(torch.uint8)
         if target == "mul_bf16" and len(held) == 2:  # Zero takes the other sign, and with an infinity it is a NaN.
             low, high = torch.minimum(*held), torch.maximum(*held)
             return torch.where(low < 2, high.clamp(max=1), 2)
@@ -287,6 +290,26 @@ def _numbers(values, repeated=()):
         return value
 
     return panels, number
+
+
+def _written(cell):
+    """The exponent call whose result one i32 cell holds, or the cell itself when the host made its number."""
+    made = []
+
+    def place(node):
+        if _moves(node):
+            return node.target(*torch.fx.node.map_arg(node.args, place), **node.kwargs)
+        made.append(node)
+        return torch.full(node.meta["val"].shape, len(made) - 1)
+
+    source = made[int(place(cell))]
+    # The quantizer multiplies a peak by whether it is there, which the power of two sees itself.
+    if source.target == torch.ops.aten.mul.Tensor:
+        peak, there = source.args
+        if (getattr(peak, "target", None) == _PEAK and getattr(there, "target", None) == torch.ops.aten.ne.Scalar
+                and there.args == (peak, vector_capture.ABSENT)):
+            return peak
+    return cell
 
 
 def _layout(nodes):
@@ -799,6 +822,13 @@ def _panelize(graph, signature, constants, origins, cut, turn, trade, shape):
             if inner.target == node.target and inner.meta["val"].dtype == torch.float32 and _one_nan(inner.args[0]):
                 node.replace_input_with(node.args[0], inner)
                 cancel(node)
+    # A power of two counts an absent exponent as 0 itself, so it reads each exponent where Atlas wrote it.
+    for node in [node for node in graph.nodes if node.target == _POWER]:
+        node.args = tuple(_written(arg) for arg in node.args)
+    for node in reversed(list(graph.nodes)):
+        if not node.users and node.target in (*_LAYOUT, aten.mul.Tensor, aten.ne.Scalar):
+            owners[node.name].remove(node.name)
+            graph.erase_node(node)
     # late holds each call of Atlas and each host call that reads one, directly or through others. The host makes every
     # other value before Atlas starts.
     late, sites, traded, (_, number) = set(), {}, False, _numbers(values)
