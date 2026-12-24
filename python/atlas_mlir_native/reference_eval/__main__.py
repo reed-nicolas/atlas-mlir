@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--capture", action="store_true", help="evaluate a source capture instead of inspecting an export")
     parser.add_argument("--receipt-sha256", help="trusted capture receipt or export capture binding digest")
     parser.add_argument("--out", type=Path, help="fresh output directory for receipt and successful nonzero references")
-    parser.add_argument("--target-rules", type=Path, help="declared source order, host-math supplier, and selected device rules JSON")
+    parser.add_argument("--target-rules", type=Path, help="declared source order, and selected device rules JSON")
     parser.add_argument("--export-capture-binding", type=Path, help="verified source.json for --evaluate-export")
     parser.add_argument("--evaluate-export", action="store_true", help="evaluate authenticated export fixture zero independently")
     parser.add_argument("--compare-reference", type=Path, help="compare authenticated existing outputs in source producer order")
@@ -45,15 +45,6 @@ def main():
     outputs = None
     comparison = None
     decisions = None
-    supplier_hashes = {}
-    config = rules.get("host_math", {})
-    if config:
-        binding = checked_path(config["binding_path"])
-        supplier_paths = [binding, checked_path(config.get("policy_path", binding.parent / "host-unary-math-policy.json")),
-                          checked_path(Path(config["build_dir"]) / "build-receipt.json"),
-                          checked_path(Path(config["build_dir"]) / "libmerlin-host-math.so")]
-        supplier_hashes = {str(path): digest(path) for path in supplier_paths}
-        record["host_math_identity"] = supplier_hashes
     try:
         if args.inputs and not args.capture:
             raise ValueError("--inputs requires --capture")
@@ -136,9 +127,6 @@ def main():
                       reason=error.reason, completed_node_ids=error.completed_node_ids)
     except (ValueError, KeyError, OSError) as error:
         record.update(status="REFUSED", reason=str(error))
-    if any(digest(path) != expected for path, expected in supplier_hashes.items()):
-        record.update(status="REFUSED", reason="host-math supplier identity changed during evaluation")
-        outputs = None
     if any(digest(p) != implementation_hashes[p.name] for p in implementation_paths):
         record.update(status="REFUSED", reason="evaluator implementation changed during evaluation")
         outputs = None
