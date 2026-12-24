@@ -176,8 +176,9 @@ pass the cycle limit of an image, the compile fails and does not fall back.
 
 The same step then replaces the DMA commands of 1 KiB or more in straight code by calls of a routine that
 moves the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
-`transfer_calls` in `compile.json` gives the number of calls and of waits that went, the registers, the checks, and
-the hashes before and after. An image that keeps its commands has `transfer_calls_kept` with the reason. An
+`transfer_calls` in `compile.json` gives the number of calls, of waits that went, and of waits that stand before a
+call (`early`), the registers, the checks, and the hashes before and after. An image that keeps its commands has
+`transfer_calls_kept` with the reason. An
 image whose tiles stay on the chip has neither. A loop that passes the cycle limit only with its calls keeps its
 commands. `abi.json` gives the address, size,
 order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the

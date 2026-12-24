@@ -11,7 +11,7 @@ In straight code nothing is a run. There `call_blocks` replaces a command of 1 K
 the block in the same order. The word right before the command, a scalar word or its DELAY, moves into the delay slot of the
 call, and the wait of the command goes, since the routine waits for its own. `check_calls` compares both forms. Its
 liveness is its own (`reads`), and it finds the moves of a call by running the words. The order of the words (`after`), the
-transfers in flight (`pending`), the scalar loads (`_near_loads`), and the size of a block (`_number`) come from functions
+transfers in flight (`flying`), the scalar loads (`_near_loads`), and the size of a block (`_number`) come from functions
 that the step uses too. A fault in one of those is found by its tests, and not by this check.
 """
 from __future__ import annotations
@@ -81,23 +81,34 @@ class _Program:
                 live[pc] = before
         return live
 
-    def pending(self, done=()):
-        """The channels on which a transfer may be in flight before each word. The commands in DONE wait for themselves."""
-        pending, work = [None] * (len(self.words) + 1), [(0, frozenset())]
+    def flying(self, done=(), single=True):
+        """The transfers that may be in flight before each word, as (channel, word of the command).
+
+        Nothing is in flight behind the commands in DONE. A wait ends the transfer on its channel. SINGLE lets it end only
+        one: behind a second one that began before the wait of the first, the channel stays in flight, as (channel, None).
+        """
+        flying, work = [None] * (len(self.words) + 1), [(0, frozenset())]
         while work:
             pc, now = work.pop()
-            if pending[pc] is not None and now <= pending[pc]:
+            if flying[pc] is not None and now <= flying[pc]:
                 continue
-            pending[pc] = now = now | (pending[pc] or frozenset())
+            flying[pc] = now = now | (flying[pc] or frozenset())
             if pc == len(self.words):
                 continue
             name, operands = self.words[pc]
             if name == _WAIT:
-                now -= {operands["channel"]}
-            elif name.startswith(("DMA_LOAD", "DMA_STORE")) and pc not in done:
-                now |= {operands["channel"]}
+                now = frozenset(row for row in now if row[0] != operands["channel"] or row[1] is None)
+            elif pc in done:
+                now = frozenset()
+            elif name.startswith(("DMA_LOAD", "DMA_STORE")):
+                channel = operands["channel"]
+                now |= {(channel, None if single and any(row[0] == channel for row in now) else pc)}
             work += [(to, now) for to in self.after(pc)]
-        return pending
+        return flying
+
+    def pending(self, done=()):
+        """The channels on which a transfer may be in flight before each word. Nothing is in flight behind those in DONE."""
+        return [now if now is None else {channel for channel, _ in now} for now in self.flying(done, single=False)]
 
     def entered(self, start):
         """Refuse a run at START that begins in a delay slot, or soon after a scalar load, which may still write."""
@@ -480,24 +491,21 @@ def call_blocks(design, image, barred=frozenset()):
     def size(some):
         return sum(sites[pc] for pc in some)
 
-    # Six registers that no word behind a site reads, and no transfer in flight at a site, once the others are calls.
-    while True:
-        busy = {register: {pc for pc in sites if register in live[pc + 1]}
-                for register in range(1, 32) if register not in triple}
-        least = sorted(busy, key=lambda register: (size(busy[register]), register))[:9]
-        chosen = min(combinations(least, 6), key=lambda some: (size(set().union(*(busy[r] for r in some))), some))
-        kept = sites.keys() - set().union(*(busy[r] for r in chosen))
-        flying = program.pending(kept)
-        kept = {pc for pc in kept if not flying[pc]}
-        if kept == sites.keys():
-            break
-        sites = {pc: sites[pc] for pc in kept}
+    # Six registers that no word behind a site reads.
+    busy = {register: {pc for pc in sites if register in live[pc + 1]} for register in range(1, 32) if register not in triple}
+    least = sorted(busy, key=lambda register: (size(busy[register]), register))[:9]
+    chosen = min(combinations(least, 6), key=lambda some: (size(set().union(*(busy[r] for r in some))), some))
+    sites = {pc: count for pc, count in sites.items() if not any(pc in busy[r] for r in chosen)}
     if not sites:
         return image, none, None
     if sum(sites.values()) < FEWEST * TILE:
         return image, f"fewer than {FEWEST} blocks of {TILE} bytes", None
+    # A transfer that stays a command may be in flight at a site. Its wait comes before the call then.
+    if any(last is None for now in program.flying() for _, last in now or ()):
+        return image, "a channel is used again before its wait", None
+    was, flying = program.pending(), program.pending(sites)
+    early = {pc: sorted(flying[pc]) for pc in sites if flying[pc]}
     # A wait right before the target of a branch stays, since another path may reach that target with its channel in flight.
-    was = program.pending()
     gone = {pc for pc, (name, row) in enumerate(words) if name == _WAIT and pc not in slots and pc + 1 not in targets
             and flying[pc] is not None and row["channel"] in was[pc] - flying[pc]}
     lead = {pc - 1 for pc in sites if moved(pc)}
@@ -517,7 +525,7 @@ def call_blocks(design, image, barred=frozenset()):
             else word for pc, word in enumerate(program.code)]
     while True:
         try:
-            result, record, places = _with_calls(program, code, sites, gone, lead, (triple, chosen))
+            result, record, places = _with_calls(program, code, sites, early, gone, lead, (triple, chosen))
             written_out([word for word, in struct.iter_unpack("<I", result)])
         except TooFar:
             # The commands stay that the branch over the most words with calls goes around.
@@ -542,13 +550,15 @@ def call_blocks(design, image, barred=frozenset()):
     return result, record, places
 
 
-def _with_calls(program, old, sites, gone, lead, registers):
+def _with_calls(program, old, sites, early, gone, lead, registers):
     """Return the image with a call for each site and without the waits that are GONE, its record, and the new place of
-    each word. The words of the image are OLD, and those of LEAD move into the delay slots."""
+    each word. The words of the image are OLD, and those of LEAD move into the delay slots. EARLY has the channels that a
+    call waits for first."""
     code, starts, calls, routines = [], {}, {}, {}
     for pc, word in enumerate(old):
         starts[pc] = len(code)
         if pc in sites:
+            code += [_encode(program.modes, _WAIT, {"channel": channel}) for channel in early.get(pc, ())]
             calls[pc] = len(code)
             code += [None, old[pc - 1] if pc - 1 in lead else NOP]
         elif pc not in gone and pc not in lead:
@@ -564,19 +574,19 @@ def _with_calls(program, old, sites, gone, lead, registers):
     for pc, at in calls.items():
         code[at] = _encode(program.modes, "JAL", {"rd": link} | _distance("JAL", routines[program.words[pc][0]] - at))
     return struct.pack(f"<{len(code)}I", *code), {
-        "calls": sorted(calls.items()), "waits": sorted(gone), "registers": [*registers[0], *registers[1]],
-        "routines": sorted(routines.values())}, starts
+        "calls": sorted(calls.items()), "early": sorted(early.items()), "waits": sorted(gone),
+        "registers": [*registers[0], *registers[1]], "routines": sorted(routines.values())}, {**starts, **calls}
 
 
 def check_calls(design, before, after, record):
-    """Refuse AFTER unless it does what BEFORE does. RECORD has the word of each command and of its call, and the waits
-    that are gone.
+    """Refuse AFTER unless it does what BEFORE does. RECORD has the word of each command and of its call, the channels
+    that a call waits for first, and the waits that are gone.
 
-    Both images hold the same words in the same order, but for the calls, the routines behind the last word, waits for a
-    channel that has nothing in flight, and a DELAY that takes longer. A call moves the same 32-byte pieces as its
-    command, each once, in the same direction, with nothing else in flight before and behind it and at most four of its
-    own in between. A register with another value behind a call is written on every path before it is read. No scalar load
-    may still write one.
+    Both images hold the same words in the same order, but for the calls, the waits right before them, the routines
+    behind the last word, waits for a channel that has nothing in flight, and a DELAY that takes longer. A call moves the
+    same 32-byte pieces as its command, each once, in the same direction, with nothing else in flight before and behind it
+    and at most four of its own in between. A register with another value behind a call is written on every path before it
+    is read. No scalar load may still write one.
     That no word between a command and its wait touches the memory of the transfer is checked on the machine IR, by
     verify-atlas-generated-schedule. A call moves the block within that time.
     """
@@ -584,7 +594,7 @@ def check_calls(design, before, after, record):
     raw = [word for word, in struct.iter_unpack("<I", after)]
     flat, origin = written_out(raw)
     new = _Program(design, struct.pack(f"<{len(flat)}I", *flat))
-    sites, gone = dict(record["calls"]), set(record["waits"])
+    sites, early, gone = dict(record["calls"]), dict(record["early"]), set(record["waits"])
     first = {}  # The place of each word of AFTER with the calls written out. A routine has one for each call.
     for at, pc in enumerate(origin):
         first.setdefault(pc, at)
@@ -607,6 +617,9 @@ def check_calls(design, before, after, record):
     for pc, code in enumerate(old.code):
         starts[pc] = at
         if pc in sites:
+            for channel in early.get(pc, ()):
+                need(word(at) == _encode(old.modes, _WAIT, {"channel": channel}), at, "no wait where one comes early")
+                at += 1
             need(old.words[pc][0] in _MOVES and sites[pc] == at and pc not in slots, pc, "no command, or a call elsewhere")
             need(word(at) is not None and word(at) & 0x7F == 0x6F and word(at) >> 7 & 31, at, "a call that does not link")
             need(same(pc - 1, at + 1) if pc - 1 in lead else word(at + 1) == NOP, at + 1,
@@ -628,10 +641,12 @@ def check_calls(design, before, after, record):
         name, operands = old.words[pc]
         need(word(starts[pc]) == _encode(old.modes, name, operands | _distance(name, starts[target] - starts[pc])),
              starts[pc], "a jump to another word")
-    pending, near = new.pending(), _near_loads(new)
+    now_flying, was_flying, near = new.flying(), old.flying(), _near_loads(new)
+    stands = {at: pc for pc, at in starts.items() if pc not in sites}
     for pc in gone:
-        flying = pending[first[starts[pc]]] if starts[pc] in first else ()
-        need(flying is None or old.words[pc][1]["channel"] not in flying, pc, "a wait is gone whose channel is in flight")
+        flying = now_flying[first[starts[pc]]] if starts[pc] in first else ()
+        need(old.words[pc][1]["channel"] not in {channel for channel, _ in flying or ()}, pc,
+             "a wait is gone whose channel is in flight")
     # The words written out do not show that a call sets the link.
     for link in {raw[call] >> 7 & 31 for call in sites.values()}:
         calls = [first[call] for call in sites.values() if raw[call] >> 7 & 31 == link]
@@ -639,8 +654,16 @@ def check_calls(design, before, after, record):
     for pc, call in sites.items():
         name, row = old.words[pc]
         start, held = first[call], pc - (pc - 1 in lead)
+        # Each wait before a call is for a transfer that is in flight at the command and stays a command itself. An earlier
+        # call may have waited for some of them.
+        for at, channel in enumerate(early.get(pc, ()), call - len(early.get(pc, ()))):
+            ends = {stands.get(origin[last]) for other, last in now_flying[first[at]]
+                    if other == channel and last is not None}
+            stay = {last for other, last in was_flying[pc] if other == channel and last not in sites}
+            need(ends and ends <= stay, at,
+                 f"a wait for channel {channel}, not for the transfer in flight at the command")
         end = first.get(call + 2)
-        need(end is not None and not pending[start] and start not in near, call,
+        need(end is not None and not now_flying[start] and start not in near, call,
              "a transfer in flight or a scalar load shortly before a call")
         # The word in the delay slot may set the size, so this is its register before that word.
         value, dram = _number(new, start, row["size_register"]), _number(old, pc, row["host_address_register"])

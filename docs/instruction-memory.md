@@ -20,7 +20,8 @@ more in straight code by `JAL link, routine`. The routine stands behind the last
 and one for stores, moves the block by commands of 32 bytes on four DRAM lines, waits for them, and returns by
 `JALR x0, link, 1` with a NOP in its delay slot. The link names the delay slot of the call, so the return adds one.
 The word before the command, a `DELAY` or a scalar word, moves into the delay slot of the call.
-A `DELAY` there is waited for in full. `tools/transfer_calls.py` admits this one form and no other `JALR`,
+A `DELAY` there is waited for in full. A transfer that stays a command and is still in flight is waited for
+before the call. `tools/transfer_calls.py` admits this one form and no other `JALR`,
 and the delay, DMA order, and launch checks follow the routine at each of its calls. An image with fewer than
 two blocks of 1 KiB keeps its words, since the routine takes about as long to load as one block saves.
 

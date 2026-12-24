@@ -164,7 +164,7 @@ FAULTS = {
     # It does not wait.
     "a transfer in flight at the end": (fault(lambda p: routine(p, WAIT, -1), NOP), "in flight"),
     "a store in flight at the end": (fault(lambda p: routine(p, WAIT, -2, True), NOP), "in flight"),
-    "a channel that is used again": (fault(lambda p: routine(p, WAIT, 1), NOP), "used again before its wait"),
+    "a channel that is used again": (fault(lambda p: routine(p, WAIT, 1), NOP), "a wait is gone whose channel is in flight"),
     # It is entered or left in another way.
     "a return to the delay slot": (field(lambda p: routine(p, "JALR", 0), immediate=0), "does not return behind"),
     "a return one word too far": (field(lambda p: routine(p, "JALR", 0), immediate=2), "does not return behind"),
@@ -474,16 +474,6 @@ def test_a_register_that_is_read_only_behind_a_jump_is_not_taken(design):
     assert len(record["calls"]) == 8 and not set(held) & set(record["registers"])
 
 
-def test_a_command_with_a_transfer_in_flight_stays(design):
-    words = straight()
-    first = next(pc for pc, (name, _) in enumerate(words) if name == LOAD)
-    words[first - 5:first - 5] = [addi(22, 0, 32), lui(4, 12), lui(7, DRAM >> 12), move(LOAD, 6, size=22)]
-    words[first + 6:first + 6] = [wait(6)]  # behind the wait of the first block
-    assert words[first + 4][0] == LOAD and words[first + 5][0] == WAIT
-    _, record, _ = line_loads.call_blocks(design, pack(design, words))
-    assert len(record["calls"]) == 7 and first + 4 not in dict(record["calls"])
-
-
 def test_a_wait_before_a_place_that_another_path_reaches_stays(design):
     small = [addi(22, 0, 32), move(STORE, 3, size=22)]
     # One path moves a block and waits for it. The other one arrives behind that wait with the store still in flight.
@@ -493,3 +483,132 @@ def test_a_wait_before_a_place_that_another_path_reaches_stays(design):
     assert words[at] == wait(3) and words[at - 1][0] == LOAD
     _, record, _ = line_loads.call_blocks(design, pack(design, words))
     assert at - 1 in dict(record["calls"]) and at not in record["waits"] and len(record["waits"]) == 8
+
+
+def overlapping(blocks=8):
+    """Each load is issued while the one before it is in flight, and small stores that stay commands stand between them."""
+    words = [("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), addi(22, 0, 32), lui(9, 1), addi(9, 9, SIZE)]
+    words += [NOP] * 20
+    for step in range(blocks):
+        dram, vmem = DRAM + step * SIZE, VMEM + step * SIZE // 4
+        words += [lui(4, vmem + 0x800 >> 12), addi(4, 4, vmem), lui(7, dram + 0x800 >> 12), addi(7, 7, dram)]
+        words += [delay(8), move(LOAD, step % 4)]
+        if step:
+            words += [wait((step - 1) % 4)]
+        if step in (2, 5):  # The block before is there, and a part of it goes back to another place.
+            words += [lui(4, vmem - SIZE // 4 + 0x800 >> 12), addi(4, 4, vmem - SIZE // 4), lui(7, (DRAM >> 12) + 5 + step),
+                      delay(8), move(STORE, 6, size=22)]
+        if step in (3, 6):
+            words += [wait(6)]
+    return [*words, wait((blocks - 1) % 4), NOP, NOP, addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT]
+
+
+def test_a_transfer_that_stays_a_command_ends_before_the_next_call(design):
+    old = pack(design, overlapping())
+    new, record, places = line_loads.call_blocks(design, old)
+    # Every load is called. The two calls behind a store wait for it first, and the wait that it had goes.
+    assert len(record["calls"]) == 8 and [channels for _, channels in record["early"]] == [[6], [6]]
+    words, waits = unpack(new), unpack(pack(design, [wait(6)]))
+    assert words[:min(record["routines"])].count(waits[0]) == 2
+    for pc, _ in record["early"]:
+        assert words[places[pc] - 1] == waits[0] and places[pc] == dict(record["calls"])[pc]
+    assert check_binary(new)["status"] == "PASS" and not check_floors(design, new)
+    (was, wanted), (now, found) = run(old), run(new)
+    assert was.halt == now.halt == "ecall" and wanted == found and any(wanted[4 * SIZE + 0x2000:])
+
+
+def respaced(pair, at, word=None):
+    """The image with WORD put in before the word AT, or without the word AT, its jumps aimed again, and its record."""
+    step, words = 1 if word is not None else -1, list(pair.words)
+    moved = [pc + step * (pc >= at + (step < 0)) for pc in range(len(words) + 1)]
+    for pc, code in enumerate(pair.words):
+        if code & 0x7F in (0x6F, 0x63):
+            words[pc] = _aimed(code, moved[pc + _distance(code)] - moved[pc])
+    words[at:at + (step < 0)] = [word] if step > 0 else []
+    return words, dict(pair.record, calls=[(pc, moved[call]) for pc, call in pair.record["calls"]],
+                       routines=[moved[start] for start in pair.record["routines"]])
+
+
+def test_only_a_wait_for_the_transfer_in_flight_may_stand_before_a_call(design):
+    """Each fault stands in an image whose jumps and record are right, so that nothing but the rule refuses it."""
+    words = overlapping()
+    # At the call behind the first store a small load on channel 5 is in flight too.
+    store = next(pc for pc, (name, _) in enumerate(words) if name == STORE)
+    words[store + 1:store + 1] = [lui(4, 12), lui(7, DRAM >> 12), delay(8), move(LOAD, 5, size=22)]
+    words[words.index(wait(6)):words.index(wait(6))] = [wait(5)]
+    old = pack(design, words)
+    new, record, _ = line_loads.call_blocks(design, old)
+    pair = SimpleNamespace(words=unpack(new), record=record)
+    (site, channels), other = record["early"]
+    assert channels == [5, 6] and other[1] == [6]
+    line_loads.check_calls(design, old, new, record)
+    assert run(old)[1] == run(new)[1]
+    call = dict(record["calls"])[site]
+
+    def refused(words, record, reason):
+        with pytest.raises(ValueError, match=reason):
+            line_loads.check_calls(design, old, pack(design, words), record)
+
+    # No wait for the store, and a record that says so.
+    bad, says = respaced(pair, call - 1)
+    refused(bad, dict(says, early=[(site, [5]), other]),
+            "a transfer in flight .* before a call|whose channel is in flight")
+    # A wait for the other transfer in its place, and one for a channel without a transfer.
+    for channel in (5, 7):
+        bad = [*pair.words[:call - 1], wait(channel), *pair.words[call:]]
+        refused(bad, dict(record, early=[(site, [5, channel]), other]), "channel is in flight|not for the transfer")
+        refused(bad, record, "no wait where one comes early")
+    # A wait more than needed.
+    bad, says = respaced(pair, call - 2, wait(7))
+    refused(bad, dict(says, early=[(site, [7, 5, 6]), other]), "a wait for channel 7, not for the transfer")
+    # A word between the wait and the call.
+    for word in (NOP, delay(1), addi(20, 0, 1)):
+        bad, says = respaced(pair, call, word)
+        refused(bad, says, "no command, or a call elsewhere")
+
+
+def test_a_channel_with_two_transfers_is_not_free_behind_one_wait(design):
+    words = overlapping()
+    store = next(pc for pc, (name, _) in enumerate(words) if name == STORE)
+    once = pack(design, [*words[:store], NOP, *words[store:]])
+    new, record, _ = line_loads.call_blocks(design, once)
+    # The same store twice on its channel, with one wait behind both.
+    twice = pack(design, [*words[:store], words[store], *words[store:]])
+    assert line_loads.call_blocks(design, twice) == (twice, "a channel is used again before its wait", None)
+    code = unpack(new)
+    at = code.index(unpack(pack(design, [words[store]]))[0]) - 1
+    assert code[at] == unpack(pack(design, [NOP]))[0]
+    code[at] = words[store]
+    with pytest.raises(ValueError, match="a wait is gone whose channel is in flight"):
+        line_loads.check_calls(design, twice, pack(design, code), record)
+    # The same without a call behind them. The second wait goes, and one transfer runs on.
+    small = [addi(22, 0, 32), NOP, move(STORE, 3, size=22), wait(3), wait(3)]
+    new, record, _ = line_loads.call_blocks(design, pack(design, straight(last=small)))
+    small[1] = small[2]
+    twice, last = pack(design, straight(last=small)), min(record["routines"]) - 5
+    words = unpack(new)
+    assert words[last - 2] == words[last - 1] == unpack(pack(design, [wait(3)]))[0]
+    words[last - 4] = words[last - 3]
+    line_loads.check_calls(design, twice, pack(design, words), record)
+    bad, says = respaced(SimpleNamespace(words=words, record=record), last - 1)
+    says["waits"] = [*record["waits"], len(straight(last=small)) - 6]
+    with pytest.raises(ValueError, match="a wait is gone whose channel is in flight"):
+        line_loads.check_calls(design, twice, pack(design, bad), says)
+
+
+STORE_6 = [lui(4, 12), lui(7, (DRAM >> 12) + 16), delay(8), move(STORE, 6, size=22)]
+BLOCK = [lui(4, 8), lui(7, DRAM >> 12), delay(8), move(LOAD, 3), wait(3)]
+
+
+@pytest.mark.parametrize("last", (
+    # The first call has ended the store before the loop, so that only the one in the loop is in flight at the call there.
+    [*STORE_6, *BLOCK, *BLOCK, wait(6), *STORE_6, addi(13, 13, -1), jump("BNE", -11, rs1=13, rs2=0), NOP],
+    # The call on one side ends the first store, and the other side issues the second one.
+    [*STORE_6, jump("BEQ", 9, rs1=20, rs2=21), NOP, *BLOCK, jump("JAL", 7, rd=0), NOP, wait(6), *STORE_6, *BLOCK],
+), ids=("loop", "branch"))
+def test_an_earlier_call_may_have_waited_for_some_of_the_transfers(design, last):
+    old = pack(design, straight(last=[addi(22, 0, 32), addi(13, 0, 3), *last, wait(6)]))
+    new, record, _ = line_loads.call_blocks(design, old)
+    assert len(record["calls"]) == 10 and [channels for _, channels in record["early"]] == [[6], [6]]
+    assert check_binary(new)["status"] == "PASS" and not check_floors(design, new)
+    assert run(old)[1] == run(new)[1]
