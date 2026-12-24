@@ -14,6 +14,7 @@ import numpy as np
 from atlas_mlir.deploy import Gate, Refusal, board_settings, digest
 from atlas_mlir import deployment_kit
 from atlas_mlir.chiprunner.composed_sim import step_runtime
+from atlas_mlir.chiprunner import kit_manifest
 from atlas_mlir.chiprunner.kit_manifest import load
 from atlas_mlir.deployment_kit import package
 from atlas_mlir.deployment_link import _HARNESS, RECORD_TAG
@@ -247,9 +248,26 @@ class KitTests(unittest.TestCase):
         runner = json.loads((self.context['kit'] / 'manifest.json').read_text())['runner']
         self.assertEqual(runner, dict(schema='atlas.kit.v1', record_tag=RECORD_TAG))
         self.assertTrue(_HARNESS.startswith('#define RECORD_TAG "%s"\n' % RECORD_TAG))
-        for record in ('STATUS ', 'HASH ', 'COMPLETE\\n'):
+        for record in ('STATUS ', 'TICKS LOAD ', 'HASH ', 'COMPLETE\\n'):
             self.assertEqual(_HARNESS.count('emit(RECORD_TAG " ' + record + '")'), 1)
         self.assertNotIn(RECORD_TAG + ' ', _HARNESS)
+
+    def test_both_console_parsers_refuse_a_missing_or_malformed_ticks_record(self):
+        digest = 'a' * 64
+        status, ticks = 'ATLAS STATUS 0 CYCLES 9', 'ATLAS TICKS LOAD 1 START 2 WAIT 3 CALLS 7'
+        manifest = dict(expected_hashes=[dict(name='y', role='public_output', sha256=digest)])
+        def accepted(*head):
+            text = '\n'.join([*head, 'ATLAS HASH y public_output ' + digest, 'ATLAS COMPLETE', ''])
+            try:
+                hashes = kit_manifest.step_hashes([dict(id='y', role='public_output')], text, 'ATLAS')
+            except kit_manifest.NumericalError:
+                hashes = None
+            return kit_manifest.console_errors(manifest, text.encode(), 'ATLAS') == [], hashes == dict(y=digest)
+        self.assertEqual(accepted(status, ticks), (True, True))
+        for head in ([status], [status, ticks, ticks], [ticks, status], [status, ticks[:-1]], [status, ticks + ' '],
+                     [status, ticks.replace('3', '-3')], [status, ticks.replace(' WAIT 3', '')], [status, ticks[6:]]):
+            with self.subTest(head=head):
+                self.assertEqual(accepted(*head), (False, False))
 
     def test_multiple_outputs_preserve_every_reference_byte(self):
         second = np.array([11, 17, 19], dtype=np.uint8)
