@@ -302,8 +302,9 @@ def _deploy(path, build, shapes, spoil=None):
         patch.setattr(export_capture, "pack_before_windows", trade)
         patch.setattr(deploy_placed, "gathered", compare)
         if spoil:  # A new process would not see the changes that this one makes to its modules.
-            for module in (deployment_link, image_graph):
-                patch.setattr(module, "worker_pool", ThreadPoolExecutor)
+            patch.setattr(deployment_link, "worker_pool", ThreadPoolExecutor)
+            # xDSL builds the region of a linalg.copy with a hook that two threads break for the whole process.
+            patch.setattr(image_graph, "worker_pool", lambda workers: ThreadPoolExecutor(1))
             loads, load = ThreadPoolExecutor(1), torch.export.load  # Torch refuses two loads at a time in one process.
             patch.setattr(torch.export, "load", lambda path: loads.submit(load, path).result())
         root = deploy(path / "source", out=path / "deployment")
