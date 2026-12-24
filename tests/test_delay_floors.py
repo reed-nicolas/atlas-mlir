@@ -179,6 +179,43 @@ def test_a_dma_wait_can_move_an_access_into_a_conflict(design):
         assert [r["producer"] for r in check_floors(design, code)] == bad * ["VREDMIN_BF16"]
 
 
+@pytest.mark.parametrize("write", [("ADDI", {"rd": 6}), ("SELI", {})], ids=("register", "scale"))
+@pytest.mark.parametrize("load", ["LW", "SELD"])
+def test_nothing_writes_a_scalar_while_the_word_of_a_load_arrives(design, load, write):
+    """Strict Penguin refuses these pairs except LW and SELI, which the RTL asserts (ScalarCore.scala:458). With a DMA wait
+    between the two, the rule follows from Penguin's port and was not seen on RTL. Penguin has one speed of the DMA, so it
+    refused 1 of 160 such programs."""
+    nop, wait = ("ADDI", {}), ("DMA_WAIT_ANY", {})
+
+    def program(*words):
+        return image(design, (load, {}), *words, ("DELAY", {"cycles": 8}), ("ECALL", {}))
+    for words, distance in (((), 1), ((nop,), 2), ((nop, nop), 3), ((("DELAY", {"cycles": 1}),), 3), ((("DELAY", {"cycles": 2}),), 4)):
+        found = check_floors(design, program(*words, write))
+        assert found == (distance == 3) * [dict(word=0, producer=load, reader_word=len(words) + 1, reader=write[0], distance=3, floor=4)]
+    assert not check_floors(design, program(wait, nop)) and not check_floors(design, program(nop, nop, wait, write))
+    for words in ((wait, write), (nop, wait, write)):
+        record, = check_floors(design, program(*words))
+        assert record["floor"] == 4 and "DMA wait" in record["reason"]
+
+
+def test_a_scalar_load_ends_before_its_block(design):
+    """The first word behind a jump may write a register, so the word of a load has to arrive before."""
+    for gap, bad in ((0, True), (1, False)):
+        code = image(design, ("LW", {}), *[("ADDI", {})] * gap, ("JAL", {"immediate_10_1": 4}), ("ADDI", {}), ("ADDI", {"rd": 6}),
+                     ("DELAY", {"cycles": 8}), ("ECALL", {}))
+        assert check_floors(design, code) == bad * [dict(word=0, producer="LW", block_end=3, distance=3, floor=4)]
+
+
+def test_a_call_writes_its_link_register(design):
+    for gap, bad in ((2, False), (3, True), (4, False)):
+        code = image(design, ("LW", {}), *[("ADDI", {})] * (gap + 1), ("DELAY", {"cycles": 8}), ("ECALL", {}))
+        words = [word for word, in struct.iter_unpack("<I", code)]
+        words[gap:gap + 2] = call(4, len(words) - gap), SLOT
+        words += routine(LOAD, range(1, 10))
+        found = check_floors(design, struct.pack(f"<{len(words)}I", *words))
+        assert found == bad * [dict(word=0, producer="LW", reader_word=gap, reader="JAL", distance=3, floor=4)]
+
+
 def test_a_call_can_move_an_access_into_a_conflict(design):
     """A call takes as long as its routine, and the checker counts one pass through it."""
     for register, bad in ((33, True), (34, False)):

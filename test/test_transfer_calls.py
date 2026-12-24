@@ -369,10 +369,10 @@ def between(*row, first=("VLI_ALL", dict(destination=32, immediate=1)), last=("V
     ([delay(30)], dict(first=("VREDSUM_BF16", dict(destination=32, source=4)), last=("VLI_ONE", dict(destination=0, immediate=1))),
      30, 31),
     # A reader of a register that a scalar load sets.
-    ([wait(0), addi(5, 0, 1), wait(1), wait(2), NOP, addi(21, 20, 0), delay(30)], dict(first=LW, last=SW), 30, None),
+    ([addi(5, 0, 1), wait(0), wait(1), wait(2), NOP, addi(21, 20, 0), delay(30)], dict(first=LW, last=SW), 30, None),
 ), ids=("shorter", "longer", "scalar load"))
 def test_the_words_between_two_instructions_keep_their_distance(design, row, pair_of, given, wrong):
-    """Both write one bank of the registers. A longer distance can be wrong too."""
+    """Both write one bank of the registers, or the second reads what a scalar load sets. A longer distance can be wrong too."""
     new = called(design, between(*row, **pair_of))
     assert len(new.calls) == 3 and run(new.old)[0].halt == run(new.new)[0].halt == "ecall"
     assert check_calls(design, new.old, new.new, ports(6, 1)) is None
