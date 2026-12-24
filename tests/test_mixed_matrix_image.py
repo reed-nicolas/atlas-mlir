@@ -194,6 +194,7 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch, tur
     from atlas_mlir_native.tile_reference import ordered_fp8_tile
     from atlas_mlir_native.vector_capture import pack_fp8
     from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.interface.tiles import reference_recipe
     from merlin.compiler.interface.unary import emit
     from merlin.compiler.placement import outlined
@@ -203,8 +204,8 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch, tur
     design = load(design_path)
     bf16, fp8 = (builtin.TensorType(element, (32, 32)) for element in (builtin.bf16, builtin.f8E4M3FN))
     block = Block(arg_types=[bf16])
-    empty, pack = emit(block.args[0], "scaled_e4m3_rne", scale_code=127)
-    block.add_ops([empty, pack, func.ReturnOp(pack.results[0])])
+    *setup, pack = emit_function(design, "pack_fp8", block.args[0], 127)
+    block.add_ops([*setup, pack, func.ReturnOp(pack.results[0])])
     module = builtin.ModuleOp([])
     outlined.stamp(module, {design.name: design.sha256})
     entry = func.FuncOp("forward", ([bf16, fp8], [bf16]))
@@ -549,7 +550,7 @@ def check_pair(tmp_path, source, compiled, design, runner, inputs, expected, rep
 def test_vector_image_checks_signature_and_live_input(tmp_path):
     import torch
     from merlin.compiler.frontend import ir
-    from merlin.compiler.interface.unary import emit
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.placement import outlined
     from merlin.contracts import load_design
     from merlin.oot.grading.probe import compile as compile_oot
@@ -561,9 +562,9 @@ def test_vector_image_checks_signature_and_live_input(tmp_path):
     design = load_design(spec)
     typ = builtin.TensorType(builtin.bf16, (32, 32))
     block = Block(arg_types=[typ])
-    empty, pack = emit(block.args[0], "scaled_e4m3_rne", scale_code=127)
+    *setup, pack = emit_function(design, "pack_fp8", block.args[0], 127)
     result = pack.results[0]
-    block.add_ops([empty, pack, func.ReturnOp(result)])
+    block.add_ops([*setup, pack, func.ReturnOp(result)])
     module = builtin.ModuleOp([])
     outlined.stamp(module, {design.name: design.sha256})
     entry = func.FuncOp("forward", ([typ], [result.type]))

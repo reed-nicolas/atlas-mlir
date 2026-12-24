@@ -6,7 +6,7 @@ Launches, cycles, DMA bytes, and calls are of one run in penguin-perfmodel, and 
 
 ## The small models at this commit
 
-The code of this commit is that of atlas-mlir [`e369e5d9f`](https://github.com/reed-nicolas/atlas-mlir/commit/e369e5d9f38464a3f79937d2a3d8496d780eb458), but for its pins, this page, and one correction of docs and comments. Its model2MLIR also refuses a rule without a replacement, which no rule here is. The runs of this page have these commits, with model2MLIR `9530de166`, penguin-perfmodel `6184baa9c`, and atlas-torchao `eea3faeed`.
+The code of this commit is that of atlas-mlir [`e369e5d9f`](https://github.com/reed-nicolas/atlas-mlir/commit/e369e5d9f38464a3f79937d2a3d8496d780eb458), but for its pins, this page, one correction of docs and comments, and the last commit. That one takes four lane functions from Merlin's Atlas spec, and the Atlas programs of the 32 small models stay the same byte for byte. It changes the digest of the design from `9ae4f201`, which all runs of this page have, to `e9274898`. Its model2MLIR also refuses a rule without a replacement, which no rule here is. The runs of this page have these commits, with model2MLIR `9530de166`, penguin-perfmodel `6184baa9c`, and atlas-torchao `eea3faeed`.
 
 | Run | atlas-mlir | Merlin | Inputs in penguin-perfmodel | Inputs on the chip |
 |---|---|---|---:|---:|

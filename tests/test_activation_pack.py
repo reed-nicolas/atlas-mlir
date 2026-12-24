@@ -5,6 +5,7 @@ import os
 import struct
 import subprocess
 
+import numpy as np
 import pytest
 import torch
 from m2m.quantize.authored import AuthoredQuantizer, rewrite
@@ -48,7 +49,7 @@ class LivePack(torch.nn.Module):
         return torch.ops.atlas.quantize_act.default(x, "dynamic", "head", "ref", None, "uint8")
 
 
-def _lane_image(design, tmp_path, name, tiles, chain=1):
+def _lane_image(design, tmp_path, name, tiles, chain=1, compiled_for=None):
     """Place `tiles` calls of one live lane alone, compile their device image, and return its runner.
 
     Exponent calls come in chains, each call seeded with the one before it. `chain` is their common length
@@ -61,6 +62,7 @@ def _lane_image(design, tmp_path, name, tiles, chain=1):
     from check_compiled_tile import _execute_penguin
     from atlas_mlir.exactness.penguin_model import penguin_binary
     from merlin.compiler.frontend import FrontendProgram, ir
+    from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.interface.unary import emit
     from merlin.compiler.pipeline import lower_prepared
     from merlin.contracts import write_design
@@ -75,8 +77,8 @@ def _lane_image(design, tmp_path, name, tiles, chain=1):
         body = func.FuncOp("forward", ([source] * tiles, [scale] * len(lengths)))
         ops = []
         for n, arg in enumerate(body.args):
-            ops.append(emit(arg, "finite_peak_exponent", exponent=None if n in first else ops[-1][1].results[0]))
-        results = [ops[n - 1][1].results[0] for n in sorted(first | {tiles})[1:]]
+            ops.append(emit_function(design, "peak_exponent", arg, None if n in first else ops[-1][-1].results[0]))
+        results = [ops[n - 1][-1].results[0] for n in sorted(first | {tiles})[1:]]
         name = f"{name}_{'_'.join(map(str, lengths))}"
     elif name == "transpose":
         codes = builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))
@@ -86,20 +88,20 @@ def _lane_image(design, tmp_path, name, tiles, chain=1):
     else:
         codes = builtin.TensorType(builtin.Float8E4M3FNType(), (side, side))
         body = func.FuncOp("forward", ([*[source] * tiles, scale], [codes] * tiles))
-        limits = design.numerics["elementwise"]["pack_scaled"]["exponent"]
-        ops = [emit(arg, "exponent_scaled_e4m3_rne", exponent=body.args[-1], limits=limits) for arg in body.args[:-1]]
+        ops = [emit_function(design, "pack_scaled", arg, body.args[-1]) for arg in body.args[:-1]]
         results = [pair[1].results[0] for pair in ops]
-    body.body.block.add_ops([*(op for pair in ops for op in pair if op is not None), func.ReturnOp(*results)])
+    body.body.block.add_ops([*(op for pair in ops for op in pair), func.ReturnOp(*results)])
     program = FrontendProgram.from_prepared_ir(name, ir.print_generic(builtin.ModuleOp([body])))
     capability = SimpleNamespace(accepts=("dispatch_elementwise",), dispatch_schedules=())
     lowered = lower_prepared(program, [design], {"schema": "merlin.plan", "placement": {"automatic": {}}}, outlined=True,
                              supports_region=lambda region: forms.supports_region(capability, region))
     assert lowered.placement["dispatches"] == tiles
-    (tmp_path / f"{name}.mlir").write_text(lowered.text)
+    chosen = compiled_for or design
+    (tmp_path / f"{name}.mlir").write_text(lowered.text.replace(design.sha256, chosen.sha256))
     root = Path(__file__).resolve().parents[1]
     spec = tmp_path / "spec"
     if not spec.exists():
-        write_design(design, spec)
+        write_design(chosen, spec)
     policy = hooks.load(root, manifest.load(root))
     (tmp_path / "context.json").write_text(json.dumps(hooks.context(policy, designs={design.name: str(spec)})))
     subprocess.run([sys.executable, root / "tools/compile.py", f"{name}.mlir",
@@ -201,16 +203,26 @@ def test_live_head_pack_lanes_on_atlas(tmp_path):
         capture.lineage(source, deployed, reports, {}, design)
 
 
-def test_a_live_pack_with_another_exponent_range_is_refused(tmp_path, capfd):
+def test_a_live_pack_with_another_function_is_refused(tmp_path, capfd):
     import copy
 
     from merlin.contracts import load_design
 
-    design = copy.deepcopy(load_design(os.environ["MERLIN_OOT_DESIGN"]))
-    design.numerics["elementwise"]["pack_scaled"]["exponent"] = [-4, 4]
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    changed = copy.deepcopy(design)
+    record = changed.numerics["functions"]["pack_scaled"]
+    text = json.dumps(record["expression"])
+    assert '["const", -127]' in text  # the lower limit of the exponent
+    record["expression"] = json.loads(text.replace('["const", -127]', '["const", -126]'))
+    # The program holds the changed pack and names the digest of the right design.
     with pytest.raises(subprocess.CalledProcessError):
-        _lane_image(design, tmp_path, "pack_scaled", 1)
-    assert "a live pack clamps its exponent to -127 and 127" in capfd.readouterr().err
+        _lane_image(changed, tmp_path, "pack_scaled", 1, compiled_for=design)
+    assert "elementwise body exceeds the mapping's shape or numerical limits" in capfd.readouterr().err
+    # The program and the design agree on the changed pack.
+    (tmp_path / "other").mkdir()
+    with pytest.raises(subprocess.CalledProcessError):
+        _lane_image(changed, tmp_path / "other", "pack_scaled", 1)
+    assert f"does not admit design {changed.sha256}" in capfd.readouterr().err
 
 
 def test_a_head_of_more_tiles_than_one_image_reads_is_refused_at_capture(tmp_path):
@@ -903,3 +915,76 @@ def test_a_cast_pair_after_a_lane_with_one_nan_word_is_folded(model):
     # Only the rounding goes. The widening keeps its own FP32 reader.
     calls = {n.name: n for n in program.graph.nodes if n.op == "call_function"}
     assert [*calls] == [mul, widen, *between, first, second] and calls[second].args[0].name == mul
+
+
+WORDS = np.arange(1 << 16, dtype=np.uint16)
+
+
+@pytest.fixture(scope="module")
+def lanes():
+    """Return the lane function of a design row on every BF16 word, as Merlin lowers it, and one word for each result."""
+    from dataclasses import replace
+
+    from merlin.compiler.interface.functions import emit_function
+    from merlin.contracts import load_design
+    from merlin.verification.reference import evaluate, storage_dtype
+    from xdsl.dialects import builtin, func
+    from xdsl.ir import Block, Region
+
+    design = load_design(os.environ["MERLIN_OOT_DESIGN"])
+    rows = design.numerics["elementwise"]
+    # Without its reduction the peak exponent gives the exponent of each word.
+    alone = {key: value for key, value in rows["peak_exponent"].items() if key != "reduction"}
+    design = replace(design, numerics=design.numerics | {"elementwise": rows | {"peak_exponent": alone}})
+    source, cell = builtin.TensorType(builtin.bf16, (256, 256)), builtin.TensorType(builtin.i32, (1, 1))
+
+    def run(name, literal=None, exponent=None):
+        body = Block(arg_types=[source] if exponent is None else [source, cell])
+        ops = emit_function(design, name, body.args[0], literal if exponent is None else body.args[1])
+        body.add_ops([*ops, func.ReturnOp(ops[-1].results[0])])
+        entry = func.FuncOp("f", (body.arg_types, ops[-1].result_types), Region(body))
+        inputs = [WORDS.reshape(256, 256).view(storage_dtype("bf16"))]
+        if exponent is not None:
+            inputs.append(np.array([[exponent]], np.int32))
+        result = np.asarray(evaluate(builtin.ModuleOp([entry]), inputs)[0]).reshape(-1)
+        return result.view(f"u{result.itemsize}") if name != "peak_exponent" else result
+
+    return run
+
+
+@pytest.fixture(scope="module")
+def packed():
+    """The byte that the capture packs for every word at every scale code."""
+    from atlas_mlir_native import vector_capture
+
+    x = torch.from_numpy(WORDS.view(np.int16).copy()).view(torch.bfloat16)
+    return np.stack([vector_capture.pack_fp8(x, code).view(torch.uint8).numpy() for code in range(256)])
+
+
+def test_the_relu_and_the_exponent_of_the_design_are_those_of_the_capture_on_every_word(lanes):
+    from atlas_mlir_native import vector_capture
+
+    x = torch.from_numpy(WORDS.view(np.int16).copy()).view(torch.bfloat16)
+    assert np.array_equal(lanes("relu"), vector_capture.relu_bf16(x).view(torch.int16).numpy().view(np.uint16))
+    # A tile that repeats one word has the exponent of this word.
+    exponents = [int(vector_capture.peak_exponent(word.expand(32, 32))) for word in x]
+    assert np.array_equal(lanes("peak_exponent"), exponents)
+
+
+def test_the_pack_of_the_design_is_that_of_the_capture_on_every_word_and_scale(lanes, packed):
+    wrong = [code for code in range(256) if not np.array_equal(lanes("pack_fp8", literal=code), packed[code])]
+    assert not wrong
+
+
+def test_the_live_pack_of_the_design_is_that_of_the_capture_on_every_word_and_exponent(lanes, packed, monkeypatch):
+    from atlas_mlir_native import vector_capture
+
+    # The capture clamps the exponent and then packs as a literal does, so its bytes are not computed again.
+    monkeypatch.setattr(vector_capture, "_codes", lambda _, code: torch.from_numpy(packed[code]))
+    x = torch.empty(0, dtype=torch.bfloat16)
+    # A peak exponent lies from -133 to 127, or is the least i32 when no word counts. The rest is beyond both clamps.
+    exponents = [-1 << 31, *range(-140, 141), (1 << 31) - 1]
+    wrong = [exponent for exponent in exponents if not np.array_equal(
+        lanes("pack_scaled", exponent=exponent),
+        vector_capture.pack_scaled(x, torch.tensor([[exponent]], dtype=torch.int32)).numpy())]
+    assert not wrong
