@@ -341,7 +341,7 @@ class HeadProduct(torch.nn.Module):
         a, b = _split(left), _split(right)
         out = []
         depth = k // 32
-        # Each head restores its tiles with one tile of 2**(sl + sr), as the reference rounds it to BF16.
+        # Each head restores its tiles with one tile of 2**(sl + sr), rounded to BF16 as in atlas-torchao's hardware readout.
         cells = [s.reshape(-1, 1) for s in (sl, sr)]
 
         @cache

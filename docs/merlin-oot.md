@@ -20,7 +20,7 @@ A live head quantization uses two elementwise lanes of the design, and a product
 `peak_exponent` reduces one BF16 tile to the i32 exponent of its largest finite magnitude less the design's `scaled_pack_headroom` (8 for E4M3), and to the least i32 when the tile has no finite nonzero value.
 `pack_scaled` packs one BF16 tile to E4M3FN codes with a signed i32 exponent operand that it clamps to -127 through 127.
 `power_of_two` fills one BF16 tile with 2 to the sum of two exponents, rounded once, and counts the least i32 as 0.
-For a sum from -149 to -134 this BF16 scale is 0 while the FP32 scale of the reference is not, which takes heads whose peaks lie near 2^-60.
+For a sum of -134 or less the scale is 0, as in atlas-torchao's hardware readout, while the exported graph applies each exponent in FP32 and can keep a nonzero product.
 Each lane reads the exponent where Atlas wrote it, so the host does no arithmetic between them. A head with no finite nonzero value has the same codes at every scale. Where the program reads the exponent itself, the host writes 0 for such a head, and the quantizer is counted as an Atlas site with that step included.
 A head that spans several panels reduces them in one chain on Atlas: each panel after the first starts from the exponent of the panel before it, the exponent stays on the device between them, and only the last panel's result, the head's maximum, leaves the image.
 A chain stays in one image, so a head of more tiles than an image reads (128) is refused by name at capture.

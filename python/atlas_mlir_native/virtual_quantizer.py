@@ -177,7 +177,8 @@ def packs(entry, base, inputs, calls):
     order = list(dict.fromkeys(source for source, _ in calls))
     loaded = None
     for at, (n, (source, port)) in enumerate(sorted(enumerate(calls), key=lambda row: order.index(row[1][0]))):
-        # A block of two packs has the fewest words. The scheduler moves the next load into the waits of a pack.
+        # Two packs a block have the fewest words for heads of several tiles. The scheduler moves the next load into the
+        # waits of a pack.
         if at % 2 == 0:
             b.emit(f'cf.br ^pack{n}({state} : {STATE})')
             b.emit(f'^pack{n}(%ps{n}: {STATE}):')
