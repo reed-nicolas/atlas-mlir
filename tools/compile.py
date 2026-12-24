@@ -140,7 +140,7 @@ def checked_input(source: Path, context: dict):
             expected[roles["load_seed"]] = sum(len(tile.operands) == 3 for tile, _ in dispatched) - len(selected)
             expected[roles["readout"]] = len(dispatched) - len(selected)
     identity = tuple(dict.fromkeys((*mappings, *(row.mapping for row in (*vectors, *gathers)))))
-    gather = gathered_windows(dispatches, gathers) if gathers else None
+    gather = gathered_windows(dispatches, gathers, design) if gathers else None
     # The design names the port types whose lanes run as one generated program in an image of their own.
     separate = set(design.software["programming"]["separate_port_types"])
     generated = any(str(t.element_type) in separate for row in vectors
@@ -160,8 +160,8 @@ def checked_input(source: Path, context: dict):
             pack_scales, binary_sites, load_sites, set(biases.values()), operands, generated, gather, transposes)
 
 
-def gathered_windows(dispatches, gathers):
-    """The windows that an image gathers, the exponent byte of its PACKs, which are all that it holds, and their layout."""
+def gathered_windows(dispatches, gathers, design):
+    """The windows that an image gathers, the exponent byte and layout of its PACKs, which are all that it holds, and its limits."""
     from merlin.compiler.interface.moves import trace
 
     (*packs, last), (gather, *more) = dispatches, gathers
@@ -174,10 +174,11 @@ def gathered_windows(dispatches, gathers):
             or list(block.last_op.operands) != list(gather.call.results)):
         raise ValueError("a gather image takes the PACKs of its codes, all with one exponent and each on the port of its "
                          "place, and returns its tiles")
-    window = virtual_gather.window(gather.block, trace(gather.block))
-    if window is None or window.tiles[0] != len(packs):
+    limits = virtual_gather.limits(design)
+    window = virtual_gather.window(gather.block, trace(gather.block), limits)
+    if window is None:
         raise ValueError("a gather image takes the windows of one image that fits its slots")
-    return window, *scales, all("atlas.dense_rows" in row.function.attributes for row in packs)
+    return window, *scales, all("atlas.dense_rows" in row.function.attributes for row in packs), limits
 
 
 def mxu0_operands(module, tiles, vectors, design):

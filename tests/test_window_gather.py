@@ -18,9 +18,9 @@ from atlas_mlir.torchao import activate
 from atlas_mlir_native import export_capture, launch_link, virtual_gather, window_moves
 from atlas_mlir_native.virtual_gather import Spread, Window
 from atlas_mlir_native.window_moves import pack_before_windows
-from merlin.common.placed_ir import REGION
 from merlin.compiler.frontend import ir
 from merlin.compiler.interface.functions import emit_function
+from merlin.compiler.interface.moves import REGION
 from merlin.contracts import isa, load_design
 from xdsl.dialects.builtin import DictionaryAttr, StringAttr
 from xdsl.rewriter import Rewriter
@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import compile as native  # noqa: E402
 
 BASE, SCALE = 0x90000000, 121
+LIMITS = 245760, 65536, 2048  # as virtual_gather.limits
 # 9 by 14 pixels in tiles of 3 by 5, some of which lack one or two lines or columns. A window has 36 codes.
 SPREAD = Window(3, (17, 15), (4, 3), (2, 1), (1, 0), (1, 1), (2, 1),
                 Spread((3, 5), (4, 4), (5, 4), (4, 0, 9, 14, 1, 13, 2, 3, 19, 5, 6, 11, 18, 7, 8, 10, 15, 12, 17, 16)))
@@ -42,7 +43,7 @@ def pack(value, scale):
 
 def gather(directory, window, dense=True):
     """Compile the image of one window shape and return its words and ports."""
-    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE, dense)
+    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE, dense, LIMITS)
     (directory / "virtual.mlir").write_text(virtual)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "virtual.mlir", "--atlas-compile=mxu-pack-relayout=false", "-o",
                     "machine.mlir"], cwd=directory, check=True)
@@ -57,16 +58,21 @@ def gather(directory, window, dense=True):
     Window(5, (7, 45), (2, 3), (1, 2), (1, 0), (1, 1), (0, 2), cut=True),  # 35 lines in two by two tiles
     Window(32, (49, 49), (3, 3), (2, 2), (1, 1), (1, 1), cut=True),  # an image of more than half of the slots
     Window(1, (215, 304), (1, 1), (2, 1), (9, 1), (3, 1), (9, 0)),  # most words beside those of its codes
+    Window(256, (23, 13), (1, 2), (1, 1), (2, 0), (1, 1), (9, 0), cut=True),  # most words for its channels
 ])
 @pytest.mark.parametrize("dense", [True, False], ids=["host", "image"])
 def test_every_code_reaches_its_place(tmp_path, window, dense):
     image, abi = gather(tmp_path, window, dense)
-    assert window.fits() and len(image) // 4 <= window.words
+    assert window.fits(LIMITS) and len(image) // 4 <= window.words
     native.check_gather(image, abi, window, SCALE)
     # A launch can move the image, since it can follow the path to each of its transfers.
     design = load_design(os.environ["MERLIN_OOT_DESIGN"])
     walked = launch_link._walk(image, abi | {"geometry": {"input_base": BASE}}, design)
     assert len(walked) == len(abi["inputs"]) + len(abi["outputs"])
+
+
+def test_the_limits_of_an_image_are_those_of_the_design_and_the_native_compiler():
+    assert virtual_gather.limits(load_design(os.environ["MERLIN_OOT_DESIGN"])) == LIMITS
 
 
 def test_a_spread_is_read_from_the_numbers_of_its_tiles():
@@ -154,7 +160,7 @@ def windows(size, kernel=3, *, crop=None, dense=False, count=None):
 @pytest.mark.parametrize("dense", [False, True])
 def test_the_padding_is_a_splat_or_a_dense_constant(dense):
     module = windows((3, 20, 20), dense=dense)
-    assert len(packs(module)) == 13 and pack_before_windows(module) == 1 and len(packs(module)) == 2
+    assert len(packs(module)) == 13 and pack_before_windows(module, LIMITS) == 1 and len(packs(module)) == 2
 
 
 @pytest.mark.parametrize("module", [
@@ -164,7 +170,7 @@ def test_the_padding_is_a_splat_or_a_dense_constant(dense):
 def test_windows_that_no_image_gathers_stay_as_they_are(module):
     module = module()
     text = ir.print_generic(module)
-    assert pack_before_windows(module) == 0 and ir.print_generic(module) == text
+    assert pack_before_windows(module, LIMITS) == 0 and ir.print_generic(module) == text
 
 
 def trade_the_last_two(patch, name):
@@ -183,7 +189,7 @@ def trade_the_last_two(patch, name):
 def test_two_tiles_of_an_image_that_trade_places_are_refused(monkeypatch, name):
     trade_the_last_two(monkeypatch, name)
     with pytest.raises(ValueError, match="the moves of the codes differ"):
-        pack_before_windows(windows((3, 32, 32)))
+        pack_before_windows(windows((3, 32, 32)), LIMITS)
 
 
 class _Conv(torch.nn.Module):
@@ -266,16 +272,16 @@ def _deploy(path, build, shapes, spoil=None):
 
     programs, compared, gathered = [], [], deploy_placed.gathered
 
-    def trade(module):
+    def trade(module, limits):
         programs.append(ir.print_generic(module))
-        count = pack_before_windows(module)
+        count = pack_before_windows(module, limits)
         if spoil:
             spoil([op for op in ir.entry_function(module).walk() if REGION in op.attributes])
         return count
 
-    def compare(nodes, env, regions, moves, raw):
+    def compare(nodes, env, regions, moves, raw, size):
         compared.append(bool(moves))
-        return gathered(nodes, env, regions, moves, raw)
+        return gathered(nodes, env, regions, moves, raw, size)
 
     with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patch:
         torch.manual_seed(17)
@@ -311,8 +317,8 @@ def packs(module):
 def test_a_fixed_pack_trades_places_with_the_windows(deployed):
     module = ir.parse(deployed[1])
     assert len(packs(module)) == 13  # 400 windows of 27 elements
-    assert pack_before_windows(module) == 1 and len(packs(module)) == 2  # 1,200 elements of the image
-    assert pack_before_windows(module) == 0
+    assert pack_before_windows(module, LIMITS) == 1 and len(packs(module)) == 2  # 1,200 elements of the image
+    assert pack_before_windows(module, LIMITS) == 0
     marks = [op.attributes[REGION].data for op in ir.entry_function(module).walk() if REGION in op.attributes]
     assert sorted(k for row in marks if "outputs" in row for k in row["outputs"].get_values()) == list(range(13))
 
@@ -322,7 +328,7 @@ def test_packs_with_two_exponents_stay_behind_the_windows(deployed):
     last = packs(module)[-1]
     Rewriter.replace_op(last, pack(last.inputs[0], 99))
     text = ir.print_generic(module)
-    assert len(packs(module)) == 13 and pack_before_windows(module) == 0 and ir.print_generic(module) == text
+    assert len(packs(module)) == 13 and pack_before_windows(module, LIMITS) == 0 and ir.print_generic(module) == text
 
 
 def test_a_small_convolution_deploys_in_one_launch_with_its_windows_on_atlas(deployed):
@@ -438,6 +444,16 @@ def test_a_gather_that_lost_its_marks_is_refused(tmp_path):
         _deploy(tmp_path, _Conv, [(1, 3, 12, 12)], spoil)
 
 
+def test_a_gather_whose_packs_trade_places_is_refused(tmp_path):
+    """The marks name what the moves copy, not the PACKs that they read, so only the values show this change."""
+    def spoil(marked):
+        join = next(op for op in marked if len({value.owner for value in op.operands}) == 2 and op.name == "tensor.concat")
+        join.operands = join.operands[::-1]
+
+    with pytest.raises(ValueError, match="differs from the prepared one: .*'cpu_golden_bit_exact': .False"):
+        _deploy(tmp_path, _Conv, [(1, 3, 20, 20)], spoil)
+
+
 def test_the_compiler_runs_the_check_of_a_gather(deployed, tmp_path, monkeypatch):
     context = deployed[0] / "lowered/forward/context.json"
     source, = (path for path in (deployed[0] / "compiled").glob("*/slice.mlir")
@@ -484,7 +500,7 @@ def test_nothing_is_gathered_on_chip(deployed, tmp_path):
 
 def test_windows_of_a_shared_or_a_joined_image_stay_on_the_host(tmp_path):
     root, program = _deploy(tmp_path, _Shared, [(1, 2, 16, 16)] * 2)
-    assert packs(ir.parse(program)) and pack_before_windows(ir.parse(program)) == 0
+    assert packs(ir.parse(program)) and pack_before_windows(ir.parse(program), LIMITS) == 0
     record = json.loads((root / "kit/qualification/check.json").read_text())
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
     placed = record["placed"]
@@ -526,7 +542,7 @@ def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, monkeypatch
         trade = {first.results[0]: last.results[0], last.results[0]: first.results[0]}
         monkeypatch.setattr(window_moves, "_cut", lambda value, insert: cut(trade.get(value, value), insert))
         with pytest.raises(ValueError, match="the moves of the codes differ"):
-            pack_before_windows(block.parent_op().parent_op())
+            pack_before_windows(block.parent_op().parent_op(), LIMITS)
 
 
 def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
@@ -554,7 +570,7 @@ def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
     # too, for the call that reads it again, and the other one makes that call itself.
     for regions, args, more in (({"host": set()}, [negated], []), ({"host": {image.name}}, [read], [negated]),
                                 ({"host": {image.name, again.name}}, [read], [twice])):
-        ((value, cut, moved), returned), = gathered(nodes, engine.env, regions, moves, raw).values()
+        ((value, cut, moved), returned), = gathered(nodes, engine.env, regions, moves, raw, 2048).values()
         assert value is image and moved == moves["image"] and returned == packed
         assert cut == [negated[:2048], negated[2048:].ljust(2048, b"\0")]
 

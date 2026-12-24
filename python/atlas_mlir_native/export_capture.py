@@ -37,7 +37,7 @@ from atlas_mlir.exactness.goldens import (
     SOURCES, cumulative, hardware, last_steps, product_site, replay, resolve_unit, select_units, timestep)
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
-from . import mxu1_capture, vector_capture
+from . import mxu1_capture, vector_capture, virtual_gather
 from .export_loader import _fixtures, _json, _member, _tensors, load_export
 from .window_moves import pack_before_windows
 
@@ -1836,7 +1836,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     row_programs = row_capture.expand_rows(converted, design)
     # On chip all images and the host share one small memory, and gathered tiles would take room there.
-    if gathers := 0 if onchip else pack_before_windows(converted.module):
+    if gathers := 0 if onchip else pack_before_windows(converted.module, virtual_gather.limits(design)):
         (output / WINDOWS).write_text(converted.mlir_text)
         converted.mlir_text = module_to_text(converted.module)
     root = output / "bundle"

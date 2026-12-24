@@ -14,7 +14,6 @@ from .deploy import Refusal, check_hashes, digest
 from .toolchain import data_root
 
 BF16_HALF_ROW_BYTES = 64 // 2
-BF16_TILE_BYTES = 32 * 64
 
 
 def direct_ports(tensors, ports):
@@ -160,11 +159,11 @@ def _lowered_values(nodes, env, regions):
     return folded, source
 
 
-def gathered(nodes, env, regions, moves, raw):
+def gathered(nodes, env, regions, moves, raw, size):
     """Return for each image of moves its cut, which is a captured value with its tiles and readers, and its codes.
 
-    Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles that zeros
-    complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
+    Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles of SIZE bytes
+    that zeros complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
     tiles, and there is no cut.
     """
     _, source = _lowered_values(nodes, env, regions)
@@ -175,8 +174,8 @@ def gathered(nodes, env, regions, moves, raw):
         values = list(dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                                     if a.name not in names and a not in constants))
         packs = {user for n in inside for user in n.users if user.name not in names}
-        tiles = [data[at:at + BF16_TILE_BYTES].ljust(BF16_TILE_BYTES, b'\0') for data in (raw(env[v]) for v in values)
-                 for at in range(0, len(data), BF16_TILE_BYTES)]
+        tiles = [data[at:at + size].ljust(size, b'\0') for data in (raw(env[v]) for v in values)
+                 for at in range(0, len(data), size)]
         found[symbol] = (values[0] if len(values) == 1 else None, tiles, names), [raw(env[n]) for n in nodes if n in packs]
     return found
 
@@ -773,7 +772,8 @@ class PlacedStages:
                 changed = changed_calls(nodes, engine.env, self.regions, self.folded)
                 if changed:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
-                cuts = gathered(nodes, engine.env, self.regions, self.moves, raw)
+                cuts = gathered(nodes, engine.env, self.regions, self.moves, raw,
+                                self.design.software['programming']['image_capacity']['slot_bytes'])
                 differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
                                             [cut for cut, _ in cuts.values() if cut[0] is not None])
                 for group, call in zip(self.groups, trace, strict=True):
