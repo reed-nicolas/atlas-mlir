@@ -2547,8 +2547,8 @@ def test_a_wrong_tile_of_a_traded_lane_names_its_site(use, shapes, fault):
     _panelized(use, *shapes, fault=fault)
 
 
-def _wide_rows(cut, tall=37, wide=50, whole=False, program="softmax"):
-    """A softmax or norm of the rows of 50 lanes that cut takes, tall ones of each of four heads, between two products.
+def _wide_rows(cut, tall=37, wide=50, whole=False, program="softmax", lanes=50):
+    """A softmax or norm of the rows of lanes that cut takes, tall ones of each of four heads, between two products.
 
     Both products have 64 padded rows for each head. The site packs the rows of all heads. If whole, the program
     also returns the packed tiles with the rows of padding at their end.
@@ -2558,15 +2558,15 @@ def _wide_rows(cut, tall=37, wide=50, whole=False, program="softmax"):
     def use(step, x):
         design = load_design(Path(os.environ["MERLIN_OOT_DESIGN"]))
         pin, identity = row_capture.register_rows(design, rows), mxu1_capture.register_tile(design)
-        spell, size = row_capture.Spell(program, pin, 50), 4 * tall
+        spell, size = row_capture.Spell(program, pin, lanes), 4 * tall
         # Nobody may read the last rows of a head, so they hold NaN.
         made = step(_double, step(lambda v: torch.where(torch.arange(64)[:, None] < 48, v, torch.nan)[..., :wide], x))
-        packed = step(lambda v: cut(v).reshape(-1, 50), made)
+        packed = step(lambda v: cut(v).reshape(-1, lanes), made)
         eps, kept = None if program == "softmax" else 1e-6, -(-size // 32) * 32 if whole else size
-        result = step(lambda v: export_capture._crop(spell(export_capture._split(v), eps), (kept, 50)), packed)
-        heads = step(lambda v: v[:size].reshape(4, tall, 50), result)
+        result = step(lambda v: export_capture._crop(spell(export_capture._split(v), eps), (kept, lanes)), packed)
+        heads = step(lambda v: v[:size].reshape(4, tall, lanes), result)
         codes = step(lambda v: [_call.pack_fp8(tile, 127) for tile in export_capture._split(
-            torch.nn.functional.pad(v, (0, 14, 0, 64 - tall)).reshape(256, 64))], heads)
+            torch.nn.functional.pad(v, (0, 64 - lanes, 0, 64 - tall)).reshape(256, 64))], heads)
         made = step(lambda codes, y: export_capture._crop([torch.ops.merlin_contract.tile(
             v, _call.pack_fp8(y[0, :32, :32], 127), *identity) * 1.0 for v in codes], (4, 64, 64))[:, :tall], codes, x)
         return (made, result) if whole else made
@@ -2587,14 +2587,21 @@ def _spans(use):
 
 @pytest.mark.parametrize("cut, options", [
     (lambda v: v[:, :37], {}), (lambda v: v[:, :37], {"program": "rms_norm"}),
+    (lambda v: v[:, :37], {"program": "layer_norm"}),
     (lambda v: torch.cat([v[2:, :37], v[:2, :37]]), {}),
     # Two heads of 48 rows start on the same row of a tile, so only their tiles tell which panels belong together.
     (lambda v: torch.cat([v[:, :48, :32], torch.cat([v[2:, :48, 32:], v[:2, :48, 32:]])], -1), {"tall": 48})],
-    ids="heads norm turned mixed".split())
+    ids="heads rms layer turned mixed".split())
 def test_a_softmax_wider_than_a_tile_runs_on_the_panels_of_its_scores(cut, options):
     """Four heads of 64 padded rows are eight rows of two panels, and packed they were five or six."""
     spans, taken = _spans(_wide_rows(cut, **options))
     assert taken and len(spans) == 16 and [span.args[4] for span in spans].count(1) == 8
+    # Equal words could hide two exchanged panels, so name them. Panel 2 g + c holds the lanes from 32 c of tile row g.
+    made = [n for n in spans[0].graph.nodes if n.target == _call.mul_bf16.default and n.args[0] not in spans]
+    reads = [tuple(map(made.index, span.args[0][:2])) for span in spans]
+    apart = 4 if "tall" in options else 0  # The mixed rows go on two heads later.
+    assert set(reads) == {(2 * g, 2 * ((g + apart) % 8) + 1) for g in range(8)}
+    assert sorted(read[span.args[4]] for read, span in zip(reads, spans)) == list(range(16))
 
 
 @pytest.mark.parametrize("cut, options", [
@@ -2602,14 +2609,43 @@ def test_a_softmax_wider_than_a_tile_runs_on_the_panels_of_its_scores(cut, optio
     (lambda v: torch.cat([v[:, :37, :32], torch.cat([v[:, :32, 32:], v[:, 33:38, 32:]], 1)], -1), {}),
     (lambda v: torch.cat([torch.cat([v[:, :27, :32], v[:, 32:37, :32]], 1),
                           torch.cat([v[:, 32:37, 32:], v[:, :27, 32:]], 1)], -1), {"tall": 32}),
+    # The last rows hold their two tiles in the other order. No word shows it, since a sum over whole tiles is the same.
+    (lambda v: torch.cat([v[:, :16], torch.cat([v[:, 16:48, 32:], v[:, 16:48, :32]], -1)], 1),
+     {"tall": 48, "wide": 64, "lanes": 64}),
     # The rest of a row lies in another head, comes from the host, or has words beside it in its panel.
     (lambda v: torch.cat([v[:, :37, :16], torch.cat([v[2:, :37, 16:], v[:2, :37, 16:]])], -1), {}),
     (lambda v: torch.cat([v[:, :37, :32], v[:, :37, 32:].exp()], -1), {}),
     (lambda v: v[:, :37, :50], {"wide": 64}),
     (lambda v: v[:, :37], {"whole": True})],  # The program returns rows of padding.
-    ids="rows order heads host beside read".split())
+    ids="rows order places heads host beside read".split())
 def test_a_softmax_keeps_its_rows_unless_panels_hold_each_of_them_whole(cut, options):
     assert not _spans(_wide_rows(cut, **options))[1]
+
+
+def test_a_softmax_of_whole_panels_keeps_its_calls_in_order():
+    spans, taken = _spans(_wide_rows(lambda v: v, tall=64, wide=64, lanes=64))
+    made = [n for n in spans[0].graph.nodes if n.target == _call.mul_bf16.default and n.args[0] not in spans]
+    assert taken and [made.index(span.args[0][span.args[4]]) for span in spans] == list(range(16))
+
+
+def _two_constants(step, x, *lanes):
+    """The two rows of tiles of one site read the same program with another constant."""
+    from atlas_mlir_native import row_capture
+
+    pin = row_capture.register_rows(load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), rows)
+
+    def spans(v, *lanes):
+        tiles = export_capture._split(v)
+        return export_capture._crop([_call.row_span([*tiles[k:k + 2], lanes[k // 2]], "softmax", 50, None, i, pin)
+                                     for k in (0, 2) for i in range(2)], (64, 50))
+
+    return step(spans, step(_double, x), *lanes)
+
+
+def test_new_rows_keep_their_constant():
+    _panelized(_two_constants, (64, 50), (32, 32), (32, 32))
+
+
 def _twice(step, x, y):
     """Both halves of the columns are the same panel."""
     made = step(_double, x)
