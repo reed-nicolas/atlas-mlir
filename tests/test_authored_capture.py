@@ -5,6 +5,8 @@ import json
 import os
 import operator
 import shutil
+import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -266,6 +268,28 @@ def test_frozen_rejects_changed_output(two_mlp, frozen, tmp_path, monkeypatch):
     monkeypatch.setattr(export_capture._Reference, "run", corrupt)
     with pytest.raises(ValueError, match="fixture 1: authored output differs from sealed reference"):
         export_capture.capture(ROOT, design, two_mlp.root, tmp_path / "changed", fixture=1)
+
+
+def test_the_hardware_replay_runs_beside_the_capture_and_stops_it_when_it_fails(two_mlp, frozen, tmp_path, monkeypatch):
+    from atlas_mlir_native import export_capture
+
+    design, _ = frozen
+    producer, started, save = tmp_path / "fails", tmp_path / "started", export_capture._save
+    producer.write_text(f"#!/bin/sh\ntouch {started}\nexit 3\n")
+    producer.chmod(0o755)
+    monkeypatch.setattr(export_capture.sys, "executable", str(producer))
+
+    def after_the_start(*args):
+        end = time.monotonic() + 30
+        while not started.exists():
+            assert time.monotonic() < end, "the replay has not started while the capture writes its program"
+            time.sleep(0.01)
+        return save(*args)
+
+    monkeypatch.setattr(export_capture, "_save", after_the_start)
+    with pytest.raises(subprocess.CalledProcessError, match="exit status 3"):
+        export_capture.capture(ROOT, design, two_mlp.root, tmp_path / "failed", fixture=1)
+    assert not (tmp_path / "failed/source.json").exists()
 
 
 def test_later_fixtures_take_the_first_seal(two_mlp, frozen, tmp_path, monkeypatch):
