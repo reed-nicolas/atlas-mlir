@@ -13,7 +13,7 @@ from merlin.runtime.host_phase import compile_host, list_pointers, outline_host,
 from xdsl.dialects.arith import ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
 from xdsl.dialects.builtin import bf16, f32
 from xdsl.dialects.func import FuncOp
-from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp
+from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
 from xdsl.dialects.tensor import CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp, SplatOp
 from xdsl.ir.affine import AffineMap
@@ -88,11 +88,60 @@ def joined_rows(text):
     return found
 
 
+def turned_rows(text):
+    """Return how the columns of its arguments stand in the only result of a host region that joins, permutes, and crops.
+
+    The result is a stack of planes, and each column of a tile goes to one of them. This gives the elements of a plane, and
+    for each run of rows (argument, first row, rows, first plane, columns, first place in the plane, step from row to row),
+    in the order of the places. It is None if the region does anything else, or if its planes are not whole tiles side by
+    side, from the first column of each. A crop can cut a tile before the next one, and such a region stays as it is.
+    """
+    block = ir.entry_function(ir.parse(text)).body.block
+    result = block.last_op.arguments[0]
+    places, shape = _places(block).get(result), result.type.get_shape()
+    if (len(block.last_op.arguments) > 1 or places is None or places.min() < 0 or result.type.element_type.size != 2
+            or any(len(arg.type.get_shape()) != 2 for arg in block.args)):
+        return None
+    widths = np.array([arg.type.get_shape()[1] for arg in block.args])
+    for split in range(1, len(shape)):
+        planes = places.reshape(np.prod(shape[:split], dtype=int), -1)
+        if runs := _turned_runs(widths, planes):
+            return planes.shape[1], runs
+    return None
+
+
+def _turned_runs(widths, planes):
+    """The runs of `turned_rows` for PLANES, or None if they are not the columns of tiles with WIDTHS columns in their order.
+
+    Each step takes as many planes as the narrowest tile that stands in them has columns, or the planes that are left.
+    """
+    runs, plane = [], 0
+    while plane < len(planes):
+        first = planes[plane]
+        tiles, elements = first >> _ARGUMENT, first & (1 << _ARGUMENT) - 1
+        columns = min(int(widths[tiles].min()), len(planes) - plane)
+        if ((elements % widths[tiles]).any()
+                or (planes[plane:plane + columns] != first + np.arange(columns)[:, None]).any()):
+            return None
+        ends, found = {}, []  # the run that each next row of a tile can join
+        for place, (tile, row) in enumerate(zip(tiles.tolist(), (elements // widths[tiles]).tolist(), strict=True)):
+            run = ends.pop((tile, row), None)
+            if run and run[2] == 1:
+                run[6] = place - run[5]
+            elif run is None or place != run[5] + run[2] * run[6]:
+                found.append(run := [tile, row, 0, plane, columns, place, 1])
+            run[2] += 1
+            ends[tile, row + 1] = run
+        runs += found
+        plane += columns
+    return runs
+
+
 _ARGUMENT = 40  # The bits of a place above the number of the element have the number of the argument.
 
 
 def _places(block):
-    """Return for each value that only cuts, joins, reshapes, and repeats arguments which of their elements stand in it.
+    """Return for each value that only cuts, joins, reshapes, permutes, and repeats arguments which of their elements stand in it.
 
     A zero is -1, and so is an element that nothing wrote.
     """
@@ -105,6 +154,8 @@ def _places(block):
             places[op.result] = places[op.src].reshape(op.result.type.get_shape())
         elif ir.op_name(op) == "bufferization.materialize_in_destination" and op.results and op.operands[0] in places:
             places[op.results[0]] = places[op.operands[0]]  # Merlin returns a reshaped join in the memory of the result.
+        elif isinstance(op, TransposeOp) and op.inputs[0] in places:
+            places[op.results[0]] = places[op.inputs[0]].transpose(op.permutation.get_values())
         elif isinstance(op, GenericOp) and _repeats(op) and op.operands[0] in places:
             shape = op.results[0].type.get_shape()
             at = op.indexing_maps.data[0].data.eval(np.ogrid[tuple(map(slice, shape))], ())

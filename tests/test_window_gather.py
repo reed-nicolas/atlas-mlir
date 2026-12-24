@@ -333,6 +333,10 @@ def test_a_small_convolution_deploys_in_one_launch_with_its_windows_on_atlas(dep
         assert record["positive"]["launch_count"] == 1 and not placed["host_ops"]
         assert {"im2col", "permute"} <= {op["site"] for op in placed["moves_on_atlas"]}
         assert placed["gathers"] == {"marked": 1, "placed": 1, "refused": []}
+        # The host turns the output straight from the ports of the launch.
+        driver = (root / "kit/application/handoff/capsule_combined.c").read_text()
+        tiles = driver.split("atlas_turned_tile tiles[] = {{")[1].split("}};")[0].split("}, {")
+        assert all(int(tile.split(", ")[0]) for tile in tiles)
 
 
 @pytest.mark.parametrize("order", [(0, 1), (1, 0), (0, 0)])
