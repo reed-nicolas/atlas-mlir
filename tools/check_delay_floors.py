@@ -9,9 +9,11 @@ from types import SimpleNamespace
 if __package__:
     from .atlas_issue_rules_table import read_table
     from .check_program_decode import _operands, redirect_slot, redirect_target
+    from .transfer_calls import written_out
 else:
     from atlas_issue_rules_table import read_table
     from check_program_decode import _operands, redirect_slot, redirect_target
+    from transfer_calls import written_out
 
 _CONTROL = {"BEQ", "BNE", "BLT", "BGE", "BLTU", "BGEU", "JAL", "JALR"}
 _HALTS = {"ECALL", "EBREAK"}
@@ -129,6 +131,7 @@ def branch_targets(words, image):
         else:
             offset = _operands("atlas.branch", word, {})["offset_bytes"]
         try:
+            # A call of a transfer routine has a DELAY there. Only `written_out` admits it, and `check_floors` calls that first.
             if words[redirect_slot(pc, len(words))][0] in _CONTROL | _HALTS | {"DELAY"}:
                 raise ValueError("illegal redirect delay slot")
             targets[pc] = redirect_target(pc, len(words), offset)
@@ -387,19 +390,27 @@ def _check_block(timing, design, rows, words, offset, require_drain, completion_
 
 
 def check_floors(design, image, table=None):
-    """Return reader and block-end floor violations."""
+    """Return reader and block-end floor violations. A call of a transfer routine takes at least one pass through it."""
     timing = floors(read_table() if table is None else read_table(table), design)
+    if len(image) % 4:
+        raise ValueError("image length is not a whole number of words")
+    flat, origin = written_out([word for word, in struct.iter_unpack("<I", image)], once=True)
+    image = struct.pack(f"<{len(flat)}I", *flat)
     words = decode_image(design, image)
     rows = {row["id"]: row for row in design.isa["instructions"]}
     if not any(name in _CONTROL for name, _ in words):
         halt = next((at for at, (name, _) in enumerate(words) if name in _HALTS), len(words))
         falls_off_end = halt == len(words)
-        return _check_block(timing, design, rows, words[:halt + 1], 0, require_drain=falls_off_end,
-                            completion_edge=falls_off_end)
-    return [record for start, end, completion_edge in _blocks(words, image)
-            for record in _check_block(
-                timing, design, rows, words[start:end], start, require_drain=True, completion_edge=completion_edge,
-                halt_fallthrough=end < len(words) and words[end][0] in _HALTS)]
+        found = _check_block(timing, design, rows, words[:halt + 1], 0, require_drain=falls_off_end,
+                             completion_edge=falls_off_end)
+    else:
+        found = [record for start, end, completion_edge in _blocks(words, image)
+                 for record in _check_block(
+                     timing, design, rows, words[start:end], start, require_drain=True, completion_edge=completion_edge,
+                     halt_fallthrough=end < len(words) and words[end][0] in _HALTS)]
+    places = [*origin, len(origin) and origin[-1] + 1]
+    return [{key: places[value] if key in ("word", "reader_word", "block_end") else value
+             for key, value in record.items()} for record in found]
 
 
 def require_floors(design, image, name="the image"):
