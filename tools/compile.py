@@ -726,6 +726,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             for row in (*acknowledged, *packed.values(), *binary_words.values()):
                 row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
             called = {"pass": "call_blocks", **called, "calls": len(called["calls"]), "waits": len(called["waits"]),
+                      "early": sum(len(channels) for _, channels in called["early"]),
                       **{side: {"sha256": sha256(code).hexdigest(), "word_count": len(code) // 4}
                          for side, code in (("before", before), ("after", image))},
                       "checks": ["line_loads.check_calls", *["check_gather" if gather else "check_loop"] * looped,

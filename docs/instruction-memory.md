@@ -22,7 +22,8 @@ and one for stores, moves the block by commands of 32 bytes on four DRAM lines, 
 The word before the command, a `DELAY` or a scalar word, moves into the delay slot of the call.
 The wait of the command goes if a `DELAY` can take its cycle over or a call stands beside it, so that all other
 instructions keep the distance that the scheduler has checked.
-A `DELAY` there is waited for in full. `tools/transfer_calls.py` admits this one form and no other `JALR`,
+A `DELAY` there is waited for in full. A transfer that stays a command and is still in flight is waited for
+before the call. `tools/transfer_calls.py` admits this one form and no other `JALR`,
 and the delay, DMA order, and launch checks follow the routine at each of its calls.
 
 Final encoding checks capacity after spills, DMA waits, delay instructions,
