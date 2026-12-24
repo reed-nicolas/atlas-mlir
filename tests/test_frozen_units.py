@@ -2262,6 +2262,52 @@ def test_a_padded_tile_that_a_cast_rounds_meets_both_rules(use, taken):
     assert (panel in reader.all_input_nodes) == taken
 
 
+def _live(x):
+    return _call.pack_scaled(x, _peak(x))
+
+
+@pytest.mark.parametrize("read, gone", [
+    (lambda m, x, y: _live(x), True),
+    (lambda m, x, y: (_live(x), _live(torch.cat([x.view(1, 32, 32)[0, 4:], y[:4]]))), True),
+    # A unary call gives a NaN of its own for each, and the program may return the word itself.
+    (lambda m, x, y: _call.unary(x, "silu", m.pin), False),
+    (lambda m, x, y: (_live(x), _call.unary(torch.cat([x.view(1, 32, 32)[0, 4:], y[:4]]), "silu", m.pin)), False),
+    (lambda m, x, y: (_live(x), x), False), (lambda m, x, y: (_live(x), x.view(1, 32, 32)[:, 4:]), False),
+    (lambda m, x, y: (_live(x), x * 1), False)], ids="live joined unary beyond output view host".split())
+@pytest.mark.parametrize("join, moves", [
+    (lambda x, y: torch.cat([x, y]), True), (lambda x, y: torch.cat([x, y + 1]), False), (lambda x, y: torch.cat([x, y]), None),
+    (lambda x, y: torch.nn.functional.pad(torch.cat([x, y])[:28], (0, 0, 0, 4), value=0.1), False)], ids="moves sum read value".split())
+def test_a_join_moves_bf16_words_when_no_reader_tells_the_casts_around_it(read, gone, join, moves):
+    def use(m, x, y):
+        cast = torch.ops.aten._to_copy.default
+        wide = join(cast(x[8:], dtype=torch.float32), cast(y[:8], dtype=torch.float32))
+        made = read(m, cast(wide, dtype=torch.bfloat16), y)
+        return made if moves is not None else (made, wide)  # The program also returns the FP32 value.
+
+    program = _tail_graph(use, tiles=2)
+    x, y = torch.randn(2, 32, 32, generator=torch.Generator().manual_seed(4)).bfloat16()
+    words = torch.tensor([0x7fc0, 0xffc0, 0x7f81, 0xff81, 0x7f80, 0xff80, 0x8000], dtype=torch.uint16).view(torch.bfloat16)
+    x[9, 3:10], y[2, 20:27] = words, words  # NaNs of both signs, infinities, and a negative zero
+    model = _Tail(use, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])))
+    # The products by one that make the tiles give every NaN as 0x7fc0, so the reference reads what they give.
+    expected = use(model, *(_call.mul_bf16(tile, None, 0x3f80) for tile in (x, y)))
+    for value, own in zip(*(torch.utils._pytree.tree_leaves(v) for v in (program.module()(x, y), expected)), strict=True):
+        assert torch.equal(value.contiguous().view(torch.uint8), own.contiguous().view(torch.uint8))
+    casts = [n for n in program.graph.nodes if getattr(n.meta.get("val"), "dtype", None) == torch.float32]
+    assert (not casts) == bool(gone and moves)
+
+
+def test_a_reader_is_blind_to_the_casts_only_if_every_nan_word_gives_one_result():
+    from atlas_mlir_native.window_panels import _PEAK, _blind
+
+    words = torch.arange(1 << 16, dtype=torch.int32).to(torch.uint16)
+    rounded = words.view(torch.bfloat16).float().bfloat16()
+    changed = words != rounded.view(torch.uint16)
+    assert changed.sum() == 253 and words.view(torch.bfloat16)[changed].isnan().all() and rounded[changed].isnan().all()
+    assert _blind(_PEAK, offset=-8) and _blind(_PEAK, None, offset=0) and _blind(_call.pack_scaled.default, None)
+    assert _blind(_call.pack_fp8.default, 127) and not _blind(_call.relu_bf16.default)
+
+
 def test_a_product_in_place_reads_codes_of_a_pack():
     """The codes of another call would need their own proof that a product admits each of them."""
     def use(m, x, y, s):
