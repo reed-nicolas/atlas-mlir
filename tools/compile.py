@@ -147,10 +147,12 @@ def checked_input(source: Path, context: dict):
     if generated:
         if len(identity) != 1:
             raise ValueError("a lane with a separate port type takes its own image")
-        # An integer result takes both extrema of each of its tiles by row and by tile, and the image zeroes one cell.
-        expected = (Counter(dict.fromkeys(
-            ("VREDMAX_ROW_BF16", "VREDMAX_BF16", "VREDMIN_ROW_BF16", "VREDMIN_BF16"), len(vectors)), VFP8PACK=1)
-            if vectors[0].call.results[0].type.element_type == i32 else Counter(VFP8PACK=len(vectors)))
+        # Each exponent tile is folded into its chain by lane, each chain is reduced once by row and once by tile, and
+        # the image zeroes one cell.
+        count, chains = len(vectors), sum(len(vector.call.operands) == 1 for vector in vectors)
+        expected = (Counter(VSUB_BF16=2 * count, VRECIP_BF16=count, VMAX_BF16=2 * count, VMIN_BF16=count,
+                            VREDMAX_ROW_BF16=chains, VREDMAX_BF16=chains, VFP8PACK=1)
+                    if vectors[0].call.results[0].type.element_type == i32 else Counter(VFP8PACK=count))
         pack_scales = binary_sites = None
     operands = mxu0_operands(module, tiles, vectors, design) if "mxu0_matmul" in mappings else None
     return (text, design, policy, mappings, identity, expected, residency, placed,
