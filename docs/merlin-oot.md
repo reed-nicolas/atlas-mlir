@@ -51,7 +51,7 @@ No cost is compared for a gather. It moves 2,048 bytes more for each tile of the
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `1213c450e`, model2MLIR `dcfe12ae1`, xDSL 0.75.0,
+The OOT extra pins Merlin `179203f0f`, model2MLIR `dcfe12ae1`, xDSL 0.75.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
