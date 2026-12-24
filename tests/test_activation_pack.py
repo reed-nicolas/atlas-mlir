@@ -643,13 +643,12 @@ def test_each_part_of_a_live_scale_beside_a_product_is_checked(tmp_path):
         pad = next(iter(mask.users))
         pad.args = (*pad.args[:2], "constant", 1.0)
 
-    def sign(mask, scales, packs):  # the maximum reads the scale and not its negative
-        negative = next(node for node in scales[0].users if node.args[1] is None)
-        negative.args = (*negative.args[:2], 0x3f80)
+    def largest(mask, scales, packs):  # the maximum takes the place of the minimum
+        next(node for node in mask.graph.nodes if node.target is contract.min_bf16.default).target = contract.max_bf16.default
 
     def order(mask, scales, packs):  # the scale and the mask trade places, which gives the same words
-        largest = next(node for node in mask.graph.nodes if node.target is contract.max_bf16.default)
-        largest.args = largest.args[::-1]
+        least = next(node for node in mask.graph.nodes if node.target is contract.min_bf16.default)
+        least.args = least.args[::-1]
 
     def head(mask, scales, packs):  # one tile of the second head takes the scale of the first
         list(scales[1].users)[-1].replace_input_with(scales[1], scales[0])
@@ -657,7 +656,7 @@ def test_each_part_of_a_live_scale_beside_a_product_is_checked(tmp_path):
     def pack(mask, scales, packs):  # one tile of the right operand takes an exponent of the left one
         packs[-1].args = (packs[-1].args[0], packs[0].args[1])
 
-    for edit in (fill, size, padding, sign, order, head, pack):
+    for edit in (fill, size, padding, largest, order, head, pack):
         program = torch.export.load(path)
         nodes = program.graph.nodes
         edit(next(node for node in nodes if node.target is aten.full.default and node.args[1] == math.inf),

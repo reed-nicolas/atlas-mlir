@@ -37,7 +37,7 @@ TILE, HALF = 1024, 32  # The bytes of a tile, and of half a DRAM line, the size 
 # The native check of the DMA channels (checkAtlasDMACFG) has four states for each tile that such a loop loads in each
 # round, and refuses a loop above its bound of 262,144.
 LINE_LOADED_BYTES = 262144 // 4 * TILE
-BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max"}
+BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max", "minimum": "min"}
 
 
 sys.path.insert(0, str(ROOT / "python"))
@@ -359,7 +359,7 @@ def check_image(design, image, products, *, mappings, residency, pack_scales=Non
             turned.add(source)
         if binary_sites is not None:
             source = (sites or {}).get(pc)
-            if name in ("VMUL_BF16", "VADD_BF16", "VSUB_BF16", "VMAX_BF16"):
+            if name in ("VMUL_BF16", "VADD_BF16", "VSUB_BF16", "VMAX_BF16", "VMIN_BF16"):
                 if source not in binary_sites or name != binary_sites[source][0] or source in binary_words:
                     raise ValueError(f"word {pc}: {name} differs from verified source {source}")
                 _, index, bits = binary_sites[source]

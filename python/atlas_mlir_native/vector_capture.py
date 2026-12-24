@@ -168,8 +168,15 @@ def max_bf16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return torch.where(keys[0] > keys[1], x, y)
 
 
+@torch.library.custom_op("atlas_contract::min_bf16", mutates_args=())
+def min_bf16(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Keep the smaller word of each lane, in the order of the maximum."""
+    return torch.where(max_bf16(x, y).view(torch.int16) == x.view(torch.int16), y, x)
+
+
 @max_bf16.register_fake
-def _max_fake(x, y):
+@min_bf16.register_fake
+def _extreme_fake(x, y):
     return torch.empty_like(x)
 
 
@@ -201,6 +208,7 @@ def decompositions(design):
         "atlas_contract.sub_bf16.default": partial(binary, "subtract", "sub"),
         "atlas_contract.bias_bf16.default": partial(binary, "bias", "bias"),
         "atlas_contract.max_bf16.default": partial(binary, "maximum", "max"),
+        "atlas_contract.min_bf16.default": partial(binary, "minimum", "min"),
         "atlas_contract.relu_bf16.default": partial(function, "relu"),
         "atlas_contract.pack_fp8.default": partial(function, "pack_fp8"),
         "atlas_contract.peak_exponent.default": partial(function, "peak_exponent"),

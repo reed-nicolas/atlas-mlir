@@ -795,7 +795,7 @@ def compile_lanes(root, design, spec, names, *, fault=None):
 def lane_references(design):
     """Each placed lane's words, from sequences written here over atlas-torchao's Torch port of the VPU.
 
-    The port's add, subtract, multiply, maximum, and row reductions share no code with Penguin or the design.
+    The port's add, subtract, multiply, maximum, minimum, and row reductions share no code with Penguin or the design.
     The unary tables are the design's sealed Penguin words, and the pack is this repository's port of the RTL lane.
     """
     import importlib.util
@@ -833,7 +833,7 @@ def lane_references(design):
     def rounded(number):
         return float(torch.tensor(number, dtype=torch.bfloat16))
 
-    add, sub, mul, maximum = (binary(name) for name in ("add", "sub", "mul", "pairwise_max"))
+    add, sub, mul, maximum, minimum = (binary(name) for name in ("add", "sub", "mul", "pairwise_max", "pairwise_min"))
     tables = {name: table(name) for name in ("exp", "reciprocal", "square", "sqrt", "tanh", "sin", "cos")}
     exp, reciprocal, square, sqrt, tanh = (tables[name] for name in ("exp", "reciprocal", "square", "sqrt", "tanh"))
     packed = torch.tensor([pack_bf16_lane(word, 127) for word in range(65536)], dtype=torch.uint8)
@@ -884,8 +884,9 @@ def lane_references(design):
         "sigmoid": sigmoid, "silu": lambda x, y: mul(x, sigmoid(x)), "gelu_tanh": gelu, "residual_add": add,
         "rms_norm": lambda x, y: normalize(x, False), "layer_norm": lambda x, y: normalize(x, True),
         "softmax": softmax, "relu": lambda x, y: chip.bf16_bits_to_f32(torch.where(words(x) < 0x8000, words(x), 0)),
-        "peak": peak, "sum": total, "maximum": maximum, "subtract": sub, "scale": lambda x, y: mul(x, SCALE),
-        "bias": bias, **tables, **{name: lambda x, y, i=i: spelled(x, y)[i] for i, name in enumerate(SPELLED)},
+        "peak": peak, "sum": total, "maximum": maximum, "minimum": minimum, "subtract": sub,
+        "scale": lambda x, y: mul(x, SCALE), "bias": bias, **tables,
+        **{name: lambda x, y, i=i: spelled(x, y)[i] for i, name in enumerate(SPELLED)},
     }
     references = {name: lambda x, y, lane=lane: words(lane(chip.bf16_bits_to_f32(x), chip.bf16_bits_to_f32(y)))
                   for name, lane in lanes.items()}
