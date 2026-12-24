@@ -269,14 +269,15 @@ def _keep(calls, members, addresses, fixed, moves):
             blocks.append([row[0], 0, []])
         blocks[-1][1] = max(blocks[-1][1], row[0] + row[1])
         blocks[-1][2].append(row)
-    for first, last, pieces in sorted(blocks, key=lambda b: -sum(row[-1] for row in b[2]) / (b[1] - b[0])):
-        values, room = {value for row in pieces for value in row[4]}, -(-(last - first) // SLOT_BYTES) * SLOT_BYTES
-        if end + room <= WINDOW.end and all(
+    room = lambda block: -(-(block[1] - block[0]) // SLOT_BYTES) * SLOT_BYTES
+    for first, last, pieces in sorted(blocks, key=lambda b: -sum(row[-1] for row in b[2]) / room(b)):
+        values, taken = {value for row in pieces for value in row[4]}, room((first, last))
+        if end + taken <= WINDOW.end and all(
                 value.owner in calls and all(use.operation in calls for use in value.uses) for value in values):
             for place, _, number, start, *_ in pieces:
                 fixed[number][start] = end + place - first
             kept |= values
-            end += room
+            end += taken
     return kept
 
 
