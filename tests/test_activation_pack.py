@@ -413,6 +413,35 @@ def test_live_pack_operators_on_every_bf16_word():
     assert not torch.equal(torch.stack([vector.pack_scaled(t, scale - 1) for t in tiles]).view(torch.uint8), codes)
 
 
+def test_the_pack_image_gives_the_codes_of_every_bf16_word(tmp_path):
+    """All words in 64 tiles that several scales share, so one block holds two scales, against the operator."""
+    import numpy as np
+
+    from check_compiled_tile import _execute_penguin
+    from atlas_mlir.exactness.penguin_model import penguin_binary
+    from atlas_mlir_native.virtual_quantizer import packs
+    from test_loop_image import image
+
+    vector = capture.vector_capture
+    words = np.arange(65536, dtype=np.uint16).view(np.int16).copy()
+    tiles = torch.from_numpy(words).view(torch.bfloat16).reshape(64, 32, 32)
+    exponents = [torch.full((1, 1), n, dtype=torch.int32) for n in (vector.ABSENT, -120, 3, 128)]
+    text, abi = packs("forward", 0x90000000, ["bf16"] * 64 + ["i32"] * 4,
+                      [(n, 64 + e) for e in range(4) for n in range(64)])
+    want = [capture._bytes(vector.pack_scaled(tile, exponent)) for exponent in exponents for tile in tiles]
+
+    def run(text, exponents=exponents):
+        poison = [b"\xa5" * port["bytes"] for port in abi["outputs"]]
+        inputs = [capture._bytes(value) for value in (*tiles, *exponents)]
+        results, _ = _execute_penguin(penguin_binary(), image(tmp_path, text), abi, inputs, poison, 2_000_000, 600)
+        return [bytes(result[:1024]) for result in results]
+
+    assert run(text) == want
+    # A scale that is one too large, and a turn that scales by two.
+    assert run(text, [*exponents[:2], exponents[2] + 1, exponents[3]]) != want
+    assert run(text.replace("scale_code = 127", "scale_code = 128")) != want
+
+
 def test_live_head_pack_pads_heads_to_whole_tiles(tmp_path):
     from merlin.contracts import load_design
     from merlin.verification import reference

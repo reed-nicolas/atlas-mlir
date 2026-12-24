@@ -157,48 +157,48 @@ def packs(entry, base, inputs, calls):
     b = Builder()
     c = b.constant
     state = b.op('virtual_start', [], [], [STATE])
-    one, turns = c(127), [b.slot('fp8', 256) for _ in range(2)]
-    empty = b.op('virtual_raw_pack_fp8', [b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'), one],
-                 [BF16, 'i32'], [FP8])
+    turns = [b.slot('fp8', 256) for _ in range(2)]
+
+    def unscaled(value):
+        return b.op('virtual_static_raw_pack_fp8', [value], [BF16], [FP8], 'scale_code = 127 : i32')
+
+    empty = unscaled(b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32'))
     for turn in turns:
         state = b.save(state, turn, empty, FP8)
-    cell, scales = b.slot('fp8', 256), {}
-    for port in dict.fromkeys(port for _, port in calls):
-        state, word = b.op('virtual_dma_load_fp8', [state, c(abi["inputs"][port]["address"]), c(CELL)],
-                           [STATE, 'i32', 'i32'], [STATE, FP8])
-        state, value = b.load(b.save(state, cell, word, FP8), cell, 'lw')
-        value = b.select(c(-127), value, b.compare('slt', value, c(-127)))
-        value = b.select(c(127), value, b.compare('slt', c(127), value))
-        scales[port] = b.binary('add', value, c(127))
     # Two products with a permutation, each with a transpose, move each code to its place in the rows. Bit take[n]
-    # of a permutation's column is bit 4 - n of its row, and 0x38 is the code of one. The exponents are read first,
-    # since a scalar store has to wait after a vector store to its bank.
+    # of a permutation's column is bit 4 - n of its row, and 0x38 is the code of one.
     for turn, take in zip(turns, ((4, 2, 1, 0, 3), (2, 1, 0, 4, 3))):
         for column in range(32):
             row = sum((column >> t & 1) << 4 - n for n, t in enumerate(take))
             state = b.op('virtual_slot_store', [state, turn, c(0x38 << 8 * (column % 4))],
                          [STATE, SLOT, 'i32'], [STATE],
                          f'kind = "sw", byte_offset = {32 * row + column // 4 * 4} : i32')
+    cell, scales = b.slot('fp8', 256), {}
     order = list(dict.fromkeys(source for source, _ in calls))
     loaded = None
-    for n, (source, port) in sorted(enumerate(calls), key=lambda row: order.index(row[1][0])):
-        # Each raw pack materializes its scratch address in its own block.
-        b.emit(f'cf.br ^pack{n}({state} : {STATE})')
-        b.emit(f'^pack{n}(%ps{n}: {STATE}):')
-        state = f'%ps{n}'
+    for at, (n, (source, port)) in enumerate(sorted(enumerate(calls), key=lambda row: order.index(row[1][0]))):
+        # A block of two packs has the fewest words. The scheduler moves the next load into the waits of a pack.
+        if at % 2 == 0:
+            b.emit(f'cf.br ^pack{n}({state} : {STATE})')
+            b.emit(f'^pack{n}(%ps{n}: {STATE}):')
+            state = f'%ps{n}'
+        if port not in scales:
+            state, word = b.op('virtual_dma_load_fp8', [state, c(abi["inputs"][port]["address"]), c(CELL)],
+                               [STATE, 'i32', 'i32'], [STATE, FP8])
+            state, value = b.load(b.save(state, cell, word, FP8), cell, 'lw')
+            value = b.select(c(-127), value, b.compare('slt', value, c(-127)))
+            value = b.select(c(127), value, b.compare('slt', c(127), value))
+            scales[port] = b.binary('add', value, c(127))
         if source != loaded:
             state, tile = b.op('virtual_dma_load_bf16', [state, c(abi["inputs"][source]["address"]), c(PORT)],
                                [STATE, 'i32', 'i32'], [STATE, BF16])
             loaded = source
         codes = b.op('virtual_raw_pack_fp8', [tile, scales[port]], [BF16, 'i32'], [FP8])
-        for step, turn in enumerate(turns):
+        for turn in turns:
             state, permutation = b.op('virtual_restore', [state, turn], [STATE, SLOT], [STATE, FP8])
             half = b.op('virtual_mxu_matmul', [permutation, b.op('virtual_xlu_transpose', [codes], [FP8], [FP8])],
                         [FP8, FP8], [BF16], 'unit = 1 : i32')
-            b.emit(f'cf.br ^turn{n}_{step}({state} : {STATE})')
-            b.emit(f'^turn{n}_{step}(%ts{n}_{step}: {STATE}):')
-            state = f'%ts{n}_{step}'
-            codes = b.op('virtual_raw_pack_fp8', [half, one], [BF16, 'i32'], [FP8])
+            codes = unscaled(half)
         state = b.op('virtual_dma_store_fp8', [state, codes, c(abi["outputs"][n]["address"]), c(PORT // 2)],
                      [STATE, FP8, 'i32', 'i32'], [STATE])
     return b.module(state, abi), abi

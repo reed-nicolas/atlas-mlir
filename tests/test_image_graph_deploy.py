@@ -3000,17 +3000,19 @@ def test_an_exponent_image_that_fills_its_frame_fits_the_instruction_memory(depl
 
 @pytest.mark.parametrize("mapping, tiles, reads", [
     ("power_of_two", 0, [(0, 1), (2, 3), (4, 5), (4, 6)]), ("power_of_two", 0, [(0, n + 1) for n in range(16)]),
-    ("pack_scaled", 24, [(n, 24 + n // 4) for n in range(24)]), ("pack_scaled", 1, [(0, 1), (0, 2), (0, 3)])])
+    ("pack_scaled", 24, [(n, 24 + n // 4) for n in range(24)]), ("pack_scaled", 1, [(0, 1), (0, 2), (0, 3)]),
+    ("pack_scaled", 210, [(n, 210 + n // 14) for n in range(210)]), ("pack_scaled", 48, [(n, 48 + n) for n in range(48)])])
 def test_the_planner_estimates_the_words_of_powers_and_live_packs(tmp_path, mapping, tiles, reads):
     from atlas_mlir import image_graph as graph
     from atlas_mlir_native.virtual_quantizer import packs, powers
     from test_loop_image import image
 
-    base, ports = graph.SOC.memory_region("atlas_data").base, 1 + max(max(row) for row in reads)
+    base, ports = 0x90000000, 1 + max(max(row) for row in reads)
     made = (packs("forward", base, ["bf16"] * tiles + ["i32"] * (ports - tiles), reads) if tiles
             else powers("forward", base, ports, reads))
     rows = [SimpleNamespace(mapping=mapping, call=SimpleNamespace(operands=row)) for row in reads]
-    assert graph._exponent_words(rows) == pytest.approx(len(image(tmp_path, made[0])) // 4, rel=0.08)
+    words = len(image(tmp_path, made[0])) // 4
+    assert (words if tiles else 0.92 * words) <= graph._exponent_words(rows) <= 1.08 * words
 
 
 def test_the_planner_streams_packed_rows_only_where_each_k_step_packs_alike(deployed):
