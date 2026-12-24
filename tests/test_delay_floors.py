@@ -183,6 +183,19 @@ def test_bank_and_disjoint_bank(design, name):
         assert len(check_floors(design, program)) == early
 
 
+@pytest.mark.parametrize("name", ["VLOAD", "VSTORE"])
+@pytest.mark.parametrize("dma", ["DMA_LOAD_ANY", "DMA_STORE_ANY"])
+def test_a_dma_beside_a_vector_access_waits_only_for_its_own_bytes(design, name, dma):
+    """The access has bytes 1024 to 2048. A transfer of 1024 bytes meets it when they share a line, or may share one."""
+    for start, early in ((0, 0), (32, 1), (1024, 1), (2016, 1), (2048, 0), (None, 1)):
+        address = ("ADDI", {"rd": 2, "immediate": start // 4}) if start is not None else ("LW", {"rd": 2})
+        for size in (1, 3):  # Nothing sets register 3, so the size is unknown.
+            code = image(design, ("ADDI", {"rd": 1, "immediate": 1024}), address, ("DELAY", {"cycles": 8}),
+                         (name, {"immediate": 8}), (dma, {"local_address_register": 2, "size_register": size}),
+                         ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+            assert len(check_floors(design, code)) == (early if size == 1 else 1)
+
+
 def test_a_store_waits_until_a_load_leaves_its_bank(design):
     store = ("VSTORE", {"source": 4, "immediate": 8})
     boundary(design, ("VLOAD", {"destination": 2}), store, 30)
