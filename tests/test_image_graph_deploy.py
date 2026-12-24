@@ -618,7 +618,7 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     write, read = authored_application._placed_source, []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
-        read.extend((first, step) for _, first, step in sources if step)
+        read.extend((first, step) for pieces in sources for _, first, step, _ in pieces if step)
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
@@ -629,6 +629,48 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     assert sorted(set(read)) == [(0, 2 * width), (64, 2 * width)]
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
     assert ("atlas_phase_0(" in driver) == (width == 72)
+
+
+class _Joined(torch.nn.Module):
+    """A product reads 20 rows of an input and after them 24 rows that a launch made."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(2))
+
+    def forward(self, x, y):
+        return self.second(torch.cat((x, self.linear(y)), -2))
+
+
+@pytest.mark.parametrize("fault", (None, "offset", "tensor", "count"))
+def test_a_launch_reads_the_rows_of_a_joined_tile_from_both_tensors(tmp_path, monkeypatch, fault):
+    """The check of the kit runs the driver with its tables, so it sees each fault in a piece whose rows the output needs."""
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    write, joined = authored_application._placed_source, []
+
+    def kept(entry, launch, rows, cleared, unread, sources, **more):
+        for pieces in sources:
+            if len(pieces) > 1:
+                joined.append([piece[1:] for piece in pieces])
+                (own, *place, count), (other, first, step, rest) = pieces
+                pieces[:] = dict(offset=[pieces[0], (other, first + step, step, rest)], tensor=[pieces[0], (own, first, step, rest)],
+                                 count=[pieces[0], (other, first, step, rest - 1)]).get(fault, pieces)
+        return write(entry, launch, rows, cleared, unread, sources, **more)
+
+    monkeypatch.setattr(authored_application, "_placed_source", kept)
+    case = dict(module=_Joined, shapes=[(1, 20, 32), (1, 24, 32)])
+    if fault:
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, **case)
+        assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        out = _deploy_first(tmp_path, **case)
+        record = json.loads((out / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        assert not list((out / "kit/application/handoff").glob("*.rv64.o"))  # The host has no region left.
+    assert joined == [[(0, 64, 20), (0, 64, 12)]]
 
 
 class _Apart(torch.nn.Module):
@@ -694,19 +736,17 @@ def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_pat
     write, read = authored_application._placed_source, []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
-        read.append((sources, cleared))
+        read.extend(piece for pieces in sources for piece in pieces)
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     source = _export(tmp_path / "source", module=lambda: _Line(made), shapes=[(1, 40, 64)] * 2)
     make_bundle_manifest(source.root)
     out = deploy(source.root, out=tmp_path / "deployment")
-    # The 8 rows of the second tile end 1,536 bytes early, and the region that repeated the row has no work left. A region
-    # makes the two tiles that repeat one element of each row.
-    repeated = [(first, step, zeros) for sources, cleared in read
-                for (_, first, step), zeros in zip(sources, cleared, strict=True) if step == 0]
-    assert repeated == [(7 * 64 if made else 39 * 128 + 64, 0, zeros) for zeros in (0, 1536)]
-    assert sum(step is None for sources, _ in read for *_, step in sources) >= 2 * made
+    # The second tile has 8 rows, and the region that repeated the row has no work left. A region makes the two tiles that
+    # repeat one element of each row.
+    assert [piece[1:] for piece in read if piece[2] == 0] == [(7 * 64 if made else 39 * 128 + 64, 0, rows) for rows in (32, 8)]
+    assert sum(step is None for _, _, step, _ in read) >= 2 * made
     assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
 
 
@@ -828,9 +868,10 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
     write, cut = authored_application._placed_source, []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
-        places = [source[1:] for source in sources]
-        cut.extend(zeros for place, zeros in zip(places, cleared, strict=True) if place == (3 * 64, 64))
-        return write(entry, launch, rows, cleared if clear else [0] * len(cleared), unread, sources, **more)
+        cut.extend(piece for pieces in sources for _, *piece in pieces if piece[:2] == [3 * 64, 64])
+        if not clear:  # The launch then takes 32 rows from where the tile starts, and no zeros.
+            sources = [[(*place, step, step and rows) for *place, step, _ in pieces] for pieces in sources]
+        return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     cases = [(torch.randn(1, 32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),)
@@ -847,7 +888,7 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
         assert "differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
     # One launch takes the exponents of the keys and of the values and packs them, so it reads the 12 rows of each once,
     # where the first launch left them.
-    assert cut == [20 * 64] * 2
+    assert cut == [[3 * 64, 64, 12]] * 2
 
 
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
