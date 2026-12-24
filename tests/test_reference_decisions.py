@@ -40,12 +40,12 @@ def selected(tmp_path, monkeypatch):
 
 def test_split_mean_ignores_host_constant(selected):
     policy, _ = selected
-    base = {'host_math': {'supplier': 'pinned'}}
+    base = {'host_order': {'default': 'lexicographic-f32'}}
     rules = policy.node_rules({'id': 'g:quantized:root:n1', 'op': 'call_function',
                                'target': 'aten.mean.dim'}, base)
     assert rules == {**base, 'execution': 'device', 'authenticated_placement': True,
                      'selected_routes': ['source_pointwise', 'source_reduction']}
-    assert base == {'host_math': {'supplier': 'pinned'}}
+    assert base == {'host_order': {'default': 'lexicographic-f32'}}
     policy.verify()
 
 
