@@ -181,7 +181,7 @@ def gathered(nodes, env, regions, moves, raw, size):
 
 
 def gather_ports(block, moves):
-    """Return for each image of moves the call results that it reads, with its operand and whether only such images read it.
+    """Return for each image of moves the call results that it reads, with the place of the operand and whether only such images read it.
 
     BLOCK is the body of the linked program. A result is named by the symbol of its call and its index.
     """
@@ -207,8 +207,9 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
     take the reads in another order, so they are compared as a multiset, and the results in order. A constant that no
     region names is not read, because lowering writes it inside each region that uses it. A wrong one shows only where
-    it changes a result on the inputs that are run. No captured call names the cuts for the images of moves. A region
-    returns the tiles of a cut on the PORTS that the images read, and the value itself only to its other readers.
+    it changes a result on the inputs that are run. No captured call names the cuts for the images of moves, so each of
+    the CUTS has the ports that its image reads. A region returns the tiles there, and the value itself only to its other
+    readers.
 
     Lowering may merge the first operation of a call with an equal one of an earlier region, which then names the call
     too. So a region has to match without the calls that a later region names, or without only those of them that others

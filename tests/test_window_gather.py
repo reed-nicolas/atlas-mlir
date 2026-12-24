@@ -606,7 +606,7 @@ def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
 
 
 def test_a_cut_belongs_to_the_region_whose_ports_the_gather_reads():
-    """An identity convolution of ones with a single two, whose last region returns the bytes of the image again."""
+    """As in an identity convolution of ones with a single two, the last region returns the bytes of the image again."""
     from atlas_mlir.deploy_placed import region_differences
 
     aten = torch.ops.aten

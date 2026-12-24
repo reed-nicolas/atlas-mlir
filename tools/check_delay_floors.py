@@ -176,8 +176,8 @@ def _vmem_ranges(design, words, block=None):
     """Return VMEM byte ranges, with None for ranges that may alias anywhere.
 
     Scalar addresses name bytes. Vector and DMA addresses name words, and
-    vector transfers align the start to a line. If the words are the block that starts at word BLOCK, a DMA that leaves
-    the VMEM is refused.
+    vector transfers align the start to a line. If the words are the block that starts at word BLOCK, a DMA is refused
+    where the registers that the block itself sets show that it leaves the VMEM.
     """
     configuration = design.software["configuration"]
     line_bytes = configuration["vmem_line_bytes"]
