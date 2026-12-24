@@ -173,6 +173,47 @@ def _alike(node, repeated, number):
                for arg in read)
 
 
+def _worth(rows, graph, values):
+    """Return those of rows, pad calls over one row each, that repeat it for less host work, and the device calls that
+    give 32 equal rows then.
+
+    rows has the tiles of each pad call. A tile that repeats a row costs the host 32 rows for one. In return, a tile
+    that repeats a row of a result of Atlas falls away, since the panel of that result holds it. Rows that meet in one
+    such result are repeated together or not at all, where no more tiles come than fall away.
+    """
+    repeated, above, gains, costs = set(rows), {}, {}, {}
+    panels, number = _numbers(values, repeated)
+
+    def held(tile):
+        """Return the panel with equal rows that holds each lane of a tile in its place, or None."""
+        lanes = number(tile)
+        panel = panels[(int(lanes.max()) - 1) // 1024] if lanes.max() > 0 else None
+        return panel if panel in repeated and torch.equal(lanes, number(panel) * (lanes != 0)) else None
+
+    for node in graph.nodes:
+        if node in rows or _moves(node):
+            above[node] = {row for arg in node.all_input_nodes for row in above.get(arg, ())} | ({node} & rows.keys())
+        elif (node.op == "call_function" and getattr(node.meta["val"], "shape", None) == (32, 32)
+                and _alike(node, repeated, number)):
+            repeated.add(node)
+            above[node] = {row for arg in node.all_input_nodes for row in above.get(arg, ())}
+    made = {tile for tiles in rows.values() for tile in tiles}
+    for node in above:
+        if node in made:
+            if held(node) is None:
+                costs[number(node).numpy().tobytes()] = above[node]
+        elif (above[node] and _moves(node) and node not in rows and node.meta["val"].shape == (32, 32)
+                and not all(map(_moves, node.users)) and (number(node)[1] > 0).any() and (panel := held(node))):
+            gains[panel] = above[panel]
+    groups = []
+    for needed, gain in [*((needed, 1) for needed in gains.values()), *((needed, -1) for needed in costs.values())]:
+        met = [group for group in groups if group[0] & needed]
+        groups = [group for group in groups if group not in met] + [
+            (needed.union(*(rows for rows, _ in met)), sum((found for _, found in met), [gain]))]
+    taken = {row for needed, found in groups if sum(found) >= 0 for row in needed}
+    return taken, {node for node in repeated - rows.keys() if above[node] <= taken}
+
+
 def _padded(nodes, panel, rows, number, kept):
     """Return the device calls that the rows of panel below the first ones reach through nodes, or None.
 
@@ -260,7 +301,7 @@ def _numbers(values, repeated=()):
     in values adds, since the model wrote it. The layout calls run on the numbers. A cast keeps them, except that
     a cast from FP32 to BF16 rounds: there only the lanes of a BF16 panel, which an earlier cast widened, and the
     padding of a tile keep theirs, and every other lane has a new number. A widened word that is no NaN rounds
-    to itself. The rows of a panel in repeated hold the same words, so they have the numbers of the first one.
+    to itself. The rows of a call in repeated hold the same words, so they have the numbers of the first one.
     """
     numbered, panels = {}, []
 
@@ -283,10 +324,10 @@ def _numbers(values, repeated=()):
         elif node.op == "call_function" and node.meta["val"].shape == (32, 32):
             panels.append(node)
             value = torch.arange(1024).reshape(32, 32) + 1024 * len(panels) - 1023
-            if node in repeated:
-                value = value[:1].expand(32, 32)
         else:
             value = other(node)
+        if node in repeated:
+            value = value[:1].expand(value.shape)
         numbered[node] = value
         return value
 
@@ -932,11 +973,11 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
             _retile(graph, signature, owners, calls, plan, start)
     # The first of several places that return one panel keeps the most rows.
     kept = {node: rows for node, rows, _ in reversed(_returned(graph, shape))}
-    # A tile that starts with the one row of a value and is padding below it takes that row 32 times when each reader
+    # A tile that starts with the one row of a value and is padding below it can take that row 32 times when each reader
     # works on each row alone, up to where the host crops. Then the panels after it hold the row 32 times too, and a
     # layout that repeats the row over the rows of another operand gives a panel that Atlas has already.
-    (_, number), repeated = _numbers(values), set()
-    for node in list(graph.nodes):
+    (_, number), rows = _numbers(values), {}
+    for node in graph.nodes:
         if node.target != aten.pad.default or _writes(node, values):
             continue
         row, size = node.args[0], node.meta["val"].shape
@@ -944,18 +985,17 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
         if (len(size) == 2 and size[0] == 32 and row.meta["val"].shape == (1, size[1])
                 and all(tile.meta["val"].shape == (32, 32) and _moves(tile) for tile in tiles)
                 and _padded(tiles, None, 1, number, kept) is not None):
-            with graph.inserting_before(node):
-                rows = graph.call_function(aten.expand.default, (row, [*size]))
-            rows.meta = dict(node.meta, val=row.meta["val"].expand(size))
-            owners[rows.name] = owners[node.name]
-            owners[node.name][owners[node.name].index(node.name)] = rows.name
-            node.replace_all_uses_with(rows)
-            graph.erase_node(node)
-    _, number = _numbers(values, repeated)
-    for node in graph.nodes:
-        if (node.op == "call_function" and not _moves(node) and getattr(node.meta["val"], "shape", None) == (32, 32)
-                and _alike(node, repeated, number)):
-            repeated.add(node)
+            rows[node] = tiles
+    taken, repeated = _worth(rows, graph, values)
+    for node in sorted(taken):
+        row, size = node.args[0], node.meta["val"].shape
+        with graph.inserting_before(node):
+            wide = graph.call_function(aten.expand.default, (row, [*size]))
+        wide.meta = dict(node.meta, val=row.meta["val"].expand(size))
+        owners[wide.name] = owners[node.name]
+        owners[node.name][owners[node.name].index(node.name)] = wide.name
+        node.replace_all_uses_with(wide)
+        graph.erase_node(node)
     # A tile that is one whole producing panel is that panel, whoever reads it. So is a tile of its first rows and
     # columns over padding, when no reader can tell the padding of the panel. Atlas clears it for a PACK or an exponent.
     panels, number = _numbers(values, repeated)

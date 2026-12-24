@@ -1507,6 +1507,14 @@ def _row_product(m, x, y):
     return _call.bias_bf16(torch.ops.merlin_contract.tile(left, right, *m.identity, first) * 0.5, m.bias)
 
 
+def _over_zeros(row):
+    return torch.nn.functional.pad(row, (0, 0, 0, 31))
+
+
+def _swapped(tile):
+    return torch.cat([tile[:, 16:], tile[:, :16]], 1)
+
+
 class _Row(_Tail):
     """A site reads one row over padding, and a layout repeats its first row for a product with 24 rows."""
     def __init__(self, use, design):
@@ -1526,17 +1534,27 @@ class _Row(_Tail):
     (lambda m, x, y: _call.bias_bf16(x, None, 0x3f80), True, True),
     (lambda m, x, y: _call.mul_bf16(x, _call.unary(x, "sigmoid", m.pin)), True, True),
     (lambda m, x, y: _call.softmax(x, m.pin), True, True),
+    # The second row is in a panel with equal rows, so the host writes only the first one.
+    (lambda m, x, y: _call.unary(_over_zeros(_call.unary(x, "silu", m.pin)[:1]), "sigmoid", m.pin), True, True),
     # Each reader works on a row alone, but the rows of the other operand differ.
-    (lambda m, x, y: _call.mul_bf16(_call.unary(x, "silu", m.pin), y), True, False),
-    (lambda m, x, y: _product(m, x, y, _product(m, y, y)) * 0.5, True, False),
+    (lambda m, x, y: _call.mul_bf16(_call.unary(x, "silu", m.pin), y), False, False),
+    (lambda m, x, y: _product(m, x, y, _product(m, y, y)) * 0.5, False, False),
+    # Two rows would be written 32 times for one layout that falls away.
+    (lambda m, x, y: _call.mul_bf16(x, _over_zeros(y[:1] + y[1:2])), False, False),
+    # No panel has the lanes in their places, also where Atlas reads the row of one again.
+    (lambda m, x, y: _swapped(_call.unary(x, "silu", m.pin)), False, False),
+    (lambda m, x, y: (_swapped(z := _call.unary(x, "silu", m.pin)), _call.peak_exponent(_over_zeros(z[:1]))), False, False),
     # These read or write other rows, so the zeros stay.
     (lambda m, x, y: _product(m, y, x) * 0.5, False, False),
     (lambda m, x, y: _call.transpose_fp8(_call.pack_scaled(x, m.exponent)).to(torch.bfloat16), False, False),
     (lambda m, x, y: (_call.unary(x, "silu", m.pin), _call.peak_exponent(x)), False, False),
     (lambda m, x, y: (z := _call.unary(x, "sigmoid", m.pin), z), False, False),
-], ids="product one lanes softmax other partial right turned exponent returned".split())
+], ids="product one lanes softmax chain other partial two swapped read right turned exponent returned".split())
 def test_one_row_is_repeated_when_each_reader_works_on_each_row_alone(use, repeats, taken):
-    """The panels after the row hold it 32 times then, so the product reads one of them and no layout of the host."""
+    """The panels after the row hold it 32 times then, so the product reads one of them and no layout of the host.
+
+    The host writes the row 32 times for that, so the zeros stay where fewer layouts fall away than rows are written.
+    """
     from atlas_mlir_native import window_panels
 
     activate()
@@ -1548,8 +1566,8 @@ def test_one_row_is_repeated_when_each_reader_works_on_each_row_alone(use, repea
     at = next(i for i, node in enumerate(calls) if node.target == torch.ops.aten.expand.default)
     names = [node.name for node in calls]
     window_panels.panelize(program, {"site": names[:at], "repeat": [names[at]], "scale": names[at + 1:]})
-    pads = [node for node in program.graph.nodes if node.target == torch.ops.aten.pad.default and node.args[1] == [0, 0, 0, 31]]
-    assert bool(pads) != repeats
+    padded = [node.args[0].name for node in program.graph.nodes if node.target == torch.ops.aten.pad.default]
+    assert ("row" in padded) != repeats
     # The product with the 24 rows is the one after which the program crops.
     scale = next(node for node in reversed(program.graph.nodes) if node.target == _call.mul_bf16.default)
     assert (scale.args[1].target not in window_panels._LAYOUT) == taken
@@ -1578,7 +1596,9 @@ def test_the_tiles_of_one_part_of_a_row_do_not_wait_for_the_other(parts, cut, he
             made = _call.unary(torch.nn.functional.pad(row, (0, 0, 0, 31)), "silu", self.pin)
             whole = torch.cat(parts(made, more, last, y), -1)
             wide = torch.nn.functional.pad(whole, (0, 0, 0, 31))
-            tiles = tuple(_call.mul_bf16(_call.unary(wide[:, i:i + 32], "silu", self.pin), y)[:1] for i in (0, 32, 64))
+            # The products read one row over all of theirs, so it pays to repeat the row before them.
+            tiles = tuple(_call.mul_bf16(y, tile[:1].expand(32, 32)) for tile in (made, *(
+                _call.unary(wide[:, i:i + 32], "silu", self.pin) for i in (0, 32, 64))))
             return (*tiles, whole) if read else tiles
 
     activate()
