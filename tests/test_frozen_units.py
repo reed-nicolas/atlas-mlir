@@ -1588,6 +1588,26 @@ def test_a_lane_moves_when_its_padding_keeps_its_words():
     assert torch.equal(program.module()(x, x, x).view(torch.uint8), use(None, x, x, x).view(torch.uint8))
 
 
+@pytest.mark.parametrize("lane, later", [
+    (lambda tile, y: _call.mul_bf16(tile, None, 0x4000), 3),
+    (lambda tile, y: _call.bias_bf16(tile, _first(y, 24)), 4),
+], ids=["product", "sum-with-words-of-another-panel"])
+def test_a_lane_moves_onto_a_panel_that_holds_zeros_in_the_padding(lane, later):
+    """The ReLU stays on its padded tile, since its result is returned whole. So the next lane finds zeros there.
+
+    The other operand of the sum keeps its padding, since its panel holds words there."""
+    def use(m, x, y, s):
+        inner = _call.relu_bf16(_first(x, 24))
+        return lane(_first(inner, 24), y), inner
+
+    inputs = torch.randn(3, 32, 32, generator=torch.Generator().manual_seed(3)).bfloat16()
+    program = _tail_graph(use, later=later)
+    relu, = (node for node in program.graph.nodes if node.target == _call.relu_bf16.default)
+    assert any(node.target in (_call.mul_bf16.default, _call.bias_bf16.default) for node in relu.users)
+    for found, value in zip(program.module()(*inputs), use(None, *inputs), strict=True):
+        assert torch.equal(found.view(torch.uint8), value.view(torch.uint8))
+
+
 @pytest.mark.parametrize("use", [
     lambda m, x, y, s: _call.bias_bf16(x, s[0]), lambda m, x, y, s: _call.bias_bf16(_first(x, 24), s[0])[:24],
     lambda m, x, y, s: _call.relu_bf16(torch.cat([x, y])),
