@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -16,7 +17,6 @@ import tempfile
 from check_compiled_tile import mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require_floors
 from check_dma_ring import check_binary
-from line_loads import HALF, TILE, split
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
@@ -33,6 +33,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # The RTL VFP8PACK (atlas_mlir_native.pack_lane) clamps overflow to 0x7E or 0xFE and flushes
 # underflow and NaN to +0, so an in-image pack writes exponent fields 1 to 15 and no NaN code.
 PACK_EXPONENT_FIELDS = (1, 15)
+TILE, HALF = 1024, 32  # The bytes of a tile, and of half a DRAM line, the size of a load in the loop of load-atlas-lines.
+# The native check of the DMA channels (checkAtlasDMACFG) has four states for each tile that such a loop loads in each
+# round, and refuses a loop above its bound of 262,144.
+LINE_LOADED_BYTES = 262144 // 4 * TILE
 BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "max"}
 
 
@@ -648,6 +652,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         def plain_loop(reason):
             compile_image(source, context_path, out, binaries, fallback=reason)
 
+        if slotted and abi["loop"]["streamed_bytes"] > LINE_LOADED_BYTES:
+            return plain_loop("the loop of short loads has more passes than the check of its channels can follow")
         # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
         if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
@@ -662,30 +668,24 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             conversion += "=mxu-pack-relayout=false"
         try:
             lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes])
-        except subprocess.CalledProcessError:
-            if slotted:
+        except subprocess.CalledProcessError as error:
+            if slotted and error.returncode == 1:  # a refusal, and no crash
                 return plain_loop("the native conversion refuses the loads into slots")
             raise
+        if slotted:
+            # One loop of short commands loads all streamed tiles of a round. A failure of this step is a fault in it.
+            lower("machine.mlir", "lines.mlir", ["load-atlas-lines"])
+            (work / "lines.mlir").replace(work / "machine.mlir")
         image = subprocess.check_output([emit, "--raw-le32", "machine.mlir"], cwd=work)
         if not image:
             raise ValueError("native emitter returned no instructions")
-        sites = rewrite = None
+        sites = None
         if slotted:
-            # One loop of short commands loads all streamed tiles of a round.
-            word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
-            vector_sites(word_map, image)
-            tagged = [pc for pc, entry in enumerate(word_map["operations"]) if "atlas.dma_slot_load" in entry["attributes"]]
-            before, (image, runs) = image, split(design, image, tagged)
-            if not runs:
-                return plain_loop("the loads into slots are no run that a loop can replace")
+            if kept := re.search(r'atlas\.line_loads_kept = "([^"]*)"', (work / "machine.mlir").read_text()):
+                return plain_loop(kept[1])
             if len(image) > geometry.imem_bytes:
                 return plain_loop("the words with the loop of short loads exceed the instruction memory")
-            (start, end, size), = runs
             abi["loop"]["streamed_transfer_bytes"] = HALF
-            rewrite = {"pass": "line_loads", "words": [start, end], "new_words": size,
-                       "before": {"sha256": sha256(before).hexdigest(), "word_count": len(before) // 4},
-                       "after": {"sha256": sha256(image).hexdigest(), "word_count": len(image) // 4},
-                       "checks": ["line_loads.check", "check_rounds", "check_loop", "check_dma_ring", "require_floors"]}
         if looped:
             # The static counts and sites describe straight-line words. A loop is run instead.
             products, pack_scales, binary_sites = {}, None, None
@@ -704,7 +704,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             # The model charges each short load, so a loop can pass its cycle limit only for that. It is refused here.
             timing = (check_gather(image, abi, *gather[:2]) if gather
                       else check_loop((work / "tile.mlir").read_text(), image, abi))
-            if rewrite:
+            if slotted:
                 check_rounds(abi["loop"], timing["dma"])
         dma = check_binary(image)
         if dma["status"] != "PASS":
@@ -722,9 +722,6 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"}],
         }
-        if rewrite:
-            # The machine IR stands for the words before this step.
-            record["word_rewrite"] = rewrite
         if fallback is not None:
             record["loop_fallback"] = fallback
         if group is not None:

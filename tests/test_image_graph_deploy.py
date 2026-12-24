@@ -791,6 +791,24 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+class _Modulate(torch.nn.Module):
+    """The graph and the sizes of the modulate case of the roster."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(512, 512)
+
+    def forward(self, x, shift, scale):
+        return self.linear(x) * (scale + 1) + shift
+
+
+def test_a_case_of_the_roster_loads_its_tiles_line_by_line(tmp_path):
+    """A build that keeps the loads of whole tiles is right but slower, so nothing else would show it."""
+    image = _deploy_first(tmp_path, module=_Modulate, shapes=[(1, 24, 512), (1, 1, 512), (1, 1, 512)]) / "kit/application/tiles/0/0"
+    record, abi = (json.loads((image / name).read_text()) for name in ("compile.json", "abi.json"))
+    assert "loop_fallback" not in record and (abi["loop"]["steps"], abi["loop"]["streamed_transfer_bytes"]) == (16, 32)
+
+
 class _CutAttention(torch.nn.Module):
     """The keys and values are 12 rows from the middle of a tile, and the rows after them hold larger numbers."""
 
@@ -2663,10 +2681,10 @@ def test_the_planner_counts_the_tiles_that_the_ends_of_a_loop_load(tmp_path):
     assert "loop" in abi and words < _loop_words(rows, _looped(program, rows, capacity), capacity) < words * 1.4
 
 
-@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "native"])
+@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "bound", "native", "crash", "fault"])
 def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, monkeypatch, trouble):
-    """The word step and its record, and the loop without loads into slots where that step or the slots cannot serve."""
-    from hashlib import sha256
+    """The step with the loop of short loads, and the loop without loads into slots where that step or the slots cannot
+    serve. A crash or a failure of the step itself stops the compile."""
     import subprocess
     import sys
     from atlas_mlir.toolchain import bin_dir
@@ -2679,23 +2697,35 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
     program = PlacedProgram(_grid(design, *((3, 14, 11) if trouble == "name" else (2, 9, 24))), design)
     _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
     source = slices["atlas_image_0"]
-    split, run = image_compiler.split, subprocess.run
-    if trouble in ("form", "name"):
-        def no_run(design, image, tagged):
-            assert tagged, "a loop without loads into slots asks for the word step"
-            return image, []
-        monkeypatch.setattr(image_compiler, "split", no_run)
-        if trouble == "name":
-            source = source.replace('"forward"', '"atlas.virtual_dma_load_slot"')
-            assert source != slices["atlas_image_0"]
-    elif trouble == "room":
-        monkeypatch.setattr(image_compiler, "split", lambda *args: (split(*args)[0].ljust(1 << 17, b"\0") + bytes(4), [(0, 1, 1)]))
-    elif trouble == "native":
-        def refused(command, **options):
-            if command[-1] == "machine.mlir" and "load_slot" in Path(options["cwd"], "optimized.mlir").read_text():
-                raise subprocess.CalledProcessError(1, command)
+    if trouble == "name":
+        source = source.replace('"forward"', '"atlas.virtual_dma_load_slot"')
+        assert source != slices["atlas_image_0"]
+    run, output, steps = subprocess.run, subprocess.check_output, []
+
+    def lowered(command, **options):
+        if Path(command[0]).name != "atlas-opt":
             return run(command, **options)
-        monkeypatch.setattr(subprocess, "run", refused)
+        step = command[1] if command[1] == "--load-atlas-lines" else command[-1]
+        slots = "virtual_dma_load_slot\"(" in Path(options["cwd"], "optimized.mlir").read_text() if step == "machine.mlir" else False
+        steps.append(step)
+        if step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "crash"):
+            raise subprocess.CalledProcessError(-6 if trouble == "crash" else 1, command)
+        result = run(command, **options)
+        if step == "--load-atlas-lines" and trouble == "form":
+            text = Path(options["cwd"], "machine.mlir").read_text()
+            Path(options["cwd"], "lines.mlir").write_text(
+                text.replace("module attributes {", 'module attributes {atlas.line_loads_kept = "another form", ', 1))
+        return result
+
+    def emitted(command, **options):
+        code = output(command, **options)
+        big = trouble == "room" and "--raw-le32" in command and steps[-1] == "--load-atlas-lines"
+        return code.ljust((1 << 17) + 4, b"\0") if big else code
+
+    monkeypatch.setattr(subprocess, "run", lowered)
+    monkeypatch.setattr(subprocess, "check_output", emitted)
+    if trouble == "bound":
+        monkeypatch.setattr(image_compiler, "LINE_LOADED_BYTES", 9 * 24 * 1024 - 1)
     (tmp_path / "slice.mlir").write_text(source)
     calls = []
     for name in ("check_loop", "check_rounds"):
@@ -2703,20 +2733,21 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
             calls.append(name)
             return check(*args)
         monkeypatch.setattr(image_compiler, name, called)
-    image_compiler.compile_image(tmp_path / "slice.mlir", cases[0]["source"].with_name("context.json"),
-                                 tmp_path / "image", bin_dir())
+    compiled = lambda: image_compiler.compile_image(
+        tmp_path / "slice.mlir", cases[0]["source"].with_name("context.json"), tmp_path / "image", bin_dir())
+    if trouble in ("crash", "fault"):
+        with pytest.raises(subprocess.CalledProcessError):
+            compiled()
+        assert not (tmp_path / "image").exists()
+        return
+    compiled()
     image = load_image(tmp_path / "image/compile.json", design)
-    loop, rewrite = image.abi["loop"], image.record.get("word_rewrite")
-    assert calls == ["check_loop"] + ["check_rounds"] * bool(rewrite)  # each on the words that the image keeps
-    why = {"form": "no run", "room": "instruction memory", "native": "native conversion"}
+    machine = (tmp_path / "image/machine.mlir").read_text()
+    assert calls == ["check_loop"] + ["check_rounds"] * (not trouble)  # each on the words that the image keeps
+    why = {"form": "another form", "room": "instruction memory", "native": "native conversion", "bound": "more passes"}
     assert why[trouble] in image.record["loop_fallback"] if trouble in why else "loop_fallback" not in image.record
-    assert loop.get("streamed_transfer_bytes") == (None if trouble else 32) and bool(rewrite) == (not trouble)
-    if rewrite:
-        before = subprocess.check_output([bin_dir() / "atlas-emit", "--raw-le32", tmp_path / "image/machine.mlir"])
-        for code, side in ((before, "before"), (image.code, "after")):
-            assert rewrite[side] == {"sha256": sha256(code).hexdigest(), "word_count": len(code) // 4}
-        start, end = rewrite["words"]
-        assert len(before) - len(image.code) == 4 * (end - start - rewrite["new_words"]) > 0
+    assert image.abi["loop"].get("streamed_transfer_bytes") == (None if trouble else 32) and "dma_slot_load" not in machine
+    assert ("load-atlas-lines" in image.record["passes"]) == (not trouble)
 
 
 def test_uneven_images_share_one_scale_load_per_image(deployed, tmp_path):

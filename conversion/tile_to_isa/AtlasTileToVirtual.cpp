@@ -737,7 +737,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       return slots;
     };
     // Allocation keeps the order of a round's slots, so they follow each other in VMEM as its tiles do in DRAM. If they
-    // did not, tools/line_loads.py would leave the loads as they are.
+    // did not, load-atlas-lines would leave the loads as they are.
     SmallVector<Value> streamedSlots = slotsFor(at.slotLoads ? at.steps : 0), slots = slotsFor(at.heldTiles.size());
     // Each held tile has its own constant, so it can move as a port of its own. The other ranges have one base each.
     c.biasAt = at.tileSlot.empty() ? Value() : c.constant(at.biasBase);
