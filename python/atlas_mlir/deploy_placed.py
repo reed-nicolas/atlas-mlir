@@ -199,7 +199,7 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     returns the tiles of a cut side by side, and the value itself only to its other readers.
 
     Lowering may merge the first operation of a call with an equal one of an earlier region, which then names the call
-    too. Such a region does not return the value that others read, and the call belongs to a later region that names it.
+    too. So a region has to match without the calls that a later region names, or with those of them that it returns.
     """
     import torch
 
@@ -210,32 +210,30 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
         for user in node.users:
             yield from readers(user) if user.name in folded else (user,)
 
+    def read_outside(node, names, cut):  # The moves that take the tiles of a cut do not read the value itself.
+        return any(u.name not in names and u.name not in cut.get(source(node), ()) for u in readers(node))
+
     differ, later = [], set()
     for symbol, args, results in reversed(hosts):
-        results = list(results)
-        cut = {value for value, tiles, _ in cuts
-               if any(results[i:i + len(tiles)] == tiles for i in range(len(results)))}
-        begun = {n.name for n in nodes if n.name in regions[symbol] & later and n not in cut
-                 and any(u.name not in regions[symbol] for u in readers(n))
-                 and not (isinstance(env[n], torch.Tensor) and raw(env[n]) in results)}
-        names = regions[symbol] - begun
-        inside = [n for n in nodes if n.name in names]
-        reads = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
-                              if a.name not in names and a not in constants)
-        returned = {source(n) for n in inside if any(u.name not in names for u in readers(n))}
-        leaves = [n for n in inside if n in returned]
+        region, results, cut = regions[symbol], list(results), {}
         for value, tiles, moved in cuts:
             at = next((i for i in range(len(results)) if results[i:i + len(tiles)] == tiles), None)
-            if at is None:
-                continue
-            del results[at:at + len(tiles)]
-            if value.name not in names:
-                reads[value] = None
-            elif all(u.name in moved for u in readers(value)):
-                leaves.remove(value)
-        if Counter(raw(env[n]) for n in reads) != Counter(args) or [raw(env[n]) for n in leaves] != results:
+            if at is not None:
+                del results[at:at + len(tiles)]
+                cut[value] = moved
+        begun = {n.name for n in nodes if n.name in region & later and read_outside(n, region, cut)
+                 and not (isinstance(env[n], torch.Tensor) and raw(env[n]) in results)}
+        for names in (region - later, region - begun):
+            inside = [n for n in nodes if n.name in names]
+            reads = dict.fromkeys(a for a in (*(source(a) for n in inside for a in n.all_input_nodes), *cut)
+                                  if a.name not in names and a not in constants)
+            returned = {source(n) for n in inside if read_outside(n, names, cut)}
+            if (Counter(raw(env[n]) for n in reads) == Counter(args)
+                    and [raw(env[n]) for n in inside if n in returned] == results):
+                break
+        else:
             differ.insert(0, symbol)
-        later |= regions[symbol]
+        later |= region
     return differ
 
 

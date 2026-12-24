@@ -723,6 +723,42 @@ def test_a_host_region_may_return_a_call_that_a_later_region_names():
     assert differ({**apart, "third": {last.name}}, ([x], [flat]), ([flat], [other]), ([other], [last])) == []
 
 
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_host_region_that_returns_one_of_two_equal_views_makes_that_one(order):
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    views = [graph.call_function(aten.reshape.default, (x, shape)) for shape in ([8], [4, 2])][::order]
+    graph.output([graph.call_function(aten.abs.default, (view,)) for view in views])
+    engine, differ = _region_check(graph, torch.arange(1., 9.).reshape(2, 4))
+    regions = {"first": {view.name for view in views}, "second": {views[0].name}}
+    assert differ(regions, ([x], views[1:]), ([x], views[:1])) == []
+    assert differ(regions, ([x], [engine.env[views[1]] + 1]), ([x], views[:1])) == ["first"]
+    # A region has to return the view that it alone names, and no result more than its calls give.
+    assert differ(regions, ([x], []), ([x], views[:1])) == ["first"]
+    assert differ(regions, ([x], [*views, views[1]]), ([x], views[:1])) == ["first"]
+
+
+def test_a_host_region_may_begin_two_calls_of_which_one_reads_the_other():
+    aten = torch.ops.aten
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    made = graph.call_function(aten.neg.default, (x,))
+    along = graph.call_function(aten.cumsum.default, (x, 1))
+    down = graph.call_function(aten.cumsum.default, (along, 0))
+    graph.output([graph.call_function(aten.abs.default, (value,)) for value in (made, down)])
+    engine, differ = _region_check(graph, torch.arange(1., 9.).reshape(2, 4))
+    regions = {"first": {made.name, along.name, down.name}, "second": {along.name, down.name}}
+    assert differ(regions, ([x], [made]), ([x], [down])) == []
+    # The first region may also make one of the two, or both.
+    assert differ({**regions, "second": {down.name}}, ([x], [made, along]), ([along], [down])) == []
+    assert differ(regions, ([x], [made, down]), ([x], [down])) == []
+    assert differ(regions, ([x], [down, made]), ([x], [down])) == ["first"]
+    assert differ(regions, ([x], [made]), ([x], [along])) == ["second"]
+    assert differ(regions, ([x], [made, engine.env[down] + 1]), ([x], [down])) == ["first"]
+    assert differ({"first": regions["first"]}, ([x], [made])) == ["first"]
+
+
 def test_equal_calls_of_a_host_region_return_one_value():
     aten = torch.ops.aten
     graph = torch.fx.Graph()
