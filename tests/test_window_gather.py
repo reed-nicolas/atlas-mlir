@@ -481,7 +481,8 @@ def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
     tiles = [graph.call_function(aten.slice.Tensor, (turned, 0, 20 * n, 20 * n + 20)) for n in range(2)]
     # These stand for the PACKs, which run in another order than the slices that they read.
     codes = [graph.call_function(aten.abs.default, (tile,)) for tile in reversed(tiles)]
-    graph.output(codes)
+    again = graph.call_function(aten.abs.default, (image,))
+    graph.output((*codes, again))
     engine = torch.fx.Interpreter(torch.fx.GraphModule(torch.nn.Module(), graph), garbage_collect_values=False)
     engine.run(torch.arange(1.0, 1201, dtype=torch.bfloat16).reshape(30, 40))
     nodes, moves = list(graph.nodes), {"image": {turned.name, *(tile.name for tile in tiles)}}
@@ -489,17 +490,22 @@ def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
     def raw(value):
         return value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
 
-    read, negated, *packed = (raw(engine.env[n]) for n in (x, image, *codes))
-    # A region that no call names, and one that computes the value which it cuts.
-    for regions, args in (({"host": set()}, [negated]), ({"host": {image.name}}, [read])):
+    read, negated, twice, *packed = (raw(engine.env[n]) for n in (x, image, again, *codes))
+    # A region that no call names, and two that compute the value which they cut. The first of these returns the value
+    # too, for the call that reads it again, and the other one makes that call itself.
+    for regions, args, more in (({"host": set()}, [negated], []), ({"host": {image.name}}, [read], [negated]),
+                                ({"host": {image.name, again.name}}, [read], [twice])):
         ((value, cut, moved), returned), = gathered(nodes, engine.env, regions, moves, raw).values()
         assert value is image and moved == moves["image"] and returned == packed
         assert cut == [negated[:2048], negated[2048:].ljust(2048, b"\0")]
 
         def differ(results, args=args):
-            return region_differences(nodes, engine.env, regions, [("host", args, results)], raw, [(value, cut, moved)])
+            return region_differences(nodes, engine.env, regions, [("host", args, [*results, *more])], raw,
+                                      [(value, cut, moved)])
 
         assert differ(cut) == []
+        # The value itself only where a call outside reads it, once.
+        assert differ([*cut, negated]) == ["host"] and (more != [negated] or differ([*cut, twice]) == ["host"])
         # Tiles in another order, a wrong, a missing, or one more tile, and a cut of another value are refused.
         for wrong in (cut[::-1], [cut[0], cut[0]], cut[:1], [*cut, cut[0]]):
             assert differ(wrong) == ["host"]
