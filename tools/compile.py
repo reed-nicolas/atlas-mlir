@@ -529,7 +529,7 @@ def check_loop(tile_ir, image, abi):
 
 
 def check_calls(design, before, after, abi):
-    """Return why the words AFTER with calls are not legal, or None. Raise if they compute something else than BEFORE.
+    """Refuse an image that strict Penguin refuses, BEFORE or AFTER its transfers became calls, or whose results changed.
 
     A wait behind a call no longer stalls. So strict Penguin runs AFTER with a NOP for each transfer and each wait first,
     and the scheduler has allowed for every longer wait, and `call_blocks` for the link that a call writes. Then it runs
@@ -540,7 +540,7 @@ def check_calls(design, before, after, abi):
     from atlas_mlir_native.reference_eval.device import penguin
 
     if (ring := check_binary(after))["status"] != "PASS":
-        return f"with calls, {ring['reason']}"  # A transfer that is in flight at a call.
+        raise ValueError(f"with calls, {ring['reason']}")  # A transfer that is in flight at a call.
     model, found = penguin()[0], []
     nop = isa.encode(design.isa["instructions"], "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})
     bare = [nop if name in ("DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY") else word
@@ -553,10 +553,9 @@ def check_calls(design, before, after, abi):
             found.append(_execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600,
                                           strict=True)[0])
         except Refused as error:
-            return f"the words {which}: {error}"
+            raise ValueError(f"the words {which}: {error}") from None
     if found[1] != found[2]:
         raise ValueError("the image with calls computes something else")
-    return None
 
 
 def check_gather(image, abi, window, scale):
@@ -751,8 +750,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             after, called, places = call_blocks(design, image)
             if len(after) > geometry.imem_bytes:
                 called, places = "the words with calls exceed the instruction memory", None
-            elif places is not None and (reason := check_calls(design, image, after, abi)):
-                called, places = reason, None
+            elif places is not None:
+                check_calls(design, image, after, abi)
         if places is not None:
             called, image = {**called, "calls": len(called["calls"]), "words_before": len(image) // 4}, after
             counts = dict(sorted(Counter(name for name, _ in decode_image(design, image)).items()))
