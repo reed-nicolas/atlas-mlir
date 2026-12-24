@@ -1,0 +1,395 @@
+"""Transfers of blocks in straight code become calls of a routine, and each other form of such a call is refused."""
+import os
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace
+
+import pytest
+from merlin.contracts import isa, load_design
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import line_loads  # noqa: E402
+from check_delay_floors import check_floors  # noqa: E402
+from check_dma_ring import check_binary  # noqa: E402
+from transfer_calls import _aimed, _distance, written_out  # noqa: E402
+
+DRAM, SIZE, VMEM = 0x90000000, 2048, 0x8000  # the first block, its bytes, and its VMEM word
+LOAD, STORE, WAIT = "DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY"
+NOP, HALT = ("ADDI", dict(rd=0, rs1=0, immediate=0)), ("ECALL", {})
+
+
+@pytest.fixture(scope="module")
+def design():
+    return load_design(Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec")))
+
+
+def pack(design, words):
+    return struct.pack(f"<{len(words)}I", *(
+        word if type(word) is int else isa.encode(design.isa["instructions"], *word) for word in words))
+
+
+def unpack(image):
+    return [word for word, in struct.iter_unpack("<I", image)]
+
+
+def addi(rd, rs1, immediate):
+    return "ADDI", dict(rd=rd, rs1=rs1, immediate=immediate & 0xFFF)
+
+
+def lui(rd, upper):
+    return "LUI", dict(rd=rd, upper_immediate=upper)
+
+
+def move(name, channel, size=9):
+    return name, dict(channel=channel, host_address_register=7, local_address_register=4, size_register=size)
+
+
+def wait(channel):
+    return WAIT, dict(channel=channel)
+
+
+def delay(cycles):
+    return "DELAY", dict(cycles=cycles)
+
+
+def jump(name, words, **registers):
+    return name, dict(registers, **line_loads._distance(name, words))
+
+
+def straight(*, blocks=4, before=(delay(8),), first=(), behind=(), last=(), size=SIZE):
+    """Load each block and store it again behind the blocks. BEFORE stands right before each command."""
+    words = [*first, ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), lui(9, size + 0x800 >> 12)]
+    words += [addi(9, 9, size), *[NOP] * 20]
+    for step in range(2 * blocks):
+        dram, vmem = DRAM + step * size, VMEM + step % blocks * size // 4
+        words += [lui(4, vmem + 0x800 >> 12), addi(4, 4, vmem), lui(7, dram + 0x800 >> 12), addi(7, 7, dram)]
+        words += [*before, move(LOAD if step < blocks else STORE, step % 4), wait(step % 4), *behind]
+    return [*words, *last, NOP, NOP, addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT]
+
+
+@pytest.fixture(scope="module")
+def pair(design):
+    """The image before and after the step, and the record of it."""
+    old = pack(design, straight())
+    new, record, _ = line_loads.call_blocks(design, old)
+    assert len(record["calls"]) == len(record["waits"]) == 8 and len(record["routines"]) == 2
+    return SimpleNamespace(old=old, new=new, record=record, words=unpack(new), link=record["registers"][3],
+                           calls=[at for _, at in record["calls"]], load=record["routines"][0], store=record["routines"][1])
+
+
+def run(code, **options):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    data = bytes((7 * at + at // 256) % 251 for at in range(8 * SIZE))
+    return run_at(code, DRAM, data[:4 * SIZE] + bytes(12 * SIZE), max_cycles=200_000, **options)
+
+
+def test_calls_move_the_same_bytes_line_by_line(design, pair):
+    (was, wanted), (now, found) = run(pair.old), run(pair.new)
+    assert was.halt == now.halt == "ecall" and wanted == found and wanted[:4 * SIZE] == wanted[4 * SIZE:8 * SIZE]
+    for op, start in (("load", 0), ("store", 4 * SIZE)):
+        rows = [(row["addr"] - DRAM, row["bytes"]) for row in now.dma if row["op"] == op]
+        # Each byte once: the lower halves of a block, and then the upper ones.
+        assert rows == [(start + block + half + line, 32) for block in range(0, 4 * SIZE, SIZE)
+                        for half in (0, 32) for line in range(0, SIZE, 64)]
+    assert check_binary(pair.new)["status"] == "PASS" and not check_floors(design, pair.new)
+    # The DELAY before each command stands in the delay slot of its call, and it takes over the cycle of no wait.
+    assert {pair.words[at + 1] for at in pair.calls} == {unpack(pack(design, [delay(8)]))[0]}
+
+
+def test_the_return_goes_to_the_word_behind_the_delay_slot(design):
+    """JAL links the index of its delay slot on the reference, so `JALR x0, link, 1` skips it and `, 0` runs it again."""
+    for offset, steps in ((1, 1), (0, 2)):
+        words = [lui(7, DRAM >> 12), lui(4, 8), addi(9, 0, 32), addi(20, 0, 0),
+                 jump("JAL", 7, rd=8), addi(7, 7, 64), move(LOAD, 0), wait(0), addi(1, 0, 1),
+                 ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT]
+        # The second way back leaves for the word behind the call after two runs of its slot.
+        routine = [addi(20, 20, 1), ("JALR", dict(rd=0, rs1=8, immediate=offset)), NOP]
+        found, _ = run(pack(design, [*words, *routine]))
+        assert found.halt == "ecall" and [row["addr"] - DRAM for row in found.dma] == [64 * steps]
+
+
+def test_a_scalar_word_moves_into_the_slot_and_an_empty_slot_gets_a_nop(design):
+    for before, expected in (((), "ADDI"), ((delay(8),), "DELAY"), ((wait(7),), None)):
+        old = pack(design, straight(before=before))
+        new, record, _ = line_loads.call_blocks(design, old)
+        words = line_loads.decode_image(design, new)
+        slots = [words[at + 1] for _, at in record["calls"]]
+        assert len(slots) == 8 and all(slot == NOP for slot in slots) == (expected is None)
+        assert expected is None or {name for name, _ in slots} == {expected}
+        assert run(old)[1] == run(new)[1]
+
+
+# Each fault edits the words of the image. L and S are the routines, C the calls.
+def fault(at, word):
+    return lambda design, words, p: words.__setitem__(at(p), word(p) if callable(word) else word)
+
+
+def field(at, **fields):
+    def edit(design, words, p):
+        name, row = line_loads.decode_image(design, pack(design, words))[at(p)]
+        words[at(p)] = (name, {**row, **fields})
+    return edit
+
+
+def routine(p, name, count, store=False, step=0):
+    """The word STEP words behind the COUNTth word called NAME of a routine."""
+    start = p.store if store else p.load
+    found = [pc for pc in range(start, start + 33) if p.decoded[pc][0] == name]
+    return found[count] + step
+
+
+def to_loads(design, words, p):
+    at = p.calls[-1]
+    words[at] = jump("JAL", p.load - at, rd=p.link)
+
+
+def crossed(design, words, p):
+    """The word two before the command goes into the slot, across the one that needs its register."""
+    at = p.calls[2]
+    words[at - 1], words[at + 1] = words[at + 1], words[at - 1]
+
+
+FAULTS = {
+    # The routine moves other bytes.
+    "a half line of a load twice": (field(lambda p: routine(p, LOAD, 0, step=2), immediate=0), "other pieces"),
+    "a half line of a store twice": (field(lambda p: routine(p, STORE, 0, True, 2), immediate=0), "other pieces"),
+    "a store to the wrong half": (field(lambda p: routine(p, "BNE", 1, True, -1), immediate=0), "other pieces"),
+    "swapped places in VMEM": (field(lambda p: routine(p, LOAD, 1, step=1), immediate=0xFF0), "other pieces"),
+    "a short loop": (field(lambda p: routine(p, "BNE", 0), rs1=0), "other pieces"),
+    "one half of the lines": (field(lambda p: routine(p, "BNE", 1), rs1=0), "other pieces"),
+    "a store that loads": (to_loads, "other pieces"),
+    # It does not wait.
+    "a transfer in flight at the end": (fault(lambda p: routine(p, WAIT, -1), NOP), "in flight"),
+    "a store in flight at the end": (fault(lambda p: routine(p, WAIT, -2, True), NOP), "in flight"),
+    "a channel that is used again": (fault(lambda p: routine(p, WAIT, 1), NOP), "used again before its wait"),
+    # It is entered or left in another way.
+    "a return to the delay slot": (field(lambda p: routine(p, "JALR", 0), immediate=0), "does not return behind"),
+    "a return one word too far": (field(lambda p: routine(p, "JALR", 0), immediate=2), "does not return behind"),
+    "a return by another register": (field(lambda p: routine(p, "JALR", 0), rs1=20), "does not return behind"),
+    "a return that links": (field(lambda p: routine(p, "JALR", 0), rd=20), "does not return behind"),
+    "a word in the slot of the return": (fault(lambda p: routine(p, "JALR", 0, step=1), addi(20, 0, 1)), "does not return"),
+    "a program that runs on into it": (fault(lambda p: p.load - 1, NOP), "runs on into it"),
+    "a call of its second word": (lambda design, words, p: words.__setitem__(
+        p.calls[1], jump("JAL", p.load + 1 - p.calls[1], rd=p.link)), "runs on into it"),
+    "a jump into it": (lambda design, words, p: words.__setitem__(
+        4, jump("BEQ", p.load, rs1=1, rs2=2)), "a jump into"),
+    "a jump out of it": (lambda design, words, p: words.__setitem__(
+        routine(p, "BNE", 0), jump("BNE", 4 - routine(p, "BNE", 0), rs1=20, rs2=0)), "may not hold"),
+    "a call with another link": (field(lambda p: p.calls[1], rd=20), "another link"),
+    "a call that does not link": (field(lambda p: p.calls[1], rd=0), "a jump into"),
+    "a call in a delay slot": (lambda design, words, p: words.__setitem__(
+        p.calls[1] - 1, jump("BEQ", 3, rs1=1, rs2=2)), "in a delay slot"),
+    "a jump to the slot of a call": (lambda design, words, p: words.__setitem__(
+        4, jump("BEQ", p.calls[0] + 1 - 4, rs1=1, rs2=2)), "jump to the delay slot"),
+    # Its delay slot holds something else.
+    "a command in the slot": (fault(lambda p: p.calls[1] + 1, move(LOAD, 5)), "neither a DELAY nor a scalar word"),
+    "a scalar load in the slot": (fault(
+        lambda p: p.calls[1] + 1, ("LW", dict(rd=20, rs1=0, immediate=0))), "neither a DELAY"),
+    "a slot that sets the link": (lambda design, words, p: words.__setitem__(
+        p.calls[1] + 1, addi(p.link, 0, 0)), "neither a DELAY nor a scalar word without the link"),
+    "a slot that reads the link": (lambda design, words, p: words.__setitem__(
+        p.calls[1] + 1, addi(20, p.link, 0)), "neither a DELAY nor a scalar word without the link"),
+    "another word in the slot": (fault(lambda p: p.calls[1] + 1, addi(7, 7, 32)), "word"),
+    "a word that crosses another one": (crossed, "word"),
+    "a shorter DELAY in the slot": (fault(lambda p: p.calls[1] + 1, delay(7)), "word"),
+    # A word outside the calls differs.
+    "another address": (field(lambda p: p.calls[1] - 1, immediate=32), "another word"),
+    "a word behind the routines": (lambda design, words, p: words.append(NOP), "between or behind the routines"),
+}
+
+
+def broken(design, pair, name):
+    edit, reason = FAULTS[name]
+    words = list(pair.words)
+    pair.decoded = line_loads.decode_image(design, pair.new)
+    edit(design, words, pair)
+    image = pack(design, words)
+    assert image != pair.new
+    return image, reason
+
+
+@pytest.mark.parametrize("name", FAULTS)
+def test_a_planted_fault_is_refused(design, pair, name):
+    image, reason = broken(design, pair, name)
+    with pytest.raises(ValueError, match=reason):
+        line_loads.check_calls(design, pair.old, image, pair.record)
+
+
+@pytest.mark.parametrize("name", [name for name, (_, reason) in FAULTS.items() if reason in (
+    "does not return behind", "runs on into it", "a jump into", "may not hold", "another link", "in a delay slot",
+    "jump to the delay slot", "neither a DELAY")])
+def test_every_tool_that_follows_an_image_refuses_another_form(design, pair, name):
+    image, reason = broken(design, pair, name)
+    result = check_binary(image)
+    assert result["status"] == "REFUSED" and "cannot be followed" in result["reason"]
+    with pytest.raises(ValueError, match=reason):
+        check_floors(design, image)
+
+
+def with_words(design, pair, at, word):
+    """Both images with a NOP near the start or the end replaced by the same word."""
+    images = []
+    for image in (pair.old, pair.new):
+        words = unpack(image)
+        halt = words.index(unpack(pack(design, [HALT]))[0])
+        place = halt - 4 if at == "end" else at
+        assert words[place] == unpack(pack(design, [NOP]))[0]
+        words[place] = word
+        images.append(pack(design, words))
+    return images
+
+
+@pytest.mark.parametrize("number", range(6))
+def test_a_register_of_the_routine_that_is_read_later_is_refused(design, pair, number):
+    # The link is the first of them.
+    register = pair.record["registers"][3 + number]
+    images = with_words(design, pair, "end", addi(21, register, 0))
+    with pytest.raises(ValueError, match=f"x{register}(, the link of a call,)? is read behind"):
+        line_loads.check_calls(design, *images, pair.record)
+    # The step itself takes another register then.
+    _, record, _ = line_loads.call_blocks(design, images[0])
+    assert register not in record["registers"]
+
+
+def test_a_call_needs_an_empty_ring_and_no_scalar_load_shortly_before(design, pair):
+    for word in (move(LOAD, 5), ("LW", dict(rd=20, rs1=0, immediate=0))):
+        at = 22  # The last NOP before the addresses of the first block.
+        with pytest.raises(ValueError, match="in flight or a scalar load shortly before a call"):
+            line_loads.check_calls(design, *with_words(design, pair, at, word), pair.record)
+    # Farther before a call a scalar load has written its register. The words of a DELAY count as one.
+    images = with_words(design, pair, 4, ("LW", dict(rd=20, rs1=0, immediate=0)))
+    line_loads.check_calls(design, *images, pair.record)
+
+
+def test_a_scalar_load_may_stand_at_any_distance_before_a_command(design):
+    """The word before a command moves behind the call, so the call begins one word closer to the load."""
+    first = next(pc for pc, (name, _) in enumerate(straight()) if name == LOAD)
+    for at in range(4, 23):
+        words = straight()
+        assert words[at] == NOP
+        words[at] = "LW", dict(rd=20, rs1=0, immediate=0)
+        _, record, _ = line_loads.call_blocks(design, pack(design, words))
+        # The DELAY before the first command is the word where its call would stand.
+        assert (first in dict(record["calls"])) == (first - 1 - at > line_loads.QUIET) and len(record["calls"]) >= 6
+
+
+def test_a_wait_may_go_only_with_its_transfer(design):
+    words = straight()
+    at = next(pc for pc, (name, _) in enumerate(words) if name == WAIT)
+    # A small load on channel 6 and its wait stay beside the calls.
+    words[at + 1:at + 1] = [addi(22, 0, 64), move(LOAD, 6, size=22), wait(6)]
+    old = pack(design, words)
+    new, record, _ = line_loads.call_blocks(design, old)
+    left = [pc for pc, (name, row) in enumerate(words) if name == WAIT and row["channel"] == 6]
+    assert len(record["calls"]) == 8 and not set(left) & set(record["waits"])
+    code = unpack(new)
+    place = code.index(unpack(pack(design, [wait(6)]))[0])
+    # Without the wait the next call starts with that load in flight.
+    for _, call in record["calls"]:
+        if call < place:
+            code[call] = _aimed(code[call], _distance(code[call]) - 1)
+    del code[place]
+    bad = dict(record, waits=sorted([*record["waits"], *left]), routines=[at - 1 for at in record["routines"]],
+               calls=[(pc, at - (at > place)) for pc, at in record["calls"]])
+    with pytest.raises(ValueError, match="a wait is gone whose channel is in flight"):
+        line_loads.check_calls(design, old, pack(design, code), bad)
+
+
+@pytest.mark.parametrize("block", [0, 4])
+def test_a_delay_in_the_slot_that_is_too_short_is_refused(design, block):
+    """A block moves only when the VSTORE to its place is done. A DELAY in the slot of a call counts in full for that."""
+    # Before a store the rule of the check takes one cycle more than the reference, with a call as without one.
+    spare = block // 4
+    from atlas_mlir.exactness.penguin_model import run_program
+
+    old = pack(design, straight(before=(("VSTORE", dict(source=2, rs1=4, immediate=0)), delay(33))))
+    new, record, _ = line_loads.call_blocks(design, old)
+    slot = record["calls"][block][1] + 1
+
+    def with_delay(cycles):
+        words = unpack(new)
+        words[slot] = delay(cycles)
+        return pack(design, words)
+
+    assert not check_floors(design, old) and unpack(with_delay(33)) == unpack(new)
+    # The first words of the routine take a part of the time.
+    least = next(cycles for cycles in range(34) if not check_floors(design, with_delay(cycles)))
+    assert 20 < least < 33
+    assert run_program(with_delay(least), max_cycles=200_000).halt == "ecall"
+    violation, = check_floors(design, with_delay(least - 1))
+    assert violation["word"] == slot - 2 and violation["floor"] == violation["distance"] + 1
+    assert violation["reader_word"] >= record["routines"][spare]  # The command that is too early is one of the routine.
+    with pytest.raises(RuntimeError, match="schedule error"):
+        run_program(with_delay(least - 1 - spare), max_cycles=200_000)
+    # The check wants the DELAY of the image before the step, although a shorter one would do.
+    with pytest.raises(ValueError, match="word"):
+        line_loads.check_calls(design, old, with_delay(32), record)
+
+
+@pytest.mark.parametrize("words, reason", [
+    (straight(blocks=1, size=1024), "more words cost more than half of what the calls save"),
+    (straight(size=512), "no command that a call can replace"),
+    (straight(first=[("AUIPC", dict(rd=20, upper_immediate=0))]), "a word depends on its own place"),
+    (straight()[:-1], "the last word runs on"),
+    (straight(before=[("LW", dict(rd=20, rs1=0, immediate=0))]), "no command that a call can replace"),
+    (straight(last=[addi(21, register, 0) for register in range(5, 32)]), "no command that a call can replace"),
+])
+def test_an_image_that_keeps_its_form_says_why(design, words, reason):
+    old = pack(design, words)
+    image, why, places = line_loads.call_blocks(design, old)
+    assert image == old and places is None and reason in why
+
+
+def test_a_command_that_no_call_can_replace_stays(design):
+    # The third command stands in a delay slot, and the fourth one is the target of a jump, so the word before it stays.
+    words = straight()
+    third, fourth = [pc for pc, (name, _) in enumerate(words) if name in (LOAD, STORE)][2:4]
+    words[third - 1] = jump("BEQ", 2, rs1=0, rs2=0)
+    words[4] = jump("BEQ", fourth - 4, rs1=1, rs2=2)
+    old = pack(design, words)
+    new, record, _ = line_loads.call_blocks(design, old)
+    replaced = dict(record["calls"])
+    assert third not in replaced and fourth in replaced and len(replaced) == 7
+    assert line_loads.decode_image(design, new)[replaced[fourth] + 1] == NOP
+
+
+def test_calls_written_out_do_what_the_calls_do(pair):
+    flat, origin = written_out(pair.words)
+    assert len(flat) == len(origin) and max(origin) < len(pair.words)
+    size = pair.store - pair.load
+    assert len(flat) == pair.load + 8 * size
+    straight_run, called = (run(struct.pack(f"<{len(words)}I", *words)) for words in (flat, pair.words))
+    assert straight_run[0].dma == called[0].dma or [
+        (row["op"], row["addr"], row["bytes"]) for row in straight_run[0].dma] == [
+        (row["op"], row["addr"], row["bytes"]) for row in called[0].dma]
+    assert straight_run[1] == called[1] and straight_run[0].cycles == called[0].cycles
+
+
+def test_a_loop_of_loads_and_calls_stand_in_one_image(design):
+    import test_line_loads as loops
+
+    stores = []
+    for step in range(8):
+        dram, vmem = DRAM + (step << 10) + (1 << 20), loops.BASE + (step << 8)
+        stores += [lui(4, vmem + 0x800 >> 12), addi(4, 4, vmem), lui(7, dram + 0x800 >> 12), addi(7, 7, dram), delay(8),
+                   move(STORE, step % 4), wait(step % 4)]
+    words, start, end = loops.before(behind=stores)
+    old = pack(design, words[:-1])  # The last word would run on into a routine.
+    looped, ((_, _, size),) = line_loads.split(design, old, range(start, end))
+    new, record, places = line_loads.call_blocks(design, looped)
+    assert len(record["calls"]) == 8 and len(record["routines"]) == 1
+    # The loop keeps its words, and only the stores behind it are called.
+    assert unpack(new)[places[start]:places[start + size]] == unpack(looped)[start:start + size]
+    assert check_binary(new)["status"] == "PASS" and not check_floors(design, new)
+    images = [loops.transfers(design, image) for image in (old, new)]
+    pieces = [sorted((row["op"], row["addr"] + at, row["vmem"] + at) for row in rows for at in range(0, row["bytes"], 32))
+              for rows in images]
+    assert pieces[0] == pieces[1] and len(set(pieces[1])) < len(pieces[1]) == 2 * (16 + 8) * 32
+    # A fault in the loop is not hidden by the calls.
+    code = unpack(new)
+    code[places[start + size - 1]] = NOP
+    with pytest.raises(ValueError):
+        line_loads.check_calls(design, looped, pack(design, code), record)

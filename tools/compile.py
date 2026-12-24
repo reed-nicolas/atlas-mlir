@@ -13,10 +13,10 @@ import subprocess
 import sys
 import tempfile
 
-from check_compiled_tile import mxu0_operand_domain
+from check_compiled_tile import CycleLimit, mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, require_floors
 from check_dma_ring import check_binary
-from line_loads import HALF, TILE, split
+from line_loads import HALF, TILE, call_blocks, decode_image, split
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
@@ -644,12 +644,37 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
+        # In straight code a transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
+        # pay, so an image whose tiles never leave the chip keeps its words.
+        before, called, places = image, None, None
+        if placed and context.get("atlas_placement") != "onchip":
+            try:
+                image, called, places = call_blocks(design, image)
+            except ValueError as error:
+                called = str(error)
+            if len(image) > geometry.imem_bytes:
+                image, called, places = before, "the words with calls exceed the instruction memory", None
         if looped:
+            tiles = (work / "tile.mlir").read_text()
             # The model charges each short load. A loop that passes its cycle limit only for that is refused here, and not
-            # compiled again without them.
-            timing = check_loop((work / "tile.mlir").read_text(), image, abi)
+            # compiled again without them. One that does so only for its calls keeps its words.
+            try:
+                timing = check_loop(tiles, image, abi)
+            except CycleLimit as error:
+                if places is None:
+                    raise
+                image, called, places = before, f"with calls, {error}", None
+                timing = check_loop(tiles, image, abi)
             if rewrite:
                 check_rounds(abi["loop"], timing["dma"])
+        if places is not None:
+            counts = dict(sorted(Counter(name for name, _ in decode_image(design, image)).items()))
+            for row in (*acknowledged, *packed.values(), *binary_words.values()):
+                row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
+            called = {"pass": "call_blocks", **called, "calls": len(called["calls"]), "waits": len(called["waits"]),
+                      **{side: {"sha256": sha256(code).hexdigest(), "word_count": len(code) // 4}
+                         for side, code in (("before", before), ("after", image))},
+                      "checks": ["line_loads.check_calls", *["check_loop"] * looped, "check_dma_ring", "require_floors"]}
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")
@@ -669,6 +694,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         if rewrite:
             # The machine IR stands for the words before this step.
             record["word_rewrite"] = rewrite
+        if called:
+            record["transfer_calls_refused" if places is None else "transfer_calls"] = called
         if fallback is not None:
             record["loop_fallback"] = fallback
         if group is not None:

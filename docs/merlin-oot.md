@@ -172,7 +172,14 @@ at a time. `machine.mlir` and the word map of `atlas-emit --map-json` stand for 
 step. `word_rewrite` in `compile.json` names its word range, its checks, and the hashes before and after. If the
 native conversion or this step refuses the image, the loop loads each tile where it uses it, and `loop_fallback` in
 `compile.json` says why. The model charges each short load, so the modeled cycles of such an image rise. If they
-pass the cycle limit of an image, the compile fails and does not fall back. `abi.json` gives the address, size,
+pass the cycle limit of an image, the compile fails and does not fall back.
+
+The same step then replaces the DMA commands of 1 KiB or more in straight code by calls of a routine that
+moves the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
+`transfer_calls` in `compile.json` gives the number of calls and of waits that went, the registers, the checks, and
+the hashes before and after. An image that keeps its commands has `transfer_calls_refused` with the reason. An
+image whose tiles stay on the chip has neither. A loop that passes the cycle limit only with its calls keeps its
+commands. `abi.json` gives the address, size,
 order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
 declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
 refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack
