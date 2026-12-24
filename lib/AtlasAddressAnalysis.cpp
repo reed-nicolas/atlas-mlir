@@ -344,8 +344,13 @@ LogicalResult mlir::atlas::verifyAtlasOutputBuffer(Operation *operation) {
         op->emitOpError("indexed input has no checked DRAM range");
         return WalkResult::interrupt();
       }
-      uint64_t start = uint64_t(input.getInt())+uint64_t(index.getInt())*2048;
-      uint64_t stop = start + (isa<VirtualInputBF16RowOp>(op) ? kAtlasBF16RowBytes :
+      uint64_t start = uint64_t(input.getInt())+uint64_t(index.getInt())*2048, last = start;
+      if (auto row = dyn_cast<VirtualInputBF16RowOp>(op); row && row.getDramByte()) {
+        auto address = provenI32AddressSpan(row.getDramByte(), op);
+        if (!address) return WalkResult::interrupt();
+        start = address->first, last = address->last;
+      }
+      uint64_t stop = last + (isa<VirtualInputBF16RowOp>(op) ? kAtlasBF16RowBytes :
                                isa<VirtualInputFP8Op>(op) ? kAtlasRegisterBytes : kAtlasBF16TileBytes);
       if (stop > (1ULL << 32) || (start < end && first < stop)) {
         op->emitOpError("indexed input overlaps the declared output buffer or overflows DRAM");

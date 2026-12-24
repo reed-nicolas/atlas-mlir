@@ -2778,7 +2778,7 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
 def test_the_planner_counts_the_ends_that_the_compiler_makes(deployed, tmp_path, monkeypatch, columns, changes, loops):
     """Two rows meet the columns, and a scale ends each chain."""
     from atlas_mlir import image_graph
-    from atlas_mlir.image_graph import _looped, image_capacity
+    from atlas_mlir.image_graph import _ends, _looped, _shared, image_capacity
     from merlin.compiler.placement import outlined
     from test_loop_image import image, lower, native
     from xdsl.dialects.builtin import IntegerAttr
@@ -2803,7 +2803,11 @@ def test_the_planner_counts_the_ends_that_the_compiler_makes(deployed, tmp_path,
     _, slices, _ = program.image_graph({everything: "atlas_image_0"})
     virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
     words = len(image(tmp_path, virtual)) // 4
-    assert ("loop" in abi) == loops and _looped(program, program.dispatches, capacity)
+    chains = _looped(program, program.dispatches, capacity)
+    assert ("loop" in abi) == loops and chains
+    if loops:  # each ending stores the results of the two held lines
+        ends, _ = _ends(chains, capacity)
+        assert virtual.count('"atlas.virtual_dma_store_bf16"') == 2 * len(_shared(ends, chains, capacity))
     # A launch with room for four fifths of the words is too small, and one with room for 1.6 times the words is not.
     room = [dict(capacity, imem_bytes=4 * (words * part // 10)) for part in (8, 16)]
     assert [_looped(program, program.dispatches, size) is not None for size in room] == [False, True]
@@ -2853,7 +2857,7 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
         slots = "virtual_dma_load_slot\"(" in Path(options["cwd"], "optimized.mlir").read_text() if step == "machine.mlir" else False
         steps.append(step)
         if step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "crash"):
-            raise subprocess.CalledProcessError(-6 if trouble == "crash" else 1, command)
+            raise subprocess.CalledProcessError(-6 if trouble == "crash" else 1, command, stderr="1:1: error: no register\n")
         result = run(command, **options)
         if step == "--load-atlas-lines" and trouble == "form":
             text = Path(options["cwd"], "machine.mlir").read_text()
@@ -2888,7 +2892,7 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
     image = load_image(tmp_path / "image/compile.json", design)
     machine = (tmp_path / "image/machine.mlir").read_text()
     assert calls == ["check_loop"] + ["check_rounds"] * (not trouble)  # each on the words that the image keeps
-    why = {"form": "another form", "room": "instruction memory", "native": "native conversion", "bound": "more passes"}
+    why = {"form": "another form", "room": "instruction memory", "native": "slots: no register", "bound": "more passes"}
     assert why[trouble] in image.record["loop_fallback"] if trouble in why else "loop_fallback" not in image.record
     assert image.abi["loop"].get("streamed_transfer_bytes") == (None if trouble else 32) and "dma_slot_load" not in machine
     assert ("load-atlas-lines" in image.record["passes"]) == (not trouble)

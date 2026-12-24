@@ -461,6 +461,10 @@ llvm::DenseSet<Value> addressProofScalars(func::FuncOp function) {
       accesses.push_back(op);
       protect(index);
     }
+    if (auto row = dyn_cast<VirtualInputBF16RowOp>(op); row && row.getDramByte()) {
+      accesses.push_back(op);
+      protect(row.getDramByte());
+    }
     if (!isa<VirtualDMALoadFP8Op, VirtualDMALoadBF16Op, VirtualDMALoadSlotOp,
              VirtualDMAStoreFP8Op, VirtualDMAStoreBF16Op, VirtualDMAStoreBF16SliceOp>(op)) return;
     accesses.push_back(op);

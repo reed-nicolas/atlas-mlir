@@ -10,12 +10,13 @@ import struct
 import subprocess
 import sys
 import tracemalloc
+from types import SimpleNamespace
 
 import pytest
 from atlas_mlir.image_graph import BLOCK_WORDS, HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
-from atlas_mlir_native.launch_link import SLOT_BYTES, move_ports, port_moves
-from merlin.contracts import load_design
+from atlas_mlir_native.launch_link import SLOT_BYTES, _can_move, join_images, move_ports, port_addresses, port_moves
+from merlin.contracts import isa, load_design
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -23,6 +24,7 @@ import check_compiled_tile  # noqa: E402
 import compile as native  # noqa: E402
 
 F8, BF16, ROW = "tensor<32x32xf8E4M3FN>", "tensor<32x32xbf16>", "tensor<32xbf16>"
+BASE = 0x90000000  # where the ports of a lowered image start
 SCALES = (0x3B80, 0x3480, 0x3A80)  # 2^-8, 2^-22, and 2^-10
 
 # SiLU as a placed program has it, x * recip(exp(max(0 - x, -88)) + 1). It reads x twice. Literals are BF16 bits.
@@ -33,13 +35,13 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
               turned=False, dense=False, tail=()):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
-    A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is
-    the second operand of a sum with a tile of its own, and with "products" each second chain adds the chain before
-    it. `order` gives the K steps of every chain in another order over the same ports. With `literal` the scale is a
-    product with a literal tile, as a placed scale arrives. With `turned` every weight tile is transposed on the device
-    before its product. With `dense` the packs read dense rows, as a placed program marks them. `tail` lists further
-    lanes, each a kind and its operands: a literal's bits, "port" for a tile of the chain's own, or the place of an earlier
-    value, 0 for what the chain made before them."""
+    A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is the
+    second operand of a sum with a tile of its own, with "rows" it adds a row of its own, and with "products" each
+    second chain adds the chain before it. `order` gives the K steps of every chain in another order over the same
+    ports. With `literal` the scale is a product with a literal tile, as a placed scale arrives. With `turned` every
+    weight tile is transposed on the device before its product. With `dense` the packs read dense rows, as a placed
+    program marks them. `tail` lists further lanes, each a kind and its operands: a literal's bits, "port" for a
+    tile of the chain's own, or the place of an earlier value, 0 for what the chain made before them."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -50,7 +52,8 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
     activations = [[port(BF16 if pack and k < steps - plain else F8) for k in range(steps)] for _ in range(rows)]
     weights = [[port(F8) for _ in range(steps)] for _ in range(columns)]
     biases = [port(BF16 if bias == "tile" else ROW) for _ in range(columns)] if bias in (True, "tile") else []
-    residuals = [port(BF16) for _ in range(rows * columns)] if bias == "residual" else []
+    residuals = ([port(BF16 if bias == "residual" else ROW) for _ in range(rows * columns)]
+                 if bias in ("residual", "rows") else [])
     extra = [[port(BF16) for _, *operands in tail for v in operands if v == "port"] for _ in range(rows * columns)]
     ports = len(types)
 
@@ -78,6 +81,8 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
                 value = op("scale", [value], [BF16], BF16, f" {{immediate_bits = {SCALES[column % 3]} : i32}}")
             if bias == "residual":
                 value = op("bias", [residuals[len(results)], value], [BF16, BF16], BF16)
+            elif bias == "rows":
+                value = op("bias", [value, residuals[len(results)]], [BF16, ROW], BF16)
             elif bias == "products" and len(results) % 2:
                 value = op("bias", [results.pop(), value], [BF16, BF16], BF16)
             elif bias in (True, "tile"):
@@ -415,18 +420,22 @@ def swap(text, pattern, first, second):
 
 
 def test_a_wrong_loop_differs_from_its_tiles(tmp_path):
-    tile_ir = rectangle(2, 3, 30, bias=True)
+    options = {"bias": True, "tail": (("add", 0, "port"),)}  # each round has a row, and a tile for each held line
+    tile_ir = rectangle(2, 7, 30, **options)
     virtual, abi = lower(tmp_path, tile_ir)
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
     restore = r'"atlas.virtual_restore"\(%\w+, (%\w+)\)'
     # With K steps 1 and 2 exchanged in every chain, the ports of those steps change their addresses. The right image
     # with these addresses then takes the two steps in the wrong order.
-    _, exchanged = lower(tmp_path, rectangle(2, 3, 30, bias=True, order=[0, 2, 1, *range(3, 30)]))
+    _, exchanged = lower(tmp_path, rectangle(2, 7, 30, order=[0, 2, 1, *range(3, 30)], **options))
     assert exchanged != abi
+    # A round passes the addresses of its bias row and of its first tile to its ending.
+    address, ending = r"arith.constant (-\d+) : i32\n +", r"cf.br \^bb\d+\(%\w+, %\S+, %\S+ : !atlas.virtual_state, i32, i32\)"
     wrong = {
         "two slots read for each other": swap(virtual, restore, 0, 1),
         "two scale immediates exchanged": swap(virtual, r"virtual_vpu_splat\"\(\) <\{bits = (\d+) : i32\}>", 0, 1),
-        "two bias rows exchanged": swap(virtual, r"virtual_input_bf16_row\"\(%\w+\) <\{index = (\d+) : i32\}>", 0, 1),
+        "two bias rows exchanged": swap(virtual, rf"{address}%\S+ = arith.constant -\d+ : i32\n +{ending}", 0, 1),
+        "two bias tiles exchanged": swap(virtual, rf"{address}{ending}", 0, 1),
     }
     for fault, text in (*wrong.items(), ("two K steps exchanged", virtual)):
         with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
@@ -468,6 +477,111 @@ def test_a_tail_that_saves_a_value_between_two_reads_equals_its_tiles(tmp_path, 
     reads = Counter(re.findall(r'"atlas\.virtual_reload_bf16"\(%\w+, (%\w+)\)', spilled))
     assert any(reads[slot] == 2 for slot in saved)  # one end serves all rounds, so both reads are in one tail
     native.check_loop(tile_ir, words, abi)
+
+
+def without_interlocks(monkeypatch):
+    """Let Penguin refuse a word that takes a register port in use, where its interlocks would wait."""
+    def run(command, **options):
+        assert "--interlocked" in command
+        return subprocess.run([word for word in command if word != "--interlocked"], **options)
+
+    monkeypatch.setattr(check_compiled_tile, "subprocess", SimpleNamespace(run=run))
+
+
+@pytest.mark.parametrize("shape, options", [
+    ((2, 7, 30), {"bias": True}),                                              # each round has a row
+    ((2, 7, 30), {"bias": "tile"}),                                            # a tile
+    ((2, 7, 30), {"bias": "residual", "relu": True}),                          # a tile for each held line
+    ((2, 7, 30), {"literal": True, "bias": True, "tail": (*SILU, ("mul", 6, "port"))}),  # or a row and a tile for each held line
+    ((2, 7, 30), {"literal": True, "tail": (("mul", 0, "port"), *SILU, ("add", "port", 1))}),  # or two tiles
+    ((1, 48, 16), {"bias": True}),                                             # one held line and many short rounds
+    ((2, 64, 64), {"bias": True, "pack": 121}),                                # many long rounds after packs
+])
+def test_rounds_that_differ_only_in_their_ports_share_an_ending(tmp_path, monkeypatch, shape, options):
+    held, rounds, _ = shape
+    tile_ir = rectangle(*shape, **options)
+    virtual, abi = lower(tmp_path, tile_ir)
+    # The rounds have 3 scales, and each ending stores the results of the held lines.
+    assert abi["loop"]["rounds"] == rounds and virtual.count('"atlas.virtual_dma_store_bf16"') == held * 3
+    assert "virtual_dma_load_slot" in virtual
+    words = image(tmp_path, virtual)
+    native.check_loop(tile_ir, words, abi)
+    without_interlocks(monkeypatch)
+    native.check_loop(tile_ir, words, abi)
+
+
+@pytest.mark.parametrize("row, message", [
+    (lambda loop: BASE + 16, "row address must be a proven 32-byte-aligned selected-memory address"),
+    (lambda loop: loop["output_base"], "indexed input overlaps the declared output buffer"),
+])
+def test_a_row_address_outside_the_inputs_is_refused(tmp_path, row, message):
+    virtual, abi = lower(tmp_path, rectangle(2, 7, 30, bias=True))
+    first = f"arith.constant {BASE - (1 << 32)} : i32\n"
+    assert virtual.count(first) == 1
+    wrong = f"arith.constant {row(abi['loop']) - (1 << 32)} : i32\n"
+    (tmp_path / "loop.mlir").write_text(virtual.replace(first, wrong))
+    refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile"], cwd=tmp_path,
+                             capture_output=True, text=True)
+    # Such an address is a fault, so the planner does not cut the image again.
+    assert refused.returncode and message in refused.stderr and not TOO_LARGE.search(refused.stderr)
+
+
+@pytest.mark.parametrize("bias, own, other", [
+    (True, 276, 275), ("tile", 276, 275),  # the last round has a scale of others and two biases
+    (True, 270, 271),  # the first round has two rows, and the others of its scale have one
+])
+def test_a_round_whose_ports_have_other_distances_has_its_own_ending(tmp_path, bias, own, other):
+    # The second chain of a column reads the bias of the column beside its own.
+    head, _, rest = rectangle(2, 7, 30, bias=bias).rpartition(f"%{own}")
+    tile_ir = f"{head}%{other}{rest}"
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert abi["loop"]["rounds"] == 7 and virtual.count('"atlas.virtual_dma_store_bf16"') == 2 * 4
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+
+
+def test_a_loop_without_registers_for_the_addresses_is_cut_again(tmp_path):
+    # A round passes 6 rows and a tile, and its packs need registers too. The planner takes the packs out first.
+    options = {"literal": True, "bias": "rows", "tail": (("add", 0, "port"),)}
+    virtual, abi = lower(tmp_path, rectangle(6, 7, 10, pack=121, **options))
+    (tmp_path / "loop.mlir").write_text(virtual)
+    refused = subprocess.run([bin_dir(ROOT) / "atlas-opt", "loop.mlir", "--atlas-compile=mxu-pack-relayout=false"],
+                             cwd=tmp_path, capture_output=True, text=True)
+    assert "loop" in abi and refused.returncode and "working registers" in TOO_LARGE.search(refused.stderr)[0]
+    tile_ir = rectangle(6, 7, 10, **options)
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert "loop" in abi
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+
+
+@pytest.mark.parametrize("steps", [31, 32])
+def test_a_loop_whose_rounds_state_a_bias_tile_can_move(tmp_path, steps):
+    # With 31 steps the FP8 tiles end between two multiples of 4 KiB, and 7 rounds have an odd number of bias tiles.
+    virtual, abi = lower(tmp_path, rectangle(2, 7, steps, bias="tile"))
+    abi["geometry"] = {"input_base": min(port_addresses(abi))}
+    assert _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design()) is not None
+
+
+def test_a_launch_moves_both_halves_of_each_bias_row(tmp_path):
+    tile_ir = rectangle(2, 6, 30, bias=True)
+    virtual, abi = lower(tmp_path, tile_ir)
+    abi["geometry"] = {"input_base": min(port_addresses(abi))}
+    code = image(tmp_path, virtual)
+    # Each of the 6 rows takes the place two slots on, since a LUI without an ADDI states every other place.
+    rows = [port["address"] for port in abi["inputs"] if port["layout"] == "bf16_row"]
+    places = dict(zip(rows, rows[2:] + rows[:2], strict=True))
+    addresses = [places.get(address, address) for address in port_addresses(abi)]
+    moved = join_images([("loop", code, abi)], [addresses], design())
+    ports = [{**port, "address": places.get(port["address"], port["address"])} for port in abi["inputs"]]
+    native.check_loop(tile_ir, moved, {**abi, "inputs": ports})
+    # The words set the place of a row, and an ADDI makes that of its second half. The last one is in the last ending.
+    modes = design().isa["instructions"]
+    words = [word for word, in struct.iter_unpack("<I", moved)]
+    at, row = [(at, row) for at, word in enumerate(words) for name, row in [isa.decode(modes, word)]
+               if name == "ADDI" and row["immediate"] == 32 and row["rs1"] not in (0, row["rd"])][-1]
+    words[at] = isa.encode(modes, "ADDI", {**row, "immediate": 0})
+    for wrong, own in ((moved, abi), (struct.pack(f"<{len(words)}I", *words), {**abi, "inputs": ports})):
+        with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
+            native.check_loop(tile_ir, wrong, own)
 
 
 def test_a_replay_refuses_a_tile_that_it_does_not_know():

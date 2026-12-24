@@ -93,7 +93,7 @@ FailureOr<Record> parseRecord(ModuleOp module, Attribute attr) {
   r.kind = kind.getValue();
   r.after.append(after.asArrayRef().begin(), after.asArrayRef().end());
   if (dynamic && (failed(readI32Fields<uint32_t>(module,dictionary,"bounded tile",{
-      {"dram_span_bytes",&r.dramSpan}})) || !isDMA(r) || r.transfer < 0 ||
+      {"dram_span_bytes",&r.dramSpan}})) || !isDMA(r) ||
       r.dramSpan < r.bytes || uint64_t(r.dramByte)+r.dramSpan > (1ULL<<32)))
     return module.emitOpError("invalid bounded tile address fields");
   if (!validRecord(r))
@@ -102,7 +102,7 @@ FailureOr<Record> parseRecord(ModuleOp module, Attribute attr) {
 }
 
 LogicalResult checkReferences(ModuleOp module, ArrayRef<Record> records) {
-  llvm::DenseSet<int32_t> slotReads, rowLoads;
+  llvm::DenseSet<int32_t> slotReads, rowLoads, rowTransfers;
   if (auto cfg = module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract))
     if (auto operations = cfg.getAs<ArrayAttr>("operations"))
       for (Attribute attr : operations) {
@@ -117,6 +117,8 @@ LogicalResult checkReferences(ModuleOp module, ArrayRef<Record> records) {
             return module.emitOpError("expected two padded half-row loads and a saved half");
           rowLoads.insert(commands[Row::HighLoad]);
           rowLoads.insert(commands[Row::LowLoad]);
+          rowTransfers.insert(commands[Row::HighDMA]);
+          rowTransfers.insert(commands[Row::LowDMA]);
         }
         if (name == "atlas.virtual_restore" || name == "atlas.virtual_slot_copy" || name == "atlas.virtual_slot_load" || name == "atlas.virtual_slot_store") {
           auto commands = contractI32Array(op, "tile_commands");
@@ -131,6 +133,8 @@ LogicalResult checkReferences(ModuleOp module, ArrayRef<Record> records) {
   };
   for (const Record &r : records) {
     atlasProofRecord(AtlasProofKind::Tile);
+    if (r.dramSpan && r.transfer < 0 && !rowTransfers.contains(r.id))
+      return module.emitOpError("invalid bounded tile address fields");
     bool valid = false;
     if (r.kind == "scale_load") {
       valid = r.after.size() == 1 && records[r.after[0]].kind == "slot_store" &&
@@ -425,10 +429,15 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
           if (failed(add("vstore", fixed.tensorTemporary, vmem, 0, kAtlasRegisterBytes, -1, -1)))
             return failure();
           int32_t saved = -1;
+          Value at = cast<VirtualInputBF16RowOp>(op).getDramByte();
+          auto span = at ? provenI32AddressSpan(at, &op) : std::nullopt;
+          if (at && !span) return failure();
           for (unsigned half : {1u, 0u}) {
-            auto launch = add("dma_load", -1, vmem, boundary->inputAddress(index) + half * bytes,
+            auto launch = add("dma_load", -1, vmem,
+                              (at ? span->first : boundary->inputAddress(index)) + half * bytes,
                               bytes, fixed.loadChannel, -1);
             if (failed(launch)) return failure();
+            if (at) records[*launch].dramSpan = span->last - span->first + bytes;
             auto wait = addWait(*launch, fixed.loadChannel, -1);
             if (failed(wait) || failed(add("vload", fixed.tensorTemporary, vmem,
                                            0, kAtlasRegisterBytes, -1, -1, {*wait}))) return failure();
