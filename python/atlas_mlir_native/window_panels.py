@@ -1,6 +1,7 @@
 """Distribute each static pack and ReLU over the checked panel edges around it, and keep lanes on the panels before them."""
 
 import copy
+from functools import cache
 from hashlib import sha256
 import math
 import operator
@@ -92,6 +93,17 @@ def _writes(node, values):
 def _same_nans(tiles, readers):
     """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel."""
     return all(reader.target in _ANY_NAN for reader in readers) or not any(map(_rounds, _layout(tiles)))
+
+
+@cache
+def _blind(target, *slots, **options):
+    """Whether a reader of a tile gives one result for all NaN words, with each tile exponent where a slot is None."""
+    words = torch.arange(1 << 16, dtype=torch.int32).to(torch.uint16).view(torch.bfloat16)
+    nans, numbers = words[words.isnan()], words[0x3f00:0x4202]  # the 254 NaN words beside 770 numbers
+    tiles = [torch.cat([row, numbers]).reshape(32, 32) for row in (nans, nans[:1].expand(254))]
+    cells = [torch.full((1, 1), e, dtype=torch.int32) for e in range(-128, 128)] if None in slots else [None]
+    return target in _MASKED and all(torch.equal(*(target(tile, *(cell if slot is None else slot for slot in slots), **options).view(
+        torch.uint8) for tile in tiles)) for cell in cells)
 
 
 def _one_nan(value):
@@ -1155,6 +1167,21 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
             joined[id(owners[cat.name])] = names, torch.cat(places, 1)
             owners[cat.name].remove(cat.name)
             graph.erase_node(cat)
+    # A cast to FP32 and back changes no word but a NaN. When every reader of the rounded value is blind to these, the
+    # layout between the casts moves the BF16 words themselves.
+    for node in [node for node in graph.nodes if _rounds(node)]:
+        moved = _through(node, _moves)
+        wide = [call for call in _layout([node]) if call.meta["val"].dtype == torch.float32]
+        if (all(v in wide or v.meta["val"].dtype == torch.bfloat16 for call in (*wide, node) for v in call.all_input_nodes)
+                and all(user in wide or user is node for call in wide for user in call.users)
+                and not any(call.target == aten.pad.default and len(call.args) > 2 for call in wide)
+                and all(user in moved or user.op == "call_function" and user.args[0] in moved and _blind(user.target, *(
+                    None if isinstance(arg, torch.fx.Node) else arg for arg in user.args[1:]), **user.kwargs)
+                    for call in moved for user in call.users)):
+            for call in (*wide, node):
+                call.meta["val"] = call.meta["val"].to(torch.bfloat16)
+                if _casts(call):
+                    _replace(signature, call, call.args[0])
     # A layout call that nothing reads any more is folded. check_sites puts the value of its site together
     # from the panels and the element numbers returned here.
     final = {id(owners[node.name]): node for node in graph.nodes if node.name in owners}
