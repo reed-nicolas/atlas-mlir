@@ -13,6 +13,9 @@ import re
 from pathlib import Path
 import shutil
 import signal
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -169,7 +172,7 @@ def apart(monkeypatch, straight):
 
     capacity, groups = image_graph.image_capacity, authored_application.launch_groups
     pool = SimpleNamespace(submit=lambda *args, **kwargs: SimpleNamespace(result=partial(*args, **kwargs)), shutdown=int)
-    monkeypatch.setattr("atlas_mlir.deploy.ProcessPoolExecutor", lambda *args, **kwargs: pool)
+    monkeypatch.setattr("atlas_mlir.deployment_link.worker_pool", lambda workers: pool)
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
     monkeypatch.setattr(authored_application, "launch_groups",
                         lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
@@ -947,6 +950,25 @@ def _chain(row):
     for op in reversed(between):
         block.erase_op(op)
     return ir.print_generic(module)
+
+
+@pytest.mark.parametrize("stop", (signal.SIGTERM, signal.SIGKILL))
+def test_the_workers_of_a_killed_deploy_end(stop):
+    deploy = """if __name__ == "__main__":
+        import os, time
+        from atlas_mlir.deployment_link import worker_pool
+        pool = worker_pool(1)
+        print(pool.submit(os.getpid).result(), flush=True)
+        pool.submit(time.sleep, 600).result()"""
+    with subprocess.Popen([sys.executable, "-c", deploy], stdout=subprocess.PIPE, text=True) as process:
+        worker = int(process.stdout.readline())
+        process.send_signal(stop)
+    end = time.monotonic() + 30
+    while Path(f"/proc/{worker}").exists():
+        if time.monotonic() > end:
+            os.kill(worker, signal.SIGKILL)
+            pytest.fail("the worker outlives its deploy")
+        time.sleep(0.05)
 
 
 def test_link_requires_an_image_and_takes_a_checked_selection(deployed, tmp_path):

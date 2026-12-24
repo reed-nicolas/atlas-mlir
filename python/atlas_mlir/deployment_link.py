@@ -1,8 +1,10 @@
 """Prepare measured platform objects, then link only authenticated EXACT inputs."""
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+from multiprocessing import get_context, parent_process
 import os
 import re
 from pathlib import Path
@@ -10,6 +12,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+from threading import Thread
 
 from .deploy import HOST_VECTOR_UNCHECKED, Refusal, check_hashes, digest, safe_path
 from merlin.common.cache import write_artifact
@@ -1353,6 +1356,16 @@ def step_workers():
     except AttributeError:
         cores = os.cpu_count() or 1
     return max(1, min(MAX_STEP_WORKERS, cores))
+
+
+def _end_with_parent():
+    """A killed deploy cannot end its workers, so each one waits for the end of its parent."""
+    Thread(target=lambda: (parent_process().join(), os._exit(1)), daemon=True).start()
+
+
+def worker_pool(workers):
+    """Processes for work that holds the GIL. They end with this process, however it ends."""
+    return ProcessPoolExecutor(workers, mp_context=get_context('spawn'), initializer=_end_with_parent)
 
 
 def _parallel(function, items):
