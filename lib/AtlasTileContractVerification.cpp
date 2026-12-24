@@ -102,7 +102,7 @@ FailureOr<Record> parseRecord(ModuleOp module, Attribute attr) {
 }
 
 LogicalResult checkReferences(ModuleOp module, ArrayRef<Record> records) {
-  llvm::DenseSet<int32_t> slotReads;
+  llvm::DenseSet<int32_t> slotReads, rowLoads;
   if (auto cfg = module->getAttrOfType<DictionaryAttr>(kAtlasCFGContract))
     if (auto operations = cfg.getAs<ArrayAttr>("operations"))
       for (Attribute attr : operations) {
@@ -110,6 +110,14 @@ LogicalResult checkReferences(ModuleOp module, ArrayRef<Record> records) {
         auto op = dyn_cast<DictionaryAttr>(attr);
         if (!op) continue;
         StringRef name = contractString(op, "name");
+        if (name == VirtualInputBF16RowOp::getOperationName()) {
+          auto commands = contractI32Array(op, "tile_commands");
+          using Row = BF16RowCommands;
+          if (commands.size() != Row::Count)
+            return module.emitOpError("expected two padded half-row loads and a saved half");
+          rowLoads.insert(commands[Row::HighLoad]);
+          rowLoads.insert(commands[Row::LowLoad]);
+        }
         if (name == "atlas.virtual_restore" || name == "atlas.virtual_slot_copy" || name == "atlas.virtual_slot_load" || name == "atlas.virtual_slot_store") {
           auto commands = contractI32Array(op, "tile_commands");
           for (unsigned n = 0; n < commands.size(); n += name == "atlas.virtual_slot_copy" ? 2 : 1)
@@ -162,7 +170,7 @@ LogicalResult checkReferences(ModuleOp module, ArrayRef<Record> records) {
         // including intervening writes and control-flow dominance.
         const Record &launch = records[predecessor.after[0]];
         valid = launch.kind == "dma_load" && r.transfer == launch.transfer &&
-                (contains(launch, r) || (r.kind == "vload" && launch.transfer >= 0 &&
+                (contains(launch, r) || rowLoads.contains(r.id) || (r.kind == "vload" && launch.transfer >= 0 &&
                  llvm::any_of(records, [&](const Record &prefill) {
                    return prefill.id < launch.id && prefill.kind == "vstore" &&
                           contains(prefill, r);
@@ -257,6 +265,7 @@ llvm::DenseSet<Operation *> mlir::atlas::findAtlasReusedDMAPrefills(
 
 AtlasTileExpansion mlir::atlas::atlasTileExpansion(StringRef sourceOp) {
   return llvm::StringSwitch<AtlasTileExpansion>(sourceOp)
+      .Case(VirtualInputBF16RowOp::getOperationName(), {BF16RowCommands::Count, 2})
       .Case(VirtualInputBF16Op::getOperationName(), {6, 2})
       .Case(VirtualOutputBF16Op::getOperationName(), {6, 2})
       .Case(VirtualInputFP8Op::getOperationName(), {3, 1})
@@ -397,7 +406,7 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
           return op.emitOpError("tile contract has no tensor register placement for source value");
         return found->second;
       };
-      if (isa<VirtualInputBF16Op, VirtualInputFP8Op, VirtualOutputBF16Op>(op)) {
+      if (isa<VirtualInputBF16Op, VirtualInputBF16RowOp, VirtualInputFP8Op, VirtualOutputBF16Op>(op)) {
         bool output = isa<VirtualOutputBF16Op>(op);
         bool bf16 = !isa<VirtualInputFP8Op>(op);
         auto reg = tensorReg(output ? Value(cast<VirtualOutputBF16Op>(op).getValue()) : op.getResult(1));
@@ -409,6 +418,29 @@ FailureOr<ArrayAttr> mlir::atlas::buildAtlasTileContract(
         uint64_t window = output ? fixed.outputWindowWords : fixed.inputWindowWords;
         if (index >= window / kAtlasBF16TileWords)
           return op.emitOpError("tile contract boundary index exceeds its fixed VMEM window");
+        if (isa<VirtualInputBF16RowOp>(op)) {
+          uint64_t vmem = (fixed.inputWord + index * kAtlasBF16TileWords) * 4;
+          constexpr unsigned bytes = kAtlasBF16RowBytes / 2;
+          if (failed(add("vstore", fixed.tensorTemporary, vmem, 0, kAtlasRegisterBytes, -1, -1)))
+            return failure();
+          int32_t saved = -1;
+          for (unsigned half : {1u, 0u}) {
+            auto launch = add("dma_load", -1, vmem, boundary->inputAddress(index) + half * bytes,
+                              bytes, fixed.loadChannel, -1);
+            if (failed(launch)) return failure();
+            auto wait = addWait(*launch, fixed.loadChannel, -1);
+            if (failed(wait) || failed(add("vload", fixed.tensorTemporary, vmem,
+                                           0, kAtlasRegisterBytes, -1, -1, {*wait}))) return failure();
+            if (half) {
+              auto store = add("vstore", *reg + 1, vmem + kAtlasRegisterBytes, 0, kAtlasRegisterBytes, -1, -1);
+              if (failed(store)) return failure();
+              saved = *store;
+            }
+          }
+          if (failed(add("vload", *reg + 1, vmem + kAtlasRegisterBytes,
+                         0, kAtlasRegisterBytes, -1, -1, {saved}))) return failure();
+          continue;
+        }
         for (unsigned half = 0; half < (bf16 ? 2u : 1u); ++half) {
           uint64_t vmem = (uint64_t(output ? fixed.outputWord : fixed.inputWord) +
                            index * kAtlasBF16TileWords + half * kAtlasRegisterWords) * 4;
