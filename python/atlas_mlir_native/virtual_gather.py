@@ -115,7 +115,7 @@ class Window:
     @property
     def words(self):
         """No fewer than the words of the image. A code takes one load and one store, with their addresses."""
-        return (6 * self.depth + 560 + (220 * self.across if self.cut else 0)
+        return (6 * self.depth + 600 + (220 * self.across if self.cut else 0)
                 + (8 * sum(self.spread.lines) if self.spread else 0))
 
     def fits(self):
@@ -147,6 +147,8 @@ class Window:
 def _spread(found, maps):
     """The same windows with the rows spread that the numbers MAPS show, or None. The caller compares the numbers."""
     width = found.tiles[2]
+    if len(maps) % width:
+        return None
     numbers, rows = (tiles.reshape(-1, width, 32, 32).swapaxes(1, 2).reshape(-1, 32 * width)
                      for tiles in (found.numbers(), maps))
     pixels = {row.tobytes(): pixel for pixel, row in enumerate(numbers[:prod(found.out)]) if row.any()}
@@ -196,11 +198,13 @@ def window(block, maps):
     shapes, maps = [value.type.get_shape() for value in block.args], np.array(maps)
     if found.out != tuple(shape[4:]) or len(shapes) > 1 and set(shapes) != {(32, 32)}:
         return None
+    count = sum(-(-prod(shape) // CODES) for shape in shapes)
     for one in (found, replace(found, cut=True)):
-        if one.fits() and (len(shapes) == 1 or len(shapes) == one.tiles[0]):
-            for one in filter(None, (one, _spread(one, maps))):
-                if one.fits() and np.array_equal(one.numbers(), maps):
-                    return one
+        if one.fits() and one.tiles[0] == count:  # An image that the moves crop has more tiles than its windows read.
+            if np.array_equal(one.numbers(), maps):
+                return one
+            if (one := _spread(one, maps)) and one.fits() and np.array_equal(one.numbers(), maps):
+                return one
     return None
 
 

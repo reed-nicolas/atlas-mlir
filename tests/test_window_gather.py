@@ -14,7 +14,7 @@ import torch
 from atlas_mlir.deploy import Refusal
 from atlas_mlir.toolchain import bin_dir, data_root
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import export_capture, launch_link, virtual_gather
+from atlas_mlir_native import export_capture, launch_link, virtual_gather, window_moves
 from atlas_mlir_native.virtual_gather import Spread, Window
 from atlas_mlir_native.window_moves import pack_before_windows
 from merlin.common.placed_ir import REGION
@@ -50,6 +50,7 @@ def gather(directory, window, dense=True):
     SPREAD,
     Window(5, (7, 45), (2, 3), (1, 2), (1, 0), (1, 1), (0, 2), cut=True),  # 35 lines in two by two tiles
     Window(32, (49, 49), (3, 3), (2, 2), (1, 1), (1, 1), cut=True),  # an image of more than half of the slots
+    Window(1, (215, 304), (1, 1), (2, 1), (9, 1), (3, 1), (9, 0)),  # most words beside those of its codes
 ])
 @pytest.mark.parametrize("dense", [True, False], ids=["host", "image"])
 def test_every_code_reaches_its_place(tmp_path, window, dense):
@@ -95,6 +96,88 @@ def test_a_gather_without_one_of_its_vector_stores_is_refused(tmp_path):
         image = struct.pack(f"<{len(words)}I", *words[:store], 0x13, *words[store + 1:])  # ADDI x0, x0, 0
         with pytest.raises(ValueError, match="of the gather image differ"):
             native.check_gather(image, abi, window, SCALE)
+
+
+def windows(size, kernel=3, *, crop=None, dense=False, count=None):
+    """A program that packs the first COUNT tiles of the padded windows of a BF16 image of SIZE, or of its first rows."""
+    channels, height, width = size
+    high, side, depth = crop or height, width, channels * kernel ** 2  # the padding keeps the size of the image
+    pad, pixels = kernel // 2, high * side
+    image, part, room, all_ = (f"tensor<1x{channels}x{shape}xbf16>" for shape in (
+        f"{height}x{width}", f"{high}x{width}", f"{high + 2 * pad}x{width + 2 * pad}", f"{kernel}x{kernel}x{high}x{side}"))
+    rows, columns = (-(-n // 32) * 32 for n in (pixels, depth))
+    matrix, tile = f"tensor<{rows}x{columns}xbf16>", "tensor<32x32xbf16>"
+    places = [(row, column) for row in range(0, rows, 32) for column in range(0, columns, 32)][:count]
+    dims = "d0, d1, d2, d3, d4, d5"
+    text = "\n".join([
+        f"func.func @f(%x: {image}) -> ({', '.join([tile] * len(places))}) {{",
+        f"%part = tensor.extract_slice %x[0, 0, 0, 0] [1, {channels}, {high}, {width}] [1, 1, 1, 1] : {image} to {part}",
+        "%zero = arith.constant 0.0 : bf16",
+        f"%room = arith.constant dense<0.0> : {room}" if dense else f"%room = tensor.splat %zero : {room}",
+        f"%padded = tensor.insert_slice %part into %room[0, 0, {pad}, {pad}] [1, {channels}, {high}, {width}] [1, 1, 1, 1]"
+        f" : {part} into {room}",
+        f"%any = tensor.empty() : {all_}",
+        f"%all = linalg.generic {{indexing_maps = [affine_map<({dims}) -> (d0, d1, d2 + d4, d3 + d5)>,"
+        f" affine_map<({dims}) -> ({dims})>], iterator_types = [{', '.join(['\"parallel\"'] * 6)}]}}"
+        f" ins(%padded : {room}) outs(%any : {all_}) {{",
+        f"^bb0(%value: bf16, %unused: bf16): linalg.yield %value : bf16 }} -> {all_}",
+        f"%lines = tensor.collapse_shape %all [[0, 1, 2, 3], [4, 5]] : {all_} into tensor<{depth}x{pixels}xbf16>",
+        f"%other = tensor.empty() : tensor<{pixels}x{depth}xbf16>",
+        f"%turned = linalg.transpose ins(%lines : tensor<{depth}x{pixels}xbf16>)"
+        f" outs(%other : tensor<{pixels}x{depth}xbf16>) permutation = [1, 0]",
+        f"%blank = tensor.splat %zero : {matrix}",
+        f"%matrix = tensor.insert_slice %turned into %blank[0, 0] [{pixels}, {depth}] [1, 1]"
+        f" : tensor<{pixels}x{depth}xbf16> into {matrix}",
+        *(f"%t{n} = tensor.extract_slice %matrix[{row}, {column}] [32, 32] [1, 1] : {matrix} to {tile}"
+          for n, (row, column) in enumerate(places)),
+        f"return {', '.join(f'%t{n}' for n in range(len(places)))} : {', '.join([tile] * len(places))} }}"])
+    module = ir.parse(text)
+    entry = ir.entry_function(module)
+    end, codes = entry.body.block.last_op, []
+    for value in end.operands:
+        room, lane = emit(value, "scaled_e4m3_rne", scale_code=SCALE)
+        entry.body.block.insert_ops_before([room, lane], end)
+        codes.append(lane.results[0])
+    end.operands = codes
+    entry.function_type = type(entry.function_type).from_lists(
+        list(entry.function_type.inputs), [value.type for value in codes])
+    module.verify()
+    return module
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_the_padding_is_a_splat_or_a_dense_constant(dense):
+    module = windows((3, 20, 20), dense=dense)
+    assert len(packs(module)) == 13 and pack_before_windows(module) == 1 and len(packs(module)) == 2
+
+
+@pytest.mark.parametrize("module", [
+    lambda: windows((1, 64, 32), crop=6),       # two tiles hold the image, and its windows read one of them
+    lambda: windows((4, 16, 20), count=9),      # a window of 36 codes takes two tiles
+], ids=["cropped", "odd"])
+def test_windows_that_no_image_gathers_stay_as_they_are(module):
+    module = module()
+    text = ir.print_generic(module)
+    assert pack_before_windows(module) == 0 and ir.print_generic(module) == text
+
+
+def trade_the_last_two(patch, name):
+    """Break one part of the rewrite, so that the last two tiles or codes of an image trade places."""
+    kept, end = getattr(window_moves, name), slice(-2, None)
+
+    def broken(first, *rest):
+        if name == "_joined":
+            return kept([*first[:-2], *first[end][::-1]], *rest)
+        found = kept(first, *rest)
+        return [*found[:-2], *found[end][::-1]]
+    patch.setattr(window_moves, name, broken)
+
+
+@pytest.mark.parametrize("name", ["_cut", "_joined"])
+def test_two_tiles_of_an_image_that_trade_places_are_refused(monkeypatch, name):
+    trade_the_last_two(monkeypatch, name)
+    with pytest.raises(ValueError, match="the moves of the codes differ"):
+        pack_before_windows(windows((3, 32, 32)))
 
 
 class _Conv(torch.nn.Module):
@@ -315,8 +398,8 @@ def test_the_windows_before_a_maximum_are_gathered(tmp_path):
 
 
 @pytest.mark.parametrize("shape, tiles", [((4, 13, 40), (4, 17, 2)), ((1, 32, 32), (1, 32, 1))], ids=["lines", "one"])
-def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, shape, tiles):
-    root, _ = _deploy(tmp_path, lambda: _Lines(shape[0]), [(1, *shape)])
+def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, monkeypatch, shape, tiles):
+    root, program = _deploy(tmp_path, lambda: _Lines(shape[0]), [(1, *shape)])
     record = json.loads((root / "kit/qualification/check.json").read_text())
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
     assert record["placed"]["gathers"] == {"marked": 1, "placed": 1, "refused": []}
@@ -324,6 +407,14 @@ def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, shape, tile
     (window, _, dense), = filter(None, (native.checked_input(path, context)[-2]
                                         for path in (root / "compiled").glob("*/slice.mlir")))
     assert window.tiles == tiles and window.cut == (tiles[0] > 1) and not dense
+    if tiles[0] > 1:  # The PACKs of the last two tiles of the ReLU take each other's tile.
+        block, cut = ir.entry_function(ir.parse(program)).body.block, window_moves._cut
+        first, last = list(dict.fromkeys(op for op in block.ops if any(
+            ir.op_name(use.operation) == "tensor.concat" for value in op.results for use in value.uses)))[tiles[0] - 2:tiles[0]]
+        trade = {first.results[0]: last.results[0], last.results[0]: first.results[0]}
+        monkeypatch.setattr(window_moves, "_cut", lambda value, insert: cut(trade.get(value, value), insert))
+        with pytest.raises(ValueError, match="the moves of the codes differ"):
+            pack_before_windows(block.parent_op().parent_op())
 
 
 def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():
