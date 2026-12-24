@@ -12,7 +12,17 @@ when waits, scheduling or delays change layout. An out-of-range conditional
 branch becomes an inverted short branch around a long `JAL`; its original
 delay slot still executes on both paths. The jump gets its own NOP slot.
 Layout expansion repeats until offsets stabilize. Generated correspondence,
-physical hazards, and timing remain checked. No indirect return is required.
+physical hazards, and timing remain checked.
+
+The native lowering needs no indirect return. The one step that adds some is `call_blocks` in
+`tools/line_loads.py`, which works on the final words of a placed image. It replaces a DMA command of 1 KiB or
+more in straight code by `JAL link, routine`. The routine stands behind the last word of the image, one for loads
+and one for stores, moves the block by commands of 32 bytes on four DRAM lines, waits for them, and returns by
+`JALR x0, link, 1` with a NOP in its delay slot. The link names the delay slot of the call, so the return adds one.
+The word before the command, a `DELAY` or a scalar word, moves into the delay slot of the call.
+A `DELAY` there is waited for in full. `tools/transfer_calls.py` admits this one form and no other `JALR`,
+and the delay, DMA order, and launch checks follow the routine at each of its calls. An image keeps its words if
+the calls save less than twice the time that their extra words take to load.
 
 Final encoding checks capacity after spills, DMA waits, delay instructions,
 branch expansion and termination. Set `program-size-limit-bytes`

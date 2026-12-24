@@ -305,6 +305,9 @@ def _walk(code, abi, design):
     A branch on data runs both ways up to the word where they meet, without a DMA, and only what both agree on is known.
     """
     checker = _tool("check_delay_floors")
+    # A call of a transfer routine runs the routine in its place.
+    flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)])
+    code = struct.pack(f"<{len(flat)}I", *flat)
     decoded = checker.decode_image(design, code)
     targets = checker.branch_targets(decoded, code)
     if (halts := [name for name, _ in decoded].count("ECALL")) != 1:
@@ -314,7 +317,7 @@ def _walk(code, abi, design):
     seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
         if pc == len(decoded):
-            raise ValueError(f"word {before}: the image has no word after it")
+            raise ValueError(f"word {origin[before]}: the image has no word after it")
         if seen is not None and later is None:
             if other:
                 seen[pc] = dict(registers)
@@ -328,40 +331,40 @@ def _walk(code, abi, design):
         unknown = pc in targets and name != "JAL" and None in (a, b)
         if seen is not None and (unknown or name == "ECALL" or name.startswith(_DMA)):
             if not other:
-                raise ValueError(f"word {pc}: {name} comes before the two ways of a branch meet")
+                raise ValueError(f"word {origin[pc]}: {name} comes before the two ways of a branch meet")
             (pc, registers, later, before), other = other, None
             continue
         if name == "ECALL" and decoded[before][0] == "CSRRW":
             return found
         if name in ("ECALL", "EBREAK") or name == "CSRRW" and later is not None:
-            raise ValueError(f"word {pc}: {name} halts without its completion")
+            raise ValueError(f"word {origin[pc]}: {name} halts without its completion")
         result, target = nothing, None
         if name == "LUI":
             value = row["upper_immediate"] << 12
-            result = value, ((pc,), value) if value >= base else (), True
+            result = value, ((origin[pc],), value) if value >= base else (), True
         elif name == "ADDI" and a is not None:
             whole = first and fresh and row["rd"] == row["rs1"]
             value = a + _signed(row["immediate"], 12) & 0xFFFFFFFF
-            result = value, ((*first[0], pc), value) if whole else first, False
+            result = value, ((*first[0], origin[pc]), value) if whole else first, False
         elif name == "ADD" and None not in (a, b) and not (first and second):
             result = a + b & 0xFFFFFFFF, first or second, False
         elif first or second or any(registers.get(row.get(field), nothing)[1] for field in (
                 "local_address_register", "size_register", "host_base_register")):
-            raise ValueError(f"word {pc}: {name} reads a DRAM address")
+            raise ValueError(f"word {origin[pc]}: {name} reads a DRAM address")
         elif name.startswith("DMA_CONFIG") and row["host_base_register"]:
-            raise ValueError(f"word {pc}: a DMA base other than zero")
+            raise ValueError(f"word {origin[pc]}: a DMA base other than zero")
         elif name.startswith(_DMA):
             address, constant, _ = registers.get(row["host_address_register"], nothing)
             if address is None or not constant:
-                raise ValueError(f"word {pc}: a DMA address does not start from a constant")
+                raise ValueError(f"word {origin[pc]}: a DMA address does not start from a constant")
             if registers.get(row["size_register"], nothing)[0] is None:
-                raise ValueError(f"word {pc}: a DMA size is not known")
+                raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
         elif unknown:
             seen, other = {}, (pc + 1, dict(registers), targets[pc], pc)
         elif pc in targets:
             if name not in _BRANCHES:
-                raise ValueError(f"word {pc}: {name} is a branch that the walk does not take")
+                raise ValueError(f"word {origin[pc]}: {name} is a branch that the walk does not take")
             target = targets[pc] if _BRANCHES[name](a, b) else None
         elif name in _SCALAR and a is not None:
             result = _SCALAR[name](a, row["immediate"]), (), False

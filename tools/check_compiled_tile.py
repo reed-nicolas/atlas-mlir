@@ -192,6 +192,10 @@ def _check_operands(mappings, abi, inputs, design=None):
                 raise ValueError(f"input {index}: FP8 code {code:#04x} is outside the declared MXU0 operand domain")
 
 
+class CycleLimit(ValueError):
+    """A run that the model stopped at its limit, and not for a fault."""
+
+
 def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout):
     """Run one pinned device image through Penguin's native binary interface."""
     from merlin.common import cpu_pool
@@ -216,6 +220,8 @@ def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout
         if result.returncode:
             raise ValueError(f"Atlas Penguin model failed: {result.stderr[-2000:]}")
         timing = json.loads((root / "timing.json").read_text())
+        if timing.get("stop") == "max_cycles":
+            raise CycleLimit(f"the image takes more than {max_cycles} cycles in the model")
         if (timing.get("stop") != "halt" or timing.get("halt") != "ecall" or timing.get("error") is not None
                 or timing.get("hardware") != "atlas" or timing.get("numerics") != "rtl"
                 or type(timing.get("cycles")) is not int or timing["cycles"] < 1):
