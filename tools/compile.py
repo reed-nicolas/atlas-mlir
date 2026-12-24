@@ -518,8 +518,7 @@ def check_loop(tile_ir, image, abi):
 def check_gather(image, abi, window, scale):
     """Run a gather on images whose codes number their places, and compare every tile with the numbers of its body.
 
-    The path of the image does not depend on its codes, so these runs show where it takes each code from. Return the
-    timing of the last one.
+    The path of the image does not depend on its codes, so these runs show where it takes each code from.
     """
     from check_compiled_tile import _execute_penguin
     from atlas_mlir_native.reference_eval.device import penguin
@@ -527,10 +526,9 @@ def check_gather(image, abi, window, scale):
     model, _ = penguin()
     for operands, expected in virtual_gather.numbered(window, scale):
         blank = [bytes([0x5d]) * len(tile) for tile in expected]
-        actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+        actual, _ = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
         if wrong := sum(a != b for a, b in zip(actual, expected, strict=True)):
             raise ValueError(f"{wrong} tiles of the gather image differ from the windows of its body")
-    return timing
 
 
 def dense_inputs(tile_ir):
@@ -650,11 +648,10 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
             raise ValueError("emitted image exceeds selected instruction memory capacity")
-        if looped:
-            if gather:
-                check_gather(image, abi, *gather[:2])
-            else:
-                check_loop((work / "tile.mlir").read_text(), image, abi)
+        if gather:
+            check_gather(image, abi, *gather[:2])
+        elif looped:
+            check_loop((work / "tile.mlir").read_text(), image, abi)
         dma = check_binary(image)
         if dma["status"] != "PASS":
             raise ValueError(f"DMA ring order check failed at word {dma['word']}: {dma['reason']}")

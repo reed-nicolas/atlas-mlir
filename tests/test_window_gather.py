@@ -374,6 +374,61 @@ def test_the_host_gathers_the_windows_if_the_placement_refuses_them(tmp_path):
         assert len(packs(ir.parse(model))) == len(packs(ir.parse(program)))
 
 
+class _Late(torch.nn.Module):
+    """One tile of the image comes from a later device step than the other."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(1, 8, 3, padding=1)
+
+    def forward(self, x, y):
+        relu = torch.nn.functional.relu
+        return self.conv(torch.cat((relu(x), relu(torch.clamp(relu(y), max=1.5)))).reshape(1, 1, 64, 32))
+
+
+class _Equal(torch.nn.Module):
+    """Two images that are equal and not one value, which lowering makes one."""
+
+    def __init__(self):
+        super().__init__()
+        self.first, self.second = (torch.nn.Conv2d(1, 8, 3, padding=1) for _ in range(2))
+
+    def forward(self, x):
+        return self.first(torch.nn.functional.relu(x)) + self.second(torch.nn.functional.relu(x))
+
+
+@pytest.mark.parametrize("build, shapes, count", [(_Late, [(32, 32)] * 2, 1), (_Equal, [(1, 1, 32, 32)], 2)])
+def test_the_host_gathers_the_windows_if_no_image_can_hold_their_packs(tmp_path, build, shapes, count):
+    root, _ = _deploy(tmp_path, build, shapes)
+    for folder in (root, root / "fixtures/1"):
+        record = json.loads((folder / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        gathers, reasons = record["placed"]["gathers"], record["placed"]["gathers"]["refused"]
+        assert (gathers["marked"], gathers["placed"], len(reasons)) == (0, 0, count)
+        assert {*reasons} == {"no image can hold a gather with all the PACKs of its codes"}
+        assert not record["placed"]["moves_on_atlas"]
+
+
+class _Chain(torch.nn.Module):
+    """One host region makes an image, cuts it, and makes a second image from it."""
+
+    def __init__(self):
+        super().__init__()
+        self.first, self.second = (torch.nn.Conv2d(3, 8, 3, padding=1) for _ in range(2))
+
+    def forward(self, x):
+        image = torch.clamp(x, max=1.5)
+        return self.first(image) + self.second(torch.clamp(image, min=-1.0))
+
+
+def test_an_image_that_its_own_host_region_reads_again_is_gathered(tmp_path):
+    root, _ = _deploy(tmp_path, _Chain, [(1, 3, 12, 12)])
+    for folder in (root, root / "fixtures/1"):
+        record = json.loads((folder / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+        assert record["placed"]["gathers"] == {"marked": 2, "placed": 2, "refused": []}
+
+
 def test_a_gather_that_lost_its_marks_is_refused(tmp_path):
     def spoil(marked):
         for op in marked:

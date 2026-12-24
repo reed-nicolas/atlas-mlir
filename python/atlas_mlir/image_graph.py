@@ -658,6 +658,18 @@ def _runs(rows, capacity):
             first = end
 
 
+def split_gathers(source, design):
+    """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
+
+    Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
+    codes to another call, as when two equal images became one.
+    """
+    rows = dispatches(_to_plan(source))
+    images = [rows[first:end] for first, end in _runs(rows, image_capacity(design, False)) if rows[end - 1].is_move]
+    return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
+               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
+
+
 def gather_products(program, capacity):
     """The order of the calls in which the chains of each product stand side by side, so that a loop can take them.
 
@@ -951,13 +963,18 @@ def compile_host_region(out, symbol, region, launched, returned, tile, timeout):
             "arguments": verifier["arguments"], "results": verifier["results"]}
 
 
-def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
-    """Compile every image and host region of a placed program and check the linked graph."""
-    out = Path(out).resolve()
+def _to_plan(source):
+    """Read a lowered program and put its operations in the order in which images are planned."""
     module = ir.parse(Path(source).read_text())
     for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
         edit(module)
-    program = PlacedProgram(module, design)
+    return module
+
+
+def link(source, out, *, design, design_path, context, selection=None, timeout=3600):
+    """Compile every image and host region of a placed program and check the linked graph."""
+    out = Path(out).resolve()
+    program = PlacedProgram(_to_plan(source), design)
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
     if planned:

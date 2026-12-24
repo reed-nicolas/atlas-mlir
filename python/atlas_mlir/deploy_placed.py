@@ -199,7 +199,8 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     returns the tiles of a cut side by side, and the value itself only to its other readers.
 
     Lowering may merge the first operation of a call with an equal one of an earlier region, which then names the call
-    too. So a region has to match without the calls that a later region names, or with those of them that it returns.
+    too. So a region has to match without the calls that a later region names, or without only those of them that others
+    read and it does not return. Values with equal bytes are not told apart.
     """
     import torch
 
@@ -411,11 +412,14 @@ class PlacedStages:
         return link_image_calls(linked, design=self.design, bind=bind, bind_host=bind_host)
 
     def _refused_gathers(self, out, lowered):
-        """Return why the placement left marked gathers on the host. Refuse if one is missing without a reason."""
+        """Return why marked gathers have to stay on the host. Refuse if one is missing without a reason."""
+        from .image_graph import split_gathers
+
         marked = _read(out / 'capture/source.json')['gathers']
         placed = sum('moves' in row for row in _read(lowered / 'forward/context.json')['dispatches'])
         if placed == marked:
-            return []
+            split = marked and split_gathers(lowered / 'forward/interface.mlir', self.design)
+            return ['no image can hold a gather with all the PACKs of its codes'] * split
         if self.shared:
             reasons = _read(self.first / 'capture/source.json').get('refused_gathers', [])
             missing = not reasons
@@ -459,7 +463,7 @@ class PlacedStages:
         if reasons := self._refused_gathers(out, lowered):
             # A gather that stays on the host would hand on codes there, which no captured value holds. So the host
             # gathers every window of this deploy, from the program before the PACKs traded places.
-            print(f'the host gathers the windows, the placement refused a gather: {reasons}', file=sys.stderr)
+            print(f'the host gathers the windows: {reasons}', file=sys.stderr)
             restore_windows(out / 'capture', reasons)
             if not self.shared:  # The first fixture has lowered the restored program.
                 shutil.rmtree(lowered)
@@ -545,8 +549,6 @@ class PlacedStages:
         moved = set().union(*self.moves.values())
         planned, self.gathers = source['host_operations'], source['gathers']
         self.refused_gathers = source.get('refused_gathers', [])
-        if len(self.moves) != self.gathers:
-            raise Refusal(f'the capture marks {self.gathers} gathers, and {len(self.moves)} are placed')
         self.moved_ops = taken_over(planned, source['lineage'], moved)
         self.host_ops = [op for op in planned if op not in self.moved_ops]
         self.lane_ports = self._lane_ports()
