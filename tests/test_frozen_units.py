@@ -1130,11 +1130,21 @@ def _reshaped(y, z):
     return (y.reshape(5, 1, 50) * z.reshape(5, 1, 50) - 1).reshape(1, 5, 50)
 
 
+def _clamped_join(y, z):
+    return torch.relu(torch.cat([y * z, y + z], 1))
+
+
+def _clamped_beside(y, z):
+    return torch.relu(y) + y
+
+
 @pytest.mark.parametrize("use, joined", [
     (_alone, {"mul": True, "add": True, "relu": True}), (_read_twice, {"mul": True, "add": True}),
-    (_packed, {"mul": True, "relu": True}), (_reshaped, {"mul": True})])
+    (_packed, {"mul": True, "relu": True}), (_reshaped, {"mul": True}),
+    (_clamped_join, {}), (_clamped_beside, {"relu": True})])
 def test_a_lane_reads_the_panels_before_it(tmp_path, use, joined):
-    """Also beside a second reader, before a PACK, and after a site that is layout alone."""
+    """Also beside a second reader, before a PACK, after a layout site, and when a ReLU moves before a join
+    or something else reads the value that it clamps."""
     source = _export(tmp_path / "source", module=partial(_Joined, use), shapes=[(1, 5, 40), (1, 5, 50)])
     out = tmp_path / "placed"
     capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, out, panels=True)  # EXACT or raises
@@ -1176,6 +1186,53 @@ def test_a_wrong_panel_in_a_joined_chain_names_its_site(tmp_path, monkeypatch, s
     source = _export(tmp_path / "source", module=_Chain, shapes=[(1, 5, 40), (1, 5, 50)])
     monkeypatch.setattr(window_panels, "panelize", faulty)
     with pytest.raises(ValueError, match=rf"source sites \[{named}"):
+        capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "placed", panels=True)
+
+
+class _Residual(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = torch.nn.Linear(40, 40), torch.nn.Linear(40, 40)
+
+    def forward(self, x):
+        y = self.linear(x)
+        return self.second(torch.relu(y)) + y
+
+
+def test_a_relu_that_a_pack_takes_leaves_its_operand_unclamped(tmp_path):
+    source = _export(tmp_path / "source", module=_Residual, shapes=[(1, 5, 40)])
+    capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "placed",
+            panels=True)  # EXACT or raises
+
+
+class _Beside(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(40, 40)
+
+    def forward(self, x):
+        y = self.linear(x) * x
+        return torch.relu(y) + x, y
+
+
+def test_a_value_that_a_relu_does_not_read_alone_is_not_clamped(tmp_path, monkeypatch):
+    """The program returns the clamped product. No other site reads it, so only its own comparison can name it."""
+    from atlas_mlir_native import window_panels
+
+    panelize = window_panels.panelize
+
+    def faulty(program, *args):
+        joined = panelize(program, *args)
+        for relu in [n for n in program.graph.nodes if n.target is torch.ops.atlas_contract.relu_bf16.default]:
+            value = relu.args[0]
+            value.append(relu)
+            value.replace_all_uses_with(relu, delete_user_cb=lambda user: user is not relu)
+        program.graph_module.recompile()
+        return joined
+
+    source = _export(tmp_path / "source", module=_Beside, shapes=[(1, 5, 40)])
+    monkeypatch.setattr(window_panels, "panelize", faulty)
+    with pytest.raises(ValueError, match=r"source sites \['mul'\]"):
         capture(ROOT, load_design(Path(os.environ["MERLIN_OOT_DESIGN"])), source.root, tmp_path / "placed", panels=True)
 
 
@@ -2424,6 +2481,16 @@ def test_a_lane_trades_places_with_a_layout_beside_it(use, shapes, slot, sites):
     """The lanes of these sites run on the tiles of a product, so no host step lies between them."""
     lanes = [c for c in _panelized(use, *shapes) if c]
     assert all(_on_panels(lanes[site], slot) and len(lanes[site]) == len(lanes[0]) for site in sites)
+
+
+def test_a_relu_moves_before_a_flatten_beside_a_trade():
+    """A trade in the program makes the flatten a reshape, so the ReLU moves onto the panels of both products."""
+    def use(step, x, y):
+        parts = step(_double, x), step(export_capture._product, x)
+        whole = step(lambda *v: torch.cat(v).reshape(1, 80, 50), *parts)
+        return *_under(step, x, y), step(export_capture._relu, step(lambda v: v.flatten(0, 1), whole))
+
+    assert _on_panels(_panelized(use, (40, 50), (50, 40))[-1])
 
 
 def _in_turn(step, x, y, steps=0):
