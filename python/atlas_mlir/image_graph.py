@@ -29,8 +29,6 @@ import numpy as np
 from merlin.common.digest import sha256_file, sha256_text, write_pretty_json
 from merlin.common.placed_ir import PLACEMENT
 from merlin.compiler.frontend import ir
-from merlin.compiler.normalize.canonical import PURE_DIALECTS
-from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
@@ -677,9 +675,9 @@ def gather_products(program, capacity):
     return order
 
 
-def order_by_plan(module, plan):
-    """Put the placed calls in the order of a plan. Each run of adjacent calls keeps its place between host operations."""
-    calls = [row.call for row in dispatches(module)]
+def order_by_plan(program, plan):
+    """Put the placed calls of a program in the order of a plan. Each run of adjacent calls keeps its place between host operations."""
+    calls = [row.call for row in program.dispatches]
     order = [calls[i] for i in chain.from_iterable(plan)]
     after = [call.next_op for call in calls]
     for n in reversed(range(len(calls))):
@@ -693,7 +691,7 @@ def _ordered(text, program, plan, design):
     """The program with its calls in the order of a plan, and the images of the plan by their new places."""
     if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
         # The program is replaced here, so its own module takes the order and the text is not parsed for it.
-        order_by_plan(program.module, plan)
+        order_by_plan(program, plan)
         text = ir.print_generic(program.module)
         program = PlacedProgram(text, design)
     place = count()
@@ -829,7 +827,7 @@ def _pure(op):
 
     A linalg operation on buffers writes memory and has no result.
     """
-    return bool(op.results) and all(ir.op_name(inner).startswith(PURE_DIALECTS) for inner in op.walk())
+    return bool(op.results) and all(ir.op_name(inner).startswith(("arith.", "math.", "tensor.", "linalg.")) for inner in op.walk())
 
 
 def sink_allocations(module):
@@ -881,12 +879,14 @@ def pack_dense_rows(module):
     A pack of dense rows needs no copy loop after it. A tensor has one layout in a launch, so a tile that an image
     makes, or that another lane or a product reads too, keeps its column halves.
     """
-    rows = {row.call: row for row in dispatches(module)}
-    packs = {call for call, row in rows.items() if row.mapping == "pack_fp8"}
+    placed = {op.sym_name.data: op for op in module.ops if isinstance(op, func.FuncOp) and PLACEMENT in op.attributes}
+    rows = {op: placed[op.callee.string_value()] for op in ir.entry_function(module).body.block.ops
+            if ir.op_name(op) == "func.call" and op.callee.string_value() in placed}
+    packs = {call for call, function in rows.items() if function.attributes[PLACEMENT].data["mapping"].data == "pack_fp8"}
     dense = [rows[call] for call in packs if call.operands[0].owner not in rows
              and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)]
-    for row in dense:
-        row.function.attributes[DENSE_ROWS] = UnitAttr()
+    for function in dense:
+        function.attributes[DENSE_ROWS] = UnitAttr()
     return bool(dense)
 
 

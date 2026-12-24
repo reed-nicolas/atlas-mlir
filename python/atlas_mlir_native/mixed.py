@@ -38,7 +38,7 @@ def _source(source, output, *, build, manifest):
         authored = manifest["format"] == "authored_bundle"
         arguments, values = (), ()
         if manifest["format"] in {"bundle", "authored_bundle"}:
-            from merlin.compiler.frontend import open_bundle
+            from merlin.api import load_bundle
             from merlin.compiler.frontend.prepare import prepare_program
             from merlin.verification.numerical import load_arguments
 
@@ -47,7 +47,7 @@ def _source(source, output, *, build, manifest):
                 from .mixed_authored import AuthoredSource
 
                 dialects = AuthoredSource.dialects
-            bundle = open_bundle(source, dialects=dialects)
+            bundle = load_bundle(source, dialects=dialects)
             if bundle.format not in {"fp32", "as_authored"} or bundle.manifest.get("quantization"):
                 raise ValueError("mixed bundle intake requires a floating or as-authored source without a capture recipe")
             program = bundle.program(manifest["bundle_program"])

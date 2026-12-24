@@ -9,13 +9,12 @@ import sys
 import pytest
 
 from merlin.compiler.frontend import ir
-from merlin.compiler.interface.materialize import stamp
-from merlin.compiler.interface.tiles import reference_recipe, reuse_options, select_reuse, tile_op, tile_program
+from merlin.compiler.interface.tiles import reference_recipe, reuse_options, select_reuse, tile_program
+from merlin.compiler.placement import outlined
 from merlin.contracts import load_design
 from merlin.oot.grading.probe import compile
 from merlin.oot.repository import hooks, manifest
-from xdsl.dialects import builtin, func
-from xdsl.ir import Block, Region
+from xdsl.dialects import func
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,21 +29,20 @@ def pair(tmp_path, monkeypatch):
         pytest.skip("set ATLAS_MERLIN_SPEC and ATLAS_OOT_BIN_DIR to the Merlin spec and built native tools")
     monkeypatch.setenv("ATLAS_OOT_BIN_DIR", str(BIN))
     design = load_design(spec)
-    sample = ir.parse(tile_program(design, MAPPING))
-    lhs, rhs = [arg.type for arg in ir.entry_function(sample).body.block.args]
-    block = Block(arg_types=[lhs, lhs, rhs])
-    tiles = [tile_op(design, MAPPING, (arg, block.args[2])) for arg in block.args[:2]]
-    results = [tile.results[0] for tile in tiles]
-    block.add_ops([*tiles, func.ReturnOp(*results)])
-    entry = func.FuncOp("forward", ([lhs, lhs, rhs], [value.type for value in results]), Region(block))
-    module = builtin.ModuleOp([entry])
-    stamp(module, "test", {design.name: design.sha256})
+    module = ir.parse(tile_program(design, MAPPING, outlined=True))
+    entry = ir.entry_function(module)
+    block, (tile,) = entry.body.block, outlined.dispatches(module)
+    second = func.CallOp(tile.function.sym_name.data, [block.insert_arg(block.args[0].type, 1), block.args[-1]],
+                         tile.call.result_types)
+    block.insert_op_before(second, block.last_op)
+    block.last_op.operands = [*tile.call.results, *second.results]
+    entry.update_function_type()
     separate = tmp_path / "separate.mlir"
     separate.write_text(ir.print_generic(module))
-    options = reuse_options(entry, [design], "test")
+    options = reuse_options(entry, [design], "test", placed=outlined.tile_calls(outlined.dispatches(module)))
     assert len(options) == 1
     selected_id = options[0]["id"]
-    select_reuse(module, options, [selected_id])
+    select_reuse(module, options, [selected_id], attribute=outlined.REUSE)
     selected = tmp_path / "selected.mlir"
     selected.write_text(ir.print_generic(module))
     policy = hooks.load(ROOT, manifest.load(ROOT))
@@ -72,7 +70,7 @@ def test_native_oot_preserves_exact_residency_choice(tmp_path, pair, retain):
     assert counts["VMATMUL_MXU0"] == 2
     assert counts["VMATPOP_BF16_MXU0"] == 2
     assert counts["VMATPUSH_W_MXU0"] == (1 if retain else 2)
-    assert counts["DMA_LOAD_ANY"] == (3 if retain else 4)
+    assert counts["DMA_LOAD_ANY"] == 3
     assert "VMATMUL_MXU1" not in counts
 
     # Exercise the emitted image on the selected core when available.

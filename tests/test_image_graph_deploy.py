@@ -1693,7 +1693,7 @@ def test_the_tiles_that_every_round_loads_count_each_time(small, tmp_path, share
     assert len(next(iter(plan_images(program, small)))) == first + 18 * taken
     again = _reloads(_looped(program, rows, small), small)
     _, slices, _ = program.image_graph({everything: "atlas_image_0"})
-    tiles = native.lower_placed_tiles(slices["atlas_image_0"], [])[0]
+    tiles = native.lower_placed_tiles(PlacedProgram(slices["atlas_image_0"], design), [])[0]
     virtual, abi = lower(tmp_path, tiles)
     timing = native.check_loop(tiles, image(tmp_path, virtual), abi)
     assert "loop" in abi and again
@@ -1757,8 +1757,7 @@ def _packed_between(design, pack, rows, columns, depth):
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):
     from atlas_mlir import image_graph
-    from atlas_mlir.image_graph import (_looped, _ordered, gather_products, image_capacity, order_by_plan, plan_images,
-                                        rewrite)
+    from atlas_mlir.image_graph import (_looped, _ordered, gather_products, image_capacity, order_by_plan, plan_images)
 
     design, cases = deployed
     pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
@@ -1775,7 +1774,8 @@ def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, 
     assert order == [i for i in range(540) if i % 9 != 8] + list(range(8, 540, 9))
     assert not loops(program)
     plan, parsed, parse = {tuple(order): "program"}, [], ir.parse
-    expected = rewrite(text, lambda module: order_by_plan(module, plan))
+    order_by_plan(ordered := PlacedProgram(text, design), plan)
+    expected = ir.print_generic(ordered.module)
     with monkeypatch.context() as patch:
         patch.setattr(ir, "parse", lambda source, **options: parsed.append(source) or parse(source, **options))
         ordered, program, _ = _ordered(text, program, plan, design)
@@ -1873,7 +1873,7 @@ def test_a_pack_stays_with_what_makes_its_input(deployed):
 
 
 def test_neighbouring_chains_split_k_to_load_each_tile_once(straight):
-    from atlas_mlir.image_graph import _cuts, image_capacity, order_by_plan, plan_images, rewrite
+    from atlas_mlir.image_graph import _cuts, image_capacity, order_by_plan, plan_images
 
     design = load_design(SPEC)
     depth = 16
@@ -1895,7 +1895,8 @@ def test_neighbouring_chains_split_k_to_load_each_tile_once(straight):
     assert ir.print_generic(program.module) == text and [row.call for row in calls] == list(chains)
     order = [i for image in plan for i in image]
     assert order != sorted(order) == list(range(len(chains)))
-    placed = PlacedProgram(rewrite(text, lambda module: order_by_plan(module, plan)), design)
+    order_by_plan(ordered := PlacedProgram(text, design), plan)
+    placed = PlacedProgram(ir.print_generic(ordered.module), design)
     reads = [[[v.index for v in row.call.operands[:2]] for row in rows] for rows in (placed.dispatches, calls)]
     assert reads[0] == [reads[1][i] for i in order]
     # Eight steps of all four chains, then seven, then one. Each tile is loaded once, and two cuts carry four partials.
@@ -2122,7 +2123,7 @@ def test_the_planner_counts_the_ends_that_the_compiler_makes(deployed, tmp_path,
     program, capacity = PlacedProgram(ir.print_generic(module), design), image_capacity(design)
     everything = tuple(range(len(program.dispatches)))
     _, slices, _ = program.image_graph({everything: "atlas_image_0"})
-    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(PlacedProgram(slices["atlas_image_0"], design), [])[0])
     words = len(image(tmp_path, virtual)) // 4
     assert ("loop" in abi) == loops and _looped(program, program.dispatches, capacity)
     # A launch with room for four fifths of the words is too small, and one with room for 1.6 times the words is not.
@@ -2141,7 +2142,7 @@ def test_the_planner_counts_the_tiles_that_the_ends_of_a_loop_load(tmp_path):
     program = PlacedProgram(_with_lanes(design, _grid(design, 8, 24, 4), (*SILU, ("scale", 6, "port"))), design)
     rows, capacity = program.dispatches, image_capacity(design)
     _, slices, _ = program.image_graph({tuple(range(len(rows))): "atlas_image_0"})
-    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(PlacedProgram(slices["atlas_image_0"], design), [])[0])
     words = len(image(tmp_path, virtual)) // 4
     assert "loop" in abi and words < _loop_words(rows, _looped(program, rows, capacity), capacity) < words * 1.4
 
@@ -2297,7 +2298,7 @@ def test_the_planner_counts_the_packs_that_the_compiler_makes(deployed, tmp_path
     pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
     program, capacity = PlacedProgram(_grid(design, rows, columns, 5, pack=pack), design), image_capacity(design)
     _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
-    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(PlacedProgram(slices["atlas_image_0"], design), [])[0])
     words = len(image(tmp_path, virtual)) // 4
     room = [dict(capacity, imem_bytes=4 * (words * part // 10)) for part in (8, 16)]
     assert "loop" in abi

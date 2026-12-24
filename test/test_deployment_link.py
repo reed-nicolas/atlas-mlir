@@ -1122,7 +1122,6 @@ class ResidentPlatformFileTests(unittest.TestCase):
     def test_the_resident_arena_is_its_own_read_only_load_with_checked_bytes(self):
         from hashlib import sha256
         from atlas_mlir_native.deployment_platform import platform_files
-        from merlin.compiler.semantic.target_binding import NativeCompilationError
 
         host = dict(address=0, bytes=4096, usable_bytes=4096, measurement='measured_sections', reserved_bytes=64,
                     declared_reservations=[dict(name='stack', bytes=64), dict(name='heap', bytes=0)])
@@ -1139,10 +1138,10 @@ class ResidentPlatformFileTests(unittest.TestCase):
         self.assertIn(' .r : { KEEP(*(.r)) } >RESIDENT :resident', linker)
         self.assertTrue(files['handoff/window.S'].endswith(b'.section .r,"a",@progbits\n.incbin "resident.bin"\n'))
         self.assertEqual(files['handoff/resident.bin'], b'ab')
-        with self.assertRaisesRegex(NativeCompilationError, 'resident arena bytes differ'):
+        with self.assertRaisesRegex(ValueError, 'resident arena bytes differ'):
             platform_files(record, {'handoff/resident.bin': b'ac'})
         record['provider']['resident_section'] = '.w'
-        with self.assertRaisesRegex(NativeCompilationError, 'resident section must differ'):
+        with self.assertRaisesRegex(ValueError, 'resident section must differ'):
             platform_files(record)
 
 class StepLinkTests(unittest.TestCase):

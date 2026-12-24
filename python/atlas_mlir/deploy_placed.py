@@ -415,7 +415,7 @@ class PlacedStages:
     def _lane_ports(self):
         """Find each call of a lane with a port of a separate type, by launch argument and result."""
         from merlin.compiler.frontend import ir
-        from merlin.compiler.placement import outlined
+        from merlin.oot.placement import PlacedProgram
 
         separate = self.design.software['programming']['separate_port_types']
         ports, known = {}, {}
@@ -423,9 +423,9 @@ class PlacedStages:
             image, receipt = self.images[group['symbol']]
             if image.record['input_sha256'] not in known:  # equal images are read once
                 found, chains = known.setdefault(image.record['input_sha256'], []), {}
-                module = ir.parse(receipt.with_name('input.mlir').read_text())
-                entry = ir.entry_function(module).body.block
-                for dispatch in outlined.dispatches(module):
+                program = PlacedProgram(receipt.with_name('input.mlir').read_text(), self.design)
+                entry = ir.entry_function(program.module).body.block
+                for dispatch in program.dispatches:
                     types = [str(v.type.element_type) for v in (*dispatch.call.operands, *dispatch.call.results)]
                     if set(types) & set(separate):
                         # Each call of such a lane reads launch arguments, or the result of the call before it in

@@ -239,7 +239,7 @@ def test_in_image_pack_feeds_mxu0_with_field_15_codes(tmp_path, monkeypatch, tur
     checked_input = runpy.run_path(str(ROOT / "tools/compile.py"))["checked_input"]
     with monkeypatch.context() as patch:
         patch.setattr(outlined, "verify", lambda *_: None)
-        patch.setattr(builtin.ModuleOp, "verify", lambda *_: pytest.fail("a second verify of the whole program"))
+        patch.setattr(builtin.ModuleOp, "verify", lambda op, *_: outlined.UNITS in op.attributes and pytest.fail("a second verify of the whole program"))
         checked_input(source, config)
     entry.body.block.last_op.operands = [packed.results[0]]
     broken = tmp_path / "broken.mlir"

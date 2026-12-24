@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 from hashlib import sha256
-from importlib.util import find_spec
 
 from atlas_mlir.toolchain import data_root
 
@@ -38,13 +37,7 @@ _REQUIREMENT_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")
 
 
 def _refuse(reason, message):
-    detail = f"{reason}: {message}"
-    if not all(find_spec(name) is not None for name in ("merlin", "merlin.compiler",
-            "merlin.compiler.semantic", "merlin.compiler.semantic.target_binding")):
-        raise ValueError(detail)
-    from merlin.compiler.semantic.target_binding import NativeCompilationError
-    status = "resource_limit" if reason.endswith("_overflow") else "unsupported_semantics"
-    raise NativeCompilationError(status, detail)
+    raise ValueError(f"{reason}: {message}")
 
 
 def section_name(value, name):

@@ -266,7 +266,7 @@ class AtlasTileTests(unittest.TestCase):
 
         design_path = Path(os.environ["MERLIN_OOT_DESIGN"]).resolve()
         design = load_design(design_path)
-        text = tile_program(design, "mxu1_matmul", seeded=True)
+        text = tile_program(design, "mxu1_matmul", seeded=True, outlined=True)
         with tempfile.TemporaryDirectory() as scratch:
             temporary = Path(scratch)
             source = temporary / "input.mlir"
@@ -310,14 +310,14 @@ class AtlasTileTests(unittest.TestCase):
             self.assertIn("DMA ring order check failed at word 7", result.stderr)
             self.assertFalse(unsafe.exists())
 
-            wrong = text.replace(contract_digest(design, "mxu1_matmul"), "0" * 64)
-            source.write_text(wrong)
+            digest = contract_digest(design, "mxu1_matmul")
+            source.write_text(text.replace(digest, "0" * 64))
             rejected = temporary / "rejected"
             result = subprocess.run([*command, rejected], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("contract", result.stderr)
             self.assertFalse(rejected.exists())
-            native = self.opt(wrong, "--allow-unregistered-dialect",
+            native = self.opt(tile_program(design, "mxu1_matmul", seeded=True).replace(digest, "0" * 64), "--allow-unregistered-dialect",
                               "--convert-merlin-input-to-atlas-tile", check=False)
             self.assertNotEqual(native.returncode, 0)
             self.assertIn("unimplemented Atlas", native.stderr)

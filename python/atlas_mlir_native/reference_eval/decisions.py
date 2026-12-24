@@ -14,10 +14,10 @@ from .stages import CONTRACTS, build, composite_silu_route
 
 
 def _source_provenance(text, *, bindings=False):
-    from merlin.compiler.linalg.linalg_mlir import parse_mlir_text
+    from merlin.verification.reference import parse
     from xdsl.dialects.builtin import ArrayAttr, StringAttr
 
-    module = parse_mlir_text(text)
+    module = parse(text)
     functions = [op for op in module.walk() if op.name == "func.func" and len(op.body.blocks)]
     if len(functions) != 1 or len(functions[0].body.blocks) != 1:
         raise ValueError("source provenance requires one single-block function")

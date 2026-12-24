@@ -84,11 +84,11 @@ class AuthoredStages:
                             target_memory=deploy_memory(self.profile) if self.f2_pmu else None)
 
     def measure(self, context, arguments):
-        from merlin.compiler.frontend import open_bundle
+        from merlin.api import load_bundle
         from atlas_mlir_native.source_ops import Atlas
 
         source, root, out = arguments
-        program = open_bundle(root, dialects=(Atlas,)).program('forward')
+        program = load_bundle(root, dialects=(Atlas,)).program('forward')
         binding = root.parent / 'source.json'
         binding_bytes = safe_path(binding).read_bytes()
         binding_sha = sha256(binding_bytes).hexdigest()

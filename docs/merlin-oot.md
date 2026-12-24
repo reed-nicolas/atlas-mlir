@@ -128,7 +128,7 @@ The adapter checks the call signature against `abi.json` and derives the registe
 
 A single-use BF16 readout fed into a same-unit accumulator reload can retain its
 accumulator. Current Merlin-bound MXU1 programs request this edge explicitly in
-`merlin_iface.tile_reuse`. Both arms pass through the same allocation and machine
+`merlin.tile_reuse`. Both arms pass through the same allocation and machine
 verification. The compile receipt checks the expected counts of physical
 accumulator readouts and reloads. A separately returned intermediate keeps its
 readout. An immutable FP8 weight requested twice can share a load after native
