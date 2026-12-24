@@ -988,7 +988,8 @@ def _sizing_link(build, link_command, root, env, *, relocating=False):
         arguments.append('-Wl,--no-relax')
     with safe_path(root / 'sizing.log').open('w') as stream:
         subprocess.run([*arguments, '-Wl,--noinhibit-exec'], cwd=build, stdout=stream, stderr=subprocess.STDOUT, env=env)
-    if not elf.is_file():
+    # With --noinhibit-exec the linker also goes on past a jump that does not reach, and the final link would refuse it.
+    if not elf.is_file() or 'relocation truncated' in (root / 'sizing.log').read_text(errors='replace'):
         raise Refusal('sizing link failed; see ' + str(root / 'sizing.log'))
     _, symbols = _elf_symbols(elf.read_bytes())
     try:
