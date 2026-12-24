@@ -360,6 +360,34 @@ def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+class _LargeLimits(torch.nn.Module):
+    """FP32 limits that xDSL prints as hex words."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32)
+
+    def forward(self, x):
+        limits = torch.arange(1234567., 1234599., dtype=torch.float32)
+        return (torch.minimum(x.float() * 3, limits) * .5).to(x.dtype) + self.linear(x)
+
+
+def test_large_fp32_constants_keep_their_words(tmp_path):
+    from atlas_mlir.deploy import deploy
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    # Only the second fixture reaches the limits, so only its saved outputs show a wrong one.
+    cases = [(torch.randn(32, 32, generator=torch.Generator().manual_seed(41)).bfloat16(),),
+             (torch.full((32, 32), 1e6, dtype=torch.bfloat16),)]
+    source = _export(tmp_path / "source", module=_LargeLimits, cases=cases)
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    for root in (out, out / "fixtures/1"):
+        record = json.loads((root / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 class _Buffers(torch.nn.Module):
     """Two buffers of one shape, each filled slice by slice."""
 
