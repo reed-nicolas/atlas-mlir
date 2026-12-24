@@ -240,8 +240,7 @@ def _keep(calls, members, addresses, fixed, moves):
 
     ADDRESSES has the ports side by side, so pieces that overlap there move together as one span. Each tensor has its
     place until the launch ends, so a check finds every byte there afterwards. The span whose ports have the most bytes in
-    the ABI for each of its own bytes, before it is rounded up to whole slots, comes first. A span without room stays in
-    DRAM.
+    the ABI for each byte of the whole slots that it takes comes first. A span without room stays in DRAM.
     """
     rows, blocks, end = [], [], WINDOW.base
     if len(calls) == 1 or any(WINDOW in moves[symbol(call)] for call in calls):
@@ -256,7 +255,7 @@ def _keep(calls, members, addresses, fixed, moves):
             blocks.append([row[0], 0, []])
         blocks[-1][1] = max(blocks[-1][1], row[0] + row[1])
         blocks[-1][2].append(row)
-    for first, last, pieces in sorted(blocks, key=lambda b: -sum(row[-1] for row in b[2]) / (b[1] - b[0])):
+    for first, last, pieces in sorted(blocks, key=lambda b: -sum(row[-1] for row in b[2]) / _whole(b[1] - b[0])):
         values, room = {value for row in pieces for value in row[4]}, _whole(last - first)
         if end + room <= WINDOW.end and all(
                 value.owner in calls and all(use.operation in calls for use in value.uses) for value in values):
