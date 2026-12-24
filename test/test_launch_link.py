@@ -10,7 +10,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers, place_launches)
+    SLOT_BYTES, WINDOW, join_images, launch_groups, link_launch, moved_transfers, place_launches)
 
 BASE = 0x90000000
 GRAPH = """
@@ -391,6 +391,52 @@ def test_an_address_may_be_used_again(design, linked, late, stores):
 
 # The first lane that the image loaded, which scalar loads find at four times its VMEM address.
 READ = [("LUI", dict(rd=10, upper_immediate=128)), ("LHU", dict(rd=5, rs1=10, immediate=0)), *[NOP] * 3]
+
+
+STORE_WORD = "SW", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
+
+
+@pytest.mark.parametrize("late, uses", [
+    ([], False),
+    # The last tile of bank 2, one that ends a line later, and the first of bank 3.
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0xFF8))], False),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0))], True),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VSTORE", dict(source=0, rs1=10, immediate=0xFF9))], True),
+    ([("LUI", dict(rd=10, upper_immediate=0xC0)), STORE_WORD], True),
+    ([("LUI", dict(rd=4, upper_immediate=0x30)), ("LUI", dict(rd=7, upper_immediate=BASE >> 12)),
+      ("DMA_LOAD_ANY", dict(channel=5, host_address_register=7, local_address_register=4, size_register=9)),
+      ("DMA_WAIT_ANY", dict(channel=5))], True),
+    # A slot at four times its index, and a shift that leaves the 32 bits of a register.
+    ([("LUI", dict(rd=10, upper_immediate=0x2F)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], False),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], True),
+    ([("LUI", dict(rd=10, upper_immediate=0x40030)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], True),
+    # An address from data.
+    ([*READ, ("VLOAD", dict(destination=0, rs1=5, immediate=0))], True),
+])
+def test_an_image_that_may_use_banks_3_to_5_says_so(design, late, uses):
+    assert (WINDOW in launch_link._can_move("image", program(design, 1, late=late), design)) == uses
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_the_next_image_reads_a_tile_from_the_end_of_vmem(design, linked, short):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    calls, images, _ = linked
+    call_blocks = launch_link._tool("call_blocks").call_blocks
+    members = [(name, call_blocks(design, image.code)[0] if short else image.code, image.abi)
+               for name, (image, _) in images.items()]
+    memory, results = bytes(at * 31 % 253 for at in range(4 * SLOT_BYTES)), []
+    # An ADDI leads back from the first address behind the banks.
+    for place in BASE + SLOT_BYTES, WINDOW.end - 2048:
+        code = join_images(members, [[BASE, place], [BASE, place, BASE + 2 * SLOT_BYTES]], design)
+        run, after = run_at(code, BASE, memory, max_cycles=200_000)
+        assert run.halt == "ecall"
+        results.append(after[2 * SLOT_BYTES:])
+    assert results[0] == results[1] and results[1][:2048] == memory[:2048]
+    assert {row["mem"] for row in run.dma} == {"dram", "vmem"}
+    assert after[SLOT_BYTES:2 * SLOT_BYTES] == memory[SLOT_BYTES:2 * SLOT_BYTES]
+
+
 # Three rounds of a counter.
 LANES = [("ADDI", dict(rd=6, rs1=0, immediate=0)), ("ADDI", dict(rd=6, rs1=6, immediate=1)),
          ("SLTIU", dict(rd=8, rs1=6, immediate=3)), ("BNE", dict(branch(-2)[1], rs1=8, rs2=0)), NOP]
@@ -586,7 +632,7 @@ def test_one_lui_reads_a_tensor_that_an_earlier_launch_stored(design, late, foll
     calls, images = loops(design, "\n  ".join(rows))
     images["first"], calls, moves = (program(design, 1, late=late), None), calls[1:], {}
     groups = launch_groups(calls, images, 1, design, moves)
-    placed, reads = place_launches(groups, images, design, moves)
+    placed, reads, _ = place_launches(groups, images, design, moves)
     launches = [link_launch(group, images, design, None, placed[number], reads) for number, group in enumerate(groups)]
     assert [len(launch.relayed) for launch in launches] == relayed
     for before, after, held in zip(launches, launches[1:], relayed[1:], strict=False):
