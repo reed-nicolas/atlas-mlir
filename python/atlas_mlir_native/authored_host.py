@@ -13,9 +13,10 @@ from merlin.runtime.host_phase import compile_host, list_pointers, outline_host,
 from xdsl.dialects.arith import ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, TruncFOp
 from xdsl.dialects.builtin import bf16, f32
 from xdsl.dialects.func import FuncOp
-from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp
+from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp
 from xdsl.dialects.memref import CopyOp, MemRef
 from xdsl.dialects.tensor import CollapseShapeOp, ConcatOp, EmptyOp, ExpandShapeOp, ExtractSliceOp, InsertSliceOp, SplatOp
+from xdsl.ir.affine import AffineMap
 from xdsl.rewriter import Rewriter
 
 
@@ -48,7 +49,8 @@ def without_zero_rows(text, launched, dropped=()):
 def source_rows(text, launched, rows):
     """Return (argument, first byte, bytes from row to row, live rows) for each LAUNCHED tile of ROWS rows cut from an argument.
 
-    The rows of such a tile stand in the argument whole, and the rows after the live ones are zero. Any other result is None.
+    The rows of such a tile stand in the argument whole, and the rows after the live ones are zero. A tile that repeats one
+    row has 0 bytes from row to row. Any other result is None.
     """
     block = ir.entry_function(ir.parse(text)).body.block
     found, places = [], _places(block)
@@ -90,7 +92,7 @@ _ARGUMENT = 40  # The bits of a place above the number of the element have the n
 
 
 def _places(block):
-    """Return for each value that only cuts, joins, and reshapes arguments which of their elements stand in it.
+    """Return for each value that only cuts, joins, reshapes, and repeats arguments which of their elements stand in it.
 
     A zero is -1, and so is an element that nothing wrote.
     """
@@ -103,6 +105,10 @@ def _places(block):
             places[op.result] = places[op.src].reshape(op.result.type.get_shape())
         elif ir.op_name(op) == "bufferization.materialize_in_destination" and op.results and op.operands[0] in places:
             places[op.results[0]] = places[op.operands[0]]  # Merlin returns a reshaped join in the memory of the result.
+        elif isinstance(op, GenericOp) and _repeats(op) and op.operands[0] in places:
+            shape = op.results[0].type.get_shape()
+            at = op.indexing_maps.data[0].data.eval(np.ogrid[tuple(map(slice, shape))], ())
+            places[op.results[0]] = np.broadcast_to(places[op.operands[0]][at], shape)
         elif isinstance(op, ConcatOp) and all(part in places for part in op.inputs):
             places[op.result] = np.concatenate([places[part] for part in op.inputs], op.dim.value.data)
         elif (isinstance(op, ExtractSliceOp | InsertSliceOp) and not (op.offsets or op.sizes or op.strides)
@@ -119,13 +125,19 @@ def _places(block):
     return places
 
 
+def _repeats(op):
+    """Say whether each element of the result of OP is an element of its first operand."""
+    whole, body = AffineMap.identity(len(op.iterator_types)), op.body.block
+    return op.indexing_maps.data[-1].data == whole and list(body.last_op.operands) == [body.args[0]]
+
+
 def _row_steps(places, size):
     live = int(np.count_nonzero(places[:, 0] >= 0))
     if not live or (places[live:] != -1).any():
         return None
     (argument, first), columns = divmod(int(places[0, 0]), 1 << _ARGUMENT), places.shape[1]
     step = int(places[1, 0] - places[0, 0]) if live > 1 else columns
-    if (step < columns or int(places[live - 1, -1]) >> _ARGUMENT != argument
+    if (step and step < columns or int(places[live - 1, -1]) >> _ARGUMENT != argument
             or (places[:live] != places[0, 0] + step * np.arange(live)[:, None] + np.arange(columns)).any()):
         return None
     return argument, first * size, step * size, live

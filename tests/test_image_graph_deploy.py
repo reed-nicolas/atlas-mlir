@@ -616,6 +616,43 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
 
 
+class _Line(torch.nn.Module):
+    """One row is added to all 40 rows of a product. It is an input, or the result of another launch beside a host made tile."""
+
+    def __init__(self, made):
+        super().__init__()
+        self.linear, self.second, self.made = torch.nn.Linear(64, 32, bias=False), torch.nn.Linear(64, 32, bias=False), made
+
+    def forward(self, x, y):
+        return self.linear(x) + self.second(y)[:, 39:] + x[..., :1] if self.made else self.linear(x) + y[:, 39:, 32:]
+
+
+@pytest.mark.parametrize("made", (False, True))
+def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_path, monkeypatch, made):
+    from atlas_mlir.deploy import deploy
+    from atlas_mlir_native import authored_application
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    write, read = authored_application._placed_source, []
+
+    def kept(entry, launch, rows, cleared, unread, sources, **more):
+        read.append((sources, cleared))
+        return write(entry, launch, rows, cleared, unread, sources, **more)
+
+    monkeypatch.setattr(authored_application, "_placed_source", kept)
+    source = _export(tmp_path / "source", module=lambda: _Line(made), shapes=[(1, 40, 64)] * 2)
+    make_bundle_manifest(source.root)
+    out = deploy(source.root, out=tmp_path / "deployment")
+    # The 8 rows of the second tile end 1,536 bytes early, and the region that repeated the row has no work left. A region
+    # makes the two tiles that repeat one element of each row.
+    repeated = [(first, step, zeros) for sources, cleared in read
+                for (_, first, step), zeros in zip(sources, cleared, strict=True) if step == 0]
+    assert repeated == [(7 * 64 if made else 39 * 128 + 64, 0, zeros) for zeros in (0, 1536)]
+    assert sum(step is None for sources, _ in read for *_, step in sources) >= 2 * made
+    assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
+
+
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
 def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypatch, fault):
     from atlas_mlir.deploy import Refusal, deploy, verify_placed_kit

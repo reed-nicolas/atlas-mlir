@@ -378,7 +378,7 @@ int run(const void *const *in, void *const *out, uint64_t (*rows)[3], uint64_t (
         assert trace.tolist() == moves[:refuse + 1] + [[0, 0, 0]] * (count - refuse - 1)
 
 
-@pytest.mark.parametrize("cut", ["", "beside", "narrow"])
+@pytest.mark.parametrize("cut", ["", "beside", "narrow", "repeated"])
 @pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("layout, size", [("row_major", 1024), ("row_major", 2048), ("bf16_column_halves", 1024),
                                           ("bf16_column_halves", 2048)])
@@ -386,7 +386,8 @@ def test_a_launch_clears_the_rows_that_a_tile_leaves_out(tmp_path, layout, size,
     """A port holds what an earlier launch left there, and the tile's memory ends with its last live row.
 
     With CUT the rows stand in one tensor, those of all tiles beside each other, or the same ones for all in a tensor that is
-    50 BF16 words wide. The host of the board traps on a word that is not aligned, and this one counts them.
+    50 BF16 words wide, or one row there is every row of all tiles. The host of the board traps on a word that is not
+    aligned, and this one counts them.
     """
     import ctypes
 
@@ -431,8 +432,8 @@ int run(const void *const *in, uint8_t *data, int direct, int count, const atlas
     data = backing[-backing.ctypes.data % 64:][:len(used) * 2048]
     held = tiles
     if cut:
-        held = [random.integers(1, 256, (32, step), np.uint8)]
-        tiles = [held[0][:n, first:first + row] for n, (_, first, _) in zip(used, sources)]
+        held = [random.integers(1, 256, (32, step) if step else (1, row), np.uint8)]
+        tiles = [held[0].repeat(1 if step else 32, 0)[:n, first:first + row] for n, (_, first, _) in zip(used, sources)]
     pointers = (ctypes.c_void_p * len(held))(*(t.ctypes.data for t in held))
     # The direct copies take the same table at the addresses that this process has.
     table = np.array([(i, 32, row // 2, n, *(sources[i] if cut else (i, 0, row)), not halved) if halved or cut
@@ -573,6 +574,58 @@ func.func @forward(%unused: {tile}, %x: tensor<1x50x96xbf16>, %y: tensor<50x96xb
     found = dict(zip(names, source_rows(text, set(range(len(names) - 1)), 32), strict=True))
     assert {name: source for name, source in found.items() if source} == dict(
         cut=(1, 64, 192, 32), padded=(1, 32 * 192 + 128, 192, 18), last=(2, 49 * 192 + 128, 64, 1), bytes=(3, 34, 33, 32))
+
+
+def test_a_launch_reads_a_repeated_tile_from_the_argument_only_if_its_rows_stand_there():
+    from atlas_mlir_native.authored_host import source_rows
+
+    tile = "tensor<32x32xbf16>"
+
+    def repeat(name, source, into, maps, body="linalg.yield %e : bf16", more=""):
+        rank = into.count("x")
+        dims = ", ".join(f"d{i}" for i in range(rank))
+        maps = ", ".join(f"affine_map<({dims}) -> ({m})>" for m in maps)
+        kinds = ", ".join(['"parallel"'] * rank)
+        return f"""
+  %{name}_to = tensor.empty() : tensor<{into}>
+  %{name} = linalg.generic {{indexing_maps = [{maps}], iterator_types = [{kinds}]}} ins({source}) outs(%{name}_to : tensor<{into}>) {{
+  ^bb0(%e: bf16, {more}%o: bf16):
+    {body}
+  }} -> tensor<{into}>"""
+
+    def edge(name, source, rows, columns):
+        return f"""
+  %{name}_all = tensor.insert_slice %{source} into %zeros[0, 0] [{rows}, {columns}] [1, 1] : tensor<{rows}x{columns}xbf16> into tensor<64x96xbf16>
+  %{name} = tensor.extract_slice %{name}_all[32, 64] [32, 32] [1, 1] : tensor<64x96xbf16> to {tile}"""
+
+    line, flat = "%line : tensor<96xbf16>", ("d1", "d0, d1")
+    steps = [
+        repeat("lines", line, "50x96xbf16", flat),
+        f"\n  %row = tensor.extract_slice %lines[7, 32] [32, 32] [1, 1] : tensor<50x96xbf16> to {tile}",
+        edge("edge", "lines", 50, 96),
+        repeat("fewer", "%short : tensor<90xbf16>", "50x90xbf16", flat), edge("narrow", "fewer", 50, 90),
+        repeat("heads", "%mask : tensor<1x1x64x64xbf16>", "1x4x64x64xbf16", ("d0, 0, d2, d3", "d0, d1, d2, d3")),
+        f"\n  %head = tensor.extract_slice %heads[0, 3, 32, 32] [1, 1, 32, 32] [1, 1, 1, 1] : tensor<1x4x64x64xbf16> to {tile}",
+        repeat("column", "%side : tensor<32xbf16>", "32x32xbf16", ("d0", "d0, d1")),
+        repeat("scalar", "%one : tensor<bf16>", "32x32xbf16", ("", "d0, d1")),
+        repeat("turned", f"%square : {tile}", "32x32xbf16", ("d1, d0", "d0, d1")),
+        repeat("placed", f"%square : {tile}", "32x32xbf16", ("d0, d1", "d1, d0")),
+        repeat("doubled", f"%square : {tile}", "32x32xbf16", ("d0, d1", "d0, d1"),
+               "%s = arith.addf %e, %e : bf16\n    linalg.yield %s : bf16"),
+        repeat("second", f"%square, %other : {tile}, {tile}", "32x32xbf16", ("d0, d1", "d0, d1", "d0, d1"),
+               "linalg.yield %f : bf16", "%f: bf16, "),
+    ]
+    names = ["row", "edge", "narrow", "head", "column", "scalar", "turned", "placed", "doubled", "second"]
+    text = f"""
+func.func @forward(%line: tensor<96xbf16>, %short: tensor<90xbf16>, %mask: tensor<1x1x64x64xbf16>, %side: tensor<32xbf16>, %one: tensor<bf16>, %square: {tile}, %other: {tile}) -> ({", ".join([tile] * len(names))}) {{
+  %zero = arith.constant 0.0 : bf16
+  %zeros = tensor.splat %zero : tensor<64x96xbf16>{"".join(steps)}
+  func.return {", ".join("%" + name for name in names)} : {", ".join([tile] * len(names))}
+}}"""
+    found = dict(zip(names, source_rows(text, set(range(len(names))), 32), strict=True))
+    # The rows of the edge tile after the 18 live ones are left to the launch, and a tile with zeros beside its lanes is made.
+    assert {name: source for name, source in found.items() if source} == dict(
+        row=(0, 64, 0, 32), edge=(0, 128, 0, 18), head=(2, 32 * 128 + 64, 128, 32))
 
 
 def test_the_rows_of_a_tile_are_steps_only_if_every_word_after_them_is_zero():
