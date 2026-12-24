@@ -10,7 +10,8 @@ from merlin.compiler.interface import InterfaceError
 from merlin.compiler.interface.moves import SETUP, is_move, trace
 from merlin.compiler.interface.unary import emit
 from xdsl.dialects import arith, tensor
-from xdsl.dialects.builtin import ArrayAttr, Float8E4M3FNType, FloatAttr, IntegerAttr, TensorType, bf16, i64
+from xdsl.dialects.builtin import (ArrayAttr, DenseIntOrFPElementsAttr, Float8E4M3FNType, FloatAttr, IntegerAttr,
+                                   TensorType, bf16, i64)
 from xdsl.dialects.linalg.ops import GenericOp
 from xdsl.rewriter import InsertPoint, Rewriter
 
@@ -70,7 +71,9 @@ def _packed_elsewhere(source, inside, groups, positions):
 def _on_codes(op, values):
     """Clone a move, or the zero that it fills with, for E4M3 codes. It keeps the names of its captured calls."""
     if isinstance(op, arith.ConstantOp):
-        copy = arith.ConstantOp(FloatAttr(0.0, FP8))
+        kind = op.results[0].type
+        copy = arith.ConstantOp(FloatAttr(0.0, FP8) if kind == bf16 else DenseIntOrFPElementsAttr.from_list(
+            TensorType(FP8, kind.get_shape()), [0.0]))
     else:
         copy = op.clone(values)
         for value in (*copy.results, *(value for region in copy.regions for value in region.block.args)):
@@ -131,6 +134,16 @@ def _joined(codes, shape, insert):
     return _grouped(tensor.ExpandShapeOp, flat, shape, insert)
 
 
+def _in_order(tiles, sources, cut):
+    """Whether the tiles hold the elements of the sources one after another, and zeros behind the last one."""
+    if not cut:
+        return tiles == sources
+    reads, body = computation(cut, tiles)
+    places = np.concatenate([numbers.reshape(-1) for numbers in trace(body.block)])
+    size = sum(math.prod(source.type.get_shape()) for source in sources)
+    return reads == sources and np.array_equal(places, np.pad(np.arange(1, size + 1), (0, len(places) - size)))
+
+
 def pack_before_windows(module):
     """Let the PACKs of gathered tiles trade places with the moves that gather them, and return how many groups did.
 
@@ -157,9 +170,9 @@ def pack_before_windows(module):
                 or any(positions.get(source.owner, -1) > positions[packs[0]] for source in sources)):
             continue
         try:
-            body = computation(members, [op.inputs[0] for op in packs])[1].block
-            before = trace(body)
-            if virtual_gather.window(body, before) is None:
+            reads, body = computation(members, [op.inputs[0] for op in packs])
+            before = trace(body.block)
+            if reads != sources or virtual_gather.window(body.block, before) is None:
                 continue
         except InterfaceError:
             continue
@@ -181,13 +194,18 @@ def pack_before_windows(module):
             return insert(lane)
 
         codes = {source: [pack(tile) for tile in _cut(source, insert)] for source in sources}
+        cut, lanes = [op for op in made if is_move(op)], [lane for tiles in codes.values() for lane in tiles]
         made.clear()
         values = {source: _joined(tiles, source.type.get_shape(), insert) for source, tiles in codes.items()}
         for op in moves:
             values[op.results[0]] = insert(_on_codes(op, values))
         outputs = [values[op.inputs[0]] for op in packs]
         region = [op for op in made if is_move(op)]
-        if not np.array_equal(before, trace(computation(region, outputs)[1].block)):
+        # The trace numbers the codes by the PACKs in the order of their first use. So these have to be all the PACKs in
+        # their own order, and each has to take the next tile.
+        reads, body = computation(region, outputs)
+        if (reads != lanes or not _in_order([lane.owner.inputs[0] for lane in lanes], sources, cut)
+                or not np.array_equal(before, trace(body.block))):
             raise ValueError("the moves of the codes differ from the moves of the values that they pack")
         mark(region, outputs, regions, "gather")
         for op, value in zip(packs, outputs, strict=True):
