@@ -261,6 +261,11 @@ class PlacedStages:
     link = staticmethod(deployment_link.link)
     package = staticmethod(deployment_kit.package)
 
+    @property
+    def gives(self):
+        """Whether later fixtures of this deploy can take this build."""
+        return self.first is None and len(self.source.fixtures) > 1
+
     def for_fixture(self, fixture):
         return replace(self, fixture=fixture, first=self.sealed and self.sealed.parents[1])
 
@@ -280,7 +285,7 @@ class PlacedStages:
         context = interface.with_name('context.json')
         if self.jtag:
             _write(context, dict(_read(context), atlas_placement='onchip'))
-        if self.first is None:
+        if self.gives:
             shared_build.publish(interface.parents[1])
         linked = compiled / 'linked.mlir'
         if self.shared and (taken := shared_build.take(self.first, compiled.parent, 'compiled')):
@@ -289,7 +294,7 @@ class PlacedStages:
         else:
             graph = image_graph.link(interface, compiled, design=self.design, context=context,
                                      design_path=Path(_read(context)['designs']['atlas']))
-            if self.first is None:
+            if self.gives:
                 shared_build.publish(compiled)
         self.groups = graph['groups']
         regions = graph['host_regions']
@@ -361,11 +366,11 @@ class PlacedStages:
 
         root, bundle = data_root(), out / 'capture/bundle'
         lowered, compiled = out / 'lowered', out / 'compiled'
-        inputs = shared_build.build_inputs(bundle, self.design, self.jtag)
+        inputs = (self.gives or self.first) and shared_build.build_inputs(bundle, self.design, self.jtag)
         self.shared = {}
-        if self.first is None:
+        if self.gives:
             shared_build.announce(out, inputs)
-        elif shared_build.same_inputs(self.first, inputs) and (taken := shared_build.take(self.first, out, 'lowered')):
+        elif inputs and shared_build.same_inputs(self.first, inputs) and (taken := shared_build.take(self.first, out, 'lowered')):
             self.shared = dict(fixture=0, lowered=taken)
             context = lowered / 'forward/context.json'
             context.write_text(context.read_text().replace(f'{self.first}/', f'{out}/'))
