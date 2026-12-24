@@ -563,7 +563,7 @@ def resident_schedule(deployment):
     return schedule(deployment)
 
 
-def step_runtime(request, work, base, size, *, dma_memory=None, resident_images=None):
+def step_runtime(request, work, base, size, *, dma_memory=None, dma_limits=None, resident_images=None):
     from penguin_runtime import PenguinFunctionalRuntime
 
     if 'manifest' in request:
@@ -577,7 +577,7 @@ def step_runtime(request, work, base, size, *, dma_memory=None, resident_images=
     return PenguinFunctionalRuntime(safe_path(request['atlas_root']), safe_path(request['model_root']), images,
         work / 'execution', memory_base=base, memory_bytes=size,
         image_plans=plans, max_instructions=128000000,
-        resident_images=resident_images, dma_memory=dma_memory)
+        resident_images=resident_images, dma_memory=dma_memory, dma_limits=dma_limits)
 
 
 def _application_sources(request, shim):
