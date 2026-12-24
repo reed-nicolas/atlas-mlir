@@ -446,6 +446,9 @@ typedef struct {{ uintptr_t address; size_t bytes; const char *name; const char 
 extern const atlas_authored_hash_range merlin_deployment_hash_ranges[];
 extern const size_t merlin_deployment_hash_count;
 """
+    refusals = "".join(f"  for (size_t i = 0; i < {row['bytes'] // 8}u; ++i)  /* no sine was measured for another step */\n"
+                       f"    if (((const uint64_t *){_address(row['address'])})[i] > {row['last_step']}u) return -4;\n"
+                       for row in deployment["inputs"] if "last_step" in row)
     hashes = ",\n  ".join(f"{{{row['address']}u, {row['bytes']}u, \"{row['id']}\", \"{row['role']}\"}}" for row in outputs)
     return adapter, f"""
 static atlas_authored_context driver;
@@ -464,7 +467,7 @@ int merlin_deployment_bind(atlas_host *host, atlas_tile_memory_io io, size_t pol
 }}
 int merlin_deployment_run(void) {{
   if (!driver.host || driver.host->active) return -1;
-  static const void *const inputs[] = {{{', '.join(_address(addr) for addr in sources)}}};
+{refusals}  static const void *const inputs[] = {{{', '.join(_address(addr) for addr in sources)}}};
   static void *const outputs[] = {{{', '.join(_address(row['address']) for row in outputs)}}};
   return merlin_forward(&driver, inputs, outputs, {_address(workspace['address'])}, {workspace['bytes']}u);
 }}
@@ -558,10 +561,13 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 
 
 def _publish(out, runtime, public, returns, constants, types, inputs, driver, images, ports, *,
-             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b""):
+             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={}):
     placement, plans, workspace, params, offsets = _layout(public, returns, constants, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory, arena=arena)
+    for row in placement["inputs"]:
+        if row["id"] in last_steps:
+            row["last_step"] = last_steps[row["id"]]
     mapped = {row["id"]: row["address"] for row in placement["inputs"]}
     mapped.update({key: placement["parameters"]["address"] + offset for key, offset in offsets.items()})
     header, binding = _driver(placement, workspace, [mapped[key] for key in inputs])
@@ -856,10 +862,12 @@ void join_outputs(void *context, void *const *list) {{
 """
 
 
-def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip):
+def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip,
+                   last_steps):
     """Use the checked linked entry's SSA edges for Merlin's static board driver.
 
-    Return its launches, and the address and bytes of the constants that the loader puts in place.
+    Return its launches, and the address and bytes of the constants that the loader puts in place. The application
+    refuses to start with a value outside 0 to the one that LAST_STEPS has for its input, where that is not None.
 
     The scratchpad window holds the ports of one image at a time, so a launch there keeps one image.
     """
@@ -1016,5 +1024,6 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
              [launch.code for launch in launches], ports, clock=clock, onchip=onchip, target_memory=None,
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
-             identity={"placed_compile_sha256": identity}, arena=bytes(arena))
+             identity={"placed_compile_sha256": identity}, arena=bytes(arena),
+             last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
     return launches, (fixed.base if fixed else 0, bytes(arena))

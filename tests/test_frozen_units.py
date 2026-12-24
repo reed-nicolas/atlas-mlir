@@ -805,6 +805,7 @@ def test_a_live_timestep_takes_its_sine_and_cosine_from_the_tables(tmp_path, pan
         out = tmp_path / str(fixture)
         capture(ROOT, design, source.root, out, fixture=fixture, panels=panels)  # EXACT or raises
     record = json.loads((out / "source.json").read_text())
+    assert record["last_steps"] == [99]
     rules = {r["site"]: r["rule"] for r in record["reports"]}
     assert [rules.get(site) for site in ("mul_1", "sin", "cos")] == ["atlas.mul_bf16", "sin", "cos"]
     # No step reaches the frequencies or the fixed positions, so they stay on the host.

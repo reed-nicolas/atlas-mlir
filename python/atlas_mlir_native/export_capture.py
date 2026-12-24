@@ -33,7 +33,7 @@ from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
 from atlas_mlir.exactness.goldens import (
-    SOURCES, cumulative, hardware, product_site, replay, resolve_unit, select_units, timestep)
+    SOURCES, cumulative, hardware, last_steps, product_site, replay, resolve_unit, select_units, timestep)
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture
@@ -1789,6 +1789,7 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     with torch.no_grad():
         export.run(*exported)
         outputs = torch.utils._pytree.tree_leaves(placed.run(*inputs))
+    last = last_steps(export.env)
     expected = golden.result()
     shapes = [tuple(t.shape) for t in case.outputs]
     logical = [assemble(outputs, shapes[0])] if panelled else outputs
@@ -1841,6 +1842,8 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
         "bundle_sha256": sha256_file(manifest), "outputs": deployed.graph_signature.user_outputs,
         "reports": reports, "bindings": bindings, "lineage": origins, "occurrences": occurrences,
         "derived_constants": derived,
+        # The run refuses a step outside 0 to this one, by the index of its input. Atlas has no measured sine for it.
+        "last_steps": [last.get(node.name) for node in graph.graph.nodes if node.op == "placeholder"],
         "host_operations": _host_operations(original, reports), "row_programs": row_programs,
         # Live ports carry row-major 32 by 32 panels of these logical tensors (see panels and assemble).
         "panels": {"input": layout and list(layout), "output": list(shapes[0]) if panelled else None},

@@ -430,6 +430,32 @@ def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+class _GatedSteps(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(80, 50)
+
+    def forward(self, x, steps):
+        angles = steps[:, None] * torch.exp(torch.arange(40) * -0.2)[None]
+        return self.linear(torch.cat([angles.sin(), angles.cos()], -1).to(torch.bfloat16)) * x
+
+
+def test_a_run_takes_step_99_and_refuses_step_100(tmp_path):
+    from atlas_mlir.deploy import Refusal, deploy
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+    from test_frozen_units import _export
+
+    source = _export(tmp_path / "source", module=_GatedSteps, cases=[
+        (torch.full((3, 50), 1.5, dtype=torch.bfloat16), torch.tensor([99, 1, last])) for last in (0, 100)])
+    make_bundle_manifest(source.root)
+    with pytest.raises(Refusal, match="bound model execution refused"):
+        deploy(source.root, out=tmp_path / "deployment")
+    assert "positive: generated application failed: bind=0, run=-4" in (
+        tmp_path / "deployment/fixtures/1/exact.log").read_text()
+    record = json.loads((tmp_path / "deployment/kit/qualification/check.json").read_text())
+    assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 class _Buffers(torch.nn.Module):
     """Two buffers of one shape, each filled slice by slice."""
 
