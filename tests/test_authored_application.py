@@ -1644,6 +1644,10 @@ def test_a_tile_that_only_its_launch_needs_stays_in_vmem(monkeypatch):
     monkeypatch.setattr(launch_link, "WINDOW", replace(window, capacity_bytes=4096))
     launch, = link(chain, returns=["%2"])
     assert kept(launch) == [0] and len(launch.stored) == 2
+    # A tile of 1,024 bytes takes a whole slot as well, so 4,096 bytes with fewer readers save more there.
+    images |= dict(one=_tile_abi([0], [4096]), wider=_tile_abi([0], [(4096, 4096)]), last=_tile_abi([(0, 4096)], [4096]))
+    launch, = link([("one", "%x"), ("wider", "%0"), ("one", "%0"), ("last", "%1")], returns=["%2", "%3"])
+    assert [(port["address"], port["bytes"]) for port in launch.kept] == [(window.base, 4096)]
     monkeypatch.setattr(launch_link, "WINDOW", window)
     # On chip every port lies in these banks, and the host reads them.
     images["plain"] = _tile_abi([0, 4096], [8192], window.base)
