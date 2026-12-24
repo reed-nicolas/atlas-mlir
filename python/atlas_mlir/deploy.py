@@ -6,11 +6,9 @@ Python only; the installed command always uses the fail-closed adapters below.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
-from multiprocessing import get_context
 import os
 from pathlib import Path
 import sys
@@ -225,10 +223,10 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     try:
         arguments = step('admit', admit)
         if status['provider'] == 'placed' and stages.fixture == 0 and len(stages.source.fixtures) > 1:
-            from .deployment_link import step_workers
+            from .deployment_link import step_workers, worker_pool
 
-            # Every fixture is a complete deploy in its own folder. Processes, because most of the work holds the GIL.
-            pool = ProcessPoolExecutor(step_workers(), mp_context=get_context('spawn'))
+            # Every fixture is a complete deploy in its own folder.
+            pool = worker_pool(step_workers())
             others = [pool.submit(deploy, export, out=out / 'fixtures' / str(case.index), jtag=jtag,
                                   allow_host_vector=allow_host_vector, runner_tools=runner_tools,
                                   stages=stages.for_fixture(case.index)) for case in stages.source.fixtures[1:]]
