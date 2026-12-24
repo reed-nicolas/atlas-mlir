@@ -1054,6 +1054,7 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
 
     def twice(self, context, gate):
         """First check wrong lane operands in a program that shows no host call, and then the program itself."""
+        assert all(launch.kept for launch in self.launches)  # Live packs leave banks 3 to 5 to the kept tiles.
         ports, folded, invoke = self.lane_ports, self.folded, self.invoke
         self.lane_ports = {i: [(operands[::-1], *rest) for operands, *rest in rows] for i, rows in ports.items()}
         self.folded, self.invoke = set(), lambda arguments, trace: invoke(arguments, (trace[0], []))

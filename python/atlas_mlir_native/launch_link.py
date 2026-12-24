@@ -26,7 +26,8 @@ COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives i
 _DMA = "DMA_LOAD", "DMA_STORE"
 # The branches and other scalar words of a counted loop, on values that are not DRAM addresses.
 _BRANCHES = {"JAL": lambda a, b: True, "BEQ": operator.eq, "BNE": operator.ne, "BLT": lambda a, b: _signed(a) < _signed(b)}
-_SCALAR = {"SLTIU": lambda a, b: int(a < _signed(b, 12) % (1 << 32)), "XORI": lambda a, b: a ^ _signed(b, 12) % (1 << 32)}
+_SCALAR = {"SLTIU": lambda a, b: int(a < _signed(b, 12) % (1 << 32)), "XORI": lambda a, b: a ^ _signed(b, 12) % (1 << 32),
+           "SLLI": lambda a, b: a << b & 0xFFFFFFFF}  # The index of a slot becomes its address.
 
 
 @dataclass(frozen=True)
@@ -411,7 +412,7 @@ def _walk(code, abi, design, spans=None):
                 raise ValueError(f"word {origin[pc]}: {name} is a branch that the walk does not take")
             target = targets[pc] if _BRANCHES[name](a, b) else None
         elif name in _SCALAR and a is not None:
-            result = _SCALAR[name](a, row["immediate"]), (), False
+            result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), False
         if spans is not None and (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
             spans.add(span)
