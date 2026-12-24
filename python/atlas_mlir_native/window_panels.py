@@ -401,7 +401,8 @@ class _Plan(typing.NamedTuple):
     seconds: list  # the old tiles of the other operand
     results: list  # for each old call the blocks of the new results that hold its value
     prepared: list  # the layout calls that made the old operands
-    cuts: int  # 0 when the host cuts no tile for it, 2 when a tile takes two boxes of one panel, else 1
+    cuts: bool  # whether the host cuts tiles for it
+    turns: bool  # whether a tile takes two boxes of one panel, which are cuts too
     beside: dict  # the lanes of each value that hold another word then, since nobody reads them
     spans: dict  # for each panel of a row over several tiles, the panels of the row and its place among them
 
@@ -497,9 +498,8 @@ def _plan(owners, values, words, calls, returned):
     if beside is None:
         return None
     made = results + [blocks for _, blocks in gathered]
-    cuts = 2 if any(map(_turns, made)) else int(not all(map(_whole, made)))
-    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds), cuts, beside,
-                 spans)
+    return _Plan(slot, [panels[k] for k in used], others, seconds, results, _layout(firsts + seconds),
+                 not all(map(_whole, made)), any(map(_turns, made)), beside, spans)
 
 
 def _retile(graph, signature, owners, calls, plan, start):
@@ -845,19 +845,18 @@ def panelize(program, origins, shape=None):
     held, changed = {**program.constants, **program.state_dict}, {spec.target for spec in outputs}
     constants = {i.arg.name: held[i.target] for i in inputs if i.target in held and i.target not in changed}
 
-    def panelized(cut, trade):
+    def panelized(cut, turn, trade):
         graph, sites = copy.deepcopy(program.graph), {site: list(calls) for site, calls in origins.items()}
-        _, *found = _panelize(graph, copy.deepcopy(program.graph_signature), constants, sites, cut, trade, shape)
+        _, *found = _panelize(graph, copy.deepcopy(program.graph_signature), constants, sites, cut, turn, trade, shape)
         return _cost(graph), *found
 
     def choose(trade):
         # The host cuts tiles for a lane site only when it gets no more calls for it in the whole program.
-        more, sites, traded = panelized(1, trade)
-        cutting, turning = ([site for site, cuts in sites.items() if kind in cuts] for kind in (1, 2))
-        less = panelized(0, trade)[0] if cutting else more
-        cut = int(more[-1] <= less[-1])
-        kept = (f"sites {cutting} keep their tiles, since on the panels before them the host would make {more[-1]} "
-                f"calls for {less[-1]}")
+        more, cutting, turning, traded = panelized(True, False, trade)
+        less = panelized(False, False, trade)[0] if cutting else more
+        cut = more[-1] <= less[-1]
+        kept = (f"sites {sorted(cutting)} keep their tiles, since on the panels before them the host would make "
+                f"{more[-1]} calls for {less[-1]}")
         return more if cut else less, cut, traded, turning, kept
 
     # All sites that can trade places do so, or none does. They do when fewer device steps wait for each other in the
@@ -869,23 +868,24 @@ def panelize(program, origins, shape=None):
             cost, (cut, trade, turning, kept) = plain, others
     # Rows of heads in turn are many boxes of few panels. All such sites run on their panels, whatever the host calls,
     # when fewer device steps wait for each other then and no more bytes cross.
+    turn = False
     if turning:
-        turned, *_ = panelized(2, trade)
+        turned, *_ = panelized(True, True, trade)
         if turned[0] < cost[0] and turned[1] <= cost[1]:
-            cut = 2
+            cut = turn = True
             if turned[-1] > cost[-1]:
-                warnings.warn(f"sites {turning} run on the panels of heads in turn, where the host makes {turned[-1]} "
-                              f"calls for {cost[-1]}")
+                warnings.warn(f"sites {sorted(turning)} run on the panels of heads in turn, where the host makes "
+                              f"{turned[-1]} calls for {cost[-1]}")
     if not cut:
         warnings.warn(kept)
-    joined, *_ = _panelize(program.graph, program.graph_signature, constants, origins, cut, trade, shape)
+    joined, *_ = _panelize(program.graph, program.graph_signature, constants, origins, cut, turn, trade, shape)
     program.graph_module.recompile()
     return joined
 
 
-def _panelize(graph, signature, constants, origins, cut, trade, shape):
-    """Rewrite one graph for panelize. Give the cuts of each lane site for which the host cuts tiles, where cut is the
-    most that a site may have, and say whether a site traded places with a layout. Without trade no site does."""
+def _panelize(graph, signature, constants, origins, cut, turn, trade, shape):
+    """Rewrite one graph for panelize. Give the lane sites for which the host cuts tiles and those with heads in turn,
+    which stay as they are without cut and turn, and say whether a site traded places. Without trade no site does."""
     aten = torch.ops.aten
     pack = torch.ops.atlas_contract.pack_fp8.default
     relu = torch.ops.atlas_contract.relu_bf16.default
@@ -1012,7 +1012,7 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
             else:
                 fixed = tuple(torch.fx.Node if isinstance(arg, torch.fx.Node) else arg for arg in node.args)
             lanes.setdefault((id(owners[node.name]), node.target, fixed), []).append(node)
-    names, cutting = {id(calls): site for site, calls in origins.items()}, {}
+    names, cutting, turning = {id(calls): site for site, calls in origins.items()}, set(), set()
     grades, words = _words(values, constants)
     for node in graph.nodes:
         if node.op == "call_function" and isinstance(node.meta["val"], torch.Tensor):
@@ -1020,9 +1020,9 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
     for (site, *_), calls in lanes.items():
         plan = _plan(owners, values, words, calls, _returned(graph, shape))
         if plan and plan.cuts:
-            cutting.setdefault(names[site], set()).add(plan.cuts)
+            (turning if plan.turns else cutting).add(names[site])
         # A plan that cuts no tile gives the host no call, so it needs no comparison.
-        if plan and plan.cuts <= cut:
+        if plan and (cut or not plan.cuts) and (turn or not plan.turns):
             grades.update({node: words(node).masked_fill(lanes, 2) for node, lanes in plan.beside.items()})
             _retile(graph, signature, owners, calls, plan, start)
     # The first of several places that return one panel keeps the most rows.
@@ -1232,7 +1232,7 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
     if (any(not names and id(names) not in joined for names in origins.values())
             or sorted(calls) != sorted(name for names in origins.values() for name in names)):
         raise ValueError("each source site must keep its own calls")
-    return {site: joined[id(calls)] for site, calls in origins.items() if id(calls) in joined}, cutting, traded
+    return {site: joined[id(calls)] for site, calls in origins.items() if id(calls) in joined}, cutting, turning, traded
 
 
 def check_sites(replay, captured, lineage, joined):
