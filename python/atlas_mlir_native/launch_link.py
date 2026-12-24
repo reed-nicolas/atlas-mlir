@@ -117,7 +117,7 @@ def _pieces(abi):
 
 
 class ConstantSlots:
-    """One read-only place for each constant piece that images read, so that the host copies none of them.
+    """One read-only place for each piece of constants that a movable image reads, so that the host does not copy it.
 
     CONSTANTS holds the entry's constant arguments. A constant that two images read in other layouts, or as a tile and in
     the range of a loop, has a slot for each. The slots end at END, and a slot has its address once every launch is added.

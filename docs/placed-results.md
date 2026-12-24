@@ -1,77 +1,86 @@
 # Results of the placed deployments
 
-32 of the 37 test models pass at atlas-mlir `2ad4f1781` with Merlin `f7d41aff8`, model2MLIR `9530de1`, penguin-perfmodel `6184baa`, and atlas-torchao `eea3fae`.
+In penguin-perfmodel, the program must match the [Atlas reference](../python/atlas_mlir/exactness/README.md) byte for byte on every stored input. Changing one input byte must change the output. The reference shares the simulator's vector arithmetic, and it can differ from PyTorch's saved outputs. 35 of the 37 test models pass, not all at one commit.
 
-A model passes when three things hold for each of its inputs. The export deploys through Merlin's placed program. Its simulation in penguin-perfmodel returns exactly the bytes of the [golden](../python/atlas_mlir/exactness/README.md). The same ELF with one input byte changed runs to its end and returns other bytes.
+Launches, cycles, DMA bytes, and calls are of one run in penguin-perfmodel, and its cycles are modeled without the host. A separate board runner timed one input per model on the chip, at 500 MHz and 0.95 V with a memory link of 150 MHz, including the host's work. It also checked a one-byte input change. The [earlier compiler](https://github.com/ucb-bar/atlas-mlir/pull/65) is atlas-mlir `5f8095ec8`, on the same chip at the same settings.
 
-The runs are software simulation. Cycles are modeled by penguin-perfmodel for Atlas, and the time of the host is not in them. DMA is the bytes that Atlas loads and stores in one run. Calls are the placed tiles and lanes in the images. The last column counts the operations of the source model that run on Atlas.
+## The small models at this commit
 
-| Model | Launches | Cycles | DMA load | DMA store | Calls | On Atlas |
-|---|---:|---:|---:|---:|---:|---:|
-| `qlinear_silu` | 1 | 4,396 | 3,072 | 2,048 | 9 | 3 of 3 |
-| `qlinear_gelu_none` | 1 | 4,567 | 3,072 | 2,048 | 12 | 3 of 3 |
-| `qlinear_gelu_tanh` | 1 | 4,567 | 3,072 | 2,048 | 12 | 3 of 3 |
-| `torchao_linear` | 1 | 6,666 | 4,224 | 4,096 | 7 | 2 of 2 |
-| `mlp_cumsum_mlp` | 1 | 37,094 | 6,272 | 2,048 | 426 | 7 of 7 |
-| `two_mlp` | 1 | 6,296 | 4,224 | 2,048 | 10 | 6 of 6 |
-| `qlinear_k32` | 1 | 76,349 | 34,688 | 61,440 | 91 | 2 of 2 |
-| `modulate` | 2 | 396,202 | 427,008 | 98,304 | 352 | 5 of 5 |
-| `relu_after_residual` | 3 | 595,069 | 735,552 | 77,824 | 654 | 6 of 10 |
-| `rope` | 1 | 297,612 | 336,896 | 65,536 | 360 | 6 of 11 |
-| `add_inputs` | 1 | 495,634 | 508,928 | 147,456 | 960 | 3 of 3 |
-| `add_residual` | 1 | 428,343 | 459,776 | 98,304 | 960 | 3 of 3 |
-| `qlinear` | 1 | 604,055 | 786,432 | 32,768 | 1,168 | 2 of 2 |
-| `gelu_tanh_input` | 1 | 997,122 | 1,246,208 | 98,304 | 1,696 | 3 of 3 |
-| `gelu_tanh` | 1 | 1,060,550 | 1,251,328 | 165,888 | 1,744 | 3 of 3 |
-| `add_of_products` | 1 | 1,272,074 | 1,638,400 | 98,304 | 1,552 | 5 of 5 |
-| `silu_input` | 1 | 1,562,065 | 1,900,544 | 225,280 | 3,886 | 3 of 3 |
-| `silu` | 1 | 1,771,506 | 1,863,680 | 524,288 | 3,886 | 3 of 3 |
-| `mul_inputs` | 1 | 1,754,372 | 2,162,688 | 225,280 | 3,246 | 3 of 3 |
-| `mul_gate` | 1 | 1,963,803 | 2,125,824 | 524,288 | 3,246 | 3 of 3 |
-| `attention` | 2 | 304,578 | 264,384 | 106,688 | 474 | 26 of 51 |
-| `llama_attention` | 2 | 304,310 | 264,384 | 106,688 | 474 | 26 of 51 |
-| `qconv2d` | 1 | 305,963 | 377,920 | 40,960 | 400 | 2 of 5 |
-| `relu` | 1 | 306,029 | 377,920 | 40,960 | 420 | 3 of 6 |
-| `relu_after_add` | 2 | 415,915 | 480,320 | 92,160 | 450 | 4 of 7 |
-| `affine` | 2 | 453,478 | 531,520 | 92,160 | 450 | 4 of 7 |
-| `relu_after_affine` | 2 | 884,063 | 980,032 | 241,664 | 694 | 5 of 8 |
-| `silu_after_cat` | 1 | 10,626,765 | 14,004,224 | 346,112 | 14,406 | 3 of 4 |
-| `add_bias` | 2 | 4,967,983 | 4,276,224 | 2,359,296 | 20,736 | 3 of 3 |
-| `maxpool` | 1 | 734,287 | 815,232 | 198,656 | 2,084 | 3 of 7 |
-| `mul_scalar` | 1 | 873,222 | 1,044,480 | 122,880 | 1,980 | 3 of 3 |
-| `quick_gelu` | 1 | 2,309,012 | 2,052,096 | 1,040,384 | 4,848 | 5 of 5 |
+The code of this commit is that of atlas-mlir [`e369e5d9f`](https://github.com/reed-nicolas/atlas-mlir/commit/e369e5d9f38464a3f79937d2a3d8496d780eb458), but for its pins, this page, and one correction of docs and comments. Its model2MLIR also refuses a rule without a replacement, which no rule here is. The runs of this page have these commits, with model2MLIR `9530de166`, penguin-perfmodel `6184baa9c`, and atlas-torchao `eea3faeed`.
 
-`qlinear_gelu_none` and `qlinear_gelu_tanh` compile to the same image, since GELU always runs in its tanh form.
+| Run | atlas-mlir | Merlin | Inputs in penguin-perfmodel | Inputs on the chip |
+|---|---|---|---:|---:|
+| 32 small models, LLVM 24 | `94d3925d8` | `a5eff69fd` | 2 each | 1 each, for 29 of them |
+| `affine`, `attention`, and `llama_attention`, LLVM 24 | `8907e3002` | `baf0ed9d0` | 2 each | 1 each |
+| 32 small models, LLVM 23.1.2 | `8907e3002` | `baf0ed9d0` | 2 each | 1 each |
+| `decoder`, LLVM 24 | `102a02816` | `843efa76f` | 2 | 1 |
+| `gelu_tanh_after_bias`, LLVM 24 | `7538c6fd9` | `91ca062e5` | 2 | 1 |
+| `dit_step`, LLVM 24 | `7538c6fd9` | `91ca062e5` | 4 | 1 |
 
-These have no result at this revision:
+`94d3925d8` differs from the code above only in one test file, and `8907e3002` only in its pins. The runs of `baf0ed9d0` used a local commit with the same source and other tests. The atlascc of the runs with LLVM 23.1.2 is `3c2d3ce9`.
 
-- `gelu_tanh_after_bias`, passed on earlier code in 26 launches and 51,931,435 modeled cycles, and has not finished at this revision.
-- `decoder`, passed on both inputs at atlas-mlir `4adbd8f25` with Merlin `5ef9ba0b0`, in 8 launches, 45,022,658 modeled cycles, and 60,401,920 DMA bytes, with 40 operations on Atlas and 25 on the host.
-- `dit_step`, passed the check of the deploy on its four inputs at atlas-mlir `4b909902d` with Merlin `c8dab9a53`, in 112 launches and 99,927,760 modeled cycles, and two of the four were also simulated with `atlascc run`.
-- `smolvla_denoise`, no finished run.
-- `tinyllama`, cannot run as it is, since its weights take 986.5 MiB and the DDR window has 768 MiB.
+Merlin has a repair after `a5eff69fd`. It changes the host programs of the three models in the second row, which have equal launches, modeled cycles, and DMA with it, and the table below has their chip times with it. The host regions of the other 29 models compile to equal objects. One line of the repair came after `baf0ed9d0`. It changes none of the 39 host objects of these models, with LLVM 24 and with 23.1.2. All chip times are of one evening, and a second run of the 32 programs before the repair differs by at most 3.2 percent for any model.
 
-## AMD hosts
+The host programs of this page were built with a development version of LLVM, 24.0.0git at `eec153d7`. `setup.sh` of atlascc installs LLVM 23.1.2. With it, all 32 small models were deployed again. Their Atlas programs equal those of the table byte for byte, and they pass on both inputs in penguin-perfmodel and in simulation. On the chip they take 1.990 s together, against 1.991 s with LLVM 24. Every model above 2 ms is within 0.5 percent of the time in the table, and the six shorter ones within 4.7 percent. `decoder`, `gelu_tanh_after_bias`, and `dit_step` were not repeated with it.
 
-On an AMD EPYC 9274F, `atlascc deploy` refuses the stored exports of `qlinear`, `add_bias`, `mul_gate`, `mul_inputs`, `silu`, and `silu_input`. The unchanged PyTorch graph gives another output there than the one that was recorded with the export on an Intel host. The cause is not proven. A linear layer that was exported on that AMD host itself deploys there and passes.
+Two limits of LLVM 23.1.2 stop a deployment, and no model of the table meets them. A host region that also computes with BF16 can call a helper that `deploy` refuses, and `mlir-opt` crashes when two results of a program share one buffer.
 
-## RTL simulation
+| Model | Launches | Modeled cycles | DMA load | DMA store | Calls | On Atlas | Chip with LLVM 24, ms | Earlier compiler, ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `qlinear_silu` | 1 | 4,396 | 3,072 | 2,048 | 9 | 3 of 3 | 0.32 | 0.73 |
+| `qlinear_gelu_none` | 1 | 4,567 | 3,072 | 2,048 | 12 | 3 of 3 | 0.30 | 0.74 |
+| `qlinear_gelu_tanh` | 1 | 4,567 | 3,072 | 2,048 | 12 | 3 of 3 | 0.31 | 0.75 |
+| `two_mlp` | 1 | 6,163 | 4,224 | 2,048 | 10 | 6 of 6 | 0.35 | 0.74 |
+| `torchao_linear` | 1 | 6,566 | 4,224 | 4,096 | 7 | 2 of 2 | 0.49 | 0.90 |
+| `mlp_cumsum_mlp` | 1 | 36,964 | 6,272 | 2,048 | 426 | 7 of 7 | 0.58 | 1.3 |
+| `qlinear_k32` | 1 | 75,177 | 34,688 | 61,440 | 91 | 2 of 2 | 2.2 | 5.5 |
+| `attention` | 2 | 302,854 | 264,384 | 106,688 | 474 | 26 of 51 | 17.0 | 121 |
+| `llama_attention` | 2 | 302,881 | 264,384 | 106,688 | 474 | 26 of 51 | 17.0 | 121 |
+| `qconv2d` | 1 | 305,913 | 377,920 | 40,960 | 400 | 2 of 5 | 92 | 97 |
+| `relu` | 1 | 305,979 | 377,920 | 40,960 | 420 | 3 of 6 | 82 | 96 |
+| `rope` | 1 | 306,680 | 336,896 | 65,536 | 360 | 6 of 11 | 13.1 | 56 |
+| `affine` | 1 | 311,725 | 386,112 | 40,960 | 440 | 4 of 7 | 89 | 105 |
+| `relu_after_residual` | 2 | 328,971 | 434,496 | 10,240 | 258 | 6 of 10 | 17.0 | 22 |
+| `relu_after_add` | 1 | 335,828 | 418,880 | 40,960 | 440 | 4 of 7 | 87 | 102 |
+| `modulate` | 1 | 348,783 | 394,240 | 65,536 | 352 | 5 of 5 | 18.3 | 42 |
+| `add_residual` | 1 | 425,225 | 459,776 | 98,304 | 960 | 3 of 3 | 30 | 118 |
+| `add_inputs` | 1 | 494,564 | 508,928 | 147,456 | 960 | 3 of 3 | 33 | 118 |
+| `qlinear` | 1 | 604,057 | 786,432 | 32,768 | 1,168 | 2 of 2 | 29 | 126 |
+| `maxpool` | 1 | 698,062 | 789,568 | 174,080 | 2,084 | 3 of 7 | 203 | 543 |
+| `mul_scalar` | 1 | 873,224 | 1,044,480 | 122,880 | 1,980 | 3 of 3 | 32 | 296 |
+| `relu_after_affine` | 2 | 884,013 | 980,032 | 241,664 | 694 | 5 of 8 | 176 | 161 |
+| `gelu_tanh_input` | 1 | 996,052 | 1,246,208 | 98,304 | 1,696 | 3 of 3 | 32 | 121 |
+| `gelu_tanh` | 1 | 1,001,774 | 1,085,440 | 131,072 | 1,744 | 3 of 3 | 33 | 162 |
+| `quick_gelu` | 1 | 1,231,737 | 1,150,976 | 393,216 | 4,848 | 5 of 5 | 56 | 1,030 |
+| `add_of_products` | 1 | 1,272,065 | 1,638,400 | 98,304 | 1,552 | 5 of 5 | 119 | 248 |
+| `silu` | 1 | 1,438,524 | 1,601,536 | 262,144 | 3,886 | 3 of 3 | 55 | 381 |
+| `silu_input` | 1 | 1,562,067 | 1,900,544 | 225,280 | 3,886 | 3 of 3 | 56 | 289 |
+| `mul_gate` | 1 | 1,608,186 | 1,863,680 | 262,144 | 3,246 | 3 of 3 | 78 | 387 |
+| `mul_inputs` | 1 | 1,754,374 | 2,162,688 | 225,280 | 3,246 | 3 of 3 | 86 | 300 |
+| `add_bias` | 1 | 3,854,107 | 3,489,792 | 1,572,864 | 20,736 | 3 of 3 | 259 | 2,850 |
+| `silu_after_cat` | 1 | 10,620,335 | 14,004,224 | 346,112 | 14,406 | 3 of 4 | 277 | 793 |
 
-Three of the models also passed in RTL simulation with programs of atlas-mlir `4adbd8f25`, which are the programs of the table above. One input returned the golden bytes, and with one byte of it changed the run returned exactly the other bytes that penguin-perfmodel gives. They are:
+Calls are the placed tiles and lanes. The column before the times counts the operations of the source model that run on Atlas.
 
-- `attention`
-- `rope`
-- `qlinear`
+## The large models at earlier commits
 
-Ten more passed in the same way with programs of earlier revisions:
+| Model | Commit | Inputs | Launches | Modeled cycles | DMA load | DMA store | On Atlas | Chip, ms | Earlier compiler, ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `decoder` | [`102a02816`](https://github.com/reed-nicolas/atlas-mlir/commit/102a02816719cf1b454e6e9616fc5cc8ee78c157) | 2 | 7 | 44,272,460 | 52,894,720 | 6,458,624 | 40 of 65 | 1,640 | 12,500 |
+| `dit_step` | [`7538c6fd9`](https://github.com/reed-nicolas/atlas-mlir/commit/7538c6fd959ca2bcc4286c4f63e90b3ffd82a20d) | 4 | 16 | 85,434,764 | 108,151,872 | 5,659,136 | 259 of 441 | 6,090 | not run |
+| `gelu_tanh_after_bias` | [`7538c6fd9`](https://github.com/reed-nicolas/atlas-mlir/commit/7538c6fd959ca2bcc4286c4f63e90b3ffd82a20d) | 2 | 25 | 51,930,320 | 35,782,656 | 18,087,936 | 7 of 7 | 3,580 | not run |
 
-- `llama_attention`
-- `relu_after_residual`
-- `qconv2d`
-- `modulate`
-- `qlinear_gelu_tanh`
-- `add_of_products`
-- `add_inputs`
-- `mul_inputs`
-- `silu`
-- `quick_gelu`
+## The two without a result
+
+A plain run of the exports of `smolvla_denoise` and `tinyllama` did not give their recorded outputs on any host that was tried, so the expected outputs are recorded again from the unchanged model. For `smolvla_denoise`, another summation order in the BF16 linears gives the recorded outputs exactly, for the inputs that were checked. For `tinyllama` no such order is known.
+
+- In a diagnostic run, `smolvla_denoise` matched such an output for one of its four inputs, in penguin-perfmodel and once on the chip, where it took 23.8 s. It is not counted, and that program cannot be rebuilt from public commits, since it used a local Merlin commit and a patched xDSL.
+- `tinyllama` has not run with this compiler. Its weights take 1,051 MiB, and the board's design declares 1,024 MiB of memory.
+
+## Exports from another processor
+
+`atlascc deploy` first replays the unchanged PyTorch graph on the host, and refuses the export when an output differs from the recorded one. Host replay matched the saved outputs for 35 of 35 exports on an Intel Xeon Gold 6338 and for 26 of 35 on an AMD EPYC 9274F, which refuses `qlinear`, `add_bias`, `mul_gate`, `mul_inputs`, `silu`, `silu_input`, `gelu_tanh_after_bias`, `decoder`, and `dit_step`.
+
+PyTorch computes its matrix products with oneDNN, which picks its kernels by the instructions of the processor. The likely cause is that it picks kernels on the AMD host that the Intel host cannot run, and that these round a few values differently. For an export that was made on a processor without AVX512_BF16, set `ONEDNN_MAX_CPU_ISA=AVX512_CORE_VNNI` for that deploy alone. The setting raised the matches on the AMD host to 34 of 35. The first six listed above were also deployed and passed there with it, at `731d91a07` and with the programs of that commit. In `dit_step` one linear layer with a single input row still rounds differently, and the reason is not known.
+
+Do not set it for an export that was made on such an AMD host itself. A linear layer that was exported there deploys and passes without the setting, and is refused with it.
