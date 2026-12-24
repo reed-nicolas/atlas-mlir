@@ -6,14 +6,26 @@ import subprocess
 
 import pytest
 
+import penguin_model
 
 TOOLS = Path(os.environ.get('ATLAS_OOT_BIN_DIR', 'build/bin'))
 NATIVE = bool(os.environ.get('ATLAS_OOT_BIN_DIR'))
+EXAMPLES = Path(__file__).parent / 'examples'
 
 
 def tool(name, source, *options):
     return subprocess.run([str(TOOLS/name), *options, '-'], input=source,
                           capture_output=True, text=True)
+
+
+def two_functions(name):
+    """An example with its function a second time, under another name and with another output address."""
+    head, function = (EXAMPLES / name).read_text().rsplit('\n}', 1)[0].split('\n', 1)
+    second = function
+    for old, new in (('@first', '@second'), ('2415984640', '2415986688'), ('-1878982656', '-1878980608')):
+        assert second.count(old) == 1
+        second = second.replace(old, new)
+    return '\n'.join((head, function, second, '}\n'))
 
 
 def copy_stages(count=3):
@@ -141,31 +153,53 @@ def test_every_incoming_address_is_checked_including_unaligned_interior():
         assert 'bounded DMA address' in refused.stderr
 
 
-def execute(tmp_path, program, initial, trial):
+def execute(program, initial):
     binary = b''.join(row['word_u32'].to_bytes(4,'little') for row in program['instructions'])
-    (tmp_path/'program.bin').write_bytes(binary)
-    (tmp_path/'config.json').write_text(json.dumps(dict(numerics='rtl',compute='cpu',
-        pack_layout='register_rows',dram_base=0x90000000,dram_size=len(initial))))
-    (tmp_path/'initial.bin').write_bytes(initial)
-    out = tmp_path/f'state{trial}'
-    result = subprocess.run([os.environ['ATLAS_RUST_NPU_MODEL'],str(tmp_path/'program.bin'),
-        '--config',str(tmp_path/'config.json'),'--load',f'{0x90000000}:{tmp_path/"initial.bin"}',
-        '--dump-state',str(out)],capture_output=True,check=True)
-    report = json.loads(result.stdout)
-    assert report['completed'] and report['halt_reason'] == 'ecall'
-    return b''.join((out/f'dram_{address:016x}.bin').read_bytes()
-                   for address in range(0x90000000,0x90000000+len(initial),4096))
+    run, memory = penguin_model.run_at(binary, 0x90000000, initial, max_cycles=1000000, interlocked=True)
+    assert run.halted and run.halt == 'ecall', (run.stop, run.halt, run.error)
+    return memory
 
 
-@pytest.mark.skipif(not NATIVE or not os.environ.get('ATLAS_RUST_NPU_MODEL'),
-                    reason='select Atlas tools and Rust')
+@pytest.mark.skipif(not NATIVE or not os.environ.get('ATLAS_PENGUIN_ROOT'),
+                    reason='select Atlas tools and penguin-perfmodel')
 @pytest.mark.parametrize('pipeline', ['--atlas-compile-unscheduled',
                                      '--atlas-compile=enhanced-virtual-scheduling=true'])
-def test_shared_copies_run_once_with_distinct_inputs_and_guarded_outputs(tmp_path, pipeline):
+def test_shared_copies_run_once_with_distinct_inputs_and_guarded_outputs(pipeline):
     _, _, program = compile_program(copy_stages(), True, pipeline)
     for trial in range(3):
         initial = bytes((i*17+trial*23+i//256)%256 for i in range(32768))
         expected = bytearray(initial)
         expected[16384:16384+6144] = initial[:6144]
-        actual = execute(tmp_path, program, initial, trial)
+        actual = execute(program, initial)
         assert actual == expected
+
+
+@pytest.mark.skipif(not NATIVE, reason='select Atlas tools')
+def test_shared_nested_k_loops_reduce_encoded_image_size():
+    source = two_functions('nested_k_sharing.mlir')
+    plain, _, before = compile_program(source, False)
+    shared, machine, after = compile_program(source, True)
+    assert shared.count('"atlas.virtual_mxu_reset"')*2 == plain.count('"atlas.virtual_mxu_reset"')
+    assert len(after['instructions']) < len(before['instructions'])
+    from atlas_test_fixtures.restoration_budget import instruction_bound
+    assert instruction_bound(shared, machine, after, max_instructions=1000000)['admitted']
+
+
+@pytest.mark.skipif(not NATIVE, reason='select Atlas tools')
+def test_loop_bounds_stay_literal_and_shared_image_obeys_the_code_budget():
+    changed = two_functions('literal_k_sharing.mlir').replace('%k_count = arith.constant 2',
+                                            '%k_count = arith.constant 3',1)
+    shared = tool('atlas-opt',changed,'--compose-atlas-program=share-bodies=true')
+    plain = tool('atlas-opt',changed,'--compose-atlas-program')
+    assert shared.returncode == plain.returncode == 0
+    assert shared.stdout == plain.stdout
+    source = two_functions('nested_k_sharing.mlir').replace('atlas.input_dram_base',
+        'atlas.program_size_limit_bytes = 1600 : i64, atlas.input_dram_base')
+    assert source.count('atlas.program_size_limit_bytes = 1600 : i64') == 2
+    _, _, program = compile_program(source,True)
+    assert len(program['instructions'])*4 <= 1600
+    refused = tool('atlas-opt',source,'--compose-atlas-program','--atlas-compile-unscheduled')
+    assert refused.returncode != 0
+    refused = tool('atlas-opt',source.replace('1600 : i64','1024 : i64'),
+                   '--compose-atlas-program=share-bodies=true','--atlas-compile-unscheduled')
+    assert refused.returncode != 0
