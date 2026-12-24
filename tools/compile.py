@@ -156,7 +156,7 @@ def checked_input(source: Path, context: dict):
 
 
 def gathered_windows(dispatches, gathers):
-    """The windows that an image gathers and the exponent byte of its PACKs, which are all that it holds."""
+    """The windows that an image gathers, the exponent byte of its PACKs, which are all that it holds, and their layout."""
     from merlin.compiler.interface.moves import trace
 
     (*packs, last), (gather, *more) = dispatches, gathers
@@ -172,7 +172,7 @@ def gathered_windows(dispatches, gathers):
     window = virtual_gather.window(gather.block, trace(gather.block))
     if window is None or window.tiles[0] != len(packs):
         raise ValueError("a gather image takes the windows of one image that fits its slots")
-    return window, *scales
+    return window, *scales, all("atlas.dense_rows" in row.function.attributes for row in packs)
 
 
 def mxu0_operands(module, tiles, vectors, design):
@@ -645,7 +645,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path) -
             raise ValueError("emitted image exceeds selected instruction memory capacity")
         if looped:
             if gather:
-                check_gather(image, abi, *gather)
+                check_gather(image, abi, *gather[:2])
             else:
                 check_loop((work / "tile.mlir").read_text(), image, abi)
         dma = check_binary(image)

@@ -31,9 +31,9 @@ SPREAD = Window(3, (17, 15), (4, 3), (2, 1), (1, 0), (1, 1), (2, 1),
                 Spread((3, 5), (4, 4), (5, 4), (4, 0, 9, 14, 1, 13, 2, 3, 19, 5, 6, 11, 18, 7, 8, 10, 15, 12, 17, 16)))
 
 
-def gather(directory, window):
+def gather(directory, window, dense=True):
     """Compile the image of one window shape and return its words and ports."""
-    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE)
+    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE, dense)
     (directory / "virtual.mlir").write_text(virtual)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "virtual.mlir", "--atlas-compile=mxu-pack-relayout=false", "-o",
                     "machine.mlir"], cwd=directory, check=True)
@@ -45,9 +45,12 @@ def gather(directory, window):
     Window(40, (6, 7), (3, 3), (1, 1), (0, 0), (1, 1)),   # 360 codes in a window, 12 tiles in a band
     Window(1, (40, 40), (5, 5), (2, 2), (0, 0), (1, 1)),  # an image of two tiles, and a last band that is not full
     SPREAD,
+    Window(5, (7, 45), (2, 3), (1, 2), (1, 0), (1, 1), (0, 2), cut=True),  # 35 lines in two by two tiles
+    Window(32, (49, 49), (3, 3), (2, 2), (1, 1), (1, 1), cut=True),  # an image of more than half of the slots
 ])
-def test_every_code_reaches_its_place(tmp_path, window):
-    image, abi = gather(tmp_path, window)
+@pytest.mark.parametrize("dense", [True, False], ids=["host", "image"])
+def test_every_code_reaches_its_place(tmp_path, window, dense):
+    image, abi = gather(tmp_path, window, dense)
     assert window.fits() and len(image) // 4 <= window.words
     native.check_gather(image, abi, window, SCALE)
     # A launch can move the image, since it can follow the path to each of its transfers.
@@ -133,6 +136,17 @@ class _Pooled(torch.nn.Module):
 
     def forward(self, x):
         return self.pool(self.conv(x))
+
+
+class _Lines(torch.nn.Module):
+    """A convolution of the tiles of a ReLU, which hold lines of the image."""
+
+    def __init__(self, channels=4):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(channels, 8, 3, padding=1)
+
+    def forward(self, x):
+        return self.conv(torch.nn.functional.relu(x))
 
 
 def _deploy(path, build, shapes):
@@ -248,9 +262,21 @@ def test_the_windows_before_a_maximum_are_gathered(tmp_path):
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
     assert record["placed"]["gathers"] == {"marked": 1, "placed": 1}
     context = json.loads((root / "lowered/forward/context.json").read_text())
-    (window, _), = filter(None, (native.checked_input(path, context)[-2]
+    (window, *_), = filter(None, (native.checked_input(path, context)[-2]
                                  for path in (root / "compiled").glob("*/slice.mlir")))
     assert window.spread.grid == (12, 2) and window.tiles == (3, 24, 1)
+
+
+@pytest.mark.parametrize("shape, tiles", [((4, 13, 40), (4, 17, 2)), ((1, 32, 32), (1, 32, 1))], ids=["lines", "one"])
+def test_the_windows_of_the_tiles_of_an_image_are_gathered(tmp_path, shape, tiles):
+    root, _ = _deploy(tmp_path, lambda: _Lines(shape[0]), [(1, *shape)])
+    record = json.loads((root / "kit/qualification/check.json").read_text())
+    assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    assert record["placed"]["gathers"] == {"marked": 1, "placed": 1}
+    context = json.loads((root / "lowered/forward/context.json").read_text())
+    (window, _, dense), = filter(None, (native.checked_input(path, context)[-2]
+                                        for path in (root / "compiled").glob("*/slice.mlir")))
+    assert window.tiles == tiles and window.cut == (tiles[0] > 1) and not dense
 
 
 def test_the_deploy_compares_a_gather_and_its_cut_with_the_captured_program():

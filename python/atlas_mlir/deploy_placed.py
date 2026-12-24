@@ -162,19 +162,20 @@ def gathered(nodes, env, regions, moves, raw):
     """Return for each image of moves its cut, which is a captured value with its tiles and readers, and its codes.
 
     Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles that zeros
-    complete, and returns what the captured PACKs of the moved tiles return.
+    complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
+    tiles, and there is no cut.
     """
     _, source = _lowered_values(nodes, env, regions)
     constants = unnamed_constants(nodes, regions)
     found = {}
     for symbol, names in moves.items():
         inside = [n for n in nodes if n.name in names]
-        value, = dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
-                               if a.name not in names and a not in constants)
+        values = list(dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
+                                    if a.name not in names and a not in constants))
         packs = {user for n in inside for user in n.users if user.name not in names}
-        data = raw(env[value])
-        tiles = [data[at:at + BF16_TILE_BYTES].ljust(BF16_TILE_BYTES, b'\0') for at in range(0, len(data), BF16_TILE_BYTES)]
-        found[symbol] = (value, tiles, names), [raw(env[n]) for n in nodes if n in packs]
+        tiles = [data[at:at + BF16_TILE_BYTES].ljust(BF16_TILE_BYTES, b'\0') for data in (raw(env[v]) for v in values)
+                 for at in range(0, len(data), BF16_TILE_BYTES)]
+        found[symbol] = (values[0] if len(values) == 1 else None, tiles, names), [raw(env[n]) for n in nodes if n in packs]
     return found
 
 
@@ -695,7 +696,7 @@ class PlacedStages:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
                 cuts = gathered(nodes, engine.env, self.regions, self.moves, raw)
                 differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
-                                            [cut for cut, _ in cuts.values()])
+                                            [cut for cut, _ in cuts.values() if cut[0] is not None])
                 for group, call in zip(self.groups, trace, strict=True):
                     if group['symbol'] in cuts:
                         (_, tiles, _), codes = cuts[group['symbol']]
