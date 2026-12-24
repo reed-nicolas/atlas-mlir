@@ -1115,15 +1115,16 @@ def _panelize(graph, signature, constants, origins, cut, trade, shape):
         sign = signs.setdefault(content, len(signs))
         whole.update((node, sign) for tile in chain for node in (tile, *tile.all_input_nodes))
     for node in list(graph.nodes):
-        if (node.target == aten.slice.Tensor and len(node.args) == 4 and node.args[1] == 0
-                and 0 <= node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[0]):
-            # Rows of tiles that hold the same lanes of one source and the same padding are taken once, for example one
-            # row for all rows, or a key that heads share. Lowering merges equal exponent calls, and an image runs a
-            # chain straight, so rows that an exponent reads are taken once only when their whole chains are equal.
-            source, _, first, stop = node.args
-            rows = number(source)[first:stop].numpy().tobytes()
-            same = repeated.setdefault((source, rows, whole.get(node)), first)
-            node.args = (source, 0, same, same + stop - first)
+        if (node.target == aten.slice.Tensor and len(node.args) == 4 and node.args[1] in (0, 1)
+                and 0 <= node.args[2] < node.args[3] <= node.args[0].meta["val"].shape[node.args[1]]):
+            # Rows or columns of tiles that hold the same lanes of one source and the same padding are taken once, for
+            # example one row for all rows, one scale for a head, or a key that heads share. Lowering merges equal
+            # exponent calls, and an image runs a chain straight, so tiles that an exponent reads are taken once only
+            # when their whole chains are equal.
+            source, dim, first, stop = node.args
+            lanes = number(source).narrow(dim, first, stop - first).numpy().tobytes()
+            same = repeated.setdefault((source, dim, lanes, whole.get(node)), first)
+            node.args = (source, dim, same, same + stop - first)
         # Lowering shares equal layout calls, for example when two lanes split one operand.
         if node.target in (aten.reshape.default, aten.expand.default, aten.pad.default, aten.slice.Tensor):
             shared = layouts.setdefault((node.target, str(node.args), str(node.kwargs)), node)

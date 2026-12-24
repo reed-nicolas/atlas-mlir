@@ -2077,6 +2077,35 @@ def test_rows_of_tiles_are_taken_once_only_with_the_same_padding():
     assert not clean[24:].isnan().any() and kept[24:].isnan().all()
 
 
+@pytest.mark.parametrize("fault", [None, (0, 1)], ids="right swapped".split())
+def test_tiles_that_repeat_one_number_are_taken_once_in_rows_and_columns(fault):
+    """Each head has a scale of its own on 80 rows and 112 columns, over zeros up to whole tiles.
+
+    Its twelve tiles are four, since those at the end hold zeros beside the scale. The first two calls read the scales
+    of the two heads. They are joined, so the check of the sites reads them all and sees these two swapped.
+    """
+    def scaled(x, y):
+        scales = torch.nn.functional.pad(y[..., -1:].expand(2, 80, 112), (0, 16, 0, 16))
+        tiles = [*zip(*map(export_capture._split, (x, scales)), strict=True)]
+        return torch.cat([_call.mul_bf16(*tiles[12 * head + tile]) for tile in range(12) for head in range(2)])
+
+    # The planted words end before the last lane of each head, so the scales are two finite numbers.
+    lanes = _panelized(lambda step, x, y: step(scaled, x, y), (2, 96, 128), (2, 1, 16), fault=fault)
+    if not fault:
+        (calls,) = lanes
+        assert len(calls) == 24 and len({call.args[1] for call in calls}) == 8
+
+
+def test_columns_of_zeros_are_not_taken_for_rows_of_zeros():
+    """Only the upper right quarter of the source is live, and its left columns and lower rows hold equal words."""
+    def halves(x):
+        x = torch.nn.functional.pad(x, (32, 0, 0, 32))
+        tiles = *export_capture._split(x[:, :32]), *export_capture._split(x[32:64])
+        return torch.cat([_call.mul_bf16(tile, tile) for tile in tiles])
+
+    _panelized(lambda step, x: step(halves, x), (32, 32))
+
+
 @pytest.mark.parametrize("heads, rows, alone, copies", [
     (4, 32, False, 1), (128, 1, False, 32), (8, 24, False, 4), (3, 32, True, 3)], ids="one rows heads alone".split())
 def test_the_host_repeats_a_value_only_as_often_as_its_tiles_reach(heads, rows, alone, copies):
