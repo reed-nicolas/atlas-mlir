@@ -179,12 +179,12 @@ Value emitLane(OpBuilder &b, Operation *tile, llvm::function_ref<Value(Value)> v
 
 // Recover a product rectangle: every chain multiplies one row of activation tiles with one column of weight
 // tiles, all chains have the same K, and each row meets each column once. Behind its products a chain has lanes, which
-// read its values, literals, and ports. `chainOf` maps each value to its chain.
+// read its values, literals, and ports, and it may end with a pack. `chainOf` maps each value to its chain.
 bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVectorImpl<Chain> &chains,
                       llvm::DenseMap<Value, unsigned> &chainOf, unsigned &rows, unsigned &columns) {
   for (Operation *tile : tiles) {
-    if (auto pack = dyn_cast<PackFP8Op>(tile)) {
-      if (!isa<BlockArgument>(pack.getInput()) || !pack.getInput().hasOneUse())
+    if (auto pack = dyn_cast<PackFP8Op>(tile); pack && isa<BlockArgument>(pack.getInput())) {
+      if (!pack.getInput().hasOneUse())
         return false;
       continue;
     }
@@ -210,7 +210,7 @@ bool productRectangle(ArrayRef<Operation *> tiles, func::ReturnOp ret, SmallVect
       chain.activations.push_back(activation);
       chain.weights.push_back(weight);
       chain.product = tile->getResult(0);
-    } else if (isa<ScaleOp, BiasOp, ReluOp, BinaryOp, UnaryOp>(tile)) {
+    } else if (isa<ScaleOp, BiasOp, ReluOp, BinaryOp, UnaryOp, PackFP8Op>(tile)) {
       for (Value v : tile->getOperands()) {
         if (v.getDefiningOp<SplatOp>() || isa<BlockArgument>(v))
           continue;
@@ -603,7 +603,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.heldBase + i * at.heldBytes;
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
       at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.streamedBase + i * at.streamedBytes;
-    bool packed = at.heldBytes != kAtlasRegisterBytes || at.streamedBytes != kAtlasRegisterBytes;
+    bool packed = !source.getOps<PackFP8Op>().empty();
     VirtualAllocationPlan plan;
     uint64_t rowWindow = (packed ? plan.fixed().packWord - plan.fixed().inputWord : plan.fixed().inputWindowWords) *
                          uint64_t(kAtlasRegisterBytes / kAtlasRegisterWords) / kAtlasBF16TileBytes;
@@ -728,7 +728,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
           port = loadPort(c, at, v, op->getLoc());
         return port;
       };
-      Value value = emitLane(c.b, op, valueOf, factors);
+      auto pack = dyn_cast<PackFP8Op>(op);
+      Value value = pack ? packed(c.b, pack, valueOf(pack.getInput())) : emitLane(c.b, op, valueOf, factors);
       values[op->getResult(0)] = value;
     }
     return values.lookup(chain.result);
@@ -841,8 +842,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       for (unsigned h = 0; h < at.held; ++h) {
         Value value = emitTail(c, at, *at.grid[h * at.streamed + s], partials[h], factors, ports);
         Value to = c.offset(resultAt, uint64_t(h) * at.streamed * kResultStep);
-        c.state = VirtualDMAStoreBF16Op::create(b, loc, token, c.state, value, to, c.constant(kAtlasBF16TileBytes))
-                      .getNext();
+        c.state = value.getType() == c.fp8
+                      ? VirtualDMAStoreFP8Op::create(b, loc, token, c.state, value, to, c.constant(kAtlasRegisterBytes))
+                            .getNext()
+                      : VirtualDMAStoreBF16Op::create(b, loc, token, c.state, value, to,
+                                                      c.constant(kAtlasBF16TileBytes)).getNext();
       }
       cf::BranchOp::create(b, loc, next, ValueRange{c.state});
     };

@@ -2339,20 +2339,64 @@ def test_a_refused_loop_loses_its_packs_and_then_its_tails(deployed):
     assert _spans(plan)[:2] == [[(0, 16)], [(16, 272)]] and sorted(i for image in plan for i in image) == [*range(end)]
 
 
-def _packed_between(design, pack, rows, columns, depth):
+def _packed_between(design, pack, rows, columns, depth, lanes=()):
     """A grid in which a PACK reads each result right behind its chain, the calls of the grid, and what is packed."""
     from merlin.compiler.placement import outlined
 
-    module = ir.parse(_grid(design, rows, columns, depth))
+    module = ir.parse(_with_lanes(design, _grid(design, rows, columns, depth), lanes))
     block, placed, made = ir.entry_function(module).body.block, outlined.dispatches(module), []
-    for row in placed[depth - 1::depth]:
-        call = outlined.insert(module, [row.call.results[0]], [placed[0].call.operands[0].type],
-                               pack.function.body.clone(), pack.attributes)
-        block.insert_op_after(call, row.call)
+    for value in list(block.last_op.operands):
+        call = outlined.insert(module, [value], [placed[0].call.operands[0].type], pack.function.body.clone(), pack.attributes)
+        block.insert_op_after(call, value.owner)
         made.append(call.results[0])
     block.last_op.operands = [*block.last_op.operands, *made]
     ir.entry_function(module).update_function_type()
     return module, [row.call for row in placed], made
+
+
+@pytest.mark.parametrize("rows, columns", [(2, 16), (16, 2)])
+def test_a_loop_packs_its_results_where_only_their_codes_leave(deployed, tmp_path, rows, columns):
+    from atlas_mlir.image_graph import _loop_words, _looped, _ordered, _recut, gather_products, image_capacity, plan_images
+    from test_loop_image import image, lower, native
+
+    design, cases = deployed
+    capacity, products = image_capacity(design), rows * columns * 8
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+
+    def program_of(module):
+        program = PlacedProgram(ir.print_generic(module), design)
+        program, _ = _ordered(program, {tuple(gather_products(program, capacity)): "program"}, design)
+        return program, _looped(program, program.dispatches, capacity)
+
+    module, _, made = _packed_between(design, pack, rows, columns, 8)
+    assert program_of(module)[1] is None  # a loop stores one result for each chain, and here the products leave too
+    ir.entry_function(module).body.block.last_op.operands = made
+    ir.entry_function(module).update_function_type()
+    program, chains = program_of(module)
+    loop, = plan_images(program, capacity)
+    _, slices, _ = program.image_graph({loop: "atlas_image_0"})
+    virtual, abi = lower(tmp_path, native.lower_placed_tiles(slices["atlas_image_0"], [])[0])
+    words = len(image(tmp_path, virtual)) // 4
+    assert "loop" in abi and words < _loop_words(program.dispatches, chains, capacity) < words * 1.4
+    # If the compiler refuses this loop, the packs get images of their own.
+    assert _spans(_recut(program, {loop: "loop"}, {"loop"}, capacity))[0] == [(0, products)]
+
+
+def test_a_pack_far_from_the_scale_of_its_chain_stays_outside_the_loop(deployed):
+    from atlas_mlir.image_graph import _looped, _ordered, gather_products, image_capacity
+
+    design, cases = deployed
+    capacity = image_capacity(design)
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    module, _, made = _packed_between(design, pack, 2, 16, 8, (("scale", 0, 0x3A80),))  # 2^-10, exponent code 117
+    ir.entry_function(module).body.block.last_op.operands = made
+    ir.entry_function(module).update_function_type()
+    for code, joins in ((100, False), (101, True), (139, True), (140, False)):
+        text, count = re.subn(r"dense<-?\d+> : tensor<1x1xi8>", f"dense<{(code + 128) % 256 - 128}> : tensor<1x1xi8>",
+                              ir.print_generic(module))
+        program = PlacedProgram(text, design)
+        program, _ = _ordered(program, {tuple(gather_products(program, capacity)): "program"}, design)
+        assert count and (_looped(program, program.dispatches, capacity) is not None) == joins, code
 
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(deployed, tmp_path, monkeypatch):
@@ -3197,15 +3241,15 @@ def test_a_loop_whose_words_differ_from_its_tiles_ends_its_compile(deployed, tmp
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     context, replay, replays = cases[0]["source"].with_name("context.json"), image_compiler.replay_tiles, []
 
-    def replayed(tile_ir, wrong=0):
-        operands, (first, *rest) = replay(tile_ir)
+    def replayed(tile_ir, shift, wrong=0):
+        operands, (first, *rest) = replay(tile_ir, shift)
         replays.append(wrong)
         return operands, [bytes([first[0] ^ wrong]) + first[1:], *rest]
 
     monkeypatch.setattr(image_compiler, "replay_tiles", replayed)
     image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "right", bin_dir())
     assert replays == [0]  # the image is a loop, and it is run once
-    monkeypatch.setattr(image_compiler, "replay_tiles", lambda tile_ir: replayed(tile_ir, 1))
+    monkeypatch.setattr(image_compiler, "replay_tiles", lambda tile_ir, shift: replayed(tile_ir, shift, 1))
     with pytest.raises(ValueError, match="result 0 of the looped image differs from a replay of its placed tiles"):
         image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "wrong", bin_dir())
     assert replays == [0, 1]

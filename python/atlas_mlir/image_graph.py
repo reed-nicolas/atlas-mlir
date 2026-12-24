@@ -232,7 +232,9 @@ def _chains(rows):
 def _tails(rows, chains):
     """The lanes behind the chains of an image, for each chain, or None if a loop cannot run them at its end.
 
-    A lane reads values of one chain, immediates, and tiles from outside the image, on whole BF16 tiles.
+    A lane reads values of one chain, immediates, and tiles from outside the image, on whole BF16 tiles. A pack joins
+    only with an exponent that a live layer has: 0 to 20 above its chain's scale in real exports. Far from that every
+    code is zero or clamped, as behind a layer that stayed dead in calibration, and the check of the loop sees no fault.
     """
     inside = {row.call for row in rows}
     calls = {row.call: line for line, chain in enumerate(chains) for row in rows[chain["first"]:chain["end"]]}
@@ -244,6 +246,12 @@ def _tails(rows, chains):
         if not _is_lane(row) or len(lines) != 1 or None in lines:
             return None
         line = calls[row.call] = lines.pop()
+        if row.mapping == "pack_fp8":
+            # The first immediate scale is the chain's own. Later ones are constants of an activation.
+            scale = next((lane.immediate_bits for name, lane, *_ in (*chains[line]["finish"], *tails[line])
+                          if name == "scale" and lane.immediate_bits is not None), 0x3F80)
+            if not -16 <= _lane(row).scale_code - (scale >> 7 & 0xFF) <= 22:
+                return None
         tails[line] += (row.mapping, _lane(row), *(place.get(v, v) for v in operands)),
         place[row.call.results[0]] = len(chains[line]["finish"]) + len(tails[line])
     return tails
@@ -260,9 +268,11 @@ def _lane(row):
 
 
 def _is_lane(row):
-    """Whether a call runs lane by lane from BF16 tiles to one, unlike a pack, a transpose, an exponent, or a sum of rows."""
-    return (row.is_elementwise and all(v.type.element_type == bf16 for v in (*row.call.operands, *row.call.results))
-            and not _lane(row).operation.startswith("row_"))
+    """Whether a loop can run a call behind a chain, as a lane from BF16 tiles to one or as a pack, and not a transpose,
+    an exponent, or a sum of rows."""
+    return row.mapping == "pack_fp8" or (
+        row.is_elementwise and all(v.type.element_type == bf16 for v in (*row.call.operands, *row.call.results))
+        and not _lane(row).operation.startswith("row_"))
 
 
 def _products(rows):
@@ -408,9 +418,10 @@ def _loop_words(rows, chains, capacity):
     ends, side = _ends(chains, capacity)
     held, steps = len({c[side] for c in chains}), len(chains[0]["row"])
     line = {v.owner for v in chains[0]["row"]}
-    packs = rows if side == "row" else [row for row in rows if row.call in line]
+    packs = rows[:chains[0]["first"]] if side == "row" else [row for row in rows if row.call in line]
     return (100 + 23 * held * steps + _pack_words(packs, 50) + 8 * len(ends)
             + sum(20 + 12 * held + 2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) + 2 * passed
+                  + 50 * sum(lane[0] == "pack_fp8" for c in end for lane in c["tail"])
                   for end, passed in _shared(ends, chains, capacity)))
 
 

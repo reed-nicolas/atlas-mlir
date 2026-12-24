@@ -445,10 +445,11 @@ def chain_lengths(calls):
     return lengths
 
 
-def replay_tiles(tile_ir):
+def replay_tiles(tile_ir, shift=0):
     """Random operands for the ports of placed tiles, and the results of the tiles on them.
 
     The operands are random, so no two tiles are equal and the order of the K steps changes the rounding.
+    SHIFT moves the exponents of both factors of a product, and so twice as far those of the tiles that its lanes read.
     """
     import numpy as np
     from merlin.compiler.frontend.ir import entry_function
@@ -474,13 +475,14 @@ def replay_tiles(tile_ir):
     for port in block.args:
         shape = port.type.get_shape()
         sign, fraction = random.integers(0, 2, shape), random.integers(0, 128, shape)
+        factor = lambda: np.clip(random.integers(5, 11, shape) + shift, 0, 14)
         if isinstance(port.type.element_type, Float8E4M3FNType):
-            values[port] = (sign << 7 | random.integers(5, 11, shape) << 3 | fraction & 7).astype(np.uint8)
+            values[port] = (sign << 7 | factor() << 3 | fraction & 7).astype(np.uint8)
         else:
             # A pack divides by its scale, so its input lands on the same FP8 exponents.
-            exponent = (packs[port] + random.integers(-2, 4, shape) if port in packs
-                        else scaled.get(port, 127) + random.integers(3, 11, shape))
-            values[port] = (sign << 15 | exponent << 7 | fraction).astype(np.uint16)
+            exponent = (packs[port] - 7 + factor() if port in packs
+                        else scaled.get(port, 127) + random.integers(3, 11, shape) + 2 * shift)
+            values[port] = (sign << 15 | np.clip(exponent, 0, 254) << 7 | fraction).astype(np.uint16)
     for op in block.ops:
         name, operands = op_name(op), [values[v] for v in op.operands]
         if name == "atlas_tile.splat":
@@ -510,22 +512,33 @@ def replay_tiles(tile_ir):
 
 
 def check_loop(tile_ir, image, abi):
-    """Run a looped image once on random operands and compare every result with a replay of its placed tiles.
+    """Run a looped image on random operands and compare every result with a replay of its placed tiles.
 
     One word of a loop serves many tiles, so the words are judged by what they compute. The path of a loop does
-    not depend on its data, so one run covers every round.
+    not depend on its data, so one run covers every round. Only where a pack flushes or clamps a result, so that its
+    codes would hide a fault, a further run has operands that show it.
     """
     from check_compiled_tile import _execute_penguin, _logical_output
     from atlas_mlir_native.reference_eval.device import penguin
 
     model, _ = penguin()
-    operands, expected = replay_tiles(tile_ir)
     blank = [bytes(slot["bytes"]) for slot in abi["outputs"]]
-    actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
-    for index, (slot, physical, tile) in enumerate(zip(abi["outputs"], actual, expected, strict=True)):
-        if _logical_output(slot, physical) != tile:
-            raise ValueError(f"result {index} of the looped image differs from a replay of its placed tiles")
-    return timing
+    hidden = set(range(len(blank)))
+    for shift in sorted(range(-16, 17, 4), key=abs):
+        operands, expected = replay_tiles(tile_ir, shift)
+        # Codes that no other result has, 32 of them or more neither flushed nor clamped, show a wrong exponent or tile.
+        seen = {n for n, (slot, tile) in enumerate(zip(abi["outputs"], expected)) if slot["dtype"] == "bf16"
+                or expected.count(tile) == 1 and sum(7 < code & 127 < 126 for code in tile) >= 32}
+        if shift and not hidden & seen:
+            continue
+        actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+        for index, (slot, physical, tile) in enumerate(zip(abi["outputs"], actual, expected, strict=True)):
+            if _logical_output(slot, physical) != tile:
+                raise ValueError(f"result {index} of the looped image differs from a replay of its placed tiles")
+        hidden -= seen
+        if not hidden:
+            return timing
+    raise ValueError(f"no operands show whether the looped image packs its result {min(hidden)} right")
 
 
 def check_calls(design, before, after, abi):
