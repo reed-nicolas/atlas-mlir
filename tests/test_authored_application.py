@@ -1241,7 +1241,7 @@ func.func @forward({", ".join(f"%{name}: {tile}" for name in names)}) -> (tensor
 def test_the_host_reads_the_rows_of_a_result_that_any_of_its_steps_needs():
     """A tile can go to the output, to host regions, and to later images of the same launch."""
     from atlas_mlir_native.authored_application import _result_rows, _used_rows
-    from atlas_mlir_native.launch_link import symbol
+    from atlas_mlir_native.launch_link import RELAYED, symbol
     from merlin.compiler.frontend import ir
 
     tile = "tensor<32x32xbf16>"
@@ -1266,15 +1266,15 @@ func.func @forward() -> ({tile}, {tile}, {tile}) {{
 }}""")).body.block
     make, following, far, also, *_ = entry.ops
     assert symbol(make) == "make"
-    count = lambda joined, *relayed: [
-        _result_rows(v, [make, following], entry.last_op, joined, {"host": head.args}, {}, relayed) for v in make.results]
+    count = lambda joined, *readers: [
+        _result_rows(v, [make, following], entry.last_op, joined, {"host": head.args}, {},
+                     {(call, 0): (0, RELAYED) for call in readers}) for v in make.results]
     # The output keeps 12, 5, and 7 rows of its tiles. The regions read 9 rows of the first and 20 of the second.
     assert count([12, 5, 7]) == [12, 20, 7, 0, 32, 32, 1]
     assert count([]) == [32, 32, 32, 0, 32, 32, 1]
     # Another launch that reads a tile where it was stored needs no row from the host, and a region still needs its own.
-    fourth, fifth = (make.results[4], far), (make.results[5], also)
-    assert count([12, 5, 7], fourth) == [12, 20, 7, 0, 0, 32, 1]
-    assert count([12, 5, 7], fourth, fifth) == [12, 20, 7, 0, 0, 20, 1]
+    assert count([12, 5, 7], far) == [12, 20, 7, 0, 0, 32, 1]
+    assert count([12, 5, 7], far, also) == [12, 20, 7, 0, 0, 20, 1]
     assert _used_rows(head.args[2], {}) == 1
 
 
@@ -1439,36 +1439,38 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
 }}""")).body.block
     walked, moves = [], {}
     monkeypatch.setattr(launch_link, "_can_move", lambda name, *_: walked.append(name) or (None if name == "stuck" else set()))
-    calls = list(entry.ops)[:-1]
-    slots = launch_link.ConstantSlots(entry.args[1:], 0xC0000000, moves)
-    # Only the image that cannot move has a launch of its own. Without the slots another layout or another range ends one.
+    calls, constants, end = list(entry.ops)[:-1], frozenset(entry.args[1:]), 0xC0000000
+    # Only the image that cannot move has a launch of its own. If the host copies the constants, another layout or range ends one.
     order = [calls[i] for i in (0, 2, 1, 3, 4)]
-    assert launch_link.launch_groups(order, images, 1 << 17, None, moves, slots) == [order[:4], order[4:]]
+    assert launch_link.launch_groups(order, images, 1 << 17, None, moves, constants) == [order[:4], order[4:]]
     assert launch_link.launch_groups(order, images, 1 << 17, None, moves) == [order[:1], order[1:2], order[2:4], order[4:]]
     groups = [calls[:2], *([call] for call in calls[2:])]
-    for group in groups:
-        slots.add(group, images)
+    table, first = launch_link.place_launches(groups, images, moves, constants, end)
     # A tile, the range of a loop with this tile, and the tile in another layout. The fourth image reads the first place.
-    assert slots.bytes == 3 * 4096 and slots.base == 0xC0000000 - 3 * 4096
-    places = [slots.places(group, images) for group in groups]
-    at = base + 4096
-    assert places == [[{at: slots.base}, {at: slots.base + 4096}], [{at: slots.base + 8192}], [{at: slots.base}], [{}]]
+    assert first == end - 3 * 4096
+    loaded = lambda call: [address for (op, _), (address, source) in table.items() if op is call and source == launch_link.LOADED]
+    assert [loaded(call) for call in calls] == [[first], [first + 4096, first + 5120], [first + 8192], [first], []]
     # An image alone leaves no hole where its constants stood, and one that cannot move keeps its addresses.
     monkeypatch.setattr(launch_link, "join_images", lambda *_: b"")
-    alone = launch_link.link_launch(groups[2], images, None, slots)
-    assert launch_link.port_addresses(alone.ports[0]) == [base, slots.base, base + 4096]
+    link = lambda group, images: launch_link.link_launch(
+        group, images, None, launch_link.place_launches([group], images, moves, constants, end)[0])
+    alone = link(groups[2], images)
+    assert launch_link.port_addresses(alone.ports[0]) == [base, end - 4096, base + 4096]
     assert [v for v, _ in alone.inputs] == [calls[3].arguments[0]] and [v for v, _ in alone.constants] == [entry.args[1]]
     # Two tensors at one place stay two, also when they have the same bytes.
-    clash = dict(images, four=(SimpleNamespace(code=b"", abi=dict(images["four"][0].abi, outputs=[port(base)])), None))
+    clash = launch_link.place_launches([groups[2]], images, moves, constants, end)[0] | {(calls[3], 2): (base, None)}
     with pytest.raises(ValueError, match="two tensors of a launch overlap"):
-        launch_link.link_launch(groups[2], clash, None, slots)
-    stuck = launch_link.link_launch(groups[3], images, None, slots)
+        launch_link.link_launch(groups[2], images, None, clash)
+    stuck = link(groups[3], images)
     assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
-    launch_link.place_launches(groups, images, None, moves, slots)
-    slots.end = base + 4 * 4096  # One slot stays below the constants.
-    with pytest.raises(ValueError, match="12288 bytes of constants leave too little device memory for a launch"):
-        launch_link.place_launches(groups, images, None, moves, slots)
+    with pytest.raises(ValueError, match="more than the device memory beside 12288 bytes of constants"):
+        launch_link.place_launches(groups, images, moves, constants, base + 4 * 4096)  # One slot stays below the constants.
+    # A result that waits for its reader pushes the next launch up a slot, also where the loader has no constants.
+    alone = [[call] for call in calls]
+    launch_link.place_launches(alone, images, moves, end=base + 4 * 4096)
+    with pytest.raises(ValueError, match="more than the device memory beside 0 bytes of constants"):
+        launch_link.place_launches(alone, images, moves, end=base + 3 * 4096)
     assert sorted(walked) == sorted(images)
 
 
@@ -1480,7 +1482,8 @@ def test_ranges_with_one_constant_in_common_have_two_places():
 
     tile = "tensor<32x32xf8E4M3FN>"
     ports = [dict(address=address, bytes=1024, dtype="fp8_e4m3fn", layout="row_major") for address in (4096, 5120, 8192)]
-    image = SimpleNamespace(abi=dict(inputs=ports[:2], outputs=ports[2:], loop=dict(rhs_base=4096, rhs_bytes=2048)))
+    image = SimpleNamespace(abi=dict(inputs=ports[:2], outputs=ports[2:], geometry=dict(input_base=4096),
+                                     loop=dict(rhs_base=4096, rhs_bytes=2048)))
     entry = ir.entry_function(ir.parse(f"""
 func.func private @image({tile}, {tile}) -> {tile}
 func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
@@ -1490,9 +1493,8 @@ func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
   func.return %2 : {tile}
 }}""")).body.block
     calls, images = list(entry.ops)[:-1], {"image": (image, None)}
-    slots = launch_link.ConstantSlots(entry.args, 0xC0000000, {"image": set()})
-    slots.add(calls, images)
-    assert slots.places(calls, images) == [{4096: slots.base}, {4096: slots.base + 4096}, {4096: slots.base}]
+    table, first = launch_link.place_launches([calls], images, {"image": set()}, frozenset(entry.args), 0xC0000000)
+    assert [table[call, 0] for call in calls] == [(first + at, launch_link.LOADED) for at in (0, 4096, 0)]
 
 
 def _linked(monkeypatch, images, launches, returns, moves=None):
@@ -1515,9 +1517,8 @@ def _linked(monkeypatch, images, launches, returns, moves=None):
     groups = [[next(calls) for _ in launch] for launch in launches]
     images = {name: (SimpleNamespace(code=b"", abi=abi), None) for name, abi in images.items()}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
-    placed, reads, kept = launch_link.place_launches(groups, images, None, {name: set() for name in images} | (moves or {}))
-    return [launch_link.link_launch(group, images, None, None, placed[number], reads, kept)
-            for number, group in enumerate(groups) if number in placed]
+    table, _ = launch_link.place_launches(groups, images, {name: set() for name in images} | (moves or {}))
+    return [launch_link.link_launch(group, images, None, table) for group in groups if launch_link.symbol(group[0]) in images]
 
 
 def _tile_abi(inputs, outputs, base=0x90000000, **loop):
@@ -1566,9 +1567,10 @@ def test_a_kept_tile_with_a_reader_outside_its_launch_is_refused(monkeypatch):
     place = launch_link.place_launches
 
     def planted(groups, *args):
-        placed, reads, kept = place(groups, *args)
-        assert not kept
-        return placed, reads, {groups[0][0].results[0]}
+        table, first = place(groups, *args)
+        stored = groups[0][0], 1
+        assert table[stored][1] is None
+        return table | {stored: (table[stored][0], launch_link.KEPT)}, first
 
     monkeypatch.setattr(launch_link, "place_launches", planted)
     for second in "plain", "host":
@@ -1634,9 +1636,8 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
                           f"  func.return {', '.join(returns)} : {types}", "}"])
         calls = list(ir.entry_function(ir.parse(text)).body.block.ops)[:-1]
         groups = [[call] for call in calls]
-        placed, reads, _ = launch_link.place_launches(groups, images, None, moves)
-        launches = [launch_link.link_launch(group, images, None, None, placed[number], reads)
-                    for number, group in enumerate(groups)]
+        table, _ = launch_link.place_launches(groups, images, moves)
+        launches = [launch_link.link_launch(group, images, None, table) for group in groups]
         memory = {}
 
         def write(address, data):

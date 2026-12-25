@@ -627,15 +627,15 @@ class _TurnedAndRead(_Turned):
 @pytest.mark.parametrize("hidden", (False, True))
 def test_the_host_reads_its_rows_of_a_result_that_a_later_launch_reads_in_place(tmp_path, monkeypatch, apart, hidden):
     from atlas_mlir.deploy import Refusal, deploy
-    from atlas_mlir_native import authored_application
+    from atlas_mlir_native import authored_application, launch_link
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
     from test_frozen_units import _export
 
     count, both = authored_application._result_rows, []
 
-    def rows(value, group, last, joined, formals, seen, relayed=frozenset()):
-        used = count(value, group, last, joined, formals, seen, relayed)
-        if any((value, use.operation) in relayed for use in value.uses):
+    def rows(value, *args):
+        used, table = count(value, *args), args[-1]
+        if any(table.get((use.operation, use.index), (0, None))[1] == launch_link.RELAYED for use in value.uses):
             both.append(used)
             return 0 if hidden else used
         return used
@@ -1056,7 +1056,7 @@ def test_the_loader_puts_a_tile_that_the_host_would_make_of_constants_in_place(t
     if fault == "published":
         monkeypatch.setattr(authored_application, "_publish", published)
     if fault == "unseen":  # No output has row 20, and the host copies the tile since no image moves.
-        monkeypatch.setattr(launch_link.ConstantSlots, "pieces", lambda *_: [])
+        monkeypatch.setattr(launch_link, "_constants", lambda *_: [])
     source = _export(tmp_path / "source", module=_CutTable, shapes=[(1, 20, 64)])
     make_bundle_manifest(source.root)
     if fault:
