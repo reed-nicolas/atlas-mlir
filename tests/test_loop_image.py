@@ -588,6 +588,8 @@ def test_the_check_of_a_loop_sees_its_lanes_also_where_they_clamp_a_result(tmp_p
     (0x3480, {"bias": "tile", "tail": (("max", 0, 0x3F80), ("mul", 1, "port"))}, "%143) :", "%144) :"),
     # A sum far above 1, so its clamp to [-1, 1] is its sign, also with twice the scale.
     (0x4580, {"tail": (("min", 0, 0x3F80), ("max", 1, 0xBF80))}, "bits = 17792 ", "bits = 17920 "),
+    # SiLU needs its bound of -88 only where a sum passes some 300, which products that cancel each other do not reach.
+    (0x3780, {"tail": SILU}, "bits = 49840 ", "bits = 65407 "),
 ])
 def test_the_check_of_a_loop_sees_a_fault_that_the_usual_operands_hide(tmp_path, monkeypatch, scale, options, right, wrong):
     monkeypatch.setattr(sys.modules[__name__], "SCALES", (scale,) * 3)
