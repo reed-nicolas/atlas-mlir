@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import ConstantSlots, launch_groups, link_launch, only_launched, place_launches, symbol
+from .launch_link import RELAYED, launch_groups, link_launch, only_launched, place_launches, symbol
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -169,7 +169,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
             arena=b""):
     # Every image has its frame at one base, which is its lowest port. A looped image keeps its bias rows there, and
     # in a joined launch any port can come first.
-    base = min(port["address"] for image in ports for side in image for port in side)
+    base = min(port["address"] for image in ports for side in image[:2] for port in side)
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
     memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
@@ -189,7 +189,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     window = dict(address=base, bytes=end - base)
     extent, reservations, image_rows, plans = 0, [], [], []
 
-    for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
+    for index, ((inputs, outputs, *kept), raw) in enumerate(zip(ports, images, strict=True)):
         folder = f"tiles/{index}"
         held = {i: p for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end}
         if any(p["address"] + p["bytes"] > (end if i in held else memory.end) for i, p in enumerate([*inputs, *outputs])):
@@ -203,7 +203,8 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         footprint = dict(output_bytes=sizes[0]) if len(set(sizes)) == 1 else dict(output_payload_bytes=sizes)
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
-                          output_addresses=[p["address"] for p in outputs], **footprint))
+                          output_addresses=[p["address"] for p in outputs], **footprint,
+                          **{"kept_ports": [[p["address"], p["bytes"]] for p in side] for side in kept if side}))
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -760,12 +761,12 @@ def _used_rows(value, seen):
     return seen[value]
 
 
-def _result_rows(value, group, last, joined, formals, seen, relayed=frozenset()):
+def _result_rows(value, group, last, joined, formals, seen, table):
     """Return how many of the first rows of a launch result the host reads. The operations of GROUP are the launch.
 
     LAST returns the tiles of the entry, and JOINED has the rows of each that the output keeps, or nothing if it keeps
     all. FORMALS has the arguments of each host region. Another launch gets the whole tile from the host, unless the
-    (value, call) pair is in RELAYED.
+    TABLE of `place_launches` says that it reads the tile in place.
     """
     rows, *_ = value.type.get_shape() or (1,)
     used = 0
@@ -775,7 +776,7 @@ def _result_rows(value, group, last, joined, formals, seen, relayed=frozenset())
             used = max(used, joined[use.index])
         elif op is not last and symbol(op) in formals:
             used = max(used, _used_rows(formals[symbol(op)][use.index], seen))
-        elif op not in group and (value, op) not in relayed:
+        elif op not in group and table.get((op, use.index), (0, None))[1] != RELAYED:
             used = rows
     return used
 
@@ -1006,19 +1007,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     def unread(value, port, group):
         """Count the last bytes of a result that the host never reads."""
         rows, *_ = value.type.get_shape() or (1,)
-        used = _result_rows(value, group, last, joined, formals, seen, relayed)
+        used = _result_rows(value, group, last, joined, formals, seen, table)
         return port.get("logical_bytes", port["bytes"]) * (rows - used) // rows
 
     capacity = 0 if onchip else SOC.memory_region("atlas_imem").capacity_bytes
     moves = {}
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
-    fixed = None if onchip else ConstantSlots(
-        [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"], deployment_ddr({})[0].end, moves)
+    fixed = frozenset(() if onchip else (v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"))
     groups = launch_groups(list(block.ops)[:-1], images, capacity, design, moves, fixed)
-    for group in groups if fixed else ():
-        if symbol(group[0]) in images:
-            fixed.add(group, images)
-    arena = bytearray(fixed.bytes if fixed else 0)
     # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
     join, join_source = None, _join_source
     if not direct_ports(case.outputs, returned):
@@ -1030,13 +1026,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         join, join_source = groups.pop()[0], _turn_source
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports of the last launch that keep a tile for the join
-    placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, moves, fixed)
+    end = deployment_ddr({})[0].end
+    table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end)
+    arena = bytearray(end - base)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
-        launch = None if name in regions else link_launch(
-            group, images, design, fixed, placed.get(index), relayed)
+        launch = None if name in regions else link_launch(group, images, design, table)
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:
@@ -1081,10 +1078,11 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 for path in (receipt, *(receipt.with_name(f) for f in ("input.mlir", "abi.json", "program.bin"))):
                     members[f"tiles/{len(launches)}/{i}/{path.name}"] = path.read_bytes()
             for v, port in launch.constants:
-                at = port["address"] - fixed.base
+                at = port["address"] - base
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
-            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
+            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)],
+                          launch.stored, launch.kept))
     returns = [slots[v] for v in last.arguments] if join is None else ["out"]
     if join:
         record, = case.outputs
@@ -1104,4 +1102,4 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
              identity={"placed_compile_sha256": identity}, arena=bytes(arena),
              last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
-    return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles
+    return launches, (base, bytes(arena)), constant_tiles

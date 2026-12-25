@@ -19,6 +19,7 @@ simulation uses the packaged inputs.
 Authored exports use placed capture by default.
 A connected device entry runs as one image. Merlin links separate images and compiled host regions when the graph crosses a host operation.
 On DDR, adjacent images with no host region between them can run back to back in one launch if they fit instruction memory, the tensors that they share have fitting layouts, the linker finds room for them in device memory, and their loops together stay below the cycle limit of a launch. Each image is compiled and checked alone, and the joined program is checked again.
+A tile that one image of a launch makes and only later images of that launch read stays in banks 3 to 5 of VMEM until the launch ends, while there is room, and the other tiles go through DRAM. A launch with an image that may use these banks itself, such as a loop that holds many tiles, keeps no tile there. In the DMA record of the exactness run, `kept_load` and `kept_store` count the bytes that such tiles move.
 For example, two MLPs around a cumulative sum along the first dimension run as two images and one host region. With a sum along the last dimension they run as one image without a host region.
 The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
 Every deploy needs a Baremetal-IDE checkout, named by `ATLAS_BAREMETAL_IDE`, and CMake and RISC-V GCC on `PATH`.
