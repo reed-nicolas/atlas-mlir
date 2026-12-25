@@ -155,8 +155,8 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     rt = runtime()
     rt.base = BASE
     rt.active_bytes, rt.constants = {"image": WINDOW}, {"image": []}
-    rt.ranges = {"image": []}
-    rt.memory = bytearray(WINDOW)
+    rt.ranges, rt.image_plans = {"image": []}, {"image": {}}
+    rt.memory, rt.banks = bytearray(WINDOW), bytearray(WINDOW)
     rt.max_cycles = rt.max_instructions = 100
     rt.binary = rt.output = None
     rt.launches, rt._instructions = [], 0
@@ -167,7 +167,7 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     def run_program(*args, **options):
         return penguin_model.PenguinRun(
             10, 4, "halt", "ebreak", None, 12, units={"DMA0": {"instructions": 2, "busy_cycles": 5}},
-            dma=next(reports), dram=[bytes(WINDOW)], trace=trace if options.get("trace") else None,
+            dma=next(reports), dram=[bytes(WINDOW)], vmem=[bytes(WINDOW)], trace=trace if options.get("trace") else None,
         )
 
     monkeypatch.setattr(penguin_model, "run_program", run_program)
