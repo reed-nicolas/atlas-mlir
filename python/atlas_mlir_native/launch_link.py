@@ -7,7 +7,7 @@ ports from one constant, so the ports of a range that `loop` names in the ABI mo
 """
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from importlib import import_module
 from itertools import accumulate, combinations
@@ -54,6 +54,7 @@ class Launch:
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
+                    reached=[[i for i, port in enumerate(abi["inputs"]) if "reached" in port] for abi in self.ports],
                     sha256=sha256(self.code).hexdigest())
 
 
@@ -371,6 +372,53 @@ def _can_move(name, image, design):
     if None in spans or any(end > bus_target(WINDOW.base, 1)[1] for _, end in spans):
         bare.add(WINDOW)
     return bare
+
+
+def odd_inputs(calls, images):
+    """Return {image: the inputs that it reads alone, though some loop has them in a range where one LUI does not reach}."""
+    odd, alone, found = set(), [], {}
+    for call in calls:
+        if symbol(call) in images:
+            abi, values = images[symbol(call)][0].abi, [*call.arguments, *call.results]
+            ports = [*abi["inputs"], *abi["outputs"]]
+            for start, _, members in _pieces(abi):
+                odd.update(values[i] for i in members if (ports[i]["address"] - start) % SLOT_BYTES)
+                alone += [(symbol(call), i, values[i]) for i in members if len(members) == 1 and i < len(call.arguments)]
+    for name, i, value in alone:
+        if value in odd:
+            found.setdefault(name, set()).add(i)
+    return found
+
+
+def reach(image, inputs, design):
+    """Return IMAGE with an ADDI behind each LUI that alone states the address of one of INPUTS, so that these ports can lie
+    at any place.
+
+    A port whose LUI also serves another one, or has no place for an ADDI behind it, stays as it is, and so does an image
+    that cannot move. The other ports are marked as reached, so that a verifier can add the same words.
+    """
+    transfer, checker, users = _tool("transfer_calls"), _tool("check_delay_floors"), {}
+    words, ports = [word for word, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
+    port = _ports([(p["address"], p["bytes"], i) for i, p in enumerate(ports)])
+    try:
+        for (stated, _), address in _walk(image.code, image.abi, design):
+            users.setdefault(stated, set()).add(port(address, 1))
+    except ValueError:
+        return image
+    # A scalar load takes the only port that writes a register in the third cycle behind it, so no ADDI may come there.
+    barred = {pc + n for pc, (name, _) in enumerate(checker.decode_image(design, image.code)) for n in (1, 2)
+              if name in checker._SCALAR_LOADS or n == 1 and name in _BRANCHES}
+    single = {stated[0]: used for stated, used in users.items() if len(stated) == 1}
+    fixed = {row for pc, used in single.items() if len(used) > 1 or pc in barred for row in used}
+    lone = {pc: row[2] for pc, (row, *_) in single.items() if row and row not in fixed and row[2] in inputs}
+    bare, code = sorted(lone), []
+    for pc, word in enumerate(words):
+        if word & 0x7F in (0x63, 0x6F):  # A branch goes past the new words between it and its target.
+            to = pc + transfer.distance(word)
+            word = transfer.aimed(word, to + bisect_left(bare, to) - pc - bisect_left(bare, pc))
+        code += [word, transfer.NOP | (word & 0xF80) | (word & 0xF80) << 8] if pc in lone else [word]
+    marked = [dict(p, reached=True) if i in lone.values() else p for i, p in enumerate(image.abi["inputs"])]
+    return replace(image, code=struct.pack(f"<{len(code)}I", *code), abi=dict(image.abi, inputs=marked))
 
 
 def _walk(code, abi, design, spans=None):
