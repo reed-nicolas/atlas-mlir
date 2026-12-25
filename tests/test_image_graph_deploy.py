@@ -1927,7 +1927,7 @@ def test_a_product_inside_a_run_is_cut_out_and_looped_in_wide_rectangles(monkeyp
     text = _rectangle_in_a_run(design)
     program = PlacedProgram(text, design)
     # The frame of a loop holds two columns and not three, so one loop takes two columns and the next one the third.
-    capacity = dict(image_capacity(design), frame_bytes=18000, loop_frame_bytes=28000)
+    capacity = dict(image_capacity(design), frame_bytes=18000, loop_frame_bytes=18000)
     assert list(plan_images(program, capacity)) == [(0,), (1, 2, 3, 4), (5, 6), (7,)]
     # With no line to hold there is no loop, so the run is cut by size alone, into equal images.
     monkeypatch.setattr("atlas_mlir.image_graph.HELD_LINES", 0)
@@ -2338,7 +2338,7 @@ def test_a_loop_is_taken_where_its_words_save_more_than_its_bytes_cost():
 def _launched(source, design, cases):
     """The launches of a program, linked with room for all its images in one."""
     from atlas_mlir.image_graph import link
-    from atlas_mlir_native.launch_link import launch_groups
+    from atlas_mlir_native.launch_link import launch_groups, odd_inputs, reach
     from merlin.runtime.device_image import load_image
 
     out = source.parent / "linked"
@@ -2346,6 +2346,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
+    images |= {name: (reach(images[name][0], inputs, design),) for name, inputs in odd_inputs(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 
@@ -3055,8 +3056,8 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 2, 150) and not looped(2, 2, 150, loop_spill_bytes=ddr["spill_bytes"])
     # Ten lines of 110 tiles are more than one frame, of which two lines are held.
     assert looped(2, 8, 110) and not looped(2, 8, 110, loop_frame_bytes=ddr["frame_bytes"])
-    # Two FP8 tiles share a slot, the two ranges of tiles may start one, and each of the 16 results takes two.
-    frame = (550 + 2 + 2 * 16) * ddr["slot_bytes"] + ddr["frame_guard_bytes"]
+    # Two FP8 tiles share a slot, the starts of the ranges may leave two empty, and each of the 16 results takes one.
+    frame = (550 + 2 + 16) * ddr["slot_bytes"] + ddr["frame_guard_bytes"]
     assert looped(2, 8, 110, loop_frame_bytes=frame) and not looped(2, 8, 110, loop_frame_bytes=frame - 1)
     # The words of the loop fit one launch, and its blocks the work limit of the timing check.
     assert not looped(2, 2, 150, imem_bytes=16384) and looped(2, 2, 150, imem_bytes=0)
