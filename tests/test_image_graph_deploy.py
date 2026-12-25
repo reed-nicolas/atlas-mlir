@@ -1685,7 +1685,7 @@ def test_chains_over_one_image_run_as_one_loop_or_share_their_panels_across_cuts
 
         def compiler(root, path, *args, **kwargs):
             if len(PlacedProgram(path.read_text(), design).dispatches) > most:
-                raise RuntimeError("spill rewrite work limit reached")
+                raise RuntimeError("no room (budget=max-spills, limit=256, used=256)")
             return compile_oot(root, path, *args, **kwargs)
 
         monkeypatch.setattr(image_graph, "compile_oot", compiler)
@@ -2424,7 +2424,7 @@ def test_a_refused_tail_goes_back_to_images_of_its_own(deployed, tmp_path, small
 
     def compiler(root, path, *args, **kwargs):
         if len(PlacedProgram(path.read_text(), design).dispatches) == calls:
-            raise RuntimeError("spill rewrite work limit reached")
+            raise RuntimeError("no room (budget=max-spills, limit=256, used=256)")
         return compile_oot(root, path, *args, **kwargs)
 
     monkeypatch.setattr(image_graph, "compile_oot", compiler)
@@ -2887,11 +2887,12 @@ def refusing(deployed, tmp_path, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("reason", (
-    "spill rewrite work limit reached (limit=256, used=256)",
-    "'builtin.module' op program exceeds the 32768-word policy limit after branch relaxation",
-    # The verifier of the timing visits each word, so its budget is a limit on the size of the image.
-    "Atlas work budget exhausted: stream-timing-verification (used=99999999, requested=2, limit=100000000)"))
+# The planner reads the code of a refusal and never its sentence. Any counted budget is cut again.
+REFUSALS = ("exit 1: error: no room (budget=max-spills, limit=256, used=256, requested=1) | Atlas compile error in slice.mlir",
+            "a sentence that nobody has written yet (budget=program-words, limit=32768, used=40000)")
+
+
+@pytest.mark.parametrize("reason", REFUSALS)
 def test_a_refused_image_is_cut_and_only_its_halves_compile_again(refusing, tmp_path, reason):
     refusing.reason, compiled = reason, refusing.compiled
     record = refusing.link("linked")
@@ -2903,9 +2904,7 @@ def test_a_refused_image_is_cut_and_only_its_halves_compile_again(refusing, tmp_
         group["symbol"] for group in record["groups"]]
 
 
-@pytest.mark.parametrize("reason", (
-    "spill rewrite work limit reached (limit=256, used=256)",
-    "'builtin.module' op program exceeds the 32768-word policy limit after branch relaxation"))
+@pytest.mark.parametrize("reason", REFUSALS)
 def test_a_selection_and_one_dispatch_keep_the_reason_of_the_compiler(refusing, reason):
     refusing.reason, compiled = reason, refusing.compiled
     with pytest.raises(RuntimeError, match=re.escape(refusing.reason)):
@@ -2920,11 +2919,12 @@ def test_a_selection_and_one_dispatch_keep_the_reason_of_the_compiler(refusing, 
 def test_any_other_failure_keeps_the_reason_of_the_compiler(refusing):
     refusing.most, compiled = 0, refusing.compiled
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
-                "Atlas work budget exhausted: register-allocation", "step budget 100 exhausted at block 0")
+                "spill rewrite work limit reached", "step budget 100 exhausted at block 0",
+                "Atlas compile error in /(budget=ci, limit=1, used=1)/slice.mlir: result 0 differs from a replay")
     for n, reason in enumerate(failures):
         compiled.clear()
         refusing.reason = reason
-        with pytest.raises(RuntimeError, match=reason):
+        with pytest.raises(RuntimeError, match=re.escape(reason)):
             refusing.link(f"other-{n}")
         assert len(compiled) <= 2
     assert refusing.limits == {3600}  # The link hands its own limit to the compiler.
@@ -2968,7 +2968,7 @@ def test_an_onchip_frame_ends_with_the_data_window(deployed, tmp_path, monkeypat
 
 
 def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
-    from atlas_mlir.image_graph import BLOCK_WORDS, _looped, image_capacity
+    from atlas_mlir.image_graph import _looped, image_capacity
 
     design = load_design(SPEC)
     ddr = image_capacity(design)
@@ -2986,7 +2986,7 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 8, 110, loop_frame_bytes=frame) and not looped(2, 8, 110, loop_frame_bytes=frame - 1)
     # The words of the loop fit one launch, and its blocks the work limit of the timing check.
     assert not looped(2, 2, 150, imem_bytes=16384) and looped(2, 2, 150, imem_bytes=0)
-    most = BLOCK_WORDS // 28
+    most = ddr["block_words"] // 28
     assert looped(2, 2, most) and not looped(2, 2, most + 1)
 
 
@@ -3123,7 +3123,8 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(deployed, tmp_path, m
 
 
 def test_a_wrong_loop_behind_a_refused_one_stops_the_link(deployed, tmp_path, monkeypatch):
-    """The planner cuts an image again only for its last refusal, and not for one that the compiler has answered."""
+    """The planner cuts an image again only for its last refusal, and not for one that the compiler has answered or for a
+    folder with the name of a code."""
     from atlas_mlir.image_graph import link
     from atlas_mlir.toolchain import bin_dir
 
@@ -3136,7 +3137,7 @@ def test_a_wrong_loop_behind_a_refused_one_stops_the_link(deployed, tmp_path, mo
 for last; do :; done
 if [ "$last" = machine.mlir ]; then
   if grep -q '"atlas.virtual_dma_load_slot"(' optimized.mlir; then
-    echo "1:1: error: insufficient non-spillable working registers" >&2
+    echo "1:1: error: no registers (budget=working-registers, limit=16, used=17)" >&2
     exit 1
   fi
   sed -i 's/constant {base + 1024} : i32/constant {base} : i32/' optimized.mlir
@@ -3147,13 +3148,14 @@ exec '{bin_dir()}/atlas-opt' "$@"
     monkeypatch.setenv("ATLAS_OOT_BIN_DIR", str(tools))
     source.write_text(_grid(design, 2, 9, 24))
     with pytest.raises(RuntimeError, match="differs from a replay of its placed tiles"):
-        link(source, tmp_path / "linked", design=design, design_path=SPEC, context=cases[0]["source"].with_name("context.json"))
+        link(source, tmp_path / "(budget=ci, limit=1, used=1)", design=design, design_path=SPEC,
+             context=cases[0]["source"].with_name("context.json"))
 
 
 @pytest.mark.parametrize("trouble, reason", [
     (None, None), ("loop", None), ("onchip", None), ("room", "exceed the instruction memory"),
     ("before", "the words before the calls: a refusal"), ("after", "the words with calls: a refusal"),
-    ("result", "computes something else"),
+    ("result", "computes something else"), ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
 ])
 def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch, trouble, reason):
     """An image keeps its words where the calls do not fit, and its record says why. A refused run stops the build."""
@@ -3176,6 +3178,8 @@ def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch
     call_blocks = image_compiler.call_blocks
     if trouble == "room":
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
+    elif trouble == "memory":
+        monkeypatch.setattr(image_compiler.TileABI, "imem_bytes", property(lambda _: 4, lambda *_: None), raising=False)
     elif trouble in ("before", "after", "result"):
         execute, strict = check_compiled_tile._execute_penguin, []
 
@@ -3190,7 +3194,7 @@ def test_transfers_in_straight_code_become_calls(deployed, tmp_path, monkeypatch
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
                     bin_dir())
-    if trouble in ("before", "after", "result"):
+    if trouble in ("before", "after", "result", "memory"):
         with pytest.raises(ValueError, match=reason):
             build()
         assert not (tmp_path / "image").exists()
@@ -3317,7 +3321,7 @@ def test_a_refused_loop_becomes_the_straight_plan(deployed, tmp_path, capsys, mo
 
     def compiler(root, path, out, **kwargs):
         if len(PlacedProgram(path.read_text(), design).dispatches) == len(loop):
-            raise RuntimeError("insufficient non-spillable working registers")
+            raise RuntimeError("no registers (budget=working-registers, limit=16, used=17)")
         record = compile_oot(root, path, out, **kwargs)
         assert "transfer_calls_kept" not in record
         (out / "compile.json").write_text(json.dumps({**record, "transfer_calls_kept": "the\nreason"}))
