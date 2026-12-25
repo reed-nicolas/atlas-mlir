@@ -7,6 +7,9 @@ import sys
 
 import pytest
 from merlin.contracts import isa, load_design
+import tools
+
+tools.__path__ = [str(Path(__file__).resolve().parents[1] / "tools")]  # Merlin has a folder of this name too.
 from tools import transfer_calls
 from tools.atlas_issue_rules_table import OUTPUT, RELEASES, check_releases, read_table, render, verify
 from tools.check_delay_floors import check_floors, floors
