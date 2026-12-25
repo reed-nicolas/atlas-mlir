@@ -483,6 +483,23 @@ def test_deploy_refuses_a_copy_that_is_wrong_only_with_direct_access_to_the_port
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
+def test_deploy_refuses_a_join_that_reads_the_port_of_another_tile(tmp_path, monkeypatch):
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    join, seen = authored_application._join_source, []
+
+    def exchanged(tiles, parts):
+        ports = [port for port, _ in tiles]
+        seen.append(ports)
+        return join([(port, tile) for port, (_, tile) in zip(ports[::-1], tiles, strict=True)], parts)
+
+    monkeypatch.setattr(authored_application, "_join_source", exchanged)
+    with pytest.raises(Refusal, match="placed negative disagrees with the deployed application or independent replay"):
+        _deploy_first(tmp_path, module=lambda: _Apart(False), shapes=[(32, 32)])
+    assert len(seen[0]) == 2 and any(seen[0])
+
+
 def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
     from atlas_mlir.deploy import deploy
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
@@ -620,7 +637,7 @@ def test_the_host_reads_the_rows_of_a_result_that_a_later_step_needs(tmp_path, m
     else:
         out = deploy(source.root, out=tmp_path / "deployment")
         record = json.loads((out / "kit/qualification/check.json").read_text())
-        assert "-DATLAS_FILL_UNREAD" in record["build"]["command"]
+        assert "-DATLAS_FILL_UNREAD=model_fill" in record["build"]["command"]
     # Each tile has 5 rows of the model and 27 rows of padding, and the host region and the output read only the first.
     assert left == [[27 * 64] * 2] * 2
 
