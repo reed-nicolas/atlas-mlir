@@ -3648,11 +3648,11 @@ def test_a_loop_whose_words_differ_from_its_tiles_ends_its_compile(deployed, tmp
 
     monkeypatch.setattr(image_compiler, "replay_tiles", replayed)
     image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "right", bin_dir())
-    assert replays == [0, 0, 0]  # the image is a loop, and it runs on usual, large, and small operands
+    assert replays == [0, 0, 0, 0]  # the image is a loop, and it runs on usual, large, small, and the largest operands
     monkeypatch.setattr(image_compiler, "replay_tiles", lambda tile_ir, shift: replayed(tile_ir, shift, 1))
     with pytest.raises(ValueError, match="result 0 of the looped image differs from a replay of its placed tiles"):
         image_compiler.compile_image(tmp_path / "slice.mlir", context, tmp_path / "wrong", bin_dir())
-    assert replays == [0, 0, 0, 1]
+    assert replays == [0, 0, 0, 0, 1]
 
 
 @pytest.mark.parametrize("reason", (

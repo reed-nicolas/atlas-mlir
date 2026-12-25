@@ -450,6 +450,7 @@ def replay_tiles(tile_ir, shift=0):
 
     The operands are random, which helps to show exchanged ports and a changed order of the K steps.
     SHIFT moves the exponents of both factors of a product, and so twice as far those of the tiles that its lanes read.
+    At 16 no product of a sum cancels another, and the sums spread over three octaves below the largest one.
     """
     import numpy as np
     from merlin.compiler.frontend.ir import entry_function
@@ -475,9 +476,14 @@ def replay_tiles(tile_ir, shift=0):
     for port in block.args:
         shape = port.type.get_shape()
         sign, fraction = random.integers(0, 2, shape), random.integers(0, 128, shape)
-        factor = lambda: np.clip(random.integers(5, 11, shape) + shift, 0, 14)
+        top = 14
+        if shift == 16 and len(shape) == 2:
+            row = np.arange(shape[0])[:, None]
+            sign[:], top = row & 1, 15 - (row >> 1 & 1)
+            fraction = 17 * (row >> 1 & 6 | fraction & 1)
+        factor = lambda: np.clip(random.integers(5, 11, shape) + shift, 0, top)
         if isinstance(port.type.element_type, Float8E4M3FNType):
-            values[port] = (sign << 7 | factor() << 3 | fraction & 7).astype(np.uint8)
+            values[port] = (sign << 7 | np.minimum(factor() << 3 | fraction & 7, 0x7E)).astype(np.uint8)
         else:
             # A pack divides by its scale, so its input lands on the same FP8 exponents.
             exponent = (packs[port] - 7 + factor() if port in packs
@@ -516,8 +522,9 @@ def check_loop(tile_ir, image, abi):
 
     One word of a loop serves many tiles, so the words are judged by what they compute. The path of a loop does
     not depend on its data, so one run covers every round. A lane that takes the larger or the smaller of two values can
-    hide one of them, so every loop runs on usual, large, and small operands. A result that is flushed, clamped, nearly
-    constant, or equal to another one can hide a fault, so each result needs a run in which it passes the screen below.
+    hide one of them, so every loop runs on usual, large, small, and the largest operands. A result that is flushed,
+    clamped, nearly constant, or equal to another one can hide a fault, so each result needs a run in which it passes
+    the screen below.
     """
     from check_compiled_tile import _execute_penguin, _logical_output
     from atlas_mlir_native.reference_eval.device import penguin
@@ -525,21 +532,21 @@ def check_loop(tile_ir, image, abi):
     model, _ = penguin()
     blank = [bytes(slot["bytes"]) for slot in abi["outputs"]]
     hidden = set(range(len(blank)))
-    for run, shift in enumerate((0, 8, -8, 4, -4, 12, -12, 16, -16)):
+    for run, shift in enumerate((0, 8, -8, 16, 4, -4, 12, -12, -16)):
         operands, expected = replay_tiles(tile_ir, shift)
         # This is a screen and no proof. A result passes if no other one equals it, and 32 of its codes or more are
         # neither flushed nor clamped, or 32 of its words or more differ from the most common one.
         live = [len(tile) // 2 - max(Counter(memoryview(tile).cast("H")).values()) if slot["dtype"] == "bf16"
                 else sum(7 < code & 127 < 126 for code in tile) for slot, tile in zip(abi["outputs"], expected)]
         seen = {n for n, tile in enumerate(expected) if live[n] >= 32 and expected.count(tile) == 1}
-        if run > 2 and not hidden & seen:
+        if run > 3 and not hidden & seen:
             continue
         actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
         for index, (slot, physical, tile) in enumerate(zip(abi["outputs"], actual, expected, strict=True)):
             if _logical_output(slot, physical) != tile:
                 raise ValueError(f"result {index} of the looped image differs from a replay of its placed tiles")
         hidden -= seen
-        if run > 1 and not hidden:
+        if run > 2 and not hidden:
             return timing
     n = min(hidden)
     does = "computes" if abi["outputs"][n]["dtype"] == "bf16" else "packs"
