@@ -527,7 +527,7 @@ def test_a_design_with_another_frame_than_the_native_compiler_is_refused(key):
 
 
 def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
-    from atlas_mlir.image_graph import BLOCK_WORDS, _looped, image_capacity
+    from atlas_mlir.image_graph import _looped, image_capacity
 
     design = load_design(SPEC)
     ddr = image_capacity(design)
@@ -545,7 +545,7 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 8, 110, loop_frame_bytes=frame) and not looped(2, 8, 110, loop_frame_bytes=frame - 1)
     # The words of the loop fit one launch, and its blocks the work limit of the timing check.
     assert not looped(2, 2, 150, imem_bytes=16384) and looped(2, 2, 150, imem_bytes=0)
-    most = BLOCK_WORDS // 28
+    most = ddr["block_words"] // 28
     assert looped(2, 2, most) and not looped(2, 2, most + 1)
 
 
