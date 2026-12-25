@@ -155,22 +155,24 @@ def _read_in_place(call, image, reads):
             if all((call, i) in reads for i in piece)]
 
 
-def _relayed(groups, images, moves, constants=frozenset(), join=None):
+def _relayed(groups, images, moves, constants=frozenset(), join=None, shared=True):
     """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, the last such
     launch of each value, the ranges that each launch stores for the loops of later ones, {launch: {piece: bytes}}, and
     the tensors that wait in their ports for JOIN, the host step after the last launch, which alone reads them.
 
     That needs one form on both sides. A port of its own is read at its place, and one LUI without an ADDI reaches only a
-    multiple of a slot. The tiles of a loop's range must come from one launch that can store them side by side, and no
-    launch before may read one of them elsewhere. A launch that cannot move may lie on any place, so no relay goes past it.
+    multiple of a slot. A loop's range is read where its tiles lie in one stored piece at its distances, if SHARED. Else
+    one launch must be able to store them side by side, and no launch before may read one of them elsewhere. A launch that
+    cannot move may lie on any place, so no relay goes past it.
     """
     stored, reads, last, ranges, stuck, final = {}, set(), {}, {}, -1, -1
 
-    def reserve(piece, size):
-        """Whether the launch that stores all tiles of PIECE can store them as this range."""
+    def reserve(piece, size, whole):
+        """Whether the tiles of PIECE lie as this range, or the launch that stores them all can store them so."""
         (number, *others), values = {stored[value][0] for value, _ in piece}, {value for value, _ in piece}
         held = ranges.setdefault(number, {})
-        if piece in held:
+        (_, begin), *more = {(stored[value][3], stored[value][2] - offset) for value, offset in piece}
+        if piece in held or shared and not more and not (whole and begin % SLOT_BYTES):
             return True
         if (others or len(values) < len(piece) or values & last.keys()
                 or any(value in values for other in held for value, _ in other)):
@@ -187,7 +189,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
                     or places.add(call, image, bare, own) is None):
                 return False
         held[piece] = size
-        stored.update((value, (number, stored[value][1], offset)) for value, offset in piece)
+        stored.update((value, (number, stored[value][1], offset, piece)) for value, offset in piece)
         return True
 
     for number, calls in enumerate(groups):
@@ -207,7 +209,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
             fits = all(value in stored and stored[value][0] >= stuck and stored[value][1] == form
                        for (value, _), form in zip(piece, forms, strict=True))
             if len(piece) > 1 or piece[0][1]:
-                fits = fits and reserve(piece, size)
+                fits = fits and reserve(piece, size, whole)
             elif fits:
                 fits = not (whole and stored[piece[0][0]][2] % SLOT_BYTES)
             if not fits:
@@ -220,7 +222,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
             last.update(dict.fromkeys(relayed.values(), number))
             values, ports = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]]
             # A launch that moves has its pieces at whole slots.
-            stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
+            stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start), (call, start)))
                           for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
     # Those of the last launch wait without a place of their own, since no launch follows it.
     waiting = {value for value in (join.arguments if join else ()) if value in stored
@@ -229,7 +231,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
     return reads, last, ranges, waiting
 
 
-def place_launches(groups, images, moves, constants=frozenset(), end=0, join=None):
+def place_launches(groups, images, moves, constants=frozenset(), end=0, join=None, shared=True):
     """Return {(call, port number): (address, source)} for each port of the launches, and the first byte of the constants.
 
     This table alone says where a tile lies. The first rule that fits a piece of an image gives its place:
@@ -243,7 +245,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
     WAITING  As None, for a result that only JOIN reads, the host step after the last launch. No later launch touches it.
     None     It lies beside the launch's other tensors in DRAM. The host or an image of the launch writes it.
 
-    Places only move up, so a program can need more memory than with copies.
+    Places only move up, so a program can need more memory than with copies. Without room, a loop shares no stored range
+    with another launch, see `_relayed`.
     """
     launches = [(number, calls, [images[symbol(call)][0] for call in calls])
                 for number, calls in enumerate(groups) if symbol(calls[0]) in images]
@@ -253,7 +256,7 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
             if key not in slots:
                 slots[key] = size
                 size += _whole(room)
-    first, (reads, last, ranges, waiting) = end - size, _relayed(groups, images, moves, constants, join)
+    first, (reads, last, ranges, waiting) = end - size, _relayed(groups, images, moves, constants, join, shared)
     held = _held(launches, images, moves, constants)
     live, table = {}, {}
     for number, calls, members in launches:
@@ -280,6 +283,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
                 break
             base = _whole(max(taken))
         if end and any(stop > first for _, stop in spans):
+            if shared:
+                return place_launches(groups, images, moves, constants, end, join, shared=False)
             raise ValueError(f"a launch needs more than the device memory beside {size} bytes of constants")
         for call, image, places, source in zip(calls, members, placed, sources, strict=True):
             table.update(((call, i), (at, WAITING if value in waiting else source[i]))
