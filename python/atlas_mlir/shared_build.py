@@ -33,6 +33,7 @@ def build_inputs(bundle, design, jtag):
     import atlas_mlir_native
     import merlin
     from merlin.common.cache import tree_digest
+    from merlin.compiler import target
     from merlin.runtime.artifact import llvm_tool
     from .toolchain import bin_dir, data_root
 
@@ -46,6 +47,7 @@ def build_inputs(bundle, design, jtag):
              *(llvm_tool(name) for name in ('mlir-opt', 'mlir-translate', 'opt', 'llc', 'clang'))]
     root = data_root()
     sources = [Path(__file__).parent, Path(atlas_mlir_native.__file__).parent, Path(merlin.__file__).parent,
+               Path(target.__file__).resolve().parent,  # In a checkout Merlin has a link here, and a link counts by its name.
                *(root / name for name in ('adapter', 'tools', 'runtime', 'global-opt', 'dialect'))]
     ignore = shutil.ignore_patterns('__pycache__')
     return dict(bundle=manifest, recipe=digest(bundle / 'recipe.json'), programs=programs, design=design.sha256,
