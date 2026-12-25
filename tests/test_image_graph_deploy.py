@@ -481,6 +481,62 @@ def test_deploy_refuses_a_launch_that_reads_a_bit_of_vmem_which_nothing_wrote(cu
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
+@pytest.mark.parametrize("fault", ("layout", "early"))
+def test_deploy_refuses_a_copy_that_only_the_board_would_get_wrong(cumsum, tmp_path, monkeypatch, fault):
+    """The model runs a launch when the host sees its halt, so a result that the host copies too early is an old one."""
+    from atlas_mlir.deploy import deploy, Refusal
+    from atlas_mlir_native import authored_application
+
+    layout, write = "  size_t half = rows * bytes, row = whole", authored_application._placed_source
+    halt = "  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);\n  if (status) return status;\n"
+
+    def early(*args, **more):
+        before, after = write(*args, **more).split(halt)
+        copy, rest = after.split("\n", 1)
+        assert "move(ctx, ports, writes" in copy
+        return f"{before}  if (status) return status;\n{copy}\n{halt}{rest}"
+
+    if fault == "early":
+        monkeypatch.setattr(authored_application, "_placed_source", early)
+    else:
+        assert authored_application._TRANSFER.count(layout) == 1
+        monkeypatch.setattr(authored_application, "_TRANSFER",
+                            authored_application._TRANSFER.replace(layout, "  whole |= direct;\n" + layout))
+    with pytest.raises(Refusal, match="bound model execution refused"):
+        deploy(cumsum.root, out=tmp_path / "deployment")
+    assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+
+
+class _Planes(torch.nn.Module):
+    """Each column of the product is a row of the output."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 64, bias=False)
+
+    def forward(self, x):
+        return self.linear(x).transpose(-1, -2)
+
+
+@pytest.mark.parametrize("module, name", [(lambda: _Apart(False), "_join_source"), (_Planes, "_turn_source")])
+def test_deploy_refuses_an_output_that_reads_the_port_of_another_tile(tmp_path, monkeypatch, module, name):
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    source, seen = getattr(authored_application, name), []
+
+    def exchanged(tiles, *parts):
+        ports = [port for port, _ in tiles]
+        seen.append(ports)
+        return source([(port, tile) for port, (_, tile) in zip(ports[::-1], tiles, strict=True)], *parts)
+
+    monkeypatch.setattr(authored_application, name, exchanged)
+    with pytest.raises(Refusal, match="bound model execution refused"):
+        _deploy_first(tmp_path, module=module, shapes=[(32, 32)])
+    assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    assert len(seen[0]) == 2 and any(seen[0])
+
+
 def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
     from atlas_mlir.deploy import deploy
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
@@ -783,23 +839,6 @@ def test_the_output_is_joined_from_the_ports_of_both_launches(tmp_path, monkeypa
     # The kit names every port of a launch, also one that the host does not write.
     named = json.loads((out / "kit/application/deployment.json").read_text())["provider"]["reservations"]
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
-
-
-def test_deploy_refuses_a_launch_that_writes_over_a_tile_before_the_output_is_joined(tmp_path, monkeypatch):
-    from atlas_mlir.deploy import Refusal
-    from atlas_mlir_native import launch_link
-
-    relayed = launch_link._relayed
-
-    def freed(*args, **options):
-        """Later launches can use the place of a tile that waits."""
-        reads, last, ranges, waiting = relayed(*args, **options)
-        assert waiting
-        return reads, {value: number for value, number in last.items() if value not in waiting}, ranges, waiting
-
-    monkeypatch.setattr(launch_link, "_relayed", freed)
-    with pytest.raises(Refusal, match="write over a tile before the output is joined"):
-        _deploy_first(tmp_path, module=lambda: _Apart(False), shapes=[(32, 32)])
 
 
 class _Line(torch.nn.Module):

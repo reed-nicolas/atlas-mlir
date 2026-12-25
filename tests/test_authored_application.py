@@ -514,7 +514,7 @@ def test_a_launch_moves_each_operand_in_order_with_its_own_size(tmp_path, unread
     from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _device_bytes, _placed_source
 
     launch = _launch(_PORTS * 3)
-    run = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * fill + """#include "atlas_host.h"
+    run = _library(tmp_path, "#define ATLAS_FILL_UNREAD 1\nint atlas_join_copies = 1;\n" * fill + """#include "atlas_host.h"
 #include <string.h>
 """ + _TRANSFER % 2048 + _MOVE + _placed_source("phase", launch, 32, [0] * len(launch.inputs), unread) + """
 static uint64_t (*trace)[3], (*begun)[3];
@@ -1064,7 +1064,7 @@ def test_the_output_is_joined_from_the_ports_on_the_board_and_from_the_tiles_in_
     step = 2 * 64 + 40  # two whole tiles beside one with 20 of 32 columns in 32 rows, and with 10 in the 13 rows below
     parts = [(top * step + left, step, rows, cols) for top, rows, end in ((0, 32, 40), (32, 13, 20))
              for left, cols in ((0, 64), (64, 64), (128, end))] + [(45 * step, step, 2, 33)]
-    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * check + f"""#define _GNU_SOURCE
+    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD 1\nint atlas_join_copies = 1;\n" * check + f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
 {_TRANSFER % 2048}{_join_source(kinds, parts)}
@@ -1183,7 +1183,7 @@ def test_the_output_is_turned_from_the_ports_on_the_board_and_from_the_tiles_in_
     base, random = 0x90000000, np.random.default_rng(0)
     layouts = ["bf16_column_halves", "row_major", None, "bf16_column_halves", "row_major", "bf16_column_halves", None, "row_major"]
     kinds = [(layout and dict(address=base + 512 * n, layout=layout), Param("", "bf16", (6, 32))) for n, layout in enumerate(layouts)]
-    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD\n" * check + f"""#define _GNU_SOURCE
+    library = _library(tmp_path, "#define ATLAS_FILL_UNREAD 1\nint atlas_join_copies = 1;\n" * check + f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
 {_TRANSFER % 2048}{_turn_source(kinds, *turned_rows(_planes()))}
@@ -1214,7 +1214,7 @@ def test_a_launch_leaves_the_tiles_of_the_join_in_their_ports():
     plain, left = (_placed_source("phase", launch, 32, [0] * 4, (0, 0), left=which) for which in ((), (0,)))
     table = plain.split("writes[] = {{")[1].split("}};")[0].split("}, {")
     assert f"writes[] = {{{{{table[1]}}}, {{{table[0]}}}}};" in left
-    board, check = left.split("#ifdef ATLAS_FILL_UNREAD")[0], left.split("#ifdef ATLAS_FILL_UNREAD")[1]
+    board, check = left.split("if (atlas_join_copies && ")
     assert "move(ctx, ports, writes, 1, outputs, 0)" in board and "move(ctx, ports, writes + 1, 1, outputs, 0)" in check
 
 

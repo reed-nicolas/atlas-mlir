@@ -44,7 +44,6 @@ class Launch:
     constants: tuple = ()  # The (value, port) pairs that the loader writes.
     relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place.
     kept: tuple = ()  # The ports of the tiles that stay in VMEM, one for each place.
-    joined: tuple = ()  # The ports whose tiles stay there until the output is joined.
 
     @property
     def stored(self):

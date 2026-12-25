@@ -3,6 +3,8 @@
 Public buffers use the published CPU addresses. Tile I/O callbacks copy between
 that CPU window and the instruction model's separate device memory, exactly as
 the generated counted runtime requests; this checker adds no execution plan.
+Where the two are one window, the host has the board's direct access instead,
+and the model's device memory is that window.
 
 Deploy's EXACT gate runs this file by path in the checker interpreter. It loads its siblings here and
 the declared Atlas decoder from their files (sources.py) and imports nothing of the compiler it checks:
@@ -51,12 +53,14 @@ def build_library(bundle, output):
     source = output / "model-shim.c"
     source.write_text('''#include "deployment_adapter.h"
 static atlas_host model_host;
+int atlas_join_copies;
 int model_bind(atlas_host_read32 read32,atlas_host_write32 write32,
                atlas_tile_write write,atlas_tile_read read) {
   atlas_host_map map={MERLIN_DEPLOYMENT_IMEM_BASE,MERLIN_DEPLOYMENT_CSR_BASE,MERLIN_DEPLOYMENT_IMEM_BYTES};
   atlas_host_mmio mmio={read32,write32,0};
   atlas_host_memory memory={1,0,0};
-  atlas_tile_memory_io io={write,read,0};
+  atlas_tile_memory_io io={write?write:atlas_host_direct_memory_write,read?read:atlas_host_direct_memory_read,0};
+  atlas_join_copies=write!=0;
   int status=atlas_host_init(&model_host,map,mmio,memory);
   return status ? status : merlin_deployment_bind(&model_host,io,MERLIN_DEPLOYMENT_MAX_POLLS);
 }
@@ -217,7 +221,7 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
     runtime = PenguinFunctionalRuntime(atlas_root, None,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
-        dma_memory=memory,
+        dma_memory=memory, direct=device == host,
         max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
         # The device reads the resident arena in place, so the model's device memory starts with it loaded.
         **(dict(immutable_loads=[(deployment["resident"]["address"], arena)], capacity_base=device["address"],
