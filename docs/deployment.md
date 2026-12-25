@@ -25,6 +25,10 @@ The SophiaLake target disables MXU FP8 pop for both placement checks and deploy 
 The required two-MLP test compares both packaged images with independent OOT builds. It uses the workflow's `ATLAS_BAREMETAL_IDE` checkout and RISC-V GCC on `PATH`.
 Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
 Each placed deployment includes the program of each launch in `kit/application/tiles/<launch>/program.bin`, the compile record of its images in `kit/application/tiles/<launch>/<image>/compile.json`, and the placed checks in `kit/qualification/check.json`.
+The checks write the transfers of the launches in order under `dma.runs`, and `{"op": "load", "addr": 4096, "bytes": 32, "count": 3, "step": {"addr": 64}}` stands for loads of 32 bytes at 4096, 4160, and 4224.
+`count` includes the first transfer, and a single transfer has neither `count` nor `step`.
+`step` is signed and names `addr`, and also `vmem` in the records of single images, `placed/<label>.json` and `verification.json`, where a run keeps the cycle of its first transfer only.
+`each_transfer` in `python/atlas_mlir/exactness/penguin_model.py` gives the single transfers of this form and of the plain list in older kits.
 It also includes `kit/application/image-graph.json` with the ordered groups and host builds.
 Equal images are compiled once, and each keeps its own copy of the compile record.
 A later fixture copies the lowered program of fixture zero, and then its images, when its program, weights, design, tools, and sources are equal by SHA-256. It makes its own otherwise, and also where fixture zero ended before it finished them, so it can take the program and still compile the images.

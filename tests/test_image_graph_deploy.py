@@ -453,6 +453,43 @@ def test_a_launch_needs_fewer_cycles_than_the_limit(cumsum, tmp_path, monkeypatc
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
+def test_deploy_refuses_a_wrong_transfer_and_writes_the_others_as_runs(cumsum, tmp_path, monkeypatch):
+    from atlas_mlir.deploy import deploy, Refusal
+    from atlas_mlir.exactness import penguin_model
+
+    run_at, transfer_runs, check = penguin_model.run_at, penguin_model.transfer_runs, PlacedStages._check_placed
+    faults = (lambda rows: [*rows[:-1], rows[-1] | {"addr": rows[-1]["addr"] + 32}], lambda rows: rows[:-1],
+              lambda rows: [*rows, rows[-1]], lambda rows: [rows[-1], *rows[1:-1], rows[0]])
+
+    def checked(self, context, gate):
+        for fault in faults:
+            def ran(*args, **kwargs):
+                run, memory = run_at(*args, **kwargs)
+                return replace(run, dma=fault(run.dma)), memory
+
+            for name, wrong, reason in (
+                    ("run_at", ran, "launch differs from its images run alone"),
+                    ("transfer_runs", lambda rows: transfer_runs(fault(rows)), "launches moved other data than their images")):
+                with monkeypatch.context() as patch:
+                    patch.setattr(penguin_model, name, wrong)
+                    with pytest.raises(Refusal, match=reason):
+                        check(self, context, gate)
+                shutil.rmtree(context["out"] / "placed")
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    stages = PlacedStages(load_design(SPEC), replace(cumsum, fixtures=cumsum.fixtures[:1]), False)
+    out = deploy(cumsum.root, out=tmp_path / "deployment", stages=stages)
+    record = json.loads((out / "kit/qualification/check.json").read_text())
+    for label in ("positive", "negative"):
+        dma = record["placed"]["runs"][label]["dma"]
+        moved = list(penguin_model.each_transfer(dma))
+        assert len(dma["runs"]) < len(moved) == record[label]["dma"]["transfers"]
+        frames = [json.loads((out / "placed" / label / str(i) / "verification.json").read_text())["model"] for i in range(2)]
+        assert sum(len(list(penguin_model.each_transfer(frame["dma"]))) for frame in frames) == len(moved)
+    assert not list((out / "placed").glob("*/*/penguin.json"))
+
+
 def test_deploy_refuses_a_launch_that_reads_a_bit_of_vmem_which_nothing_wrote(cumsum, tmp_path, monkeypatch):
     """The bit is 0 where each image runs alone and in the application's launches, so only the joined launch shows it."""
     from atlas_mlir.deploy import deploy, Refusal

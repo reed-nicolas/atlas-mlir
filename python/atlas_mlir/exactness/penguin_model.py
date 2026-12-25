@@ -174,6 +174,33 @@ def run_dma(data: dict) -> list:
     return rows
 
 
+def transfer_runs(rows) -> dict:
+    """Write transfers in order, each run of equal steps as its first row with its count and its steps.
+
+    A single transfer stays as it is. A run keeps the cycle of its first transfer alone. The runs stand under a key of
+    their own, so that a reader of single transfers fails on them.
+    """
+    runs, last = [], {}
+    for row in rows:
+        step = {key: row[key] - last[key] for key in ("addr", "vmem") if key in last}
+        alike = all(last.get(key) == row[key] for key in ("op", "mem", "bytes") if key in row)
+        if alike and runs[-1].get("step", step) == step:
+            runs[-1].update(count=runs[-1].get("count", 1) + 1, step=step)
+        else:
+            runs.append(dict(row))
+        last = row
+    return dict(runs=runs)
+
+
+def each_transfer(dma):
+    """Give the transfers of transfer_runs, or of a plain list as older kits have it, one by one without their cycles."""
+    for run in dma["runs"] if isinstance(dma, dict) else dma:
+        step = run.get("step", {})
+        for n in range(run.get("count", 1)):
+            yield {key: run[key] + n * step.get(key, 0) if key in step else run[key]
+                   for key in ("op", "mem", "addr", "vmem", "bytes") if key in run}
+
+
 def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(), max_cycles: int | None = None, interlocked: bool = False, trace: bool = False,
                 vmem_fill: int | None = VMEM_FILL, binary: Path | None = None, scratch: Path | None = None,
                 timeout: float | None = None) -> PenguinRun:

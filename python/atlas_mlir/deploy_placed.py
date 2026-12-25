@@ -632,7 +632,7 @@ class PlacedStages:
     def _check_placed(self, context, gate):
         import torch
         from .exactness.goldens import hardware, replay, select_units
-        from .exactness.penguin_model import verify_runner
+        from .exactness.penguin_model import each_transfer, transfer_runs, verify_runner
         from .export_intake import load_saved_program
 
         gate.verify()
@@ -842,7 +842,7 @@ class PlacedStages:
                     raise Refusal(f'placed {label} launch differs from the deployed image')
                 if not moves_its_ports(image.abi, run['dma']):
                     raise Refusal('placed DMA traffic differs from the bound ports')
-                timings.append(run)
+                timings.append(dict(run, dma=transfer_runs(run['dma'])))
             for rows in deployment_link._parallel(frames, range(len(trace))).values():
                 for name, path, sha in rows:
                     hashes[path] = sha
@@ -856,7 +856,8 @@ class PlacedStages:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')
                 strict.setdefault(i, []).append(memory)
                 events += transfers
-            for event in events:
+            events = transfer_runs(events)
+            for event in each_transfer(events):
                 sequence.update(json.dumps((event['op'], event['addr'], event['bytes']), separators=(',', ':')).encode() + b'\n')
             if case['dma']['ordered_events_sha256'] != sequence.hexdigest():
                 raise Refusal(f'placed {label} launches moved other data than their images')
