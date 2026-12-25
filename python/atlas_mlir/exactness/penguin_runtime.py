@@ -41,15 +41,17 @@ def dma_window(base, load_bytes, store_bytes, *, memory=None):
     return dict(base=base, load=load_bytes, store=store_bytes, mem=kind)
 
 
-def check_dma_bounds(rows, window, launch):
+def check_dma_bounds(rows, window, launch, kept=()):
+    """Refuse a transfer outside the window, or outside the (address, bytes) of the launch's tiles that stay in VMEM."""
     base = window["base"]
     for row in rows:
         operation, address, length, vmem = row["op"], row["addr"], row["bytes"], row["vmem"]
         location = f"(launch {launch}, cycle {row['cycle']})"
-        if row["mem"] != window["mem"]:
+        inside = row["mem"] == "vmem" and any(at <= address < address + length <= at + size for at, size in kept)
+        if not inside and row["mem"] != window["mem"]:
             raise AssertionError(f"DMA {operation} reaches {row['mem']} through the bus, not the published window: "
                                  f"{address:#x}+{length} {location}")
-        if not base <= address < address + length <= base + window[operation]:
+        if not inside and not base <= address < address + length <= base + window[operation]:
             raise AssertionError(f"DMA {operation} leaves published window: {address:#x}+{length} {location}")
         if not 0 <= vmem < vmem + length <= penguin_model.VMEM_BYTES:
             raise AssertionError(f"DMA {operation} leaves VMEM: offset {vmem:#x}+{length} {location}")
@@ -326,7 +328,7 @@ class PenguinFunctionalRuntime:
         if run.instructions > self.max_instructions:
             raise AssertionError("launch exceeded the instruction budget")
         listed = check_dma_evidence(run)
-        self.check_dma(run.dma, active, constants)
+        self.check_dma(run.dma, active, constants, self.image_plans[digest].get("kept_ports", ()))
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
         for first, last in self.ranges[digest]:
@@ -344,13 +346,13 @@ class PenguinFunctionalRuntime:
         if self.starts % 128 == 0:
             self._refresh_progress("running")
 
-    def check_dma(self, rows, active, constants=()):
+    def check_dma(self, rows, active, constants=(), kept=()):
         """Refuse the launch if any executed transfer left the device window or VMEM; record what it moved.
 
         The memory of a launch ends with its live ports and its CONSTANTS. A store past the ports would vanish, and a
         launch with constants reads nothing between the two.
         """
-        check_dma_bounds(rows, self.dma_window, self.starts)
+        check_dma_bounds(rows, self.dma_window, self.starts, kept)
         base = self.dma_window["base"]
         for row in rows:
             operation, address, length = row["op"], row["addr"], row["bytes"]
@@ -360,10 +362,12 @@ class PenguinFunctionalRuntime:
             if address + length > base + active:
                 self.dma_beyond_active += 1
             self.dma_transfers += 1
-            self.dma_bytes[operation] += length
+            self.dma_bytes[f"kept_{operation}" if address < base else operation] += length
+            self.dma_sequence.update(json.dumps((operation, address, length), separators=(",", ":")).encode() + b"\n")
+            if address < base:
+                continue
             low, high = self.dma_spans.get(operation, (address, address + length))
             self.dma_spans[operation] = min(low, address), max(high, address + length)
-            self.dma_sequence.update(json.dumps((operation, address, length), separators=(",", ":")).encode() + b"\n")
 
     def dma_record(self):
         """The per-transfer bounds audit."""
