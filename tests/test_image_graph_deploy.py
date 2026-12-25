@@ -3281,6 +3281,66 @@ def test_padding_constant_stays_in_each_host_region():
     assert rewrite(result, localize_scalars) == result
 
 
+@pytest.mark.parametrize("kind", ["func.call", "tensor.splat"])
+def test_a_plan_with_exchanged_operands_is_refused(tmp_path, monkeypatch, kind):
+    from atlas_mlir import image_graph
+
+    source = tmp_path / "interface.mlir"
+    source.write_text("""
+      func.func private @device(tensor<32xbf16>) -> tensor<32xbf16>
+      func.func @forward(%a: tensor<32xbf16>, %b: tensor<32xbf16>)
+          -> (tensor<32xbf16>, tensor<32xbf16>, tensor<32xbf16>, tensor<32xbf16>) {
+        %low = arith.constant -1.0 : bf16
+        %high = arith.constant 1.0 : bf16
+        %0 = func.call @device(%a) : (tensor<32xbf16>) -> tensor<32xbf16>
+        %1 = func.call @device(%b) : (tensor<32xbf16>) -> tensor<32xbf16>
+        %2 = "tensor.splat"(%low) : (bf16) -> tensor<32xbf16>
+        %3 = "tensor.splat"(%high) : (bf16) -> tensor<32xbf16>
+        func.return %0, %1, %2, %3 : tensor<32xbf16>, tensor<32xbf16>, tensor<32xbf16>, tensor<32xbf16>
+      }""")
+    monkeypatch.setattr(image_graph, "dispatches", _named_rows)
+    image_graph._to_plan(source)
+    right = image_graph.localize_scalars
+
+    def wrong(module):
+        changed = right(module)
+        a, b = [op for op in ir.entry_function(module).body.block.ops if op.name == kind]
+        a.operands[0], b.operands[0] = b.operands[0], a.operands[0]
+        return changed
+
+    monkeypatch.setattr(image_graph, "localize_scalars", wrong)
+    with pytest.raises(ValueError, match="reads other values than in the lowered program"):
+        image_graph._to_plan(source)
+
+
+def test_images_in_another_order_keep_the_operands_of_their_calls(monkeypatch):
+    from atlas_mlir import image_graph
+
+    right, tile = image_graph.order_by_plan, "tensor<32xbf16>"
+
+    def program():
+        module = ir.parse(f"""
+          func.func private @device({tile}) -> {tile}
+          func.func @forward(%a: {tile}, %b: {tile}) -> ({tile}, {tile}) {{
+            %0 = func.call @device(%a) : ({tile}) -> {tile}
+            %1 = func.call @device(%b) : ({tile}) -> {tile}
+            func.return %0, %1 : {tile}, {tile}
+          }}""")
+        return SimpleNamespace(module=module, dispatches=_named_rows(module))
+
+    def wrong(module, plan):
+        right(module, plan)
+        a, b = [row.call for row in _named_rows(module)]
+        a.operands[0], b.operands[0] = b.operands[0], a.operands[0]
+
+    monkeypatch.setattr(image_graph, "dispatches", _named_rows)
+    monkeypatch.setattr(image_graph, "PlacedProgram", lambda module, design: module)
+    assert image_graph._ordered(program(), {(1, 0): "image"}, None)[1] == {(0, 1): "image"}
+    monkeypatch.setattr(image_graph, "order_by_plan", wrong)
+    with pytest.raises(ValueError, match="reads other values than in the lowered program"):
+        image_graph._ordered(program(), {(1, 0): "image"}, None)
+
+
 def test_fixtures_must_compile_to_one_program(tmp_path):
     from atlas_mlir.deploy import Refusal, same_program
 
