@@ -241,7 +241,7 @@ def inspect_ops(nodes: Sequence[Mapping], target_rules: Mapping | None = None) -
     for group in (supported, unsupported):
         for key, record in group.items():
             record["count"] = counts[key]
-    return {"schema": "atlas.source_reference_coverage.v1", "status": "unsupported" if first else "covered",
+    return {"schema": "atlas.source_reference_coverage", "status": "unsupported" if first else "covered",
             "audit_only": True, "executed": False, "node_count": sum(counts.values()),
             "supported": list(supported.values()), "unsupported": list(unsupported.values()),
             "first_unsupported": first, "ordinary_framework_kernels_called": False}

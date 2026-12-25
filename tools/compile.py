@@ -22,7 +22,7 @@ from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, p
 from merlin.compiler.interface import verify
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
 from merlin.contracts import isa, load_design
-from merlin.contracts.forbidden import forbidden
+from merlin.contracts.isa.policy import forbidden
 from merlin.oot.repository import hooks, manifest
 from merlin.runtime.device_image import publish_image
 from transfer_calls import HALF

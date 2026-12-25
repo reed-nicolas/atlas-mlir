@@ -100,7 +100,7 @@ def take(first, out, name):
 
 def check_values(bundle, lowered, design):
     """Run a lowered program that was taken on this fixture's own inputs, against its own saved outputs."""
-    from merlin.compiler.normalize.weights import WeightLayout, bind_layouts
+    from merlin.compiler.normalize import WeightLayout, bind_layouts
     from merlin.verification.numerical import load_program
     from merlin.verification.reference import evaluate, parse
     from merlin.verification.tile import evaluator, exact_words

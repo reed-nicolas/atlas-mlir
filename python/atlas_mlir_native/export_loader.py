@@ -382,7 +382,7 @@ def load_export(path: str | os.PathLike[str]) -> ExportBundle:
     contract_hash = hashlib.sha256(json.dumps(source_contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     fixtures_path = _member(fx_dir, "fixtures.safetensors")
     fixture_cases = _fixtures(_tensors(fixtures_path))
-    metadata = {"schema": "atlas.authenticated_export.v1", "already_quantized": already_quantized,
+    metadata = {"schema": "atlas.authenticated_export", "already_quantized": already_quantized,
                 "quantized_sites": quantized_sites, "operand_dtype": policy.get("operand", {}).get("dtype"),
                 "source_contract": source_contract, "source_contract_sha256": contract_hash,
                 "target_contract_sha256": exported.get("contract_sha256"),

@@ -267,7 +267,7 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     dma = dict(scope="every executed DMA load and store, from penguin-perfmodel's --json dma list",
                **runtime.dma_record(), bounds_checked_before_execution=False, bounds_checked_per_transfer=True,
                bounds_check="after the model runs, before its memory is taken back; a violation fails the launch")
-    record = dict(schema="atlas.model_case.v1", case=label, result="EXACT" if mismatch is None else "MISMATCH",
+    record = dict(schema="atlas.model_case", case=label, result="EXACT" if mismatch is None else "MISMATCH",
         bind_status=bind_status, run_status=status, outputs=outputs, first_mismatch=mismatch,
         elapsed_seconds=time.monotonic()-started, launch_count=len(execution["launches"]),
         total_instructions=execution["total_instructions"], dma=dma,

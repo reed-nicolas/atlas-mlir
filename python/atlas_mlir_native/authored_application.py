@@ -586,7 +586,7 @@ def _publish(out, runtime, public, returns, constants, types, inputs, driver, im
         members[f"tiles/{index}/program.bin"] = image
         members[f"tiles/{index}/execution_plan.json"] = plan
     inventory = {name: _write(out, name, value) for name, value in members.items()}
-    _write(out, "manifest.json", {"schema": "atlas.oot.application.v1", **identity,
+    _write(out, "manifest.json", {"schema": "atlas.oot.application", **identity,
                                   "stage_artifacts": inventory})
 
 
@@ -951,7 +951,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     """
     from merlin.compiler.frontend import ir
     from merlin.runtime.abi import signature
-    from merlin.runtime.graph import link_calls
+    from merlin.runtime import link_calls
 
     block = ir.entry_function(ir.parse(linked.read_text())).body.block
     arguments, values, constant_tiles = _with_constant_tiles(block, linked, regions, arguments, values)
