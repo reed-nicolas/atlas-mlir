@@ -427,6 +427,17 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
         second.write_bytes(second.read_bytes() + b" ")
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)
+        second.write_bytes(second.read_bytes()[:-1])
+        # The record names the inputs whose LUI got an ADDI after the image was compiled.
+        for reached, message in ([[0]], "launch differs from its images"), (None, "image changed"):
+            changed = json.loads(json.dumps(record))
+            assert changed["placed"]["launches"][1].pop("reached") == [[]]
+            if reached:
+                changed["placed"]["launches"][1]["reached"] = reached
+            check = kit / "qualification/check.json"
+            check.write_text(json.dumps(changed))
+            with pytest.raises(Refusal, match=message):
+                verify_placed_kit(kit, dict(status, placed_check_sha256=digest(check)))
 
 
 @pytest.mark.parametrize("spare", [0, 1])
@@ -2212,7 +2223,7 @@ def test_a_loop_runs_the_lanes_behind_its_chains(deployed, tmp_path, small, lane
 def _launched(source, design, cases):
     """The launches of a program, linked with room for all its images in one."""
     from atlas_mlir.image_graph import link
-    from atlas_mlir_native.launch_link import launch_groups
+    from atlas_mlir_native.launch_link import launch_groups, odd_inputs, reach
     from merlin.runtime.device_image import load_image
 
     out = source.parent / "linked"
@@ -2220,6 +2231,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
+    images |= {name: (reach(images[name][0], inputs, design),) for name, inputs in odd_inputs(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 
