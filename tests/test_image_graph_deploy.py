@@ -333,6 +333,45 @@ def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, 
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
+def test_connected_groups_match_the_planner_and_a_wrong_admission_ends_the_link(cumsum, tmp_path, monkeypatch, capsys):
+    """Merlin groups the calls on both sides of the host sum as the planner here does, and no other cut hides a wrong one."""
+    from atlas_mlir import image_graph
+    from atlas_mlir_native.export_capture import capture
+    from merlin.oot.repository import hooks
+
+    design = load_design(SPEC)
+    capture(ROOT, design, cumsum.root, tmp_path / "case", fixture=0)
+    assert hooks.lower(ROOT, tmp_path / "case/bundle", [design], tmp_path / "lowered",
+                       elements=frozenset({"bf16", "f8E4M3FN"}))["ok"]
+    program = PlacedProgram(image_graph._to_plan(tmp_path / "lowered/forward/interface.mlir"), design)
+    capacity = image_graph.image_capacity(design)
+    declared = image_graph.declared_images(program, capacity)
+    assert declared == {tuple(range(5)): "atlas_image_0", tuple(range(5, 10)): "atlas_image_1"}
+    assert declared == image_graph.plan_images(program, capacity)
+    # A frame that no whole run fits leaves the cut to the planner here.
+    small = {**capacity, "frame_bytes": 4 * capacity["slot_bytes"]}
+    assert image_graph.declared_images(program, small) is None
+
+    # A check that admits a run which does not fit ends the deploy, at the frame or at the compiler.
+    def link(name):
+        source = tmp_path / "lowered/forward/interface.mlir"
+        return image_graph.link(source, tmp_path / name, design=design, design_path=SPEC,
+                                context=source.with_name("context.json"))
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("emitted image exceeds selected instruction memory")
+
+    monkeypatch.setattr(image_graph, "_fits", lambda *args: True)
+    with monkeypatch.context() as patch:
+        patch.setattr(image_graph, "image_capacity", lambda *args: small)
+        with pytest.raises(image_graph.CapacityError, match="selected image atlas_image_0 exceeds image capacity"):
+            link("frame")
+    monkeypatch.setattr(image_graph, "compile_oot", refuse)
+    with pytest.raises(RuntimeError, match="exceeds selected instruction memory"):
+        link("words")
+    assert "cut again" not in capsys.readouterr().err
+
+
 def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
     from atlas_mlir.deploy import deploy, digest, Refusal, verify_placed_kit
 

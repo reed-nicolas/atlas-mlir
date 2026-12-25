@@ -33,6 +33,7 @@ from merlin.compiler.normalize.canonical import PURE_DIALECTS
 from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
+from merlin.oot.repository import hooks, manifest
 from merlin.oot.repository.dispatch_checks import verify_image_graph
 from merlin.runtime.device_image import link_runtime_calls
 from merlin.runtime.host_phase import HostProfile
@@ -775,6 +776,17 @@ def order_by_plan(module, plan):
     return order != calls
 
 
+def declared_images(program, capacity):
+    """The images that Merlin makes of the program by the placement policy, or None if some run needs a cut."""
+    policy = hooks.load(ROOT, manifest.load(ROOT)).plan["placement"]
+    if not policy.get("connected_groups"):
+        return None
+    groups = program.connected_groups(lambda rows: len([*_runs(rows, capacity)]) == 1 and _fits(program, rows, capacity))
+    if sum(map(len, groups)) < len(program.dispatches):
+        return None
+    return {group: f"atlas_image_{n}" for n, group in enumerate(groups)}
+
+
 def _ordered(program, plan, design):
     """The program with its calls in the order of a plan, and the images of the plan by their new places."""
     if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
@@ -1053,8 +1065,9 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     planned = selection is None
     program = PlacedProgram(_to_plan(source, capacity if planned else None), design)
     if planned:
-        plan = plan_images(program, capacity)
-        program, selection = _ordered(program, plan, design)
+        declared = declared_images(program, capacity)
+        program, selection = _ordered(program, declared or plan_images(program, capacity), design)
+        planned = declared is None  # A declared image that the compiler refuses ends the deploy. No other cut replaces it.
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:
