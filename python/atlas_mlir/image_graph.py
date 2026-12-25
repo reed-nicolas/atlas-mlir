@@ -13,6 +13,7 @@ native loader builds the verification library.
 """
 
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from functools import cache
 from itertools import accumulate, chain, count, islice, zip_longest
 import json
@@ -40,6 +41,7 @@ from merlin.verification import native
 from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
+from xdsl.ir import Operation
 
 from atlas_mlir_native.authored_host import (compile_static_host, constant_results, joined_rows, keep_roundings, source_rows,
                                              turned_rows, without_zero_rows)
@@ -768,11 +770,33 @@ def order_by_plan(module, plan):
     return order != calls
 
 
+def _reads(module):
+    """What each operation reads. An allocation or a scalar stands for its content, since host regions get copies of it."""
+    def content(value):
+        op = value.owner
+        if (not isinstance(op, Operation) or ir.op_name(op) not in ("arith.constant", "tensor.empty", "tensor.splat")
+                or ir.op_name(op) == "arith.constant" and isinstance(value.type, TensorType)):
+            return value
+        return op.name, value.type, dict(op.attributes), dict(op.properties), *map(content, op.operands)
+
+    return {op: [content(value) for value in op.operands] for op in module.walk()}
+
+
+@contextmanager
+def _same_reads(module):
+    """Refuse a step that moves the operations of a module and leaves one with other operands."""
+    before = _reads(module)
+    yield
+    if any(before.get(op, reads) != reads for op, reads in _reads(module).items()):
+        raise ValueError("an operation reads other values than in the lowered program")
+
+
 def _ordered(program, plan, design):
     """The program with its calls in the order of a plan, and the images of the plan by their new places."""
     if list(chain.from_iterable(plan)) != list(range(len(program.dispatches))):
         # The program is replaced here, so its own module takes the order. The new program checks a copy of it.
-        order_by_plan(program.module, plan)
+        with _same_reads(program.module):
+            order_by_plan(program.module, plan)
         program = PlacedProgram(program.module, design)
     place = count()
     return program, {tuple(islice(place, len(image))): symbol for image, symbol in plan.items()}
@@ -1032,11 +1056,12 @@ def _to_plan(source, capacity=None):
 
     Without a capacity its calls keep their own order, which the indices of given images name."""
     module = ir.parse(Path(source).read_text())
-    for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
-        edit(module)
-    if capacity:
-        for order in order_by_kind, order_by_product:
-            order_by_plan(module, [order(dispatches(module), capacity)])
+    with _same_reads(module):
+        for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
+            edit(module)
+        if capacity:
+            for order in order_by_kind, order_by_product:
+                order_by_plan(module, [order(dispatches(module), capacity)])
     return module
 
 
