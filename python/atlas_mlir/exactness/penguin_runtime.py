@@ -119,7 +119,8 @@ class PenguinFunctionalRuntime:
     def __init__(self, atlas_root: Path, model_root: Path | None, images: list[bytes], output: Path,
                  *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
                  trace_payloads=True, compact_dram_prefix=None, immutable_loads=(), capacity_base=None,
-                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None):
+                 capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None,
+                 direct=False):
         from tools.check_program_decode import decode_binary
 
         if type(memory_bytes) is not int or memory_bytes <= 0:
@@ -161,7 +162,9 @@ class PenguinFunctionalRuntime:
         if load > memory_bytes or store > self.staging_bytes:
             raise ValueError("DMA bounds exceed mapped device memory")
         self.dma_window = dma_window(self.base, load, store, memory=dma_memory)
-        self.memory = bytearray([0xa5]) * memory_bytes
+        # With DIRECT access the host copies to and from its own memory at these addresses, and no callback sees it.
+        self.memory = (memoryview((ct.c_ubyte * memory_bytes).from_address(self.base)).cast("B") if direct
+                       else bytearray([0xa5]) * memory_bytes)
         self.vmem = bytearray([penguin_model.VMEM_FILL]) * penguin_model.VMEM_BYTES
         for address, data in immutable_loads:
             self.memory[address - self.base:address - self.base + len(data)] = data
@@ -195,7 +198,8 @@ class PenguinFunctionalRuntime:
                                   imem_words_written=0,
                                   words={digest: [int.from_bytes(raw[i:i+4], "little") for i in range(0, len(raw), 4)]
                                          for digest, (raw, _) in self.images.items()})
-        self.callbacks = READ(self.read), WRITE(self.write), MEMORY(self.put), MEMORY(self.get)
+        access = (MEMORY(), MEMORY()) if direct else (MEMORY(self.put), MEMORY(self.get))
+        self.callbacks = READ(self.read), WRITE(self.write), *access
         self._refresh_progress("ready")
 
     def _refresh_progress(self, status):
@@ -216,6 +220,8 @@ class PenguinFunctionalRuntime:
         self.polls += 1
         if self.polls == 1:
             return 0
+        for first, data in self.stored:
+            self.memory[first:first + len(data)] = data
         self.running = False
         return 3 if self.errors else 5
 
@@ -244,7 +250,7 @@ class PenguinFunctionalRuntime:
             self.errors.append(f"unexpected launch CSR {address:#x}:{word}")
             return
         self.starts += 1
-        self.polls, self.running = 0, True
+        self.polls, self.running, self.stored = 0, True, []
         try:
             self._launch()
         except Exception as error:
@@ -326,7 +332,8 @@ class PenguinFunctionalRuntime:
             self.vmem[first:first + size] = run.vmem[0][first:first + size]
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
-        self.memory[:active] = actual
+        # The chip reads after the start and writes before the halt, so the poll that reports the halt stores the results.
+        self.stored = [(first, actual[first:last]) for first, last in self.ranges[digest]]
         for key in ("load", "store"):
             self.dma[key] += listed[key]
         hashes = (dict(active_window_base=self.base, active_window_bytes=active,
