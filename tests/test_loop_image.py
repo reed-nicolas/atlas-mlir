@@ -34,7 +34,7 @@ SILU = (("sub", 0x8000, 0), ("max", 1, 0xC2B0), ("exp", 2), ("add", 3, 0x3F80), 
 
 
 def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=False, order=None, literal=False,
-              turned=False, dense=False, tail=(), codes=()):
+              turned=False, dense=False, tail=(), codes=(), gated=False):
     """Tile IR of one chain for each row and column, the rows inside the columns as the placed route orders them.
 
     A bias is a row for each column, or with "tile" a whole tile for each column. With "residual" each chain is the
@@ -44,7 +44,8 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
     weight tile is transposed on the device before its product. With `dense` the packs read dense rows, as a placed
     program marks them. `tail` lists further lanes, each a kind and its operands: a literal's bits, "port" for a
     tile of the chain's own, or the place of an earlier value, 0 for what the chain made before them. With `codes` each
-    chain ends with a pack, with one of these exponents for each column in turn."""
+    chain ends with a pack, with one of these exponents for each column in turn. When `gated`, only the chains of the
+    first half of the columns have the tail, and the results are their products with those of the second half."""
     types, body, results = [], [], []
 
     def port(kind):
@@ -93,13 +94,17 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
             if relu:
                 value = op("relu", [value], [BF16], BF16)
             values, own = [value], iter(extra[column * rows + row])
-            for kind, *operands in tail:
+            for kind, *operands in tail if not gated or column < columns // 2 else ():
                 read = [next(own) if v == "port" else values[v] if v in range(len(tail)) else
                         op("splat", [], [], BF16, f" {{bits = {v} : i32}}") for v in operands]
                 name = "binary" if len(read) == 2 else "unary"
                 values.append(op(name, read, [BF16] * len(read), BF16, f' {{kind = "{kind}"}}'))
-            results.append(op("pack_fp8", values[-1:], [BF16], F8, f" {{scale_code = {codes[column % len(codes)]} : i32}}")
-                           if codes else values[-1])
+            results.append(values[-1])
+    if gated:
+        results = [op("binary", pair, [BF16] * 2, BF16, ' {kind = "mul"}') for pair in zip(results, results[len(results) // 2:])]
+    if codes:
+        results = [op("pack_fp8", [value], [BF16], F8, f" {{scale_code = {codes[n // rows % len(codes)]} : i32}}")
+                   for n, value in enumerate(results)]
     returned = ", ".join([F8 if codes else BF16] * len(results))
     return "\n".join([
         '"builtin.module"() ({',
@@ -539,6 +544,47 @@ def test_a_loop_packs_its_results(tmp_path, shape, options, endings):
     head, code, rest = re.split(r"(?s)(.*virtual_pack_fp8[^\n]*scale_code = )(\d+)", virtual, maxsplit=1)[1:]
     with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
         native.check_loop(tile_ir, image(tmp_path, f"{head}{int(code) + 1}{rest}"), abi)
+
+
+GATED = {"tail": SILU, "gated": True, "codes": (127, 99, 123)}  # both columns of a pair have the same one of the scales
+
+
+@pytest.mark.parametrize("shape, options", [
+    ((1, 12, 40), GATED), ((2, 12, 40), {**GATED, "relu": True}), ((2, 12, 40), {**GATED, "codes": (), "bias": "residual"}),
+    ((2, 12, 40), {"gated": True, "pack": 121}),  # the bare product of two chains, whose rows are packed in the image
+])
+def test_a_loop_multiplies_the_results_of_two_rounds(tmp_path, shape, options):
+    tile_ir = rectangle(*shape, **options)
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert (abi["loop"]["held_lines"], abi["loop"]["rounds"]) == shape[:2] and len(abi["outputs"]) == math.prod(shape[:2]) // 2
+    native.check_rounds(abi["loop"], native.check_loop(tile_ir, image(tmp_path, virtual), abi)["dma"])
+
+
+def test_a_wrong_product_of_two_rounds_differs_from_its_tiles(tmp_path):
+    assert "loop" not in lower(tmp_path, rectangle(2, 6, 24, **GATED))[1]  # straight code holds its ports
+    shape = 2, 12, 40
+    tile_ir = rectangle(*shape, **GATED)
+    virtual, abi = lower(tmp_path, tile_ir)
+    words = image(tmp_path, virtual)
+    native.check_loop(tile_ir, words, abi)
+
+    def traded(group, pairs):
+        ports = [dict(port) for port in abi[group]]
+        for a, b in pairs:
+            ports[a]["address"], ports[b]["address"] = ports[b]["address"], ports[a]["address"]
+        return tile_ir, {**abi, group: ports}
+
+    wrong = {
+        "the gate of another pair": (swap(tile_ir, r'binary"\((%\w+), %\w+\) \{kind = "mul"', -2, -1), abi),
+        "the other factor of another pair": (swap(tile_ir, r'binary"\(%\w+, (%\w+)\) \{kind = "mul"', -2, -1), abi),
+        "a pack scale off by one": (rectangle(*shape, **{**GATED, "codes": (127, 99, 124)}), abi),
+        "SiLU behind the other chain": traded("inputs", ((80 + k, 320 + k) for k in range(40))),  # the weights of a pair
+        "two results exchanged": traded("outputs", [(0, 2)]),
+    }
+    for fault, (tiles, ports) in wrong.items():
+        with pytest.raises(ValueError, match="differs from a replay of its placed tiles"):
+            native.check_loop(tiles, words, ports)
+        print("refused:", fault)
 
 
 @pytest.mark.parametrize("up", [0, 23])

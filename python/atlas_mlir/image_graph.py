@@ -190,7 +190,8 @@ def _chains(rows):
         if row.mapping == "pack_fp8" and not chains:
             continue
         if row.mapping == "mxu1_matmul" and len(operands) == 2:
-            chain = {"first": index, "row": (), "column": (), "tail": (), "finish": ()}
+            chain = {"first": index, "row": (), "column": (), "tail": (), "finish": (),
+                     "gate": None, "hands": False}
             chains.append(chain)
         else:
             takes = row.mapping == "relu" or row.mapping == "bias" and len(operands) == 2 or (
@@ -219,26 +220,74 @@ def _tails(rows, chains):
     A lane reads values of one chain, immediates, and tiles from outside the image, on whole BF16 tiles. A pack joins
     only from 16 below to 22 above its chain's scale, and live layers of real exports have 0 to 20. Far from that every
     code is zero or clamped, as behind a layer that stayed dead in calibration, and the check of the loop sees no fault.
+
+    One product may read values of two chains, as a gated layer has it. The earlier chain hands its value over, which the
+    later one names -1, and nothing else of it leaves. A pack behind the product joins from 20 below to 41 above both
+    scales. They tell the size of the product only where the lanes of both keep the size of their input, see `_keeps_size`.
     """
     inside = {row.call for row in rows}
     calls = {row.call: line for line, chain in enumerate(chains) for row in rows[chain["first"]:chain["end"]]}
+    scales = {}  # what the scale of a gate adds to that of the chain that takes it
     # Values of a chain are named by their place in it, so that equal ends compare equal, also where one is all tail.
     tails, place = [()] * len(chains), {rows[c["end"] - 1].call.results[0]: len(c["finish"]) for c in chains}
     for row in rows[chains[-1]["end"]:]:
         operands = row.call.operands
         lines = {calls[v.owner] if v in place else None for v in operands if v in place or v.owner in inside}
-        if not _is_lane(row) or len(lines) != 1 or None in lines:
+        if not _is_lane(row) or len(lines) not in (1, 2) or None in lines:
             return None
-        line = calls[row.call] = lines.pop()
-        if row.mapping == "pack_fp8":
-            # The first immediate scale is the chain's own. Later ones are constants of an activation.
-            scale = next((lane.immediate_bits for name, lane, *_ in (*chains[line]["finish"], *tails[line])
-                          if name == "scale" and lane.immediate_bits is not None), 0x3F80)
-            if not -16 <= _lane(row).scale_code - (scale >> 7 & 0xFF) <= 22:
+        first, line = min(lines), max(lines)
+        calls[row.call], names = line, [place.get(v, v) for v in operands]
+        if first != line:
+            owners = [calls[v.owner] for v in operands]
+            at = owners.index(first)
+            if (row.mapping != "scale" or not operands[at].has_one_use()
+                    or any(chains[n]["hands"] or chains[n]["gate"] for n in owners)
+                    or not all(_keeps_size(chains[n], tails[n], v) for n, v in zip(owners, names))):
                 return None
-        tails[line] += (row.mapping, _lane(row), *(place.get(v, v) for v in operands)),
+            chains[first]["hands"], chains[line]["gate"], names[at] = True, chains[first], -1
+            scales[line] = _exponent(chains[first], tails[first]) - 127
+        if row.mapping == "pack_fp8":
+            scale = _exponent(chains[line], tails[line]) + scales.get(line, 0)
+            low, high = (-20, 41) if line in scales else (-16, 22)
+            if not low <= _lane(row).scale_code - scale <= high:
+                return None
+        tails[line] += (row.mapping, _lane(row), *names),
         place[row.call.results[0]] = len(chains[line]["finish"]) + len(tails[line])
     return tails
+
+
+def _own_scale(chain, tail):
+    """The first immediate scale, which is the chain's own. Later ones are constants of an activation."""
+    return next((row for row in (*chain["finish"], *tail)
+                 if row[0] == "scale" and row[1].immediate_bits is not None), None)
+
+
+def _exponent(chain, tail):
+    own = _own_scale(chain, tail)
+    return (own[1].immediate_bits if own else 0x3F80) >> 7 & 0xFF
+
+
+def _keeps_size(chain, tail, place):
+    """Whether the value at PLACE has about half to all of the size of the scaled product, from which these lanes make it,
+    where that is positive and without its bias. It holds for SiLU, GELU, and ReLU, and not for a sigmoid."""
+    values, own = [*[None] * len(chain["finish"]), size := 2.0 ** np.arange(-20, 21)], _own_scale(chain, tail)
+    with np.errstate(all="ignore"):
+        for row in tail:
+            name, lane, *operands = row
+            compute = {"scale": np.multiply, "bias": np.add, "relu": lambda x: np.maximum(x, 0)}.get(
+                name, getattr(np, name, None))
+            read = [values[v] if isinstance(v, int) else 0.0 if name == "bias" else None for v in operands]
+            if compute is None or any(v is None for v in read):
+                return False
+            if row is own:
+                values.append(read[0])
+                continue
+            if hasattr(lane, "immediate_bits") and len(read) == 1:
+                bits = lane.immediate_bits
+                read.insert(getattr(lane, "immediate_index", 1),
+                            read[0] if bits is None else np.uint32(bits << 16).view(np.float32))
+            values.append(compute(*read))
+    return bool(np.all((0.45 * size <= values[place]) & (values[place] <= 1.05 * size)))
 
 
 _LANES = WeakKeyDictionary()
@@ -296,22 +345,28 @@ def _held(program, rows, chains, capacity):
     are the only values that leave. The smaller operand fits the VMEM slots with a partial and a bias for each held
     line (native code loads the other one into slots too if K more fit, and tile by tile if not), the bias rows fit
     the indexed input window, every port fits the frame of a loop at its own size, and the words fit the instruction
-    memory, where a launch joins images.
+    memory, where a launch joins images. A chain that hands its value over runs one round before the one that takes it,
+    on the same held line, which has a slot for the value.
     """
     inside = {row.call: row.mapping == "pack_fp8" and row.call.operands[0].has_one_use() for row in rows}
-    held, steps = min(len({c[side] for c in chains}) for side in ("row", "column")), len(chains[0]["row"])
+    lines, steps = {side: len({c[side] for c in chains}) for side in ("row", "column")}, len(chains[0]["row"])
+    side = min(lines, key=lines.get)
+    held, along = lines[side], "column" if side == "row" else "row"
+    pairs = [(c["gate"], c) for c in chains if c["gate"]]
     inputs, outputs = program.image_ports(rows)
     biases = sum(len(v.type.get_shape()) == 1 for v in inputs)
     packed = any(row.mapping == "pack_fp8" for row in rows)
     # An FP8 tile takes 1 KiB. A BF16 tile and a bias row take a slot each, and each range may start a new slot. Results
     # stand two slots apart.
     tiles = sum(v.type.element_type.bitwidth == 8 for v in inputs)
-    slots = len(inputs) - tiles + tiles // 2 + 2 + 2 * len(outputs)
+    slots = len(inputs) - tiles + tiles // 2 + 2 + 2 * len(chains)
     return (all(inside.get(v.owner, True) for c in chains for v in c["row"])
             and len({v.owner in inside for c in chains for v in c["row"]}) == 1
             and not any(v.owner in inside for c in chains for v in (*c["column"], *_read([c])))
-            and len(outputs) == len(chains)
-            and held <= HELD_LINES and held * (steps + 5) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
+            and len(outputs) == len(chains) - len(pairs) and all(gate[side] == c[side] for gate, c in pairs)
+            and held * len({(gate[along], c[along]) for gate, c in pairs}) == len(pairs)
+            and held <= HELD_LINES
+            and held * (steps + 5 + 2 * bool(pairs)) * capacity["tile_bytes"] <= capacity["loop_spill_bytes"]
             and (11 * held + 6) * steps <= capacity["block_words"] and len(rows) <= LOOP_CALLS
             and (not capacity["imem_bytes"] or 4 * _loop_words(rows, chains, capacity) <= capacity["imem_bytes"])
             and biases <= capacity["pack_input_slots" if packed else "row_input_slots"]
@@ -339,7 +394,7 @@ def _read(chains, lanes="finish"):
 def _beyond(chains, capacity):
     """Whether the ports of these chains exceed the indexed windows. The compiler writes a loop only then."""
     ports = {v for c in chains for v in (*c["row"], *c["column"])} | _read(chains)
-    return max(len(ports), len(chains)) > capacity["row_input_slots"]
+    return max(len(ports), sum(not c["hands"] for c in chains)) > capacity["row_input_slots"]
 
 
 def _ends(chains, capacity):
@@ -412,7 +467,8 @@ def _loop_words(rows, chains, capacity):
 def _looped(program, rows, capacity):
     """The chains of an image that is one rectangle which the native loop holds, or None.
 
-    One held line shares no tile with another line, so the compiler takes straight code for it where that fits.
+    One held line shares no tile with another line, so the compiler takes straight code for it where that fits. It does
+    so for a product of two chains where its ports fit a frame, since it does not know what `_tails` asks of one.
     """
     chains = _chains(rows)
     if not chains or (tails := _tails(rows, chains)) is None:
@@ -420,7 +476,8 @@ def _looped(program, rows, capacity):
     for ended, tail in zip(chains, tails):
         ended["tail"], ended["finish"] = tail, ended["finish"] + tail
     if _rectangle(chains) and _held(program, rows, chains, capacity):
-        if min(len({c[side] for c in chains}) for side in ("row", "column")) > 1 or not _fits(program, rows, capacity):
+        pairs, held = any(c["gate"] for c in chains), min(len({c[side] for c in chains}) for side in ("row", "column"))
+        if held > 1 and not pairs or not (_placeable if pairs else _fits)(program, rows, capacity):
             return chains
     return None
 
@@ -455,6 +512,7 @@ def _with_tails(program, images, capacity):
 
     The ports of a loop stand side by side in ranges. A tile that another image of the plan makes or reads can have a
     place in their launch already, so the lanes stay behind where an end of the loop would read one, as a bias too.
+    A lane that reads two chains goes with the later one, or it stays behind with what follows it.
     """
     rows = program.dispatches
     made = {rows[i].call for i in chain.from_iterable(images)}
@@ -462,23 +520,27 @@ def _with_tails(program, images, capacity):
         chains = _looped(program, [rows[i] for i in images[n]], capacity) if n < len(images) else None
         if not chains:
             continue
-        tails = {rows[images[n][ended["end"] - 1]].call.results[0]: [] for ended in chains}
-        owner = dict(tails)
-        for i in chain.from_iterable(images[n + 1:]):
-            lines = [owner.get(v) for v in rows[i].call.operands if v.owner in made]
-            if lines and lines[0] is not None and all(line is lines[0] for line in lines) and _is_lane(rows[i]):
-                lines[0].append(i)
-                owner[rows[i].call.results[0]] = lines[0]
-        for length in range(max(map(len, tails.values())), 0, -1):
-            taken = {i for tail in tails.values() for i in tail[:length]}
-            image = [*images[n], *sorted(taken)]
-            chains = _looped(program, [rows[i] for i in image], capacity)
-            elsewhere = made - {rows[i].call for i in image}
-            if not chains or any(op in elsewhere for v in _read(chains)
-                                 for op in (v.owner, *(use.operation for use in v.uses))):
+        ends = [rows[images[n][ended["end"] - 1]].call.results[0] for ended in chains]
+        for joined in (True, False):
+            tails, owner, joins = [[] for _ in ends], {v: line for line, v in enumerate(ends)}, False
+            for i in chain.from_iterable(images[n + 1:]):
+                lines = {owner.get(v) for v in rows[i].call.operands if v.owner in made}
+                if lines and None not in lines and len(lines) <= 1 + joined and _is_lane(rows[i]):
+                    joins |= len(lines) == 2
+                    tails[max(lines)].append(i)
+                    owner[rows[i].call.results[0]] = max(lines)
+            for length in range(max(map(len, tails)) if joins == joined else 0, 0, -1):
+                taken = {i for tail in tails for i in tail[:length]}
+                image = [*images[n], *sorted(taken)]
+                chains = _looped(program, [rows[i] for i in image], capacity)
+                elsewhere = made - {rows[i].call for i in image}
+                if chains and any(c["gate"] for c in chains) == joined and not any(
+                        op in elsewhere for v in _read(chains) for op in (v.owner, *(use.operation for use in v.uses))):
+                    left = [[i for i in later if i not in taken] for later in images[n + 1:]]
+                    images = [*images[:n], image, *filter(None, left)]
+                    break
+            else:
                 continue
-            left = [[i for i in later if i not in taken] for later in images[n + 1:]]
-            images = [*images[:n], image, *filter(None, left)]
             break
     return images
 

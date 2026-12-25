@@ -2144,7 +2144,8 @@ SILU = (("subtract", 0x8000, 0), ("maximum", 1, 0xC2B0), ("exp", 2), ("bias", 3,
 
 def _with_lanes(design, text, lanes, returned=()):
     """A grid with lanes behind its chains, lane by lane over all chains as Merlin places them. The values at the places in
-    `returned` leave the program beside the last ones."""
+    `returned` leave the program beside the last ones. The lanes before one that reads "gate" stand behind the first half
+    of the chains. That one and the later ones stand behind the second half, and only the values of these leave."""
     from merlin.compiler.interface.elementwise import emit_binary
     from merlin.compiler.interface.functions import emit_function
     from merlin.compiler.interface.unary import emit
@@ -2158,14 +2159,18 @@ def _with_lanes(design, text, lanes, returned=()):
     entry, none = ir.entry_function(module), DenseArrayBase.from_list(i64, [])
     block = entry.body.block
     values = [[value] for value in block.last_op.operands]
+    gates = values[:len(values) // 2] if any("gate" in lane for lane in lanes) else []
+    lines = gates or values
     for name, *operands in lanes:
         semantics = design.numerics["elementwise"][name]
         attributes = {"unit": StringAttr(design.name), "mapping": StringAttr(name), "kind": StringAttr("elementwise"),
                       "sites": ArrayAttr([]), "resident": none, "resident_results": none}
-        for line in values:
+        if "gate" in operands:
+            lines = values = values[len(gates):]
+        for n, line in enumerate(lines):
             kind = line[0].type
-            read = [block.insert_arg(kind, len(block.args)) if v == "port" else line[v] if v <= len(lanes) else v
-                    for v in operands]
+            read = [block.insert_arg(kind, len(block.args)) if v == "port" else gates[n][-1] if v == "gate" else
+                    line[v] if v <= len(lanes) else v for v in operands]
             tiles = [v for v in read if not isinstance(v, int)]
             body = Block(arg_types=[kind] * len(tiles))
             args = iter(body.args)
@@ -2508,6 +2513,26 @@ def test_a_pack_far_from_the_scale_of_its_chain_stays_outside_the_loop(deployed)
         program = PlacedProgram(text, design)
         program, _ = _ordered(program, {tuple(order_by_product(program.dispatches, capacity)): "program"}, design)
         assert count and (_looped(program, program.dispatches, capacity) is not None) == joins, code
+
+
+@pytest.mark.parametrize("lanes, code, joins", [
+    (SILU, 94, False), (SILU, 95, True), (SILU, 156, True), (SILU, 157, False),
+    ((), 127, True), (SILU[:-1], 127, False),  # a sigmoid does not have the size of what it reads
+])
+def test_a_loop_multiplies_two_of_its_chains_where_their_scales_tell_the_size(deployed, lanes, code, joins):
+    from atlas_mlir.image_graph import _looped, image_capacity, plan_images
+
+    design, cases = deployed
+    pack = next(row for row in PlacedProgram(_chain(cases[0]), design).dispatches if row.mapping == "pack_fp8")
+    lanes = ("scale", 0, 0x3980), *((name, *(v + 1 if v in range(6) else v for v in read)) for name, *read in lanes)
+    module, _, made = _packed_between(design, pack, 2, 16, 30, (*lanes, ("scale", 0, "gate")))  # the gate has 2^-12
+    ir.entry_function(module).body.block.last_op.operands = made
+    ir.entry_function(module).update_function_type()
+    text = re.sub(r"dense<-?\d+> : tensor<1x1xi8>", f"dense<{(code + 128) % 256 - 128}> : tensor<1x1xi8>", ir.print_generic(module))
+    program, capacity = PlacedProgram(text, design), image_capacity(design)
+    loop, *others = plan_images(program, capacity)
+    chains = _looped(program, [program.dispatches[i] for i in loop], capacity)
+    assert (sum(chain["hands"] for chain in chains), not others) == (16 * joins, joins)
 
 
 def test_a_loop_whose_packs_no_run_can_check_gives_them_back(deployed, tmp_path, capsys):
