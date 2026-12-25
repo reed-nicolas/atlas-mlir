@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import RELAYED, launch_groups, link_launch, only_launched, place_launches, symbol
+from .launch_link import RELAYED, launch_groups, link_launch, odd_inputs, only_launched, place_launches, reach, symbol
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -1027,6 +1027,10 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     moves = {}
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = frozenset(() if onchip else (v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"))
+    # These words are there before the launches are filled, so that they count.
+    for name, inputs in odd_inputs(list(block.ops)[:-1], images).items():
+        if len((ready := reach(images[name][0], inputs, design)).code) <= capacity:
+            images = images | {name: (ready, images[name][1])}
     groups = launch_groups(list(block.ops)[:-1], images, capacity, design, moves, fixed)
     # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
     join, join_source = None, _join_source
