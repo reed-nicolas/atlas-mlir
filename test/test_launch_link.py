@@ -837,3 +837,48 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
         found.append((after, [sorted((row["op"], row["addr"] + at) for row in run.dma[start:start + 2048 // size]
                                      for at in range(0, size, 32)) for start in range(0, len(run.dma), 2048 // size)]))
     assert found[0] == found[1]
+
+
+def test_tiles_in_vmem_serve_later_launches_and_their_places_the_next_tiles(design):
+    """Image a copies its input, and image b its second one, so a wrong tile shows in the last result."""
+    from atlas_mlir.exactness.penguin_model import bus_target, run_at
+
+    tile = "tensor<32x32xbf16>"
+    module = ir.parse(f"""
+func.func private @a({tile}) -> {tile}
+func.func private @b({tile}, {tile}) -> {tile}
+func.func @main(%x: {tile}, %y: {tile}) -> ({tile}, {tile}, {tile}) {{
+  %0 = func.call @a(%x) : ({tile}) -> {tile}
+  %1 = func.call @a(%y) : ({tile}) -> {tile}
+  %2 = func.call @b(%x, %y) : ({tile}, {tile}) -> {tile}
+  %3 = func.call @b(%0, %1) : ({tile}, {tile}) -> {tile}
+  %4 = func.call @b(%3, %0) : ({tile}, {tile}) -> {tile}
+  %5 = func.call @a(%3) : ({tile}) -> {tile}
+  %6 = func.call @a(%4) : ({tile}) -> {tile}
+  %7 = func.call @b(%4, %6) : ({tile}, {tile}) -> {tile}
+  func.return %2, %5, %7 : {tile}, {tile}, {tile}
+}}""")
+    calls = list(ir.entry_function(module).body.block.ops)[:-1]
+    images, groups = {"a": (program(design, 1), None), "b": (program(design, 2), None)}, [calls[:3], calls[3:7], calls[7:]]
+    table, _ = place_launches(groups, images, {name: launch_link._can_move(name, image, design)
+                                               for name, (image, _) in images.items()})
+    launches = [link_launch(group, images, design, table) for group in groups]
+    places = [table[call, len(call.arguments)] for call in calls]
+    kept = launch_link.KEPT
+    assert [source for _, source in places] == [kept, kept, None, kept, kept, None, kept, None]
+    # The last one stands where %3 was until the image before it.
+    assert [at - WINDOW.base for at, source in places if source] == [8192, 2048, 0, 4096, 0]
+    x, y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
+    _, window = bus_target(WINDOW.base, WINDOW.capacity_bytes)
+    for handed_on in True, False:
+        banks, results = bytes(WINDOW.capacity_bytes), []
+        for launch in launches:
+            memory = bytearray(8 * SLOT_BYTES)
+            for value, port in launch.inputs:
+                at = port["address"] - BASE
+                memory[at:at + 2048] = (x, y)[value.index]
+            run, after = run_at(launch.code, BASE, bytes(memory), max_cycles=200_000, vmem=[(window, banks)],
+                                dump_vmem=[(window, len(banks))])
+            banks = run.vmem[0] if handed_on else banks
+            results += [after[port["address"] - BASE:][:2048] for _, port in launch.outputs]
+        assert (results == [y, y, x]) == handed_on

@@ -17,7 +17,7 @@ Exports that are already quantized keep their codes and exponents unchanged ([al
 
 Merlin owns the target-neutral parts: capture, the semantic graph, partitioning, liveness, placement, residency planning, host math, and the host C.
 
-Merlin plans what stays on the device inside one image. Which tensors stay in VMEM between the images of a launch is the choice of Atlas's linker (`python/atlas_mlir_native/launch_link.py`), since only the linker knows the launches.
+Merlin plans what stays on the device inside one image. Which tensors stay in VMEM between images, also of two launches, is the choice of Atlas's linker (`python/atlas_mlir_native/launch_link.py`), since only the linker knows the launches.
 
 Atlas owns the device facts: the device families and their admission rules, the FP8 contract, tile sizes and memory capacities, the lowering of each admitted region, and every instruction word.
 
