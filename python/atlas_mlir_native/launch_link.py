@@ -187,10 +187,10 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0):
 
     LOADED   It holds only CONSTANTS and the image can move. The loader writes it once below END, and every launch that
              reads the same tiles in the same layouts reads them there.
-    RELAYED  An earlier launch stored it, and this one can read it there. It keeps its place until its last reader is
-             through, and until then no launch puts another tensor there.
     KEPT     Only images make and read its tensors, and WINDOW has room. They stay there until their last reader is through,
              also over the end of a launch.
+    RELAYED  An earlier launch stored it, and this one can read it there. It keeps its place until its last reader is
+             through, and until then no launch puts another tensor there.
     None     It lies beside the launch's other tensors in DRAM. The host or an image of the launch writes it.
 
     Places only move up, so a program can need more memory than with copies.
