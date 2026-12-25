@@ -423,13 +423,19 @@ def test_an_image_that_needs_a_stall_is_refused(design, first, then, small, take
     assert taken in refusal(design, old, new, ports(1, 1))
 
 
-def test_a_call_that_starts_while_a_store_holds_its_bank_is_refused(design):
-    """The command takes the bank of its block before the store in front of it writes, and a call would come in its middle."""
-    unit = lui(15, 16), ("VSTORE", dict(source=2, rs1=15, immediate=0)), lui(4, 16), addi(4, 4, 1024), lui(7, DRAM >> 12)
-    words = straight(blocks=1, last=[unit[0], *unit[2:], *[NOP] * 20, unit[1], move(LOAD, 1), wait(1), delay(140)])
-    old = pack(design, words)
-    new, record, _ = call_blocks(design, old)
-    assert len(record["calls"]) == 3 and "VmemBank(1) taken" in refusal(design, old, new, ports(1, 1))
+@pytest.mark.parametrize("kind", (LOAD, STORE))
+def test_a_call_right_behind_a_store_waits_until_the_bank_is_free(design, kind):
+    """The VSTORE takes its bank in the third cycle behind it. The command goes before that, and a routine would not."""
+    for immediate, waits in ((256, True), (1024, False)):  # Offsets of 32 KiB and 128 KiB, so the same bank and the next one.
+        words = straight(blocks=1, last=[delay(40)])
+        at = next(pc for pc, (name, _) in enumerate(words) if name == kind)
+        words.insert(at, ("VSTORE", dict(source=1, rs1=4, immediate=immediate)))
+        old = pack(design, words)
+        new, record, places = call_blocks(design, old)
+        assert places[at + 1] in record["calls"] and len(record["calls"]) == 2
+        between = unpack(new)[places[at] + 1:places[at + 1]]
+        assert between == unpack(pack(design, [delay(32)] * waits))
+        assert check_calls(design, old, new, ports(1, 1)) is None
 
 
 @pytest.mark.parametrize("between, taken", [
