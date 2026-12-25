@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import RELAYED, launch_groups, link_launch, odd_inputs, only_launched, place_launches, reach, symbol
+from .launch_link import RELAYED, WAITING, launch_groups, link_launch, odd_inputs, only_launched, place_launches, reach, symbol
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -680,7 +680,7 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
 """
 
 
-# The output is joined from the ports of the last launch. The check of the kit has no ports that a host step can read, so
+# The output is joined from the ports of the launches. The check of the kit has no ports that a host step can read, so
 # there the launch copies these tiles too, and the join takes them.
 _JOIN = """
 typedef struct { uint32_t port, whole, row, all, first, step, rows, bytes; } atlas_joined;
@@ -890,12 +890,12 @@ int split_inputs(void *context, const void *const *inputs, void *const *outputs)
 
 
 def _held_ports(results, join):
-    """Return the ports of those (value, port) RESULTS of the last launch that nothing but JOIN reads."""
+    """Return the ports of those (value, port) RESULTS of a launch that nothing but JOIN reads."""
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
 def _join_source(tiles, parts):
-    """Join TILES, each a (port of the last launch or None, parameter), at PARTS as `joined_rows` returns them."""
+    """Join TILES, each a (port of its launch or None, parameter), at PARTS as `joined_rows` returns them."""
     rows = [prod(tile.shape[:-1]) for _, tile in tiles]
     table = [(port["address"] if port else 0, int(not port or port["layout"] != "bf16_column_halves"), tile.nbytes // n, n, *part)
              for (port, tile), n, part in zip(tiles, rows, parts, strict=True)]
@@ -1042,9 +1042,10 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     elif parts := regions.get(symbol(groups[-1][0]), {}).get("turned_rows"):
         join, join_source = groups.pop()[0], _turn_source
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
-    held = {}  # the ports of the last launch that keep a tile for the join
+    held = {}  # the ports that keep a tile for the join
     end = deployment_ddr({})[0].end
-    table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end)
+    table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end, join)
+    waiting = {call.results[i - len(call.arguments)] for (call, i), (_, source) in table.items() if source == WAITING}
     arena = bytearray(end - base)
     for index, group in enumerate(groups):
         op = group[0]
@@ -1080,14 +1081,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             entries.append((entry, params))
             calls.append(dict(placement="host"))
         else:
-            if index == final:
-                held = _held_ports(launch.outputs, join)
+            left = _held_ports([(v, port) for v, port in launch.outputs if index == final or v in waiting], join)
+            held.update(left)
             sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],
                                           [[(pointers[slot], *piece) for slot, *piece in
                                             views.get(v) or [(slots[v], 0, None, None)]] for v in used],
-                                          left=[i for i, (v, _) in enumerate(launch.outputs) if v in held]))
+                                          left=[i for i, (v, _) in enumerate(launch.outputs) if v in left]))
             entries.append((entry, None))
             calls.append(dict(placement="accelerator", launches_per_invocation=1))
             for i, member in enumerate(launch.symbols):
@@ -1097,7 +1098,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             for v, port in launch.constants:
                 at = port["address"] - base
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
-            launches.append(launch)
+            launches.append(replace(launch, joined=tuple(left.values())))
             ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)],
                           launch.stored, launch.kept))
     returns = [slots[v] for v in last.arguments] if join is None else ["out"]
