@@ -889,6 +889,65 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+class _Skips(torch.nn.Module):
+    """Each product reads the row before it, so a tile waits while the next image runs."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+        self.more = torch.nn.ModuleList(torch.nn.Linear(32, 32, bias=False) for _ in range(6))
+
+    def forward(self, x):
+        before, x = x, self.linear(x)
+        for layer in self.more:
+            before, x = x, layer(x) * before + before
+        return x * before
+
+
+@pytest.mark.parametrize("early", (False, True))
+def test_a_tile_in_vmem_waits_for_a_later_launch_and_a_wrong_window_is_refused(tmp_path, monkeypatch, apart, early):
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir.exactness import penguin_model
+    from atlas_mlir_native import authored_application, launch_link
+
+    place, run_at, check = launch_link.place_launches, penguin_model.run_at, PlacedStages._check_placed
+
+    def placed(groups, *args):
+        """If EARLY, one tile takes the place of another that the next image still reads."""
+        (table, base), kept = place(groups, *args), {}
+        calls = [call for group in groups for call in group]
+        for number, call in enumerate(calls):
+            for i, value in enumerate(call.results, len(call.arguments)):
+                if table[call, i][1] == launch_link.KEPT:  # By the images that store it and that read it last.
+                    ports = [(call, i), *((use.operation, use.index) for use in value.uses)]
+                    kept[number, max(calls.index(user) for user, _ in ports)] = ports
+        at = {tile: table[ports[0]][0] for tile, ports in kept.items()}
+        assert any(at[one] == at[two] and one[1] < two[0] for one in kept for two in kept)
+        users = lambda tile: {call for call, _ in kept[tile]}  # The linker refuses two tiles of one image at one place.
+        one, two = next((one, two) for one in kept for two in kept
+                        if one[0] < two[0] == one[1] - 1 and not users(one) & users(two))
+        return table | (dict.fromkeys(kept[two], (at[one], launch_link.KEPT)) if early else {}), base
+
+    def checked(self, context, gate):
+        with monkeypatch.context() as patch:  # Each launch finds banks 3 to 5 as if none had run before it.
+            patch.setattr(penguin_model, "run_at", lambda *args, vmem=(), **options: run_at(*args, **options))
+            with pytest.raises(Refusal, match="launch differs from its images run alone"):
+                check(self, context, gate)
+        shutil.rmtree(context["out"] / "placed")
+        return check(self, context, gate)
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    monkeypatch.setattr(PlacedStages, "_check_placed", check if early else checked)
+    if early:
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, module=_Skips, shapes=[(32, 32)])
+        assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+        return
+    out = _deploy_first(tmp_path, module=_Skips, shapes=[(32, 32)])
+    record = json.loads((out / "kit/qualification/check.json").read_text())
+    assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+
+
 class _Modulate(torch.nn.Module):
     """The graph and the sizes of the modulate case of the roster."""
 
