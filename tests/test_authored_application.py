@@ -1567,7 +1567,7 @@ def _tile_abi(inputs, outputs, base=0x90000000, **loop):
     return dict(inputs=side(inputs), outputs=side(outputs), geometry=dict(input_base=base), loop=loop)
 
 
-def test_a_tile_that_only_its_launch_needs_stays_in_vmem(monkeypatch):
+def test_a_tile_that_only_images_need_stays_in_vmem(monkeypatch):
     from atlas_mlir_native import launch_link
 
     base, window = 0x90000000, launch_link.WINDOW
@@ -1577,20 +1577,30 @@ def test_a_tile_that_only_its_launch_needs_stays_in_vmem(monkeypatch):
     chain = ("plain", "%x", "%y"), ("plain", "%y", "%0"), ("plain", "%0", "%1")
     launch, = link(chain, returns=["%2"])
     # The tile with two readers saves the most, so it comes first. Each reader has the place of the store.
-    assert kept(launch) == [0, 4096] and len(launch.stored) == len(launch.outputs) == 1
+    assert kept(launch) == [0, 2048] and len(launch.stored) == len(launch.outputs) == 1
     assert launch.ports[1]["inputs"][1]["address"] == launch.ports[2]["inputs"][0]["address"] == window.base
     assert [port["address"] for _, port in launch.inputs] == [base, base + 4096]
     # The others close up behind the inputs.
     assert launch.stored[0]["address"] == base + 8192
-    # The host reads what it returns or joins, and a later launch reads from DRAM.
+    # The host reads what it returns or joins.
     assert kept(link(chain, returns=["%2", "%0"])[0]) == [0]
     assert kept(link(chain, [("host", "%2", "%0")], returns=["%3"])[0]) == [0]
+    # A later launch reads there too, but each launch stores one tile in DRAM.
     first, second = link(chain[:2], chain[2:], returns=["%2"])
-    assert not first.kept and not second.kept and len(first.stored) == 2
-    # An image that may use these banks itself keeps the whole launch out of them.
+    assert kept(first) == kept(second) == [0] and len(first.stored) == len(second.relayed) == 1
+    # A tile has the place of another one after its last reader, and not in the image that reads it last.
+    longer = *chain, ("plain", "%1", "%2"), ("plain", "%2", "%3")
+    launch, = link(longer, returns=["%4"])
+    assert [abi["outputs"][0]["address"] - window.base for abi in launch.ports[:4]] == [0, 2048, 4096, 0]
+    # An image that may use these banks itself keeps its whole launch out of them, and each tile that is there meanwhile.
     assert not link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide={window})[0].kept
+    split = [*chain, ("plain", "%1", "%0")], [("wide", "%x", "%x")], [("plain", "%2", "%3")]
+    first, *_, last = link(*split, returns=["%5"])
+    assert kept(first) == [0, 2048, 4096] and kept(last) == [4096]
+    first, *_, last = link(*split, returns=["%5"], wide={window})
+    assert kept(first) == [0, 2048] and not last.kept
     # What finds no room stays in DRAM.
-    monkeypatch.setattr(launch_link, "WINDOW", replace(window, capacity_bytes=4096))
+    monkeypatch.setattr(launch_link, "WINDOW", replace(window, capacity_bytes=2048))
     launch, = link(chain, returns=["%2"])
     assert kept(launch) == [0] and len(launch.stored) == 2
     monkeypatch.setattr(launch_link, "WINDOW", window)
@@ -1626,7 +1636,7 @@ def test_tiles_that_close_up_behind_a_kept_one_spare_a_tensor_that_waits(monkeyp
         first, second, last = _linked(monkeypatch, images, [[("loop", "%x")], chain, [("two", "%0#1", f"%{count + 1}")]],
                                       [f"%{count + 2}", "%0#0"])
         waiting, = (port["address"] for _, port in last.relayed if port["bytes"] == 1024)
-        assert len(second.kept) == count and waiting % 4096 == 3072
+        assert len(second.stored) == 1 and waiting % 4096 == 3072
         used = [port for abi in second.ports for side in ("inputs", "outputs") for port in abi[side]]
         assert not any(port["address"] < waiting + 1024 and waiting < port["address"] + port["bytes"] for port in used)
 
