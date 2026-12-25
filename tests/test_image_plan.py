@@ -15,7 +15,7 @@ from xdsl.dialects import arith
 from xdsl.dialects.builtin import ArrayAttr, DenseArrayBase, i64, StringAttr
 from xdsl.dialects.func import CallOp, ReturnOp
 from atlas_mlir import image_graph, image_graph as graph
-from atlas_mlir.image_graph import (BLOCK_WORDS, WORD_BYTES, _chains, _cuts, _ends, _image_cost, _loop_words, _looped,
+from atlas_mlir.image_graph import (WORD_BYTES, _chains, _cuts, _ends, _image_cost, _loop_words, _looped,
                                     _recut, _reloads, _split, image_capacity, localize_scalars, order_by_kind,
                                     order_by_plan, plan_images)
 from atlas_mlir_native.virtual_quantizer import packs, powers
@@ -440,7 +440,7 @@ def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     assert looped(2, 8, 110, loop_frame_bytes=frame) and not looped(2, 8, 110, loop_frame_bytes=frame - 1)
     # The words of the loop fit one launch, and its blocks the work limit of the timing check.
     assert not looped(2, 2, 150, imem_bytes=16384) and looped(2, 2, 150, imem_bytes=0)
-    most = BLOCK_WORDS // 28
+    most = ddr["block_words"] // 28
     assert looped(2, 2, most) and not looped(2, 2, most + 1)
 
 
