@@ -632,8 +632,9 @@ class PlacedStages:
     def _check_placed(self, context, gate):
         import torch
         from .exactness.goldens import hardware, replay, select_units
-        from .exactness.penguin_model import verify_runner
+        from .exactness.penguin_model import VMEM_FILL, verify_runner
         from .export_intake import load_saved_program
+        from atlas_mlir_native.launch_link import WINDOW
 
         gate.verify()
         record = _read(gate.receipt)
@@ -674,20 +675,22 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls, stored):
+        def joined(label, launch, calls, stored, banks):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
             run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
-            written since, and a tensor that this launch reads in place must be there.
+            written since, and a tensor that this launch reads in place must be there. BANKS has the bytes of WINDOW, as the
+            launch before left them, and each tile that an image reads there must be the one that an earlier image stored.
             """
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
-            from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_FILL, run_at
+            from .exactness.penguin_model import IMAGE_MAX_CYCLES, bus_target, run_at
 
             initial, expected, moved = {}, {}, []
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
+            kept, begin = {(port['address'], port['bytes']) for port in launch.kept}, bytes(banks)
 
             def overwrite(spans):
                 for at, size in [(at, size) for at, size in stored if any(
@@ -704,6 +707,11 @@ class PlacedStages:
                         if constants[at:at + len(data)] != data:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
+                    if (place[address], len(data)) in kept:
+                        at = place[address] - WINDOW.base
+                        if banks[at:at + len(data)] != data:
+                            raise Refusal(f'placed {label} launch reads a tile in VMEM that no earlier image left there')
+                        continue
                     if (place[address], len(data)) in relayed:
                         if stored.get((place[address], len(data))) != data:
                             raise Refusal(f'placed {label} launch reads a place where no earlier launch stored this tensor')
@@ -712,10 +720,17 @@ class PlacedStages:
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
                 for address, data in stores:
+                    if (place[address], len(data)) in kept:
+                        at = place[address] - WINDOW.base
+                        banks[at:at + len(data)] = data
+                        continue
                     expected[place[address]] = data
                     initial[place[address]] = bytes(byte ^ 255 for byte in data)
                 moved += moved_transfers(run['dma'], moves)
             base = min(initial)
+            # All of banks 3 to 5 goes from launch to launch, and on chip run_at has the ports there.
+            _, at = bus_target(WINDOW.base, len(banks))
+            carried = dict(vmem=[(at, begin)], dump_vmem=[(at, len(banks))]) if bus_target(base, 1)[0] == 'dram' else {}
             before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
             after = bytearray(before)
             for memory, tensors in ((before, initial), (after, initial | expected)):
@@ -728,13 +743,15 @@ class PlacedStages:
             # gives each bit that nothing wrote both values.
             run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
                                  vmem_fill=VMEM_FILL ^ 0xFF, scratch=root,
-                                 constants=[(at, constants[at - arena:end - arena]) for at, end in spans])
+                                 constants=[(at, constants[at - arena:end - arena]) for at, end in spans], **carried)
             if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
-            if (not run.halted or run.halt != 'ecall' or actual != after
+            if (not run.halted or run.halt != 'ecall' or actual != after or launch.kept and run.vmem != [banks]
                     or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
+            if carried:  # A launch without such tiles may use these banks itself.
+                banks[:] = run.vmem[0]
             overwrite([(at, len(data)) for at, data in expected.items()])
             stored.update(((at, len(data)), data) for at, data in expected.items())
             return (run.cycles, sha256(actual).hexdigest(),
@@ -842,8 +859,9 @@ class PlacedStages:
             if label == 'positive':
                 original = [call[3] for call in trace]
             calls, events, device = iter(trace), [], {}
+            banks = bytearray([VMEM_FILL ^ 0xFF]) * WINDOW.capacity_bytes
             for i, launch in enumerate(self.launches):
-                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device)
+                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, banks)
                 if cycles != runtime['launches'][i]['cycles']:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')
                 strict.setdefault(i, []).append(memory)
