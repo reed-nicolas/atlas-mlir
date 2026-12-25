@@ -1,5 +1,6 @@
 """Join images made of a few real instruction words, and refuse the joins that would run wrong."""
 import os
+from dataclasses import make_dataclass
 from pathlib import Path
 import struct
 from types import SimpleNamespace
@@ -10,7 +11,8 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, join_images, launch_groups, link_launch, moved_transfers, place_launches)
+    SLOT_BYTES, WINDOW, join_images, launch_groups, link_launch, moved_transfers, odd_inputs, place_launches, reach,
+    symbol)
 
 BASE = 0x90000000
 GRAPH = """
@@ -527,24 +529,24 @@ def constant(register, value):
             ("ADDI", dict(rd=register, rs1=register, immediate=value & 0xFFF))][:1 + bool(value & 0xFFF)]
 
 
-def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, extra=()):
-    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand a slot of a
-    launch apart, as the compiler places them."""
+def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, apart=SLOT_BYTES, ahead=(), extra=()):
+    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand APART
+    bytes from each other."""
     first, last = bases or (constant(18, streamed), constant(19, output))
     transfer = dict(host_address_register=7, local_address_register=4, size_register=9)
-    body = [("ADDI", dict(rd=7, rs1=18, immediate=0)), ("DMA_LOAD_ANY", dict(channel=0, **transfer)),
+    body = [*ahead, ("ADDI", dict(rd=7, rs1=18, immediate=0)), ("DMA_LOAD_ANY", dict(channel=0, **transfer)),
             ("DMA_WAIT_ANY", dict(channel=0)), ("ADDI", dict(rd=7, rs1=19, immediate=0)),
             ("DMA_STORE_ANY", dict(channel=1, **transfer)), ("DMA_WAIT_ANY", dict(channel=1)), *extra,
             ("ADD", dict(rd=18, rs1=18, rs2=22)), ("ADD", dict(rd=19, rs1=19, rs2=23)),
             ("ADDI", dict(rd=20, rs1=20, immediate=1))]
     words = [*constant(9, SIZE), ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), *constant(4, 0x20000), *first, *last,
-             *constant(22, step), *constant(23, SLOT_BYTES), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
+             *constant(22, step), *constant(23, apart), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
              ("SLTIU", dict(rd=21, rs1=20, immediate=2)), ("BNE", dict(branch(5)[1], rs1=21, rs2=0)), NOP,
              ("ADDI", dict(rd=1, rs1=0, immediate=1)), *COMPLETION, *body, jump(-len(body) - 6), NOP]
     code = b"".join(struct.pack("<I", isa.encode(design.isa["instructions"], *word)) for word in words)
-    ports = [[dict(index=i, address=base + apart * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
-             for base, apart in ((streamed, SIZE), (output, SLOT_BYTES))]
-    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * SLOT_BYTES)
+    ports = [[dict(index=i, address=base + far * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
+             for base, far in ((streamed, SIZE), (output, apart))]
+    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * apart)
     return SimpleNamespace(code=code, abi=dict(geometry=dict(input_base=BASE), inputs=ports[0], outputs=ports[1], loop=ranges))
 
 
@@ -622,6 +624,80 @@ def test_a_port_without_an_addi_needs_a_whole_slot(design, following):
     assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 2]
     with pytest.raises(ValueError, match="does not use its slot"):
         link(calls, images, design)
+
+
+LOAD_OWN = "DMA_LOAD_ANY", dict(channel=2, host_address_register=7, local_address_register=4, size_register=9)
+IMAGE = make_dataclass("Image", ["code", "abi"], frozen=True)
+
+
+@pytest.mark.parametrize("following, odd", [(both("%b, %a"), "%b"), (ones("%b"), "%b"), (ones("%y"), "%y")])
+def test_a_tile_between_two_others_of_a_loop_is_read_with_an_addi(design, following, odd):
+    calls, images = loops(design, following, apart=SIZE)
+    images = {name: (IMAGE(made.code, made.abi), None) for name, (made, _) in images.items()}
+    value = calls[0].results[1] if odd == "%b" else calls[0].arguments[1]
+    reader, number = symbol(calls[1]), list(calls[1].arguments).index(value)
+    assert odd_inputs(calls, images) == {reader: {number}}
+    full = sum(len(images[symbol(call)][0].code) for call in calls)
+    assert [len(group) for group in launch_groups(calls, images, full, design)] == [1, 2]
+    ready = images | {reader: (reach(images[reader][0], {number}, design), None)}
+    more = sum(len(ready[symbol(call)][0].code) for call in calls) - full
+    # The new words count, so the launch ends before an image that no longer fits.
+    assert more == 4 * [symbol(call) for call in calls].count(reader)
+    assert len(launch_groups(calls, ready, full, design)) == 2 and launch_groups(calls, ready, full + more, design) == [calls]
+    launch, tiles = link(calls, ready, design), b"".join(bytes([n]) * SIZE for n in (1, 2))
+    # A verifier adds the same words to the images as they were compiled.
+    assert launch.record["reached"] == [[number] if symbol(call) == reader else [] for call in calls]
+    members = [(name, (made := reach(images[name][0], inputs, design)).code, made.abi)
+               for name, inputs in zip(launch.symbols, launch.record["reached"], strict=True)]
+    assert join_images(members, launch.record["addresses"], design) == launch.code
+    places, after, _ = executed(launch.code, tiles.ljust(1 << 16, b"\0"))
+    # The first loop copies both tiles, and the odd one lies 2,048 bytes behind the first.
+    first = 0 if odd == "%y" else 4096
+    assert after[4096:][:2 * SIZE] == tiles and places[4:][number] == first + SIZE
+
+
+def test_an_image_keeps_its_words_where_an_addi_has_no_place(design):
+    load = ("LW", dict(rd=20, rs1=0, immediate=0))
+    made = program(design, 3)
+    whole = IMAGE(made.code, made.abi)
+    reached = lambda image, *inputs: [i for i, port in enumerate(reach(image, inputs, design).abi["inputs"]) if "reached" in port]
+    # Inputs 0 and 2 have a LUI alone, input 1 has its ADDI already, and no other number changes a word.
+    assert reached(whole, 0, 1, 2) == [0, 2] and len(reach(whole, {0, 1, 2}, design).code) == len(whole.code) + 8
+    assert reach(whole, {1}, design) == whole and reach(whole, (), design) == whole
+    # A scalar load writes its register in the third cycle behind it.
+    words = [word for word, in struct.iter_unpack("<I", whole.code)]
+    second = [at for at, (name, row) in enumerate(decoded(design, whole.code)) if name == "LUI" and row["rd"] == 7][2]
+    put = isa.encode(design.isa["instructions"], *load)
+    for behind, taken in (0, [0]), (1, [0]), (2, [0, 2]):
+        changed = [*words[:second - behind], put, *words[second - behind:]]
+        assert reached(IMAGE(struct.pack(f"<{len(changed)}I", *changed), whole.abi), 0, 2) == taken
+    # One LUI states two ports, and a copy of its register the second one.
+    both = program(design, 1, late=[*constant(7, place := BASE + 2 * SLOT_BYTES), LOAD_OWN, ("ADDI", dict(rd=8, rs1=7, immediate=1024)),
+                                    (LOAD_OWN[0], dict(LOAD_OWN[1], host_address_register=8)), ("DMA_WAIT_ANY", dict(channel=2))])
+    both.abi["inputs"] += [dict(both.abi["inputs"][0], index=i, address=place + 1024 * (i - 1), bytes=1024) for i in (1, 2)]
+    assert reached(IMAGE(both.code, both.abi), 0, 1, 2) == [0]
+    # A LUI behind a jump runs before its target, and an ADDI behind that LUI would not run.
+    slot = program(design, 1, late=[jump(2), *constant(7, place), LOAD_OWN, ("DMA_WAIT_ANY", dict(channel=2))])
+    slot.abi["inputs"].append(dict(slot.abi["inputs"][0], index=1, address=place))
+    assert reached(IMAGE(slot.code, slot.abi), 0, 1) == [0]
+    # An image that cannot move is not changed.
+    stuck = program(design, 1, late=FIXED)
+    assert reach(IMAGE(stuck.code, stuck.abi), {0}, design).code == stuck.code
+
+
+@pytest.mark.parametrize("where", ["extra", "ahead"])
+def test_a_branch_still_reaches_its_target_past_a_new_word(design, where):
+    # The loop reads a tile of its own in each round, so its two jumps go past the LUI of that tile, or one
+    # of them goes to this LUI.
+    own = [*constant(8, BASE + 5 * SLOT_BYTES), ("DMA_LOAD_ANY", dict(
+        channel=2, host_address_register=8, local_address_register=4, size_register=9)), ("DMA_WAIT_ANY", dict(channel=2))]
+    wide = looped(design, **{where: own})
+    wide.abi["inputs"].append(dict(wide.abi["inputs"][1], index=2, address=BASE + 5 * SLOT_BYTES))
+    image = IMAGE(wide.code, wide.abi)
+    ready = reach(image, {2}, design)
+    assert len(ready.code) == len(image.code) + 4
+    before, after = executed(image.code), executed(ready.code)
+    assert before[:2] == after[:2] and after[2] == before[2] + 2
 
 
 FIXED = [("SW", dict(rs1=0, rs2=7, immediate_low=0, immediate_high=0))]  # An image with this word cannot move.

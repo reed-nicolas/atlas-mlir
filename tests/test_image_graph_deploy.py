@@ -431,6 +431,17 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
         second.write_bytes(second.read_bytes() + b" ")
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)
+        second.write_bytes(second.read_bytes()[:-1])
+        # The record names the inputs whose LUI got an ADDI after the image was compiled.
+        for reached, message in ([[0]], "launch differs from its images"), (None, "image changed"):
+            changed = json.loads(json.dumps(record))
+            assert changed["placed"]["launches"][1].pop("reached") == [[]]
+            if reached:
+                changed["placed"]["launches"][1]["reached"] = reached
+            check = kit / "qualification/check.json"
+            check.write_text(json.dumps(changed))
+            with pytest.raises(Refusal, match=message):
+                verify_placed_kit(kit, dict(status, placed_check_sha256=digest(check)))
 
 
 @pytest.mark.parametrize("spare", [0, 1])
