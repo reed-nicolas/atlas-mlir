@@ -669,7 +669,7 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
 """
 
 
-# The output is joined from the ports of the last launch. The check of the kit has no ports that a host step can read, so
+# The output is joined from the ports of the launches. The check of the kit has no ports that a host step can read, so
 # there the launch copies these tiles too, and the join takes them.
 _JOIN = """
 typedef struct { uint32_t port, whole, row, all, first, step, rows, bytes; } atlas_joined;
@@ -879,12 +879,12 @@ int split_inputs(void *context, const void *const *inputs, void *const *outputs)
 
 
 def _held_ports(results, join):
-    """Return the ports of those (value, port) RESULTS of the last launch that nothing but JOIN reads."""
+    """Return the ports of those (value, port) RESULTS of a launch that nothing but JOIN reads."""
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
 def _join_source(tiles, parts):
-    """Join TILES, each a (port of the last launch or None, parameter), at PARTS as `joined_rows` returns them."""
+    """Join TILES, each a (port of its launch or None, parameter), at PARTS as `joined_rows` returns them."""
     rows = [prod(tile.shape[:-1]) for _, tile in tiles]
     table = [(port["address"] if port else 0, int(not port or port["layout"] != "bf16_column_halves"), tile.nbytes // n, n, *part)
              for (port, tile), n, part in zip(tiles, rows, parts, strict=True)]
@@ -1032,9 +1032,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     elif parts := regions.get(symbol(groups[-1][0]), {}).get("turned_rows"):
         join, join_source = groups.pop()[0], _turn_source
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
-    held = {}  # the ports of the last launch that keep a tile for the join
-    placed, relayed, kept = ({}, frozenset(), frozenset()) if onchip else place_launches(
-        groups, images, design, moves, fixed)
+    held = {}  # the ports that keep a tile for the join
+    placed, relayed, kept, waiting = ({}, frozenset(), frozenset(), frozenset()) if onchip else place_launches(
+        groups, images, design, moves, fixed, join)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
@@ -1070,8 +1070,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             entries.append((entry, params))
             calls.append(dict(placement="host"))
         else:
-            if index == final:
-                held = _held_ports(launch.outputs, join)
+            held.update(_held_ports([(v, port) for v, port in launch.outputs if index == final or v in waiting], join))
             sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],

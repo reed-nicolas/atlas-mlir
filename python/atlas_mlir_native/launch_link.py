@@ -183,15 +183,16 @@ def _read_in_place(call, image, reads):
             if all(i < len(values) and (values[i], call) in reads for i in members)]
 
 
-def _relayed(groups, images, moves, slots=None):
+def _relayed(groups, images, moves, slots=None, join=None):
     """Return the (value, call) pairs that can read a tensor where an earlier launch stored it, the last such launch of
-    each value, and the ranges that each launch stores for the loops of later ones, {launch number: {piece: bytes}}.
+    each value, the ranges that each launch stores for the loops of later ones, {launch number: {piece: bytes}}, and the
+    tensors that wait in their ports for JOIN, the host step after the last launch, which alone reads them.
 
     That needs one form on both sides. A port of its own is read at its place, and one LUI without an ADDI reaches only a
     multiple of a slot. The tiles of a loop's range must come from one launch that can store them side by side, and no
     launch before may read one of them elsewhere. A launch that cannot move may lie on any place, so no relay goes past it.
     """
-    stored, reads, last, ranges, stuck = {}, set(), {}, {}, -1
+    stored, reads, last, ranges, stuck, final = {}, set(), {}, {}, -1, -1
 
     def reserve(piece, size):
         """Whether the launch that stores all tiles of PIECE can store them as this range."""
@@ -218,7 +219,7 @@ def _relayed(groups, images, moves, slots=None):
     for number, calls in enumerate(groups):
         if symbol(calls[0]) not in images:
             continue
-        rows = [(call, images[symbol(call)][0].abi, moves[symbol(call)]) for call in calls]
+        final, rows = number, [(call, images[symbol(call)][0].abi, moves[symbol(call)]) for call in calls]
         stays = any(bare is None for *_, bare in rows)
         pieces, copied = [], set(stored) if stays else set()
         for call, abi, bare in rows if not stays else ():
@@ -252,17 +253,22 @@ def _relayed(groups, images, moves, slots=None):
             # A launch that moves has its pieces at whole slots.
             stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
                           for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
-    return reads, last, ranges
+    # Those of the last launch wait without a place of their own, since no launch follows it.
+    waiting = {value for value in (join.arguments if join else ()) if value in stored
+               and stuck <= stored[value][0] < final and all(use.operation is join for use in value.uses)}
+    last.update(dict.fromkeys(waiting, final))
+    return reads, last, ranges, waiting
 
 
-def place_launches(groups, images, design, moves, slots=None):
+def place_launches(groups, images, design, moves, slots=None, join=None):
     """Return {launch number: the port addresses of each image}, the (value, call) pairs that read a tensor where an
-    earlier launch stored it, so that the host does not copy it, and the tensors that stay in VMEM.
+    earlier launch stored it, so that the host does not copy it, the tensors that stay in VMEM, and those of earlier
+    launches that JOIN, the host step after the last one, can read in their ports.
 
     A stored tensor keeps its place until its last reader is through. Until then no launch puts another tensor there.
     Places only move up, so a program can need more memory than with copies.
     """
-    reads, last, ranges = _relayed(groups, images, moves, slots)
+    reads, last, ranges, waiting = _relayed(groups, images, moves, slots, join)
     live, placed, kept = {}, {}, set()
     for number, calls in enumerate(groups):
         if symbol(calls[0]) not in images:
@@ -295,7 +301,7 @@ def place_launches(groups, images, design, moves, slots=None):
         for call, image, at in zip(calls, members, placed[number], strict=True):
             live.update((value, (address, address + port["bytes"])) for value, port, address in zip(
                 call.results, image.abi["outputs"], at[len(call.arguments):], strict=True) if value in last)
-    return placed, reads, kept
+    return placed, reads, kept, waiting
 
 
 def _keep(calls, members, addresses, fixed, moves):

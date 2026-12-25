@@ -1515,7 +1515,7 @@ def _linked(monkeypatch, images, launches, returns, moves=None):
     groups = [[next(calls) for _ in launch] for launch in launches]
     images = {name: (SimpleNamespace(code=b"", abi=abi), None) for name, abi in images.items()}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
-    placed, reads, kept = launch_link.place_launches(groups, images, None, {name: set() for name in images} | (moves or {}))
+    placed, reads, kept, _ = launch_link.place_launches(groups, images, None, {name: set() for name in images} | (moves or {}))
     return [launch_link.link_launch(group, images, None, None, placed[number], reads, kept)
             for number, group in enumerate(groups) if number in placed]
 
@@ -1566,9 +1566,9 @@ def test_a_kept_tile_with_a_reader_outside_its_launch_is_refused(monkeypatch):
     place = launch_link.place_launches
 
     def planted(groups, *args):
-        placed, reads, kept = place(groups, *args)
+        placed, reads, kept, waiting = place(groups, *args)
         assert not kept
-        return placed, reads, {groups[0][0].results[0]}
+        return placed, reads, {groups[0][0].results[0]}, waiting
 
     monkeypatch.setattr(launch_link, "place_launches", planted)
     for second in "plain", "host":
@@ -1588,6 +1588,49 @@ def test_tiles_that_close_up_behind_a_kept_one_spare_a_tensor_that_waits(monkeyp
         assert len(second.kept) == count and waiting % 4096 == 3072
         used = [port for abi in second.ports for side in ("inputs", "outputs") for port in abi[side]]
         assert not any(port["address"] < waiting + 1024 and waiting < port["address"] + port["bytes"] for port in used)
+
+
+def test_a_tile_waits_in_its_port_until_the_output_is_joined(monkeypatch):
+    from types import SimpleNamespace
+
+    from atlas_mlir_native import launch_link
+    from merlin.compiler.frontend import ir
+
+    tile, abi = "tensor<32x32xf8E4M3FN>", _tile_abi([0], [4096])
+    images = {name: (SimpleNamespace(code=b"", abi=abi), None) for name in ("one", "stuck")}
+    monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
+
+    def waits(second, third="%x", returned="%3"):
+        """Return which of the three results wait, and check that no later launch touches them."""
+        calls = list(ir.entry_function(ir.parse(f"""
+func.func private @one({tile}) -> {tile}
+func.func private @stuck({tile}) -> {tile}
+func.func private @join({tile}, {tile}, {tile}) -> {tile}
+func.func @forward(%x: {tile}) -> ({tile}, {tile}) {{
+  %0 = func.call @one(%x) : ({tile}) -> {tile}
+  %1 = func.call @{second}(%x) : ({tile}) -> {tile}
+  %2 = func.call @one({third}) : ({tile}) -> {tile}
+  %3 = func.call @join(%0, %1, %2) : ({tile}, {tile}, {tile}) -> {tile}
+  func.return %3, {returned} : {tile}, {tile}
+}}""")).body.block.ops)[:-1]
+        groups, join = [[call] for call in calls[:3]], calls[3]
+        placed, reads, kept, waiting = launch_link.place_launches(groups, images, None, dict(one=set(), stuck=None), join=join)
+        launches = [launch_link.link_launch(group, images, None, None, placed[i], reads, kept) for i, group in enumerate(groups)]
+        # The check of the kit still copies a tile that waits.
+        assert [value for launch in launches for value, _ in launch.outputs] == [call.results[0] for call in calls[:3]]
+        numbers = [i for i, call in enumerate(calls[:3]) if call.results[0] in waiting]
+        for i in numbers:
+            place = launches[i].outputs[0][1]["address"]
+            assert all(abs(port["address"] - place) >= 1024 for launch in launches[i + 1:] for abi in launch.ports
+                       for port in (*abi["inputs"], *abi["outputs"]))
+        return numbers
+
+    # The last launch needs no such place, since no other follows it.
+    assert waits("one") == [0, 1]
+    # A launch that keeps its addresses, another launch that reads the tile, and an output that returns it.
+    assert waits("stuck") == [1]
+    assert waits("one", third="%0") == [1]
+    assert waits("one", returned="%1") == [0]
 
 
 def test_a_launch_reaches_vmem_over_the_bus_only_at_its_kept_tiles(monkeypatch):
@@ -1670,7 +1713,7 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
                           f"  func.return {', '.join(returns)} : {types}", "}"])
         calls = list(ir.entry_function(ir.parse(text)).body.block.ops)[:-1]
         groups = [[call] for call in calls]
-        placed, reads, _ = launch_link.place_launches(groups, images, None, moves)
+        placed, reads, *_ = launch_link.place_launches(groups, images, None, moves)
         launches = [launch_link.link_launch(group, images, None, None, placed[number], reads)
                     for number, group in enumerate(groups)]
         memory = {}
