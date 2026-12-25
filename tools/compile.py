@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 
 from call_blocks import call_blocks
 from check_compiled_tile import Refused, mxu0_operand_domain
@@ -839,7 +840,12 @@ def main() -> None:
     try:
         compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Atlas compile error in {args.input}: {error}")
+        # Merlin keeps only the lines of a failure that hold "error", so the whole reason stands on this one.
+        reason = " | ".join(line.strip() for line in str(error).splitlines() if line.strip())
+        if not reason:
+            last = traceback.extract_tb(error.__traceback__)[-1]
+            reason = f"no text, raised in {last.name} at {last.filename}:{last.lineno}"
+        sys.exit(f"Atlas compile error in {args.input}: {type(error).__name__}: {reason}")
 
 
 if __name__ == "__main__":

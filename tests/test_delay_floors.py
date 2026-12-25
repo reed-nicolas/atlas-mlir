@@ -286,8 +286,24 @@ def test_a_refused_image_is_named(monkeypatch, tmp_path):
     source = tmp_path / "atlas_image_3/slice.mlir"
     monkeypatch.syspath_prepend(str(OUTPUT.parents[1] / "tools"))
     monkeypatch.setattr(sys, "argv", ["compile.py", str(source), "--context", str(source), "--out", str(tmp_path / "out")])
-    with pytest.raises(SystemExit, match=f"Atlas compile error in {source}: "):
+    with pytest.raises(SystemExit, match=f"Atlas compile error in {source}: FileNotFoundError: .*{source}"):
         runpy.run_path(str(OUTPUT.parents[1] / "tools/compile.py"), run_name="__main__")
+
+
+@pytest.mark.parametrize("error, line", [
+    (ValueError("\nresult 0 differs\n  at word 3 (budget=imem-bytes, limit=1, used=2)\n"),
+     r"ValueError: result 0 differs \| at word 3 \(budget=imem-bytes, limit=1, used=2\)$"),
+    (TimeoutError(), r"TimeoutError: no text, raised in fail at .*test_delay_floors\.py:\d+$")])
+def test_a_failure_is_one_line_with_its_type_and_its_whole_reason(monkeypatch, tmp_path, error, line):
+    def fail(*_):
+        raise error
+
+    monkeypatch.syspath_prepend(str(OUTPUT.parents[1] / "tools"))
+    main = runpy.run_path(str(OUTPUT.parents[1] / "tools/compile.py"))["main"]
+    monkeypatch.setitem(main.__globals__, "compile_image", fail)
+    monkeypatch.setattr(sys, "argv", ["compile.py", "slice.mlir", "--context", "c", "--out", "o", "--native-bin", "b"])
+    with pytest.raises(SystemExit, match="^Atlas compile error in slice.mlir: " + line):
+        main()
 
 
 @pytest.mark.parametrize("unit, distance", [(0, 63), (1, 32)])
