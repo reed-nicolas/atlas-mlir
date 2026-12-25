@@ -920,7 +920,9 @@ def _deploy_first(path, **export):
         design, replace(source, fixtures=source.fixtures[:1]), False))
 
 
-def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_through(tmp_path, monkeypatch):
+def _launched_alone(monkeypatch):
+    """Give each image a launch of its own and straight code ports for 5 tiles. Return the list that deploy fills with each
+    launch and the stored ports whose tiles the output joins."""
     capacity, groups = image_graph.image_capacity, authored_application.launch_groups
     write, launches = authored_application._placed_source, []
 
@@ -928,12 +930,16 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
         launches.append((launch, left))
         return write(entry, launch, *args, left=left)
 
-    # Straight code has ports for 5 tiles, and each image has a launch of its own.
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: dict(
         capacity(*args), frame_bytes=_framed(capacity(*args), 5)["frame_bytes"]))
     monkeypatch.setattr(authored_application, "launch_groups",
                         lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
     monkeypatch.setattr(authored_application, "_placed_source", kept)
+    return launches
+
+
+def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_through(tmp_path, monkeypatch):
+    launches = _launched_alone(monkeypatch)
     out = _deploy_first(tmp_path, module=_Kept, shapes=[(33, 33 * 32)])
     exact(out)
     loop = json.loads((out / "kit/application/tiles/0/0/abi.json").read_text())["loop"]
@@ -943,6 +949,28 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     waiting = places(first.stored) & places(port for _, port in last.relayed)
     assert between and waiting and not any(waiting & places(launch.stored) for launch, _ in between)
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
+
+
+class _Shared(torch.nn.Module):
+    """A loop makes six sums, the lanes read two of them at a time, and a later loop adds all six to its own."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = (torch.nn.Linear(33 * 32, 64, bias=False) for _ in range(2))
+
+    def forward(self, x, z):
+        x = self.linear(x)
+        return torch.nn.functional.silu(x) * (self.second(z) + x)
+
+
+def test_a_loop_reads_the_range_of_an_earlier_loop_whose_tiles_the_lanes_read_too(tmp_path, monkeypatch):
+    launches = _launched_alone(monkeypatch)
+    out = _deploy_first(tmp_path, module=_Shared, shapes=[(65, 33 * 32)] * 2)
+    exact(out)
+    places = lambda ports: {port["address"] for port in ports}
+    (first, _), *others = launches
+    reads = [len(places(first.stored) & places(port for _, port in launch.relayed)) for launch, _ in others]
+    assert [count for count in reads if count] == [2, 2, 2, 6]
 
 
 class _Skips(torch.nn.Module):
