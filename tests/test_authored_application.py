@@ -1401,6 +1401,44 @@ def test_tiles_that_close_up_behind_a_kept_one_spare_a_tensor_that_waits(monkeyp
         assert not any(port["address"] < waiting + 1024 and waiting < port["address"] + port["bytes"] for port in used)
 
 
+def test_a_tile_waits_in_its_port_until_the_output_is_joined(monkeypatch):
+    tile, abi = "tensor<32x32xf8E4M3FN>", _tile_abi([0], [4096])
+    images = {name: (SimpleNamespace(code=b"", abi=abi), None) for name in ("one", "stuck")}
+    monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
+
+    def waits(second, third="%x", returned="%3"):
+        """Return which of the three results wait, and check that no later launch touches them."""
+        calls = list(ir.entry_function(ir.parse(f"""
+func.func private @one({tile}) -> {tile}
+func.func private @stuck({tile}) -> {tile}
+func.func private @join({tile}, {tile}, {tile}) -> {tile}
+func.func @forward(%x: {tile}) -> ({tile}, {tile}) {{
+  %0 = func.call @one(%x) : ({tile}) -> {tile}
+  %1 = func.call @{second}(%x) : ({tile}) -> {tile}
+  %2 = func.call @one({third}) : ({tile}) -> {tile}
+  %3 = func.call @join(%0, %1, %2) : ({tile}, {tile}, {tile}) -> {tile}
+  func.return %3, {returned} : {tile}, {tile}
+}}""")).body.block.ops)[:-1]
+        groups, join = [[call] for call in calls[:3]], calls[3]
+        table, _ = launch_link.place_launches(groups, images, dict(one=set(), stuck=None), join=join)
+        launches = [launch_link.link_launch(group, images, None, table) for group in groups]
+        # The check of the kit still copies a tile that waits.
+        assert [value for launch in launches for value, _ in launch.outputs] == [call.results[0] for call in calls[:3]]
+        numbers = [i for i, call in enumerate(calls[:3]) if table[call, 1][1] == launch_link.WAITING]
+        for i in numbers:
+            place = launches[i].outputs[0][1]["address"]
+            assert all(abs(port["address"] - place) >= 1024 for launch in launches[i + 1:] for abi in launch.ports
+                       for port in (*abi["inputs"], *abi["outputs"]))
+        return numbers
+
+    # The last launch needs no such place, since no other follows it.
+    assert waits("one") == [0, 1]
+    # A launch that keeps its addresses, another launch that reads the tile, and an output that returns it.
+    assert waits("stuck") == [1]
+    assert waits("one", third="%0") == [1]
+    assert waits("one", returned="%1") == [0]
+
+
 def test_a_launch_reaches_vmem_over_the_bus_only_at_its_kept_tiles(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(check_model.__file__).parent))
     from penguin_runtime import check_dma_bounds, dma_window
