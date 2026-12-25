@@ -889,8 +889,8 @@ class _Apart(torch.nn.Module):
 
 
 @pytest.mark.parametrize("again", (False, True))
-def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, monkeypatch, again):
-    """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
+def test_the_output_is_joined_from_the_ports_of_both_launches(tmp_path, monkeypatch, again):
+    """AGAIN lets the last launch also read the tile of the first one, so the host copies that tile."""
     from atlas_mlir.deploy import deploy
     from atlas_mlir_native import authored_application
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
@@ -907,11 +907,12 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
     make_bundle_manifest(source.root)
     out = deploy(source.root, out=tmp_path / "deployment")
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
-    # A later launch can write over the ports of the first one, so that one copies both of its tiles to memory.
     parts = driver.split("atlas_joined parts[] = {{")[1].split("}};")[0].split("}, {")
     (first, _, made), (last, relayed, ports) = launches
-    assert (first, last, len(made), len(relayed)) == ([], [0], 2, again) and set(relayed) <= set(made)
-    assert [int(part.split(", ")[0]) for part in parts] == [0, *ports]
+    assert (first, last, len(made), len(relayed)) == ([] if again else [0], [0], 2, again) and set(relayed) <= set(made)
+    kept, *others = [int(part.split(", ")[0]) for part in parts]
+    # Only a tile that no launch reads waits in the port of the first one, and the last one writes elsewhere.
+    assert others == ports and (kept == 0 if again else kept in {*made} - {*ports})
     # The kit names every port of a launch, also one that the host does not write.
     named = json.loads((out / "kit/application/deployment.json").read_text())["provider"]["reservations"]
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
