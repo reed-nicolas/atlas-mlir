@@ -14,7 +14,7 @@ from call_blocks import LEAST, _Program, call_blocks  # noqa: E402
 from check_delay_floors import _signed12, check_floors, decode_image  # noqa: E402
 from compile import check_calls  # noqa: E402
 from check_dma_ring import check_binary  # noqa: E402
-from transfer_calls import SIZE as ROUTINE, _distance, aimed, written_out  # noqa: E402
+from transfer_calls import SIZE as ROUTINE, distance, aimed, written_out  # noqa: E402
 
 DRAM, SIZE, VMEM = 0x90000000, 2048, 0x8000  # the first block, its bytes, and its VMEM word
 LOAD, STORE, WAIT = "DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY"
@@ -90,7 +90,7 @@ def called(design, words):
     for pc, word in enumerate(was):
         jumps = word & 0x7F in (0x63, 0x6F)
         assert pc in sites or (code[places[pc]] == word if not jumps else
-                               places[pc] + _distance(code[places[pc]]) == places[pc + _distance(word)])
+                               places[pc] + distance(code[places[pc]]) == places[pc + distance(word)])
     assert check_binary(new)["status"] == "PASS" and not check_floors(design, new)
     return SimpleNamespace(old=old, new=new, words=now, sites=sites, calls=record["calls"], routines=record["routines"],
                            link=now[record["calls"][0]] >> 7 & 31)
@@ -470,6 +470,6 @@ def test_a_call_takes_longer_than_any_instruction_is_at_work(design, pair):
         if name == "ADDI":
             held[row["rd"]] = held.get(row["rs1"], 0) + _signed12(row["immediate"])
         elif name == "BNE" and held[row["rs1"]] != held.get(row["rs2"], 0):
-            target = pc + _distance(pair.words[pc])
+            target = pc + distance(pair.words[pc])
         pc, later = (pc + 1, target) if later is None else (later, target)
     assert longest == 130 < cycles
