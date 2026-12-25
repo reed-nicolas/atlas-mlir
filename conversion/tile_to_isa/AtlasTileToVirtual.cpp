@@ -737,9 +737,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
 
   // Lower a product rectangle as one loop. The smaller operand is held in VMEM slots and the other one is
   // streamed, one tile at a time, along the loop. Each streamed tile meets every held line before the next one
-  // loads, so each port is loaded once. Every chain keeps its own BF16 partial, read out and seeded again at
-  // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
-  // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results, kResultStep apart.
+  // loads, so each port is loaded once. Every chain has its own BF16 partial, read out and seeded again at each
+  // K step in ascending order, as its placed tiles are, or kept in the unit where all partials of a round fit.
+  // Ports take contiguous addresses: bias rows in indexed slots, then the held tiles, the streamed tiles, the bias
+  // tiles, and the results, kResultStep apart.
   LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
                           const llvm::DenseMap<Value, unsigned> &chainOf, const LoopLayout &at) {
     auto ret = cast<func::ReturnOp>(source.front().getTerminator());
@@ -766,6 +767,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     lowered->setAttr("atlas.output_dram_base", b.getI64IntegerAttr(at.outputBase));
     lowered->setAttr("atlas.output_dram_bytes", b.getI64IntegerAttr(outputBytes));
     lowered->setAttr(kAtlasProductLoop, b.getUnitAttr());
+    // The allocation drops the read-outs and seeds between the steps if every partial of a round has an accumulator.
+    lowered->setAttr("atlas.retain_bf16_accumulators", b.getUnitAttr());
     auto block = [&](ArrayRef<Type> types) {
       Block *added = lowered.addBlock();
       for (Type type : types)

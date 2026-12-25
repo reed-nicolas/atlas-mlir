@@ -400,9 +400,10 @@ def _reloads(chains, capacity):
 
 
 def _loop_words(rows, chains, capacity):
-    """About the words that a loop takes, fitted to compiled loops: 23 for each K step of a held line, 50 for a pack, 8 for
-    each round and 2 for each address that it passes. Each kind of end takes 20 and 12 for each held line, which end its
-    chains, and 2 more for each lane behind a chain. Each tile that these lanes load takes 10.
+    """About the words that a loop takes, fitted to compiled loops: 23 for each K step of a held line, or 20 for two lines,
+    whose sums stay in the unit, 50 for a pack, 8 for each round and 2 for each address that it passes. Each kind of end
+    takes 20 and 12 for each held line, which end its chains, and 2 more for each lane behind a chain. Each tile that these
+    lanes load takes 10.
 
     A loop that streams the packed rows has one pack for each K step, and one that holds them has one for each tile.
     """
@@ -410,7 +411,7 @@ def _loop_words(rows, chains, capacity):
     held, steps = len({c[side] for c in chains}), len(chains[0]["row"])
     line = {v.owner for v in chains[0]["row"]}
     packs = rows[:chains[0]["first"]] if side == "row" else [row for row in rows if row.call in line]
-    return (100 + 23 * held * steps + _pack_words(packs, 50) + 8 * len(ends)
+    return (100 + (20 if held == 2 else 23) * held * steps + _pack_words(packs, 50) + 8 * len(ends)
             + sum(20 + 12 * held + 2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) + 2 * passed
                   + 50 * sum(lane[0] == "pack_fp8" for c in end for lane in c["tail"])
                   for end, passed in _shared(ends, chains, capacity)))

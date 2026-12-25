@@ -799,6 +799,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             "schema": "merlin.oot.compile", **publication, "passes": passes, "knobs": policy.knob_values(),
             "selected_weight_residency": [row["id"] for row in residency if row["kind"] == "retain_weight"],
             "physical_weight_residency": [row for row in acknowledged if row["kind"] == "retain_weight"],
+            # The edges that the schedule asked for. That a loop keeps the sums of a round is not recorded here.
             "physical_partial_residency": [row for row in acknowledged if row["kind"] == "retain_rounded_partial"],
             "stages": [{"level": "tile", "ir": "tile.mlir"}, {"level": "isa", "ir": "machine.mlir"}],
         }

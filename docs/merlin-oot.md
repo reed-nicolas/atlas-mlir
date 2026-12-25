@@ -4,7 +4,8 @@ Merlin passes a `merlin.placed` entry with outlined dispatches. The Atlas compil
 and intermediate SSA values. Each image selects one pinned K32 contract.
 MXU0 consumes raw finite FP8 tiles in the spec's declared operand domain and rounds the partial to BF16 after each
 reduction step. Both MXU0 and the model47 MXU1 contract accept an optional BF16 partial
-for an ordered K32 continuation, which the image stores and reloads. For placed BF16 tiles, VFP8PACK encodes the input.
+for an ordered K32 continuation, which a straight image stores and reloads. A product loop keeps its partials in the unit
+if all partials of a round have an accumulator, and stores and reloads them if not. For placed BF16 tiles, VFP8PACK encodes the input.
 Each scale call restores its own BF16 literal with VLI_ALL and VMUL_BF16.
 VADD_BF16 then adds a tile or a 32-element row with truncation.
 BF16 products and negations also run on VMUL_BF16, and BF16 sums on VADD_BF16. Every NaN result is 0x7fc0.
@@ -137,10 +138,10 @@ change its design digest while leaving the hardware contract unchanged.
 The adapter checks the call signature against `abi.json` and derives the register geometry and buffer widths from the selected spec and native encoder. It accepts live tensor bytes and returns logical BF16 output bytes after the device completes. The numerical checker uses the same launch and readback path and compares those bytes with an independent golden.
 
 A single-use BF16 readout fed into a same-unit accumulator reload can retain its
-accumulator. Current Merlin-bound MXU1 programs request this edge explicitly in
-`merlin_iface.tile_reuse`. Both arms pass through the same allocation and machine
+accumulator. In a straight image, current Merlin-bound MXU1 programs request this edge explicitly in
+`merlin_iface.tile_reuse`. A product loop needs no request. Both arms pass through the same allocation and machine
 verification. The compile receipt checks the expected counts of physical
-accumulator readouts and reloads. A separately returned intermediate keeps its
+accumulator readouts and reloads in a straight image. A loop is run on random operands instead. A separately returned intermediate keeps its
 readout. An immutable FP8 weight requested twice can share a load after native
 alias and resource checks. The supplied [two-step example](../examples/handoff/merlin_tile/continuation.mlir)
 exercises both opportunities in the native dialect.
@@ -202,7 +203,7 @@ A[M,K] and W[N,K]. BF16 tensors place each 16-column half in its own
 image digests, and the number of words. Before publication the driver decodes
 and re-encodes every emitted word against the selected design’s `isa.py`,
 checks forbidden instructions and compares the reset and continuation counts
-to the input tile graph. The device record includes the ISA digest and a mode
+of a straight image to the input tile graph. The device record includes the ISA digest and a mode
 histogram. The optional `tests/test_merlin_oot_model47.py` executes both the
 retained-accumulator and published-intermediate variants on the pinned
 penguin-perfmodel selected by `ATLAS_PENGUIN_ROOT` and compares

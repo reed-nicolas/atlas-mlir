@@ -212,6 +212,24 @@ def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):
             native.check_rounds(after["loop"], wrong)
 
 
+@pytest.mark.parametrize("shape, kept", [
+    ((1, 16, 30), True),
+    ((2, 3, 30), True),
+    ((3, 3, 30), False),  # a third sum has no accumulator, so every sum leaves the unit after each step
+])
+def test_a_round_keeps_its_sums_in_the_unit_where_they_fit(tmp_path, shape, kept):
+    # As a placed program has it. The mark keeps the sums of straight code out of the unit, and not those of a loop.
+    tile_ir = rectangle(*shape).removesuffix(": () -> ()\n") + "{atlas.explicit_partial_residency} : () -> ()\n"
+    virtual, abi = lower(tmp_path, tile_ir)
+    held, steps = abi["loop"]["held_lines"], abi["loop"]["steps"]
+    code = image(tmp_path, virtual)
+    count = Counter(name for name, _ in native.decode_image(design(), code))
+    assert count["VMATMUL_ACC_MXU1"] == held * (steps - 1)
+    assert count["VMATPUSH_ABF16_MXU1"] == (0 if kept else held * (steps - 1))
+    assert count["VMATPOP_BF16_MXU1"] == (held if kept else held * steps)
+    native.check_loop(tile_ir, code, abi)
+
+
 def test_a_loop_loads_its_next_tile_beside_the_restore_of_a_held_one(tmp_path):
     tile_ir = rectangle(3, 14, 11)  # too few steps for loads into slots
     virtual, abi = lower(tmp_path, tile_ir)
