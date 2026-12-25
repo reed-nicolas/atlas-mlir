@@ -167,6 +167,54 @@ def test_a_later_launch_reads_a_tensor_that_the_host_never_copies(tmp_path, monk
         verify_placed_kit(root / "kit", json.loads((root / "deploy-status.json").read_text()))
 
 
+@pytest.mark.parametrize("fault", (None, "stray"))
+def test_a_tile_between_two_images_of_a_launch_stays_in_vmem(tmp_path, monkeypatch, straight, fault):
+    capacity, run_at, launches = image_graph.image_capacity, penguin_model.run_at, []
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
+
+    class Stages(PlacedStages):
+        def _check_placed(self, context, gate):
+            launches.extend(self.launches)
+            return super()._check_placed(context, gate)
+
+    def stray(*args, **options):
+        """One more bit in the part of banks 3 to 5 that holds no tile."""
+        run, memory = run_at(*args, **options)
+        if options.get("dump_vmem"):
+            run.vmem[0] = run.vmem[0][:-1] + bytes([run.vmem[0][-1] ^ 1])
+        return run, memory
+
+    source = _cumsum(tmp_path / "source", -1)
+    stages = Stages(design, replace(source, fixtures=source.fixtures[:1]), False)
+    if fault:
+        monkeypatch.setattr(penguin_model, "run_at", stray)
+        with pytest.raises(Refusal, match="launch differs from its images run alone"):
+            deploy(source.root, out=tmp_path / "deployment", stages=stages)
+        return
+    out = deploy(source.root, out=tmp_path / "deployment", stages=stages)
+    launch, = launches
+    assert len(launch.symbols) == 2 and len(launch.kept) == 1
+    exact(out)
+
+
+def test_a_deploy_with_its_ports_on_chip_keeps_no_tile_and_passes_the_placed_check(tmp_path):
+    launches = []
+
+    class Stages(PlacedStages):
+        def _check_placed(self, context, gate):
+            launches.extend(self.launches)
+            return super()._check_placed(context, gate)
+
+    source = _cumsum(tmp_path / "source", -1)
+    stages = Stages(design, replace(source, fixtures=source.fixtures[:1]), True)
+    # Every check is through when the kit asks for the tools of the board, which this repository does not have.
+    with pytest.raises(Refusal, match="JTAG requires runner tools from atlascc"):
+        deploy(source.root, out=tmp_path / "deployment", stages=stages, jtag=True)
+    launch, = launches
+    assert not launch.kept and launch.stored == launch.ports[0]["outputs"]
+    assert "PASS positive EXACT; negative executed output MISMATCH" in (tmp_path / "deployment/exact.log").read_text()
+
+
 def boundary(cumsum, x):
     """Replay the sealed FX graph on hardware numerics and keep the values around the host cumsum."""
     graph = torch.export.load(cumsum.graph_path).module()
@@ -671,9 +719,9 @@ class _TurnedAndRead(_Turned):
 def test_the_host_reads_its_rows_of_a_result_that_a_later_launch_reads_in_place(tmp_path, monkeypatch, apart, hidden):
     count, both = authored_application._result_rows, []
 
-    def rows(value, group, last, joined, formals, seen, relayed=frozenset()):
-        used = count(value, group, last, joined, formals, seen, relayed)
-        if any((value, use.operation) in relayed for use in value.uses):
+    def rows(value, *args):
+        used, table = count(value, *args), args[-1]
+        if any(table.get((use.operation, use.index), (0, None))[1] == launch_link.RELAYED for use in value.uses):
             both.append(used)
             return 0 if hidden else used
         return used
@@ -1032,7 +1080,7 @@ def test_the_loader_puts_a_tile_that_the_host_would_make_of_constants_in_place(t
     if fault == "published":
         monkeypatch.setattr(authored_application, "_publish", published)
     if fault == "unseen":  # No output has row 20, and the host copies the tile since no image moves.
-        monkeypatch.setattr(launch_link.ConstantSlots, "pieces", lambda *_: [])
+        monkeypatch.setattr(launch_link, "_constants", lambda *_: [])
     source = _source(tmp_path, module=_CutTable, shapes=[(1, 20, 64)])
     if fault:
         message = {"seen": "bound model execution refused", "unseen": "host regions make other constants than the link",
@@ -1091,6 +1139,7 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
 
     def twice(self, context, gate):
         """First check wrong lane operands in a program that shows no host call, and then the program itself."""
+        assert all(launch.kept for launch in self.launches)  # Live packs leave banks 3 to 5 to the kept tiles.
         ports, folded, invoke = self.lane_ports, self.folded, self.invoke
         self.lane_ports = {i: [(operands[::-1], *rest) for operands, *rest in rows] for i, rows in ports.items()}
         self.folded, self.invoke = set(), lambda arguments, trace: invoke(arguments, (trace[0], []))

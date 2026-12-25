@@ -681,9 +681,9 @@ class PlacedStages:
             run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
             written since, and a tensor that this launch reads in place must be there.
             """
-            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
+            from atlas_mlir_native.launch_link import WINDOW, moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
-            from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_FILL, run_at
+            from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_FILL, bus_target, run_at
 
             initial, expected, moved = {}, {}, []
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
@@ -715,6 +715,14 @@ class PlacedStages:
                     expected[place[address]] = data
                     initial[place[address]] = bytes(byte ^ 255 for byte in data)
                 moved += moved_transfers(run['dma'], moves)
+            # A kept tile starts as the fill of VMEM like all of banks 3 to 5, and must be there when the launch ends.
+            banks = bytearray([VMEM_FILL ^ 0xFF]) * WINDOW.capacity_bytes
+            window = bus_target(WINDOW.base, WINDOW.capacity_bytes)[1], WINDOW.capacity_bytes
+            dump = dict(dump_vmem=[window]) if launch.kept else {}  # On chip run_at dumps the ports there itself.
+            for port in launch.kept:
+                at, data = port['address'] - WINDOW.base, expected.pop(port['address'])
+                del initial[port['address']]
+                banks[at:at + len(data)] = data
             base = min(initial)
             before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
             after = bytearray(before)
@@ -728,11 +736,11 @@ class PlacedStages:
             # gives each bit that nothing wrote both values.
             run, actual = run_at(launch.code, base, bytes(before), max_cycles=IMAGE_MAX_CYCLES, binary=self.runner,
                                  vmem_fill=VMEM_FILL ^ 0xFF, scratch=root,
-                                 constants=[(at, constants[at - arena:end - arena]) for at, end in spans])
+                                 constants=[(at, constants[at - arena:end - arena]) for at, end in spans], **dump)
             if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
-            if (not run.halted or run.halt != 'ecall' or actual != after
+            if (not run.halted or run.halt != 'ecall' or actual != after or launch.kept and run.vmem != [banks]
                     or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             overwrite([(at, len(data)) for at, data in expected.items()])
