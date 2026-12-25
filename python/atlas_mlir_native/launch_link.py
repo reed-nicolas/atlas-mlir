@@ -144,31 +144,36 @@ def _relayed(groups, images, moves):
     """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, and the last such
     launch of each value.
 
-    That needs one form on both sides and a port of its own in the reader. The launch then reads the tensor there in all
-    its images, and one LUI without an ADDI reaches only a multiple of a slot. A launch that cannot move may lie on any
-    place, so no relay goes past it.
+    That needs one form on both sides. A range of a loop needs one launch that stored all its tensors, with the distances
+    that they have in the range. The launch then reads a tensor there in all its images or in none, and one LUI without an
+    ADDI reaches only a multiple of a slot. A launch that cannot move may lie on any place, so no relay goes past it.
     """
     stored, reads, last, stuck = {}, set(), {}, -1
     for number, calls in enumerate(groups):
         if symbol(calls[0]) not in images:
             continue
-        rows, fits = [(call, images[symbol(call)][0].abi, moves[symbol(call)]) for call in calls], {}
+        rows, pieces = [(call, images[symbol(call)][0].abi, moves[symbol(call)]) for call in calls], []
         stays = any(bare is None for *_, bare in rows)
         for call, abi, bare in rows:
-            values = call.arguments
+            values, ports = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]]
             for start, _, members in _pieces(abi):
-                for i in members:
-                    if i < len(values) and (value := values[i]) in stored:
-                        launch, form, offset = stored[value]
-                        port = abi["inputs"][i]
-                        fits[value] = (fits.get(value, True) and not stays and launch >= stuck and len(members) == 1
-                                       and port["address"] == start and _form(port) == form
-                                       and not (start in bare and offset % SLOT_BYTES))
+                found = [stored.get(values[i], (-1, None, 0)) for i in members]
+                # Where the piece would begin if each of its tensors stayed in its place.
+                begins = {(launch, offset + start - ports[i]["address"])
+                          for i, (launch, _, offset) in zip(members, found, strict=True)}
+                (launch, begin), *others = begins
+                pieces.append(({values[i] for i in members}, not (
+                    stays or others or launch < stuck or start in bare and begin % SLOT_BYTES
+                    or any(_form(ports[i]) != form for i, (_, form, _) in zip(members, found, strict=True)))))
+        # If the host writes one tensor of a piece, it writes them all.
+        copied = set()
+        while more := {v for values, good in pieces if not good or values & copied for v in values} - copied:
+            copied |= more
         if stays:
             stuck = number
         for call, abi, _ in rows:
             values = [*call.arguments, *call.results]
-            relayed = {i: value for i, value in enumerate(call.arguments) if fits.get(value)}
+            relayed = {i: value for i, value in enumerate(call.arguments) if value not in copied}
             reads.update((call, i) for i in relayed)
             last.update(dict.fromkeys(relayed.values(), number))
             ports = [*abi["inputs"], *abi["outputs"]]
@@ -205,8 +210,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0):
     for number, calls, members in launches:
         live = {value: span for value, span in live.items() if last[value] >= number}
         fixed = [{start: (first + slots[key], LOADED) for start, *_, key in _constants(call, image, constants, moves)}
-                 | {port["address"]: (live[value][0], RELAYED) for i, (value, port) in enumerate(
-                     zip(call.arguments, image.abi["inputs"], strict=True)) if (call, i) in reads}
+                 | {start: (live[call.arguments[i]][0] + start - image.abi["inputs"][i]["address"], RELAYED)
+                    for start, _, (i, *_) in _pieces(image.abi) if (call, i) in reads}
                  for call, image in zip(calls, members, strict=True)]
         base = members[0].abi["geometry"]["input_base"]
         # Only pieces at whole slots serve every reader, so one image alone does not keep its addresses for a relay.
