@@ -51,6 +51,7 @@ from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.launch_link import launch_groups
 from atlas_mlir_native.virtual_quantizer import peaks
+from merlin.compiler import target
 from merlin.compiler.placement import outlined
 from merlin.oot import repository
 from merlin.oot.grading.probe import compile as compile_oot
@@ -1297,6 +1298,8 @@ def test_the_key_of_a_build_holds_each_file_that_lowering_reads(cumsum, tmp_path
     program = PlacedStages(design, cumsum, False).admit(cumsum.root, tmp_path / "out") / "capture/bundle"
     shutil.copytree(program, bundle)
     monkeypatch.setattr(toolchain, "data_root", lambda: root)
+    families = shutil.copytree(Path(target.__file__).resolve().parent, tmp_path / "families")
+    monkeypatch.setattr(target, "__file__", str(families / "__init__.py"))
 
     def key(jtag=False, design=design):
         return shared_build.build_inputs(bundle, design, jtag)
@@ -1305,7 +1308,8 @@ def test_the_key_of_a_build_holds_each_file_that_lowering_reads(cumsum, tmp_path
     assert key() == same and key(jtag=True) != same and key(design=SimpleNamespace(sha256="other")) != same
     policy = ("global-opt/pipeline.json", "global-opt/fusion/policy.json", "global-opt/quantization/schemes.json",
               "global-opt/heuristics/knobs.json", "dialect/transforms/pipeline.json", "merlin-oot.json")
-    for path in (*(root / name for name in policy), *(bundle / name for name in ("recipe.json", "forward/model.mlir"))):
+    for path in (families / "__init__.py", *(root / name for name in policy),
+                 *(bundle / name for name in ("recipe.json", "forward/model.mlir"))):
         text = path.read_bytes()
         path.write_bytes(text + b" ")
         assert key() != same, path
