@@ -25,7 +25,7 @@ SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a
 WALK_WORDS = 1 << 24  # The most words that an image may execute, 34 seconds of walking.
 WINDOW = SOC.memory_region("atlas_data")  # Banks 3 to 5 of VMEM, as a DMA reaches them over the bus.
 # Where the place of a port comes from, see `place_launches`. None is a place in DRAM beside the launch's other tensors.
-LOADED, RELAYED, KEPT = "loaded", "relayed", "kept"
+LOADED, RELAYED, KEPT, WAITING = "loaded", "relayed", "kept", "waiting"
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
 _DMA = "DMA_LOAD", "DMA_STORE"
 # The branches and other scalar words of a counted loop, on values that are not DRAM addresses.
@@ -154,16 +154,17 @@ def _read_in_place(call, image, reads):
             if all((call, i) in reads for i in piece)]
 
 
-def _relayed(groups, images, moves, constants=frozenset()):
+def _relayed(groups, images, moves, constants=frozenset(), join=None):
     """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, the last such
-    launch of each value, and the ranges that each launch stores for the loops of later ones, {launch: {piece: bytes}}.
+    launch of each value, the ranges that each launch stores for the loops of later ones, {launch: {piece: bytes}}, and
+    the tensors that wait in their ports for JOIN, the host step after the last launch, which alone reads them.
 
     That needs one form on both sides. A port of its own is read at its place, and one LUI without an ADDI reaches only a
     multiple of a slot. A loop's range is read where its tiles lie in one stored piece at its distances. Else one
     launch must be able to store them side by side, and no launch before may read one of them elsewhere. A launch that
     cannot move may lie on any place, so no relay goes past it.
     """
-    stored, reads, last, ranges, stuck = {}, set(), {}, {}, -1
+    stored, reads, last, ranges, stuck, final = {}, set(), {}, {}, -1, -1
 
     def reserve(piece, size, whole):
         """Whether the tiles of PIECE lie as this range, or the launch that stores them all can store them so."""
@@ -193,7 +194,7 @@ def _relayed(groups, images, moves, constants=frozenset()):
     for number, calls in enumerate(groups):
         if symbol(calls[0]) not in images:
             continue
-        rows = [(call, images[symbol(call)][0].abi, moves[symbol(call)]) for call in calls]
+        final, rows = number, [(call, images[symbol(call)][0].abi, moves[symbol(call)]) for call in calls]
         stays = any(bare is None for *_, bare in rows)
         pieces, copied = [], set(stored) if stays else set()
         for call, abi, bare in rows if not stays else ():
@@ -222,10 +223,14 @@ def _relayed(groups, images, moves, constants=frozenset()):
             # A launch that moves has its pieces at whole slots.
             stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start), (call, start)))
                           for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
-    return reads, last, ranges
+    # Those of the last launch wait without a place of their own, since no launch follows it.
+    waiting = {value for value in (join.arguments if join else ()) if value in stored
+               and stuck <= stored[value][0] < final and all(use.operation is join for use in value.uses)}
+    last.update(dict.fromkeys(waiting, final))
+    return reads, last, ranges, waiting
 
 
-def place_launches(groups, images, moves, constants=frozenset(), end=0):
+def place_launches(groups, images, moves, constants=frozenset(), end=0, join=None):
     """Return {(call, port number): (address, source)} for each port of the launches, and the first byte of the constants.
 
     This table alone says where a tile lies. The first rule that fits a piece of an image gives its place:
@@ -236,6 +241,7 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0):
              also over the end of a launch.
     RELAYED  An earlier launch stored it, and this one can read it there. It keeps its place until its last reader is
              through, and until then no launch puts another tensor there.
+    WAITING  As None, for a result that only JOIN reads, the host step after the last launch. No later launch touches it.
     None     It lies beside the launch's other tensors in DRAM. The host or an image of the launch writes it.
 
     Places only move up, so a program can need more memory than with copies.
@@ -248,7 +254,7 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0):
             if key not in slots:
                 slots[key] = size
                 size += _whole(room)
-    first, (reads, last, ranges) = end - size, _relayed(groups, images, moves, constants)
+    first, (reads, last, ranges, waiting) = end - size, _relayed(groups, images, moves, constants, join)
     held = _held(launches, images, moves, constants)
     live, table = {}, {}
     for number, calls, members in launches:
@@ -277,7 +283,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0):
         if end and any(stop > first for _, stop in spans):
             raise ValueError(f"a launch needs more than the device memory beside {size} bytes of constants")
         for call, image, places, source in zip(calls, members, placed, sources, strict=True):
-            table.update(((call, i), (at, source[i])) for i, at in enumerate(places))
+            table.update(((call, i), (at, WAITING if value in waiting else source[i]))
+                         for i, (value, at) in enumerate(zip([*call.arguments, *call.results], places, strict=True)))
             live.update((value, (at, at + port["bytes"])) for i, (value, port, at) in enumerate(zip(
                 call.results, image.abi["outputs"], places[len(call.arguments):], strict=True), len(call.arguments))
                 if value in last and source[i] != KEPT)
