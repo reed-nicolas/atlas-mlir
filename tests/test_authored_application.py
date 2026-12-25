@@ -1448,6 +1448,50 @@ def test_a_launch_reaches_vmem_over_the_bus_only_at_its_kept_tiles(monkeypatch):
             check_dma_bounds(rows, window, 1, places)
 
 
+def test_a_loop_reads_its_range_where_an_earlier_launch_stored_the_tiles(monkeypatch):
+    base = 0x90000000
+    images = dict(one=_tile_abi([0], [4096]), loop=_tile_abi([0, 1024], [4096], lhs_base=base, lhs_bytes=2048),
+                  mixed=_tile_abi([0, 4096], [1024], lhs_base=base, lhs_bytes=2048), two=_tile_abi([0], [4096, 8192]),
+                  inner=_tile_abi([1024], [4096], lhs_base=base, lhs_bytes=2048), three=_tile_abi([0], [4096, 8192, 12288]),
+                  both=_tile_abi([0, 1024, 4096, 5120], [8192], lhs_base=base, lhs_bytes=2048, rhs_base=base + 4096, rhs_bytes=2048),
+                  layouts=_tile_abi([0, 4096], [8192, 12288]))
+    images["layouts"]["inputs"][1]["layout"] = "bf16_column_halves"
+    stores, loop = [("one", "%x"), ("one", "%y")], [("loop", "%0", "%1")]
+
+    def link(*launches, **moves):
+        """Return the tiles that the host writes for each later launch, and check where that launch reads the others."""
+        first, *others = _linked(monkeypatch, images, launches, [f"%{sum(map(len, launches)) - 1}"], moves)
+        places = [port["address"] for abi in first.ports for port in abi["outputs"]]
+        for launch in others:
+            assert {port["address"] for _, port in launch.relayed} <= {*places}
+            if len(launch.relayed) == 2:
+                assert [port["address"] for _, port in launch.relayed] == places == [places[0], places[0] + 1024]
+        return [len(launch.inputs) for launch in others]
+
+    # Two images store the tiles side by side, and each later loop with this range reads them there.
+    assert link(stores, loop, loop) == [0, 0]
+    # The host carries a range in another order, one that holds a tile twice, and one that also takes a result.
+    assert link(stores, loop, [("loop", "%1", "%0")]) == [0, 2]
+    assert link(stores, [("loop", "%0", "%0")]) == [2]
+    assert link(stores, [("mixed", "%0", "%1")]) == [1]
+    # An earlier launch reads a tile at a slot of its own, and one LUI does not state the second place.
+    assert link(stores, [("one", "%1")], loop) == [0, 2]
+    assert link(stores, loop, one={base + 4096}) == [2]
+    assert link(stores, loop, [("one", "%1")], one={base}) == [0, 1]
+    assert link(stores, [("one", "%1"), ("inner", "%1")], one={base}) == [1]
+    assert link(stores, [("one", "%1"), ("inner", "%1")]) == [0]
+    # One image reads two ranges with a tile in common.
+    assert link([("three", "%x")], [("both", "%0#0", "%0#1", "%0#1", "%0#2")]) == [4]
+    # The launch that stores the tiles reads one tensor in two layouts, so it needs two places for it.
+    assert link([("layouts", "%x", "%x")], [("loop", "%0#0", "%0#1")]) == [2]
+    assert link([("layouts", "%x", "%y")], [("loop", "%0#0", "%0#1")]) == [0]
+    # The tiles of two launches, and a launch that keeps its addresses, between the two or as the one that stores.
+    assert link(stores[:1], stores[1:], loop) == [1, 2]
+    assert link(stores, [("two", "%x")], loop, two=None) == [1, 2]
+    assert link([("two", "%x")], [("loop", "%0#0", "%0#1")], two=None) == [2]
+    assert link([("two", "%x")], [("loop", "%0#0", "%0#1")]) == [0]
+
+
 def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     tile, base = "tensor<32x32xf8E4M3FN>", 0x90000000
     port = lambda offset, layout="row_major": dict(address=base + offset, bytes=1024, dtype="fp8_e4m3fn", layout=layout)
@@ -1512,10 +1556,10 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     assert copies(link(*chain[:2], returns=["%0"])) == [(2, 0, 1), (1, 1, 1)]
     launches = link(("plain", "%x", "%y"), ("plain", "%x", "%0"), ("other", "%1", "%0"))
     assert copies(launches) == [(2, 0, 1), (1, 1, 0), (1, 1, 1)]
-    # In another layout, and in the range of a loop, the host carries the tensor.
+    # In another layout, and in the range of a loop that also holds a tile of the host, the host carries the tensor.
     assert copies(link(*chain[:2], ("other", "%0", "%1"))) == [(2, 0, 0), (1, 1, 1), (1, 1, 1)]
-    for name in "ranged", "inner":
-        assert not link(*chain[:2], (name, "%x", "%1"))[-1].relayed
+    assert not link(*chain[:2], ("ranged", "%x", "%1"))[-1].relayed
+    assert link(*chain[:2], ("inner", "%x", "%1"))[-1].relayed
     # A launch that keeps its addresses can lie on every place, so no tensor stays in place across it.
     launches = link(*chain[:1], ("stuck", "%y", "%0"), ("plain", "%0", "%1"))
     assert copies(launches) == [(2, 0, 1), (2, 0, 0), (1, 1, 1)]
