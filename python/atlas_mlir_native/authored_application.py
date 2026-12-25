@@ -553,7 +553,7 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
         raise ValueError("the authored deployment needs an Atlas device contraction")
     _, images, ports = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
-                           host_temporaries=host_temporaries, pointer_lists=True)
+                           host_temporaries=host_temporaries, pointer_lists=True, results_in_place=True)
     _publish(out, runtime, adapter.inputs, adapter.returns, adapter.constants, types, inputs, driver, images,
              [(args, [result]) for args, result in ports], clock=clock, onchip=onchip, target_memory=target_memory,
              calls=calls, phases=phases, members=members,
@@ -1109,7 +1109,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     inputs = [*constants, *public]
     graph = link_calls(steps, inputs=inputs, returns=returns)
     driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
-                           host_temporaries=temporaries, pointer_lists=True)
+                           host_temporaries=temporaries, pointer_lists=True, results_in_place=True)
     _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
              [launch.code for launch in launches], ports, clock=clock, onchip=onchip, target_memory=None,
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
