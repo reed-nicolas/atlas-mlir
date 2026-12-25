@@ -858,7 +858,7 @@ class PlacedStages:
                     checks.setdefault(name, []).append(sha)
             if label == 'positive':
                 original = [call[3] for call in trace]
-            calls, events, device = iter(trace), [], {}
+            calls, events, device, waiting = iter(trace), [], {}, []
             banks = bytearray([VMEM_FILL ^ 0xFF]) * WINDOW.capacity_bytes
             for i, launch in enumerate(self.launches):
                 cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, banks)
@@ -866,6 +866,10 @@ class PlacedStages:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')
                 strict.setdefault(i, []).append(memory)
                 events += transfers
+                waiting += [(at, device[at]) for port in launch.joined for at in [(port['address'], port['bytes'])]]
+            # The check of the kit copies these tiles too, so only the board joins them from the ports.
+            if any(device.get(at) != data for at, data in waiting):
+                raise Refusal(f'placed {label} launches write over a tile before the output is joined')
             for event in events:
                 sequence.update(json.dumps((event['op'], event['addr'], event['bytes']), separators=(',', ':')).encode() + b'\n')
             if case['dma']['ordered_events_sha256'] != sequence.hexdigest():
