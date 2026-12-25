@@ -2275,7 +2275,7 @@ def test_a_loop_is_taken_where_its_words_save_more_than_its_bytes_cost():
 def _launched(source, design, cases):
     """The launches of a program, linked with room for all its images in one."""
     from atlas_mlir.image_graph import link
-    from atlas_mlir_native.launch_link import launch_groups
+    from atlas_mlir_native.launch_link import launch_groups, odd_inputs, reach
     from merlin.runtime.device_image import load_image
 
     out = source.parent / "linked"
@@ -2283,6 +2283,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
+    images |= {name: (reach(images[name][0], inputs, design),) for name, inputs in odd_inputs(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 
