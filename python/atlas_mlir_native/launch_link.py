@@ -160,16 +160,18 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
     the tensors that wait in their ports for JOIN, the host step after the last launch, which alone reads them.
 
     That needs one form on both sides. A port of its own is read at its place, and one LUI without an ADDI reaches only a
-    multiple of a slot. The tiles of a loop's range must come from one launch that can store them side by side, and no
-    launch before may read one of them elsewhere. A launch that cannot move may lie on any place, so no relay goes past it.
+    multiple of a slot. A loop's range is read where its tiles lie in one stored piece at its distances. Else one
+    launch must be able to store them side by side, and no launch before may read one of them elsewhere. A launch that
+    cannot move may lie on any place, so no relay goes past it.
     """
     stored, reads, last, ranges, stuck, final = {}, set(), {}, {}, -1, -1
 
-    def reserve(piece, size):
-        """Whether the launch that stores all tiles of PIECE can store them as this range."""
+    def reserve(piece, size, whole):
+        """Whether the tiles of PIECE lie as this range, or the launch that stores them all can store them so."""
         (number, *others), values = {stored[value][0] for value, _ in piece}, {value for value, _ in piece}
         held = ranges.setdefault(number, {})
-        if piece in held:
+        (_, begin), *more = {(stored[value][3], stored[value][2] - offset) for value, offset in piece}
+        if piece in held or not more and not (whole and begin % SLOT_BYTES):
             return True
         if (others or len(values) < len(piece) or values & last.keys()
                 or any(value in values for other in held for value, _ in other)):
@@ -186,7 +188,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
                     or places.add(call, image, bare, own) is None):
                 return False
         held[piece] = size
-        stored.update((value, (number, stored[value][1], offset)) for value, offset in piece)
+        stored.update((value, (number, stored[value][1], offset, piece)) for value, offset in piece)
         return True
 
     for number, calls in enumerate(groups):
@@ -206,7 +208,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
             fits = all(value in stored and stored[value][0] >= stuck and stored[value][1] == form
                        for (value, _), form in zip(piece, forms, strict=True))
             if len(piece) > 1 or piece[0][1]:
-                fits = fits and reserve(piece, size)
+                fits = fits and reserve(piece, size, whole)
             elif fits:
                 fits = not (whole and stored[piece[0][0]][2] % SLOT_BYTES)
             if not fits:
@@ -219,7 +221,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
             last.update(dict.fromkeys(relayed.values(), number))
             values, ports = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]]
             # A launch that moves has its pieces at whole slots.
-            stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
+            stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start), (call, start)))
                           for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
     # Those of the last launch wait without a place of their own, since no launch follows it.
     waiting = {value for value in (join.arguments if join else ()) if value in stored
