@@ -1,28 +1,37 @@
 """Link adjacent compiled images into one launch, so the host starts Atlas once for all of them.
 
-Each image is compiled and checked alone at its own port addresses. A launch gives every tensor one place in DRAM, so an
-image reads what an earlier one stored, and moves the port addresses to these places. A counted loop steps through its
+Each image is compiled and checked alone at its own port addresses. A launch gives every tensor one place, so an image
+reads what an earlier one stored, and moves the port addresses to these places. `place_launches` gives every place, in
+DRAM or, for a tensor that only images make and read, in banks 3 to 5 of VMEM. A counted loop steps through its
 ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
+from itertools import accumulate, combinations
 import operator
 import struct
 import sys
 
-from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES
+from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, bus_target
 from atlas_mlir.toolchain import data_root
 from xdsl.dialects.func import CallOp
 
+from .soc import SOC
+
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
 WALK_WORDS = 1 << 24  # The most words that an image may execute, 34 seconds of walking.
+WINDOW = SOC.memory_region("atlas_data")  # Banks 3 to 5 of VMEM, as a DMA reaches them over the bus.
+# Where the place of a port comes from, see `place_launches`. None is a place in DRAM beside the launch's other tensors.
+LOADED, RELAYED, KEPT = "loaded", "relayed", "kept"
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
 _DMA = "DMA_LOAD", "DMA_STORE"
 # The branches and other scalar words of a counted loop, on values that are not DRAM addresses.
 _BRANCHES = {"JAL": lambda a, b: True, "BEQ": operator.eq, "BNE": operator.ne, "BLT": lambda a, b: _signed(a) < _signed(b)}
-_SCALAR = {"SLTIU": lambda a, b: int(a < _signed(b, 12) % (1 << 32)), "XORI": lambda a, b: a ^ _signed(b, 12) % (1 << 32)}
+_SCALAR = {"SLTIU": lambda a, b: int(a < _signed(b, 12) % (1 << 32)), "XORI": lambda a, b: a ^ _signed(b, 12) % (1 << 32),
+           "SLLI": lambda a, b: a << b & 0xFFFFFFFF}  # The index of a slot becomes its address.
 
 
 @dataclass(frozen=True)
@@ -34,10 +43,12 @@ class Launch:
     outputs: tuple  # The (value, port) pairs that the host reads.
     constants: tuple = ()  # The (value, port) pairs that the loader writes.
     relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place.
+    kept: tuple = ()  # The ports of the tiles that stay in VMEM, one for each place.
 
     @property
     def stored(self):
-        return [port for abi in self.ports for port in abi["outputs"]]
+        kept = {(port["address"], port["bytes"]) for port in self.kept}
+        return [port for abi in self.ports for port in abi["outputs"] if (port["address"], port["bytes"]) not in kept]
 
     @property
     def record(self):
@@ -48,6 +59,10 @@ class Launch:
 
 def _signed(value, bits=32):
     return value - (value >> bits - 1 << bits)
+
+
+def _whole(size):
+    return -(-size // SLOT_BYTES) * SLOT_BYTES
 
 
 def port_addresses(abi):
@@ -82,14 +97,14 @@ class _Places:
         """Return the addresses of the image's ports, or None if a tensor already has its place in another piece.
 
         A port that is no part of a range can use a place inside an earlier one. A piece in BARE has no ADDI, so it
-        needs a multiple of a slot. FIXED has the place of each piece that already has one, by its address in the image.
+        needs a multiple of a slot. FIXED has (place, source) of each piece that already has one, by its address in the image.
         """
         values, addresses = [*call.arguments, *call.results], {}
         ports = [port for role in ("inputs", "outputs") for port in image.abi[role]]
         for start, size, members in _pieces(image.abi):
             piece = tuple((values[i], ports[i]["address"] - start) for i in members)
             if start in fixed:
-                place = fixed[start]
+                place, _ = fixed[start]
             elif len(piece) == 1 and piece[0][0] in self.places:
                 place = self.places[piece[0][0]] - piece[0][1]
                 if start in bare and place % SLOT_BYTES:
@@ -100,7 +115,7 @@ class _Places:
                 return None
             else:
                 place = self.pieces[piece] = self.end
-                self.end += -(-size // SLOT_BYTES) * SLOT_BYTES
+                self.end += _whole(size)
                 self.places.update((value, place + offset) for value, offset in piece)
             addresses.update((i, place + offset) for i, (_, offset) in zip(members, piece, strict=True))
         return [addresses[i] for i in range(len(ports))]
@@ -117,56 +132,18 @@ def _pieces(abi):
     return [(*piece, members) for piece, members in pieces.items()]
 
 
-class ConstantSlots:
-    """One read-only place for each piece of constants that a movable image reads, so that the host does not copy it.
-
-    CONSTANTS holds the entry's constant arguments. A constant that two images read in other layouts, or as a tile and in
-    the range of a loop, has a slot for each. The slots end at END, and a slot has its address once every launch is added.
-    MOVES has what `_can_move` returns for each image, and one that cannot move has no slots.
-    """
-
-    def __init__(self, constants, end, moves):
-        self.constants, self.end, self.bytes, self.slots, self.moves = frozenset(constants), end, 0, {}, moves
-
-    @property
-    def base(self):
-        return self.end - self.bytes
-
-    def pieces(self, call, image):
-        """Return (address in the image, bytes, port numbers) for each piece that holds only constants."""
-        if self.moves[symbol(call)] is None:
-            return []
-        values = call.arguments
-        return [(start, size, members) for start, size, members in _pieces(image.abi)
-                if all(i < len(values) and values[i] in self.constants for i in members)]
-
-    def _rows(self, calls, images):
-        """Yield (image number, address in the image, bytes, key) for each of these pieces."""
-        for number, call in enumerate(calls):
-            image, values = images[symbol(call)][0], call.arguments
-            for start, size, members in self.pieces(call, image):
-                ports = [image.abi["inputs"][i] for i in members]
-                yield number, start, size, tuple(
-                    (values[i], port["address"] - start, port["dtype"], port["layout"], port["bytes"])
-                    for i, port in zip(members, ports, strict=True))
-
-    def add(self, calls, images):
-        for _, _, size, key in self._rows(calls, images):
-            if key not in self.slots:
-                self.slots[key] = self.bytes
-                self.bytes += -(-size // SLOT_BYTES) * SLOT_BYTES
-
-    def places(self, calls, images):
-        """Return {address in the image: place} of the constant pieces, for each image of a launch."""
-        found = [{} for _ in calls]
-        for number, start, _, key in self._rows(calls, images):
-            found[number][start] = self.base + self.slots[key]
-        return found
+def _constants(call, image, constants, moves):
+    """Return (address in the image, bytes, port numbers, key) for each piece that holds only CONSTANTS. Pieces with one
+    key share a place. An image that cannot move has none."""
+    values, ports = call.arguments, image.abi["inputs"]
+    return [] if moves[symbol(call)] is None else [
+        (start, size, piece, tuple((values[i], ports[i]["address"] - start, *_form(ports[i])) for i in piece))
+        for start, size, piece in _pieces(image.abi) if all(i < len(values) and values[i] in constants for i in piece)]
 
 
 def _relayed(groups, images, moves):
-    """Return the (value, call) pairs that can read a tensor where an earlier launch stored it, and the last such launch
-    of each value.
+    """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, and the last such
+    launch of each value.
 
     That needs one form on both sides and a port of its own in the reader. The launch then reads the tensor there in all
     its images, and one LUI without an ADDI reaches only a multiple of a slot. A launch that cannot move may lie on any
@@ -192,9 +169,9 @@ def _relayed(groups, images, moves):
             stuck = number
         for call, abi, _ in rows:
             values = [*call.arguments, *call.results]
-            relayed = {value for value in call.arguments if fits.get(value)}
-            reads.update((value, call) for value in relayed)
-            last.update(dict.fromkeys(relayed, number))
+            relayed = {i: value for i, value in enumerate(call.arguments) if fits.get(value)}
+            reads.update((call, i) for i in relayed)
+            last.update(dict.fromkeys(relayed.values(), number))
             ports = [*abi["inputs"], *abi["outputs"]]
             # A launch that moves has its pieces at whole slots.
             stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
@@ -202,54 +179,146 @@ def _relayed(groups, images, moves):
     return reads, last
 
 
-def place_launches(groups, images, moves, slots=None):
-    """Return {launch number: the port addresses of each image}, and the (value, call) pairs that read a tensor where an
-    earlier launch stored it, so that the host does not copy it.
+def place_launches(groups, images, moves, constants=frozenset(), end=0):
+    """Return {(call, port number): (address, source)} for each port of the launches, and the first byte of the constants.
 
-    A stored tensor keeps its place until its last reader is through. Until then no launch puts another tensor there.
+    This table alone says where a tile lies. The first rule that fits a piece of an image gives its place:
+
+    LOADED   It holds only CONSTANTS and the image can move. The loader writes it once below END, and every launch that
+             reads the same tiles in the same layouts reads them there.
+    KEPT     Only images make and read its tensors, and WINDOW has room. They stay there until their last reader is through,
+             also over the end of a launch.
+    RELAYED  An earlier launch stored it, and this one can read it there. It keeps its place until its last reader is
+             through, and until then no launch puts another tensor there.
+    None     It lies beside the launch's other tensors in DRAM. The host or an image of the launch writes it.
+
     Places only move up, so a program can need more memory than with copies.
     """
-    reads, last = _relayed(groups, images, moves)
-    live, placed = {}, {}
-    for number, calls in enumerate(groups):
-        if symbol(calls[0]) not in images:
-            continue
-        members = [images[symbol(call)][0] for call in calls]
+    launches = [(number, calls, [images[symbol(call)][0] for call in calls])
+                for number, calls in enumerate(groups) if symbol(calls[0]) in images]
+    slots, size = {}, 0
+    for call, image in [row for _, calls, members in launches for row in zip(calls, members, strict=True)]:
+        for _, room, _, key in _constants(call, image, constants, moves):
+            if key not in slots:
+                slots[key] = size
+                size += _whole(room)
+    first, (reads, last) = end - size, _relayed(groups, images, moves)
+    held = _held(launches, images, moves, constants)
+    live, table = {}, {}
+    for number, calls, members in launches:
         live = {value: span for value, span in live.items() if last[value] >= number}
-        fixed = slots.places(calls, images) if slots else [{} for _ in calls]
-        for call, image, still in zip(calls, members, fixed, strict=True):
-            still.update((port["address"], live[value][0]) for value, port in
-                         zip(call.arguments, image.abi["inputs"], strict=True) if (value, call) in reads)
+        fixed = [{start: (first + slots[key], LOADED) for start, *_, key in _constants(call, image, constants, moves)}
+                 | {port["address"]: (live[value][0], RELAYED) for i, (value, port) in enumerate(
+                     zip(call.arguments, image.abi["inputs"], strict=True)) if (call, i) in reads and value in live}
+                 | {start: (place, KEPT) for start, place in held.get(call, {}).items()}
+                 for call, image in zip(calls, members, strict=True)]
         base = members[0].abi["geometry"]["input_base"]
         # Only pieces at whole slots serve every reader, so one image alone does not keep its addresses for a relay.
         whole = moves[symbol(calls[0])] is not None and any(value in last for call in calls for value in call.results)
-        free = []  # The (image, port, bytes) that have no place yet.
-        for k, (image, still) in enumerate(zip(members, fixed, strict=True)):
-            ports = [*image.abi["inputs"], *image.abi["outputs"]]
-            free += [(k, i, ports[i]["bytes"]) for start, _, piece in _pieces(image.abi) if start not in still for i in piece]
+        sources = [{i: still.get(start, (0, None))[1] for start, _, piece in _pieces(image.abi) for i in piece}
+                   for image, still in zip(members, fixed, strict=True)]
         while True:
-            placed[number] = _addresses(calls, members, fixed, base, whole)
-            spans = [(at, at + size) for k, i, size in free for at in [placed[number][k][i]]]
-            taken = [end for begin, end in live.values() if any(begin < stop and start < end for start, stop in spans)]
+            placed = _addresses(calls, members, fixed, base, whole)
+            spans = sorted((at, at + port["bytes"]) for image, places, source in zip(members, placed, sources, strict=True)
+                           for i, (at, port) in enumerate(zip(
+                               places, [*image.abi["inputs"], *image.abi["outputs"]], strict=True)) if source[i] is None)
+            starts, stops = [start for start, _ in spans], [*accumulate((stop for _, stop in spans), max)]
+            # A tensor meets a span if one that starts before the tensor's end stops after its begin.
+            taken = [end for begin, end in live.values() if (n := bisect_left(starts, end)) and stops[n - 1] > begin]
             if not taken:
                 break
-            base = -(-max(taken) // SLOT_BYTES) * SLOT_BYTES
-        if slots and any(end > slots.base for _, end in spans):
-            raise ValueError(f"{slots.bytes} bytes of constants leave too little device memory for a launch")
-        for call, image, at in zip(calls, members, placed[number], strict=True):
-            live.update((value, (address, address + port["bytes"])) for value, port, address in zip(
-                call.results, image.abi["outputs"], at[len(call.arguments):], strict=True) if value in last)
-    return placed, reads
+            base = _whole(max(taken))
+        if end and any(stop > first for _, stop in spans):
+            raise ValueError(f"a launch needs more than the device memory beside {size} bytes of constants")
+        for call, image, places, source in zip(calls, members, placed, sources, strict=True):
+            table.update(((call, i), (at, source[i])) for i, at in enumerate(places))
+            live.update((value, (at, at + port["bytes"])) for i, (value, port, at) in enumerate(zip(
+                call.results, image.abi["outputs"], places[len(call.arguments):], strict=True), len(call.arguments))
+                if value in last and source[i] != KEPT)
+    return table, first
 
 
-def launch_groups(calls, images, capacity, design, moves=None, slots=None):
+def _held(launches, images, moves, constants):
+    """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
+
+    Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
+    last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
+    the root of their time come first, and those without room stay in DRAM. No tile is there during a launch that may use
+    WINDOW itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+    """
+    # TAKEN has the places that are in use at each image, and LEFT the number of pieces that each launch stores in DRAM.
+    pieces, users, taken, left = [], {}, [], Counter()
+    launched = {call for _, calls, _ in launches for call in calls}
+    for number, calls, members in launches:
+        own = any(moves[symbol(call)] is None or WINDOW in moves[symbol(call)] for call in calls)
+        for call, image in zip(calls, members, strict=True):
+            values, ports = [*call.arguments, *call.results], [*image.abi["inputs"], *image.abi["outputs"]]
+            loaded = {start for start, *_ in _constants(call, image, constants, moves)}
+            for start, _, piece in _pieces(image.abi):
+                if start not in loaded:
+                    rows = [(values[i], ports[i]["address"] - start, ports[i]) for i in piece]
+                    for value, offset, _ in rows:
+                        users.setdefault(value, []).append((len(pieces), offset))
+                    stores = [number] if any(i >= len(call.arguments) for i in piece) else []
+                    left.update(stores)
+                    pieces.append((call, start, stores, len(taken), rows))
+            taken.append([(WINDOW.base, WINDOW.capacity_bytes)] if own else [])
+    pools, seen = [], set()
+    for first in range(len(pieces)):
+        if first in seen:
+            continue
+        at, todo, tiles, bare, good, moved = {first: 0}, [first], {}, [], True, 0
+        while todo:
+            call, start, _, now, rows = pieces[n := todo.pop()]
+            if start in (moves[symbol(call)] or ()):
+                bare.append(at[n])
+            for value, offset, port in rows:
+                place, moved = at[n] + offset, moved + port["bytes"]
+                *tile, begin, end = tiles.get(value, (place, port["bytes"], _form(port), now, now))
+                tiles[value] = *tile, min(begin, now), max(end, now)
+                good &= (tile == [place, port["bytes"], _form(port)]
+                         and {value.owner, *(use.operation for use in value.uses)} <= launched)
+                for other, inner in users[value]:
+                    if other not in at:
+                        at[other] = place - inner
+                        todo.append(other)
+        seen |= at.keys()
+        low = min(at.values())
+        rows = [(place - low, size, begin, end) for place, size, _, begin, end in tiles.values()]
+        if good and moved and not any((place - low) % SLOT_BYTES for place in bare) and not any(
+                one < two + size and two < one + room and begin <= until and since <= end
+                for (one, room, begin, end), (two, size, since, until) in combinations(rows, 2)):
+            top = max(place + size for place, size, *_ in rows)
+            time = max(end for *_, end in rows) - min(begin for *_, begin, _ in rows) + 1
+            # Counted on three large programs, neither the whole time nor no time keeps more traffic in VMEM than its root.
+            pools.append((moved / _whole(top) / time ** .5, top, SLOT_BYTES if bare else SLOT_BYTES // 2, rows,
+                          [(*pieces[n][:3], place - low) for n, place in at.items()]))
+    held = {}
+    for _, top, step, rows, places in sorted(pools, key=lambda pool: -pool[0]):
+        base = WINDOW.base
+        for low, high in sorted({(start - place - size, start + room - place) for place, size, begin, end in rows
+                                 for used in taken[begin:end + 1] for start, room in used}):
+            if low < base < high:
+                base = -(-high // step) * step
+        stored = Counter(number for _, _, stores, _ in places for number in stores)
+        if base + top <= WINDOW.end and all(left[number] > count for number, count in stored.items()):
+            left -= stored
+            for place, size, begin, end in rows:
+                for used in taken[begin:end + 1]:
+                    used.append((base + place, size))
+            for call, start, _, place in places:
+                held.setdefault(call, {})[start] = base + place
+    return held
+
+
+def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset()):
     """Keep each host call alone and fill launches with adjacent images up to CAPACITY bytes of program.
 
     An image that needs a tensor of the launch in another layout or in another range starts the next one, since the host
     carries it there. One that reads the same tensor in two layouts or places runs alone, where each port has a place
     of its own. One whose addresses cannot be followed runs alone and keeps them. The loops of a launch, which alone run
-    long, stay below the cycles that a launch may take. MOVES takes what `_can_move` returns for each image. A constant in
-    SLOTS ends no launch, since each of its layouts has a place of its own.
+    long, stay below the cycles that a launch may take. MOVES takes what `_can_move` returns for each image. One of
+    CONSTANTS ends no launch, since each of its layouts has a place of its own.
     """
     groups, room, cycles, forms, places = [], 0, 0, {}, _Places()
     moves, walked = {} if moves is None else moves, {}
@@ -266,8 +335,8 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
                 walked[same] = _can_move(name, image, design)
             moves[name] = walked[same]
         bare = moves[name]
-        own = slots.pieces(call, image) if slots else []
-        fixed, held = {start: 0 for start, *_ in own}, {i for *_, members in own for i in members}
+        own = _constants(call, image, constants, moves)
+        fixed, held = {start: (0, LOADED) for start, *_ in own}, {i for _, _, piece, _ in own for i in piece}
         rows = [row for i, row in enumerate(_forms(call, image)) if i not in held]
         alone = len(set(rows)) != len(dict(rows)) or bare is None
         cycles += (own_cycles := image.abi.get("loop", {}).get("cycles", 0))
@@ -284,10 +353,11 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
 
 
 def _can_move(name, image, design):
-    """Return the ports and ranges that a LUI without an ADDI reaches, or None if the image cannot move."""
-    pieces, constants, bare = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set()
+    """Return the ports and ranges that a LUI without an ADDI reaches, or None if the image cannot move. WINDOW is among
+    them if the image may use banks 3 to 5 itself, as a loop does that holds many tiles."""
+    pieces, constants, bare, spans = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set(), set()
     try:
-        for constant, address in _walk(image.code, image.abi, design):
+        for constant, address in _walk(image.code, image.abi, design, spans):
             (word, *low), value = constant
             start = next((start for start, end in pieces if start <= address < end), None)
             if start is None or constants.setdefault(constant, start) != start:
@@ -299,11 +369,14 @@ def _can_move(name, image, design):
     except ValueError as error:
         print(f"image {name} runs alone, {error}", flush=True)
         return None
+    if None in spans or any(end > bus_target(WINDOW.base, 1)[1] for _, end in spans):
+        bare.add(WINDOW)
     return bare
 
 
-def _walk(code, abi, design):
-    """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
+def _walk(code, abi, design, spans=None):
+    """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order. SPANS
+    takes the VMEM bytes of each access, and None for one that the walk does not know.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
@@ -346,7 +419,9 @@ def _walk(code, abi, design):
         result, target = nothing, None
         if name == "LUI":
             value = row["upper_immediate"] << 12
-            result = value, ((origin[pc],), value) if value >= base else (), True
+            # An ADDI can lead back from the end of WINDOW.
+            address = value >= base or WINDOW.base <= value <= WINDOW.end
+            result = value, ((origin[pc],), value) if address else (), True
         elif name == "ADDI" and a is not None:
             whole = first and fresh and row["rd"] == row["rs1"]
             value = a + _signed(row["immediate"], 12) & 0xFFFFFFFF
@@ -372,7 +447,10 @@ def _walk(code, abi, design):
                 raise ValueError(f"word {origin[pc]}: {name} is a branch that the walk does not take")
             target = targets[pc] if _BRANCHES[name](a, b) else None
         elif name in _SCALAR and a is not None:
-            result = _SCALAR[name](a, row["immediate"]), (), False
+            result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), False
+        if spans is not None and (span := checker.vmem_span(
+                design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
+            spans.add(span)
         for field in ("rs1", "rs2", "host_address_register"):
             if row.get(field) in registers:
                 registers[row[field]] = (*registers[row[field]][:2], False)
@@ -474,42 +552,43 @@ def join_images(images, addresses, design):
     return code
 
 
-def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset()):
-    """Join the images of adjacent calls, and give each of their tensors one place.
+def link_launch(calls, images, design, table):
+    """Join the images of adjacent calls, with each port where the TABLE of `place_launches` has it.
 
-    A constant with a place in SLOTS stays there, and the loader writes it. ADDRESSES and READS are what `place_launches`
-    returns for this launch. One image alone moves only for these.
+    A port that is not in the table stays at its address in the image.
     """
     names, members = tuple(map(symbol, calls)), [images[symbol(call)][0] for call in calls]
-    fixed = slots.places(calls, images) if slots else [{}] * len(calls)
-    if addresses is None:
-        addresses = _addresses(calls, members, fixed, members[0].abi["geometry"]["input_base"])
-    taken, ports, inputs, constants, relayed, outputs = {}, [], {}, {}, {}, []
-    for call, image, still, places in zip(calls, members, fixed, addresses, strict=True):
-        abi, new = {}, iter(places)
-        held = {i for start, _, piece in _pieces(image.abi) if start in still for i in piece}
-        for role, values in (("inputs", call.arguments), ("outputs", call.results)):
-            rows = [(value, dict(port, address=address))
-                    for (value, port), address in zip(zip(values, image.abi[role], strict=True), new)]
-            if len(calls) > 1 or places != port_addresses(image.abi):
-                taken.update(((value, port["address"]), port["bytes"]) for value, port in rows)
-            abi[role] = [port for _, port in rows]
-            if role == "inputs":
-                for i, (value, port) in enumerate(rows):
-                    if value.owner not in calls:
-                        source = relayed if (value, call) in reads else constants if i in held else inputs
-                        source.setdefault(port["address"], (value, port))
-            else:
-                outputs += [(value, port) for value, port in rows if any(
-                    use.operation not in calls and (value, use.operation) not in reads for use in value.uses)]
+    taken, ports, outputs, kept = {}, [], [], {}
+    reads = {source: {} for source in (None, LOADED, RELAYED)}
+    for call, image in zip(calls, members, strict=True):
+        abi = {}
+        for role, values, start in ("inputs", call.arguments, 0), ("outputs", call.results, len(call.arguments)):
+            places = [table.get((call, start + i), (port["address"], None)) for i, port in enumerate(image.abi[role])]
+            abi[role] = [dict(port, address=address) for port, (address, _) in zip(image.abi[role], places, strict=True)]
+            for value, port, (address, source) in zip(values, abi[role], places, strict=True):
+                if source == KEPT:
+                    if any(table.get((use.operation, use.index)) != (address, KEPT) for use in value.uses):
+                        raise ValueError(f"image {symbol(call)}: the host or a later launch reads a tile that stays in VMEM")
+                    kept[address, port["bytes"]] = port
+                elif role == "inputs" and value.owner not in calls:
+                    reads[source].setdefault(address, (value, port))
+                elif role == "outputs" and any(use.operation not in calls and table.get(
+                        (use.operation, use.index), (0, None))[1] != RELAYED for use in value.uses):
+                    outputs.append((value, port))
+        if len(calls) > 1 or port_addresses(abi) != port_addresses(image.abi):
+            for i, (value, port) in enumerate(zip(
+                    [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]], strict=True)):
+                # A place in WINDOW can serve one tensor after another, but not two of one image.
+                user = call if table.get((call, i), (0, None))[1] == KEPT else None
+                taken.setdefault(user, {})[value, port["address"]] = port["bytes"]
         ports.append(abi)
-    spans = sorted((address, size) for (_, address), size in taken.items())
-    if any(start + size > after for (start, size), (after, _) in zip(spans, spans[1:])):
+    spans = [sorted((address, size) for (_, address), size in rows.items()) for rows in taken.values()]
+    if any(start + size > after for rows in spans for (start, size), (after, _) in zip(rows, rows[1:])):
         raise ValueError("two tensors of a launch overlap")
     code = join_images([(name, image.code, image.abi) for name, image in zip(names, members, strict=True)],
                        list(map(port_addresses, ports)), design)
-    return Launch(names, code, tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
-                  tuple(relayed.values()))
+    inputs, constants, relayed = (tuple(rows.values()) for rows in reads.values())
+    return Launch(names, code, tuple(ports), inputs, tuple(outputs), constants, relayed, tuple(kept.values()))
 
 
 def _addresses(calls, members, fixed, base, whole=False):
@@ -522,9 +601,9 @@ def _addresses(calls, members, fixed, base, whole=False):
         # It may read a tensor in two layouts, so each piece has its own place.
         ports, addresses = [*abi["inputs"], *abi["outputs"]], {}
         for start, size, piece in _pieces(abi):
-            place = still.get(start, base)
+            place, _ = still.get(start, (base, None))
             addresses.update((i, place + ports[i]["address"] - start) for i in piece)
-            base += 0 if start in still else -(-size // SLOT_BYTES) * SLOT_BYTES
+            base += 0 if start in still else _whole(size)
         return [[addresses[i] for i in range(len(ports))]]
     places, found = _Places(base), []
     for call, image, still in zip(calls, members, fixed, strict=True):

@@ -62,7 +62,10 @@ def images():
         branch=encode(i.ADDI(rd=1, rs1=0, imm=1), i.BEQ(rs1=0, rs2=0, imm=6), i.ADDI(rd=1, rs1=1, imm=2),
                       i.ADDI(rd=1, rs1=1, imm=100), i.ECALL()),
         backward=encode(i.BEQ(rs1=0, rs2=0, imm=-2), i.ADDI(rd=0, rs1=0, imm=0), i.ECALL()),
-        forward=encode(i.BEQ(rs1=0, rs2=0, imm=6), i.ADDI(rd=0, rs1=0, imm=0), i.ECALL()))
+        forward=encode(i.BEQ(rs1=0, rs2=0, imm=6), i.ADDI(rd=0, rs1=0, imm=0), i.ECALL()),
+        # LUI x5, 0xC0 is the first byte of bank 3. One stores 42 there, and the other copies that word to the next one.
+        store=encode(0x000C02B7, i.ADDI(rd=6, rs1=0, imm=42), 0x0062A023, i.ECALL()),
+        copy=encode(0x000C02B7, 0x0002A303, 0x0062A223, i.ECALL()))
 
 
 def jump(entry):
@@ -260,6 +263,15 @@ def test_a_program_loaded_before_the_last_one_halts_is_refused(make):
     runtime.write(None, START, 1)
     host.put(0, words["a1"])
     assert set(runtime.errors) == {"instruction memory write while the device runs"}
+
+
+def test_a_launch_finds_banks_3_to_5_as_the_launch_before_left_them(make):
+    """Also behind a launch whose plan keeps no tile there, since it can overwrite one that a later launch reads."""
+    runtime, host, words, _ = make()
+    for name in ("store", "a0", "copy"):
+        host.put(0, words[name])
+        assert host.start() == []
+    assert runtime.banks[:12] == bytes([42, 0, 0, 0]) * 2 + b"\xcd" * 4
 
 
 def deployment(images, starts, regions, calls, imem_bytes=256):
