@@ -450,7 +450,7 @@ def replay_tiles(tile_ir, shift=0):
 
     The operands are random, which helps to show exchanged ports and a changed order of the K steps.
     SHIFT moves the exponents of both factors of a product, and so twice as far those of the tiles that its lanes read.
-    At 16 no product of a sum cancels another, and the sums are near the largest one, its half, and its quarter.
+    At 16 no product of a sum cancels another, and the sums spread over three octaves below the largest one.
     """
     import numpy as np
     from merlin.compiler.frontend.ir import entry_function
@@ -480,6 +480,7 @@ def replay_tiles(tile_ir, shift=0):
         if shift == 16 and len(shape) == 2:
             row = np.arange(shape[0])[:, None]
             sign[:], top = row & 1, 15 - (row >> 1 & 1)
+            fraction = 17 * (row >> 1 & 6 | fraction & 1)
         factor = lambda: np.clip(random.integers(5, 11, shape) + shift, 0, top)
         if isinstance(port.type.element_type, Float8E4M3FNType):
             values[port] = (sign << 7 | np.minimum(factor() << 3 | fraction & 7, 0x7E)).astype(np.uint8)

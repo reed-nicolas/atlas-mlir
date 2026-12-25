@@ -604,6 +604,16 @@ def test_the_check_of_a_loop_sees_a_fault_that_the_usual_operands_hide(tmp_path,
         native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
+def test_the_largest_sums_of_a_loop_spread_over_three_octaves():
+    """The exponent of an exponential without its bound wraps, so only the sums in some ranges show that the bound is missing."""
+    import numpy as np
+
+    _, tiles = native.replay_tiles(rectangle(1, 2, 64, literal=True), 16)
+    for tile in tiles:
+        sums = abs((np.frombuffer(tile, np.uint16).astype(np.uint32) << 16).view(np.float32))
+        assert set(range(-12, 0)) <= set(np.floor(4 * np.log2(sums / sums.max())).astype(int).tolist())
+
+
 def test_a_loop_whose_lanes_hide_a_result_is_refused(tmp_path):
     tile_ir = rectangle(2, 9, 13, literal=True, tail=(("max", 0, 0x7F00),))  # 2^127 is above every operand
     virtual, abi = lower(tmp_path, tile_ir)
