@@ -594,7 +594,8 @@ def _publish(out, runtime, public, returns, constants, types, inputs, driver, im
 # A panel has rows of 64 bytes, and a BF16 tile has two halves in each. The port of such a tile has all first halves, then
 # all second halves. With the runtime's direct callbacks a port is plain memory, so a panel goes to and from it with no
 # buffer or fence of its own. The fence that atlas_host_start makes before the start write and the one that
-# atlas_host_poll makes after the halt order these copies. Other callbacks, as in the model check, get the same halves from a buffer.
+# atlas_host_poll makes after the halt order these copies. Other callbacks, as in the positive of the model check, get the same
+# halves from a buffer.
 _TRANSFER = """
 typedef struct { atlas_host *host; atlas_tile_memory_io io; size_t polls; } atlas_authored_context;
 typedef uint64_t __attribute__((may_alias)) atlas_tile_word;
@@ -680,8 +681,8 @@ static int transfer(atlas_authored_context *ctx, uintptr_t base, uint8_t *tile, 
 """
 
 
-# The output is joined from the ports of the last launch. The check of the kit has no ports that a host step can read, so
-# there the launch copies these tiles too, and the join takes them.
+# The output is joined from the ports of the last launch. The check of the kit has a run with no ports that a host step can
+# read, so there the launch copies these tiles too, and the join takes them.
 _JOIN = """
 typedef struct { uint32_t port, whole, row, all, first, step, rows, bytes; } atlas_joined;
 static void join(uint8_t *out, void *const *tiles, const atlas_joined *part, size_t count) {

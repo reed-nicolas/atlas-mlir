@@ -470,6 +470,19 @@ def test_deploy_refuses_a_launch_that_reads_a_bit_of_vmem_which_nothing_wrote(cu
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
+def test_deploy_refuses_a_copy_that_is_wrong_only_with_direct_access_to_the_ports(cumsum, tmp_path, monkeypatch):
+    """The board has such access. The positive of the model check has callbacks, and its negative has the ports themselves."""
+    from atlas_mlir.deploy import deploy, Refusal
+    from atlas_mlir_native import authored_application
+
+    layout = "  size_t half = rows * bytes, row = whole"
+    assert authored_application._TRANSFER.count(layout) == 1
+    monkeypatch.setattr(authored_application, "_TRANSFER",
+                        authored_application._TRANSFER.replace(layout, "  whole |= direct;\n" + layout))
+    with pytest.raises(Refusal, match="placed negative disagrees with the deployed application or independent replay"):
+        deploy(cumsum.root, out=tmp_path / "deployment")
+
+
 def test_deployed_host_rounds_an_fp32_operand_that_bf16_cannot_hold(tmp_path):
     from atlas_mlir.deploy import deploy
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest

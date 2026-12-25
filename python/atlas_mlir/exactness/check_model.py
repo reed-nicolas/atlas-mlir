@@ -3,6 +3,8 @@
 Public buffers use the published CPU addresses. Tile I/O callbacks copy between
 that CPU window and the instruction model's separate device memory, exactly as
 the generated counted runtime requests; this checker adds no execution plan.
+Where the two are one window, the negative has the board's direct access instead,
+and the model's device memory is that window.
 
 Deploy's EXACT gate runs this file by path in the checker interpreter. It loads its siblings here and
 the declared Atlas decoder from their files (sources.py) and imports nothing of the compiler it checks:
@@ -56,7 +58,7 @@ int model_bind(atlas_host_read32 read32,atlas_host_write32 write32,
   atlas_host_map map={MERLIN_DEPLOYMENT_IMEM_BASE,MERLIN_DEPLOYMENT_CSR_BASE,MERLIN_DEPLOYMENT_IMEM_BYTES};
   atlas_host_mmio mmio={read32,write32,0};
   atlas_host_memory memory={1,0,0};
-  atlas_tile_memory_io io={write,read,0};
+  atlas_tile_memory_io io={write?write:atlas_host_direct_memory_write,read?read:atlas_host_direct_memory_read,0};
   int status=atlas_host_init(&model_host,map,mmio,memory);
   return status ? status : merlin_deployment_bind(&model_host,io,MERLIN_DEPLOYMENT_MAX_POLLS);
 }
@@ -187,7 +189,7 @@ def check_resident_counters(label, published, execution, counters):
 
 
 def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
-             atlas_root):
+             atlas_root, direct=False):
     from penguin_runtime import PenguinFunctionalRuntime, resident_schedule
 
     host, device = memory_windows(deployment)
@@ -217,7 +219,7 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
     runtime = PenguinFunctionalRuntime(atlas_root, None,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
-        dma_memory=memory,
+        dma_memory=memory, direct=direct,
         max_instructions=128000000, trace_payloads=False, compact_dram_prefix=True,
         # The device reads the resident arena in place, so the model's device memory starts with it loaded.
         **(dict(immutable_loads=[(deployment["resident"]["address"], arena)], capacity_base=device["address"],
@@ -369,7 +371,8 @@ def main():
         write_json(output / "negative-byte-flip.json", changed)
         print("RUN negative", json.dumps(changed, sort_keys=True), flush=True)
         negative = run_case("negative", bytes(negative_payload), library, deployment, images, plans,
-                            expected, output / "negative", arena=arena, atlas_root=atlas_root)
+                            expected, output / "negative", arena=arena, atlas_root=atlas_root,
+                            direct=deployment["window"] == deployment["provider"]["window"])
         if negative["result"] != "MISMATCH" or negative["first_mismatch"] is None:
             raise AssertionError("negative byte flip did not influence a declared output")
         # Separate windows only: rerun the positive from each fill, so a host store of any value into
