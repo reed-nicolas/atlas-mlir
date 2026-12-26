@@ -178,6 +178,7 @@ class PenguinFunctionalRuntime:
                           for d, plan in self.image_plans.items()}
         self.max_instructions = max_instructions
         self.imem = {}
+        self.stored = []
         self.starts, self.polls, self.running = 0, 0, False
         self.errors, self.launches, self.transfers = [], [], []
         self.dma = dict(load=0, store=0)
@@ -219,7 +220,9 @@ class PenguinFunctionalRuntime:
         if self.polls == 1:
             return 0
         self._protect(mmap.PROT_READ | mmap.PROT_WRITE)
-        self.running = False
+        for first, data in self.stored:
+            self.memory[first:first + len(data)] = data
+        self.stored, self.running = [], False
         return 3 if self.errors else 5
 
     def _protect(self, access):
@@ -329,8 +332,11 @@ class PenguinFunctionalRuntime:
         self.check_dma(run.dma, active, constants)
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
-        for first, last in self.ranges[digest]:
-            self.memory[first:last] = actual[first:last]
+        # A host in another process is not locked out. Once it has polled, it reads garbage here until the poll that
+        # reports the halt.
+        self.stored = [(first, actual[first:last]) for first, last in self.ranges[digest]]
+        for first, data in self.stored:
+            self.memory[first:first + len(data)] = bytes([GARBAGE]) * len(data)
         for key in ("load", "store"):
             self.dma[key] += listed[key]
         self.launches.append(dict(index=self.starts, image_sha256=digest,
