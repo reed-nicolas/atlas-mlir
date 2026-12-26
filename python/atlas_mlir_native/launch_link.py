@@ -2,7 +2,7 @@
 
 Each image is compiled and checked alone at its own port addresses. A launch gives every tensor one place, so an image
 reads what an earlier one stored, and moves the port addresses to these places. `place_launches` gives every place, in
-DRAM or, for a tensor that only images make and read, in a bank of VMEM that no image uses itself meanwhile. A counted
+DRAM or, for a tensor that only images make and read, on bytes of VMEM that no image uses itself meanwhile. A counted
 loop steps through its ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
 from bisect import bisect_left, bisect_right
@@ -24,7 +24,6 @@ from .soc import MemoryRegion
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
 WALK_WORDS = 1 << 24  # The most words that an image may execute, 34 seconds of walking.
 WINDOW = MemoryRegion("vmem", VMEM_BUS_BASE, VMEM_BYTES, "atlas", "penguin_model.py")  # As a DMA reaches it over the bus.
-BANKS = tuple(range(at, at + (256 << 10)) for at in range(0, VMEM_BYTES, 256 << 10))  # The bytes of each bank in VMEM.
 # Where the place of a port comes from, see `place_launches`. None is a place in DRAM beside the launch's other tensors.
 LOADED, RELAYED, KEPT, WAITING = "loaded", "relayed", "kept", "waiting"
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
@@ -303,8 +302,8 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
     last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
-    the root of their time come first, and those without room stay in DRAM. No tile is in a bank while an image runs that may
-    use this bank itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+    the root of their time come first, and those without room stay in DRAM. No tile is on a byte while an image runs that may
+    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output.
 
     One LUI without an ADDI states only whole slots. With ODD, a piece that finds none can also start in the middle of a slot,
     and ODD takes the ports that need an ADDI for that, by image.
@@ -325,7 +324,8 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
                     left.update(stores)
                     pieces.append((call, start, stores, len(taken), rows, piece))
             own = moves[symbol(call)]
-            taken.append([(WINDOW.base + bank.start, len(bank)) for bank in BANKS if own is None or bank in own])
+            taken.append([(WINDOW.base + part.start, len(part)) for part in ([range(VMEM_BYTES)] if own is None else own)
+                          if isinstance(part, range)])
     pools, seen = [], set()
     for first in range(len(pieces)):
         if first in seen:
@@ -500,8 +500,8 @@ def fill_launches(calls, images, capacity, design, moves, constants=frozenset())
 
 
 def _can_move(name, image, design):
-    """Return the ports and ranges that a LUI without an ADDI reaches, and those of BANKS that the image may use itself, or None
-    if the image cannot move."""
+    """Return the ports and ranges that a LUI without an ADDI reaches, and the ranges of VMEM that the image may use itself, or
+    None if the image cannot move."""
     pieces, constants, bare, spans = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set(), set()
     try:
         for constant, address in _walk(image.code, image.abi, design, spans):
@@ -516,7 +516,13 @@ def _can_move(name, image, design):
     except ValueError as error:
         print(f"image {name} runs alone, {error}", flush=True)
         return None
-    return bare | {bank for bank in BANKS if any(_meets(span, bank.start, bank.stop) for span in spans)}
+    own = []
+    for low, high in sorted(span or (0, VMEM_BYTES) for span in spans):
+        if own and low <= own[-1].stop:
+            own[-1] = range(own[-1].start, max(own[-1].stop, high))
+        else:
+            own.append(range(low, high))
+    return bare | {*own}
 
 
 def odd_inputs(calls, images):
