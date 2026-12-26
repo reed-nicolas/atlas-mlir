@@ -2300,6 +2300,23 @@ def test_a_pack_far_from_the_scale_of_its_chain_stays_outside_the_loop(pack):
         assert count and (_looped(program, program.dispatches, capacity) is not None) == joins, code
 
 
+@pytest.mark.parametrize("lanes, code, joins", [
+    (SILU, 94, False), (SILU, 95, True), (SILU, 156, True), (SILU, 157, False),
+    ((), 127, True), (SILU[:-1], 127, False),  # a sigmoid does not have the size of what it reads
+])
+def test_a_loop_multiplies_two_of_its_chains_where_their_scales_tell_the_size(pack, lanes, code, joins):
+    lanes = ("scale", 0, 0x3980), *((name, *(v + 1 if v in range(6) else v for v in read)) for name, *read in lanes)
+    module, _, made = _packed_between(design, pack, 2, 16, 30, (*lanes, ("scale", 0, "gate")))  # the gate has 2^-12
+    ir.entry_function(module).body.block.last_op.operands = made
+    ir.entry_function(module).update_function_type()
+    text = re.sub(r"dense<-?\d+> : tensor<1x1xi8>", f"dense<{(code + 128) % 256 - 128}> : tensor<1x1xi8>",
+                  ir.print_generic(module))
+    program, capacity = PlacedProgram(text, design), image_capacity(design)
+    loop, *others = plan_images(program, capacity)
+    chains = _looped(program, [program.dispatches[i] for i in loop], capacity)
+    assert (sum(chain["hands"] for chain in chains), not others) == (16 * joins, joins)
+
+
 def test_a_loop_whose_packs_no_run_can_check_gives_them_back(cases, pack, tmp_path, capsys):
     """A lane that makes every code zero hides what the loop packs. Its packs then get images of their own."""
     module, _, made = _packed_between(design, pack, 2, 16, 8, (("scale", 0, 0x3F80), ("scale", 1, 0x8000)))
