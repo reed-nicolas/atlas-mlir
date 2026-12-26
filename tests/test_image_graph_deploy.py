@@ -1039,7 +1039,7 @@ class _Scales(_Waits):
 
 
 @pytest.mark.parametrize("module, shapes, bank", (
-    (_Scales, [(64, 32), (32, 32), (64, 32)], 0), (_Waits, [(64, 32), (32, 32)], 1)))
+    (_Scales, [(64, 32), (32, 32), (64, 32)], 0), (_Waits, [(64, 32), (32, 32)], 2)))
 def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, monkeypatch, apart, module, shapes, bank):
     run_at, check, planted = penguin_model.run_at, PlacedStages._check_placed, []
 

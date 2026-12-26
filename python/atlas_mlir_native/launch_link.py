@@ -298,13 +298,14 @@ def _launches(groups, images):
             for number, calls in enumerate(groups) if symbol(calls[0]) in images]
 
 
-def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
+def kept_tiles(groups, images, moves, constants=frozenset(), odd=None, final=True):
     """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
     last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
     the root of their time come first, and those without room stay in DRAM. No tile is in a bank while an image runs that may
-    use this bank itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+    use this bank itself. Each launch still stores a piece in DRAM, since its record has to name an output, unless the
+    launches are not FINAL, since an image that stores one can still join them.
 
     One LUI without an ADDI states only whole slots. With ODD, a piece that finds none can also start in the middle of a slot,
     and ODD takes the ports that need an ADDI for that, by image.
@@ -369,7 +370,7 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
             if fits := base + top <= WINDOW.end and (not far or odd is not None):
                 break
         stored = Counter(number for _, _, stores, _ in places for number in stores)
-        if fits and all(left[number] > count for number, count in stored.items()):
+        if fits and (not final or all(left[number] > count for number, count in stored.items())):
             left -= stored
             for name, piece in far:
                 odd.setdefault(name, set()).update(piece)
@@ -469,14 +470,16 @@ def fill_launches(calls, images, capacity, design, moves, constants=frozenset())
         """A tile that stays in VMEM ends no launch. Other launches can keep other tiles, so new ones count only if their own
         tiles lead to them again, and if they are not more."""
         groups = filled(odd)
-        again = filled({}, kept_tiles(groups, images, moves, constants))
-        same = again == filled({}, kept_tiles(again, images, moves, constants))
-        return again if same and len(again) <= len(groups) else groups
+        for final in (False, True):
+            again = filled({}, kept_tiles(groups, images, moves, constants, final=final))
+            if again == filled({}, kept_tiles(again, images, moves, constants)) and len(again) <= len(groups):
+                return again
+        return groups
 
     first = filled(odd_inputs(calls, images))
     if not capacity:
         return first, images
-    kept_tiles(first, images, moves, constants, odd := {})
+    kept_tiles(first, images, moves, constants, odd := {}, final=False)
     before = dict(images), dict(moves)
     groups = settled(odd)
     if len(groups) > len(first):

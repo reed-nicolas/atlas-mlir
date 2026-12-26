@@ -300,7 +300,7 @@ def test_a_loop_with_its_ports_on_chip_has_a_smaller_frame_for_slots(tmp_path, s
     assert image(tmp_path, virtual)
 
 
-@pytest.mark.parametrize("steps, slots", [(72, True), (73, False)])  # 12 * (steps + 5) + steps of 1,008 tiles
+@pytest.mark.parametrize("steps, slots", [(92, True), (93, False)])  # 12 * (steps + 5) + steps of 1,264 tiles
 def test_a_loop_keeps_five_slots_free_for_each_held_line(tmp_path, steps, slots):
     virtual, abi = lower(tmp_path, rectangle(13, 12, steps))
     assert abi["loop"]["held_lines"] == HELD_LINES and ("virtual_dma_load_slot" in virtual) == slots
@@ -345,8 +345,8 @@ def test_the_chains_of_a_loop_can_end_with_other_lanes(tmp_path, shape):
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
-def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_path):
-    # 4 held lines of 80 tiles are more than bank 2 has, and the ports are more than 1 MiB.
+def test_a_loop_holds_its_tiles_past_bank_1_and_its_ports_past_one_frame(tmp_path):
+    # 4 held lines of 80 tiles are more than bank 1 has, and the ports are more than 1 MiB.
     tile_ir = rectangle(9, 4, 80, bias=True)
     limits = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
     assert limits["spill_window_bytes"] < 4 * 80 * 1024 < limits["loop_spill_window_bytes"]
@@ -355,7 +355,7 @@ def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_pat
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
     # So the linker must keep no tile there while it runs.
     abi["geometry"] = {"input_base": min(port_addresses(abi))}
-    assert {*BANKS[3:]} & _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())
+    assert BANKS[2] in _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())
     ports = [bytes(slot["bytes"]) for slot in abi["inputs"]], [bytes(slot["bytes"]) for slot in abi["outputs"]]
     # Arc wraps at 1 MiB, and straight code keeps to one frame.
     with pytest.raises(ValueError, match="aperture"):
@@ -667,7 +667,7 @@ def test_a_loop_whose_rounds_state_a_bias_tile_can_move(tmp_path, steps):
     virtual, abi = lower(tmp_path, rectangle(2, 7, steps, bias="tile"))
     abi["geometry"] = {"input_base": min(port_addresses(abi))}
     movable = _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())
-    assert movable is not None and not {*BANKS[3:]} & movable
+    assert movable is not None and not {*BANKS[2:]} & movable
 
 
 def test_a_launch_moves_both_halves_of_each_bias_row(tmp_path):

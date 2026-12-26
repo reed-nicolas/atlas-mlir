@@ -136,7 +136,7 @@ class DMAContractVerificationTest(BoundaryChecks, unittest.TestCase):
             ("nondictionary", replace_contract(machine, "dma", "[0 : i32]"), "DMA contract"),
             ("empty explicit contract", replace_contract(machine, "dma", "[]"), "DMA contract"),
             ("missing field", replaced("size_reg = 9 : i32, ", ""), "DMA contract"),
-            ("wrong integer type", replaced("staging_word = 131072 : i32", "staging_word = 131072 : i64"), "DMA contract"),
+            ("wrong integer type", replaced(f"staging_word = {STAGING_WORD} : i32", f"staging_word = {STAGING_WORD} : i64"), "DMA contract"),
             ("wrong direction type", replaced('direction = "load"', "direction = 0 : i32"), "DMA contract"),
             ("foreign field", replaced("{", "{foreign = 0 : i32, "), "DMA contract"),
             ("duplicate record", replaced("id = 1 : i32", "id = 0 : i32"), "DMA contract"),
@@ -162,7 +162,7 @@ class DMAContractVerificationTest(BoundaryChecks, unittest.TestCase):
                       "upper": f'kind = "lui", dst = {register} : i32, immediate = 33 : i32'}[kind]
             with self.subTest(direction=direction, register=register, kind=kind):
                 # Later instructions read the load's constants again, so its registers get them back before the wait.
-                restored = constant(register, {4: 0x20000, 7: 0x80000000, 9: 2048}[register]) if direction == "load" else []
+                restored = constant(register, {4: STAGING_WORD, 7: 0x80000000, 9: 2048}[register]) if direction == "load" else []
                 self.accepted(insert_after(machine, launch(machine, direction), [(kind, fields), *restored]))
         for register, field, value in ((4, "staging word", 1), (7, "DRAM byte address", 1), (9, "byte length", 32)):
             with self.subTest(before=register):

@@ -1047,11 +1047,12 @@ def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design, mon
 @pytest.mark.parametrize("spare", [0, 3])
 def test_the_addis_for_the_middle_of_a_slot_cost_no_launch(design, spare):
     """The loop needs %b 2,048 bytes behind %a, so image two would state its result with an ADDI, in SPARE more words. If they
-    do not fit, they would push %b out of its launch, where it is the only output, which has to go to DRAM."""
+    do not fit, they would push %b out of its launch. The loop has no room beside it, so %b would be the only output there,
+    which has to go to DRAM."""
     (calls,) = launches_of(["%r = two(%x, %y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%c, %d = loop(%a, %b)"],
                            dict(two=(2, 1), loop=(2, 2)), ["%r", "%c", "%d"])
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
-        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
+        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE, extra=[NOP] * 10)))}
     capacity = 3 * len(images["two"][0].code) + 4 * spare
     groups, ready = fill_launches(calls, images, capacity, design, moves := {})
     first = launch_groups(calls, images, capacity, design)
@@ -1061,24 +1062,30 @@ def test_the_addis_for_the_middle_of_a_slot_cost_no_launch(design, spare):
     assert bool(kept_tiles(groups, ready, moves)) == bool(spare)
 
 
-def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch):
-    """The loop reads two tiles as one range, which two images stored each in a slot of its own."""
-    (calls,) = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
-                           dict(one=(1, 1), loop=(2, 2)), ["%r", "%c", "%d"])
+@pytest.mark.parametrize("first", [["%r = one(%y)"], []])
+def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch, first):
+    """The loop reads two tiles as one range, which two images stored each in a slot of its own. Without FIRST their launch
+    stores nothing else, so it can only leave them in VMEM once the loop has joined it."""
+    (calls,) = launches_of([*first, "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
+                           dict(one=(1, 1), loop=(2, 2)), [*(["%r"] if first else []), "%c", "%d"])
     images = dict(one=(program(design, 1), None), loop=(looped(design, apart=SIZE), None))
     moves = {}
     groups = launch_groups(calls, images, 1 << 17, design, moves)
-    assert groups == [calls[:3], calls[3:]]
+    assert groups == [calls[:-1], calls[-1:]]
     groups, _ = fill_launches(calls, images, 1 << 17, design, moves)
     assert groups == [calls]
     # Planted, the joined launch keeps no tile, so it would not come out again.
-    monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest: kept_tiles(groups, *rest) if len(groups) > 1 else {})
-    assert fill_launches(calls, images, 1 << 17, design, moves)[0] == [calls[:3], calls[3:]]
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest, **final: (
+        kept_tiles(groups, *rest, **final) if len(groups) > 1 else {}))
+    assert fill_launches(calls, images, 1 << 17, design, moves)[0] == [calls[:-1], calls[-1:]]
+    # Planted, a launch has to store a piece in DRAM already while the launches are filled.
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda *given, final=True: kept_tiles(*given))
+    assert len(fill_launches(calls, images, 1 << 17, design, moves)[0]) == (1 if first else 2)
     monkeypatch.undo()
     table, _ = place_launches([calls], images, moves)
     check_kept([calls], images, table, design)
     launch = link_launch(calls, images, design, table)
-    first, second = (table[call, 1] for call in calls[1:3])
+    first, second = (table[call, 1] for call in calls[-3:-1])
     assert second == (first[0] + SIZE, launch_link.KEPT) and len(launch.kept) == 2
 
 
