@@ -1055,16 +1055,26 @@ class _Scales(_Waits):
         return a[:32], b, c * a
 
 
-@pytest.mark.parametrize("module, shapes, bank", (
-    (_Scales, [(64, 32), (32, 32), (64, 32)], 0), (_Waits, [(64, 32), (32, 32)], 1)))
-def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, monkeypatch, apart, module, shapes, bank):
-    run_at, check, planted = penguin_model.run_at, PlacedStages._check_placed, []
+@pytest.mark.parametrize("module, shapes, shared", (
+    (_Scales, [(64, 32), (32, 32), (64, 32)], False), (_Waits, [(64, 32), (32, 32)], True)))
+def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, monkeypatch, apart, module, shapes, shared):
+    place, run_at, check, planted = launch_link.place_launches, penguin_model.run_at, PlacedStages._check_placed, []
+
+    def shares(groups, *args):
+        """The tile that waits for the most images takes the end of bank 2, of which each image uses other bytes itself."""
+        table, base = place(groups, *args)
+        calls = [call for group in groups for call in group]
+        tiles = [[(call, i), *((use.operation, use.index) for use in call.results[i - len(call.arguments)].uses)]
+                 for (call, i), (_, source) in table.items() if i >= len(call.arguments) and source == launch_link.KEPT]
+        ports = max(tiles, key=lambda ports: max(calls.index(call) for call, _ in ports) - calls.index(ports[0][0]))
+        at = launch_link.WINDOW.base + (3 << 18) - launch_link.SLOT_BYTES
+        return table | dict.fromkeys(ports, (at, launch_link.KEPT)), base
 
     def checked(self, context, gate):
         kept = [bool(launch.kept) for launch in self.launches]
         between = next(i for i in range(1, len(kept) - 1) if kept[i - 1:i + 2] == [True, False, True])
         at, *_ = next(tile for tile in self.launches[between].whole if tile[2])
-        assert at in launch_link.BANKS[bank]
+        assert at >> 18 == 2 * shared
         joined = []
 
         def writes(*args, **options):
@@ -1090,12 +1100,14 @@ def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, m
         shutil.rmtree(context["out"] / "placed")
         return check(self, context, gate)
 
+    if shared:
+        monkeypatch.setattr(authored_application, "place_launches", shares)
     monkeypatch.setattr(PlacedStages, "_check_placed", checked)
     exact(_deploy_first(tmp_path, module=module, shapes=shapes))
     assert planted
 
 
-def test_an_image_writes_only_banks_that_the_linker_counts_as_its_own(tmp_path, monkeypatch, apart):
+def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, monkeypatch, apart):
     """The scratch of a PACK lies in bank 0. Each launch finds only waiting tiles in VMEM, and the fill in the rest."""
     can_move, run_at, check, uses = launch_link._can_move, penguin_model.run_at, PlacedStages._check_placed, {}
     scratch, fills = range(0x20000, 0x20800), set()
@@ -1113,7 +1125,7 @@ def test_an_image_writes_only_banks_that_the_linker_counts_as_its_own(tmp_path, 
             kept = {port["address"] - launch_link.WINDOW.base + i for port in launch.kept for i in range(port["bytes"])}
             written = {i for i, (old, new) in enumerate(zip(given, run.vmem[0], strict=True)) if old != new} - kept
             own, = (uses[name] for name in launch.symbols)
-            assert {bank for bank in launch_link.BANKS if any(i in bank for i in written)} <= own
+            assert all(any(i in part for part in own if isinstance(part, range)) for i in written)
             joined.append(written and scratch.start <= min(written) < scratch.stop)
             return run, memory
 
