@@ -12,10 +12,10 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    BANKS, SLOT_BYTES, WINDOW, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
+    SLOT_BYTES, WINDOW, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
     moved_transfers, odd_inputs, place_launches, reach, symbol)
 
-BASE = 0x90000000
+BASE, BANK = 0x90000000, 256 << 10
 GRAPH = """
 func.func private @a(tensor<32x32xbf16>) -> tensor<32x32xbf16>
 func.func private @host(tensor<32x32xbf16>) -> tensor<32x32xbf16>
@@ -84,7 +84,7 @@ def transfers(design, code):
 
 def link(calls, images, design, constants=frozenset(), end=0):
     """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
-    table, _ = place_launches([calls], images, dict.fromkeys(images, {*BANKS}), constants, end)
+    table, _ = place_launches([calls], images, dict.fromkeys(images, {range(WINDOW.capacity_bytes)}), constants, end)
     return link_launch(calls, images, design, table)
 
 
@@ -405,7 +405,8 @@ STORE_WORD = "SW", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
     ([*READ, ("VLOAD", dict(destination=0, rs1=5, immediate=0))], True),
 ])
 def test_an_image_that_may_use_banks_3_to_5_says_so(design, late, uses):
-    assert bool({*BANKS[3:]} & launch_link._can_move("image", program(design, 1, late=late), design)) == uses
+    moves = launch_link._can_move("image", program(design, 1, late=late), design)
+    assert any(part.stop > 3 * BANK for part in moves if isinstance(part, range)) == uses
 
 
 @pytest.mark.parametrize("short", [False, True])
@@ -979,7 +980,7 @@ def run_launches(launches, *inputs):
 X, Y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
 
 
-def test_a_tile_waits_in_a_bank_that_no_image_uses_meanwhile(design):
+def test_a_tile_waits_on_bytes_that_no_image_uses_meanwhile(design):
     """Image one copies its input and image two its second one. Image own writes the first KB of banks 0 and 3 besides."""
     groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],
                          dict(one=(1, 1), own=(1, 1), two=(2, 1)), ["%r", "%c"])
@@ -987,13 +988,13 @@ def test_a_tile_waits_in_a_bank_that_no_image_uses_meanwhile(design):
                                                    ("VSTORE", dict(source=0, rs1=10, immediate=0)), *[NOP] * 40)]
     images = dict(one=(program(design, 1), None), own=(program(design, 1, late=writes), None), two=(program(design, 2), None))
     moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
-    assert {name: [i for i, bank in enumerate(BANKS) if bank in moves[name]] for name in moves} == dict(
+    assert {name: sorted({part.start // BANK for part in rows if isinstance(part, range)}) for name, rows in moves.items()} == dict(
         one=[2], own=[0, 2, 3], two=[2])
     table, _ = place_launches(groups, images, moves)
     tile = (groups[0][1], 1), (groups[2][0], 1)
-    assert [table[port] for port in tile] == [(WINDOW.base + BANKS[1].start, launch_link.KEPT)] * 2
+    assert [table[port] for port in tile] == [(WINDOW.base + SIZE, launch_link.KEPT)] * 2
     # Planted, the same tile in the bytes that image own writes, right behind them, and where image own holds its input.
-    for at, right in (BANKS[1].start, True), (0, False), (1024, True), (BANKS[3].start, False), (BANKS[2].start, False):
+    for at, right in (SIZE, True), (0, False), (1024, True), (3 * BANK, False), (2 * BANK, False):
         placed = table | dict.fromkeys(tile, (WINDOW.base + at, launch_link.KEPT))
         results = run_launches([link_launch(group, images, design, placed) for group in groups], X, Y)
         assert (results == [[Y], [Y], [X]]) == right

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 from atlas_mlir.image_graph import HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
-from atlas_mlir_native.launch_link import BANKS, _can_move, join_images, move_ports, port_addresses, port_moves
+from atlas_mlir_native.launch_link import _can_move, join_images, move_ports, port_addresses, port_moves
 from merlin.contracts import isa, load_design
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -345,6 +345,11 @@ def test_the_chains_of_a_loop_can_end_with_other_lanes(tmp_path, shape):
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
+def own_end(movable):
+    """The end of the bytes of VMEM that an image uses itself."""
+    return max(part.stop for part in movable if isinstance(part, range))
+
+
 def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_path):
     # 4 held lines of 80 tiles are more than bank 2 has, and the ports are more than 1 MiB.
     tile_ir = rectangle(9, 4, 80, bias=True)
@@ -355,7 +360,7 @@ def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_pat
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
     # So the linker must keep no tile there while it runs.
     abi["geometry"] = {"input_base": min(port_addresses(abi))}
-    assert {*BANKS[3:]} & _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())
+    assert own_end(_can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())) > 3 << 18
     ports = [bytes(slot["bytes"]) for slot in abi["inputs"]], [bytes(slot["bytes"]) for slot in abi["outputs"]]
     # Arc wraps at 1 MiB, and straight code keeps to one frame.
     with pytest.raises(ValueError, match="aperture"):
@@ -667,7 +672,7 @@ def test_a_loop_whose_rounds_state_a_bias_tile_can_move(tmp_path, steps):
     virtual, abi = lower(tmp_path, rectangle(2, 7, steps, bias="tile"))
     abi["geometry"] = {"input_base": min(port_addresses(abi))}
     movable = _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())
-    assert movable is not None and not {*BANKS[3:]} & movable
+    assert movable is not None and own_end(movable) <= 3 << 18
 
 
 def test_a_launch_moves_both_halves_of_each_bias_row(tmp_path):

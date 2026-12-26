@@ -1354,17 +1354,17 @@ def test_a_tile_that_only_images_need_stays_in_vmem(monkeypatch):
     longer = *chain, ("plain", "%1", "%2"), ("plain", "%2", "%3")
     launch, = link(longer, returns=["%4"])
     assert [abi["outputs"][0]["address"] - window.base for abi in launch.ports[:4]] == [0, 2048, 4096, 0]
-    # A tile takes no bank that an image of its time may use itself, but every other one, also in the launch of that image.
-    banks = launch_link.BANKS
-    assert kept(link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide={*banks})[0]) == [0, 2048]
-    assert kept(link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide={banks[0]})[0]) == [0, 2048, banks[1].start]
+    # A tile takes no byte that an image of its time may use itself, but every other one, also in the launch of that image.
+    whole, head, bank = range(window.capacity_bytes), range(1024), range(2 << 18, 3 << 18)
+    assert kept(link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide={whole})[0]) == [0, 2048]
+    assert kept(link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide={head})[0]) == [0, 4096, 2048]
     split = [*chain, ("plain", "%1", "%0")], [("wide", "%x", "%x")], [("plain", "%2", "%3")]
     first, *_, last = link(*split, returns=["%5"])
     assert kept(first) == [0, 2048, 4096] and kept(last) == [4096]
-    first, *_, last = link(*split, returns=["%5"], wide={*banks})
+    first, *_, last = link(*split, returns=["%5"], wide={whole})
     assert kept(first) == [0, 2048] and not last.kept
-    first, *_, last = link(*split, returns=["%5"], wide={banks[0], banks[2]})
-    assert kept(first) == [0, 2048, banks[1].start] and kept(last) == [banks[1].start]
+    first, *_, last = link(*split, returns=["%5"], wide={range(bank.start), bank})
+    assert kept(first) == [0, 2048, bank.stop] and kept(last) == [bank.stop]
     # What finds no room stays in DRAM.
     monkeypatch.setattr(launch_link, "WINDOW", replace(window, capacity_bytes=2048))
     launch, = link(chain, returns=["%2"])
