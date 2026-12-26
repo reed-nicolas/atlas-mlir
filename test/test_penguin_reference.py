@@ -90,6 +90,25 @@ def test_real_ddr_store_one_beat_past_window_is_refused():
         penguin_runtime.check_dma_bounds(run.dma, window, launch=1)
 
 
+def test_results_reach_the_shared_memory_at_the_poll_that_reports_the_halt(tmp_path):
+    base = 0x9000_0000
+    program = words(lui(1, base >> 12), addi(1, 1, 64), addi(2, 0, 64), dma(False, 0, 1, 2), dma_wait(),
+                    addi(1, 1, 64), dma(True, 1, 0, 2), dma_wait(), EBREAK)  # copies bytes 64 to 128 to the 64 after them
+    plan = dict(schema="atlas.oot.tile-abi.v1", input_addresses=[base + 64], input_payload_bytes=[64],
+                output_addresses=[base + 128], output_bytes=64)
+    runtime = penguin_runtime.PenguinFunctionalRuntime(
+        Path(__file__).resolve().parents[1], None, [program], tmp_path, memory_base=base, memory_bytes=256,
+        image_plans={penguin_runtime.sha256(program).hexdigest(): plan}, max_cycles=100000)
+    runtime.memory[64:128] = payload = bytes(range(64))
+    for at in range(0, len(program), 4):
+        runtime.write(None, 0x20000 + at, int.from_bytes(program[at:at + 4], "little"))
+    runtime.write(None, 0x40018, 1)
+    assert not runtime.errors and runtime.read(None, 0x40008) == 0
+    assert runtime.memory[128:192] == b"\x7f" * 64
+    assert runtime.read(None, 0x40008) == 5 and runtime.memory[128:192] == payload
+    runtime.finish()
+
+
 def test_numerics_bridge_matches_rtl_cases():
     import penguin_numerics as pn
     # npu_model PR 84 / penguin rtl-math/tests/golden.rs: inner-product sums that cancel below eight bits normalize.
