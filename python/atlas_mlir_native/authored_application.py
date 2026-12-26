@@ -1044,11 +1044,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     # These words are there before the launches are filled, so that they count.
     steps_of = odd_inputs(list(block.ops)[:-1], images)
     for call in () if onchip else list(block.ops)[:-1]:
-        if (name := symbol(call)) in images and (stands := {
-                # Merlin's driver does not say where the result of a host step lies, so only an input or a constant stands.
-                i: step for i, step in _standing(call, images[name][0].abi, views, live_rows).items()
-                if (views.get(value := call.arguments[i]) or [(value,)])[0][0] in slots}):
+        if (name := symbol(call)) in images and (stands := _standing(call, images[name][0].abi, views, live_rows)):
             steps_of[name] = steps_of.get(name, {}) | stands
+    whole = images
     for name, wanted in steps_of.items():
         if len((ready := in_place(images[name][0], wanted, design)).code) <= capacity:
             images = images | {name: (ready, images[name][1])}
@@ -1128,22 +1126,29 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         return [([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored, launch.kept)
                 for launch in launches]
 
-    # Each input has its place now, so the launches that read one there are linked again. It is still an input of their steps.
-    placement, _, _, _, offsets = _layout(
+    # Every buffer has its place now, so the launches that read one there are linked again. Each tensor is still an input of
+    # its step above, which keeps the buffer until the launch is through.
+    placement, _, workspace, _, offsets = _layout(
         public, returns, constants, types, [launch.code for launch in launches], ports(), clock=clock, calls=calls, arena=arena,
         workspace_bytes=driver.workspace_bytes, onchip=onchip)
     where = {row["id"]: row["address"] for row in placement["inputs"]}
-    where.update((slot, placement["parameters"]["address"] + first) for slot, first in offsets.items())
+    for at, firsts in (placement["parameters"], offsets), (workspace, driver.offsets):
+        where.update((slot, at["address"] + first) for slot, first in firsts.items())
     for number, (group, entry, pointers) in enumerate(pending):
-        buffers = {}
-        for v, port in [row for call in group for row in zip(call.arguments, images[symbol(call)][0].abi["inputs"], strict=True)]:
+        buffers, ready = {}, images
+        for call, v, port in [(call, *row) for call in group for row in zip(
+                call.arguments, images[symbol(call)][0].abi["inputs"], strict=True)]:
             if step := port.get("step"):
                 (at, first, *_), = views.get(v) or [(v, 0)]
                 if first + (port["bytes"] // 64 - 1) * step + 64 > types[slots[at]].nbytes:
                     raise ValueError(f"a launch would read past the end of {slots[at]}")
                 buffers[v] = where[slots[at]] + first
+                if buffers[v] % 32:  # Atlas cannot load it from there, so this image takes all its tiles from their ports.
+                    name = symbol(call)
+                    still = {i: 0 for i, step in steps_of[name].items() if not step}
+                    ready = ready | {name: (in_place(whole[name][0], still, design), images[name][1])}
         if buffers:
-            launches[number] = link_launch(group, images, design, table, buffers)
+            launches[number] = link_launch(group, ready, design, table, buffers)
         launch = launches[number]
         sources.append(_placed_source(entry, launch, images[symbol(group[0])][0].abi["geometry"]["tile_m"],
                                       [cleared(v, port) for v, port in launch.inputs],

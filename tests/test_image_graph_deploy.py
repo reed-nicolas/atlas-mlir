@@ -437,11 +437,11 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)
         second.write_bytes(second.read_bytes()[:-1])
-        # The record names the inputs that Atlas reads in place, here none, with the bytes from row to row.
+        # The record names the inputs that Atlas reads in place, here the host's result, with the bytes from row to row.
         differs = "launch differs from its images"
-        for steps, message in ([[[0, 64]]], differs), ([[[0, 128]]], differs), (None, "deploy the export again"):
+        for steps, message in ([[]], differs), ([[[0, 128]]], differs), (None, "deploy the export again"):
             changed = json.loads(json.dumps(record))
-            assert changed["placed"]["launches"][1].pop("in_place") == [[]]
+            assert changed["placed"]["launches"][1].pop("in_place") == [[[0, 64]]]
             if steps:
                 changed["placed"]["launches"][1]["in_place"] = steps
             check = kit / "qualification/check.json"
@@ -1177,6 +1177,32 @@ def test_a_wrong_distance_of_the_rows_is_refused(tmp_path, monkeypatch, wrong, m
         i: wrong if step == 128 else step for i, step in standing(*args).items()})
     with pytest.raises((Refusal, ValueError, subprocess.CalledProcessError), match=message):
         _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, ::2])), shapes=[(1, 64, 32)])
+
+
+@pytest.mark.parametrize("ahead", (0, 16, 32))
+def test_a_launch_copies_the_rows_of_a_host_step_that_do_not_stand_at_a_multiple_of_32_bytes(tmp_path, monkeypatch, ahead):
+    """The driver only promises 16 bytes. Here all its buffers start AHEAD bytes later."""
+    from atlas_mlir_native import authored_application
+
+    plan = authored_application.static_driver
+
+    def later(*args, **more):
+        driver, start = plan(*args, **more), "unsigned char *scratch = workspace;"
+        assert driver.source.count(start) == 1
+        return replace(driver, source=driver.source.replace(start, f"unsigned char *scratch = (unsigned char *)workspace + {ahead};"),
+                       workspace_bytes=driver.workspace_bytes + ahead, offsets={slot: at + ahead for slot, at in driver.offsets.items()})
+
+    monkeypatch.setattr(authored_application, "static_driver", later)
+
+    def compute(linear, x):
+        x = torch.cumsum(x, -2)
+        return linear(x[:, :32] * x[:, ::2])
+
+    out = _deploy_first(tmp_path, module=partial(_Slices, compute), shapes=[(1, 64, 32)])
+    record = json.loads((out / "kit/qualification/check.json").read_text())
+    assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    taken = [step for launch in record["placed"]["launches"] for image in launch["in_place"] for _, step in image]
+    assert sorted(taken) == ([] if ahead % 32 else [64, 64])
 
 
 @pytest.mark.parametrize("written", [None, "late", "between", "while it runs"])
