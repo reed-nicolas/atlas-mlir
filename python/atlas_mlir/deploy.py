@@ -113,7 +113,7 @@ def verify_placed(receipt, compile_sha256, fixture):
 def verify_placed_kit(kit, status):
     from merlin.runtime.device_image import load_image
 
-    from atlas_mlir_native.launch_link import join_images, reach
+    from atlas_mlir_native.launch_link import in_place, join_images
     from .deploy_authored import deployment_design
 
     check = kit / 'qualification/check.json'
@@ -130,13 +130,13 @@ def verify_placed_kit(kit, status):
     design = deployment_design(None)
     for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
         tile = application / 'tiles' / str(i)
-        if 'reached' not in launch:
-            raise Refusal('this kit is from an earlier compiler, whose record does not name the `reached` inputs of an image; '
+        if 'in_place' not in launch:
+            raise Refusal('this kit is from an earlier compiler, whose record does not name the `in_place` inputs of an image; '
                           'deploy the export again')
         try:
-            members = [(symbol, reach(load_image(tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']),
-                                      inputs, design))
-                       for k, (symbol, inputs) in enumerate(zip(launch['images'], launch['reached'], strict=True))]
+            members = [(symbol, in_place(load_image(tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']),
+                                         dict(steps), design))
+                       for k, (symbol, steps) in enumerate(zip(launch['images'], launch['in_place'], strict=True))]
             code = join_images([(symbol, image.code, image.abi) for symbol, image in members], launch['addresses'], design)
         except (LookupError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
