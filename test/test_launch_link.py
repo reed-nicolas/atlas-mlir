@@ -12,8 +12,8 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, join_images, launch_groups, link_launch, moved_transfers, odd_inputs, place_launches, reach,
-    symbol)
+    BANKS, SLOT_BYTES, WINDOW, check_kept, join_images, launch_groups, link_launch,
+    moved_transfers, odd_inputs, place_launches, reach, symbol)
 
 BASE = 0x90000000
 GRAPH = """
@@ -83,8 +83,8 @@ def transfers(design, code):
 
 
 def link(calls, images, design, constants=frozenset(), end=0):
-    """Link one launch whose images may use banks 3 to 5 of VMEM themselves, so that each port has its place in DRAM."""
-    table, _ = place_launches([calls], images, dict.fromkeys(images, {WINDOW}), constants, end)
+    """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
+    table, _ = place_launches([calls], images, dict.fromkeys(images, {*BANKS}), constants, end)
     return link_launch(calls, images, design, table)
 
 
@@ -405,7 +405,7 @@ STORE_WORD = "SW", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
     ([*READ, ("VLOAD", dict(destination=0, rs1=5, immediate=0))], True),
 ])
 def test_an_image_that_may_use_banks_3_to_5_says_so(design, late, uses):
-    assert (WINDOW in launch_link._can_move("image", program(design, 1, late=late), design)) == uses
+    assert bool({*BANKS[3:]} & launch_link._can_move("image", program(design, 1, late=late), design)) == uses
 
 
 @pytest.mark.parametrize("short", [False, True])
@@ -941,6 +941,80 @@ func.func @main(%x: {tile}, %y: {tile}) -> ({tile}, {tile}, {tile}) {{
             banks = run.vmem[0] if handed_on else banks
             results += [after[port["address"] - BASE:][:2048] for _, port in launch.outputs]
         assert (results == [y, y, x]) == handed_on
+
+
+def launches_of(rows, ports, returns):
+    """Return the calls of ROWS on the tiles %x and %y, where an empty row starts the next launch. PORTS has the number of
+    inputs and outputs of each image."""
+    kinds = {name: "({}) -> ({})".format(*(", ".join([PANEL] * n) for n in sizes)) for name, sizes in ports.items()}
+    body = [re.sub(r"= (\w+)(.*)", lambda m: f"= func.call @{m[1]}{m[2]} : {kinds[m[1]]}", row) for row in rows]
+    types = ", ".join([PANEL] * len(returns))
+    calls = iter(ir.entry_function(ir.parse("\n".join([
+        *(f"func.func private @{name}{kind}" for name, kind in kinds.items()),
+        f"func.func @main(%x: {PANEL}, %y: {PANEL}) -> ({types}) {{", *body,
+        f"func.return {', '.join(returns)} : {types}", "}"]))).body.block.ops)
+    groups = [[]]
+    for row in rows:
+        groups[-1].append(next(calls)) if row else groups.append([])
+    return groups
+
+
+def run_launches(launches, *inputs):
+    """Run LAUNCHES on Penguin, each with VMEM as the one before left it. Return the tiles that each stores in DRAM."""
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    vmem, results = bytes(WINDOW.capacity_bytes), []
+    for launch in launches:
+        memory = bytearray(8 * SLOT_BYTES)
+        for value, port in launch.inputs:
+            at = port["address"] - BASE
+            memory[at:at + SIZE] = inputs[value.index]
+        run, after = run_at(launch.code, BASE, bytes(memory), max_cycles=200_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
+        assert run.halt == "ecall"
+        vmem = run.vmem[0]
+        results.append([after[port["address"] - BASE:][:SIZE] for port in launch.stored])
+    return results
+
+
+X, Y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
+
+
+def test_a_tile_waits_in_a_bank_that_no_image_uses_meanwhile(design):
+    """Image one copies its input and image two its second one. Image own writes the first KB of banks 0 and 3 besides."""
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), own=(1, 1), two=(2, 1)), ["%r", "%c"])
+    writes = [word for bank in (0, 3) for word in (("LUI", dict(rd=10, upper_immediate=bank << 4)),
+                                                   ("VSTORE", dict(source=0, rs1=10, immediate=0)), *[NOP] * 40)]
+    images = dict(one=(program(design, 1), None), own=(program(design, 1, late=writes), None), two=(program(design, 2), None))
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    assert {name: [i for i, bank in enumerate(BANKS) if bank in moves[name]] for name in moves} == dict(
+        one=[2], own=[0, 2, 3], two=[2])
+    table, _ = place_launches(groups, images, moves)
+    tile = (groups[0][1], 1), (groups[2][0], 1)
+    assert [table[port] for port in tile] == [(WINDOW.base + BANKS[1].start, launch_link.KEPT)] * 2
+    # Planted, the same tile in the bytes that image own writes, right behind them, and where image own holds its input.
+    for at, right in (BANKS[1].start, True), (0, False), (1024, True), (BANKS[3].start, False), (BANKS[2].start, False):
+        placed = table | dict.fromkeys(tile, (WINDOW.base + at, launch_link.KEPT))
+        results = run_launches([link_launch(group, images, design, placed) for group in groups], X, Y)
+        assert (results == [[Y], [Y], [X]]) == right
+        if right:
+            check_kept(groups, images, placed, design)
+        else:
+            with pytest.raises(ValueError, match="runs over a tile that waits in VMEM"):
+                check_kept(groups, images, placed, design)
+
+
+def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), two=(2, 1)), ["%r", "%c"])
+    images = dict(one=(program(design, 1), None), two=(program(design, 2), None))
+    table, _ = place_launches(groups, images, dict.fromkeys(images, set()))
+    check_kept(groups, images, table, design)
+    kept, (_, one, two), (last,) = launch_link.KEPT, *groups
+    assert table[one, 1] == table[last, 1] == (WINDOW.base + SIZE, kept) and table[two, 1] == (WINDOW.base, kept)
+    planted = table | dict.fromkeys([(one, 1), (last, 1)], (WINDOW.base + 1024, kept))
+    with pytest.raises(ValueError, match="image one runs over a tile that waits in VMEM"):
+        check_kept(groups, images, planted, design)
 
 
 @pytest.mark.parametrize("launches, layout, reached, kept", [

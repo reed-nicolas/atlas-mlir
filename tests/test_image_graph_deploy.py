@@ -167,9 +167,8 @@ def test_a_later_launch_reads_a_tensor_that_the_host_never_copies(tmp_path, monk
         verify_placed_kit(root / "kit", json.loads((root / "deploy-status.json").read_text()))
 
 
-@pytest.mark.parametrize("fault", (None, "stray"))
-def test_a_tile_between_two_images_of_a_launch_stays_in_vmem(tmp_path, monkeypatch, straight, fault):
-    capacity, run_at, launches = image_graph.image_capacity, penguin_model.run_at, []
+def test_a_tile_between_two_images_of_a_launch_stays_in_vmem(tmp_path, monkeypatch, straight):
+    capacity, launches = image_graph.image_capacity, []
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
 
     class Stages(PlacedStages):
@@ -177,23 +176,11 @@ def test_a_tile_between_two_images_of_a_launch_stays_in_vmem(tmp_path, monkeypat
             launches.extend(self.launches)
             return super()._check_placed(context, gate)
 
-    def stray(*args, **options):
-        """One more bit in the part of banks 3 to 5 that holds no tile."""
-        run, memory = run_at(*args, **options)
-        if options.get("dump_vmem"):
-            run.vmem[0] = run.vmem[0][:-1] + bytes([run.vmem[0][-1] ^ 1])
-        return run, memory
-
     source = _cumsum(tmp_path / "source", -1)
     stages = Stages(design, replace(source, fixtures=source.fixtures[:1]), False)
-    if fault:
-        monkeypatch.setattr(penguin_model, "run_at", stray)
-        with pytest.raises(Refusal, match="launch differs from its images run alone"):
-            deploy(source.root, out=tmp_path / "deployment", stages=stages)
-        return
     out = deploy(source.root, out=tmp_path / "deployment", stages=stages)
     launch, = launches
-    assert len(launch.symbols) == 2 and len(launch.kept) == 1
+    assert len(launch.symbols) == 2 and len(launch.kept) == 1 and not launch.waits
     exact(out)
 
 
@@ -1010,7 +997,7 @@ def test_a_tile_in_vmem_waits_for_a_later_launch_and_a_wrong_window_is_refused(t
         return table | (dict.fromkeys(kept[two], (at[one], launch_link.KEPT)) if early else {}), base
 
     def checked(self, context, gate):
-        with monkeypatch.context() as patch:  # Each launch finds banks 3 to 5 as if none had run before it.
+        with monkeypatch.context() as patch:  # Each launch finds VMEM as if none had run before it.
             patch.setattr(penguin_model, "run_at", lambda *args, vmem=(), **options: run_at(*args, **options))
             with pytest.raises(Refusal, match="launch differs from its images run alone"):
                 check(self, context, gate)
@@ -1020,6 +1007,9 @@ def test_a_tile_in_vmem_waits_for_a_later_launch_and_a_wrong_window_is_refused(t
     monkeypatch.setattr(authored_application, "place_launches", placed)
     monkeypatch.setattr(PlacedStages, "_check_placed", check if early else checked)
     if early:
+        with pytest.raises(ValueError, match="runs over a tile that waits in VMEM"):
+            _deploy_first(tmp_path / "linked", module=_Skips, shapes=[(32, 32)])
+        monkeypatch.setattr(authored_application, "check_kept", lambda *_: {})  # The run finds it as well.
         with pytest.raises(Refusal, match="bound model execution refused"):
             _deploy_first(tmp_path, module=_Skips, shapes=[(32, 32)])
         assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
@@ -1040,28 +1030,83 @@ class _Waits(torch.nn.Module):
         return self.second(a) * a + a, b
 
 
-def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, monkeypatch, apart):
-    run_at, check = penguin_model.run_at, PlacedStages._check_placed
+class _Scales(_Waits):
+    """As before, and the last image reads the tile without a PACK of it, so no image uses bank 0 itself."""
+
+    def forward(self, x, z, w):
+        a, b, c = self.linear(x), self.third(z), self.second(w)
+        return a[:32], b, c * a
+
+
+@pytest.mark.parametrize("module, shapes, bank", (
+    (_Scales, [(64, 32), (32, 32), (64, 32)], 0), (_Waits, [(64, 32), (32, 32)], 1)))
+def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, monkeypatch, apart, module, shapes, bank):
+    run_at, check, planted = penguin_model.run_at, PlacedStages._check_placed, []
 
     def checked(self, context, gate):
         kept = [bool(launch.kept) for launch in self.launches]
         between = next(i for i in range(1, len(kept) - 1) if kept[i - 1:i + 2] == [True, False, True])
+        (at, _), *_ = self.launches[between].waits
+        assert at in launch_link.BANKS[bank]
         joined = []
 
         def writes(*args, **options):
+            """One other bit of the tile, after the launch in between."""
             run, memory = run_at(*args, **options)
             joined.append(run)
             if len(joined) == between + 1:
-                run.vmem[0] = bytes(byte ^ 255 for byte in run.vmem[0])
+                run.vmem[0] = run.vmem[0][:at] + bytes([run.vmem[0][at] ^ 1]) + run.vmem[0][at + 1:]
+                planted.append(at)
             return run, memory
 
         with monkeypatch.context() as patch:
             patch.setattr(penguin_model, "run_at", writes)
+            with pytest.raises(Refusal, match="launch differs from its images run alone"):
+                check(self, context, gate)
+        assert planted == [at] and len(joined) == between + 1
+        shutil.rmtree(context["out"] / "placed")
+        # A linker that forgets that the tile waits.
+        with monkeypatch.context() as patch:
+            patch.setattr(self, "launches", [replace(launch, waits=()) for launch in self.launches])
             with pytest.raises(Refusal, match="reads a tile in VMEM that no earlier image left there"):
                 check(self, context, gate)
         shutil.rmtree(context["out"] / "placed")
         return check(self, context, gate)
 
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    exact(_deploy_first(tmp_path, module=module, shapes=shapes))
+    assert planted
+
+
+def test_an_image_writes_only_banks_that_the_linker_counts_as_its_own(tmp_path, monkeypatch, apart):
+    """The scratch of a PACK lies in bank 0. Each launch finds only waiting tiles in VMEM, and the fill in the rest."""
+    can_move, run_at, check, uses = launch_link._can_move, penguin_model.run_at, PlacedStages._check_placed, {}
+    scratch, fills = range(0x20000, 0x20800), set()
+
+    def checked(self, context, gate):
+        joined = []
+
+        def writes(*args, **options):
+            run, memory = run_at(*args, **options)
+            (_, given), now = options["vmem"][0], len(joined) % len(self.launches)
+            launch, before = self.launches[now], self.launches[now - 1].waits if now else ()
+            tiles = {at + i for at, size in before for i in range(size)}
+            fill, = {byte for i, byte in enumerate(given) if i not in tiles}
+            fills.add(fill)
+            kept = {port["address"] - launch_link.WINDOW.base + i for port in launch.kept for i in range(port["bytes"])}
+            written = {i for i, (old, new) in enumerate(zip(given, run.vmem[0], strict=True)) if old != new} - kept
+            own, = (uses[name] for name in launch.symbols)
+            assert {bank for bank in launch_link.BANKS if any(i in bank for i in written)} <= own
+            joined.append(written and scratch.start <= min(written) < scratch.stop)
+            return run, memory
+
+        with monkeypatch.context() as patch:
+            patch.setattr(penguin_model, "run_at", writes)
+            placed = check(self, context, gate)
+        assert any(joined) and fills == {penguin_model.VMEM_FILL, penguin_model.VMEM_FILL ^ 0xFF}
+        return placed
+
+    monkeypatch.setattr(launch_link, "_can_move", lambda name, *rest: uses.setdefault(name, can_move(name, *rest)))
     monkeypatch.setattr(PlacedStages, "_check_placed", checked)
     exact(_deploy_first(tmp_path, module=_Waits, shapes=[(64, 32), (32, 32)]))
 
@@ -1271,7 +1316,7 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
 
     def twice(self, context, gate):
         """First check wrong lane operands in a program that shows no host call, and then the program itself."""
-        assert all(launch.kept for launch in self.launches)  # Live packs leave banks 3 to 5 to the kept tiles.
+        assert all(launch.kept for launch in self.launches)  # Live packs leave room to the kept tiles.
         ports, folded, invoke = self.lane_ports, self.folded, self.invoke
         self.lane_ports = {i: [(operands[::-1], *rest) for operands, *rest in rows] for i, rows in ports.items()}
         self.folded, self.invoke = set(), lambda arguments, trace: invoke(arguments, (trace[0], []))
