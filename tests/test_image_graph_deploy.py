@@ -245,11 +245,11 @@ def apart(monkeypatch, straight):
     Deploy starts a process for the second fixture, where these limits do not hold, so it runs in this one, after the
     first.
     """
-    capacity, groups = image_graph.image_capacity, authored_application.launch_groups
+    capacity, groups = image_graph.image_capacity, launch_link.launch_groups
     pool = SimpleNamespace(submit=lambda *args, **kwargs: SimpleNamespace(result=partial(*args, **kwargs)), shutdown=int)
     monkeypatch.setattr("atlas_mlir.deployment_link.worker_pool", lambda workers: pool)
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
-    monkeypatch.setattr(authored_application, "launch_groups",
+    monkeypatch.setattr(launch_link, "launch_groups",
                         lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
 
 
@@ -928,7 +928,7 @@ def _deploy_first(path, **export):
 def _launched_alone(monkeypatch):
     """Give each image a launch of its own and straight code ports for 5 tiles. Return the list that deploy fills with each
     launch and the stored ports whose tiles the output joins."""
-    capacity, groups = image_graph.image_capacity, authored_application.launch_groups
+    capacity, groups = image_graph.image_capacity, launch_link.launch_groups
     write, launches = authored_application._placed_source, []
 
     def kept(entry, launch, *args, left):
@@ -937,7 +937,7 @@ def _launched_alone(monkeypatch):
 
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: dict(
         capacity(*args), frame_bytes=_framed(capacity(*args), 5)["frame_bytes"]))
-    monkeypatch.setattr(authored_application, "launch_groups",
+    monkeypatch.setattr(launch_link, "launch_groups",
                         lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     return launches

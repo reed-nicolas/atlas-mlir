@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import (RELAYED, WAITING, check_kept, launch_groups, link_launch, odd_inputs, only_launched, place_launches, reach,
+from .launch_link import (RELAYED, WAITING, check_kept, fill_launches, link_launch, odd_inputs, only_launched, place_launches, reach,
                           symbol)
 from .mixed import digest
 from .mixed_authored import _literals
@@ -1015,7 +1015,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     for name, inputs in odd_inputs(list(block.ops)[:-1], images).items():
         if len((ready := reach(images[name][0], inputs, design)).code) <= capacity:
             images = images | {name: (ready, images[name][1])}
-    groups = launch_groups(list(block.ops)[:-1], images, capacity, design, moves, fixed)
+    groups = fill_launches(list(block.ops)[:-1], images, capacity, design, moves, fixed)
     # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
     join, join_source = None, _join_source
     if not direct_ports(case.outputs, returned):

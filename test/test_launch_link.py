@@ -12,7 +12,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    BANKS, SLOT_BYTES, WINDOW, check_kept, join_images, launch_groups, link_launch,
+    BANKS, SLOT_BYTES, WINDOW, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
     moved_transfers, odd_inputs, place_launches, reach, symbol)
 
 BASE = 0x90000000
@@ -1052,6 +1052,26 @@ def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
     planted = table | dict.fromkeys([(one, 1), (last, 1)], (WINDOW.base + 1024, kept))
     with pytest.raises(ValueError, match="image one runs over a tile that waits in VMEM"):
         check_kept(groups, images, planted, design)
+
+
+def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch):
+    """The loop reads two tiles as one range, which two images stored each in a slot of its own."""
+    (calls,) = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
+                           dict(one=(1, 1), loop=(2, 2)), ["%r", "%c", "%d"])
+    images = dict(one=(program(design, 1), None), loop=(looped(design, apart=SIZE), None))
+    moves = {}
+    groups = launch_groups(calls, images, 1 << 17, design, moves)
+    assert groups == [calls[:3], calls[3:]]
+    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls]
+    # Planted, the joined launch keeps no tile, so it would not come out again.
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest: kept_tiles(groups, *rest) if len(groups) > 1 else {})
+    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls[:3], calls[3:]]
+    monkeypatch.undo()
+    table, _ = place_launches([calls], images, moves)
+    check_kept([calls], images, table, design)
+    launch = link_launch(calls, images, design, table)
+    first, second = (table[call, 1] for call in calls[1:3])
+    assert second == (first[0] + SIZE, launch_link.KEPT) and len(launch.kept) == 2
 
 
 @pytest.mark.parametrize("launches, layout, reached, kept", [
