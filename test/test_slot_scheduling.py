@@ -77,7 +77,7 @@ def test_every_random_order_retains_slot_hazards_but_allows_independent_dma():
 
 
 def test_overlapping_fixed_slots_are_rejected_before_scheduling():
-    source = fixture().replace('slot_word = -1', 'slot_word = 135168')
+    source = fixture().replace('slot_word = -1', 'slot_word = 69632')
     result = schedule(source)
     assert result.returncode
     assert 'overlap' in result.stderr

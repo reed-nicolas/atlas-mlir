@@ -80,7 +80,7 @@ def image_capacity(design, onchip=False):
         span = capacity["frame_bytes"]
         capacity = {**capacity, "frame_bytes": span - SOC.memory_region("atlas_data").base % span, "imem_bytes": 0}
         loop = {"loop_spill_bytes": abi["spill_window_bytes"], "loop_frame_bytes": capacity["frame_bytes"]}
-    else:  # A loop in DDR also holds tiles in VMEM banks 3 to 5, and its ports only have to end below 4 GiB.
+    else:  # A loop in DDR also holds tiles in VMEM banks 2 to 5, and its ports only have to end below 4 GiB.
         loop = {"loop_spill_bytes": abi["loop_spill_window_bytes"],
                 "loop_frame_bytes": (1 << 32) - abi["tile_input_base"]}
     return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],

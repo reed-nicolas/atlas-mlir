@@ -1061,20 +1061,20 @@ def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, m
     place, run_at, check, planted = launch_link.place_launches, penguin_model.run_at, PlacedStages._check_placed, []
 
     def shares(groups, *args):
-        """The tile that waits for the most images takes the end of bank 2, of which each image uses other bytes itself."""
+        """The tile that waits for the most images takes the end of bank 1, of which each image uses other bytes itself."""
         table, base = place(groups, *args)
         calls = [call for group in groups for call in group]
         tiles = [[(call, i), *((use.operation, use.index) for use in call.results[i - len(call.arguments)].uses)]
                  for (call, i), (_, source) in table.items() if i >= len(call.arguments) and source == launch_link.KEPT]
         ports = max(tiles, key=lambda ports: max(calls.index(call) for call, _ in ports) - calls.index(ports[0][0]))
-        at = launch_link.WINDOW.base + (3 << 18) - launch_link.SLOT_BYTES
+        at = launch_link.WINDOW.base + (2 << 18) - launch_link.SLOT_BYTES
         return table | dict.fromkeys(ports, (at, launch_link.KEPT)), base
 
     def checked(self, context, gate):
         kept = [bool(launch.kept) for launch in self.launches]
         between = next(i for i in range(1, len(kept) - 1) if kept[i - 1:i + 2] == [True, False, True])
         at, *_ = next(tile for tile in self.launches[between].whole if tile[2])
-        assert at >> 18 == 2 * shared
+        assert at >> 18 == shared
         joined = []
 
         def writes(*args, **options):
