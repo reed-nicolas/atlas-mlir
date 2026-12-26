@@ -220,10 +220,10 @@ class SpillResourcesTest(unittest.TestCase):
 
     def test_spills_share_placement_with_pinned_and_relocatable_scratch(self):
         for pinned in (False, True):
-            source = scratch(pressure(), word=135168 if pinned else -1, pinned=pinned)
+            source = scratch(pressure(), word=69632 if pinned else -1, pinned=pinned)
             result = run(source, '--spill-atlas-virtual')
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('slot_word = 135680', result.stdout)
+            self.assertIn('slot_word = 70144', result.stdout)
             _, program = compile_program(result.stdout)
             data = [bytes((j+i)%256 for j in range(2048)) for i in range(32)]
             memory = execute_copies(program, [(0x90000000+i*2048, tile) for i, tile in enumerate(data)])

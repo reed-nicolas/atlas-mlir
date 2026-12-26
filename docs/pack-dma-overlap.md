@@ -34,9 +34,9 @@ All cycle counts on this page were measured on npu_model (`9e6313b` and `0c4a1f9
   `packWord * 4` (0x20000, 1 KiB) and the relayout loop's `lw` from there and
   `sw` to `packRelayoutWord * 4` (0x20400, 1 KiB), read back by one VLOAD.
   Explicit staging windows are 8 x 2 KiB from byte `stagingWord * 4`
-  (0x80000-0x83FFF). The checkers prove this per program rather than assume
+  (0x40000-0x43FFF). The checkers prove this per program rather than assume
   it (below).
-- The ranges are in different 256 KiB VMEM banks (bank 0 against bank 2). In
+- The ranges are in different 256 KiB VMEM banks (bank 0 against bank 1). In
   npu_model's port of VMEM.scala an LSU access denies the DMA only on the same
   bank, so the relayout does not slow the transfer in that model. Bank
   behaviour still needs confirmation against the selected RTL.
