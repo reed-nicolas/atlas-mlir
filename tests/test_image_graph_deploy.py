@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
 import json
+from math import prod
 from multiprocessing import active_children
 import os
 import re
@@ -50,7 +51,7 @@ from atlas_mlir.torchao import activate
 from atlas_mlir_native import authored_application, export_loader, launch_link
 from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
-from atlas_mlir_native.launch_link import launch_groups, odd_inputs, reach
+from atlas_mlir_native.launch_link import in_place, launch_groups, odd_inputs
 from atlas_mlir_native.virtual_quantizer import peaks
 from merlin.compiler.placement import outlined
 from merlin.oot import repository
@@ -436,12 +437,13 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)
         second.write_bytes(second.read_bytes()[:-1])
-        # The record names the inputs whose LUI got an ADDI after the image was compiled.
-        for reached, message in ([[0]], "launch differs from its images"), (None, "deploy the export again"):
+        # The record names the inputs that Atlas reads in place, here none, with the bytes from row to row.
+        differs = "launch differs from its images"
+        for steps, message in ([[[0, 64]]], differs), ([[[0, 128]]], differs), (None, "deploy the export again"):
             changed = json.loads(json.dumps(record))
-            assert changed["placed"]["launches"][1].pop("reached") == [[]]
-            if reached:
-                changed["placed"]["launches"][1]["reached"] = reached
+            assert changed["placed"]["launches"][1].pop("in_place") == [[]]
+            if steps:
+                changed["placed"]["launches"][1]["in_place"] = steps
             check = kit / "qualification/check.json"
             check.write_text(json.dumps(changed))
             with pytest.raises(Refusal, match=message):
@@ -504,12 +506,14 @@ def test_deploy_refuses_a_copy_that_only_the_board_would_get_wrong(cumsum, tmp_p
 
 
 class _Sum(torch.nn.Module):
+    """The rows of y stand 80 bytes apart, so Atlas cannot read them in place and the host copies them."""
+
     def __init__(self):
         super().__init__()
         self.linear = torch.nn.Linear(32, 32, bias=False)
 
     def forward(self, x, y):
-        return self.linear(x) + y
+        return self.linear(x) + y[:, :32]
 
 
 @pytest.mark.parametrize("skip", (False, True))
@@ -523,7 +527,7 @@ def test_deploy_refuses_a_host_that_leaves_out_an_operand_of_zeros(tmp_path, mon
     if (write && !tile[0] && !memcmp(tile, tile + 1, unit * operand->used - 1)) continue;
 """ + copy))
     cases = [(torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),
-              torch.zeros(32, 32, dtype=torch.bfloat16)) for seed in (41, 42)]
+              torch.zeros(32, 40, dtype=torch.bfloat16)) for seed in (41, 42)]
     if not skip:
         _deploy_first(tmp_path, module=_Sum, cases=cases)
         return
@@ -1099,6 +1103,148 @@ class _CutAttention(torch.nn.Module):
         attention = ALL_ATTENTION_FUNCTIONS.get(self.config._attn_implementation, eager_attention_forward)
         states = self.q_proj(x), self.k_proj(x)[:, 3:15], self.v_proj(x)[:, 3:15]
         return attention(self, *(state[:, None] for state in states), None, scaling=32 ** -0.5)[0]
+
+
+def test_a_tile_is_read_from_the_tensor_that_has_its_rows(tmp_path, monkeypatch):
+    """The kit says where, the packaged words are those of its images, and a launch that reads one row lower does not start."""
+    from atlas_mlir.deploy import Refusal, verify_placed_kit
+    from atlas_mlir_native import authored_application
+
+    export = dict(module=_Modulate, shapes=[(1, 32, 512), (1, 1, 512), (1, 1, 512)])
+    out = _deploy_first(tmp_path / "right", **export)
+    kit, status = out / "kit", json.loads((out / "deploy-status.json").read_text())
+    launch, = json.loads((kit / "qualification/check.json").read_text())["placed"]["launches"]
+    # The 16 tiles of the first input stand side by side in rows of 512 BF16 words.
+    held = [(launch["addresses"][k][i], step) for k, taken in enumerate(launch["in_place"]) for i, step in taken if step]
+    first = min(held)[0]
+    assert sorted(held) == [(first + 64 * i, 1024) for i in range(16)]
+    placement = json.loads((kit / "application/deployment.json").read_text())
+    assert first == placement["inputs"][0]["address"]
+    verify_placed_kit(kit, status)
+    check = kit / "qualification/check.json"
+    record, (k, i) = check.read_text(), next((k, i) for k, taken in enumerate(launch["in_place"]) for i, step in taken if step)
+    others = [row for row in launch["in_place"][k] if row[0] != i]
+    for changed in (*([[i, step], *others] for step in (0, -64, 1056)), others):
+        other = json.loads(record)
+        other["placed"]["launches"][0]["in_place"][k] = changed
+        check.write_text(json.dumps(other))
+        with pytest.raises(Refusal, match="placed image changed since qualification|placed launch differs from its images"):
+            verify_placed_kit(kit, dict(status, placed_check_sha256=sha256(check.read_bytes()).hexdigest()))
+
+    link = authored_application.link_launch
+
+    def lower(calls, images, design, table, buffers=None):
+        return link(calls, images, design, table, {value: at + 1024 for value, at in buffers.items()} if buffers else None)
+
+    monkeypatch.setattr(authored_application, "link_launch", lower)
+    with pytest.raises((Refusal, subprocess.CalledProcessError)):
+        _deploy_first(tmp_path / "wrong", **export)
+    assert "generated application failed: bind=0, run=-2" in (tmp_path / "wrong/deployment/exact.log").read_text()
+
+
+class _Slices(torch.nn.Module):
+    """An image that takes two slices of its input which have bytes in common."""
+
+    def __init__(self, compute):
+        super().__init__()
+        self.linear, self.compute = torch.nn.Linear(32, 32), compute
+
+    def forward(self, x):
+        return self.compute(self.linear, x)
+
+
+@pytest.mark.parametrize("shape,compute,places", [
+    ((1, 32, 64), lambda linear, x: linear(x[..., :32] * x[..., 16:48]), {(0, 128), (32, 128)}),
+    ((1, 64, 32), lambda linear, x: linear(x[:, :32] * x[:, ::2]), {(0, 64), (0, 128)}),
+    # The first tile comes in halves and the second one in whole rows.
+    ((1, 48, 32), lambda linear, x: torch.relu(linear(x[:, :32]) + x[:, 16:]), {(0, 64), (16 * 64, 64)}),
+], ids=["half a row on", "every second row", "two layouts"])
+def test_two_tiles_in_place_can_have_rows_in_common(tmp_path, shape, compute, places):
+    out = _deploy_first(tmp_path, module=partial(_Slices, compute), shapes=[shape])
+    launch, *_ = json.loads((out / "kit/qualification/check.json").read_text())["placed"]["launches"]
+    entry = json.loads((out / "kit/application/deployment.json").read_text())["inputs"][0]["address"]
+    assert {(launch["addresses"][k][i] - entry, step) for k, taken in enumerate(launch["in_place"]) for i, step in taken} == places
+
+
+@pytest.mark.parametrize("wrong, message", [(256, "would read past the end of x"), (64, None)], ids=["past the end", "other rows"])
+def test_a_wrong_distance_of_the_rows_is_refused(tmp_path, monkeypatch, wrong, message):
+    """The program and the host take the same distance, so only the size of the tensor and the outputs can show it."""
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    standing = authored_application._standing
+    monkeypatch.setattr(authored_application, "_standing", lambda *args: {
+        i: wrong if step == 128 else step for i, step in standing(*args).items()})
+    with pytest.raises((Refusal, ValueError, subprocess.CalledProcessError), match=message):
+        _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, ::2])), shapes=[(1, 64, 32)])
+
+
+@pytest.mark.parametrize("written", [None, "late", "between", "while it runs"])
+def test_deploy_refuses_a_write_to_rows_that_a_launch_reads_in_place(tmp_path, monkeypatch, written):
+    """Two launches read the first tile of the input where it stands, so the host writes it before the first one starts, and
+    nothing may write there until the second one is through.
+
+    A byte that gets its value only behind the first launch, or another one between them, changes the outputs. The same byte
+    written again while the first one runs changes nothing.
+    """
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    launches = _launched_alone(monkeypatch)
+    write = authored_application._placed_source
+
+    def planted(*args, **more):
+        text, first = write(*args, **more), not launches[1:]
+        begin = "  uint64_t begin = atlas_host_now(ctx->host);\n"
+        done, wait = "  if (status) return status;\n", "  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);\n"
+        assert text.count(begin) == text.count(done) == text.count(wait) == 1
+        store = "  ((volatile uint8_t *)(uintptr_t)inputs[0])[1] ^= {};\n".format
+        if not written or not first:
+            return text
+        if written == "while it runs":
+            return text.replace(wait, store(0) + wait)
+        text = text.replace(begin, store("0x80") + begin) if written == "late" else text
+        return text.replace(done, done + store("0x80"))
+
+    monkeypatch.setattr(authored_application, "_placed_source", planted)
+
+    def compute(linear, x):
+        first, *others = x.split(32, dim=-1)
+        return prod([*others, first], start=linear(first))
+
+    export = dict(module=partial(_Slices, compute), shapes=[(1, 32, 256)])
+    if written:
+        with pytest.raises((Refusal, subprocess.CalledProcessError), match="memory fault" if written == "while it runs" else None):
+            _deploy_first(tmp_path, **export)
+    else:
+        record = json.loads((_deploy_first(tmp_path, **export) / "kit/qualification/check.json").read_text())
+        assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    readers = [launch for launch, _ in launches if any(
+        port.get("reserved") and port["address"] == min(p["address"] for _, p in launches[0][0].inputs) for _, port in launch.inputs)]
+    assert len(readers) > 1 and readers[0] is launches[0][0]
+
+
+def test_deploy_returns_an_input_that_a_launch_reads_in_place(tmp_path, monkeypatch):
+    launches = _launched_alone(monkeypatch)
+    out = _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: (x, linear(x))), shapes=[(32, 32)])
+    record = json.loads((out / "kit/qualification/check.json").read_text())
+    assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
+    assert [port.get("step") for launch, _ in launches for _, port in launch.inputs] == [64]
+
+
+def test_an_image_that_would_not_fit_with_its_tiles_in_place_keeps_its_ports(tmp_path, monkeypatch):
+    from atlas_mlir_native import authored_application
+
+    prepare, asked = authored_application.in_place, []
+
+    def long(image, steps, design):
+        asked.append(steps)
+        return replace(ready := prepare(image, steps, design), code=ready.code + bytes(1 << 17))
+
+    monkeypatch.setattr(authored_application, "in_place", long)
+    out = _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, ::2])), shapes=[(1, 64, 32)])
+    launches = json.loads((out / "kit/qualification/check.json").read_text())["placed"]["launches"]
+    assert asked and not any(taken for launch in launches for taken in launch["in_place"])
 
 
 class _Cut(torch.nn.Module):
@@ -2074,7 +2220,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
-    images |= {name: (reach(images[name][0], inputs, design),) for name, inputs in odd_inputs(calls, images).items()}
+    images |= {name: (in_place(images[name][0], steps, design),) for name, steps in odd_inputs(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 
