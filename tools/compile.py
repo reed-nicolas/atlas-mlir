@@ -7,7 +7,6 @@ from dataclasses import asdict, replace
 from io import StringIO
 import json
 from pathlib import Path
-from random import Random
 import re
 import struct
 import subprocess
@@ -16,6 +15,7 @@ import tempfile
 import traceback
 
 from call_blocks import call_blocks
+from call_runs import call_runs
 from check_compiled_tile import Refused, mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_image, require_floors
 from check_dma_ring import check_binary
@@ -551,13 +551,30 @@ def check_loop(tile_ir, image, abi):
                      f"(budget=loop-check-operand-sets, limit={run + 1}, used={run + 1})")
 
 
+def ordinary(dtype, size, index):
+    """SIZE bytes of random numbers of one or two octaves, which INDEX picks."""
+    import numpy as np
+
+    random = np.random.default_rng(index)
+    if dtype == "bf16":
+        return (random.integers(0, 2, size // 2) << 15 | 122 + index % 9 + random.integers(0, 2, size // 2) << 7
+                | random.integers(0, 128, size // 2)).astype(np.uint16).tobytes()
+    if dtype == "fp8_e4m3fn":
+        return (random.integers(0, 2, size) << 7 | 5 + index % 5 + random.integers(0, 2, size) << 3
+                | random.integers(0, 8, size)).astype(np.uint8).tobytes()
+    if dtype == "i32":  # An exponent.
+        return random.integers(120, 136, size // 4).astype(np.int32).tobytes()
+    return random.bytes(size)
+
+
 def check_calls(design, before, after, abi):
-    """Refuse an image that strict Penguin refuses, BEFORE or AFTER its transfers became calls, or whose results changed.
+    """Refuse an image that strict Penguin refuses, BEFORE or AFTER its transfers and repeated runs became calls, or whose results
+    changed.
 
     A wait behind a call no longer stalls. So strict Penguin runs AFTER with a NOP for each transfer and each wait first,
     and the scheduler has allowed for every longer wait, and `call_blocks` for the link that a call writes. Then it runs
     both images on random operands. Their path and addresses do not depend on data, or `call_blocks` would have kept the
-    words.
+    words. Random bytes are mostly NaN or so large that every result can be the same, so the operands are ordinary numbers.
     """
     from check_compiled_tile import _execute_penguin
     from atlas_mlir_native.reference_eval.device import penguin
@@ -569,16 +586,23 @@ def check_calls(design, before, after, abi):
     bare = [nop if name in ("DMA_LOAD_ANY", "DMA_STORE_ANY", "DMA_WAIT_ANY") else word
             for (name, _), (word,) in zip(decode_image(design, after), struct.iter_unpack("<I", after), strict=True)]
     inputs, outputs = ([slot.get("logical_bytes", slot["bytes"]) for slot in abi[side]] for side in ("inputs", "outputs"))
-    operands, blank = [Random(index).randbytes(size) for index, size in enumerate(inputs)], [bytes(size) for size in outputs]
+    operands = [ordinary(slot["dtype"], size, index) for index, (slot, size) in enumerate(zip(abi["inputs"], inputs))]
+    blank = [bytes(size) for size in outputs]
     for which, image in (("with calls and without transfers", struct.pack(f"<{len(bare)}I", *bare)),
                          ("before the calls", before), ("with calls", after)):
         try:
             found.append(_execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600,
-                                          strict=True)[0])
+                                          strict=True))
         except Refused as error:
             raise ValueError(f"the words {which}: {error}") from None
-    if found[1] != found[2]:
+    (_, (results, _), (called, _)) = found
+    if results != called:
         raise ValueError("the image with calls computes something else")
+    # Results can hide a wrong address, for example of a tile that no maximum comes from.
+    moves = [Counter((row["op"], row["addr"] + at, row["vmem"] + at) for row in timing["dma"] for at in range(0, row["bytes"], HALF))
+             for _, timing in found[1:]]
+    if moves[0] != moves[1]:
+        raise ValueError("the image with calls moves other bytes")
 
 
 def check_gather(image, abi, window, scale):
@@ -772,15 +796,19 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
                              f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words.
-        called = places = None
+        called, places, runs = None, None, []
         if placed and context.get("atlas_placement") != "onchip":
             after, called, places = call_blocks(design, image)
+            after, runs, moved = call_runs(design, after, geometry.input_base)
             if len(after) > geometry.imem_bytes:
-                called, places = "the words with calls exceed the instruction memory", None
-            elif places is not None:
+                called, places, runs = "the words with calls exceed the instruction memory", None, []
+            elif places is not None or runs:
                 check_calls(design, image, after, abi)
         if places is not None:
-            called, image = {**called, "calls": len(called["calls"]), "words_before": len(image) // 4}, after
+            called = {"calls": len(called["calls"]), "routines": [moved[pc] for pc in called["routines"]], "words_before": len(image) // 4}
+        if places is not None or runs:
+            places = [moved[pc] for pc in places or range(len(image) // 4)]
+            image = after
             counts = dict(sorted(Counter(name for name, _ in decode_image(design, image)).items()))
             for row in (*acknowledged, *packed.values(), *binary_words.values()):
                 row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
@@ -812,7 +840,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             record["loop_fallback"] = fallback
         if called:
             # The machine IR stands for the words before this step.
-            record["transfer_calls_kept" if places is None else "transfer_calls"] = called
+            record["transfer_calls" if isinstance(called, dict) else "transfer_calls_kept"] = called
+        if runs:
+            record["shared_runs"] = runs
         if group is not None:
             record["connected_image"] = group
         if placed and (dense := dense_inputs(tile_ir)):
