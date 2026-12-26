@@ -2,15 +2,20 @@
 
 A stand-in CLI writes a fixed JSON report and prints a fixed summary, so these run without a penguin-perfmodel checkout.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import stat
 import sys
+import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python/atlas_mlir/exactness"))
 import penguin_model  # noqa: E402
+import penguin_numerics  # noqa: E402
 import penguin_runtime  # noqa: E402
 
 BASE = 0x8000_8000
@@ -102,6 +107,36 @@ def test_a_probe_that_takes_too_long_names_the_binary(monkeypatch):
     monkeypatch.setattr(penguin_model.subprocess, "run", waits)
     with pytest.raises(ValueError, match="/slow/npu-model-rs did not report its configuration in 300 s"):
         penguin_model._probe("/slow/npu-model-rs", 0)
+
+
+def test_two_runs_build_a_shared_checkout_once(tmp_path, monkeypatch):
+    builds, both = [], threading.Barrier(2)
+
+    def cargo(command, cwd, check):
+        builds.append((cwd / "src/lib.rs").read_bytes())
+        time.sleep(0.5)
+        (cwd / "target/release").mkdir(parents=True, exist_ok=True)
+        (cwd / "target/release/libpenguin_rtl_math.so").touch()
+
+    monkeypatch.setattr(penguin_model, "penguin_root", lambda: tmp_path)
+    monkeypatch.setattr(penguin_model, "penguin_identity", lambda root: both.wait())
+    monkeypatch.setattr(penguin_numerics, "subprocess", SimpleNamespace(run=cargo))
+    monkeypatch.setattr(penguin_numerics.ct, "CDLL", lambda path: SimpleNamespace(**{
+        f"prm_{name}": SimpleNamespace() for name in ("binary", "unary", "row_sum", "column_sum", "pack", "unpack", "matmul")}))
+    with ThreadPoolExecutor(2) as runs:
+        list(runs.map(lambda _: penguin_numerics.library.__wrapped__(), range(2)))
+    assert builds == [penguin_numerics._SOURCE.read_bytes()]
+
+
+def test_a_rebuild_replaces_the_record_whole(tmp_path, monkeypatch):
+    binary = fake_binary(tmp_path, REPORT)
+    monkeypatch.setattr(penguin_model, "BUILD", ["sh", "-c", "! flock -n target/atlas-build.lock true"])  # held while it builds
+    receipt = binary.with_suffix(".build.json")
+    receipt.write_text("before")
+    with receipt.open() as reader:
+        penguin_model.build_runner(tmp_path)
+        assert reader.read() == "before"  # a run that has opened the record still reads one whole record
+    assert json.loads(receipt.read_text()) == penguin_model._record(binary)
 
 
 def test_in_window_transfers_pass_and_are_recorded():
