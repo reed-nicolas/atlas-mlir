@@ -181,19 +181,24 @@ SILU = (("subtract", 0x8000, 0), ("maximum", 1, 0xC2B0), ("exp", 2), ("bias", 3,
 
 def _with_lanes(design, text, lanes, returned=()):
     """A grid with lanes behind its chains, lane by lane over all chains as Merlin places them. The values at the places in
-    `returned` leave the program beside the last ones."""
+    `returned` leave the program beside the last ones. The lanes before one that reads "gate" stand behind the first half
+    of the chains. That one and the later ones stand behind the second half, and only the values of these leave."""
     module = ir.parse(text)
     entry, none = ir.entry_function(module), DenseArrayBase.from_list(i64, [])
     block = entry.body.block
     values = [[value] for value in block.last_op.operands]
+    gates = values[:len(values) // 2] if any("gate" in lane for lane in lanes) else []
+    lines = gates or values
     for name, *operands in lanes:
         semantics = design.numerics["elementwise"][name]
         attributes = {"unit": StringAttr(design.name), "mapping": StringAttr(name), "kind": StringAttr("elementwise"),
                       "sites": ArrayAttr([]), "resident": none, "resident_results": none}
-        for line in values:
+        if "gate" in operands:
+            lines = values = values[len(gates):]
+        for n, line in enumerate(lines):
             kind = line[0].type
-            read = [block.insert_arg(kind, len(block.args)) if v == "port" else line[v] if v <= len(lanes) else v
-                    for v in operands]
+            read = [block.insert_arg(kind, len(block.args)) if v == "port" else gates[n][-1] if v == "gate" else
+                    line[v] if v <= len(lanes) else v for v in operands]
             tiles = [v for v in read if not isinstance(v, int)]
             body = Block(arg_types=[kind] * len(tiles))
             args = iter(body.args)
