@@ -2531,6 +2531,22 @@ def test_a_pack_far_from_the_scale_of_its_chain_stays_outside_the_loop(pack):
         assert count and (_looped(program, program.dispatches, capacity) is not None) == joins, code
 
 
+@pytest.mark.parametrize("lanes", [SILU, SILU[:-1], ()])
+@pytest.mark.parametrize("leaves, more", [(None, 2), ("product", 1), ("gate", 0)])
+def test_a_loop_multiplies_two_of_its_chains(pack, lanes, leaves, more):
+    """The loop ends where one more of its values would leave, behind the packs, the products, or the lanes of each chain."""
+    module, _, made = _packed_between(design, pack, 2, 16, 30, (*lanes, ("scale", 0, "gate")))
+    entry = ir.entry_function(module)
+    product, = made[0].owner.operands
+    entry.body.block.last_op.operands = made + {None: [], "product": [product], "gate": [product.owner.operands[1]]}[leaves]
+    entry.update_function_type()
+    program, capacity = PlacedProgram(ir.print_generic(module), design), image_capacity(design)
+    loop, *others = plan_images(program, capacity)
+    chains = _looped(program, [program.dispatches[i] for i in loop], capacity)
+    assert sum(chain["hands"] for chain in chains) == (16 if more else 0)
+    assert sum(len(chain["tail"]) for chain in chains) == 16 * (len(lanes) + more) and bool(others) == (more < 2)
+
+
 def test_a_loop_whose_packs_no_run_can_check_gives_them_back(cases, pack, tmp_path, capsys):
     """A lane that makes every code zero hides what the loop packs. Its packs then get images of their own."""
     module, _, made = _packed_between(design, pack, 2, 16, 8, (("scale", 0, 0x3F80), ("scale", 1, 0x8000)))
