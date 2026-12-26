@@ -1,6 +1,6 @@
 """Join images made of a few real instruction words, and refuse the joins that would run wrong."""
 import os
-from dataclasses import make_dataclass
+from dataclasses import make_dataclass, replace
 from pathlib import Path
 import re
 import struct
@@ -12,7 +12,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    BANKS, SLOT_BYTES, WINDOW, check_kept, join_images, launch_groups, link_launch,
+    BANKS, SLOT_BYTES, WINDOW, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
     moved_transfers, odd_inputs, place_launches, reach, symbol)
 
 BASE = 0x90000000
@@ -1015,6 +1015,71 @@ def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
     planted = table | dict.fromkeys([(one, 1), (last, 1)], (WINDOW.base + 1024, kept))
     with pytest.raises(ValueError, match="image one runs over a tile that waits in VMEM"):
         check_kept(groups, images, planted, design)
+
+
+def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design, monkeypatch):
+    """VMEM has two whole slots here, and three tiles of image two wait there together. A LUI alone states its result."""
+    monkeypatch.setattr(launch_link, "WINDOW", replace(WINDOW, capacity_bytes=2 * SLOT_BYTES))
+    groups = launches_of(["%r = one(%y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%c = two(%x, %y)", "",
+                          "%d = last(%a, %b)", "%e = last(%c, %d)"], dict(one=(1, 1), two=(2, 1), last=(2, 1)), ["%r", "%e"])
+    images = dict(one=(program(design, 1), None), two=(program(design, 2), None), last=(program(design, 2), None))
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    held = lambda images, moves, **more: sorted(
+        at - WINDOW.base for call, places in kept_tiles(groups, images, moves, **more).items() for at in places.values())
+    assert len({*held(images, moves)}) == 2
+    assert {*held(images, moves, odd=(odd := {}))} == {0, 2048, 4096, 6144} and odd == {"two": {2}, "last": {0}}
+    # Without the ADDI, the moved words cannot state the place, and the launch is refused.
+    ready = {name: (reach(IMAGE(image.code, image.abi), odd.get(name, ()), design), None) for name, (image, _) in images.items()}
+    assert ["reached" in ready["two"][0].abi[role][0] for role in ("inputs", "outputs")] == [False, True]
+    calls = [call for group in groups for call in group]
+    # The order of the images and their words are those of the deploy, which fills the launches in three steps.
+    assert fill_launches(calls, {name: (IMAGE(image.code, image.abi), None) for name, (image, _) in images.items()}, 1 << 17,
+                         design, moves)[1] == ready
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in ready.items()}
+    table, _ = place_launches(groups, ready, moves)
+    with pytest.raises(ValueError, match="does not use its slot"):
+        [link_launch(group, images, design, table) for group in groups]
+    launches = [link_launch(group, ready, design, table) for group in groups]
+    assert len({port["address"] for port in launches[0].kept}) == 3
+    assert run_launches(launches, X, Y) == [[Y], [X]]
+
+
+@pytest.mark.parametrize("spare", [0, 3])
+def test_the_addis_for_the_middle_of_a_slot_cost_no_launch(design, spare):
+    """The loop needs %b 2,048 bytes behind %a, so image two would state its result with an ADDI, in SPARE more words. If they
+    do not fit, they would push %b out of its launch, where it is the only output, which has to go to DRAM."""
+    (calls,) = launches_of(["%r = two(%x, %y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%c, %d = loop(%a, %b)"],
+                           dict(two=(2, 1), loop=(2, 2)), ["%r", "%c", "%d"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
+    capacity = 3 * len(images["two"][0].code) + 4 * spare
+    groups, ready = fill_launches(calls, images, capacity, design, moves := {})
+    first = launch_groups(calls, images, capacity, design)
+    assert first == [calls[:3], calls[3:]] and len(groups) == 2
+    assert (ready == images) == (not spare) and moves == {
+        name: launch_link._can_move(name, image, design) for name, (image, _) in ready.items()}
+    assert bool(kept_tiles(groups, ready, moves)) == bool(spare)
+
+
+def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch):
+    """The loop reads two tiles as one range, which two images stored each in a slot of its own."""
+    (calls,) = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
+                           dict(one=(1, 1), loop=(2, 2)), ["%r", "%c", "%d"])
+    images = dict(one=(program(design, 1), None), loop=(looped(design, apart=SIZE), None))
+    moves = {}
+    groups = launch_groups(calls, images, 1 << 17, design, moves)
+    assert groups == [calls[:3], calls[3:]]
+    groups, _ = fill_launches(calls, images, 1 << 17, design, moves)
+    assert groups == [calls]
+    # Planted, the joined launch keeps no tile, so it would not come out again.
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest: kept_tiles(groups, *rest) if len(groups) > 1 else {})
+    assert fill_launches(calls, images, 1 << 17, design, moves)[0] == [calls[:3], calls[3:]]
+    monkeypatch.undo()
+    table, _ = place_launches([calls], images, moves)
+    check_kept([calls], images, table, design)
+    launch = link_launch(calls, images, design, table)
+    first, second = (table[call, 1] for call in calls[1:3])
+    assert second == (first[0] + SIZE, launch_link.KEPT) and len(launch.kept) == 2
 
 
 @pytest.mark.parametrize("launches, layout, reached, kept", [

@@ -56,7 +56,8 @@ class Launch:
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
-                    reached=[[i for i, port in enumerate(abi["inputs"]) if "reached" in port] for abi in self.ports],
+                    reached=[[i for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "reached" in port]
+                             for abi in self.ports],
                     sha256=sha256(self.code).hexdigest())
 
 
@@ -297,13 +298,16 @@ def _launches(groups, images):
             for number, calls in enumerate(groups) if symbol(calls[0]) in images]
 
 
-def kept_tiles(groups, images, moves, constants=frozenset()):
+def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
     """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
     last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
     the root of their time come first, and those without room stay in DRAM. No tile is in a bank while an image runs that may
     use this bank itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+
+    One LUI without an ADDI states only whole slots. With ODD, a piece that finds none can also start in the middle of a slot,
+    and ODD takes the ports that need an ADDI for that, by image.
     """
     # TAKEN has the places that are in use at each image, and LEFT the number of pieces that each launch stores in DRAM.
     launches, pieces, users, taken, left = _launches(groups, images), [], {}, [], Counter()
@@ -319,7 +323,7 @@ def kept_tiles(groups, images, moves, constants=frozenset()):
                         users.setdefault(value, []).append((len(pieces), offset))
                     stores = [number] if any(i >= len(call.arguments) for i in piece) else []
                     left.update(stores)
-                    pieces.append((call, start, stores, len(taken), rows))
+                    pieces.append((call, start, stores, len(taken), rows, piece))
             own = moves[symbol(call)]
             taken.append([(WINDOW.base + bank.start, len(bank)) for bank in BANKS if own is None or bank in own])
     pools, seen = [], set()
@@ -328,9 +332,9 @@ def kept_tiles(groups, images, moves, constants=frozenset()):
             continue
         at, todo, tiles, bare, good, moved = {first: 0}, [first], {}, [], True, 0
         while todo:
-            call, start, _, now, rows = pieces[n := todo.pop()]
+            call, start, _, now, rows, piece = pieces[n := todo.pop()]
             if start in (moves[symbol(call)] or ()):
-                bare.append(at[n])
+                bare.append((at[n], symbol(call), piece))
             for value, offset, port in rows:
                 place, moved = at[n] + offset, moved + port["bytes"]
                 *tile, begin, end = tiles.get(value, (place, port["bytes"], _form(port), now, now))
@@ -344,24 +348,31 @@ def kept_tiles(groups, images, moves, constants=frozenset()):
         seen |= at.keys()
         low = min(at.values())
         rows = [(place - low, size, begin, end) for place, size, _, begin, end in tiles.values()]
-        if good and moved and not any((place - low) % SLOT_BYTES for place in bare) and not any(
+        if good and moved and not any(
                 one < two + size and two < one + room and begin <= until and since <= end
                 for (one, room, begin, end), (two, size, since, until) in combinations(rows, 2)):
             top = max(place + size for place, size, *_ in rows)
             time = max(end for *_, end in rows) - min(begin for *_, begin, _ in rows) + 1
             # Counted on three large programs, neither the whole time nor no time keeps more traffic in VMEM than its root.
-            pools.append((moved / _whole(top) / time ** .5, top, SLOT_BYTES if bare else SLOT_BYTES // 2, rows,
+            pools.append((moved / _whole(top) / time ** .5, top, [(place - low, *port) for place, *port in bare], rows,
                           [(*pieces[n][:3], place - low) for n, place in at.items()]))
     held = {}
-    for _, top, step, rows, places in sorted(pools, key=lambda pool: -pool[0]):
-        base = WINDOW.base
-        for low, high in sorted({(start - place - size, start + room - place) for place, size, begin, end in rows
-                                 for used in taken[begin:end + 1] for start, room in used}):
-            if low < base < high:
-                base = -(-high // step) * step
+    for _, top, bare, rows, places in sorted(pools, key=lambda pool: -pool[0]):
+        spans = sorted({(start - place - size, start + room - place) for place, size, begin, end in rows
+                        for used in taken[begin:end + 1] for start, room in used})
+        for step in (SLOT_BYTES, SLOT_BYTES // 2) if bare else (SLOT_BYTES // 2,):
+            base = WINDOW.base
+            for low, high in spans:
+                if low < base < high:
+                    base = -(-high // step) * step
+            far = [port for place, *port in bare if (base + place) % SLOT_BYTES]
+            if fits := base + top <= WINDOW.end and (not far or odd is not None):
+                break
         stored = Counter(number for _, _, stores, _ in places for number in stores)
-        if base + top <= WINDOW.end and all(left[number] > count for number, count in stored.items()):
+        if fits and all(left[number] > count for number, count in stored.items()):
             left -= stored
+            for name, piece in far:
+                odd.setdefault(name, set()).update(piece)
             for place, size, begin, end in rows:
                 for used in taken[begin:end + 1]:
                     used.append((base + place, size))
@@ -396,14 +407,15 @@ def check_kept(groups, images, table, design):
     return waits
 
 
-def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset()):
+def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset(), stay={}):
     """Keep each host call alone and fill launches with adjacent images up to CAPACITY bytes of program.
 
     An image that needs a tensor of the launch in another layout or in another range starts the next one, since the host
     carries it there. One that reads the same tensor in two layouts or places runs alone, where each port has a place
     of its own. One whose addresses cannot be followed runs alone and keeps them. The loops of a launch, which alone run
     long, stay below the cycles that a launch may take. MOVES takes what `_can_move` returns for each image. One of
-    CONSTANTS ends no launch, since each of its layouts has a place of its own.
+    CONSTANTS ends no launch, since each of its layouts has a place of its own, and neither does a tile that STAY of
+    `kept_tiles` has.
     """
     groups, room, cycles, forms, places = [], 0, 0, {}, _Places()
     moves, walked = {} if moves is None else moves, {}
@@ -421,7 +433,8 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
             moves[name] = walked[same]
         bare = moves[name]
         own = _constants(call, image, constants, moves)
-        fixed, held = {start: (0, LOADED) for start, *_ in own}, {i for _, _, piece, _ in own for i in piece}
+        fixed = {start: (0, LOADED) for start, *_ in own} | {start: (0, KEPT) for start in stay.get(call, ())}
+        held = {i for start, _, piece in _pieces(image.abi) if start in fixed for i in piece}
         rows = [row for i, row in enumerate(_forms(call, image)) if i not in held]
         alone = len(set(rows)) != len(dict(rows)) or bare is None
         cycles += (own_cycles := image.abi.get("loop", {}).get("cycles", 0))
@@ -435,6 +448,42 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
         forms.update(rows)
         room -= len(image.code)
     return groups
+
+
+def fill_launches(calls, images, capacity, design, moves, constants=frozenset()):
+    """Return the launches of `launch_groups`, and IMAGES with the ADDIs that their places need, so that these words count.
+
+    The first launches show which tiles find a place only in the middle of a slot. These ports get their ADDIs, unless the
+    words then cost a launch. On chip, where CAPACITY is 0, no tile stays in VMEM.
+    """
+    images = dict(images)
+
+    def filled(odd, stay={}):
+        for name, numbers in odd.items():
+            if len((ready := reach(images[name][0], numbers, design)).code) <= capacity:
+                images[name] = ready, images[name][1]
+                moves.pop(name, None)
+        return launch_groups(calls, images, capacity, design, moves, constants, stay)
+
+    def settled(odd):
+        """A tile that stays in VMEM ends no launch. Other launches can keep other tiles, so new ones count only if their own
+        tiles lead to them again, and if they are not more."""
+        groups = filled(odd)
+        again = filled({}, kept_tiles(groups, images, moves, constants))
+        same = again == filled({}, kept_tiles(again, images, moves, constants))
+        return again if same and len(again) <= len(groups) else groups
+
+    first = filled(odd_inputs(calls, images))
+    if not capacity:
+        return first, images
+    kept_tiles(first, images, moves, constants, odd := {})
+    before = dict(images), dict(moves)
+    groups = settled(odd)
+    if len(groups) > len(first):
+        images.update(before[0])
+        moves.update(before[1])
+        groups = settled({})
+    return groups, images
 
 
 def _can_move(name, image, design):
@@ -474,8 +523,8 @@ def odd_inputs(calls, images):
     return found
 
 
-def reach(image, inputs, design):
-    """Return IMAGE with an ADDI behind each LUI that alone states the address of one of INPUTS, so that these ports can lie
+def reach(image, numbers, design):
+    """Return IMAGE with an ADDI behind each LUI that alone states the address of a port in NUMBERS, so that these ports can lie
     at any place.
 
     A port whose LUI also serves another one, or has no place for an ADDI behind it, stays as it is, and so does an image
@@ -494,15 +543,16 @@ def reach(image, inputs, design):
               if name in checker._SCALAR_LOADS or n == 1 and name in _BRANCHES}
     single = {stated[0]: used for stated, used in users.items() if len(stated) == 1}
     fixed = {row for pc, used in single.items() if len(used) > 1 or pc in barred for row in used}
-    lone = {pc: row[2] for pc, (row, *_) in single.items() if row and row not in fixed and row[2] in inputs}
+    lone = {pc: row[2] for pc, (row, *_) in single.items() if row and row not in fixed and row[2] in numbers}
     bare, code = sorted(lone), []
     for pc, word in enumerate(words):
         if word & 0x7F in (0x63, 0x6F):  # A branch goes past the new words between it and its target.
             to = pc + transfer.distance(word)
             word = transfer.aimed(word, to + bisect_left(bare, to) - pc - bisect_left(bare, pc))
         code += [word, transfer.NOP | (word & 0xF80) | (word & 0xF80) << 8] if pc in lone else [word]
-    marked = [dict(p, reached=True) if i in lone.values() else p for i, p in enumerate(image.abi["inputs"])]
-    return replace(image, code=struct.pack(f"<{len(code)}I", *code), abi=dict(image.abi, inputs=marked))
+    marked = [dict(p, reached=True) if i in lone.values() else p for i, p in enumerate(ports)]
+    abi = dict(image.abi, inputs=marked[:(count := len(image.abi["inputs"]))], outputs=marked[count:])
+    return replace(image, code=struct.pack(f"<{len(code)}I", *code), abi=abi)
 
 
 def _walk(code, abi, design, spans=None):
