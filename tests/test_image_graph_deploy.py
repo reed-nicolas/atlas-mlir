@@ -333,8 +333,8 @@ def test_deploy_refuses_a_launch_that_reads_a_place_which_nothing_wrote(cumsum, 
         deploy(cumsum.root, out=tmp_path / "deployment")
 
 
-def test_connected_groups_match_the_planner_and_a_wrong_admission_ends_the_link(cumsum, tmp_path, monkeypatch, capsys):
-    """Merlin groups the calls on both sides of the host sum as the planner here does, and no other cut hides a wrong one."""
+def test_image_groups_match_the_planner_and_a_wrong_admission_is_reported(cumsum, tmp_path, monkeypatch, capsys):
+    """Merlin groups the calls on both sides of the host sum as the planner here does, and no cut hides a wrong group."""
     from atlas_mlir import image_graph
     from atlas_mlir_native.export_capture import capture
     from merlin.oot.repository import hooks
@@ -352,7 +352,7 @@ def test_connected_groups_match_the_planner_and_a_wrong_admission_ends_the_link(
     small = {**capacity, "frame_bytes": 4 * capacity["slot_bytes"]}
     assert image_graph.declared_images(program, small) is None
 
-    # A check that admits a run which does not fit ends the deploy, at the frame or at the compiler.
+    # A check that admits a run which does not fit ends the deploy at the frame. At the compiler the refusal is printed.
     def link(name):
         source = tmp_path / "lowered/forward/interface.mlir"
         return image_graph.link(source, tmp_path / name, design=design, design_path=SPEC,
@@ -369,7 +369,7 @@ def test_connected_groups_match_the_planner_and_a_wrong_admission_ends_the_link(
     monkeypatch.setattr(image_graph, "compile_oot", refuse)
     with pytest.raises(RuntimeError, match="exceeds selected instruction memory"):
         link("words")
-    assert "cut again" not in capsys.readouterr().err
+    assert "atlas_image_0 is cut again, the compiler refused it: emitted image exceeds" in capsys.readouterr().err
 
 
 def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
@@ -2691,6 +2691,7 @@ def test_link_gathers_the_lanes_with_their_own_images(tmp_path, monkeypatch):
         raise LookupError([sliced.count('"func.call"') for sliced in slices])
 
     monkeypatch.setattr(image_graph, "_parallel", stop)
+    monkeypatch.setattr(image_graph, "plan_images", None)  # Merlin groups these calls by the policy, so no planner runs.
     with pytest.raises(LookupError) as found:
         image_graph.link(source, tmp_path / "out", design=design, design_path=SPEC, context=context)
     assert found.value.args[0] == [2, 2]

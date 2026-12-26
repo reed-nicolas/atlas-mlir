@@ -777,11 +777,12 @@ def order_by_plan(module, plan):
 
 
 def declared_images(program, capacity):
-    """The images that Merlin makes of the program by the placement policy, or None if some run needs a cut."""
-    policy = hooks.load(ROOT, manifest.load(ROOT)).plan["placement"]
-    if not policy.get("connected_groups"):
+    """The images that Merlin makes of the program by the placement policy, or None if some run needs a cut or a loop."""
+    images = hooks.load(ROOT, manifest.load(ROOT)).plan["placement"].get("images")
+    if not images:
         return None
-    groups = program.connected_groups(lambda rows: len([*_runs(rows, capacity)]) == 1 and _fits(program, rows, capacity))
+    # Only the planner knows the native loops, so a run that needs one is refused here.
+    groups = program.image_groups(images, lambda rows: rows[-1].is_move or _fits(program, rows, capacity))
     if sum(map(len, groups)) < len(program.dispatches):
         return None
     return {group: f"atlas_image_{n}" for n, group in enumerate(groups)}
@@ -1065,9 +1066,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     planned = selection is None
     program = PlacedProgram(_to_plan(source, capacity if planned else None), design)
     if planned:
-        declared = declared_images(program, capacity)
-        program, selection = _ordered(program, declared or plan_images(program, capacity), design)
-        planned = declared is None  # A declared image that the compiler refuses ends the deploy. No other cut replaces it.
+        program, selection = _ordered(program, declared_images(program, capacity) or plan_images(program, capacity), design)
     if not selection:
         raise ValueError("an Atlas deploy requires at least one placed image")
     for indices in selection:

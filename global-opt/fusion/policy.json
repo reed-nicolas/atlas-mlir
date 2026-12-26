@@ -1,5 +1,9 @@
 {
   "schema": "merlin.oot.placement",
-  "placement": {"prefer": "largest", "automatic": {}, "connected_groups": true},
-  "why": "Select the largest region admitted by the bound numerical contract and storage guards. Where every connected run of calls fits an image, make one image of each. Otherwise atlas-mlir plans them all."
+  "placement": {
+    "prefer": "largest",
+    "automatic": {},
+    "images": {"members": "adjacent", "own_image": ["separate_port_types", "moves"], "capacity": "image_capacity"}
+  },
+  "why": "Select the largest region admitted by the bound numerical contract and storage guards. Neighbouring calls share an image, except the kinds that need their own, where their ports fit the declared frame. Otherwise atlas-mlir plans the whole program, as for a native loop."
 }
