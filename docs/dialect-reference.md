@@ -108,7 +108,7 @@ the IR or its order.
 | Scalar controls | `x10..x26`, or `x18..x26` when a pack needs `x10..x17`; `x27` is the copy temporary |
 | DMA immediates | none: an `i32` constant used only as a DMA address or size is built in the launch's command register |
 | Pack scratch | VMEM words `32768..33279`; input indices below 64 |
-| Boundary tiles | VMEM bank 0 stages inputs, bank 1 outputs |
+| Boundary tiles | VMEM bank 0 stages inputs, bank 2 outputs |
 
 A register is reused once its value is dead. A DMA-loaded tile takes its
 registers where lowering stages it: right before its first use, a later launch
