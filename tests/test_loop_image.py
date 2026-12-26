@@ -14,7 +14,7 @@ import tracemalloc
 from types import SimpleNamespace
 
 import pytest
-from atlas_mlir.image_graph import HELD_LINES, TOO_LARGE
+from atlas_mlir.image_graph import HELD_LINES, image_capacity, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native.launch_link import BANKS, _can_move, join_images, move_ports, port_addresses, port_moves
 from merlin.contracts import isa, load_design
@@ -280,9 +280,10 @@ def test_a_loop_keeps_the_scale_of_every_pack(tmp_path, shape, code, loops, dens
 @pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True)])
 def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias):
     # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots, and a round has a product for each
-    # held tile. The planner (`_held` in atlas_mlir.image_graph) takes up to 12 held lines, and this is that edge.
+    # held tile. The planner (`_held` in atlas_mlir.image_graph) takes up to 12 held lines, and this is the edge that a
+    # loop has after a refusal.
     limits = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
-    steps = math.isqrt(limits["max_work"]) // (11 * held + 6)
+    steps = image_capacity(design())["block_words"] * 4 // 5 // (11 * held + 6)
     assert held <= HELD_LINES and held * (steps + 5) * limits["register_bytes"] <= limits["loop_spill_window_bytes"]
     virtual, abi = lower(tmp_path, rectangle(held + 1, held, steps, bias=bias, relu=True))
     assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
