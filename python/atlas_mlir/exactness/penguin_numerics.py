@@ -31,14 +31,16 @@ def library() -> ct.CDLL:
     cache = root / "target/atlas-rtl-math-ffi" / key
     built = cache / "target/release/libpenguin_rtl_math.so"
     if not built.exists():
-        (cache / "src").mkdir(parents=True, exist_ok=True)
-        (cache / "src/lib.rs").write_bytes(source)
-        (cache / "Cargo.toml").write_text(
-            '[package]\nname = "penguin_rtl_math"\nversion = "0.1.0"\nedition = "2024"\n\n'
-            '[lib]\ncrate-type = ["cdylib"]\n\n[workspace]\n\n'
-            f'[dependencies]\nrtl-math = {{ path = "{root / "rtl-math"}" }}\n')
-        subprocess.run(["cargo", "build", "--release", "--offline", "--quiet",
-                        "--target-dir", str(cache / "target")], cwd=cache, check=True)
+        with penguin_model.build_lock(root):
+            if not built.exists():  # another run may have built it
+                (cache / "src").mkdir(parents=True, exist_ok=True)
+                (cache / "src/lib.rs").write_bytes(source)
+                (cache / "Cargo.toml").write_text(
+                    '[package]\nname = "penguin_rtl_math"\nversion = "0.1.0"\nedition = "2024"\n\n'
+                    '[lib]\ncrate-type = ["cdylib"]\n\n[workspace]\n\n'
+                    f'[dependencies]\nrtl-math = {{ path = "{root / "rtl-math"}" }}\n')
+                subprocess.run(["cargo", "build", "--release", "--offline", "--quiet",
+                                "--target-dir", str(cache / "target")], cwd=cache, check=True)
     lib = ct.CDLL(str(built))
     p16, p8 = ct.POINTER(ct.c_uint16), ct.POINTER(ct.c_uint8)
     lib.prm_binary.argtypes = [ct.c_uint32, p16, p16, p16, ct.c_size_t]

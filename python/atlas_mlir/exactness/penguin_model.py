@@ -17,7 +17,9 @@ Environment: ATLAS_PENGUIN_ROOT names the clean checkout at PENGUIN_PIN; the bin
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import fcntl
 from functools import lru_cache
 from hashlib import file_digest, sha256
 import json
@@ -70,15 +72,28 @@ def verify_runner(path):
     return record["sha256"]
 
 
+@contextmanager
+def build_lock(root):
+    """Hold the only build in a checkout that several runs share."""
+    (root / "target").mkdir(exist_ok=True)
+    with (root / "target/atlas-build.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def build_runner(root):
     _check_source(root)
-    subprocess.run(BUILD, cwd=root, check=True)
-    _check_source(root)
-    binary = root / RUNNER
-    probe = _probe(str(binary), binary.stat().st_mtime_ns)
-    if probe["hardware"] != "atlas" or probe["numerics"] != "rtl":
-        raise ValueError("Penguin must use Atlas RTL numerics")
-    binary.with_suffix(".build.json").write_text(json.dumps(_record(binary)) + "\n")
+    with build_lock(root):
+        subprocess.run(BUILD, cwd=root, check=True)
+        _check_source(root)
+        binary = root / RUNNER
+        probe = _probe(str(binary), binary.stat().st_mtime_ns)
+        if probe["hardware"] != "atlas" or probe["numerics"] != "rtl":
+            raise ValueError("Penguin must use Atlas RTL numerics")
+        # Runs read the record without the lock, so it is never there in part.
+        temporary = binary.with_suffix(".build.json.tmp")
+        temporary.write_text(json.dumps(_record(binary)) + "\n")
+        temporary.replace(binary.with_suffix(".build.json"))
 
 
 _UNIT = re.compile(r"^  (\S+):\n    Instructions: (\d+)\n    Busy Cycles:  (\d+)\n", re.MULTILINE)
