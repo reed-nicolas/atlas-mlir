@@ -40,7 +40,7 @@ from atlas_mlir_native import export_capture
 from atlas_mlir_native.export_capture import (_hardware_outputs, _Reference, _tile_identity, capture, check_recipe,
                                               FrozenLinear, quantizer, resolve_unit)
 from atlas_mlir_native.export_loader import load_export
-from atlas_mlir_native.launch_link import _walk
+from atlas_mlir_native.launch_link import _walk, in_place
 from atlas_mlir_native.pack_lane import pack_bf16_lane
 from collections import Counter
 from copy import deepcopy
@@ -51,6 +51,7 @@ from merlin.compiler.interface.elementwise import recognize
 from merlin.compiler.interface.tiles import reference_recipe
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository import hooks
+from merlin.runtime.device_image import load_image
 from placed_text import rewrite
 from safetensors.torch import load_file
 
@@ -479,10 +480,12 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
         assert digest(tile / "compile.json") == image["compile_sha256"]
         assert digest(tile / "input.mlir") == image["input_sha256"] == gate["input_sha256"]
         binary, = record["instruction_images"]
-        # The packaged image is the one compiled alone, but for the words that set the addresses of its constants.
-        alone = tmp_path / str(fixture) / "compiled"
-        code, abi = (alone / "program.bin").read_bytes(), json.loads((alone / "abi.json").read_text())
-        assert digest(tile / "program.bin") == sha256(code).hexdigest() == gate["device_image"]["sha256"]
+        # The packaged image is the one compiled alone, with an ADDI for each tile that it reads in place, but for the words
+        # that set the addresses of its constants.
+        alone, (launch,) = load_image(tmp_path / str(fixture) / "compiled/compile.json", design), evidence["launches"]
+        assert digest(tile / "program.bin") == sha256(alone.code).hexdigest() == gate["device_image"]["sha256"]
+        ready = in_place(alone, dict(launch["in_place"][0]), design)
+        code, abi = ready.code, ready.abi
         deployment = json.loads((root / "kit/application/deployment.json").read_text())
         launched, = deployment["provider"]["images"]
         packaged, arena = (root / "kit/application" / launched["path"]).read_bytes(), deployment["resident"]
@@ -496,7 +499,8 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
             assert checks == [digest(root / "placed" / label / "0/verification.json")]
         for label in ("positive", "negative"):
             timing, = json.loads((root / f"placed/{label}.json").read_text())
-            assert timing["cycles"] == evidence["runs"][label]["cycles"]
+            # Each ADDI for a tile in place is one more word of the packaged program, and one more cycle.
+            assert timing["cycles"] + (len(code) - len(alone.code)) // 4 == evidence["runs"][label]["cycles"]
         assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
         assert record["byte_flip"]["changed_byte_count"] == 1
 
