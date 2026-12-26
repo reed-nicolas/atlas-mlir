@@ -119,8 +119,12 @@ def penguin_identity(root: Path | None = None) -> dict:
 def _probe(binary: str, _mtime: int) -> dict:
     with tempfile.TemporaryDirectory(prefix="penguin-probe-") as scratch:
         report = Path(scratch) / "probe.json"
-        subprocess.run([binary, "--seed", str(REGISTER_SEED), "--json", str(report)],
-                       check=True, capture_output=True, text=True, timeout=60)
+        try:
+            subprocess.run([binary, "--seed", str(REGISTER_SEED), "--json", str(report)],
+                           check=True, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"{binary} did not report its configuration in 300 s, before any image ran. "
+                             "Run it again when the host and its disks are less busy") from None
         data = json.loads(report.read_text())
     return dict(hardware=data["hardware"], numerics=data["numerics"], tile=data["tile"])
 
