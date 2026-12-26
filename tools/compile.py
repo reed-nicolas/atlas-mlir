@@ -547,7 +547,8 @@ def check_loop(tile_ir, image, abi):
             return timing
     n = min(hidden)
     does = "computes" if abi["outputs"][n]["dtype"] == "bf16" else "packs"
-    raise ValueError(f"no operands show whether the looped image {does} its result {n} right")
+    raise ValueError(f"no operands show whether the looped image {does} its result {n} right "
+                     f"(budget=loop-check-operand-sets, limit={run + 1}, used={run + 1})")
 
 
 def check_calls(design, before, after, abi):
@@ -683,7 +684,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
             run = subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                                   src, "-o", dest], cwd=work, stderr=subprocess.PIPE, text=True)
-            if run.returncode not in handled:  # The planner reads every error in this text as a refusal of the image.
+            if run.returncode not in handled:  # An answered refusal stays out, since the planner reads its code.
                 sys.stderr.write(run.stderr)
             run.check_returncode()
             passes.extend(name.partition("=")[0] for name in names)
@@ -767,7 +768,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         )
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
-            raise ValueError("emitted image exceeds selected instruction memory capacity")
+            raise ValueError("emitted image exceeds selected instruction memory capacity "
+                             f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words.
         called = places = None
