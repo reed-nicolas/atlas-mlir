@@ -102,6 +102,54 @@ def _routines(words):
     return calls, inside
 
 
+def _runs_written_out(words):
+    """Write out the calls of runs, which have a NOP in the delay slot. A run is the words up to its JALR. It can call the
+    routine of a transfer, but no other run."""
+    def need(good, pc, why):
+        if not good:
+            raise ValueError(f"word {pc}: {why}")
+
+    jumps = {pc: pc + distance(word) for pc, word in enumerate(words) if word & 0x7F in (_JAL, _BRANCH)}
+    calls = {pc: to for pc, to in jumps.items() if words[pc] & 0x7F == _JAL and words[pc] >> 7 & 31 and words[pc + 1:pc + 2] == [NOP]}
+    if not calls:
+        return words, range(len(words))
+    ends, inside = {}, {}
+    for pc, first in calls.items():
+        back = _JALR | (link := words[pc] >> 7 & 31) << 15 | 1 << 20
+        end = ends.get(first) or next((at for at in range(max(first, 0), len(words)) if words[at] == back), None)
+        need(end is not None and first > 1 and words[end + 1:end + 2] == [NOP] and pc - 1 not in jumps, pc, "a JAL that links calls no run")
+        need(words[first - 1] in _HALTS and first - 2 not in jumps or words[first - 2] & 0x707F == _JALR
+             or words[first - 2] & 0xFFF == _JAL, first, "the word before a run runs on into it")
+        need(not any(word >> 7 & 31 == link and word & 0x7F in (0x13, 0x33, 0x37, 0x03, _JAL) for word in words[first:end]), pc, "a run changes its link")
+        ends[first] = end
+    for first, end in ends.items():
+        for at in range(first, end + 2):
+            need(inside.setdefault(at, first) == first and at not in calls, at, "two runs share a word, or one calls another")
+    for pc, to in jumps.items():
+        need(pc in calls or inside.get(pc) == inside.get(to) or words[pc + 1:pc + 2] == [SLOT], pc, "a jump into or out of a run")
+    flat, origin, aims, starts = [], [], [], {}
+
+    def put(pc, here):
+        here[pc] = len(flat)
+        if pc in jumps and pc not in calls:
+            aims.append((len(flat), jumps[pc], here))
+        flat.append(NOP if pc in calls or pc in inside and pc in ends.values() else words[pc])
+        origin.append(pc)
+
+    for pc in range(len(words)):
+        if pc not in inside:
+            put(pc, starts)
+            if (first := calls.get(pc - 1)) is not None:
+                own = {}
+                for at in range(first, ends[first] + 2):
+                    put(at, own)
+    starts[len(words)] = len(flat)
+    for at, to, here in aims:
+        need(to in here or to in starts, origin[at], "redirect leaves the program")
+        flat[at] = aimed(flat[at], here.get(to, starts.get(to)) - at)
+    return flat, origin
+
+
 def written_out(words, once=False):
     """Return the words with each call replaced by its routine, and the word that each of them comes from.
 
@@ -110,6 +158,7 @@ def written_out(words, once=False):
     """
     if not any(word & 0x707F == _JALR for word in words):
         return list(words), range(len(words))
+    words, places = _runs_written_out(list(words))
     calls, inside = _routines(words)
     flat, origin, starts = [], [], {}
     for pc, word in enumerate(words):
@@ -132,4 +181,4 @@ def written_out(words, once=False):
                 flat[at] = aimed(words[pc], starts[target] - at)
             except ValueError as error:
                 raise ValueError(f"word {pc}: {error}") from None
-    return flat, origin
+    return flat, [places[pc] for pc in origin]
