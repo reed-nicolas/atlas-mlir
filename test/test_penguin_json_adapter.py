@@ -95,6 +95,15 @@ def test_run_program_passes_the_seed_and_reads_the_report(tmp_path):
     assert [row["op"] for row in run.dma] == ["load", "store"] and run.dram == [bytes(16)]
 
 
+def test_a_probe_that_takes_too_long_names_the_binary(monkeypatch):
+    def waits(command, **options):
+        raise penguin_model.subprocess.TimeoutExpired(command, options["timeout"])
+
+    monkeypatch.setattr(penguin_model.subprocess, "run", waits)
+    with pytest.raises(ValueError, match="/slow/npu-model-rs did not report its configuration in 300 s"):
+        penguin_model._probe("/slow/npu-model-rs", 0)
+
+
 def test_in_window_transfers_pass_and_are_recorded():
     rt = runtime()
     rt.check_dma(REPORT["dma"] + [dict(op="load", mem="dram", addr=BASE + WINDOW, vmem=0, bytes=ARENA, cycle=20)], active=0x200)

@@ -6,8 +6,10 @@ import argparse
 from hashlib import sha256
 import inspect
 import json
+import math
 import os
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
@@ -216,9 +218,19 @@ def _execute_penguin(executable, code, abi, inputs, outputs, max_cycles, timeout
         command = [str(executable), "program.bin", *["--interlocked"] * (not strict), "--max-cycles", str(max_cycles),
                    "--vmem", "vmem.bin@0", f"--{kind}", f"input.bin@{offset}", f"--dump-{kind}", f"output.bin@{offset}:{len(frame)}",
                    "--json", "timing.json"]
+        # TIMEOUT is CPU time, since a busy host slows a run that works. One that only waits ends on the clock.
+        limited = ["sh", "-c", 'ulimit -S -t "$0"; exec "$@"', str(math.ceil(timeout)), *command]
         with cpu_pool.slot(1, label="Atlas Penguin image"):
-            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=timeout,
-                                    env=cpu_pool.child_env(), check=False)
+            try:
+                result = subprocess.run(limited, cwd=root, capture_output=True, text=True, timeout=5 * timeout,
+                                        env=cpu_pool.child_env(), check=False)
+            except subprocess.TimeoutExpired:
+                result = None
+        if result is None or result.returncode == -signal.SIGXCPU:
+            limit = f"{5 * timeout} s on the clock" if result is None else f"{timeout} s of CPU time"
+            raise ValueError(f"Penguin did not finish the image of {len(code)} bytes (sha256 {_sha(code)[:16]}) in {limit}. "
+                             + ("Run it again when the host and its disks are less busy" if result is None else
+                                f"The image runs too long, although Penguin stops it after {max_cycles} cycles"))
         if result.returncode:
             kind = Refused if strict and "schedule error" in result.stderr else ValueError
             raise kind(f"Atlas Penguin model failed: {result.stderr[-2000:]}")

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import runpy
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -10,7 +11,7 @@ from merlin.contracts import isa, load_design
 import tools
 
 tools.__path__ = [str(Path(__file__).resolve().parents[1] / "tools")]  # Merlin has a folder of this name too.
-from tools import transfer_calls
+from tools import check_compiled_tile, transfer_calls
 from tools.atlas_issue_rules_table import OUTPUT, RELEASES, check_releases, read_table, render, verify
 from tools.check_delay_floors import check_floors, floors
 from tools.transfer_calls import LOAD, SLOT, call, routine
@@ -304,6 +305,29 @@ def test_a_failure_is_one_line_with_its_type_and_its_whole_reason(monkeypatch, t
     monkeypatch.setattr(sys, "argv", ["compile.py", "slice.mlir", "--context", "c", "--out", "o", "--native-bin", "b"])
     with pytest.raises(SystemExit, match="^Atlas compile error in slice.mlir: " + line):
         main()
+
+
+def test_the_limit_of_a_penguin_run_is_cpu_time_and_names_its_image(monkeypatch, tmp_path):
+    def run(body):
+        penguin = tmp_path / "penguin"
+        penguin.write_text(f"#!{sys.executable}\nimport json, shutil, time\n{body}\n")
+        penguin.chmod(0o755)
+        ports = [[dict(index=0, address=0x90000000 + at, bytes=2048, dtype="bf16", layout="row_major")] for at in (0, 2048)]
+        abi = dict(schema="atlas.oot.tile-abi.v1", inputs=ports[0], outputs=ports[1])
+        return check_compiled_tile._execute_penguin(penguin, bytes(8), abi, [bytes(2048)], [bytes(2048)], 9, 1)
+
+    timing = dict(stop="halt", halt="ecall", error=None, hardware="atlas", numerics="rtl", cycles=5)
+    done = f"shutil.copy('input.bin', 'output.bin'); json.dump({timing}, open('timing.json', 'w'))"
+    assert run(f"time.sleep(1.5); {done}") == ([bytes(2048)], timing)  # slower than its limit, but it works
+    with pytest.raises(ValueError, match=r"the image of 8 bytes \(sha256 af5570f5a1810b7a\) in 1 s of CPU time"):
+        run("while True: pass")
+
+    def waits(command, **options):
+        raise subprocess.TimeoutExpired(command, options["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", waits)
+    with pytest.raises(ValueError, match="in 5 s on the clock. Run it again when the host"):
+        run(done)
 
 
 @pytest.mark.parametrize("unit, distance", [(0, 63), (1, 32)])
