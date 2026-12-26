@@ -192,7 +192,7 @@ def check_resident_counters(label, published, execution, counters):
 
 def run_case(label, payload, library, deployment, images, plans, expected, output, fill=b"\0", arena=b"", *,
              atlas_root):
-    from penguin_runtime import PenguinFunctionalRuntime, resident_schedule
+    from penguin_runtime import GARBAGE, PenguinFunctionalRuntime, resident_schedule
 
     host, device = memory_windows(deployment)
     base, size = host["address"], host["bytes"]
@@ -203,8 +203,14 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     if device != host and any(payload[device_range]):
         raise AssertionError("payload writes the device window through the host map")
     output.mkdir(parents=True, exist_ok=True)
-    ct.memset(base, 0, size)
-    ct.memmove(base, payload, len(payload))
+    # The loader clears what lies between the buffers. Here that is garbage, so that a copy which the host leaves out shows
+    # even if its bytes are zero.
+    ct.memset(base, GARBAGE if device == host else 0, size)
+    for row in ([*deployment["inputs"], *deployment.get("state_inputs", []), *deployment["outputs"],
+                 *filter(None, [deployment.get("parameters")])]
+                if device == host else [dict(address=base, bytes=len(payload))]):
+        first = row["address"] - base
+        ct.memmove(row["address"], payload[first:first + row["bytes"]], row["bytes"])
     staging = (fill * (device["bytes"] // len(fill) + 1))[:device["bytes"]]
     if device != host and any(staging):
         ct.memmove(device["address"], staging, device["bytes"])

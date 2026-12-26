@@ -502,9 +502,90 @@ def test_deploy_refuses_a_copy_that_only_the_board_would_get_wrong(cumsum, tmp_p
                             authored_application._TRANSFER.replace(layout, "  whole |= direct;\n" + layout))
     else:
         monkeypatch.setattr(authored_application, "_placed_source", while_it_runs)
-    with pytest.raises(Refusal, match="bound model execution refused"):
+    with pytest.raises(Refusal, match="bound model execution refused" + (" by a memory fault" if fault != "layout" else "; see")):
         deploy(cumsum.root, out=tmp_path / "deployment")
+    log = (tmp_path / "deployment/exact.log").read_text()
+    assert fault != "layout" or "positive execution differs from frozen expected output" in log
+
+
+class _Sum(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, y):
+        return self.linear(x) + y
+
+
+@pytest.mark.parametrize("skip", (False, True))
+def test_deploy_refuses_a_host_that_leaves_out_an_operand_of_zeros(tmp_path, monkeypatch, skip):
+    """The zeros of the checked inputs would hide it, since the loader clears the ports."""
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    copy = "    if (transfer(ctx, ports[operand->port].address,"
+    assert authored_application._MOVE.count(copy) == 1
+    if skip:
+        monkeypatch.setattr(authored_application, "_MOVE", authored_application._MOVE.replace(copy, """
+    const uint8_t *tile = (const uint8_t *)tiles[operand->tile] + operand->first;
+    if (write && !tile[0] && !memcmp(tile, tile + 1, unit * operand->used - 1)) continue;
+""" + copy))
+    cases = [(torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),
+              torch.zeros(32, 32, dtype=torch.bfloat16)) for seed in (41, 42)]
+    if not skip:
+        _deploy_first(tmp_path, module=_Sum, cases=cases)
+        return
+    with pytest.raises(Refusal, match="bound model execution refused"):
+        _deploy_first(tmp_path, module=_Sum, cases=cases)
     assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+
+
+class _Again(torch.nn.Module):
+    """Both launches give the same tile if only the last row of the input is not zero, since the sum then changes nothing.
+
+    The output never uses the result of the first launch.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(2))
+        self.second.weight.data = self.linear.weight.data.clone()
+
+    def forward(self, x):
+        return self.second(torch.cumsum(torch.cat((x, self.linear(x))), -2)[:32])
+
+
+@pytest.mark.parametrize("fault", (None, "unused", "early", "late", "unwaited"))
+def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(tmp_path, monkeypatch, fault):
+    """A result copied before its wait, which no output uses or which equals the last one, or an equal operand after its start."""
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir_native import authored_application
+
+    write, launches = authored_application._placed_source, []
+    wait = "  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);\n"
+
+    def last(*args, **more):
+        text = write(*args, **more)
+        launches.append(args[1])
+        ports = "reads" if fault == "late" else "writes"
+        copy, = (line for line in text.splitlines(True) if line.startswith(f"  if (move(ctx, ports, {ports}, "))
+        assert text.count(wait) == 1
+        if not fault or len(launches) != (1 if fault == "unused" else 2):
+            return text
+        return text.replace(wait, "") if fault == "unwaited" else text.replace(copy, "").replace(wait, copy + wait)
+
+    monkeypatch.setattr(authored_application, "_placed_source", last)
+    cases = [(torch.zeros(32, 32, dtype=torch.bfloat16),) for _ in range(2)]
+    for seed, (x,) in enumerate(cases):
+        x[31] = torch.randn(32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed))
+    if fault:
+        with pytest.raises(Refusal, match="bound model execution refused by a memory fault"):
+            _deploy_first(tmp_path, module=_Again, cases=cases)
+        assert "RUN negative" not in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        _deploy_first(tmp_path, module=_Again, cases=cases)
+    first, second = (launch.outputs for launch in launches)
+    assert [port["address"] for _, port in first] == [port["address"] for _, port in second]
 
 
 class _Planes(torch.nn.Module):

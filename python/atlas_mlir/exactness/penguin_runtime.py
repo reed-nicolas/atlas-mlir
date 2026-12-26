@@ -19,6 +19,7 @@ import ctypes as ct
 from collections import Counter
 from hashlib import sha256
 import json
+import mmap
 from pathlib import Path
 import re
 
@@ -113,6 +114,11 @@ def resident_schedule(deployment):
     return dict(starts=schedule, imem_words=imem_words)
 
 
+# Large in BF16, since an addition would hide a small number.
+GARBAGE = 0x7F
+LIBC = ct.CDLL(None, use_errno=True)
+
+
 class PenguinFunctionalRuntime:
     """The generated host's callback ABI, with every launch executed by penguin-perfmodel."""
 
@@ -162,7 +168,9 @@ class PenguinFunctionalRuntime:
         if load > memory_bytes or store > self.staging_bytes:
             raise ValueError("DMA bounds exceed mapped device memory")
         self.dma_window = dma_window(self.base, load, store, memory=dma_memory)
-        # With DIRECT access the host copies to and from its own memory at these addresses, and no callback sees it.
+        # With DIRECT access the host copies to and from its own memory at these addresses, and no callback sees it. That
+        # memory is locked while a launch runs.
+        self.direct = direct
         self.memory = (memoryview((ct.c_ubyte * memory_bytes).from_address(self.base)).cast("B") if direct
                        else bytearray([0xa5]) * memory_bytes)
         self.vmem = bytearray([penguin_model.VMEM_FILL]) * penguin_model.VMEM_BYTES
@@ -220,10 +228,14 @@ class PenguinFunctionalRuntime:
         self.polls += 1
         if self.polls == 1:
             return 0
-        for first, data in self.stored:
-            self.memory[first:first + len(data)] = data
+        self._protect(mmap.PROT_READ | mmap.PROT_WRITE)
         self.running = False
         return 3 if self.errors else 5
+
+    def _protect(self, access):
+        """Set the host's ACCESS to the memory that it shares with the device. With 0, PROT_NONE, a host that touches it faults."""
+        if self.direct and LIBC.mprotect(ct.c_void_p(self.base), ct.c_size_t(len(self.memory)), access):
+            raise OSError(ct.get_errno(), "mprotect of the shared window failed")
 
     def write(self, _, address, word):
         if 0x20000 <= address < 0x40000:
@@ -250,9 +262,10 @@ class PenguinFunctionalRuntime:
             self.errors.append(f"unexpected launch CSR {address:#x}:{word}")
             return
         self.starts += 1
-        self.polls, self.running, self.stored = 0, True, []
+        self.polls, self.running = 0, True
         try:
             self._launch()
+            self._protect(0)
         except Exception as error:
             self.errors.append(repr(error))
             try:
@@ -332,8 +345,8 @@ class PenguinFunctionalRuntime:
             self.vmem[first:first + size] = run.vmem[0][first:first + size]
         actual = (run.dram if kind == "dram" else run.vmem)[0]
         check_immutable_memory(initial, actual, self.ranges[digest])
-        # The chip reads after the start and writes before the halt, so the poll that reports the halt stores the results.
-        self.stored = [(first, actual[first:last]) for first, last in self.ranges[digest]]
+        for first, last in self.ranges[digest]:
+            self.memory[first:last] = actual[first:last]
         for key in ("load", "store"):
             self.dma[key] += listed[key]
         hashes = (dict(active_window_base=self.base, active_window_bytes=active,
@@ -421,6 +434,8 @@ class PenguinFunctionalRuntime:
 
     def finish(self):
         after = penguin_model.penguin_identity(self.model_root)
+        if self.running:
+            self.errors.append("the host did not wait for the last launch")
         if self.residency is not None and self.starts != len(self.residency["starts"]):
             self.errors.append(f"{self.starts} starts differ from the published resident schedule's "
                                f"{len(self.residency['starts'])}")

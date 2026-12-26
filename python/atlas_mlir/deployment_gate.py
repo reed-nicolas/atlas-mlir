@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -450,7 +451,9 @@ def exact(context):
         output.rename(context['out'] / 'exact-first-flip')
         (context['out'] / 'exact.log').rename(context['out'] / 'exact-first-flip.log')
     if completed.returncode:
-        raise Refusal('bound model execution refused; see ' + str(context['out'] / 'exact.log'))
+        fault = ' by a memory fault, as when the host touches the window while a launch runs'
+        raise Refusal('bound model execution refused' + fault * (completed.returncode == -signal.SIGSEGV)
+                      + '; see ' + str(context['out'] / 'exact.log'))
     record = _json(receipt)
     if record.get('checker_sha256') != hashes[str(checker)] or record.get('bundle_manifest_sha256') != digest(context['bundle'] / 'manifest.json'):
         raise Refusal('checker or bundle identity differs from execution receipt')
