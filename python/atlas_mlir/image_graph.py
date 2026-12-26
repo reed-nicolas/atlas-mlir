@@ -87,8 +87,9 @@ def image_capacity(design, onchip=False):
             "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
             "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
             "held_bytes": abi["register_bytes"] * abi["fp8_register_count"],
-            # An estimate of the planner and no limit of the compiler, whose timing check shares its work among all blocks.
-            "block_words": math.isqrt(abi["max_work"]),
+            # An estimate of the planner and no limit of the compiler, whose timing check compares each two words of a block
+            # once and shares its work among all blocks. `_recut` makes smaller loops of one that the compiler refuses.
+            "block_words": math.isqrt(3 * abi["max_work"] // 2),
             "separate_port_types": programming["separate_port_types"], **loop}
 
 
@@ -804,9 +805,9 @@ def _ordered(program, plan, design):
 
 def _recut(program, selection, refused, capacity):
     """Cut each refused image in two at the chain end nearest its middle. A loop loses its packs first, and then the lanes
-    behind its chains. One without them becomes straight-line images. These can list their dispatches in another order, as
-    the images of plan_images do. A planned image of several dispatches is cut again for every counted budget, in at most 2N - R
-    groups for N dispatches in R images."""
+    behind its chains. One without them becomes loops with a fifth fewer words in a round, or else straight-line images.
+    These can list their dispatches in another order, as the images of plan_images do. A planned image of several dispatches
+    is cut again for every counted budget, in at most 2N - R groups for N dispatches in R images."""
     groups = []
     for indices, symbol in sorted(selection.items()):
         if symbol not in refused:
@@ -822,6 +823,10 @@ def _recut(program, selection, refused, capacity):
                 continue
             if end < len(rows):  # Then the lanes behind its chains do.
                 cuts = [0, *(end + cut for cut in _cuts(program, rows[end:], capacity))]
+                groups += [indices[a:b] for a, b in zip(cuts, cuts[1:])]
+                continue
+            less = {**capacity, "block_words": capacity["block_words"] * 4 // 5}
+            if len(cuts := _loop_cuts(program, rows, chains, less) or ()) > 2:
                 groups += [indices[a:b] for a, b in zip(cuts, cuts[1:])]
                 continue
             cuts = _cuts(program, rows, capacity)

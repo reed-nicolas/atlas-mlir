@@ -416,6 +416,15 @@ def test_a_refused_image_is_halved_between_chains():
     assert pieces(_framed(capacity, 9)) == [4, 4, 4, 4]
 
 
+def test_a_refused_loop_with_a_long_round_becomes_smaller_loops():
+    program, capacity = PlacedProgram(_grid(design, 2, 2, 400), design), image_capacity(design)
+    loop, = plan_images(program, capacity)
+    # One row of two chains has more ports than the frame of straight code, so each half is a loop.
+    halves = list(_recut(program, {loop: "loop"}, {"loop"}, capacity))
+    assert halves == [loop[:800], loop[800:]]
+    assert all(_looped(program, [program.dispatches[i] for i in half], capacity) for half in halves)
+
+
 @pytest.mark.parametrize("key", ["frame_bytes", "frame_guard_bytes"])
 def test_a_design_with_another_frame_than_the_native_compiler_is_refused(key):
     other = copy.deepcopy(design)
