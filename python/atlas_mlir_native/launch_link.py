@@ -296,13 +296,14 @@ def _launches(groups, images):
             for number, calls in enumerate(groups) if symbol(calls[0]) in images]
 
 
-def kept_tiles(groups, images, moves, constants=frozenset()):
+def kept_tiles(groups, images, moves, constants=frozenset(), final=True):
     """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
     last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
     the root of their time come first, and those without room stay in DRAM. No tile is on a byte while an image runs that may
-    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output, unless the
+    launches are not FINAL, since an image that stores one can still join them.
     """
     # TAKEN has the places that are in use at each image, and LEFT the number of pieces that each launch stores in DRAM.
     launches, pieces, users, taken, left = _launches(groups, images), [], {}, [], Counter()
@@ -358,7 +359,7 @@ def kept_tiles(groups, images, moves, constants=frozenset()):
             if low < base < high:
                 base = -(-high // step) * step
         stored = Counter(number for _, _, stores, _ in places for number in stores)
-        if base + top <= WINDOW.end and all(left[number] > count for number, count in stored.items()):
+        if base + top <= WINDOW.end and (not final or all(left[number] > count for number, count in stored.items())):
             left -= stored
             for place, size, begin, end in rows:
                 for used in taken[begin:end + 1]:
@@ -452,9 +453,11 @@ def fill_launches(calls, images, capacity, design, moves, constants=frozenset())
     groups = filled()
     if not capacity:
         return groups
-    again = filled(kept_tiles(groups, images, moves, constants))
-    fits = groups != again and len(again) <= len(groups) and again == filled(kept_tiles(again, images, moves, constants))
-    return again if fits else groups
+    for final in False, True:
+        again = filled(kept_tiles(groups, images, moves, constants, final))
+        if len(again) <= len(groups) and again == filled(kept_tiles(again, images, moves, constants)):
+            return again
+    return groups
 
 
 def _can_move(name, image, design):

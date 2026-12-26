@@ -1113,23 +1113,28 @@ def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
         check_kept(groups, images, planted, moves)
 
 
-def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch):
-    """The loop reads two tiles as one range, which two images stored each in a slot of its own."""
-    (calls,) = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
-                           dict(one=(1, 1), loop=(2, 2)), ["%r", "%c", "%d"])
+@pytest.mark.parametrize("first", [["%r = one(%y)"], []])
+def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch, first):
+    """The loop reads two tiles as one range, which two images stored each in a slot of its own. Without FIRST their launch
+    stores nothing else, so it can only leave them in VMEM once the loop has joined it."""
+    (calls,) = launches_of([*first, "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
+                           dict(one=(1, 1), loop=(2, 2)), [*(["%r"] if first else []), "%c", "%d"])
     images = dict(one=(program(design, 1), None), loop=(looped(design, apart=SIZE), None))
     moves = {}
     groups = launch_groups(calls, images, 1 << 17, design, moves)
-    assert groups == [calls[:3], calls[3:]]
+    assert groups == [calls[:-1], calls[-1:]]
     assert fill_launches(calls, images, 1 << 17, design, moves) == [calls]
     # Planted, the joined launch keeps no tile, so it would not come out again.
     monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest: kept_tiles(groups, *rest) if len(groups) > 1 else {})
-    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls[:3], calls[3:]]
+    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls[:-1], calls[-1:]]
+    # Planted, a launch has to store a piece in DRAM already while the launches are filled.
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda *given: kept_tiles(*given[:4]))
+    assert len(fill_launches(calls, images, 1 << 17, design, moves)) == (1 if first else 2)
     monkeypatch.undo()
     table, _ = place_launches([calls], images, moves)
     check_kept([calls], images, table, moves)
     launch = link_launch(calls, images, design, table)
-    first, second = (table[call, 1] for call in calls[1:3])
+    first, second = (table[call, 1] for call in calls[-3:-1])
     assert second == (first[0] + SIZE, launch_link.KEPT) and len(launch.kept) == 2
 
 
