@@ -51,7 +51,7 @@ from atlas_mlir.torchao import activate
 from atlas_mlir_native import authored_application, export_loader, launch_link
 from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
-from atlas_mlir_native.launch_link import in_place, launch_groups, odd_inputs
+from atlas_mlir_native.launch_link import in_place, launch_groups, odd_ports
 from atlas_mlir_native.virtual_quantizer import peaks
 from merlin.compiler.placement import outlined
 from merlin.oot import repository
@@ -2402,7 +2402,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
-    images |= {name: (in_place(images[name][0], steps, design),) for name, steps in odd_inputs(calls, images).items()}
+    images |= {name: (in_place(images[name][0], steps, design),) for name, steps in odd_ports(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 
