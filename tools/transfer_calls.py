@@ -89,6 +89,15 @@ def _bounded(words, jumps, first):
                           or words[first - 2] & 0xFFF == _JAL)
 
 
+def _is_routine(body, link):
+    if len(body) != SIZE:
+        return False
+    half, host, local, again, left = (word >> 7 & 31 for word in body[:5])
+    dram, vmem, size = (body[at] >> 15 & 31 for at in (1, 2, 4))
+    registers = dram, vmem, size, link, half, host, local, left, again
+    return len({0, *registers}) == 10 and body == routine(body[6] & STORE, registers)
+
+
 def _runs(words):
     """Return {call: first word of its run} and {word in a run: first word}, and refuse a run that a check could not follow."""
     jumps = _jumps(words)
@@ -99,6 +108,7 @@ def _runs(words):
         if first not in links:
             last = next((at for at in range(max(first, 0), len(words)) if words[at] == _JALR | link << 15 | 1 << 20), -1)
             _need(first <= last and words[last + 1:last + 2] == [NOP], pc, "a JAL that links calls no run")
+            _need(not _is_routine(words[first:last + 2], link), pc, "a call of a routine has another word in its delay slot")
             _need(_bounded(words, jumps, first), first, "the word before a run runs on into it")
             for at in range(first, last + 2):
                 _need(at not in inside and at not in calls, at, "a run holds another one or its call")
@@ -119,11 +129,7 @@ def _routines(words):
     returns = {pc for pc, word in enumerate(words) if word & 0x707F == _JALR}
     for pc, first in calls.items():
         body = words[max(first, 0):first + SIZE]
-        _need(len(body) == SIZE, pc, "a JAL that links calls no routine")
-        half, host, local, again, left = (word >> 7 & 31 for word in body[:5])
-        dram, vmem, size = (body[at] >> 15 & 31 for at in (1, 2, 4))
-        registers = dram, vmem, size, words[pc] >> 7 & 31, half, host, local, left, again
-        _need(len({0, *registers}) == 10 and body == routine(body[6] & STORE, registers), pc, "a JAL that links calls no routine")
+        _need(_is_routine(body, words[pc] >> 7 & 31), pc, "a JAL that links calls no routine")
         # In numbers of its own, since the comparison above would follow a fault in `routine`.
         _need(body[-2] == 0x100067 | (words[pc] >> 7 & 31) << 15, pc, "a routine returns to another word than the one behind the slot")
         _need(words[pc + 1:pc + 2] == [SLOT] and not {pc - 1} & {*jumps, *returns}, pc, "a call has another word in its delay slot, or is in one")
