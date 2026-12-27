@@ -1051,7 +1051,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     moves = {}
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = frozenset(() if onchip else (v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"))
-    program = list(block.ops)[:-1]
+    # A host step whose results are all views or constants has no code, so it is not a step of its own.
+    program = [call for call in list(block.ops)[:-1] if symbol(call) in images or any(
+        v not in views and i not in regions[symbol(call)]["constant_results"] for i, v in enumerate(call.results))]
     # These words are there before the launches are filled, so that they count.
     steps_of = odd_inputs(program, images)
     for call in () if onchip else program:
@@ -1063,9 +1065,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     for name, wanted in steps_of.items():
         if len((ready := in_place(images[name][0], wanted, design)).code) <= capacity:
             images = images | {name: (ready, images[name][1])}
-    groups = fill_launches(program, images, capacity, design, moves, fixed)
+    groups = fill_launches(program, images, capacity, design, moves, fixed, views)
     if not onchip:
-        groups, images = fill_half_slots(groups, program, images, capacity, design, moves, fixed)
+        groups, images = fill_half_slots(groups, program, images, capacity, design, moves, fixed, views)
     # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
     join, join_source = None, _join_source
     if not direct_ports(case.outputs, returned):
@@ -1091,8 +1093,6 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:
             made = [v for i, v in enumerate(made) if v not in views and i not in regions[name]["constant_results"]]
-            if not made:
-                continue
         reads = list(dict.fromkeys(slots[at] for v in used for at, *_ in views.get(v) or [(v,)]))
         pointers = {slot: i for i, slot in enumerate(reads)}
         writes = [parameter(f"call_{index}_{i}", v) for i, v in enumerate(made)]

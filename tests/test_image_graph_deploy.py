@@ -540,6 +540,44 @@ def test_deploy_refuses_a_host_that_leaves_out_an_operand_of_zeros(tmp_path, mon
     assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
 
 
+class _Rows(torch.nn.Module):
+    """A later product reads rows of the first one, which the host only puts next to rows of the input, or also adds up."""
+
+    def __init__(self, sum):
+        super().__init__()
+        self.linear, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.sum = sum
+
+    def forward(self, x, y):
+        first = self.linear(x)
+        rows = torch.cat((y, first[:16]))
+        third = self.third(first)
+        return self.second(rows.cumsum(0) if self.sum else rows) + third
+
+
+@pytest.mark.parametrize("sum, planted, lengths", [(False, False, [2, 1]), (True, False, [1, 1, 1, 1, 1]), (False, True, [3])],
+                         ids=("rows", "sum", "planted"))
+def test_a_launch_goes_on_over_a_host_step_without_code(tmp_path, monkeypatch, sum, planted, lengths):
+    capacity, fill, seen = image_graph.image_capacity, authored_application.fill_launches, []
+
+    def filled(*args):
+        """If PLANTED, the last product stands in the launch that makes its rows."""
+        groups = fill(*args[:-1], {} if planted else args[-1])
+        seen.append([len(group) for group in groups])
+        return groups
+
+    monkeypatch.setattr(authored_application, "fill_launches", filled)
+    # The sum of both products has an image of its own.
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *args: dict(
+        capacity(*args), frame_bytes=_framed(capacity(*args), 4)["frame_bytes"]))
+    if planted:  # The host cannot name the rows before the launch.
+        with pytest.raises(KeyError):
+            _deploy_first(tmp_path, module=lambda: _Rows(sum), shapes=[(32, 32), (16, 32)])
+    else:
+        exact(_deploy_first(tmp_path, module=lambda: _Rows(sum), shapes=[(32, 32), (16, 32)]))
+    assert seen == [lengths]
+
+
 class _Again(torch.nn.Module):
     """Both launches give the same tile if only the last row of the input is not zero, since the sum then changes nothing.
 
@@ -782,7 +820,7 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     # The last 8 columns of 72 are no whole rows of a tile, so the region still makes their tiles, and else it has no work.
     assert sorted(set(read)) == [(0, 2 * width), (64, 2 * width)]
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
-    assert ("atlas_phase_0(" in driver) == (width == 72)
+    assert ("atlas_phase_1(" in driver) == (width == 72)
 
 
 class _Joined(torch.nn.Module):
