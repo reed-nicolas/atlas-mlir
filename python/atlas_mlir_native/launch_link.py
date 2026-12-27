@@ -57,6 +57,7 @@ class Launch:
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
                     reached=[[[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                              for abi in self.ports],
+                    **({"lowered": low} if any(low := ["lowered" in abi for abi in self.ports]) else {}),
                     sha256=sha256(self.code).hexdigest())
 
 
@@ -305,13 +306,14 @@ def _launches(groups, images):
             for number, calls in enumerate(groups) if symbol(calls[0]) in images]
 
 
-def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
+def kept_tiles(groups, images, moves, constants=frozenset(), odd=None, final=True):
     """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
     last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
     the root of their time come first, and those without room stay in DRAM. No tile is on a byte while an image runs that may
-    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output, unless the
+    launches are not FINAL, since an image that stores one can still join them.
 
     One LUI without an ADDI states only whole slots. With ODD, a piece that finds none can also start in the middle of a slot,
     and ODD takes the ports that need an ADDI for that, by image.
@@ -375,7 +377,7 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
             if fits := base + top <= WINDOW.end and (not far or odd is not None):
                 break
         stored = Counter(number for _, _, stores, _ in places for number in stores)
-        if fits and all(left[number] > count for number, count in stored.items()):
+        if fits and (not final or all(left[number] > count for number, count in stored.items())):
             left -= stored
             for name, piece in far:
                 odd.setdefault(name, set()).update(piece)
@@ -493,33 +495,26 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
     return groups
 
 
-def fill_launches(calls, images, capacity, design, moves, constants=frozenset()):
+def fill_launches(calls, images, capacity, design, moves, constants=frozenset(), final=True):
     """Return the launches of `launch_groups`, filled once more, since a tile that stays in VMEM ends none.
 
     Other launches can keep other tiles, so the new ones count only if their own tiles lead to them again, and if they are not
-    more. On chip, where CAPACITY is 0, no tile stays in VMEM.
+    more. On chip, where CAPACITY is 0, no tile stays in VMEM. FINAL is for the tiles that lead to them, see `kept_tiles`.
     """
     filled = lambda stay=None: launch_groups(calls, images, capacity, design, moves, constants, stay)
     groups = filled()
     if not capacity:
         return groups
-    again = filled(kept_tiles(groups, images, moves, constants))
+    again = filled(kept_tiles(groups, images, moves, constants, None, final))
     fits = groups != again and len(again) <= len(groups) and again == filled(kept_tiles(again, images, moves, constants))
     return again if fits else groups
 
 
 def fill_half_slots(groups, calls, images, capacity, design, moves, constants=frozenset()):
     """Return the launches and IMAGES with the ADDIs that let more tiles stay in VMEM, if that is better than GROUPS of
-    `fill_launches` by the number of launches and then by the bytes that go over DRAM. The ADDIs are not worth a tie."""
-    kept_tiles(groups, images, moves, constants, odd := {})
-    made, moved, traffic = {}, dict(moves), {}
-    for name, ports in odd.items():
-        image = in_place(images[name][0], dict.fromkeys(ports, 0), design)
-        if (len(images[name][0].code) < len(image.code) <= capacity
-                and (row := _can_move(name, image, design))[0] is not None):
-            made[name], moved[name] = (image, images[name][1]), row
-    if not made:
-        return groups, images
+    `fill_launches` by the number of launches and then by the bytes that go over DRAM. The ADDIs are not worth a tie.
+    Then do the same with the loops that can leave bank 3 to more tiles, and only those stay `lowered` that this needs."""
+    refused = {}
 
     def cost(groups, images, moves):
         held, moved = kept_tiles(groups, images, moves, constants), 0
@@ -534,12 +529,68 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
             moved += sum(size for start, size in traffic[id(image)].items() if start not in held.get(call, {}))
         return len(groups), moved
 
-    ready = images | made
-    again = fill_launches(calls, ready, capacity, design, moved, constants)
-    if cost(again, ready, moved) >= cost(groups, images, moves):
-        return groups, images
-    moves.update(moved)
-    return again, ready
+    for low in False, True:
+        ready, moved, traffic = dict(images), dict(moves), {}  # An image of the other round can be gone, and its id reused.
+        if low:
+            hope = {name: (bare, below) for name, (bare, own) in moves.items() if (below := _below(own, design))}
+            # A tile that stays now only with a new ADDI may find that the ADDI has no place.
+            more, now = (kept_tiles(groups, images, rows, constants, odd, False) for rows, odd in ((moves | hope, {}), (moves, None)))
+            if not hope or all(held.keys() <= now.get(call, {}).keys() for call, held in more.items()):
+                break
+            for name in hope:
+                try:
+                    ready[name], moved[name] = (lowered(images[name][0], design), images[name][1]), hope[name]
+                except ValueError as error:
+                    print(f"image {name} stays in bank 3, {error}", flush=True)
+        kept_tiles(groups, ready, moved, constants, odd := {}, not low)
+        for name, ports in odd.items():
+            image = in_place(ready[name][0], dict.fromkeys(ports - refused.get(name, set()), 0), design)
+            if (len(ready[name][0].code) < len(image.code) <= capacity
+                    and (row := _can_move(name, image, design))[0] is not None):
+                ready[name], moved[name] = (image, images[name][1]), row
+        if ready == images or cost(again := fill_launches(calls, ready, capacity, design, moved, constants, not low),
+                                   ready, moved) >= cost(groups, images, moves):
+            refused = odd
+            continue
+        if low:
+            held = kept_tiles(again, ready, moved, constants)
+            for name in hope:
+                if kept_tiles(again, ready, moved | {name: moves[name]}, constants) == held:
+                    ready[name], moved[name] = images[name], moves[name]
+            if not any("lowered" in image.abi for image, _ in ready.values()):
+                break
+        groups, images = again, ready
+        moves.update(moved)
+    return groups, images
+
+
+def _below(own, design):
+    """Return the bytes that an image with its OWN ones uses once it is `lowered`, or None if they are in bank 1, where other
+    images have their outputs, or do not end in bank 3."""
+    bank = design.software["configuration"]["vmem_bank_bytes"]
+    if own and 3 * bank < own[-1][1] < 4 * bank and not any(start < 2 * bank and bank < end for start, end in own):
+        return sorted([*((start, min(end, 3 * bank)) for start, end in own if start < 3 * bank),
+                       *((max(start - 2 * bank, bank), end - 2 * bank) for start, end in own if end > 3 * bank)])
+
+
+def lowered(image, design):
+    """Return IMAGE with its bytes of bank 3 in bank 1, or raise if its DMAs and its accesses to VMEM are not the same ones in
+    the same order then. The LUIs of bank 3 move, in words. One can also lead to another bank, state bytes, or be an offset in
+    DRAM. One that is data moves too, and only the run of the linked launch with the real inputs finds that."""
+    bank, spans = design.software["configuration"]["vmem_bank_bytes"], []
+    words = [word - bank // 2 if word & 0x7F == 0x37 and bank * 3 // 4 <= word & ~0xFFF < bank else word
+             for word, in struct.iter_unpack("<I", image.code)]
+    low = replace(image, code=struct.pack(f"<{len(words)}I", *words), abi=dict(image.abi, lowered=True))
+    transfers = _walk(image.code, image.abi, design, spans.append)
+    wanted = iter([(start - 2 * bank * (start >= 3 * bank), end - 2 * bank * (end > 3 * bank)) for start, end in spans])
+
+    def follow(span):
+        if span != next(wanted, ()):
+            raise ValueError(f"an access would come to {span}")
+
+    if _walk(low.code, low.abi, design, follow) != transfers or next(wanted, ()):
+        raise ValueError("a DMA would come to another place, or an access is missing")
+    return low
 
 
 def _can_move(name, image, design):
@@ -551,7 +602,7 @@ def _can_move(name, image, design):
         raise RuntimeError(f"the design has {size} bytes of VMEM, and the exactness model {WINDOW.capacity_bytes}")
     constants, bare, spans, own, home = {}, set(), set(), [], _homes(image.abi)
     try:
-        for constant, address, _ in _walk(image.code, image.abi, design, spans):
+        for constant, address, _ in _walk(image.code, image.abi, design, spans.add):
             (word, *low), value = constant
             address = home(constant, address)
             start = next((start for start, end in pieces if start <= address < end), None)
@@ -665,8 +716,8 @@ def in_place(image, wanted, design):
 
 def _walk(code, abi, design, spans=None, sites=None):
     """Run the scalar words of an image, and return (constant, address, bytes) for each DMA that it executes, in order. SPANS
-    takes the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each constant
-    serves each (call of a run or None, word with a DMA or call that has one).
+    is called with the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each
+    constant serves each (call of a run or None, word with a DMA or call that has one).
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
@@ -749,7 +800,7 @@ def _walk(code, abi, design, spans=None, sites=None):
             result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), False
         if spans is not None and (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
-            spans.add(span)
+            spans(span)
         for field in ("rs1", "rs2", "host_address_register"):
             if row.get(field) in registers:
                 registers[row[field]] = (*registers[row[field]][:2], False)
@@ -836,9 +887,9 @@ def by_call(transfers, ports):
     return ordered
 
 
-def moved_transfers(transfers, moves, ports=()):
+def moved_transfers(transfers, moves, ports=(), low=False):
     """Return the DMAs that an image ran as (operation, address, VMEM address, bytes) at its launch addresses. PORTS has the
-    launch's ports, of which some are read in place."""
+    launch's ports, of which some are read in place. An image that is LOW has the last three of the six banks two banks lower."""
     port, moved = _ports(moves), []
     placed = {old: new for (old, *_), new in zip(moves, ports) if "reserved" in new}
     for row in transfers:
@@ -850,7 +901,8 @@ def moved_transfers(transfers, moves, ports=()):
             half = found[1] // 2
             line, byte = (offset % half // 32, offset // half * 32 + offset % 32) if _halves(new) else divmod(offset, 64)
             offset = line * new["step"] + byte
-        moved.append((row["op"], found[2] + offset, row["vmem"], size))
+        down = WINDOW.capacity_bytes // 3 if low and row["vmem"] >= WINDOW.capacity_bytes // 2 else 0
+        moved.append((row["op"], found[2] + offset, row["vmem"] - down, size))
     return moved
 
 
@@ -906,7 +958,7 @@ def link_launch(calls, images, design, table, buffers=None):
     taken, direct, ports, outputs, kept = {}, {}, [], [], {}
     reads = {source: {} for source in (None, LOADED, RELAYED)}
     for call, image in zip(calls, members, strict=True):
-        abi = {}
+        abi = {key: True for key in ("lowered",) if key in image.abi}
         for role, values, start in ("inputs", call.arguments, 0), ("outputs", call.results, len(call.arguments)):
             places = [table.get((call, start + i), (port["address"], None)) for i, port in enumerate(image.abi[role])]
             abi[role] = [dict(port, address=address) for port, (address, _) in zip(image.abi[role], places, strict=True)]
