@@ -25,8 +25,8 @@ from .authored_host import compile_region, constant_results, constant_values, re
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import (
-    RELAYED, WAITING, _pieces, check_kept, fill_half_slots, fill_launches, in_place, link_launch, odd_inputs, only_launched,
-    place_launches, row_spans, symbol)
+    RELAYED, WAITING, _pieces, check_kept, check_stored, fill_half_slots, fill_launches, in_place, link_launch, odd_inputs,
+    only_launched, place_launches, row_spans, symbol)
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -1100,6 +1100,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     end = deployment_ddr({})[0].end
     table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end, join)
     whole = {} if onchip else check_kept(groups, images, table, moves)
+    if not onchip:
+        check_stored(groups, images, table)
     waiting = {call.results[i - len(call.arguments)] for (call, i), (_, source) in table.items() if source == WAITING}
     arena = bytearray(end - base)
     for index, group in enumerate(groups):

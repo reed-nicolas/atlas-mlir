@@ -12,8 +12,8 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, check_kept, fill_half_slots, fill_launches, in_place, join_images, kept_tiles, launch_groups,
-    link_launch, moved_transfers, odd_inputs, place_launches, symbol)
+    SLOT_BYTES, WINDOW, check_kept, check_stored, fill_half_slots, fill_launches, in_place, join_images, kept_tiles,
+    launch_groups, link_launch, moved_transfers, odd_inputs, place_launches, symbol)
 
 BASE, BANK = 0x90000000, 256 << 10
 GRAPH = """
@@ -1138,6 +1138,36 @@ def test_a_tile_that_is_read_in_vmem_was_stored_there(design, place):
     assert table[maker, 1] == table[reader, 0] == (WINDOW.base, launch_link.KEPT)
     with pytest.raises(ValueError, match="image one reads a tile in VMEM that no image has stored there"):
         check_kept(groups, images, table | {(maker, 1): place}, moves)
+
+
+@pytest.mark.parametrize("tile, message", [(0, "launch 2 reads a tile"), (1, "the join reads a tile")])
+def test_nothing_is_written_over_a_tile_in_dram_that_something_still_reads(design, tile, message):
+    """The third launch reads %a where the first one stored it, and %w and %b wait for the join."""
+    *groups, (join,) = launches_of(["%a = one(%x)", "%w = one(%y)", "", "%b = one(%y)", "", "%c = two(%y, %a)", "",
+                                    "%j = join(%w, %b, %c)"], dict(one=(1, 1), two=(2, 1), join=(3, 1)), ["%j"])
+    images = dict(one=(program(design, 1), None), two=(program(design, 2), None))
+    moves = dict.fromkeys(images, (set(), [(0, WINDOW.capacity_bytes)]))  # The images use all of VMEM.
+    table, _ = place_launches(groups, images, moves, join=join)
+    (first, second), (between,), (last,) = groups
+    place = table[(first, second)[tile], 1][0]
+    assert table[last, 1] == (table[first, 1][0], launch_link.RELAYED)
+    assert table[second, 1][1] == table[between, 1][1] == launch_link.WAITING
+    check_stored(groups, images, table)
+    for at in place, place + 1024, place - 1024:
+        with pytest.raises(ValueError, match=message):
+            check_stored(groups, images, table | {(between, 1): (at, launch_link.WAITING)})
+    check_stored(groups, images, table | {(between, 1): (place + SIZE, launch_link.WAITING)})  # Right behind the tile.
+
+
+def test_a_tile_that_a_launch_loads_straight_from_an_input_lies_at_no_port(design):
+    groups = launches_of(["%a = one(%x)", "", "%b = two(%x)"], dict(one=(1, 1), two=(1, 1)), ["%a", "%b"])
+    images = {name: (program(design, 1), None) for name in ("one", "two")}
+    table, _ = place_launches(groups, images, dict.fromkeys(images, (set(), [])))
+    assert table[groups[-1][0], 0] == (table[groups[0][0], 0][0], launch_link.RELAYED)
+    check_stored(groups, images, table)
+    images["one"][0].abi["inputs"][0]["step"] = 64
+    with pytest.raises(ValueError, match="reads a tile in DRAM where it does not lie"):
+        check_stored(groups, images, table)
 
 
 def with_half_slots(calls, images, capacity, design, moves):

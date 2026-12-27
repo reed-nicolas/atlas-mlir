@@ -422,6 +422,34 @@ def check_kept(groups, images, table, moves):
     return left
 
 
+def check_stored(groups, images, table):
+    """Refuse the TABLE of `place_launches` if a tile in DRAM that is RELAYED or WAITING does not lie at its place when a
+    launch or the join reads it, since something else was written over one of its bytes or nothing ever stored it there."""
+    lies, waits = set(), set()  # Each tile is (address, bytes, value).
+    for number, group, _ in _launches(groups, images):
+        written, read = set(), set()
+        for call in group:
+            abi = images[symbol(call)][0].abi
+            for i, (value, port) in enumerate(zip(
+                    [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]], strict=True)):
+                place, source = table[call, i]
+                tile = place, port["bytes"], value
+                if source == RELAYED:
+                    read.add(tile)
+                elif source in (None, WAITING) and not port.get("step"):  # With a step the rows come straight from an input.
+                    written.add(tile)
+                if source == WAITING:
+                    waits.add(tile)
+        spans = sorted((at, at + size) for at, size, _ in written)
+        starts, stops = [start for start, _ in spans], [*accumulate((stop for _, stop in spans), max)]
+        lies = {(at, size, value) for at, size, value in lies
+                if not ((n := bisect_left(starts, at + size)) and stops[n - 1] > at)} | written
+        if not read <= lies:
+            raise ValueError(f"launch {number} reads a tile in DRAM where it does not lie")
+    if not waits <= lies:
+        raise ValueError("the join reads a tile in DRAM where it does not lie")
+
+
 def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset(), stay=None):
     """Keep each host call alone and fill launches with adjacent images up to CAPACITY bytes of program.
 
