@@ -13,7 +13,7 @@ from atlas_issue_rules_table import read_table
 from check_delay_floors import (
     _HALTS, _SCALAR_LOADS, _SCALAR_STORES, _registers, _signed12, branch_targets, decode_image, floors, vmem_span)
 from merlin.contracts import isa
-from transfer_calls import _BRANCH, _JAL, GROUP, LOAD, SLOT, STORE, _distance, _routines, aimed, call, routine, written_out
+from transfer_calls import _BRANCH, _JAL, GROUP, LOAD, SLOT, STORE, aimed, call, call_sites, distance, routine, written_out
 
 LEAST = 1024
 _MOVES = {"DMA_LOAD_ANY": LOAD, "DMA_STORE_ANY": STORE}
@@ -163,7 +163,7 @@ def check_blocks(design, before, after):
     unseen.
     """
     old, new = ([word for word, in struct.iter_unpack("<I", image[:len(image) & -4])] for image in (before, after))
-    (calls, inside), live = _routines(new), _Program(design, before).live()
+    (calls, inside), live = call_sites(new), _Program(design, before).live()
     places, at = [], 0
     for word in old:
         at += at + 1 in calls and new[at] & 0xFFFFF == SLOT & 0xFFFFF and word & 0x7F == LOAD
@@ -174,7 +174,7 @@ def check_blocks(design, before, after):
     for pc, word in enumerate(old):
         place = places[pc]
         if word & 0x7F in (_JAL, _BRANCH):
-            word = aimed(word, places[pc + _distance(word)] - place)
+            word = aimed(word, places[pc + distance(word)] - place)
         if word & 0x7F != LOAD if place in calls else word != new[place]:
             raise ValueError(f"word {place}: another word than the program had")
         # The call writes its link, and the first five words of its routine write every other register that it changes.
