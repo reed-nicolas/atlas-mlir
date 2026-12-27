@@ -23,8 +23,8 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import (RELAYED, WAITING, check_kept, fill_launches, link_launch, odd_inputs, only_launched, place_launches, reach,
-                          symbol)
+from .launch_link import (RELAYED, WAITING, WindowFull, check_kept, fill_launches, link_launch, odd_inputs, only_launched,
+                          place_launches, reach, symbol)
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -237,7 +237,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
     if cursor + image_bytes > window["bytes"]:
         target = "device scratchpad" if onchip else "DDR window"
-        raise ValueError(f"OOT application and instruction images exceed the {target}")
+        raise WindowFull(f"OOT application and instruction images exceed the {target}", base, cursor + image_bytes - window["bytes"])
     provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
                     window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
                     sys_clk_freq_hz=clock, images=image_rows, reservations=reservations)
@@ -481,7 +481,7 @@ def _host_objects(directory, rv64, entry, phases, members, *, temporary_bytes=0,
     rv64 = rename_phase(rv64, directory, entry, objcopy)
 
     native_dir = directory / "native"
-    native_dir.mkdir()
+    native_dir.mkdir(exist_ok=True)
     (native_dir / "host.llvm.mlir").write_bytes((directory / "host.llvm.mlir").read_bytes())
     record = json.loads((directory / "compile.json").read_text())
     compiler = shlex.split(os.environ.get("ATLAS_AUTHORED_HOST_CC", "cc"))
@@ -938,13 +938,14 @@ def _with_constant_tiles(block, linked, regions, arguments, values):
 
 
 def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip,
-                   last_steps):
+                   last_steps, start=None):
     """Use the checked linked entry's SSA edges for Merlin's static board driver.
 
     Return its launches, and the address and bytes of the constants that the loader puts in place. The application
     refuses to start with a value outside 0 to the one that LAST_STEPS has for its input, where that is not None.
 
-    The scratchpad window holds the ports of one image at a time, so a launch there keeps one image.
+    The scratchpad window holds the ports of one image at a time, so a launch there keeps one image. The window in DDR
+    begins at START, or at the address that the images were compiled for.
     """
     from merlin.compiler.frontend import ir
     from merlin.runtime.abi import signature
@@ -1028,7 +1029,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports that keep a tile for the join
     end = deployment_ddr({})[0].end
-    table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end, join)
+    table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end, join, start)
     whole = {} if onchip else check_kept(groups, images, table, moves)
     waiting = {call.results[i - len(call.arguments)] for (call, i), (_, source) in table.items() if source == WAITING}
     arena = bytearray(end - base)
