@@ -51,7 +51,7 @@ from atlas_mlir.torchao import activate
 from atlas_mlir_native import authored_application, export_loader, launch_link
 from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
-from atlas_mlir_native.launch_link import launch_groups
+from atlas_mlir_native.launch_link import launch_groups, odd_inputs, reach
 from atlas_mlir_native.virtual_quantizer import peaks
 from merlin.compiler.placement import outlined
 from merlin.oot import repository
@@ -436,6 +436,17 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
         second.write_bytes(second.read_bytes() + b" ")
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)
+        second.write_bytes(second.read_bytes()[:-1])
+        # The record names the inputs whose LUI got an ADDI after the image was compiled.
+        for reached, message in ([[0]], "launch differs from its images"), (None, "deploy the export again"):
+            changed = json.loads(json.dumps(record))
+            assert changed["placed"]["launches"][1].pop("reached") == [[]]
+            if reached:
+                changed["placed"]["launches"][1]["reached"] = reached
+            check = kit / "qualification/check.json"
+            check.write_text(json.dumps(changed))
+            with pytest.raises(Refusal, match=message):
+                verify_placed_kit(kit, dict(status, placed_check_sha256=digest(check)))
 
 
 @pytest.mark.parametrize("spare", [0, 1])
@@ -819,8 +830,8 @@ class _Apart(torch.nn.Module):
 
 
 @pytest.mark.parametrize("again", (False, True))
-def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, monkeypatch, again):
-    """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
+def test_the_output_is_joined_from_the_ports_of_both_launches(tmp_path, monkeypatch, again):
+    """AGAIN lets the last launch also read the tile of the first one, so the host copies that tile."""
     write, launches = authored_application._placed_source, []
 
     def kept(entry, launch, *args, left):
@@ -831,11 +842,12 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
     source = _source(tmp_path, module=lambda: _Apart(again), shapes=[(32, 32)])
     out = deploy(source.root, out=tmp_path / "deployment")
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
-    # A later launch can write over the ports of the first one, so that one copies both of its tiles to memory.
     parts = driver.split("atlas_joined parts[] = {{")[1].split("}};")[0].split("}, {")
     (first, _, made), (last, relayed, ports) = launches
-    assert (first, last, len(made), len(relayed)) == ([], [0], 2, again) and set(relayed) <= set(made)
-    assert [int(part.split(", ")[0]) for part in parts] == [0, *ports]
+    assert (first, last, len(made), len(relayed)) == ([] if again else [0], [0], 2, again) and set(relayed) <= set(made)
+    kept, *others = [int(part.split(", ")[0]) for part in parts]
+    # Only a tile that no launch reads waits in the port of the first one, and the last one writes elsewhere.
+    assert others == ports and (kept == 0 if again else kept in {*made} - {*ports})
     # The kit names every port of a launch, also one that the host does not write.
     named = json.loads((out / "kit/application/deployment.json").read_text())["provider"]["reservations"]
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
@@ -910,7 +922,9 @@ def _deploy_first(path, **export):
         design, replace(source, fixtures=source.fixtures[:1]), False))
 
 
-def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_through(tmp_path, monkeypatch):
+def _launched_alone(monkeypatch):
+    """Give each image a launch of its own and straight code ports for 5 tiles. Return the list that deploy fills with each
+    launch and the stored ports whose tiles the output joins."""
     capacity, groups = image_graph.image_capacity, authored_application.launch_groups
     write, launches = authored_application._placed_source, []
 
@@ -918,12 +932,16 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
         launches.append((launch, left))
         return write(entry, launch, *args, left=left)
 
-    # Straight code has ports for 5 tiles, and each image has a launch of its own.
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: dict(
         capacity(*args), frame_bytes=_framed(capacity(*args), 5)["frame_bytes"]))
     monkeypatch.setattr(authored_application, "launch_groups",
                         lambda calls, images, capacity, *rest: groups(calls, images, 0, *rest))
     monkeypatch.setattr(authored_application, "_placed_source", kept)
+    return launches
+
+
+def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_through(tmp_path, monkeypatch):
+    launches = _launched_alone(monkeypatch)
     out = _deploy_first(tmp_path, module=_Kept, shapes=[(33, 33 * 32)])
     exact(out)
     loop = json.loads((out / "kit/application/tiles/0/0/abi.json").read_text())["loop"]
@@ -933,6 +951,65 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     waiting = places(first.stored) & places(port for _, port in last.relayed)
     assert between and waiting and not any(waiting & places(launch.stored) for launch, _ in between)
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
+
+
+class _Shared(torch.nn.Module):
+    """A loop makes six sums, the lanes read two of them at a time, and a later loop adds all six to its own."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = (torch.nn.Linear(33 * 32, 64, bias=False) for _ in range(2))
+
+    def forward(self, x, z):
+        x = self.linear(x)
+        return torch.nn.functional.silu(x) * (self.second(z) + x)
+
+
+def test_a_loop_reads_the_range_of_an_earlier_loop_whose_tiles_the_lanes_read_too(tmp_path, monkeypatch):
+    launches = _launched_alone(monkeypatch)
+    out = _deploy_first(tmp_path, module=_Shared, shapes=[(65, 33 * 32)] * 2)
+    exact(out)
+    places = lambda ports: {port["address"] for port in ports}
+    (first, _), *others = launches
+    reads = [len(places(first.stored) & places(port for _, port in launch.relayed)) for launch, _ in others]
+    assert [count for count in reads if count] == [2, 2, 2, 6]
+
+
+class _Twins(torch.nn.Module):
+    """Two later launches read one product each, which the host reads too, so that neither stays in VMEM."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.twin, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.twin.load_state_dict(self.linear.state_dict())
+
+    def forward(self, z, x, y):
+        x, y = self.linear(x), self.twin(y)
+        z = (x * y).cumsum(0) + self.second(z)
+        return x, y, (z.cumsum(0) + x).cumsum(0) * y
+
+
+@pytest.mark.parametrize("planted", (False, True))
+def test_a_launch_that_reads_another_tensor_with_the_same_bytes_is_refused(tmp_path, monkeypatch, planted):
+    _launched_alone(monkeypatch)
+    place = authored_application.place_launches
+
+    def placed(groups, *args):
+        table, base = place(groups, *args)
+        order = [call for group in groups for call in group]
+        one, two = sorted((port for port, (_, source) in table.items() if source == launch_link.RELAYED),
+                          key=lambda port: order.index(port[0]))[-2:]
+        assert one[0] is not two[0] and one[0].arguments[one[1]] is not two[0].arguments[two[1]]
+        return table | ({one: table[two]} if planted else {}), base
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    x, *others = (torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)) for seed in range(3))
+    cases = [(z, x.clone(), x.clone()) for z in others]
+    if planted:
+        with pytest.raises(Refusal, match="placed positive launch reads a tensor where another one lies"):
+            _deploy_first(tmp_path, module=_Twins, cases=cases)
+    else:
+        exact(_deploy_first(tmp_path, module=_Twins, cases=cases))
 
 
 class _Skips(torch.nn.Module):
@@ -2080,6 +2157,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
+    images |= {name: (reach(images[name][0], inputs, design),) for name, inputs in odd_inputs(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 
