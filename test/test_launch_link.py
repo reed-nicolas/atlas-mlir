@@ -997,6 +997,19 @@ def run_launches(launches, *inputs):
 X, Y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
 
 
+def test_the_host_writes_a_tile_again_after_a_launch_with_a_loop_that_reads_it_twice(design):
+    """Image two reads %x at the second place of the loop, 2 KB into its slot, where the one LUI of image one does not reach."""
+    groups = launches_of(["%a, %b = loop(%x, %x)", "%c = two(%y, %x)", "", "%d = one(%x)"], dict(loop=(2, 2), two=(2, 1), one=(1, 1)),
+                         ["%a", "%b", "%c", "%d"])
+    images = {"loop": (looped(design, apart=SIZE), None), "two": (program(design, 2), None), "one": (program(design, 1), None)}
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    table, _ = place_launches(groups, images, moves)
+    launches = [link_launch(group, images, design, table) for group in groups]
+    assert table[groups[0][1], 1][0] == table[groups[0][0], 1][0] == table[groups[0][0], 0][0] + SIZE
+    assert [value.index for value, _ in launches[1].inputs] == [0] and not launches[1].relayed
+    assert run_launches(launches, X, Y) == [[X, X, X], [X]]
+
+
 def test_a_tile_waits_on_bytes_that_no_image_uses_meanwhile(design):
     """Image one copies its input and image two its second one. Image own writes the first KB of banks 0 and 3 besides."""
     groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],
