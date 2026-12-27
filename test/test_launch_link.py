@@ -1,6 +1,6 @@
 """Join images made of a few real instruction words, and refuse the joins that would run wrong."""
 import os
-from dataclasses import make_dataclass
+from dataclasses import make_dataclass, replace
 from pathlib import Path
 import re
 import struct
@@ -12,10 +12,10 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, join_images, launch_groups, link_launch, moved_transfers, odd_inputs, place_launches, reach,
-    symbol)
+    SLOT_BYTES, WINDOW, check_kept, join_images, launch_groups, link_launch,
+    moved_transfers, odd_inputs, place_launches, reach, symbol)
 
-BASE = 0x90000000
+BASE, BANK = 0x90000000, 256 << 10
 GRAPH = """
 func.func private @a(tensor<32x32xbf16>) -> tensor<32x32xbf16>
 func.func private @host(tensor<32x32xbf16>) -> tensor<32x32xbf16>
@@ -83,8 +83,8 @@ def transfers(design, code):
 
 
 def link(calls, images, design, constants=frozenset(), end=0):
-    """Link one launch whose images may use banks 3 to 5 of VMEM themselves, so that each port has its place in DRAM."""
-    table, _ = place_launches([calls], images, dict.fromkeys(images, {WINDOW}), constants, end)
+    """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
+    table, _ = place_launches([calls], images, dict.fromkeys(images, (set(), [(0, WINDOW.capacity_bytes)])), constants, end)
     return link_launch(calls, images, design, table)
 
 
@@ -388,24 +388,33 @@ STORE_WORD = "SW", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
 
 
 @pytest.mark.parametrize("late, uses", [
-    ([], False),
+    ([], [2]),
     # The last tile of bank 2, one that ends a line later, and the first of bank 3.
-    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0xFF8))], False),
-    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0))], True),
-    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VSTORE", dict(source=0, rs1=10, immediate=0xFF9))], True),
-    ([("LUI", dict(rd=10, upper_immediate=0xC0)), STORE_WORD], True),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0xFF8))], [2]),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0))], [2, 3]),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VSTORE", dict(source=0, rs1=10, immediate=0xFF9))], [2, 3]),
+    ([("LUI", dict(rd=10, upper_immediate=0xC0)), STORE_WORD], [2, 3]),
     ([("LUI", dict(rd=4, upper_immediate=0x30)), ("LUI", dict(rd=7, upper_immediate=BASE >> 12)),
       ("DMA_LOAD_ANY", dict(channel=5, host_address_register=7, local_address_register=4, size_register=9)),
-      ("DMA_WAIT_ANY", dict(channel=5))], True),
+      ("DMA_WAIT_ANY", dict(channel=5))], [2, 3]),
     # A slot at four times its index, and a shift that leaves the 32 bits of a register.
-    ([("LUI", dict(rd=10, upper_immediate=0x2F)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], False),
-    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], True),
-    ([("LUI", dict(rd=10, upper_immediate=0x40030)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], True),
-    # An address from data.
-    ([*READ, ("VLOAD", dict(destination=0, rs1=5, immediate=0))], True),
+    ([("LUI", dict(rd=10, upper_immediate=0x2F)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], [2]),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], [2, 3]),
+    ([("LUI", dict(rd=10, upper_immediate=0x40030)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], [2, 3]),
+    # An address from data, the last line of VMEM, and one line behind it.
+    ([*READ, ("VLOAD", dict(destination=0, rs1=5, immediate=0))], range(6)),
+    ([("LUI", dict(rd=10, upper_immediate=0x60)), ("VLOAD", dict(destination=0, rs1=10, immediate=0xFF8))], [2, 5]),
+    ([("LUI", dict(rd=10, upper_immediate=0x60)), ("VLOAD", dict(destination=0, rs1=10, immediate=0))], range(6)),
 ])
-def test_an_image_that_may_use_banks_3_to_5_says_so(design, late, uses):
-    assert (WINDOW in launch_link._can_move("image", program(design, 1, late=late), design)) == uses
+def test_an_image_names_each_bank_that_it_may_use(design, late, uses):
+    _, own = launch_link._can_move("image", program(design, 1, late=late), design)
+    assert [i for i in range(6) if any(start < (i + 1) * BANK and i * BANK < end for start, end in own)] == [*uses]
+
+
+def test_a_design_with_another_vmem_than_the_model_is_refused(design, monkeypatch):
+    monkeypatch.setattr(launch_link, "WINDOW", replace(WINDOW, capacity_bytes=5 * BANK))
+    with pytest.raises(RuntimeError, match="the design has 1572864 bytes of VMEM, and the exactness model 1310720"):
+        launch_link._can_move("image", program(design, 1), design)
 
 
 @pytest.mark.parametrize("short", [False, True])
@@ -599,6 +608,15 @@ def test_a_port_uses_its_place_inside_an_earlier_range(design, following, loads)
     last = tiles[SIZE * (loads[-1] in (2048, 8192)):][:SIZE]
     assert after[12288:][:SIZE] == after[16384:][:SIZE] == last
     assert [port["address"] - BASE for _, port in launch.inputs] == [0, 2048]
+
+
+@pytest.mark.parametrize("words", [2046, 2047])
+def test_a_port_gets_no_addi_that_a_branch_does_not_reach_past(design, words):
+    """This branch leads over the LUI of the first input. A branch reaches 2,047 words forward."""
+    made = program(design, 2, first=[("BNE", dict(branch(words)[1], rs2=0)), NOP], late=[NOP] * 2048)
+    image = IMAGE(made.code, made.abi)
+    ready = reach(image, {0}, design)
+    assert len(ready.code) == len(image.code) + 4 * (words == 2046) and (ready == image) == (words == 2047)
 
 
 @pytest.mark.parametrize("following", [both("%y, %x"), ones("%y")])
@@ -941,6 +959,138 @@ func.func @main(%x: {tile}, %y: {tile}) -> ({tile}, {tile}, {tile}) {{
             banks = run.vmem[0] if handed_on else banks
             results += [after[port["address"] - BASE:][:2048] for _, port in launch.outputs]
         assert (results == [y, y, x]) == handed_on
+
+
+def launches_of(rows, ports, returns):
+    """Return the calls of ROWS on the tiles %x and %y, where an empty row starts the next launch. PORTS has the number of
+    inputs and outputs of each image."""
+    kinds = {name: "({}) -> ({})".format(*(", ".join([PANEL] * n) for n in sizes)) for name, sizes in ports.items()}
+    body = [re.sub(r"= (\w+)(.*)", lambda m: f"= func.call @{m[1]}{m[2]} : {kinds[m[1]]}", row) for row in rows]
+    types = ", ".join([PANEL] * len(returns))
+    calls = iter(ir.entry_function(ir.parse("\n".join([
+        *(f"func.func private @{name}{kind}" for name, kind in kinds.items()),
+        f"func.func @main(%x: {PANEL}, %y: {PANEL}) -> ({types}) {{", *body,
+        f"func.return {', '.join(returns)} : {types}", "}"]))).body.block.ops)
+    groups = [[]]
+    for row in rows:
+        groups[-1].append(next(calls)) if row else groups.append([])
+    return groups
+
+
+def run_launches(launches, *inputs):
+    """Run LAUNCHES on Penguin, each with VMEM as the one before left it. Return the tiles that each stores in DRAM."""
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    vmem, results = bytes(WINDOW.capacity_bytes), []
+    for launch in launches:
+        memory = bytearray(8 * SLOT_BYTES)
+        for value, port in launch.inputs:
+            at = port["address"] - BASE
+            memory[at:at + SIZE] = inputs[value.index]
+        run, after = run_at(launch.code, BASE, bytes(memory), max_cycles=200_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
+        assert run.halt == "ecall"
+        vmem = run.vmem[0]
+        results.append([after[port["address"] - BASE:][:SIZE] for port in launch.stored])
+    return results
+
+
+X, Y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
+
+
+def test_a_tile_waits_on_bytes_that_no_image_uses_meanwhile(design):
+    """Image one copies its input and image two its second one. Image own writes the first KB of banks 0 and 3 besides."""
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), own=(1, 1), two=(2, 1)), ["%r", "%c"])
+    writes = [word for bank in (0, 3) for word in (("LUI", dict(rd=10, upper_immediate=bank << 4)),
+                                                   ("VSTORE", dict(source=0, rs1=10, immediate=0)), *[NOP] * 40)]
+    images = dict(one=(program(design, 1), None), own=(program(design, 1, late=writes), None), two=(program(design, 2), None))
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    assert {name: sorted({start // BANK for start, _ in own}) for name, (_, own) in moves.items()} == dict(
+        one=[2], own=[0, 2, 3], two=[2])
+    table, _ = place_launches(groups, images, moves)
+    tile = (groups[0][1], 1), (groups[2][0], 1)
+    assert [table[port] for port in tile] == [(WINDOW.base + SIZE, launch_link.KEPT)] * 2
+    # Planted, the same tile in the bytes that image own writes, right behind them, and where image own holds its input.
+    for at, right in (SIZE, True), (0, False), (1024, True), (3 * BANK, False), (2 * BANK, False):
+        placed = table | dict.fromkeys(tile, (WINDOW.base + at, launch_link.KEPT))
+        results = run_launches([link_launch(group, images, design, placed) for group in groups], X, Y)
+        assert (results == [[Y], [Y], [X]]) == right
+        if right:
+            check_kept(groups, images, placed, moves)
+        else:
+            with pytest.raises(ValueError, match="runs over a tile that waits in VMEM"):
+                check_kept(groups, images, placed, moves)
+
+
+def test_a_tile_is_whole_until_something_takes_its_bytes(design):
+    """Image two reads %a last, and a launch that ends right there still has it."""
+    ports = dict(one=(1, 1), own=(1, 1), two=(2, 1))
+    late = lambda line: [("LUI", dict(rd=10, upper_immediate=line >> 12)), ("VSTORE", dict(source=0, rs1=10, immediate=line & 0xFFF))]
+    groups = launches_of(["%a = one(%x)", "%b = two(%a, %y)", "%c = own(%y)", "%d = one(%y)", "", "%e = two(%b, %d)"], ports, ["%c", "%e"])
+    images = dict(one=(program(design, 1), None), two=(program(design, 2), None))
+    kept, whole = launch_link.KEPT, (0, SIZE, False)
+    tile = lambda *uses, at: dict.fromkeys(uses, (WINDOW.base + at, kept))
+    (one, two, own, last), (reader,) = groups
+    check = lambda table: check_kept(groups, images, table, {
+        name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()})
+    table = {(call, i): (BASE, None) for call in (one, two, own, last, reader) for i in range(3)} | tile((one, 1), (two, 0), at=0)
+    for line, there in ((None, [whole]), (SIZE // 32, [whole]), (0, []), (0x60000, [])):
+        # The last one leaves VMEM, so the walk does not know which bytes it takes.
+        images["own"] = program(design, 1, late=() if line is None else late(line)), None
+        assert check(table)[0] == (*there,)
+    images["own"] = images["one"]
+    # %d takes the bytes of %a or the ones behind it, and waits for the next launch.
+    for at, there in ((0, []), (1024, []), (SIZE, [whole])):
+        placed = table | tile((last, 1), (reader, 1), at=at)
+        assert check(placed) == {0: (*there, (at, SIZE, True)), 1: ((at, SIZE, False),)}
+    # An access that the walk does not know may touch a tile that still has a reader.
+    images["two"] = program(design, 2, late=late(0x60000)), None
+    with pytest.raises(ValueError, match="image two runs over a tile that waits in VMEM"):
+        check(table)
+
+
+BYTE = "SB", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
+
+
+@pytest.mark.parametrize("late, first, places", [
+    ([*constant(10, 5000), BYTE], 5000, {2048: True, 4096: False}),
+    # The second round of a loop writes this byte, and the first one byte 3,976.
+    ([*constant(10, 3976), *constant(11, 0), *constant(12, 2), BYTE, ("ADDI", dict(rd=11, rs1=11, immediate=1)), NOP,
+      ("BNE", dict(branch(-3)[1], rs1=11, rs2=12)), ("ADDI", dict(rd=10, rs1=10, immediate=1024))], 3976, {0: True, 4096: False}),
+    # A DMA to byte 2,052 takes whole lines from byte 2,048 on.
+    ([*constant(4, 513), *constant(7, BASE), ("DMA_LOAD_ANY", dict(
+        channel=5, host_address_register=7, local_address_register=4, size_register=9)), ("DMA_WAIT_ANY", dict(channel=5))],
+     2048, {0: True, 32: False})])
+def test_an_image_that_writes_a_byte_of_a_tile_in_its_bank_is_refused(design, late, first, places):
+    """Image own writes some bytes of bank 0 itself, the first one at FIRST, where a tile waits for image two."""
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), own=(1, 1), two=(2, 1)), ["%r", "%c"])
+    images = dict(one=(program(design, 1), None), own=(program(design, 1, late=late), None), two=(program(design, 2), None))
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    assert moves["own"][1][0][0] == first and X[904]
+    table, _ = place_launches(groups, images, moves)
+    tile = (groups[0][1], 1), (groups[2][0], 1)
+    for at, right in places.items():
+        placed = table | dict.fromkeys(tile, (WINDOW.base + at, launch_link.KEPT))
+        assert (run_launches([link_launch(group, images, design, placed) for group in groups], X, Y) == [[Y], [Y], [X]]) == right
+        if right:
+            check_kept(groups, images, placed, moves)
+        else:
+            with pytest.raises(ValueError, match="image own runs over a tile that waits in VMEM"):
+                check_kept(groups, images, placed, moves)
+
+
+def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), two=(2, 1)), ["%r", "%c"])
+    images = dict(one=(program(design, 1), None), two=(program(design, 2), None))
+    table, _ = place_launches(groups, images, moves := dict.fromkeys(images, (set(), [])))
+    check_kept(groups, images, table, moves)
+    kept, (_, one, two), (last,) = launch_link.KEPT, *groups
+    assert table[one, 1] == table[last, 1] == (WINDOW.base + SIZE, kept) and table[two, 1] == (WINDOW.base, kept)
+    planted = table | dict.fromkeys([(one, 1), (last, 1)], (WINDOW.base + 1024, kept))
+    with pytest.raises(ValueError, match="image one runs over a tile that waits in VMEM"):
+        check_kept(groups, images, planted, moves)
 
 
 @pytest.mark.parametrize("launches, layout, reached, kept", [

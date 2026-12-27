@@ -36,7 +36,9 @@ DRAM_BYTES = 64 << 30
 VMEM_BYTES = 6 * (256 << 10)
 VMEM_BUS_BASE = 0x2000_0000
 IMEM_BYTES = 128 << 10
-VMEM_FILL = 0xCD  # VMEM's contents before every launch, nonzero so a read of unwritten VMEM changes results
+# What VMEM holds before the first launch, nonzero so a read of unwritten VMEM changes results. Later launches find what the
+# one before left, but with the ports in VMEM each launch starts with this fill.
+VMEM_FILL = 0xCD
 REGISTER_SEED = 217
 IMAGE_MAX_CYCLES = 100_000_000
 
