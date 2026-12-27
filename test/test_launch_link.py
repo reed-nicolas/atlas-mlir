@@ -12,7 +12,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
+    SLOT_BYTES, WINDOW, WindowFull, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
     moved_transfers, odd_inputs, place_launches, reach, symbol)
 
 BASE, BANK = 0x90000000, 256 << 10
@@ -82,10 +82,29 @@ def transfers(design, code):
     return found
 
 
-def link(calls, images, design, constants=frozenset(), end=0):
+def link(calls, images, design, constants=frozenset(), end=0, start=None):
     """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
-    table, _ = place_launches([calls], images, dict.fromkeys(images, (set(), [(0, WINDOW.capacity_bytes)])), constants, end)
+    moves = {name: (launch_link._can_move(name, image, design)[0], [(0, WINDOW.capacity_bytes)])
+             for name, (image, _) in images.items()}
+    table, _ = place_launches([calls], images, moves, constants, end, start=start)
     return link_launch(calls, images, design, table)
+
+
+def test_a_launch_that_does_not_fit_below_the_constants_begins_lower(design, linked):
+    calls, images, _ = linked
+    calls, constants = calls[:2], frozenset([calls[0].arguments[0]])
+    # The constant has the last slot, and the launch stores its two tiles in the slots below it.
+    fits, end = link(calls, images, design, constants, BASE + 3 * SLOT_BYTES), BASE + SLOT_BYTES
+    with pytest.raises(WindowFull) as full:
+        link(calls, images, design, constants, end)
+    assert full.value.start == BASE - 2 * SLOT_BYTES
+    lower = link(calls, images, design, constants, end, full.value.start)
+    moved = lambda launch: [address for _, address in transfers(design, launch.code)]
+    assert min(moved(lower)) == full.value.start < BASE and moved(lower) == [at - 2 * SLOT_BYTES for at in moved(fits)]
+    assert len(lower.code) == len(fits.code)
+    images["a"] = program(design, 1, late=FIXED), None
+    with pytest.raises(ValueError, match="has to begin at 0x8fffe000, and image a cannot move from 0x90000000"):
+        link(calls[:1], images, design, constants, end, full.value.start)
 
 
 @pytest.fixture
@@ -209,6 +228,34 @@ def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
     assert transfers(design, launch.code) == [(load, first), (store, BASE), (load, first + SLOT_BYTES),
                                               (load, BASE), (store, BASE + SLOT_BYTES)]
     assert not launch.inputs and [port["address"] for _, port in launch.constants] == [first, first + SLOT_BYTES]
+
+
+@pytest.mark.parametrize("second, reached, size, places", [
+    ("%x, %z", False, 2048, [0, 2048, 4096]), ("%y, %z", False, 2048, [0, 4096, 6144]), ("%y, %z", True, 2048, [0, 2048, 4096]),
+    ("%y, %z", False, 64, [0, 4096, 4160]), ("%y, %z", True, 64, [0, 64, 128])])
+def test_constants_that_an_addi_reaches_share_a_slot(design, second, reached, size, places):
+    tile = "tensor<32x32xbf16>"
+    module = ir.parse(f"""
+func.func private @a({tile}, {tile}) -> {tile}
+func.func private @b({tile}, {tile}) -> {tile}
+func.func @main(%x: {tile}, %y: {tile}, %z: {tile}) -> {tile} {{
+  %0 = func.call @a(%x, %y) : ({tile}, {tile}) -> {tile}
+  %1 = func.call @b({second}) : ({tile}, {tile}) -> {tile}
+  func.return %1 : {tile}
+}}
+""")
+    block = ir.entry_function(module).body.block
+    calls, constants, end = list(block.ops)[:-1], frozenset(block.args), 0xC0000000
+    images = {name: (IMAGE((made := program(design, 2)).code, dict(
+        made.abi, inputs=[dict(port, bytes=size) for port in made.abi["inputs"]])), None) for name in "ab"}
+    if reached:
+        images = {name: (reach(images[name][0], inputs, design), None) for name, inputs in odd_inputs(calls, images, constants).items()}
+    launch = link(calls, images, design, constants, end, BASE)
+    first = end - (places[-1] + size + SLOT_BYTES - 1) // SLOT_BYTES * SLOT_BYTES
+    at = dict(zip(block.args, [first + place for place in places], strict=True))
+    assert {value: port["address"] for value, port in launch.constants} == at
+    assert [address for name, address in transfers(design, launch.code) if name == "DMA_LOAD_ANY"] == [
+        at[value] for call in calls for value in call.arguments]
 
 
 def test_an_image_that_reads_one_tensor_twice_gets_both_ports(design):
@@ -565,6 +612,44 @@ def executed(code, memory=bytes(1 << 16)):
     run, after = run_at(code, BASE, memory, max_cycles=100_000, binary=penguin_binary())
     assert run.halt == "ecall"
     return [row["addr"] - BASE for row in run.dma], after, run.instructions
+
+
+@pytest.mark.parametrize("fault", (None, "load", "store"))
+def test_a_transfer_that_reaches_another_constant_of_a_shared_slot_is_refused(design, linked, fault):
+    """The launch has both constants in its memory and ends as usual, so the ports and the window have to show the fault."""
+    from atlas_mlir.deploy_placed import moves_its_ports
+    from atlas_mlir.exactness.penguin_runtime import check_dma_bounds, dma_window
+    from atlas_mlir.exactness.model_runtime import constant_spans
+    from atlas_mlir.exactness.penguin_model import penguin_binary, run_at
+
+    calls, images, _ = linked
+    call, end, more = calls[1], BASE + 8 * SLOT_BYTES, 32 * (fault == "load")
+    # The first load takes its size from a register of its own, and the wrong store goes where the image reads its second input.
+    made = program(design, 2, first=(("LUI", dict(rd=10, upper_immediate=1)), ("ADDI", dict(rd=10, rs1=10, immediate=2048 + more))),
+                   early=constant(7, BASE + SIZE) if fault == "store" else ())
+    rows = list(decoded(design, made.code))
+    at = [name for name, _ in rows].index("DMA_LOAD_ANY")
+    word = isa.encode(design.isa["instructions"], "DMA_LOAD_ANY", rows[at][1] | dict(size_register=10))
+    code = made.code[:4 * at] + struct.pack("<I", word) + made.code[4 * at + 4:]
+    images["b"] = IMAGE(code, made.abi), None
+    launch = link([call], images, design, frozenset(call.arguments), end, BASE)
+    spans = constant_spans(dict(input_addresses=[port["address"] for _, port in launch.constants],
+                                input_payload_bytes=[port["bytes"] for _, port in launch.constants]), BASE, end)
+    assert spans == [(end - 2 * SIZE, end)]
+    ran = lambda code, **constants: run_at(code, BASE, bytes(3 * SIZE), max_cycles=100_000, binary=penguin_binary(), **constants)
+    joined, _ = ran(launch.code, constants=[(start, bytes(stop - start)) for start, stop in spans])
+    assert joined.halt == "ecall" and [row["bytes"] for row in joined.dma] == [SIZE + more, SIZE, SIZE]
+    alone, moves = ran(code)[0].dma, launch_link.port_moves(made.abi, launch_link.port_addresses(launch.ports[0]))
+    assert moves_its_ports(made.abi, alone) == (not fault)
+    if fault == "store":
+        assert joined.dma[-1]["addr"] == end - SIZE
+        with pytest.raises(AssertionError, match="DMA store leaves published window"):
+            check_dma_bounds(joined.dma, dma_window(BASE, end - BASE, spans[0][0] - BASE, memory="dram"), 1)
+    elif fault:
+        with pytest.raises(ValueError, match="a DMA of 2080 bytes at 0x90000000 leaves its port"):
+            moved_transfers(alone, moves)
+    else:
+        assert [address for _, address, *_ in moved_transfers(alone, moves)] == [row["addr"] for row in joined.dma]
 
 
 @pytest.mark.parametrize("following, first, second", [

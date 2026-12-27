@@ -47,7 +47,7 @@ from atlas_mlir.image_graph import (DENSE_ROWS, ROOT as DEPLOY, _ends, _launches
                                     native_host_binder, order_by_plan, order_by_product, pack_dense_rows, plan_images)
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import authored_application, export_loader, launch_link
+from atlas_mlir_native import authored_application, export_loader, launch_link, soc
 from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
 from atlas_mlir_native.launch_link import launch_groups, odd_inputs, reach
@@ -1252,6 +1252,38 @@ def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypa
         # Each launch ran with the memory up to its live ports, and with its constants apart from it.
         assert record["positive"]["dma"]["transfers_beyond_active_prefix"] > 0
         verify_placed_kit(kit, json.loads((root / "deploy-status.json").read_text()))
+
+
+def test_a_program_that_does_not_fit_packs_its_constants_and_starts_its_window_lower(tmp_path, monkeypatch):
+    base, chip, ddr = 0x90000000, soc.SOC, soc.SOC.memory_region("ddr")
+    publish, starts = authored_application.publish_placed, []
+    monkeypatch.setattr(authored_application, "publish_placed",
+                        lambda *args, start, **kwargs: starts.append(start) or publish(*args, start=start, **kwargs))
+
+    def deployed(name, end):
+        starts.clear()
+        rows = tuple(replace(row, capacity_bytes=end - row.base) if row is ddr else row for row in chip.memory_regions)
+        monkeypatch.setattr(soc, "SOC", replace(chip, memory_regions=rows))
+        return _deploy_first(tmp_path / name, module=_Turned, shapes=[(1, 5, 40)])
+
+    # The eight constants of 1,024 bytes would take a slot each, and there is one slot for all other tiles.
+    out = deployed("lower", base + 3 * 4096)
+    deployment = json.loads((out / "kit/application/deployment.json").read_text())
+    window, arena = deployment["window"], deployment["resident"]
+    assert window["address"] < base and window["address"] + window["bytes"] == arena["address"] and arena["bytes"] == 8 * 1024
+    needed = deployment["window_required_bytes"] + deployment["window_image_reserve_bytes"]
+    assert needed <= window["bytes"] < needed + 4096
+    # It starts lower only after the shared slots alone were not enough.
+    assert starts[:2] == [None, base] and starts[2:] == sorted(starts[2:], reverse=True) and starts[-1] == window["address"]
+    exact(out)
+    out = deployed("shared", base + window["bytes"] + arena["bytes"])
+    deployment = json.loads((out / "kit/application/deployment.json").read_text())
+    assert starts == [None, base] and deployment["window"] == window | {"address": base}
+    assert deployment["resident"]["bytes"] == 8 * 1024
+    exact(out)
+    # Three slots are left for the host, whose stack takes two.
+    with pytest.raises(Refusal, match=r"exceed backed host capacity \(\d+ > 12288 bytes\)"):
+        deployed("host", ddr.base + 3 * 4096 + window["bytes"] + arena["bytes"])
 
 
 class _CutTable(torch.nn.Module):
