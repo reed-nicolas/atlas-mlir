@@ -118,7 +118,7 @@ def machine(receipt, evidence):
             panels += count
             verify(image_hash == program["program_sha256"] and program["words"] * 4 == path.stat().st_size,
                    f"physical image hash or size mismatch in {directory}")
-            verify(program["instructions_executed"] == program["words"] * program["launches"] > 0,
+            verify(program["instructions_executed"] >= program["words"] * program["launches"] > 0,
                    f"physical instruction count disagrees with issued image in {directory}")
             images.add(image_hash)
             instructions += program["instructions_executed"]

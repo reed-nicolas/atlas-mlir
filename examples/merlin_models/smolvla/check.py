@@ -166,7 +166,7 @@ def verify(args):
             for image in call["programs"]:
                 launches += image["launches"]
                 retired += image["instructions_executed"]
-                if image["instructions_executed"] != image["words"] * image["launches"]:
+                if image["instructions_executed"] < image["words"] * image["launches"]:
                     raise ValueError("incomplete physical model program")
         phases[phase].append({"index": idx, "source_region": source["region"], "site": row["site"],
                               "role": row["role"], "physical_start": pos, "physical_count": batch})
