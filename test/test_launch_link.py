@@ -12,8 +12,8 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, ImageUse, analyze_image, check_kept, fill_half_slots, fill_launches, in_place, join_images,
-    kept_tiles, launch_groups, link_launch, moved_transfers, odd_inputs, place_launches, symbol)
+    SLOT_BYTES, WINDOW, ImageUse, analyze_image, check_kept, fill_launches, in_place, join_images, kept_tiles, launch_groups,
+    link_launch, moved_transfers, odd_inputs, place_launches, plan_launches, symbol)
 
 BASE, BANK = 0x90000000, 256 << 10
 GRAPH = """
@@ -1115,11 +1115,6 @@ def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
         check_kept(groups, images, planted, moves)
 
 
-def with_half_slots(calls, images, capacity, design, moves):
-    """Fill the launches in the two steps of the deploy."""
-    return fill_half_slots(fill_launches(calls, images, capacity, design, moves), calls, images, capacity, design, moves)
-
-
 def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design):
     """Only two whole slots are free here, and three tiles of image two wait there together. A LUI alone states its result."""
     groups = launches_of(["%r = one(%y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%c = two(%x, %y)", "",
@@ -1154,7 +1149,7 @@ def test_the_addis_for_the_middle_of_a_slot_cost_no_launch(design, spare):
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
         ("two", program(design, 2)), ("loop", looped(design, apart=SIZE, extra=[NOP] * 10)))}
     capacity = 3 * len(images["two"][0].code) + 4 * spare
-    groups, ready = with_half_slots(calls, images, capacity, design, moves := {})
+    groups, ready = plan_launches(calls, images, capacity, design, moves := {})
     assert launch_groups(calls, images, capacity, design) == [calls[:3], calls[3:]] and len(groups) == 2
     assert (ready == images) == (not spare) and moves == {
         name: analyze_image(name, image, design) for name, (image, _) in ready.items()}
@@ -1177,7 +1172,7 @@ def test_the_middle_of_a_slot_costs_no_launch_that_the_second_filling_saved(desi
     kept_tiles(groups, images, moves, odd=(odd := {}))
     ready = {name: (in_place(image, dict.fromkeys(odd.get(name, ()), 0), design), None) for name, (image, _) in images.items()}
     assert len(groups) == 4 and len(fill_launches(calls, ready, capacity, design, {})) == 5
-    assert with_half_slots(calls, images, capacity, design, {}) == (groups, images)
+    assert plan_launches(calls, images, capacity, design, {}) == (groups, images)
 
 
 @pytest.mark.parametrize("work, loops, again, taken", [(10, 6, False, False), (2, 2, False, False), (2, 2, True, True)])
@@ -1198,7 +1193,7 @@ def test_the_middle_of_a_slot_is_taken_only_for_fewer_bytes_over_dram(design, wo
     groups = fill_launches(calls, images, 1 << 17, design, moves := {})
     kept_tiles(groups, images, moves, odd=(odd := {}))
     assert odd and {tuple(use.own) for use in moves.values()} == {((SLOT_BYTES, WINDOW.capacity_bytes),)}
-    again, ready = fill_half_slots(groups, calls, images, 1 << 17, design, before := dict(moves))
+    again, ready = plan_launches(calls, images, 1 << 17, design, before := dict(moves))
     assert len(again) == len(groups) and [ready != images, before != moves] == [taken, taken]
 
 
@@ -1216,7 +1211,7 @@ def test_an_image_that_could_not_move_past_an_addi_keeps_its_words(design, monke
     three = IMAGE(code, dict(geometry=dict(input_base=BASE), inputs=ports[:1], outputs=ports[1:]))
     images = dict(three=(three, None), loop=(looped(design, apart=SIZE), None))
     monkeypatch.setattr(launch_link, "WALK_WORDS", len(words) + spare)
-    groups, ready = with_half_slots(calls, images, len(code) + 4, design, moves := {})
+    groups, ready = plan_launches(calls, images, len(code) + 4, design, moves := {})
     assert len(groups) == 2 and moves["three"].bare is not None and (ready == images) == (not spare)
 
 
@@ -1232,7 +1227,7 @@ def test_the_middle_of_a_slot_costs_no_words_for_nothing(design):
         images[name] = in_place(images[name][0], inputs, design), None
     groups = fill_launches(calls, images, 536, design, moves := {})
     kept_tiles(groups, images, moves, odd=(odd := {}))
-    assert odd and fill_half_slots(groups, calls, images, 536, design, moves) == (groups, images)
+    assert odd and plan_launches(calls, images, 536, design, moves) == (groups, images)
 
 
 def test_the_middle_of_a_slot_is_planned_for_open_and_for_final_launches(design):
@@ -1246,7 +1241,7 @@ def test_the_middle_of_a_slot_is_planned_for_open_and_for_final_launches(design)
     for name, inputs in odd_inputs(calls, images).items():
         images[name] = in_place(images[name][0], inputs, design), None
     assert len(fill_launches(calls, images, 536, design, {})) == 2
-    assert len(with_half_slots(calls, images, 536, design, {})[0]) == 1
+    assert len(plan_launches(calls, images, 536, design, {})[0]) == 1
 
     (calls,) = launches_of(
         ["%a = one(%x)", "%b = other(%y)", "%h = host(%x)", "%c = third(%y)", "%d = third(%x)", "%i = host(%h)",
@@ -1259,7 +1254,7 @@ def test_the_middle_of_a_slot_is_planned_for_open_and_for_final_launches(design)
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
         (name, program(design, inputs, first=writes))
         for name, inputs in (("one", 1), ("other", 1), ("third", 1), ("two", 2), ("last", 2)))}
-    groups, ready = with_half_slots(calls, images, 1 << 17, design, moves := {})
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {})
     held = kept_tiles(groups, ready, moves)
     assert calls[-1] in held and (calls[0] in held) != (calls[1] in held)
 
@@ -1270,7 +1265,7 @@ def test_a_range_that_stays_in_vmem_takes_no_room_in_dram(design):
                            dict(two=(2, 1), host=(1, 1), loop=(2, 2)), ["%h", "%c", "%d"])
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
         ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
-    groups, ready = with_half_slots(calls, images, 1 << 17, design, moves := {})
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {})
     table, _ = place_launches(groups, ready, moves, end=BASE + 3 * SLOT_BYTES)
     assert table[calls[-1], 0][1] == table[calls[-1], 1][1] == launch_link.KEPT
     with pytest.raises(ValueError, match="needs more than the device memory"):
@@ -1285,7 +1280,7 @@ def test_a_branch_at_its_limit_leaves_no_room_for_an_addi(design, words):
                            dict(two=(2, 1), loop=(2, 2)), ["%r", "%c", "%d"])
     made = program(design, 2, first=[("BNE", dict(branch(words)[1], rs2=0)), NOP], late=[NOP] * 2048)
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (("two", made), ("loop", looped(design, apart=SIZE)))}
-    groups, ready = with_half_slots(calls, images, 1 << 17, design, moves := {})
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {})
     assert ready["loop"] == images["loop"] and (ready["two"] == images["two"]) == (words == 2047)
     table, _ = place_launches(groups, ready, moves)
     check_kept(groups, ready, table, moves)

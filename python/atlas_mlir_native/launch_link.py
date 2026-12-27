@@ -7,7 +7,7 @@ loop steps through its ports from one constant, so the ports of a range that `lo
 """
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from importlib import import_module
 from itertools import accumulate, combinations
@@ -105,6 +105,7 @@ class ImageUse:
     """What the scalar words of an image say about its ports and VMEM."""
     bare: set | None  # The ports and ranges that a LUI without an ADDI reaches, or None if the image cannot move.
     own: list  # The (start, end) of the bytes of VMEM that the image may use itself.
+    traffic: Counter = field(default_factory=Counter)  # The DMA bytes by piece, none if it cannot move. A loop can read a tile twice.
 
 
 class _Places:
@@ -477,44 +478,30 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
     return groups
 
 
+def _cost(groups, images, moves, constants):
+    """The launches, and then the bytes that go over DRAM."""
+    held = kept_tiles(groups, images, moves, constants)
+    return len(groups), sum(size for group in groups for call in group if symbol(call) in moves
+                            for start, size in moves[symbol(call)].traffic.items() if start not in held.get(call, {}))
+
+
 def fill_launches(calls, images, capacity, design, moves, constants=frozenset()):
-    """Return the launches of `launch_groups`, filled once more, since a tile that stays in VMEM ends none.
-
-    Other launches can keep other tiles, so the new ones count only if their own tiles lead to them again, and if they are not
-    more. On chip, where CAPACITY is 0, no tile stays in VMEM.
-    """
+    """Return the launches of `launch_groups`, or those filled once more, since a tile that stays in VMEM ends none. Other
+    launches can keep other tiles, so the new ones count only if their own tiles lead to them again. They are not worth a tie."""
     filled = lambda stay=None: launch_groups(calls, images, capacity, design, moves, constants, stay)
-    groups = filled()
+    again = filled(kept_tiles(groups := filled(), images, moves, constants, final=False))
+    stable = again == filled(kept_tiles(again, images, moves, constants))
+    return min([groups, again][:1 + stable], key=lambda groups: _cost(groups, images, moves, constants))
+
+
+def plan_launches(calls, images, capacity, design, moves, constants=frozenset()):
+    """Return the launches of `fill_launches` and IMAGES, with the ADDIs that let more tiles stay in VMEM if that is better.
+    The ADDIs are not worth a tie either. On chip, where CAPACITY is 0, no tile stays in VMEM."""
     if not capacity:
-        return groups
-    for final in False, True:
-        again = filled(kept_tiles(groups, images, moves, constants, final=final))
-        if len(again) <= len(groups) and again == filled(kept_tiles(again, images, moves, constants)):
-            return again
-    return groups
-
-
-def fill_half_slots(groups, calls, images, capacity, design, moves, constants=frozenset()):
-    """Return the launches and IMAGES with the ADDIs that let more tiles stay in VMEM, if that is better than GROUPS of
-    `fill_launches` by the number of launches and then by the bytes that go over DRAM. The ADDIs are not worth a tie."""
-    traffic = {}
-
-    def cost(groups, images, moves):
-        held, moved = kept_tiles(groups, images, moves, constants), 0
-        # An image that cannot move is the same in both plans.
-        for call in [call for group in groups for call in group if symbol(call) in moves and moves[symbol(call)].bare is not None]:
-            image = images[symbol(call)][0]
-            if id(image) not in traffic:  # The bytes by piece. A loop can read a tile more than once.
-                port, traffic[id(image)] = _ports([(start, size, start) for start, size, _ in _pieces(image.abi)]), Counter()
-                home = _homes(image.abi)
-                for constant, address, size in _walk(image.code, image.abi, design):
-                    traffic[id(image)][port(home(constant, address), size)[2]] += size
-            moved += sum(size for start, size in traffic[id(image)].items() if start not in held.get(call, {}))
-        return len(groups), moved
-
-    plans, tried = [(groups, images, moves)], [{}]
+        return launch_groups(calls, images, capacity, design, moves, constants), images
+    plans, tried = [(fill_launches(calls, images, capacity, design, moves, constants), images, moves)], [{}]
     for final in True, False:
-        kept_tiles(groups, images, moves, constants, odd := {}, final=final)
+        kept_tiles(*plans[0], constants, odd := {}, final=final)
         if odd in tried:
             continue
         tried.append(odd)
@@ -527,9 +514,8 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
         if made:
             ready = images | made
             plans.append((fill_launches(calls, ready, capacity, design, moved, constants), ready, moved))
-    if len(plans) > 1:
-        groups, images, moved = min(plans, key=lambda plan: cost(*plan))
-        moves.update(moved)
+    groups, images, moved = min(plans, key=lambda plan: _cost(*plan, constants))
+    moves.update(moved)
     return groups, images
 
 
@@ -539,9 +525,9 @@ def analyze_image(name, image, design):
     size = memory["vmem_banks"] * memory["vmem_bank_bytes"]
     if size != WINDOW.capacity_bytes:
         raise RuntimeError(f"the design has {size} bytes of VMEM, and the exactness model {WINDOW.capacity_bytes}")
-    constants, bare, spans, own, home = {}, set(), set(), [], _homes(image.abi)
+    constants, bare, spans, own, traffic, home = {}, set(), set(), [], Counter(), _homes(image.abi)
     try:
-        for constant, address, _ in _walk(image.code, image.abi, design, spans):
+        for constant, address, length in _walk(image.code, image.abi, design, spans):
             (word, *low), value = constant
             address = home(constant, address)
             start = next((start for start, end in pieces if start <= address < end), None)
@@ -551,6 +537,7 @@ def analyze_image(name, image, design):
                 raise ValueError(f"word {word}: one LUI does not state every place of its port or range")
             if not low:
                 bare.add(start)
+            traffic[start] += length
     except ValueError as error:
         print(f"image {name} runs alone, {error}", flush=True)
         return ImageUse(None, [(0, size)])
@@ -559,7 +546,7 @@ def analyze_image(name, image, design):
             own[-1] = own[-1][0], max(own[-1][1], end)
         else:
             own.append((start, end))
-    return ImageUse(bare, own)
+    return ImageUse(bare, own, traffic)
 
 
 def odd_inputs(calls, images):
