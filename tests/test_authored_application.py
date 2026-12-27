@@ -8,7 +8,7 @@ from xdsl.dialects import arith, builtin, math
 
 from atlas_mlir_native.authored_application import (_MOVE, _TRANSFER, _device_bytes, _driver, _held_ports,
                                                     _host_objects, _join_source, _layout, _native_object_flags,
-                                                    _placed_source, _result_rows, _split_source, _standing_panels,
+                                                    _placed_source, _result_rows, _share_cuts, _split_source, _standing_panels,
                                                     _tile_ports, _turn_source, _used_rows, _with_constant_tiles)
 from atlas_mlir_native.tile_abi import TileABI
 from atlas_mlir.deploy import Refusal
@@ -343,24 +343,32 @@ int run(uint8_t *port, uint8_t *tile, int write, unsigned rows, unsigned half, u
                     assert np.array_equal(port, want_port) and np.array_equal(tile, want_tile), where
 
 
-def test_two_fences_order_the_direct_copies_of_each_launch(tmp_path):
-    """Two launches use the same ports, with host work between them.
+@pytest.mark.parametrize("stands", (0, 0x8000))
+@pytest.mark.parametrize("fault", (None, "no fence", "fence behind the start"))
+def test_two_fences_order_the_direct_copies_of_each_launch(tmp_path, stands, fault):
+    """Two launches use the same ports, with host work between them. If its first tile STANDS in place, it has no copy at all.
 
-    The device sees what was stored before the last fence, and the host sees the results from the first fence after the halt.
-    A start takes effect late, and until then the status still shows the ECALL of the launch before.
+    The device sees what was stored before the last fence ahead of its start, and the host sees the results from the first fence
+    after the halt. A start takes effect late, and until then the status still shows the ECALL of the launch before.
     """
+    runtime, fence = (data_root() / "runtime/atlas_host.c").read_text(), "  atlas_host_fence();\n"
+    start = "  host->mmio.write32(host->mmio.context, host->map.csr_base + ATLAS_CSR_EXEC_CONTROL, 1);\n"
+    assert runtime.count(fence + start) == 1
+    runtime = runtime.replace(fence + start, {None: fence + start, "no fence": start}.get(fault, start + fence))
     halves = dict(bytes=2048, layout="bf16_column_halves")
     launch = _launch([halves, dict(bytes=2048, layout="row_major"), halves])
     plain, halved = (port["address"] for _, port in launch.outputs)
+    base = (tile := launch.inputs[0][1])["address"]
+    if stands:
+        tile.update(address=base + stands, reserved=base, step=64)
     library = _library(tmp_path, f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 static void fence(void);
 #define __sync_synchronize fence
-#include "atlas_host.c"
-{_TRANSFER % 2048}{_MOVE}{_placed_source("phase", launch, 32, (0, 0, 0), (0, 0))}
-enum {{ BASE = {launch.inputs[0][1]["address"]}u, SIZE = 65536, PLAIN = {plain}u - BASE, HALVED = {halved}u - BASE }};
+{runtime}{_TRANSFER % 2048}{_MOVE}{_placed_source("phase", launch, 32, (0, 0, 0), (0, 0))}
+enum {{ BASE = {base}u, SIZE = 65536, STANDS = {stands}, PLAIN = {plain}u - BASE, HALVED = {halved}u - BASE }};
 """ + """
-static uint8_t seen[SIZE], result[2048];
+static uint8_t seen[SIZE], taken[SIZE], result[2048];
 static uint32_t retired;
 static int fences, late, noticed;
 static void fence(void) {
@@ -374,7 +382,8 @@ static uint32_t load(void *c, uintptr_t at) {
   if (at == ATLAS_CSR_RETIRED) return retired;
   if (at != ATLAS_CSR_STATUS) return 0;
   if (late && !--late) {
-    for (int i = 0; i < 2048; ++i) result[i] = seen[i] ^ seen[4096 + i] ^ seen[8192 + i];
+    for (int i = 0; i < 2048; ++i)
+      result[i] = taken[STANDS ? STANDS + i % 1024 / 32 * 64 + i / 1024 * 32 + i % 32 : i] ^ taken[4096 + i] ^ taken[8192 + i];
     ++retired;
     noticed = 1;
   }
@@ -382,7 +391,7 @@ static uint32_t load(void *c, uintptr_t at) {
 }
 static void store(void *c, uintptr_t at, uint32_t word) {
   (void)c;
-  if (at == ATLAS_CSR_EXEC_CONTROL && word == 1) late = 3;
+  if (at == ATLAS_CSR_EXEC_CONTROL && word == 1) memcpy(taken, seen, SIZE), late = 3;
 }
 int run(const void *const *in, void *const *first, void *const *second) {
   void *at = mmap((void *)(uintptr_t)BASE, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -391,10 +400,13 @@ int run(const void *const *in, void *const *first, void *const *second) {
   atlas_authored_context ctx = {&host, {atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0}, 10};
   if (atlas_host_init(&host, (atlas_host_map){1 << 20, 0, 1 << 16}, (atlas_host_mmio){load, store, 0}, (atlas_host_memory){1, 0, 0}))
     return -101;
-  int status = phase(&ctx, in, first);
   static _Alignas(8) uint8_t work[2048];
-  for (int i = 0; i < 2048; ++i) work[i] = ((const uint8_t *)first[1])[i] + 1;
-  if (!status) status = phase(&ctx, (const void *const[]){work, in[1], in[2]}, second);
+  uint8_t *tile = STANDS ? (uint8_t *)at + STANDS : work;
+  const void *const tiles[] = {tile, in[1], in[2]};
+  memcpy(tile, in[0], 2048);
+  int status = phase(&ctx, tiles, first);
+  for (int i = 0; i < 2048; ++i) tile[i] = ((const uint8_t *)first[1])[i] + 1;
+  if (!status) status = phase(&ctx, tiles, second);
   munmap(at, SIZE);
   return status ? status : fences;
 }
@@ -406,8 +418,9 @@ int run(const void *const *in, void *const *first, void *const *second) {
     in_port = lambda tile: tile.reshape(32, 2, 32).transpose(1, 0, 2).ravel()
     for made, tile in zip(launches, (given[0], launches[0][1] + np.uint8(1)), strict=True):
         result = in_port(tile) ^ given[1] ^ in_port(given[2])
-        assert np.array_equal(made[0], result[:1024]) and np.array_equal(in_port(made[1]), result)
-    assert fences == 2 * len(launches)
+        right = np.array_equal(made[0], result[:1024]) and np.array_equal(in_port(made[1]), result)
+        assert right == (not fault)
+    assert fences == (1 if fault == "no fence" else 2) * len(launches)
 
 
 def _launch(inputs):
@@ -579,6 +592,77 @@ int run(const void *const *in, uint8_t *data, int direct, int count, const atlas
         assert np.array_equal(port[:size], whole.reshape(32, 2, -1).transpose(1, 0, 2).ravel() if halved else whole.ravel())
         assert (port[size:] == 0xA5).all()
 
+
+@pytest.mark.parametrize("place, off, status", [(0, 0, 0), (0, 64, -2), (16, 0, -2)])
+@pytest.mark.parametrize("step", [64, 1536])
+def test_a_tile_that_stands_in_place_is_not_copied(tmp_path, step, place, off, status):
+    """Atlas reads it at the address in its program, so a launch with another or an odd pointer fails before it starts."""
+    import ctypes
+
+    from atlas_mlir_native.authored_application import _MOVE, _TRANSFER, _placed_source
+    from atlas_mlir_native.launch_link import Launch
+
+    port = dict(address=0x90010040 + place, bytes=2048, layout="bf16_column_halves", reserved=0x90001000, step=step)
+    launch = Launch(("image",), bytes(8), (dict(inputs=[port], outputs=[]),), ((0, port),), ())
+    text = _placed_source("phase", launch, 32, (0,), (), [[(0, 128, step, 32)]])
+    assert f"{{0, 32, 32, 32, 0, 128, {step}, 2}}" in text and f"{{{port['address']}u, {31 * step + 64}u, ATLAS_HOST_DEVICE_READ}}" in text
+    library = _library(tmp_path, """#include "atlas_host.h"
+#include <string.h>
+""" + _TRANSFER % 2048 + _MOVE + text + """
+int started;
+int atlas_host_direct_memory_write(void *c, uintptr_t at, const uint8_t *from, size_t n) { (void)c; (void)at; (void)from; (void)n; return 0; }
+int atlas_host_direct_memory_read(void *c, uintptr_t at, uint8_t *to, size_t n) { (void)c; (void)at; (void)to; (void)n; return 0; }
+uint64_t atlas_host_now(const atlas_host *h) { (void)h; return 0; }
+atlas_host_result atlas_host_ensure_loaded(atlas_host *h, const uint32_t *w, size_t n) { (void)h; (void)w; (void)n; return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_start(atlas_host *h, const atlas_host_buffer *b, size_t n) { (void)h; (void)b; (void)n; ++started; return ATLAS_HOST_OK; }
+atlas_host_result atlas_host_wait(atlas_host *h, size_t n) { (void)h; (void)n; return ATLAS_HOST_OK; }
+int run(uintptr_t at) {
+  static atlas_host host;
+  atlas_authored_context ctx = {&host, {atlas_host_direct_memory_write, atlas_host_direct_memory_read, 0}, 1};
+  return phase(&ctx, (const void *[]){(const void *)at}, 0);
+}
+""")
+    # Nothing of this process is at these addresses, so a copy would end it.
+    assert library.run(ctypes.c_size_t(port["address"] - 128 + off)) == status
+    assert ctypes.c_int.in_dll(library, "started").value == (status == 0)
+
+
+def test_only_a_tile_whose_rows_all_stand_in_one_tensor_is_read_in_place():
+    from atlas_mlir_native.authored_application import _standing
+    from merlin.compiler.frontend import ir
+
+    tile, codes = "tensor<32x32xbf16>", "tensor<32x32xi8>"
+    names = ["whole", "short", "dense", "cut", "repeated", "pieces", "odd", "entry", "view", "constant", "stored", "ranged", "codes"]
+    made = [name for name in names if name not in ("entry", "view", "constant", "stored")]
+    types = [codes if name == "codes" else tile for name in made]
+    text = f"""
+func.func private @host() -> ({", ".join(types)})
+func.func private @first({tile}) -> {tile}
+func.func private @image({", ".join([tile] * 12)}, {codes}) -> {tile}
+func.func @forward(%entry: {tile}, %view: {tile}, %constant: {tile}) -> {tile} {{
+  {", ".join("%" + name for name in made)} = func.call @host() : () -> ({", ".join(types)})
+  %stored = func.call @first(%whole) : ({tile}) -> {tile}
+  %a = func.call @image({", ".join("%" + name for name in names)}) : ({", ".join([tile] * 12)}, {codes}) -> {tile}
+  func.return %a : {tile}
+}}"""
+    ports = [dict(address=0x90000000 + 2048 * i, bytes=1024 if name == "codes" else 2048) for i, name in enumerate(names)]
+    ranged = ports[names.index("ranged")]["address"]
+    abi = dict(inputs=ports, outputs=[], loop=dict(input_base=ranged, input_bytes=4096))
+    pieces = dict(dense=[(0, 32, 1536, 32)], cut=[(0, 0, 1536, 31)], repeated=[(0, 0, 0, 32)], pieces=[(0, 0, 128, 16), (1, 0, 128, 16)],
+                  odd=[(0, 0, 144, 32)])
+
+    def found(text, short="short"):
+        block = ir.entry_function(ir.parse(text)).body.block
+        entry, view, _ = block.args
+        host, _, call, *_ = block.ops
+        made_rows = {v: 31 if name == short else 32 for name, v in zip(made, host.results, strict=True) if name not in pieces}
+        views = {view: [("input", 64, 4096, 32)]} | {v: pieces[name] for name, v in zip(made, host.results) if name in pieces}
+        return {names[i]: step for i, step in _standing(call, abi, views, {entry: 32, view: 32} | made_rows).items()}
+
+    assert found(text) == dict(whole=64, dense=1536, entry=64, view=4096)
+    assert found(text, short="whole") == dict(short=64, dense=1536, entry=64, view=4096)
+    ports[0]["logical_bytes"] = 1984  # the launch clears the last row of the port
+    assert found(text) == dict(dense=1536, entry=64, view=4096)
 
 def test_a_tile_that_a_host_step_or_an_output_needs_is_not_only_launched():
     tile, names = "tensor<32x32xbf16>", ["once", "twice", "both", "host", "output", "returned", "unused"]
@@ -893,6 +977,48 @@ func.func @forward(%a: {tile}, %b: {tile}) -> {tile} {{
         _with_constant_tiles(entry(), tmp_path / "linked.mlir", regions, rows, values)
 
 
+def test_tiles_that_the_host_cuts_from_the_same_rows_are_one():
+    tile = "tensor<2x2xi32>"
+    block = ir.entry_function(ir.parse(f"""
+func.func private @host({tile}) -> ({tile}, {tile}, {tile}, {tile})
+func.func private @again({tile}, {tile}) -> ({tile}, {tile}, tensor<2x2xf32>, {tile})
+func.func @forward(%a: {tile}, %b: {tile}) -> ({", ".join([tile] * 6)}, tensor<2x2xf32>, {tile}) {{
+  %0:4 = func.call @host(%a) : ({tile}) -> ({tile}, {tile}, {tile}, {tile})
+  %1:4 = func.call @again(%b, %a) : ({tile}, {tile}) -> ({tile}, {tile}, tensor<2x2xf32>, {tile})
+  func.return {", ".join(f"%{call}#{i}" for call in (0, 1) for i in range(4))} : {", ".join([tile] * 6)}, tensor<2x2xf32>, {tile}
+}}""")).body.block
+    whole, first = [[0, 0, 8, 2]], [[0, 0, 8, 1]]
+    regions = {"host": {"source_rows": [whole, first, None, []]},
+               "again": {"source_rows": [whole, [[1, 0, 8, 2]], [[1, 0, 8, 2]], None]}}
+    _share_cuts(block, regions, {})
+    host, again, end = block.ops
+    # The second step cuts %a as its other argument. Other rows, another tensor, another type, and a result that the host
+    # makes stay.
+    assert list(end.operands) == [*host.results, again.results[0], host.results[0], *again.results[2:]]
+
+
+@pytest.mark.parametrize("layout, one", [("bf16_column_halves", True), ("row_major", False)])
+def test_two_layouts_of_the_same_rows_stay_two_tiles(layout, one):
+    """One launch can run both images, but it has no place for one tile in two layouts."""
+    tile = "tensor<32x32xbf16>"
+    block = ir.entry_function(ir.parse(f"""
+func.func private @cut({tile}) -> ({tile}, {tile})
+func.func private @a({tile}) -> {tile}
+func.func private @b({tile}) -> {tile}
+func.func @forward(%x: {tile}) -> ({tile}, {tile}) {{
+  %0:2 = func.call @cut(%x) : ({tile}) -> ({tile}, {tile})
+  %1 = func.call @a(%0#0) : ({tile}) -> {tile}
+  %2 = func.call @b(%0#1) : ({tile}) -> {tile}
+  func.return %1, %2 : {tile}, {tile}
+}}""")).body.block
+    port = dict(dtype="bf16", address=0, bytes=2048)
+    images = {name: (SimpleNamespace(abi=dict(inputs=[dict(port, layout=form)], outputs=[])), None)
+              for name, form in (("a", "bf16_column_halves"), ("b", layout))}
+    _share_cuts(block, {"cut": {"source_rows": [[[0, 0, 64, 32]]] * 2}}, images)
+    _, a, b, _ = block.ops
+    assert (a.arguments[0] is b.arguments[0]) == one
+
+
 def test_a_chain_of_inserts_keeps_one_array_and_changes_no_join_that_is_read_again():
     row, all_ = "tensor<1x4xbf16>", "tensor<4x4xbf16>"
     steps = "\n".join(f"  %{i + 1} = tensor.insert_slice %r{i} into %{i}[{i}, 0] [1, 4] [1, 1] : {row} into {all_}" for i in range(4))
@@ -1149,10 +1275,10 @@ def test_the_window_ends_where_the_constants_of_the_images_start(tmp_path):
     first = end - len(arena)
 
     def layout(*inputs):
-        ports = [dict(address=a, bytes=n) for a, n in inputs], [dict(address=base + 4096, bytes=2048)]
+        ports = [dict(address=a, bytes=n, **more) for a, n, more in inputs], [dict(address=base + 4096, bytes=2048)]
         return _layout([], [], {}, {}, [bytes(4)], [ports], clock=1, workspace_bytes=64, calls=[], onchip=False, arena=arena)
 
-    deployment, (plan,), *_ = layout((base, 1024), (first, 1024), (first + 1024, 1024), (first + 4096, 2048))
+    deployment, (plan,), *_ = layout((base, 1024, {}), (first, 1024, {}), (first + 1024, 1024, {}), (first + 4096, 2048, {}))
     assert deployment["window"] == deployment["provider"]["window"] == dict(address=base, bytes=first - base)
     row = dict(address=first, bytes=8192, sha256=sha256(arena).hexdigest())
     assert deployment["resident"] == dict(row, path="handoff/resident.bin", loads=[dict(row, name="constants")])
@@ -1168,9 +1294,12 @@ def test_the_window_ends_where_the_constants_of_the_images_start(tmp_path):
     deployment["provider"]["reservations"][1]["bytes"] = 2049
     with pytest.raises(AssertionError, match="reservation overlaps a published buffer"):
         memory_windows(deployment)
-    for port in ((first - 32, 1024), (end - 32, 1024)):
+    # The last row of a tile that is read in place stands 31 steps behind the first one.
+    rows = dict(reserved=base + 8192, step=4096, layout="row_major")
+    layout((base, 1024, {}), (first - 31 * 4096 - 64, 2048, rows))
+    for port in ((first - 32, 1024, {}), (end - 32, 1024, {}), (first - 31 * 4096, 2048, rows)):
         with pytest.raises(ValueError, match="leaves the device window"):
-            layout((base, 1024), port)
+            layout((base, 1024, {}), port)
 
 
 @pytest.mark.parametrize("address, length, refused", [
@@ -1277,11 +1406,11 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
     with pytest.raises(ValueError, match="more than the device memory beside 12288 bytes of constants"):
         launch_link.place_launches(groups, images, moves, constants, base + 4 * 4096)  # One slot stays below the constants.
-    # A result that waits for its reader pushes the next launch up a slot, also where the loader has no constants.
+    # A tile that waits for its reader pushes the next launch up a slot, also where the loader has no constants.
     alone = [[call] for call in calls]
-    launch_link.place_launches(alone, images, moves, end=base + 4 * 4096)
+    launch_link.place_launches(alone, images, moves, end=base + 5 * 4096)
     with pytest.raises(ValueError, match="more than the device memory beside 0 bytes of constants"):
-        launch_link.place_launches(alone, images, moves, end=base + 3 * 4096)
+        launch_link.place_launches(alone, images, moves, end=base + 4 * 4096)
     assert sorted(walked) == sorted(images)
 
 
@@ -1375,6 +1504,17 @@ def test_a_tile_that_only_images_need_stays_in_vmem(monkeypatch):
     images["plain"] = _tile_abi([0, 4096], [8192], window.base)
     launch, = link(chain[:1], returns=["%0"])
     assert launch.stored == launch.ports[0]["outputs"] and not launch.kept
+
+
+def test_the_host_writes_a_tile_again_that_an_image_reads_in_a_range_and_in_a_port_of_its_own(monkeypatch):
+    base = 0x90000000
+    images = {"both": _tile_abi([0, 1024, 4096], [8192], lhs_base=base, lhs_bytes=2048)} | {
+        name: _tile_abi([0], [4096]) for name in ("one", "bare")}
+    first, last = _linked(monkeypatch, images, [[("both", "%y", "%x", "%x"), ("one", "%x")], [("bare", "%x")]],
+                          ["%0", "%1", "%2"], moves={"bare": {base}})
+    # The first launch has it 1 KB into a slot, where one LUI does not reach.
+    assert {first.ports[abi]["inputs"][i]["address"] for abi, i in ((0, 1), (0, 2), (1, 0))} == {base + 1024}
+    assert len(last.inputs) == 1 and not last.relayed
 
 
 def test_a_kept_tile_with_a_reader_outside_its_launch_is_refused(monkeypatch):
@@ -1556,7 +1696,7 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
         body = [f"  %{i} = func.call @{name}({a}, {b}) : ({tile}, {tile}) -> {tile}" for i, (name, a, b) in enumerate(rows)]
         returns = [f"%{len(rows) - 1}", *returns]
         types = ", ".join([tile] * len(returns))
-        text = "\n".join([*head, f"func.func @forward(%x: {tile}, %y: {tile}) -> ({types}) {{", *body,
+        text = "\n".join([*head, f"func.func @forward(%x: {tile}, %y: {tile}, %z: {tile}) -> ({types}) {{", *body,
                           f"  func.return {', '.join(returns)} : {types}", "}"])
         calls = list(ir.entry_function(ir.parse(text)).body.block.ops)[:-1]
         groups = [[call] for call in calls]
@@ -1582,8 +1722,8 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     copies = lambda launches: [(len(launch.inputs), len(launch.relayed), len(launch.outputs)) for launch in launches]
     chain = ("plain", "%x", "%y"), ("plain", "%y", "%0"), ("plain", "%0", "%1"), ("plain", "%1", "%2")
     launches = link(*chain)
-    # The host writes the two entry tensors and reads the last result, and nothing in between.
-    assert copies(launches) == [(2, 0, 0), (1, 1, 0), (0, 2, 0), (0, 2, 1)]
+    # The host writes the two entry tensors once and reads the last result, and nothing in between.
+    assert copies(launches) == [(2, 0, 0), (0, 2, 0), (0, 2, 0), (0, 2, 1)]
     # Once its last reader is through, a place is used again.
     assert address(launches[3]) == address(launches[0])
     # The platform hears of each range that the device touches, and a relayed one is a read.
@@ -1593,15 +1733,22 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     assert "static const atlas_operand reads[] = {};" in source
 
     # An image between the store and the last read has gaps, and its own input lies on the stored tensor.
-    launches = link(("gapped", "%x", "%y"), ("gapped", "%x", "%y"), ("plain", "%0", "%1"))
-    assert copies(launches) == [(2, 0, 0), (2, 0, 0), (0, 2, 1)]
+    launches = link(("plain", "%x", "%y"), ("gapped", "%x", "%z"), ("plain", "%0", "%1"))
+    assert copies(launches) == [(2, 0, 0), (1, 1, 0), (0, 2, 1)]
     assert address(launches[1], "inputs")[1] != base + 8192 == address(launches[0])[0]
+    # A tile of the host waits for its last reader too, though the launch in between gets another tile.
+    launches = link(("plain", "%x", "%y"), ("plain", "%z", "%0"), ("plain", "%x", "%1"), ("plain", "%z", "%2"))
+    assert copies(launches) == [(2, 0, 0), (1, 1, 0), (0, 2, 0), (0, 2, 1)]
+    # The host writes it again for a launch that reads it in another layout, and leaves the first one where it is.
+    assert copies(link(("plain", "%x", "%y"), ("other", "%0", "%y"), ("plain", "%x", "%y"))) == [(2, 0, 0), (1, 1, 0), (0, 2, 1)]
+    # An image that reads a tile twice can have it in two places, so the next launch gets its own.
+    assert copies(link(("plain", "%x", "%x"), ("plain", "%x", "%0"))) == [(2, 0, 0), (1, 1, 1)]
     # The host still reads a tensor that it returns, or that another launch cannot read in place.
-    assert copies(link(*chain[:2], returns=["%0"])) == [(2, 0, 1), (1, 1, 1)]
+    assert copies(link(*chain[:2], returns=["%0"])) == [(2, 0, 1), (0, 2, 1)]
     launches = link(("plain", "%x", "%y"), ("plain", "%x", "%0"), ("other", "%1", "%0"))
-    assert copies(launches) == [(2, 0, 1), (1, 1, 0), (1, 1, 1)]
+    assert copies(launches) == [(2, 0, 1), (0, 2, 0), (1, 1, 1)]
     # In another layout, and in the range of a loop that also holds a tile of the host, the host carries the tensor.
-    assert copies(link(*chain[:2], ("other", "%0", "%1"))) == [(2, 0, 0), (1, 1, 1), (1, 1, 1)]
+    assert copies(link(*chain[:2], ("other", "%0", "%1"))) == [(2, 0, 0), (0, 2, 1), (1, 1, 1)]
     assert not link(*chain[:2], ("ranged", "%x", "%1"))[-1].relayed
     assert link(*chain[:2], ("inner", "%x", "%1"))[-1].relayed
     # A launch that keeps its addresses can lie on every place, so no tensor stays in place across it.
