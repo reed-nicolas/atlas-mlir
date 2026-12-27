@@ -1086,6 +1086,43 @@ def test_a_loop_reads_the_range_of_an_earlier_loop_whose_tiles_the_lanes_read_to
     assert [count for count in reads if count] == [2, 2, 2, 6]
 
 
+class _Twins(torch.nn.Module):
+    """Two later launches read one product each, which the host reads too, so that neither stays in VMEM."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.twin, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.twin.load_state_dict(self.linear.state_dict())
+
+    def forward(self, z, x, y):
+        x, y = self.linear(x), self.twin(y)
+        z = (x * y).cumsum(0) + self.second(z)
+        return x, y, (z.cumsum(0) + x).cumsum(0) * y
+
+
+@pytest.mark.parametrize("planted", (False, True))
+def test_a_launch_that_reads_another_tensor_with_the_same_bytes_is_refused(tmp_path, monkeypatch, planted):
+    _launched_alone(monkeypatch)
+    place = authored_application.place_launches
+
+    def placed(groups, *args):
+        table, base = place(groups, *args)
+        order = [call for group in groups for call in group]
+        one, two = sorted((port for port, (_, source) in table.items() if source == launch_link.RELAYED),
+                          key=lambda port: order.index(port[0]))[-2:]
+        assert one[0] is not two[0] and one[0].arguments[one[1]] is not two[0].arguments[two[1]]
+        return table | ({one: table[two]} if planted else {}), base
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    x, *others = (torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)) for seed in range(3))
+    cases = [(z, x.clone(), x.clone()) for z in others]
+    if planted:
+        with pytest.raises(Refusal, match="placed positive launch reads a tensor where another one lies"):
+            _deploy_first(tmp_path, module=_Twins, cases=cases)
+    else:
+        exact(_deploy_first(tmp_path, module=_Twins, cases=cases))
+
+
 class _Skips(torch.nn.Module):
     """Each product reads the row before it, so a tile waits while the next image runs."""
 
@@ -1123,7 +1160,7 @@ def test_a_tile_in_vmem_waits_for_a_later_launch_and_a_wrong_window_is_refused(t
 
     def checked(self, context, gate):
         with monkeypatch.context() as patch:  # Each launch finds VMEM as if none had run before it.
-            patch.setattr(penguin_model, "run_at", lambda *args, vmem=(), **options: run_at(*args, **options))
+            patch.setattr(penguin_model, "run_at", lambda *args, vmem_fill, **options: run_at(*args, **options))
             with pytest.raises(Refusal, match="launch differs from its images run alone"):
                 check(self, context, gate)
         shutil.rmtree(context["out"] / "placed")
@@ -1218,18 +1255,19 @@ def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, m
 def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, monkeypatch, apart):
     """The scratch of a PACK lies in bank 0. Each launch finds only waiting tiles in VMEM, and the fill in the rest."""
     can_move, run_at, check, uses = launch_link._can_move, penguin_model.run_at, PlacedStages._check_placed, {}
-    scratch, fills = range(0x20000, 0x20800), set()
+    scratch, fills = range(0x20000, 0x20800), []
 
     def checked(self, context, gate):
         joined = []
 
         def writes(*args, **options):
             run, memory = run_at(*args, **options)
-            (_, given), now = options["vmem"][0], len(joined) % len(self.launches)
+            given, now = options["vmem_fill"], len(joined) % len(self.launches)
             launch, before = self.launches[now], self.launches[now - 1].whole if now else ()
             tiles = {at + i for at, size, waits in before if waits for i in range(size)}
-            fills.add(fill := options["vmem_fill"])
-            assert all(old == new for i, (old, new) in enumerate(zip(given, fill, strict=True)) if i not in tiles)
+            if not now:
+                fills.append(given)
+            assert all(old == new for i, (old, new) in enumerate(zip(given, fills[-1], strict=True)) if i not in tiles)
             kept = {port["address"] - launch_link.WINDOW.base + i for port in launch.kept for i in range(port["bytes"])}
             written = {i for i, (old, new) in enumerate(zip(given, run.vmem[0], strict=True)) if old != new} - kept
             (_, own), = (uses[name] for name in launch.symbols)
@@ -1240,13 +1278,94 @@ def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, 
         with monkeypatch.context() as patch:
             patch.setattr(penguin_model, "run_at", writes)
             placed = check(self, context, gate)
-        one, other = fills
+        one, other = fills[:2]
         assert any(joined) and all(a ^ b == 0xFF for a, b in zip(one, other, strict=True))
         return placed
 
     monkeypatch.setattr(launch_link, "_can_move", lambda name, *rest: uses.setdefault(name, can_move(name, *rest)))
     monkeypatch.setattr(PlacedStages, "_check_placed", checked)
     exact(_deploy_first(tmp_path, module=_Waits, shapes=[(64, 32), (32, 32)]))
+
+
+class _Zeros(_Skips):
+    """As before, and each tile that waits is zero, as is all that an image writes meanwhile."""
+
+    def __init__(self):
+        super().__init__()
+        self.zero = torch.nn.Linear(32, 32, bias=False)
+        torch.nn.init.zeros_(self.zero.weight)
+
+    def forward(self, x):
+        return super().forward(self.zero(x)) + x
+
+
+def test_an_image_that_writes_over_a_waiting_tile_is_refused_even_if_the_bytes_are_equal(tmp_path, monkeypatch, apart):
+    """The linker and its own check both take the scratch of a PACK for free, so the tile that waits goes there."""
+    can_move, scratch = launch_link._can_move, 0x20000
+    monkeypatch.setattr(launch_link, "_can_move", lambda *args: (can_move(*args)[0], [(0, scratch)]))
+    with pytest.raises(Refusal, match="or an image writes over it"):
+        _deploy_first(tmp_path, module=_Zeros, shapes=[(32, 32)])
+    assert "PASS positive EXACT; negative executed output MISMATCH" in (tmp_path / "deployment/exact.log").read_text()
+
+
+class _Between(torch.nn.Module):
+    """A tile of the first image waits in VMEM while the images of two other products run."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.more, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(4))
+
+    def forward(self, x, y, z):
+        a, b, c = self.linear(x), self.second(y), self.third(z)
+        return self.more(a) * a + a, b, c
+
+
+@pytest.mark.parametrize("together", (True, False))
+def test_images_that_write_over_a_waiting_tile_are_refused_however_many_do(tmp_path, monkeypatch, straight, together):
+    """The replay takes the bytes that an image writes from its run alone, so the fault is there. No image that writes has
+    the tile as a port, and the launch itself stays right, as if each had written the bytes that are there."""
+    capacity, groups, check, tried = image_graph.image_capacity, launch_link.launch_groups, PlacedStages._check_placed, []
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
+    monkeypatch.setattr(launch_link, "launch_groups", lambda calls, images, room, *rest: groups(
+        calls, images, room if together else 0, *rest))
+
+    def checked(self, context, gate):
+        users, count = {}, 0
+        for launch in self.launches:
+            for abi in launch.ports:
+                for port in [*abi["inputs"], *abi["outputs"]]:
+                    users.setdefault((port["address"] - launch_link.WINDOW.base, port["bytes"]), []).append(count)
+                count += 1
+        kept = {(port["address"] - launch_link.WINDOW.base, port["bytes"]) for launch in self.launches for port in launch.kept}
+        (at, size), idle = max(((tile, [i for i in range(users[tile][0], users[tile][-1]) if i not in users[tile]])
+                                for tile in kept), key=lambda row: len(row[1]))
+        assert len(idle) >= 2 and len(self.launches) == (1 if together else count)
+        run_path = deploy_placed.runpy.run_path
+        for writers in idle[:1], idle[:2]:
+            def planted(path, *args, writers=writers, **options):
+                grader = run_path(path, *args, **options)
+
+                def grade(image, args, expected, directory, **options):
+                    summary = grader["check"](image, args, expected, directory, **options)
+                    if int(directory.name) in writers:
+                        with open(directory / "vmem.bin", "r+b") as file:
+                            file.seek(at)
+                            file.write(bytes(size))
+                    return summary
+
+                return grader | dict(check=grade)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(deploy_placed.runpy, "run_path", planted)
+                with pytest.raises(Refusal, match="or an image writes over it"):
+                    check(self, context, gate)
+            tried.append(writers)
+            shutil.rmtree(context["out"] / "placed")
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    exact(_deploy_first(tmp_path, module=_Between, shapes=[(32, 32)] * 3))
+    assert list(map(len, tried)) == [1, 2]
 
 
 class _Modulate(torch.nn.Module):
@@ -1360,6 +1479,16 @@ def test_a_wrong_distance_of_the_rows_is_refused(tmp_path, monkeypatch, wrong, m
         _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, ::2])), shapes=[(1, 64, 32)])
     if wrong == 64:
         assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+
+
+def test_a_tile_in_place_is_not_taken_for_another_one_with_equal_rows(tmp_path, monkeypatch):
+    """Both halves of the input have the same bytes, so only the host's check of the addresses can tell them apart."""
+    link, half = launch_link.link_launch, torch.randn(1, 32, 32, dtype=torch.bfloat16)
+    monkeypatch.setattr(authored_application, "link_launch", lambda *args: link(
+        *args[:4], *(dict.fromkeys(buffers, min(buffers.values())) for buffers in args[4:])))
+    with pytest.raises(Refusal, match="bound model execution refused"):
+        _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, 32:])),
+                      cases=[(torch.cat([half, half], 1) * n,) for n in (1, 2)])
 
 
 def test_an_image_that_would_not_fit_with_its_tiles_in_place_keeps_its_ports(tmp_path, monkeypatch):

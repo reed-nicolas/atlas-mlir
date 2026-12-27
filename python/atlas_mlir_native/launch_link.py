@@ -45,6 +45,7 @@ class Launch:
     relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place, or that the host wrote for one.
     kept: tuple = ()  # The ports of the tiles that stay in VMEM, one for each place.
     whole: tuple = ()  # The tiles that the exactness check compares at its end, see `check_kept`.
+    values: tuple = ()  # The values of the image graph that the ports of each image hold, inputs first.
 
     @property
     def stored(self):
@@ -859,11 +860,13 @@ def link_launch(calls, images, design, table, buffers=None):
                              for value, port in zip(values, abi[role], strict=True)]
             for value, port, (address, source) in zip(values, abi[role], places, strict=True):
                 if source == KEPT:
-                    if any(table.get((use.operation, use.index)) != (address, KEPT) for use in value.uses):
-                        raise ValueError(f"image {symbol(call)}: the host or a later launch reads a tile that stays in VMEM")
+                    for use in value.uses:
+                        if table.get((use.operation, use.index)) != (address, KEPT):
+                            reader = f"image {symbol(use.operation)}" if (use.operation, use.index) in table else "the host"
+                            raise ValueError(f"image {symbol(call)}: {reader} does not read a tile where it stays in VMEM")
                     kept[address, port["bytes"]] = port
                 elif role == "inputs" and value.owner not in calls:
-                    reads[source].setdefault((port["address"], port.get("step", 0)), (value, port))
+                    reads[source].setdefault((port["address"], port.get("step") and value), (value, port))
                 elif role == "outputs" and any(use.operation not in calls and table.get(
                         (use.operation, use.index), (0, None))[1] != RELAYED for use in value.uses):
                     outputs.append((value, port))
@@ -884,7 +887,8 @@ def link_launch(calls, images, design, table, buffers=None):
     code = join_images([(name, image.code, image.abi) for name, image in zip(names, members, strict=True)],
                        list(map(port_addresses, ports)), design)
     inputs, constants, relayed = (tuple(rows.values()) for rows in reads.values())
-    return Launch(names, code, tuple(ports), inputs, tuple(outputs), constants, relayed, tuple(kept.values()))
+    return Launch(names, code, tuple(ports), inputs, tuple(outputs), constants, relayed, tuple(kept.values()),
+                  values=tuple((*call.arguments, *call.results) for call in calls))
 
 
 def _addresses(calls, members, fixed, base, whole=False, ranges=None):

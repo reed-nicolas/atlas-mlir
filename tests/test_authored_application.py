@@ -1494,8 +1494,8 @@ def test_a_kept_tile_with_a_reader_outside_its_launch_is_refused(monkeypatch):
         return table | {stored: (table[stored][0], launch_link.KEPT)}, first
 
     monkeypatch.setattr(launch_link, "place_launches", planted)
-    for second in "plain", "host":
-        with pytest.raises(ValueError, match="image plain: the host or a later launch reads a tile that stays in VMEM"):
+    for second, reader in ("plain", "image plain"), ("host", "the host"):
+        with pytest.raises(ValueError, match=f"image plain: {reader} does not read a tile where it stays in VMEM"):
             _linked(monkeypatch, {"plain": _tile_abi([0], [4096])}, [[("plain", "%x")], [(second, "%0")]], ["%1"])
 
 
