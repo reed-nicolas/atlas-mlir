@@ -82,9 +82,13 @@ def _writes(node, values):
     return node.target == torch.ops.aten.pad.default and (node.name in values or len(node.args) > 2)
 
 
-def _same_nans(tiles, readers):
-    """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel."""
-    return all(reader.target in _ANY_NAN for reader in readers) or not any(map(_rounds, _layout(tiles)))
+def _same_nans(tiles, panels, readers):
+    """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel.
+
+    The rounding writes every NaN as 0x7fc0, so it changes no word of panels whose calls write no other NaN.
+    """
+    return (all(reader.target in _ANY_NAN for reader in readers) or all(panel.target in _ONE_NAN for panel in panels)
+            or not any(map(_rounds, _layout(tiles))))
 
 
 def _one_nan(value):
@@ -414,7 +418,7 @@ def _plan(owners, values, words, calls, returned):
         lanes = held[held > 0]
         used = ((lanes - 1) // 1024).unique().tolist()
         if (any(_moves(node) for node in firsts) and held.min() >= 0 and len(lanes)
-                and len(lanes.unique()) == len(lanes) and _same_nans(firsts, calls)):
+                and len(lanes.unique()) == len(lanes) and _same_nans(firsts, [panels[k] for k in used], calls)):
             break
     else:
         return None
@@ -958,7 +962,7 @@ def _panelize(graph, signature, constants, origins, cut, turn, trade, shape):
             size = int((tile[:, 0] > 0).sum()), int((tile[0] > 0).sum())
             real = (torch.arange(32)[:, None] < size[0]) & (torch.arange(32) < size[1])
             if (torch.equal(tile, number(panel) * real) and torch.equal(tile > 0, real)
-                    and node.meta["val"].dtype == panel.meta["val"].dtype and _same_nans([node], node.users)
+                    and node.meta["val"].dtype == panel.meta["val"].dtype and _same_nans([node], [panel], node.users)
                     and not _stranded(_layout([node]), {node}, [panel], number)):
                 readers, reached, (rows, columns) = list(node.users), [], size
                 if not real.all():
