@@ -565,6 +565,8 @@ def in_place(image, wanted, design):
     the DMA order check could not follow all of them. The port of each other one gets its STEP, so that a verifier can add the
     same words. The numbers go on with the outputs, which can only stay whole.
     """
+    if not wanted:
+        return image
     transfer, sites, users, taken, turned = _tool("transfer_calls"), {}, {}, set(), {}
     words, ports = [w for w, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
     port, home = _ports([(p["address"], p["bytes"], i) for i, p in enumerate(ports)]), _homes(image.abi)
@@ -580,11 +582,11 @@ def in_place(image, wanted, design):
     # A scalar load takes the only port that writes a register in the third cycle behind it, so no ADDI may come there.
     barred = {pc + n for pc, (name, _) in enumerate(checker.decode_image(design, image.code)) for n in (1, 2)
               if name in checker._SCALAR_LOADS or n == 1 and name in _BRANCHES}
+    shared = Counter(pc for used in users.values() for pc in {pc for c in used for pc in (*c[0], *sites[c])})  # the ports of each word
     for i, step in wanted.items() if inside.keys() == set(range(end, len(words))) else ():
         form, loads = (step, _halves(ports[i])), sum((sites[c] for c in users.get(i, ())), Counter())
-        others = {pc for n, used in users.items() if n != i for c in used for pc in (*c[0], *sites[c])}
         own, routine = {pc for c in users.get(i, ()) for pc in c[0]}, step and form != (transfer.LINE, False)
-        if own and not (own | (loads.keys() if routine else set())) & others and not own & barred and (
+        if own and all(shared[pc] == 1 for pc in (*own, *(loads if routine else ()))) and not own & barred and (
                 not routine or ports[i]["bytes"] == transfer.TILE and {c[1] for c in users[i]} == {ports[i]["address"]}
                 and all(pc in calls and n == 64 for pc, n in loads.items())):
             taken.add(i)
