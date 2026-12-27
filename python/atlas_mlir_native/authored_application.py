@@ -1068,19 +1068,19 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 i: step for i, step in _standing(call, images[name][0].abi, views, live_rows).items()
                 if slots.get((views.get(value := call.arguments[i]) or [(value,)])[0][0]) in public}):
             stands[name] = stands.get(name, {}) | standing
-    groups, images = plan_launches(program, images, capacity, design, moves, fixed, stands)
     # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
     join, join_source = None, _join_source
     if not direct_ports(case.outputs, returned):
         width, _, places = _panel_places(*case.outputs, returned)
         join, parts = last, ([(top * width + left, width, rows, cols) for top, left, rows, cols in places],)
-    elif parts := regions.get(symbol(groups[-1][0]), {}).get("joined_rows"):
-        join, parts = groups.pop()[0], (parts,)
-    elif parts := regions.get(symbol(groups[-1][0]), {}).get("turned_rows"):
-        join, join_source = groups.pop()[0], _turn_source
+    elif parts := regions.get(symbol(program[-1]), {}).get("joined_rows"):
+        join, parts = program.pop(), (parts,)
+    elif parts := regions.get(symbol(program[-1]), {}).get("turned_rows"):
+        join, join_source = program.pop(), _turn_source
+    end = deployment_ddr({})[0].end
+    groups, images = plan_launches(program, images, capacity, design, moves, fixed, stands, end, join)
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports that keep a tile for the join
-    end = deployment_ddr({})[0].end
     table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end, join)
     whole = {} if onchip else check_kept(groups, images, table, moves)
     if not onchip:
