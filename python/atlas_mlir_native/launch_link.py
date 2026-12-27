@@ -565,13 +565,14 @@ def odd_inputs(calls, images):
 def in_place(image, wanted, design):
     """Return IMAGE with words that can load the inputs in WANTED where the host has their rows, if it can.
 
-    WANTED has the bytes from row to row for each number of an input, or 0 for one that stays whole and may lie at any place.
-    A port has whole rows, or the first halves of all rows before the second ones, so a call that loads other rows goes to a
-    routine for them. Each address gets an ADDI and can then state any place. An input stays in its port if one of its words
-    also serves another one, if an ADDI has no place there, or if it needs a routine and comes by anything but one call for the
-    tile, and all of them do if a branch would not reach its target past the new words, also with the calls written out. The
-    port of each other one gets its STEP, so that a verifier can add the same words. The numbers go on with the outputs, which
-    can only stay whole.
+    WANTED has the bytes from row to row for each number of an input, or 0 for one that stays whole and may lie at any
+    place. A port has whole rows, or the first halves of all rows before the second ones, so a call that loads other
+    rows goes to a routine for them. If it stands in a run, that run gets a second copy for the tiles that need this.
+    Each address gets an ADDI and can then state any place. An input stays in its port if one of its words also serves
+    another one, if an ADDI has no place there, or if it needs a routine and comes by anything but one call for the
+    tile, and all of them do if a branch would not reach its target past the new words, also with the calls written out.
+    The port of each other one gets its STEP, so that a verifier can add the same words. The numbers go on with the
+    outputs, which can only stay whole.
     """
     transfer, sites, users, taken, turned = _tool("transfer_calls"), {}, {}, set(), {}
     words, ports = [w for w, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
@@ -581,31 +582,47 @@ def in_place(image, wanted, design):
             if (found := port(home(constant, address), 1)) is None:
                 return image
             users.setdefault(found[2], set()).add(constant)
-        calls, inside = transfer.call_sites(words)
+        (calls, inside), (runs, held) = transfer.call_sites(words), transfer.run_sites(words)
     except ValueError:
         return image
-    checker, end = _tool("check_delay_floors"), len(words) - len(inside)
+    checker, end = _tool("check_delay_floors"), len(words) - len(inside) - len(held)
     # A scalar load takes the only port that writes a register in the third cycle behind it, so no ADDI may come there.
     barred = {pc + n for pc, (name, _) in enumerate(checker.decode_image(design, image.code)) for n in (1, 2)
               if name in checker._SCALAR_LOADS or n == 1 and name in _BRANCHES}
-    for i, step in wanted.items() if inside.keys() == set(range(end, len(words))) else ():
+    for i, step in wanted.items() if inside.keys() | held.keys() == set(range(end, len(words))) else ():
         form, loads = (step, _halves(ports[i])), sum((sites[c] for c in users.get(i, ())), Counter())
         others = {pc for n, used in users.items() if n != i for c in used for pc in (*c[0], *sites[c])}
         own, routine = {pc for c in users.get(i, ()) for pc in c[0]}, step and form != (transfer.LINE, False)
         if own and not (own | (loads.keys() if routine else set())) & others and not own & barred and (
                 not routine or ports[i]["bytes"] == transfer.TILE and {c[1] for c in users[i]} == {ports[i]["address"]}
-                and all(pc in calls and n == 64 for pc, n in loads.items())):
+                and all(pc in calls and n == 64 for (_, pc), n in loads.items())):
             taken.add(i)
             turned.update(dict.fromkeys(loads if routine else (), form))
     new, placed, code = words[:end] if turned else words, {}, []
-    bare = sorted({c[0][0] for i in taken for c in users[i] if len(c[0]) == 1})
+    lone = {c[0][0] for i in taken for c in users[i] if len(c[0]) == 1}
+    bare = {pc for pc in lone if pc < len(new)}
+
+    def put(key, body):
+        """Return where BODY stands in the new words, once for each KEY."""
+        if key not in placed:
+            placed[key] = len(new)
+            new.extend(body)
+        return placed[key]
+
     try:
-        for pc, first in calls.items() if turned else ():
-            registers, *form = transfer.routine_form(words[first:], link := words[pc] >> 7 & 31)
-            if (key := (first, turned.get(pc))) not in placed:
-                placed[key] = len(new)
-                new += transfer.routine(words[first + 6] & transfer.STORE, registers, *(turned.get(pc) or form))
-            new[pc] = transfer.call(link, placed[key] - pc)
+        todo = [(pc, first, turned.get((None, pc))) for pc, first in calls.items() if turned and pc not in held]
+        for pc, first in runs.items() if turned else ():
+            body = [at for at, start in held.items() if start == first]
+            forms = {at: turned.get((pc, at)) for at in body if at in calls}
+            to = put((first, *forms.values()), [words[at] for at in body])
+            bare |= {at + to - first for at in body if at in lone}
+            todo += [(at + to - first, calls[at], form) for at, form in forms.items()]
+            new[pc] = transfer.call(words[pc] >> 7 & 31, to - pc)
+        for pc, first, turn in todo:
+            registers, *form = transfer.routine_form(words[first:], link := new[pc] >> 7 & 31)
+            to = put((first, turn), transfer.routine(words[first + 6] & transfer.STORE, registers, *(turn or form)))
+            new[pc] = transfer.call(link, to - pc)
+        bare = sorted(bare)
         for pc, word in enumerate(new):
             if word & 0x7F in (0x63, 0x6F):  # A branch goes past the new words between it and its target.
                 to = pc + transfer.distance(word)
@@ -622,7 +639,7 @@ def in_place(image, wanted, design):
 def _walk(code, abi, design, spans=None, sites=None):
     """Run the scalar words of an image, and return (constant, address, bytes) for each DMA that it executes, in order. SPANS
     takes the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each constant
-    serves each word with a DMA, or each call that has one.
+    serves each (call of a run or None, word with a DMA or call that has one).
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
@@ -632,7 +649,8 @@ def _walk(code, abi, design, spans=None, sites=None):
     # A call of a transfer routine runs the routine in its place.
     words = [word for word, in struct.iter_unpack("<I", code)]
     flat, origin = _tool("transfer_calls").written_out(words)
-    calls, inside = _tool("transfer_calls").call_sites(words) if sites is not None else ({}, {})
+    (calls, inside), (runs, held) = (({}, {}), ({}, {})) if sites is None else (
+        _tool("transfer_calls").call_sites(words), _tool("transfer_calls").run_sites(words))
     code = struct.pack(f"<{len(flat)}I", *flat)
     decoded = checker.decode_image(design, code)
     targets = checker.branch_targets(decoded, code)
@@ -640,7 +658,8 @@ def _walk(code, abi, design, spans=None, sites=None):
         raise ValueError(f"the image has {halts} ECALL words and not one")
     base, nothing = abi["geometry"]["input_base"], (None, (), False)
     registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
-    seen, other, call = None, None, None  # The registers at each word of the first way, and the state in which the second one starts.
+    call = run = None
+    seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
         if pc == len(decoded):
             raise ValueError(f"word {origin[before]}: the image has no word after it")
@@ -653,7 +672,9 @@ def _walk(code, abi, design, spans=None, sites=None):
                 registers = {n: (*a[:2], a[2] and b[2]) if a[:2] == b[:2] else (None, a[1] or b[1], False)
                              for n, (a, b) in pairs.items()}
         name, row = decoded[pc]
-        call = origin[pc] if origin[pc] in calls else call
+        at = origin[pc]
+        call = at if at in calls else call
+        run = at if at in runs else run if at in held or at in inside or at - 1 == run else None
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
         unknown = pc in targets and name != "JAL" and None in (a, b)
         if seen is not None and (unknown or name == "ECALL" or name.startswith(_DMA)):
@@ -690,7 +711,7 @@ def _walk(code, abi, design, spans=None, sites=None):
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address, size))
             if sites is not None:
-                sites.setdefault(constant, Counter())[call if origin[pc] in inside else origin[pc]] += 1
+                sites.setdefault(constant, Counter())[run, call if at in inside else at] += 1
         elif unknown:
             seen, other = {}, (pc + 1, dict(registers), targets[pc], pc)
         elif pc in targets:
