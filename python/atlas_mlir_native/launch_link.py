@@ -595,9 +595,9 @@ def in_place(image, wanted, design):
     A port has whole rows, or the first halves of all rows before the second ones, so a call that loads other rows goes to a
     routine for them. Each address gets an ADDI and can then state any place. An input stays in its port if one of its words
     also serves another one, if an ADDI has no place there, or if it needs a routine and comes by anything but one call for the
-    tile, and all of them do if a branch would not reach its target past the new words, also with the calls written out. The
-    port of each other one gets its STEP, so that a verifier can add the same words. The numbers go on with the outputs, which
-    can only stay whole.
+    tile, and all of them do if a branch would not reach its target past the new words, also with the calls written out, or if
+    the DMA order check could not follow all of them. The port of each other one gets its STEP, so that a verifier can add the
+    same words. The numbers go on with the outputs, which can only stay whole.
     """
     transfer, sites, users, taken, turned = _tool("transfer_calls"), {}, {}, set(), {}
     words, ports = [w for w, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
@@ -637,12 +637,13 @@ def in_place(image, wanted, design):
                 to = pc + transfer.distance(word)
                 word = transfer.aimed(word, to + bisect_left(bare, to) - pc - bisect_left(bare, pc))
             code += [word, transfer.NOP | (word & 0xF80) | (word & 0xF80) << 8] if pc in bare else [word]
-        transfer.written_out(code)
     except ValueError:
+        return image
+    if _tool("check_dma_ring").check_binary(code := struct.pack(f"<{len(code)}I", *code))["status"] != "PASS":
         return image
     marked, count = [dict(p, step=wanted[i]) if i in taken else p for i, p in enumerate(ports)], len(image.abi["inputs"])
     abi = dict(image.abi, inputs=marked[:count], outputs=marked[count:])
-    return replace(image, code=struct.pack(f"<{len(code)}I", *code), abi=abi)
+    return replace(image, code=code, abi=abi)
 
 
 def _walk(code, abi, design, spans=None, sites=None):
