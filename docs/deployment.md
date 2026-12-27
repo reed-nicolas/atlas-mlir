@@ -25,6 +25,7 @@ Every deploy needs a Baremetal-IDE checkout, named by `ATLAS_BAREMETAL_IDE`, and
 Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
 Each placed deployment includes the program of each launch in `kit/application/tiles/<launch>/program.bin`, the compile record of its images in `kit/application/tiles/<launch>/<image>/compile.json`, and the placed checks in `kit/qualification/check.json`.
 It also includes `kit/application/image-graph.json` with the ordered groups and host builds.
+A kit belongs to the Atlas design that it was built with, so the model has to be deployed again when Merlin's design digest changes.
 Equal images are compiled once, and each keeps its own copy of the compile record.
 A later fixture copies the lowered program of fixture zero, and then its images, when its program, weights, design, tools, and sources are equal by SHA-256. It makes its own otherwise, and also where fixture zero ended before it finished them, so it can take the program and still compile the images.
 It checks that program on its own inputs against its own golden, and makes the checks of its launches, objects, and kit itself. `shared_build` in its `deploy-status.json` holds the digests of what it took.
