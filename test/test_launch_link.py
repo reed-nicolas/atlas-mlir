@@ -12,8 +12,8 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, check_kept, fill_half_slots, fill_launches, join_images, kept_tiles, launch_groups,
-    link_launch, moved_transfers, odd_inputs, place_launches, reach, symbol)
+    SLOT_BYTES, WINDOW, check_kept, fill_half_slots, fill_launches, in_place, join_images, kept_tiles, launch_groups,
+    link_launch, moved_transfers, odd_inputs, place_launches, symbol)
 
 BASE, BANK = 0x90000000, 256 << 10
 GRAPH = """
@@ -82,10 +82,10 @@ def transfers(design, code):
     return found
 
 
-def link(calls, images, design, constants=frozenset(), end=0):
+def link(calls, images, design, constants=frozenset(), end=0, buffers=None):
     """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
     table, _ = place_launches([calls], images, dict.fromkeys(images, (set(), [(0, WINDOW.capacity_bytes)])), constants, end)
-    return link_launch(calls, images, design, table)
+    return link_launch(calls, images, design, table, buffers)
 
 
 @pytest.fixture
@@ -615,7 +615,7 @@ def test_a_port_gets_no_addi_that_a_branch_does_not_reach_past(design, words):
     """This branch leads over the LUI of the first input. A branch reaches 2,047 words forward."""
     made = program(design, 2, first=[("BNE", dict(branch(words)[1], rs2=0)), NOP], late=[NOP] * 2048)
     image = IMAGE(made.code, made.abi)
-    ready = reach(image, {0}, design)
+    ready = in_place(image, {0: 0}, design)
     assert len(ready.code) == len(image.code) + 4 * (words == 2046) and (ready == image) == (words == 2047)
 
 
@@ -637,19 +637,19 @@ def test_a_tile_between_two_others_of_a_loop_is_read_with_an_addi(design, follow
     images = {name: (IMAGE(made.code, made.abi), None) for name, (made, _) in images.items()}
     value = calls[0].results[1] if odd == "%b" else calls[0].arguments[1]
     reader, number = symbol(calls[1]), list(calls[1].arguments).index(value)
-    assert odd_inputs(calls, images) == {reader: {number}}
+    assert odd_inputs(calls, images) == {reader: {number: 0}}
     full = sum(len(images[symbol(call)][0].code) for call in calls)
     assert [len(group) for group in launch_groups(calls, images, full, design)] == [1, 2]
-    ready = images | {reader: (reach(images[reader][0], {number}, design), None)}
+    ready = images | {reader: (in_place(images[reader][0], {number: 0}, design), None)}
     more = sum(len(ready[symbol(call)][0].code) for call in calls) - full
     # The new words count, so the launch ends before an image that no longer fits.
     assert more == 4 * [symbol(call) for call in calls].count(reader)
     assert len(launch_groups(calls, ready, full, design)) == 2 and launch_groups(calls, ready, full + more, design) == [calls]
     launch, tiles = link(calls, ready, design), b"".join(bytes([n]) * SIZE for n in (1, 2))
     # A verifier adds the same words to the images as they were compiled.
-    assert launch.record["reached"] == [[number] if symbol(call) == reader else [] for call in calls]
-    members = [(name, (made := reach(images[name][0], inputs, design)).code, made.abi)
-               for name, inputs in zip(launch.symbols, launch.record["reached"], strict=True)]
+    assert launch.record["reached"] == [[[number, 0]] if symbol(call) == reader else [] for call in calls]
+    members = [(name, (made := in_place(images[name][0], dict(steps), design)).code, made.abi)
+               for name, steps in zip(launch.symbols, launch.record["reached"], strict=True)]
     assert join_images(members, launch.record["addresses"], design) == launch.code
     places, after, _ = executed(launch.code, tiles.ljust(1 << 16, b"\0"))
     # The first loop copies both tiles, and the odd one lies 2,048 bytes behind the first.
@@ -661,10 +661,11 @@ def test_an_image_keeps_its_words_where_an_addi_has_no_place(design):
     load = ("LW", dict(rd=20, rs1=0, immediate=0))
     made = program(design, 3)
     whole = IMAGE(made.code, made.abi)
-    reached = lambda image, *inputs: [i for i, port in enumerate(reach(image, inputs, design).abi["inputs"]) if "reached" in port]
-    # Inputs 0 and 2 have a LUI alone, input 1 has its ADDI already, and no other number changes a word.
-    assert reached(whole, 0, 1, 2) == [0, 2] and len(reach(whole, {0, 1, 2}, design).code) == len(whole.code) + 8
-    assert reach(whole, {1}, design) == whole and reach(whole, (), design) == whole
+    ready = lambda image, *inputs: in_place(image, dict.fromkeys(inputs, 0), design)
+    reached = lambda image, *inputs: [i for i, port in enumerate(ready(image, *inputs).abi["inputs"]) if "step" in port]
+    # Inputs 0 and 2 have a LUI alone, and input 1 has its ADDI already.
+    assert reached(whole, 0, 1, 2) == [0, 1, 2] and len(ready(whole, 0, 1, 2).code) == len(whole.code) + 8
+    assert ready(whole, 1).code == whole.code and ready(whole) == whole
     # A scalar load writes its register in the third cycle behind it.
     words = [word for word, in struct.iter_unpack("<I", whole.code)]
     second = [at for at, (name, row) in enumerate(decoded(design, whole.code)) if name == "LUI" and row["rd"] == 7][2]
@@ -683,7 +684,7 @@ def test_an_image_keeps_its_words_where_an_addi_has_no_place(design):
     assert reached(IMAGE(slot.code, slot.abi), 0, 1) == [0]
     # An image that cannot move is not changed.
     stuck = program(design, 1, late=FIXED)
-    assert reach(IMAGE(stuck.code, stuck.abi), {0}, design).code == stuck.code
+    assert ready(IMAGE(stuck.code, stuck.abi), 0).code == stuck.code
 
 
 @pytest.mark.parametrize("where", ["extra", "ahead"])
@@ -695,7 +696,7 @@ def test_a_branch_still_reaches_its_target_past_a_new_word(design, where):
     wide = looped(design, **{where: own})
     wide.abi["inputs"].append(dict(wide.abi["inputs"][1], index=2, address=BASE + 5 * SLOT_BYTES))
     image = IMAGE(wide.code, wide.abi)
-    ready = reach(image, {2}, design)
+    ready = in_place(image, {2: 0}, design)
     assert len(ready.code) == len(image.code) + 4
     before, after = executed(image.code), executed(ready.code)
     assert before[:2] == after[:2] and after[2] == before[2] + 2
@@ -1132,15 +1133,15 @@ def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design):
         at - WINDOW.base for call, places in kept_tiles(groups, images, full(images), **more).items() for at in places.values())
     assert len({*held(images)}) == 2
     assert {*held(images, odd=(odd := {}))} == {0, 2048, 4096, 6144} and odd == {"two": {2}, "last": {0}}
-    ready = {name: (reach(image, odd.get(name, ()), design), None) for name, (image, _) in images.items()}
-    assert ["reached" in ready["two"][0].abi[role][0] for role in ("inputs", "outputs")] == [False, True]
+    ready = {name: (in_place(image, dict.fromkeys(odd.get(name, ()), 0), design), None) for name, (image, _) in images.items()}
+    assert ["step" in ready["two"][0].abi[role][0] for role in ("inputs", "outputs")] == [False, True]
     table, _ = place_launches(groups, ready, moves := full(ready))
     check_kept(groups, ready, table, moves)
     # Without the ADDI, the moved words cannot state the place, and the launch is refused.
     with pytest.raises(ValueError, match="does not use its slot"):
         [link_launch(group, images, design, table) for group in groups]
     launches = [link_launch(group, ready, design, table) for group in groups]
-    assert len({port["address"] for port in launches[0].kept}) == 3 and launches[0].record["reached"] == [[], [2], [2], [2]]
+    assert len({port["address"] for port in launches[0].kept}) == 3 and launches[0].record["reached"] == [[], *[[[2, 0]]] * 3]
     assert run_launches(launches, X, Y) == [[Y], [X]]
 
 
@@ -1174,7 +1175,7 @@ def test_the_middle_of_a_slot_costs_no_launch_that_the_second_filling_saved(desi
     assert len(launch_groups(calls, images, capacity, design)) == 5
     groups = fill_launches(calls, images, capacity, design, moves := {})
     kept_tiles(groups, images, moves, odd=(odd := {}))
-    ready = {name: (reach(image, odd.get(name, ()), design), None) for name, (image, _) in images.items()}
+    ready = {name: (in_place(image, dict.fromkeys(odd.get(name, ()), 0), design), None) for name, (image, _) in images.items()}
     assert len(groups) == 4 and len(fill_launches(calls, ready, capacity, design, {})) == 5
     assert with_half_slots(calls, images, capacity, design, {}) == (groups, images)
 
@@ -1228,7 +1229,7 @@ def test_the_middle_of_a_slot_costs_no_words_for_nothing(design):
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
         ("one", program(design, 1)), ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
     for name, inputs in odd_inputs(calls, images).items():
-        images[name] = reach(images[name][0], inputs, design), None
+        images[name] = in_place(images[name][0], inputs, design), None
     groups = fill_launches(calls, images, 536, design, moves := {})
     kept_tiles(groups, images, moves, odd=(odd := {}))
     assert odd and fill_half_slots(groups, calls, images, 536, design, moves) == (groups, images)
@@ -1293,7 +1294,7 @@ def test_tiles_stay_in_vmem_only_where_one_place_fits_all_their_ports(design, la
     made = {name: looped(design, apart=SIZE) if name == "loop" else program(design, count) for name, (count, _) in ports.items()}
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in made.items()}
     if reached:
-        images["one"] = reach(images["one"][0], {0}, design), None
+        images["one"] = in_place(images["one"][0], {0: 0}, design), None
     if layout:
         images["last"][0].abi["inputs"][0]["layout"] = layout
     moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
@@ -1301,3 +1302,39 @@ def test_tiles_stay_in_vmem_only_where_one_place_fits_all_their_ports(design, la
     # Only the tiles that an image of the second launch reads can wait in VMEM.
     assert {table[call, len(call.arguments) + i][1] == launch_link.KEPT for call in calls[:first]
             for i, value in enumerate(call.results) if any(use.operation in calls[first:] for use in value.uses)} == {kept}
+
+
+def test_a_buffer_keeps_the_place_that_the_host_gave_it(design, linked):
+    """An address of one LUI gets its second word before the launches are filled, so no place changes how many images fit."""
+    calls, images, _ = linked
+    for inputs, name in enumerate("ab", 1):
+        made = program(design, inputs, first=[("BLT", dict(branch(8)[1], rs2=0)), NOP] if name == "b" else [])
+        made.abi["inputs"][0]["layout"] = "row_major"
+        images[name] = IMAGE(made.code, made.abi), None
+    full = sum(len(images[name][0].code) for name in "ab")
+    assert launch_groups(calls, images, full, design)[0] == calls[:2]
+    ready = {name: (in_place(image, {0: 64}, design), None) for name, (image, _) in images.items()}
+    assert [len(ready[name][0].code) - len(images[name][0].code) for name in "ab"] == [4, 4]
+    # A branch over the new word still reaches the same one.
+    assert launch_link._tool("transfer_calls").distance(struct.unpack_from("<I", ready["b"][0].code)[0]) == 9
+    assert launch_groups(calls, ready, full, design)[0] == calls[:1]
+    assert launch_groups(calls, ready, full + 8, design)[0] == calls[:2]
+    x, place = calls[0].arguments[0], BASE + 0x12340
+    launch = link(calls[:2], ready, design, buffers={x: place})
+    slot, load, store = [BASE + SLOT_BYTES * i for i in range(3)], "DMA_LOAD_ANY", "DMA_STORE_ANY"
+    assert transfers(design, launch.code) == [(load, place), (store, slot[1]), (load, place), (load, slot[1]), (store, slot[2])]
+    assert launch.record["reached"] == [[[0, 64]], [[0, 64]]]
+    assert [(port["address"], port["reserved"]) for _, port in launch.inputs] == [(place, slot[0])]
+    # Without the second word the place is out of reach, and no buffer may lie on a port.
+    short = {name: (IMAGE(images[name][0].code, ready[name][0].abi), None) for name in "ab"}
+    with pytest.raises(ValueError, match="does not use its slot"):
+        link(calls[:2], short, design, buffers={x: place})
+    with pytest.raises(ValueError, match="two tensors of a launch overlap"):
+        link(calls[:2], ready, design, buffers={x: slot[1] - 1984})
+    # The tile between the two images can stay in VMEM, and no row of the buffer may lie on it there either.
+    table, _ = place_launches([calls[:2]], ready, {name: launch_link._can_move(name, made, design) for name, (made, _) in ready.items()})
+    tile = table[calls[0], 1]
+    assert tile == (WINDOW.base, launch_link.KEPT) and link_launch(calls[:2], ready, design, table, {x: place}).kept
+    for wrong in tile[0] - 1984, tile[0] + 1984:
+        with pytest.raises(ValueError, match="two tensors of a launch overlap"):
+            link_launch(calls[:2], ready, design, table, {x: wrong})

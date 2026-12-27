@@ -9,6 +9,14 @@ READ = ct.CFUNCTYPE(ct.c_uint32, ct.c_void_p, ct.c_size_t)
 WRITE = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_size_t, ct.c_uint32)
 MEMORY = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t)
 
+
+class BUFFER(ct.Structure):
+    _fields_ = [("address", ct.c_size_t), ("bytes", ct.c_size_t), ("access", ct.c_int)]
+
+
+SYNC = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, ct.POINTER(BUFFER), ct.c_int)
+
+
 def output_ranges(plan, base, memory_bytes):
     """Validate the exact publication's mutable DRAM windows."""
     if plan.get("schema") != "atlas.oot.tile-abi.v1":
