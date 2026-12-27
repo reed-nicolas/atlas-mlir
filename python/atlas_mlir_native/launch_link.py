@@ -77,9 +77,18 @@ def symbol(call):
     return call.callee.root_reference.data
 
 
+def _launched(operation, images):
+    return isinstance(operation, CallOp) and symbol(operation) in images
+
+
 def only_launched(value, images):
     """Whether only calls of IMAGES use VALUE, so that no host step and no output needs a tile of its own."""
-    return all(isinstance(use.operation, CallOp) and symbol(use.operation) in images for use in value.uses)
+    return all(_launched(use.operation, images) for use in value.uses)
+
+
+def may_stay(value, images):
+    """Whether VALUE may stay in VMEM. Merlin has the same rule for the `resident_results` of a dispatch."""
+    return _launched(value.owner, images) and only_launched(value, images)
 
 
 def _forms(call, image):
@@ -308,17 +317,16 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None, final=Tru
     """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
-    last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
-    the root of their time come first, and those without room stay in DRAM. No tile is on a byte while an image runs that may
-    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output, unless the
-    launches are not FINAL, since an image that stores one can still join them.
+    last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room come
+    first, and those without room stay in DRAM. No tile is on a byte while an image runs that may use this byte itself. Each
+    launch still stores a piece in DRAM, since its record has to name an output, unless the launches are not FINAL, since an
+    image that stores one can still join them.
 
     One LUI without an ADDI states only whole slots. With ODD, a piece that finds none can also start in the middle of a slot,
     and ODD takes the ports that need an ADDI for that, by image.
     """
     # TAKEN has the places that are in use at each image, and LEFT the number of pieces that each launch stores in DRAM.
     launches, pieces, users, taken, left = _launches(groups, images), [], {}, [], Counter()
-    launched = {call for _, calls, _ in launches for call in calls}
     for number, calls, members in launches:
         for call, image in zip(calls, members, strict=True):
             values, ports = [*call.arguments, *call.results], [*image.abi["inputs"], *image.abi["outputs"]]
@@ -345,8 +353,7 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None, final=Tru
                 place, moved = at[n] + offset, moved + port["bytes"]
                 *tile, begin, end = tiles.get(value, (place, port["bytes"], _form(port), now, now))
                 tiles[value] = *tile, min(begin, now), max(end, now)
-                good &= (tile == [place, port["bytes"], _form(port)]
-                         and {value.owner, *(use.operation for use in value.uses)} <= launched)
+                good &= tile == [place, port["bytes"], _form(port)] and may_stay(value, images)
                 for other, inner in users[value]:
                     if other not in at:
                         at[other] = place - inner
@@ -358,9 +365,7 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None, final=Tru
                 one < two + size and two < one + room and begin <= until and since <= end
                 for (one, room, begin, end), (two, size, since, until) in combinations(rows, 2)):
             top = max(place + size for place, size, *_ in rows)
-            time = max(end for *_, end in rows) - min(begin for *_, begin, _ in rows) + 1
-            # Counted on three large programs, neither the whole time nor no time keeps more traffic in VMEM than its root.
-            pools.append((moved / _whole(top) / time ** .5, top, [(place - low, *port) for place, *port in bare], rows,
+            pools.append((moved / _whole(top), top, [(place - low, *port) for place, *port in bare], rows,
                           [(*pieces[n][:3], place - low) for n, place in at.items()]))
     held = {}
     for _, top, bare, rows, places in sorted(pools, key=lambda pool: -pool[0]):

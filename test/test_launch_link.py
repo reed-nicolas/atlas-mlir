@@ -944,8 +944,8 @@ func.func @main(%x: {tile}, %y: {tile}) -> ({tile}, {tile}, {tile}) {{
     places = [table[call, len(call.arguments)] for call in calls]
     kept = launch_link.KEPT
     assert [source for _, source in places] == [kept, kept, None, kept, kept, None, kept, None]
-    # The last one stands where %3 was until the image before it.
-    assert [at - WINDOW.base for at, source in places if source] == [8192, 2048, 0, 4096, 0]
+    # The last one stands where %0 was until %4 read it.
+    assert [at - WINDOW.base for at, source in places if source] == [0, 2048, 4096, 8192, 0]
     x, y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
     _, window = bus_target(WINDOW.base, WINDOW.capacity_bytes)
     for handed_on in True, False:
@@ -1109,7 +1109,7 @@ def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
     table, _ = place_launches(groups, images, moves := dict.fromkeys(images, (set(), [])))
     check_kept(groups, images, table, moves)
     kept, (_, one, two), (last,) = launch_link.KEPT, *groups
-    assert table[one, 1] == table[last, 1] == (WINDOW.base + SIZE, kept) and table[two, 1] == (WINDOW.base, kept)
+    assert table[one, 1] == table[last, 1] == (WINDOW.base, kept) and table[two, 1] == (WINDOW.base + SIZE, kept)
     planted = table | dict.fromkeys([(one, 1), (last, 1)], (WINDOW.base + 1024, kept))
     with pytest.raises(ValueError, match="image one runs over a tile that waits in VMEM"):
         check_kept(groups, images, planted, moves)
@@ -1131,7 +1131,7 @@ def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design):
     held = lambda images, **more: sorted(
         at - WINDOW.base for call, places in kept_tiles(groups, images, full(images), **more).items() for at in places.values())
     assert len({*held(images)}) == 2
-    assert {*held(images, odd=(odd := {}))} == {0, 2048, 4096, 6144} and odd == {"two": {2}, "last": {0}}
+    assert {*held(images, odd=(odd := {}))} == {0, 2048, 4096, 6144} and odd == {"two": {2}, "last": {0, 2}}
     ready = {name: (in_place(image, dict.fromkeys(odd.get(name, ()), 0), design), None) for name, (image, _) in images.items()}
     assert ["step" in ready["two"][0].abi[role][0] for role in ("inputs", "outputs")] == [False, True]
     table, _ = place_launches(groups, ready, moves := full(ready))

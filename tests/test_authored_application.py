@@ -1370,16 +1370,17 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     assert [loaded(call) for call in calls] == [[first], [first + 4096, first + 5120], [first + 8192], [first], []]
     # An image alone leaves no hole where its constants stood, and one that cannot move keeps its addresses.
     monkeypatch.setattr(launch_link, "join_images", lambda *_: b"")
-    link = lambda group, images: launch_link.link_launch(
-        group, images, None, launch_link.place_launches([group], images, moves, constants, end)[0])
-    alone = link(groups[2], images)
+    own = lambda group: {symbol: images[symbol] for symbol in map(launch_link.symbol, group)}  # No other image runs.
+    link = lambda group: launch_link.link_launch(
+        group, images, None, launch_link.place_launches([group], own(group), moves, constants, end)[0])
+    alone = link(groups[2])
     assert launch_link.port_addresses(alone.ports[0]) == [base, end - 4096, base + 4096]
     assert [v for v, _ in alone.inputs] == [calls[3].arguments[0]] and [v for v, _ in alone.constants] == [entry.args[1]]
     # Two tensors at one place stay two, also when they have the same bytes.
-    clash = launch_link.place_launches([groups[2]], images, moves, constants, end)[0] | {(calls[3], 2): (base, None)}
+    clash = launch_link.place_launches([groups[2]], own(groups[2]), moves, constants, end)[0] | {(calls[3], 2): (base, None)}
     with pytest.raises(ValueError, match="two tensors of a launch overlap"):
         launch_link.link_launch(groups[2], images, None, clash)
-    stuck = link(groups[3], images)
+    stuck = link(groups[3])
     assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
     with pytest.raises(ValueError, match="more than the device memory beside 12288 bytes of constants"):
