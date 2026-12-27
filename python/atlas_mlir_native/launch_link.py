@@ -218,18 +218,20 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
                 copied.update(value for value, _ in piece)
         if stays:
             stuck = number
+        twice = set()
         for call, abi, _ in rows:
             relayed = {i: value for i, value in enumerate(call.arguments)
                        if value in stored and value not in copied and not abi["inputs"][i].get("step")}
             reads.update((call, i) for i in relayed)
             last.update((value, (stored[value][0], number)) for value in relayed.values())
             values, ports = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]]
+            twice |= {value for value in values if values.count(value) > 1}
             # A launch that moves has its pieces at whole slots. The host writes what no launch has stored, and an image that
             # reads such a tensor twice can have it in two places.
             stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start), (call, start)))
                           for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"])
                           or not ports[i].get("step") and values[i] not in stored and values[i] not in constants
-                          and values.count(values[i]) == 1)
+                          and values[i] not in twice)
     # Those of the last launch wait without a place of their own, since no launch follows it.
     waiting = {value for value in (join.arguments if join else ()) if value in stored
                and stuck <= stored[value][0] < final and all(use.operation is join for use in value.uses)}

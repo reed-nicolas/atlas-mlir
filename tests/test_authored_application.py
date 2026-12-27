@@ -1484,6 +1484,17 @@ def test_a_tile_that_only_images_need_stays_in_vmem(monkeypatch):
     assert launch.stored == launch.ports[0]["outputs"] and not launch.kept
 
 
+def test_the_host_writes_a_tile_again_that_an_image_reads_in_a_range_and_in_a_port_of_its_own(monkeypatch):
+    base = 0x90000000
+    images = {"both": _tile_abi([0, 1024, 4096], [8192], lhs_base=base, lhs_bytes=2048)} | {
+        name: _tile_abi([0], [4096]) for name in ("one", "bare")}
+    first, last = _linked(monkeypatch, images, [[("both", "%y", "%x", "%x"), ("one", "%x")], [("bare", "%x")]],
+                          ["%0", "%1", "%2"], moves={"bare": {base}})
+    # The first launch has it 1 KB into a slot, where one LUI does not reach.
+    assert {first.ports[abi]["inputs"][i]["address"] for abi, i in ((0, 1), (0, 2), (1, 0))} == {base + 1024}
+    assert len(last.inputs) == 1 and not last.relayed
+
+
 def test_a_kept_tile_with_a_reader_outside_its_launch_is_refused(monkeypatch):
     place = launch_link.place_launches
 
