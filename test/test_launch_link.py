@@ -1128,6 +1128,18 @@ def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
         check_kept(groups, images, planted, moves)
 
 
+@pytest.mark.parametrize("place", [(BASE + 8 * SLOT_BYTES, None), (WINDOW.base + SIZE, launch_link.KEPT)], ids=("DRAM", "elsewhere"))
+def test_a_tile_that_is_read_in_vmem_was_stored_there(design, place):
+    groups = launches_of(["%a = one(%x)", "%b = one(%a)"], dict(one=(1, 1)), ["%b"])
+    images, moves = dict(one=(program(design, 1), None)), dict(one=(set(), []))
+    table, _ = place_launches(groups, images, moves)
+    check_kept(groups, images, table, moves)
+    maker, reader = groups[0]
+    assert table[maker, 1] == table[reader, 0] == (WINDOW.base, launch_link.KEPT)
+    with pytest.raises(ValueError, match="image one reads a tile in VMEM that no image has stored there"):
+        check_kept(groups, images, table | {(maker, 1): place}, moves)
+
+
 def with_half_slots(calls, images, capacity, design, moves):
     """Fill the launches in the two steps of the deploy."""
     return fill_half_slots(fill_launches(calls, images, capacity, design, moves), calls, images, capacity, design, moves)
