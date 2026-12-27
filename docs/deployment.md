@@ -22,7 +22,8 @@ On DDR, adjacent images with no host region between them can run back to back in
 For example, two MLPs around a cumulative sum along the first dimension run as two images and one host region. With a sum along the last dimension they run as one image without a host region.
 The SophiaLake target disables MXU FP8 pop for both placement checks and deploy because the instruction can emit NaN near saturation.
 Every deploy needs a Baremetal-IDE checkout, named by `ATLAS_BAREMETAL_IDE`, and CMake and RISC-V GCC on `PATH`.
-Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation.
+Deploy checks each fixture against its sealed hardware replay and runs a one-byte input mutation. A placed deploy also runs the application with random BF16 inputs in the range of the fixture, the same for every deploy, and compares the outputs with their own replay, since equal rows or tiles of a fixture hide a program that takes one for the other.
+These runs use the host code built for the machine that deploys. Only `atlascc run --simulate` and the board run the code built for the board.
 Each placed deployment includes the program of each launch in `kit/application/tiles/<launch>/program.bin`, the compile record of its images in `kit/application/tiles/<launch>/<image>/compile.json`, and the placed checks in `kit/qualification/check.json`.
 It also includes `kit/application/image-graph.json` with the ordered groups and host builds.
 Equal images are compiled once, and each keeps its own copy of the compile record.

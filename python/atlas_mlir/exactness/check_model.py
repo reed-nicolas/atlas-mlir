@@ -1,4 +1,4 @@
-"""Execute the generated fixed-address application, then a one-byte negative.
+"""Execute the generated fixed-address application, then a one-byte negative, and random inputs for a placed deploy.
 
 Public buffers use the published CPU addresses. Tile I/O callbacks copy between
 that CPU window and the instruction model's separate device memory, exactly as
@@ -296,6 +296,22 @@ def _default_flip_offset(data):
     return next((i for i, value in enumerate(data) if value & 0x7f), 0)
 
 
+def random_input(words, index):
+    """Return random BF16 words for the public input INDEX, which has WORDS in the fixture. Every deploy makes the same.
+
+    They go from the largest magnitude in WORDS down over eight powers of two, since a scale or a function may fit no
+    others, and have both signs only if WORDS has a negative number. If WORDS is zero everywhere, they go from 2**-7 to 2.
+    WORDS stays as it is if it is not finite when it is scaled by 4, such as a mask of the lowest finite number.
+    """
+    high = int((words & 0x7FFF).max(initial=0))
+    if high >= 0x7E80:
+        return words.copy()
+    high = high if high >= 0x80 else 0x3FFF
+    draw = np.random.RandomState(index)
+    signs = draw.randint(2, size=words.size) << 15 if (words > 0x8000).any() else 0
+    return (draw.randint(max(high - 1023, 0x80), high + 1, size=words.size) | signs).astype(np.uint16)
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
@@ -380,6 +396,18 @@ def main():
                             expected, output / "negative", arena=arena, atlas_root=atlas_root)
         if negative["result"] != "MISMATCH" or negative["first_mismatch"] is None:
             raise AssertionError("negative byte flip did not influence a declared output")
+        # Equal rows, tiles, or inputs of a fixture hide that a program takes one for the other. Only a placed deploy has a
+        # replay to compare this run with.
+        random, random_payload = {}, bytearray(payload)
+        if rows := [row for row in deployment["inputs"]
+                    if row["type"]["dtype"] == "bf16" and reference.get("mode") == "hardware_fixture"]:
+            for row in rows:
+                at = row["address"] - deployment["window"]["address"]
+                words = np.frombuffer(payload, np.uint16, row["bytes"] // 2, at)
+                random_payload[at:at + row["bytes"]] = random_input(words, row["index"]).tobytes()
+            print("RUN random", flush=True)
+            random = dict(random=run_case("random", bytes(random_payload), library, deployment, images, plans, expected,
+                                          output / "random", arena=arena, atlas_root=atlas_root))
         # Separate windows only: rerun the positive from each fill, so a host store of any value into
         # the host map's copy of the device window changes the final bytes of at least one run.
         sentinels = []
@@ -402,7 +430,7 @@ def main():
         receipt = dict(schema="atlas.model_check.v1", status="PASS", model_revision=model_identity["revision"],
             model_checkout=model_identity, reference_model=REFERENCE_MODEL,
             scope=manifest["scope"],
-            positive=positive, negative=negative,
+            positive=positive, negative=negative, **random,
             byte_flip=changed, same_application_library=True, same_instruction_images=True,
             independent_expected_unchanged=True, instruction_images=[dict(path=row["path"], sha256=row["sha256"],
                 bytes=row["bytes"]) for row in deployment["provider"]["images"]],
