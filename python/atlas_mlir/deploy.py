@@ -137,7 +137,7 @@ def verify_placed_kit(kit, status):
             members = [(symbol, in_place(load_image(tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']),
                                          dict(steps), design))
                        for k, (symbol, steps) in enumerate(zip(launch['images'], launch['reached'], strict=True))]
-            members = [(symbol, lowered(image, design)[0] if low else image)
+            members = [(symbol, lowered(image, design) if low else image)
                        for (symbol, image), low in zip(members, launch.get('lowered', [False] * len(members)), strict=True)]
             code = join_images([(symbol, image.code, image.abi) for symbol, image in members], launch['addresses'], design)
         except (LookupError, OSError, ValueError) as error:

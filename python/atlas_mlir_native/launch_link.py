@@ -479,8 +479,8 @@ def fill_launches(calls, images, capacity, design, moves, constants=frozenset(),
 def fill_half_slots(groups, calls, images, capacity, design, moves, constants=frozenset()):
     """Return the launches and IMAGES with the ADDIs that let more tiles stay in VMEM, if that is better than GROUPS of
     `fill_launches` by the number of launches and then by the bytes that go over DRAM. The ADDIs are not worth a tie.
-    Then do the same with the loops that can leave bank 3 to the tiles, and only those stay `lowered` that this needs."""
-    traffic = {}
+    Then do the same with the loops that can leave bank 3 to more tiles, and only those stay `lowered` that this needs."""
+    refused = {}
 
     def cost(groups, images, moves):
         held, moved = kept_tiles(groups, images, moves, constants), 0
@@ -496,46 +496,71 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
         return len(groups), moved
 
     for low in False, True:
-        ready, moved = dict(images), dict(moves)
-
-        def change(name, image, own):
-            if (image != ready[name][0] and len(image.code) <= capacity
-                    and (row := _can_move(name, image, design))[0] is not None and row[1] == own):
-                ready[name], moved[name] = (image, images[name][1]), row
-
-        for name in moves if low else ():
-            change(name, *lowered(images[name][0], design, moves[name][1]))
-        if low and ready == images:
-            break
-        kept_tiles(groups, ready, moved, constants, odd := {}, final=not low)
+        ready, moved, traffic = dict(images), dict(moves), {}  # An image of the other round can be gone, and its id reused.
+        if low:
+            hope = {name: (bare, below) for name, (bare, own) in moves.items() if (below := _below(own, design))}
+            more, now = (kept_tiles(groups, images, rows, constants, {}, False) for rows in (moves | hope, moves))
+            if all(held.keys() <= now.get(call, {}).keys() for call, held in more.items()):
+                break
+            for name in hope:
+                try:
+                    image = _lowered(images[name][0], design)
+                    ready[name], moved[name] = (image, images[name][1]), _can_move(name, image, design)
+                except ValueError as error:
+                    print(f"image {name} stays in bank 3, {error}", flush=True)
+        kept_tiles(groups, ready, moved, constants, odd := {}, not low)
         for name, ports in odd.items():
-            change(name, in_place(ready[name][0], dict.fromkeys(ports, 0), design), moved[name][1])
-        if ready == images or cost(again := fill_launches(calls, ready, capacity, design, moved, constants, final=not low),
+            image = in_place(ready[name][0], dict.fromkeys(ports - refused.get(name, set()), 0), design)
+            if (len(ready[name][0].code) < len(image.code) <= capacity
+                    and (row := _can_move(name, image, design))[0] is not None):
+                ready[name], moved[name] = (image, images[name][1]), row
+        if ready == images or cost(again := fill_launches(calls, ready, capacity, design, moved, constants, not low),
                                    ready, moved) >= cost(groups, images, moves):
+            refused = odd
             continue
-        held = kept_tiles(again, ready, moved, constants)
-        for name in moves if low else ():
-            if kept_tiles(again, ready, moved | {name: moves[name]}, constants) == held:
-                ready[name], moved[name] = images[name], moves[name]
+        if low:
+            held = kept_tiles(again, ready, moved, constants)
+            for name in hope:
+                if kept_tiles(again, ready, moved | {name: moves[name]}, constants) == held:
+                    ready[name], moved[name] = images[name], moves[name]
+            if not any("lowered" in image.abi for image, _ in ready.values()):
+                break
         groups, images = again, ready
         moves.update(moved)
     return groups, images
 
 
-def lowered(image, design, own=None):
-    """Return IMAGE with its bytes of bank 3 in bank 1, where other images have their outputs, and the (start, end) of the
-    bytes that it uses then. OWN has the ones that it uses now, and it stays if they are in bank 1 or go up to bank 4.
+def lowered(image, design):
+    """Return IMAGE with its bytes of bank 3 in bank 1. That is a round number for a LUI, and a LUI of VMEM states words."""
+    bank = design.software["configuration"]["vmem_bank_bytes"] // 4
+    words = [word - 2 * bank if word & 0x7F == 0x37 and 3 * bank <= word & ~0xFFF < 4 * bank else word
+             for word, in struct.iter_unpack("<I", image.code)]
+    return replace(image, code=struct.pack(f"<{len(words)}I", *words), abi=dict(image.abi, lowered=True))
 
-    A move by whole banks changes only what a LUI states, in words. If one LUI also leads to another bank, or the walk of the
-    new words finds other bytes for another reason, the caller has to keep the old ones."""
-    own, bank = own or _can_move("", image, design)[1], design.software["configuration"]["vmem_bank_bytes"]
-    if not own or not 3 * bank < own[-1][1] < 4 * bank or any(start < 2 * bank and bank < end for start, end in own):
-        return image, own
-    words = (word - bank // 2 if word & 0x7F == 0x37 and bank * 3 // 4 <= word & ~0xFFF < bank else word
-             for word, in struct.iter_unpack("<I", image.code))
-    return (replace(image, code=struct.pack(f"<{len(image.code) // 4}I", *words), abi=dict(image.abi, lowered=True)),
-            sorted([*((start, min(end, 3 * bank)) for start, end in own if start < 3 * bank),
-                    *((max(start, 3 * bank) - 2 * bank, end - 2 * bank) for start, end in own if end > 3 * bank)]))
+
+def _below(own, design):
+    """Return the bytes that an image with its OWN ones uses once it is `lowered`, or None if they are in bank 1, where other
+    images have their outputs, or do not end in bank 3."""
+    bank = design.software["configuration"]["vmem_bank_bytes"]
+    if own and 3 * bank < own[-1][1] < 4 * bank and not any(start < 2 * bank and bank < end for start, end in own):
+        return [(start, min(end, 3 * bank)) for start, end in own if start < 3 * bank] + [
+            (max(start - 2 * bank, bank), end - 2 * bank) for start, end in own if end > 3 * bank]
+
+
+def _lowered(image, design):
+    """Return IMAGE `lowered`, or raise if its accesses to VMEM are not the same ones in the same order then, with those of
+    bank 3 in bank 1. A LUI can also lead to another bank, or state bytes."""
+    low, bank, spans = lowered(image, design), design.software["configuration"]["vmem_bank_bytes"], []
+    _walk(image.code, image.abi, design, spans.append)
+    wanted = iter([(start - 2 * bank * (start >= 3 * bank), end - 2 * bank * (end > 3 * bank)) for start, end in spans])
+
+    def follow(span):
+        if span != next(wanted, ()):
+            raise ValueError(f"an access would come to {span}")
+
+    _walk(low.code, low.abi, design, follow)
+    follow(())
+    return low
 
 
 def _can_move(name, image, design):
@@ -547,7 +572,7 @@ def _can_move(name, image, design):
         raise RuntimeError(f"the design has {size} bytes of VMEM, and the exactness model {WINDOW.capacity_bytes}")
     constants, bare, spans, own, home = {}, set(), set(), [], _homes(image.abi)
     try:
-        for constant, address, _ in _walk(image.code, image.abi, design, spans):
+        for constant, address, _ in _walk(image.code, image.abi, design, spans.add):
             (word, *low), value = constant
             address = home(constant, address)
             start = next((start for start, end in pieces if start <= address < end), None)
@@ -643,7 +668,7 @@ def in_place(image, wanted, design):
 
 def _walk(code, abi, design, spans=None, sites=None):
     """Run the scalar words of an image, and return (constant, address, bytes) for each DMA that it executes, in order. SPANS
-    takes the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each constant
+    is called with the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each constant
     serves each word with a DMA, or each call that has one.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
@@ -723,7 +748,7 @@ def _walk(code, abi, design, spans=None, sites=None):
             result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), False
         if spans is not None and (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
-            spans.add(span)
+            spans(span)
         for field in ("rs1", "rs2", "host_address_register"):
             if row.get(field) in registers:
                 registers[row[field]] = (*registers[row[field]][:2], False)
