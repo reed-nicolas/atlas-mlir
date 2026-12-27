@@ -388,10 +388,11 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
 
 
 def check_kept(groups, images, table, moves):
-    """Refuse the TABLE of `place_launches` if, from the image that stores a tile to the last one that reads it, an image may
-    use one of its bytes itself or another tile takes one. Return {launch: ((address in VMEM, bytes, whether a later launch
-    reads it), ...)}, the tiles to compare when the launch ends. A tile behind its last reader is among them only if no other
-    tile and no image's own code, which counts even if it only reads, has come to its bytes since."""
+    """Refuse the TABLE of `place_launches` if an image reads a tile in VMEM that no image has stored there, or if, from
+    the image that stores a tile to the last one that reads it, an image may use one of its bytes itself or another tile
+    takes one. Return {launch: ((address in VMEM, bytes, whether a later launch reads it), ...)}, the tiles to compare
+    when the launch ends. A tile behind its last reader is among them only if no other tile and no image's own code, which
+    counts even if it only reads, has come to its bytes since."""
     launches, lives, left, whole = _launches(groups, images), {}, {}, []
     calls = [call for _, group, _ in launches for call in group]
     for now, call in enumerate(calls):
@@ -399,7 +400,10 @@ def check_kept(groups, images, table, moves):
         for i, (value, port) in enumerate(zip([*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]], strict=True)):
             place, source = table[call, i]
             if source == KEPT:
-                lives.setdefault((value, place - WINDOW.base, port["bytes"]), [now, now])[1] = now
+                tile = value, place - WINDOW.base, port["bytes"]
+                if i < len(call.arguments) and tile not in lives:
+                    raise ValueError(f"image {symbol(call)} reads a tile in VMEM that no image has stored there")
+                lives.setdefault(tile, [now, now])[1] = now
     meets = lambda rows, at, size: any(start < at + size and at < end for start, end in rows)
     now = 0
     for number, group, _ in launches:
