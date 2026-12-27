@@ -673,7 +673,7 @@ class PlacedStages:
             directory, fill = root / label / str(i), None if self.jtag else fills[label == 'strict']
             summary = grade(image, args, expected, directory, runner=self.runner, runner_sha256=runner_sha,
                             interlocked=label != 'strict', design=self.design, signature=kind, vmem=fill)
-            if fill:  # A byte that the image writes differs from one of the two fills, whatever its value.
+            if fill:  # A byte that the image writes differs from one of the fills of the positive input, whatever its value.
                 after = np.fromfile(directory / 'vmem.bin', np.uint8)
                 written[i] = written.get(i, 0) | np.packbits(after != np.frombuffer(fill, np.uint8))
                 (directory / 'vmem.bin').unlink()
