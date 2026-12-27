@@ -2,6 +2,7 @@
 
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
@@ -40,7 +41,7 @@ from test_image_plan import SILU, SPEC, _framed, _grid, _with_lanes, design, sma
 from test_mixed_matrix_image import ROOT
 from atlas_mlir import deploy_placed, image_graph, image_graph as graph, shared_build, toolchain
 from atlas_mlir.deploy import deploy, digest, Refusal, same_program, verify_placed_kit
-from atlas_mlir.exactness import penguin_model
+from atlas_mlir.exactness import check_model, penguin_model
 from atlas_mlir.exactness.penguin_model import verify_runner
 from atlas_mlir.export_intake import load_inputs, load_saved_program
 from atlas_mlir.image_graph import (DENSE_ROWS, ROOT as DEPLOY, _ends, _launches, _loop_words, _looped, _ordered,
@@ -1305,6 +1306,51 @@ def test_an_image_that_writes_over_a_waiting_tile_is_refused_even_if_the_bytes_a
     with pytest.raises(Refusal, match="or an image writes over it"):
         _deploy_first(tmp_path, module=_Zeros, shapes=[(32, 32)])
     assert "PASS positive EXACT; negative executed output MISMATCH" in (tmp_path / "deployment/exact.log").read_text()
+
+
+@pytest.mark.parametrize("fault", (False, True))
+def test_a_loaded_program_is_right_for_one_input_and_then_for_another(tmp_path, monkeypatch, apart, fault):
+    """The host program is bound once, and nothing clears DRAM, VMEM, or IMEM between the calls. With FAULT, each launch of
+    the second call finds VMEM as the first call left it."""
+    monkeypatch.syspath_prepend(str(Path(check_model.__file__).parent))
+    import penguin_runtime
+
+    class Runtime(penguin_runtime.PenguinFunctionalRuntime):
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            self.left = None
+            runtimes.append(self)
+
+        def _launch(self):
+            self.banks[:] = fault and self.left or self.banks
+            super()._launch()
+
+    out, runtimes = deploy(_source(tmp_path, module=_Skips, shapes=[(32, 32)]).root, out=tmp_path / "deployment"), []
+    monkeypatch.setattr(penguin_runtime, "PenguinFunctionalRuntime", Runtime)
+    first, second = out / "bundle", out / "fixtures/1/bundle"
+    deployment = json.loads((first / "application/deployment.json").read_text())
+    images, plans = [], {}
+    for row in deployment["provider"]["images"]:
+        path = first / "application" / row["path"]
+        images.append(path.read_bytes())
+        plans[digest(path)] = json.loads((path.parent / "execution_plan.json").read_text())
+    expected, wanted = ([value.tobytes() for value in np.load(bundle / "reference/expected.npz").values()] for bundle in (first, second))
+    arena = check_model.resident_arena(deployment, first / "application")
+    base = deployment["window"]["address"]
+    window = check_model.FixedWindow(base, deployment["window"]["bytes"] + len(arena))
+    try:
+        library = ctypes.CDLL(str(check_model.build_library(first, tmp_path)[0]))
+        assert check_model.run_case("first", (first / "window.bin").read_bytes(), library, deployment, images, plans, expected,
+                                    tmp_path / "first", arena=arena, atlas_root=ROOT)["result"] == "EXACT"
+        runtime, = runtimes
+        runtime.left, data = bytes(runtime.banks), (second / "window.bin").read_bytes()
+        for row in deployment["inputs"]:
+            ctypes.memmove(row["address"], data[row["address"] - base:][:row["bytes"]], row["bytes"])
+        assert library.model_run() == 0 and not runtime.errors
+        actual = [ctypes.string_at(row["address"], row["bytes"]) for row in deployment["outputs"]]
+    finally:
+        window.close()
+    assert wanted != expected and (actual == wanted) != fault
 
 
 class _Modulate(torch.nn.Module):
