@@ -995,6 +995,9 @@ def test_the_host_writes_a_tile_once_for_all_launches_and_a_stale_one_is_refused
 
     monkeypatch.setattr(authored_application, "place_launches", placed)
     if stale:
+        with pytest.raises(ValueError, match="reads a tile in DRAM where it does not lie"):
+            _deploy_first(tmp_path / "linked", module=partial(_CutTwice, True), shapes=[(33, 32), (32, 32)])
+        monkeypatch.setattr(authored_application, "check_stored", lambda *_: None)  # The run finds it as well.
         with pytest.raises(Refusal, match="bound model execution refused"):
             _deploy_first(tmp_path, module=partial(_CutTwice, True), shapes=[(33, 32), (32, 32)])
         assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
@@ -1057,6 +1060,9 @@ def test_a_launch_that_stores_into_a_waiting_tile_is_refused_even_if_its_bytes_a
     for seed, (x, _) in enumerate(cases):
         x[31, 16:] = torch.randn(16, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed))
     if planted:
+        with pytest.raises(ValueError, match="reads a tile in DRAM where it does not lie"):
+            _deploy_first(tmp_path / "linked", module=_Codes, cases=cases)
+        monkeypatch.setattr(authored_application, "check_stored", lambda *_: None)  # The run finds it as well.
         with pytest.raises(Refusal, match="placed positive launch reads a place where no earlier launch left this tensor"):
             _deploy_first(tmp_path, module=_Codes, cases=cases)
     else:
