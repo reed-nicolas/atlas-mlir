@@ -1243,3 +1243,68 @@ def test_tiles_stay_in_vmem_only_where_one_place_fits_all_their_ports(design, la
     # Only the tiles that an image of the second launch reads can wait in VMEM.
     assert {table[call, len(call.arguments) + i][1] == launch_link.KEPT for call in calls[:first]
             for i, value in enumerate(call.results) if any(use.operation in calls[first:] for use in value.uses)} == {kept}
+
+
+LOADED_ONCE = ["%r = one(%y)", "%a = two(%x, %y)", "%b = two(%a, %x)", "", "%c = two(%x, %b)", "%d = one(%c)"]
+
+
+def loading(design, rows, returns, capacity=1 << 17, end=0):
+    """Place and link the launches of ROWS, which may load a tile themselves."""
+    groups = launches_of(rows, dict(one=(1, 1), two=(2, 1)), returns)
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("two", program(design, 2)))}
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    fixed = frozenset(value for call in groups[0] for value in call.arguments if value.owner not in groups[0]) if end else frozenset()
+    table, _ = place_launches(groups, images, moves, fixed, end, capacity=capacity, design=design)
+    check_kept(groups, images, table, moves)
+    return groups, images, moves, table, [link_launch(group, images, design, table) for group in groups]
+
+
+def test_a_launch_loads_a_tile_once_that_it_reads_twice(design):
+    """Both launches read %x, and the first one %x and %y twice each."""
+    *_, plain = loading(design, LOADED_ONCE, ["%r", "%d"], capacity=0)
+    groups, images, _, table, launches = loading(design, LOADED_ONCE, ["%r", "%d"])
+    assert not any(launch.loads for launch in plain) and [len(launch.loads) for launch in launches] == [2, 0]
+    assert run_launches(launches, X, Y) == run_launches(plain, X, Y)
+    # Nothing but the loads of the launch reads DRAM, each tile once and whole.
+    run, _, _ = executed(launches[0].code, bytes(8 * SLOT_BYTES))
+    stored = {port["address"] - BASE for port in launches[0].stored}
+    assert sorted(at for at in run if 0 <= at < 1 << 24 and at - at % SIZE not in stored) == [
+        at - BASE + k for at, _, size in launches[0].loads for k in range(0, size, 32)]
+    assert {value.index: port["address"] for value, port in launches[0].inputs} == {
+        value.index: table[groups[0][0], value][0] for value in groups[0][1].arguments}
+    assert launches[0].record["loads"] == [list(row) for row in launches[0].loads] and not launches[1].inputs
+
+
+def test_a_launch_loads_no_tile_that_it_reads_once_or_has_no_room_for(design):
+    once = ["%r = one(%y)", "%a = one(%x)", "", "%b = two(%a, %x)", "%c = two(%x, %b)"]
+    assert not any(launch.loads for launch in loading(design, once, ["%r", "%c"])[-1])
+    groups, images, *_, launches = loading(design, LOADED_ONCE, ["%r", "%d"])
+    size = len(launches[0].code)
+    room = size + 8 * (len(launches[0].symbols) - 1)  # The join drops the completion of each image but the last.
+    assert len(loading(design, LOADED_ONCE, ["%r", "%d"], capacity=room)[-1][0].code) == size
+    (load,) = loading(design, LOADED_ONCE, ["%r", "%d"], capacity=room - 4)[-1][0].loads
+    assert load[2] == SIZE
+
+
+def test_a_launch_loads_a_constant_from_where_the_loader_wrote_it(design):
+    *_, launches = loading(design, LOADED_ONCE, ["%r", "%d"], end=0xC0000000)
+    assert not launches[0].inputs and sorted(at for at, *_ in launches[0].loads) == sorted(
+        port["address"] for _, port in launches[0].constants) == [0xC0000000 - 2 * SLOT_BYTES, 0xC0000000 - SLOT_BYTES]
+
+
+def test_a_tile_that_the_launch_loads_is_there_before_its_first_image(design):
+    """The first image comes before the readers of %x, and its store lies where the launch put %x."""
+    groups, images, moves, table, _ = loading(design, ["%r = one(%y)", "%a = one(%x)", "%b = two(%a, %x)"], ["%r", "%b"])
+    (at, _), = {table[call, i] for call in groups[0][1:] for i, value in enumerate(call.arguments) if value.owner not in groups[0]}
+    span = at - WINDOW.base, at - WINDOW.base + SIZE
+    with pytest.raises(ValueError, match="image one runs over a tile that waits in VMEM"):
+        check_kept(groups, images, table, moves | {"one": (moves["one"][0], [span])})
+
+
+def test_an_image_that_expects_a_register_joins_no_loads(design):
+    image = program(design, 1, late=[("ADDI", dict(rd=6, rs1=3, immediate=0))])
+    images, addresses = [("a", image.code, image.abi)] * 2, [[BASE, BASE + SLOT_BYTES]] * 2
+    join_images(images, addresses, design)
+    with pytest.raises(ValueError, match="image a reads register 3, which it has not set"):
+        join_images(images, addresses, design, [(BASE, WINDOW.base, SIZE)])

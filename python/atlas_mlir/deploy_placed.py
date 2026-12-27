@@ -694,6 +694,8 @@ class PlacedStages:
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
             kept, begin = {(port['address'], port['bytes']) for port in launch.kept}, bytes(banks)
+            loads = {(place, size): address for address, place, size in launch.loads}
+            twice = len(loads) < len(launch.loads)
 
             def overwrite(spans):
                 for at, size in [(at, size) for at, size in stored if any(
@@ -706,6 +708,10 @@ class PlacedStages:
                 moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
                 for address, data in preloads:
+                    if (tile := (place[address], len(data))) in loads:
+                        # The launch loads this tile before its images, and the next readers find it in VMEM.
+                        at, place[address] = tile[0] - WINDOW.base, loads.pop(tile)
+                        banks[at:at + len(data)] = data
                     if (at := place[address] - arena) >= 0 and constants:
                         if constants[at:at + len(data)] != data:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
@@ -730,6 +736,8 @@ class PlacedStages:
                     expected[place[address]] = data
                     initial[place[address]] = bytes(byte ^ 255 for byte in data)
                 moved += moved_transfers(run['dma'], moves)
+            if loads or twice:
+                raise Refusal(f'placed {label} launch loads a tile twice, or one that none of its images reads')
             base = min(initial)
             # All of VMEM goes from launch to launch, and on chip run_at has the ports there.
             carried = dict(vmem=[(0, begin)], dump_vmem=[(0, len(banks))]) if bus_target(base, 1)[0] == 'dram' else {}
@@ -747,9 +755,15 @@ class PlacedStages:
             if run.cycles >= IMAGE_MAX_CYCLES:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
+            # A routine loads a tile in half lines, in an order of its own.
+            dma = [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma]
+            count = max(0, len(dma) - len(moved))
+            done, wanted = (sorted((op, at + k, vmem + k, min(HALF_LINE_BYTES, size - k))
+                                   for op, at, vmem, size in rows for k in range(0, size, HALF_LINE_BYTES))
+                            for rows in (dma[:count], [('load', at, tile - WINDOW.base, size) for at, tile, size in launch.loads]))
             if (not run.halted or run.halt != 'ecall' or actual != after
                     or carried and any(run.vmem[0][at:at + size] != banks[at:at + size] for at, size, _ in launch.whole)
-                    or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
+                    or dma[count:] != moved or done != wanted):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             tiles = [(at, banks[at:at + size]) for at, size, waits in launch.whole if waits]
             banks[:] = fill
@@ -758,7 +772,7 @@ class PlacedStages:
             overwrite([(at, len(data)) for at, data in expected.items()])
             stored.update(((at, len(data)), data) for at, data in expected.items())
             return (run.cycles, sha256(actual).hexdigest(),
-                    [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
+                    [dict(op=op, addr=address, bytes=size) for op, address, _, size in dma])
 
         def frames(i):
             call = trace[i]

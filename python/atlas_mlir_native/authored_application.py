@@ -1030,7 +1030,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports that keep a tile for the join
     end = deployment_ddr({})[0].end
-    table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end, join)
+    table, base = ({}, end) if onchip else place_launches(
+        groups, images, moves, fixed, end, join, capacity, design)
     whole = {} if onchip else check_kept(groups, images, table, moves)
     waiting = {call.results[i - len(call.arguments)] for (call, i), (_, source) in table.items() if source == WAITING}
     arena = bytearray(end - base)

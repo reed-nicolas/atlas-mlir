@@ -1107,6 +1107,53 @@ def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, m
     assert planted
 
 
+class _Reads(_Skips):
+    """Each image reads the input again."""
+
+    def forward(self, x):
+        y = self.linear(x)
+        for layer in self.more:
+            y = layer(y) * x + x
+        return y
+
+
+def test_a_launch_loads_a_tile_once_and_a_wrong_load_is_refused(tmp_path, monkeypatch, straight):
+    capacity, join, check, made = image_graph.image_capacity, launch_link.join_images, PlacedStages._check_placed, {}
+    run_at = penguin_model.run_at
+    first = lambda change: lambda loads: (tuple(map(sum, zip(loads[0], change))), *loads[1:])
+    faults = dict(missing=lambda loads: loads[1:], doubled=lambda loads: (*loads, loads[0]),
+                  address=first((1024, 0, 0)), place=first((0, 1024, 0)))
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
+
+    def joined(images, addresses, design, loads=()):
+        made[tuple(name for name, *_ in images)] = lambda loads: join(images, addresses, design, loads)
+        return join(images, addresses, design, loads)
+
+    def checked(self, context, gate):
+        """The program has the fault and the record is right, then the other way around, then both have it."""
+        number, launch = next((i, launch) for i, launch in enumerate(self.launches) if launch.loads)
+        assert len(launch.symbols) > 1
+        join, ports = made[launch.symbols], launch_link._ports
+        with pytest.raises(ValueError, match="two ports that share a byte"):
+            join(faults["doubled"](launch.loads))
+        monkeypatch.setattr(launch_link, "_ports", lambda moves: ports({*moves}))  # The run finds it as well.
+        for code, loads in [row for fault in faults.values() for wrong in [fault(launch.loads)] for row in (
+                (join(wrong), launch.loads), (launch.code, wrong), (join(wrong), wrong))]:
+            with monkeypatch.context() as patch:
+                patch.setattr(self, "launches", [
+                    replace(launch, loads=loads) if i == number else other for i, other in enumerate(self.launches)])
+                patch.setattr(penguin_model, "run_at", lambda program, *args, code=code, **options: run_at(
+                    code if program == launch.code else program, *args, **options))
+                with pytest.raises(Refusal, match="launch (differs from its images|loads a tile twice|reads a)"):
+                    check(self, context, gate)
+            shutil.rmtree(context["out"] / "placed")
+        return check(self, context, gate)
+
+    monkeypatch.setattr(launch_link, "join_images", joined)
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    exact(_deploy_first(tmp_path, module=_Reads, shapes=[(32, 32)]))
+
+
 def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, monkeypatch, apart):
     """The scratch of a PACK lies in bank 0. Each launch finds only waiting tiles in VMEM, and the fill in the rest."""
     can_move, run_at, check, uses = launch_link._can_move, penguin_model.run_at, PlacedStages._check_placed, {}
