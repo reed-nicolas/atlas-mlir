@@ -290,6 +290,9 @@ def test_a_transfer_longer_than_its_port_is_refused():
     assert moved_transfers([row], moves) == [("load", BASE + SLOT_BYTES + 1024, 64, 1024)]
     with pytest.raises(ValueError, match="a DMA of 2048 bytes at 0x90000400 leaves its port"):
         moved_transfers([dict(row, bytes=2048)], moves)
+    # A loop that left bank 3 has these bytes two banks lower, and all others where they were.
+    for low, at, place in (True, 3 * BANK, BANK), (True, 3 * BANK - 32, 3 * BANK - 32), (False, 3 * BANK, 3 * BANK):
+        assert moved_transfers([dict(row, vmem=at)], moves, (), low) == [("load", BASE + SLOT_BYTES + 1024, place, 1024)]
 
 
 def jump(words):
@@ -1391,6 +1394,141 @@ def test_the_middle_of_a_slot_costs_no_words_for_nothing(design):
     assert odd and plan_launches(calls, images, 536, design, moves) == (groups, images)
 
 
+def fills(first, tiles, register):
+    """Store TILES tiles of zeros from the start of bank FIRST on, in a loop that a counter ends."""
+    body = [("VSTORE", dict(source=7, rs1=register, immediate=0)), *[NOP] * 40, ("ADDI", dict(rd=register, rs1=register, immediate=256)),
+            ("ADDI", dict(rd=20, rs1=20, immediate=1)), ("SLTIU", dict(rd=21, rs1=20, immediate=tiles))]
+    return [*constant(register, first << 16), ("ADDI", dict(rd=20, rs1=0, immediate=0)), *body,
+            ("BNE", dict(branch(-len(body))[1], rs1=21, rs2=0)), NOP]
+
+
+def spilled(design, late=()):
+    """Fill bank 3 but for one tile, load a tile there, hold its halves in banks 2 and 3, and store them the other way round."""
+    vector = lambda name, operand, register, half: (name, {operand: register, "rs1": 10, "immediate": 8 * half})
+    load, store = (lambda n, half=0: vector("VLOAD", "destination", n, half)), (lambda n, half=0: vector("VSTORE", "source", n, half))
+    words = [*fills(3, 255, 14), *constant(9, SIZE), ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), *constant(7, BASE),
+             *constant(4, 0x30000), LOAD, WAIT]
+    for at, *rows in ((0x30000, load(0), load(1, 1)), (0x31000, store(0)), (0x21000, store(1)), (0x31000, load(2)),
+                      (0x21000, load(3)), (0x20000, store(3), store(2, 1))):
+        words += [*constant(10, at), *(word for row in rows for word in (row, *[NOP] * 40))]
+    words += [*constant(7, BASE + SLOT_BYTES), *constant(4, 0x20000), ("DMA_STORE_ANY", dict(LOAD[1], channel=1)), WAIT_STORE,
+              *late, ("ADDI", dict(rd=1, rs1=0, immediate=1)), *COMPLETION]
+    ports = [dict(index=0, address=BASE + i * SLOT_BYTES, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
+    code = struct.pack(f"<{len(words)}I", *(isa.encode(design.isa["instructions"], *word) for word in words))
+    return IMAGE(code, dict(geometry=dict(input_base=BASE), inputs=ports[:1], outputs=ports[1:]))
+
+
+def low_plan(design, rows, returns, late=()):
+    """Fill the launches of ROWS, where only bank 3 has room for a tile that waits past image busy."""
+    (calls,) = launches_of(rows, dict(one=(1, 1), two=(2, 1), busy=(1, 1), spilled=(1, 1), early=(1, 1)), returns)
+    busy = program(design, 1, late=[*fills(0, 768, 14), *fills(4, 512, 14)])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("two", program(design, 2)), ("busy", busy), ("spilled", spilled(design, late)),
+        ("early", spilled(design))) if name in {symbol(call) for call in calls}}
+    return calls, images, *plan_launches(calls, images, 1 << 17, design, moves := {}), moves
+
+
+RIGHT = [[X[1024:] + X[:1024], Y[1024:] + Y[:1024], X]]
+WAITS = ["%r = early(%x)", "%a = one(%x)", "%b = spilled(%y)", "%s = busy(%b)", "%c = two(%s, %a)"]
+
+
+def test_a_loop_leaves_bank_3_to_a_tile_that_waits(design):
+    """Both loops of bank 3 take bank 1, and the tile takes the place of the one that runs while it waits."""
+    calls, images, groups, ready, moves = low_plan(design, WAITS, ["%r", "%s", "%c"])
+    assert groups == [calls] and {name for name in ready if ready[name] != images[name]} == {"early", "spilled"}
+    assert moves["early"][1] == moves["spilled"][1] == [(BANK, 2 * BANK - 1024), (0x80000, 0x80800), (0x84000, 0x84400)]
+    table, _ = place_launches(groups, ready, moves)
+    check_kept(groups, ready, table, moves)
+    (at, source) = table[calls[1], 1]
+    assert 3 * BANK <= at - WINDOW.base < 4 * BANK and source == launch_link.KEPT
+    launch = link_launch(calls, ready, design, table)
+    assert launch.record["lowered"] == [True, False, True, False, False]
+    assert run_launches([launch], X, Y) == RIGHT
+    members = [(name, *(lambda image: (image.code, image.abi))(launch_link.lowered(images[name][0], design) if low else images[name][0]))
+               for name, low in zip(launch.record["images"], launch.record["lowered"], strict=True)]
+    assert join_images(members, launch.record["addresses"], design) == launch.code
+
+
+@pytest.mark.parametrize("fault", ["tile", "frame", *range(5)])
+def test_the_run_finds_a_loop_that_left_bank_3_wrongly(design, fault):
+    """The tile waits in bank 1, the loop lands on its own bytes in bank 2, or one of its five LUIs still leads to bank 3. The
+    second of them is for the DMA. The check that names the bytes of each image is not asked."""
+    calls, images, groups, ready, moves = low_plan(design, WAITS, ["%r", "%s", "%c"])
+    table, _ = place_launches(groups, ready, moves)
+    old, new = ([word for word, in struct.iter_unpack("<I", plan["spilled"][0].code)] for plan in (images, ready))
+    moved = [i for i, pair in enumerate(zip(old, new)) if len({*pair}) > 1]
+    assert len(moved) == 5
+    if fault == "tile":
+        table |= dict.fromkeys([(calls[1], 1), (calls[4], 1)], (WINDOW.base + BANK, launch_link.KEPT))
+    for i in moved if fault == "frame" else [moved[fault]] if fault in range(5) else []:
+        new[i] = new[i] + (BANK // 4) if fault == "frame" else old[i]
+    wrong = replace(ready["spilled"][0], code=struct.pack(f"<{len(new)}I", *new))
+    row = launch_link._can_move("spilled", wrong, design)
+    assert (row[1] == moves["spilled"][1]) == (fault == "tile")
+    planted = ready | {"spilled": (wrong, None)}
+    assert run_launches([link_launch(calls, planted, design, table)], X, Y) != RIGHT
+    if fault in ("tile", 0):  # The other LUIs lead to other bytes of bank 3.
+        with pytest.raises(ValueError, match="image spilled runs over a tile that waits in VMEM"):
+            check_kept(groups, planted, table, moves | {"spilled": row})
+
+
+def slow(*words):
+    return [word for row in words for word in (row, *[NOP] * 40)]
+
+
+def loaded(address, *tiles):
+    return slow(*constant(10, address), *(("VLOAD", dict(destination=0, rs1=10, immediate=tile & 0xFFF)) for tile in tiles))
+
+
+# A word store takes the constant of bank 3 as its data.
+DATA = [*constant(15, 0x30000), *constant(16, 0x80000), *slow(("SW", dict(rs1=16, rs2=15, immediate_low=0, immediate_high=0)))]
+
+
+def test_a_call_leaves_another_word_in_its_link_than_the_walk_can_know(design):
+    """The routine is only its return. The branch would pass the store of the data if the link still held the zero before the call."""
+    link, call = ("ADDI", dict(rd=24, rs1=0, immediate=0)), 4
+    late = [link, NOP, NOP, NOP, ("BEQ", dict(on_data(len(DATA) + 2)[1], rs1=24, rs2=0)), NOP, *DATA]
+    words = decoded(design, spilled(design, late).code)
+    call = words.index(link) + 2
+    words[call] = ("JAL", dict(jump(len(words) - call)[1], rd=24))
+    words += [NOP, ("JALR", dict(rd=0, rs1=24, immediate=1)), NOP]
+    code = struct.pack(f"<{len(words)}I", *(isa.encode(design.isa["instructions"], *word) for word in words))
+    with pytest.raises(ValueError, match="SW reads a VMEM address"):
+        launch_link.lowered(IMAGE(code, spilled(design).abi), design)
+
+
+def test_the_link_refuses_a_loop_that_moved_with_its_data(design):
+    """Planted, since the plan leaves this loop in bank 3."""
+    calls, images, groups, ready, moves = low_plan(design, WAITS, ["%r", "%s", "%c"])
+    table, _ = place_launches(groups, ready, moves)
+    words = [("LUI", dict(row, upper_immediate=0x10)) if name == "LUI" and row["upper_immediate"] == 0x30 else (name, row)
+             for name, row in decoded(design, spilled(design, DATA).code)]
+    code = struct.pack(f"<{len(words)}I", *(isa.encode(design.isa["instructions"], *word) for word in words))
+    planted = ready | {"spilled": (replace(ready["spilled"][0], code=code), None)}
+    with pytest.raises(ValueError, match="SW reads a VMEM address"):
+        link_launch(calls, planted, design, table)
+
+
+@pytest.mark.parametrize("rows, returns, late", [
+    # No tile waits, so bank 1 would save nothing.
+    (["%a = spilled(%x)", "%b = busy(%a)"], ["%a", "%b"], []),
+    # One LUI leads to bank 3 and to the last tile of bank 2, or an ADDI leads from bank 4 back to bank 3.
+    (WAITS, ["%r", "%s", "%c"], loaded(0x30000, 0, -8)), (WAITS, ["%r", "%s", "%c"], loaded(0x3FF00, -8)),
+    # The loop uses the same bytes after the move, but this LUI states bytes of bank 0, or a tile of bank 2.
+    (WAITS, ["%r", "%s", "%c"], [*fills(0, 224, 14), *slow(*constant(10, 0x30000), ("LW", dict(rd=15, rs1=10, immediate=4)))]),
+    (WAITS, ["%r", "%s", "%c"], [*fills(0, 255, 14), *loaded(0x2F700, 56), *loaded(0x30000, -16)]),
+    # A constant of bank 3, or one that the loop has for bank 1 already, is data.
+    (WAITS, ["%r", "%s", "%c"], DATA),
+    (WAITS, ["%r", "%s", "%c"], [*constant(15, 0x1F000), *constant(16, 0x80000), DATA[-41]]),
+    # The loop already uses bank 1, or goes on into bank 4.
+    (WAITS, ["%r", "%s", "%c"], loaded(0x10000, 0)), (WAITS, ["%r", "%s", "%c"], loaded(0x40000, 0))])
+def test_a_loop_stays_in_bank_3_if_it_saves_nothing_or_cannot_move_whole(design, rows, returns, late):
+    calls, images, groups, ready, moves = low_plan(design, rows, returns, late)
+    assert ready == images and "lowered" not in "".join(map(str, (image.abi for image, _ in ready.values())))
+    launches = [link_launch(group, ready, design, place_launches(groups, ready, moves)[0]) for group in groups]
+    assert not any("lowered" in launch.record for launch in launches)
+
+
 @pytest.mark.parametrize("words", [2046, 2047])
 def test_a_branch_at_its_limit_leaves_no_room_for_an_addi(design, words):
     """A loop needs two results of image two in one slot, where a branch passes the LUI of the result. It reaches 2,047 words
@@ -1405,6 +1543,87 @@ def test_a_branch_at_its_limit_leaves_no_room_for_an_addi(design, words):
     check_kept(groups, ready, table, moves)
     # Without the ADDI the loop finds its two tiles in DRAM, and the launches link all the same.
     assert [bool(link_launch(group, ready, design, table).kept) for group in groups] == ([True] if words == 2046 else [False, False])
+
+
+def test_a_tile_whose_addi_has_no_place_does_not_hide_a_loop_that_gains(design):
+    """The last 2,048 bytes of bank 3 are free for the tile, and a branch of the image that makes it leaves no room for the ADDI."""
+    (calls,) = launches_of(["%r = early(%x)", "%a = wide(%x, %y)", "%b = spilled(%y)", "%s = busy(%b)", "%c = two(%a, %s)"], dict(
+        early=(1, 1), wide=(2, 1), spilled=(1, 1), busy=(1, 1), two=(2, 1)), ["%r", "%b", "%s", "%c"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("early", program(design, 1)), ("two", program(design, 2)), ("spilled", program(design, 1, late=fills(3, 254, 14))),
+        ("wide", program(design, 2, first=[("BNE", dict(branch(2047)[1], rs2=0)), NOP], late=[NOP] * 2048)),
+        ("busy", program(design, 1, late=[*fills(0, 768, 14), *fills(4, 512, 14)])))}
+    _, ready = plan_launches(calls, images, 1 << 17, design, {})
+    assert [name for name in images if ready[name] != images[name]] == ["spilled"]
+
+
+def test_loops_stay_in_bank_3_if_other_tiles_leave_vmem_for_it(design):
+    """While image first runs, only bank 1 has room for %a, and while image second runs, only bank 3 has room for %b."""
+    (calls,) = launches_of(["%a = one(%x)", "%m = spilled(%y)", "%c = first(%m, %a)", "%b = one(%y)", "%n = spilled(%x)",
+                            "%d = second(%n, %b)"], dict(one=(1, 1), spilled=(1, 1), first=(2, 1), second=(2, 1)),
+                           ["%m", "%c", "%n", "%d"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("spilled", spilled(design)),
+        ("first", program(design, 2, late=[*fills(0, 256, 14), *fills(2, 1024, 14)])),
+        ("second", program(design, 2, late=[*fills(0, 768, 14), *fills(4, 512, 14)])))}
+    _, ready = plan_launches(calls, images, 1 << 17, design, {})
+    assert ready == images
+
+
+def test_a_loop_that_moves_can_join_two_launches(design):
+    """The last loop has %b in another range than the first one. If %b and %t stay in VMEM, the first launch has no result in
+    DRAM, and so they do only if the last loop joins it."""
+    (calls,) = launches_of(["%a, %b = loop(%x, %y)", "%c = one(%a)", "%s = spilled(%c)", "%t = busy(%s)", "%d, %e = loop(%b, %t)"],
+                           dict(one=(1, 1), busy=(1, 1), spilled=(1, 1), loop=(2, 2)), ["%d", "%e"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("spilled", program(design, 1, late=fills(3, 254, 14))), ("loop", looped(design)),
+        ("busy", program(design, 1, late=[*fills(0, 768, 14), *fills(4, 512, 14)])))}
+    assert fill_launches(calls, images, 1 << 17, design, {}) == [calls[:4], calls[4:]]
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {})
+    assert groups == [calls] and [name for name in images if "lowered" in ready[name][0].abi] == ["spilled"]
+    table, _ = place_launches(groups, ready, moves)
+    check_kept(groups, ready, table, moves)
+
+
+@pytest.mark.parametrize("room, launches", [(16, [8, 5]), (24, [13])])
+def test_a_loop_stays_in_bank_3_if_the_joined_launch_has_no_room(design, room, launches):
+    """The program returns ten tiles. Two launches use the same places in DRAM for them, and one needs a place for each."""
+    p, q = ([f"%{name}{i}" for i in range(4)] for name in "pq")
+    (calls,) = launches_of(
+        ["%a, %b = loop(%x, %y)", *(f"{name} = one(%x)" for name in p), "%c = one(%a)", "%s = spilled(%c)", "%t = busy(%s)",
+         "%d, %e = loop(%b, %t)", *(f"{name} = one(%y)" for name in q)],
+        dict(one=(1, 1), busy=(1, 1), spilled=(1, 1), loop=(2, 2)), ["%d", "%e", *p, *q])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("spilled", program(design, 1, late=fills(3, 254, 14))), ("loop", looped(design)),
+        ("busy", program(design, 1, late=[*fills(0, 768, 14), *fills(4, 512, 14)])))}
+    end = BASE + room * SIZE
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {}, end=end)
+    assert [len(group) for group in groups] == launches
+    assert ("lowered" in ready["spilled"][0].abi) == (len(launches) == 1)
+    table, _ = place_launches(groups, ready, moves, end=end)
+    check_kept(groups, ready, table, moves)
+
+
+@pytest.mark.parametrize("reader, words", [
+    # It is an offset in DRAM, a number to shift, or the end of a loop.
+    ("ADD", [*constant(7, BASE), ("ADD", dict(rd=7, rs1=7, rs2=8)), LOAD_OWN, ("DMA_WAIT_ANY", dict(channel=2))]),
+    ("SLLI", [("SLLI", dict(rd=7, rs1=8, shift=1))]),
+    ("BNE", [("BNE", dict(branch(2)[1], rs1=8, rs2=8)), NOP]),
+])
+def test_a_lui_that_is_no_address_in_vmem_does_not_move(design, reader, words):
+    image = program(design, 1, late=[("LUI", dict(rd=8, upper_immediate=0x30)), *words])
+    with pytest.raises(ValueError, match=f"{reader} reads a VMEM address"):
+        launch_link.lowered(IMAGE(image.code, image.abi), design)
+
+
+def test_launches_stay_apart_if_no_loop_moves(design):
+    """Without the rule of the last store in DRAM they would join, also beside a loop that could leave bank 3."""
+    (calls,) = launches_of(["%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)", "%r = spilled(%x)"],
+                           dict(one=(1, 1), loop=(2, 2), spilled=(1, 1)), ["%c", "%d", "%r"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("loop", looped(design, apart=SIZE)), ("spilled", spilled(design)))}
+    plain = fill_launches(calls, images, 1 << 17, design, {})
+    assert (plain, images) == plan_launches(calls, images, 1 << 17, design, {})
 
 
 def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch):
