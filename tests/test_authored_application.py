@@ -1171,6 +1171,14 @@ def test_the_window_ends_where_the_constants_of_the_images_start(tmp_path):
     for port in ((first - 32, 1024), (end - 32, 1024)):
         with pytest.raises(ValueError, match="leaves the device window"):
             layout((base, 1024), port)
+    # The ports, the workspace, the parameters, and the program need 6,288 bytes, so two slots less leave too little.
+    ports = [dict(address=base, bytes=1024)], [dict(address=base + 4096, bytes=2048)]
+    whole = lambda room: _layout([], [], {}, {}, [bytes(4)], [ports], clock=1, workspace_bytes=64, calls=[], onchip=False,
+                                 arena=bytes(end - base - room))
+    assert whole(6288)[0]["window"]["bytes"] == 6288
+    with pytest.raises(launch_link.WindowFull, match="exceed the DDR window") as full:
+        whole(6287)
+    assert full.value.start == base - 4096
 
 
 @pytest.mark.parametrize("address, length, refused", [
