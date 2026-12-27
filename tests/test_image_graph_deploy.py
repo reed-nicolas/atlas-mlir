@@ -1,7 +1,7 @@
 """Deploy two MLP images around a host cumsum over the columns and grade the linked program on Penguin."""
 
 from collections import Counter, OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
@@ -246,7 +246,9 @@ def apart(monkeypatch, straight):
     first.
     """
     capacity, groups = image_graph.image_capacity, launch_link.launch_groups
-    pool = SimpleNamespace(submit=lambda *args, **kwargs: SimpleNamespace(result=partial(*args, **kwargs)), shutdown=int)
+    pool = nullcontext()
+    pool.enter_result, pool.shutdown = pool, int
+    pool.submit = lambda *args, **kwargs: SimpleNamespace(result=partial(*args, **kwargs))
     monkeypatch.setattr("atlas_mlir.deployment_link.worker_pool", lambda workers: pool)
     monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
     monkeypatch.setattr(launch_link, "launch_groups",
@@ -400,7 +402,7 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
     with _limit(300):
         out = deploy(cumsum.root, out=tmp_path / "deployment")
     monkeypatch.undo()
-    assert loaded.count("deployed.pt2") == 2  # The capture reads its file back, and all checks after it share one read.
+    assert loaded.count("deployed.pt2") == 2  # The capture reads its file back, and the check of its rows reads it.
     # A copy keeps the time of its source, so the second fixture took the seal of the first.
     seals = [root / "capture/goldens/seal.json" for root in (out, out / "fixtures/1")]
     assert seals[0].stat().st_mtime_ns == seals[1].stat().st_mtime_ns

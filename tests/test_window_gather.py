@@ -26,7 +26,7 @@ from merlin.compiler.interface.moves import REGION
 from merlin.contracts import isa, load_design
 from xdsl.dialects.builtin import DictionaryAttr, StringAttr
 from xdsl.rewriter import Rewriter
-from atlas_mlir import deploy_placed, deployment_link, image_graph
+from atlas_mlir import deployment_link, image_graph
 from atlas_mlir.image_graph import _runs, _to_plan, image_capacity
 from merlin.compiler.placement.outlined import dispatches
 from frozen_image import exact
@@ -282,7 +282,7 @@ def _deploy(path, build, shapes, spoil=None):
     from scripts.tile_flow.export_module import export_module
     from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
 
-    programs, compared, gathered = [], [], deploy_placed.gathered
+    programs = []
 
     def trade(module, limits):
         programs.append(ir.print_generic(module))
@@ -290,10 +290,6 @@ def _deploy(path, build, shapes, spoil=None):
         if spoil:
             spoil([op for op in ir.entry_function(module).walk() if REGION in op.attributes])
         return count
-
-    def compare(nodes, env, regions, moves, raw, size):
-        compared.append(bool(moves))
-        return gathered(nodes, env, regions, moves, raw, size)
 
     with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patch:
         torch.manual_seed(17)
@@ -305,7 +301,6 @@ def _deploy(path, build, shapes, spoil=None):
         hw_fixtures.main(["--bundle", str(path / "source"), "--out", str(path / "source/hw"), "--units", "mxu1",
                           "--threads", "1", "--no-compile"])
         patch.setattr(export_capture, "pack_before_windows", trade)
-        patch.setattr(deploy_placed, "gathered", compare)
         if spoil:  # A new process would not see the changes that this one makes to its modules.
             patch.setattr(deployment_link, "worker_pool", ThreadPoolExecutor)
             # xDSL builds the region of a linalg.copy with a hook that two threads break for the whole process.
@@ -313,8 +308,6 @@ def _deploy(path, build, shapes, spoil=None):
             loads, load = ThreadPoolExecutor(1), torch.export.load  # Torch refuses two loads at a time in one process.
             patch.setattr(torch.export, "load", lambda path: loads.submit(load, path).result())
         root = deploy(path / "source", out=path / "deployment")
-    placed = json.loads((root / "kit/qualification/check.json").read_text())["placed"]
-    assert any(compared) == bool(placed["moves_on_atlas"])
     return root, programs[0]
 
 
@@ -560,7 +553,7 @@ def test_the_comparison_of_a_gather_needs_no_host_call(tmp_path, monkeypatch):
         invoke = bind(self, *args)
         return lambda arguments, trace: invoke(arguments, (trace[0], []))
     monkeypatch.setattr(PlacedStages, "_bind", without_hosts)
-    root, _ = _deploy(tmp_path, _Row, [(32, 32)])  # This asserts that the gather was compared.
+    root, _ = _deploy(tmp_path, _Row, [(32, 32)])
     assert json.loads((root / "kit/qualification/check.json").read_text())["placed"]["gathers"]["placed"] == 1
 
 

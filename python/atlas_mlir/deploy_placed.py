@@ -6,6 +6,7 @@ import json
 from math import prod
 from pathlib import Path
 from random import Random
+from resource import getrusage, RUSAGE_SELF
 import runpy
 import shutil
 import sys
@@ -307,6 +308,76 @@ def moved_exponents(first, now, calls):
     return dict(result='EXACT', lane_results=len(now), moved=len(now) - len(unmoved), unmoved=unmoved)
 
 
+def _replay_workers():
+    """One process for each core, but no more than free memory holds when each takes as much as this one has had."""
+    free = next(int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()
+                if line.startswith('MemAvailable:'))
+    return max(1, min(deployment_link.step_workers(), free // getrusage(RUSAGE_SELF).ru_maxrss))
+
+
+def _raw(t):
+    import torch
+
+    return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+
+
+def _tensors(buffers, like):
+    import torch
+
+    return [torch.frombuffer(bytearray(data), dtype=v.dtype).reshape(v.shape) for data, v in zip(buffers, like, strict=True)]
+
+
+def _replayed(source, selections, inputs):
+    """Return the output bytes of the saved program on INPUTS under the hardware's arithmetic."""
+    import torch
+    from .exactness.goldens import hardware, replay, select_units
+    from .export_intake import load_saved_program
+
+    program, own = load_saved_program(source)
+    graph, hw = program.module(), hardware()
+    engine = replay(hw, graph, select_units(hw, graph, source.metadata['fx_policy'], selections))
+    return tuple(map(_raw, torch.utils._pytree.tree_leaves(engine.run(*_tensors(inputs, own)))))
+
+
+def _captured(label, saved, design, units, arguments, trace, hosts, symbols, lane_ports, regions, folded, moves, ports):
+    """Run the captured program on ARGUMENTS and compare its values with the launches and host regions of the linked one.
+
+    Return its output bytes and its exponents.
+    """
+    import torch
+    from atlas_mlir_native.export_capture import _tile_identity
+    from atlas_mlir_native.row_capture import row_programs
+
+    for unit in units:
+        _tile_identity(design, unit)
+    program = torch.export.load(saved)
+    row_programs(design, program)
+    names = set(program.graph_signature.user_inputs)  # torch builds this list again on every read
+    live = [n.meta['val'] for n in program.graph.nodes if n.name in names]
+    engine = torch.fx.Interpreter(program.module(), garbage_collect_values=False)
+    results = engine.run(*_tensors(arguments, live))
+    launched = [(tuple(trace[i][0][a] for a in operands), trace[i][1][result])
+                for i, found in lane_ports.items() for operands, result in found]
+    if not lanes_match(launched, engine, _raw, regions):
+        raise Refusal(f'placed lane launches differ from the captured operands or results on the {label} input')
+    exponents = {node.name: value for node, (_, value) in captured_lanes(engine, _raw, regions).items()
+                 if engine.env[node].dtype == torch.int32}
+    nodes = list(engine.module.graph.nodes)
+    changed = changed_calls(nodes, engine.env, regions, folded)
+    if changed:
+        raise Refusal(f'host calls that left no operation change their value on the {label} input: {changed}')
+    cuts = gathered(nodes, engine.env, regions, moves, _raw, design.software['programming']['image_capacity']['slot_bytes'])
+    differ = region_differences(nodes, engine.env, regions, hosts, _raw,
+                                [(*cut, ports[image]) for image, (cut, _) in cuts.items() if cut[0] is not None])
+    for symbol, (read, made) in zip(symbols, trace, strict=True):
+        if symbol in cuts:
+            (_, tiles, _), codes = cuts[symbol]
+            differ += [symbol] * ((tiles, codes) != (list(read), list(made)))
+    if differ:
+        raise Refusal(f'linked host boundaries differ from the captured program in {differ} on the {label} input')
+    return tuple(map(_raw, torch.utils._pytree.tree_leaves(results))), exponents
+
+
 def _read(path):
     return json.loads(path.read_bytes())
 
@@ -519,8 +590,7 @@ class PlacedStages:
         from atlas_mlir_native.row_capture import row_programs
 
         try:
-            self.captured = torch.export.load(saved)  # The placed check runs it, after another check of its digest.
-            programs = row_programs(self.design, self.captured)
+            programs = row_programs(self.design, torch.export.load(saved))
         except ValueError as error:
             raise Refusal(str(error)) from error
         if source['row_programs'] != programs:
@@ -626,15 +696,14 @@ class PlacedStages:
 
     def exact(self, context):
         gate = deployment_gate.exact(context)
-        gate = self._check_placed(context, gate)
-        self.captured = None  # It can be large, and no later stage reads it.
-        return gate
+        # Each run of the saved or the captured program holds one core, so they go to processes of their own.
+        with deployment_link.worker_pool(_replay_workers()) as self.pool:
+            return self._check_placed(context, gate)
 
     def _check_placed(self, context, gate):
         import torch
-        from .exactness.goldens import hardware, replay, select_units
         from .exactness.penguin_model import verify_runner
-        from .export_intake import load_saved_program
+        from .export_intake import load_inputs
         from atlas_mlir_native.launch_link import WINDOW
 
         gate.verify()
@@ -651,11 +720,7 @@ class PlacedStages:
         hashes = dict(gate.hashes)
         flip = record['byte_flip']
         fixture = self.source.fixtures[self.fixture]
-        program, inputs = load_saved_program(replace(self.source, fixtures=(fixture,)))
-        graph = program.module()
-        hw = hardware()
         selections = _read(context['out'] / 'target-rules.json')['units']
-        units = select_units(hw, graph, self.source.metadata['fx_policy'], selections)
         runner_sha = verify_runner(self.runner)
         grader = runpy.run_path(str(data_root() / 'tools/check_penguin_image.py'))
         grade = grader['check']
@@ -773,28 +838,22 @@ class PlacedStages:
                 rows.append(check('mismatch', i, call, original[i], mismatch=frame)[1])
             return rows
 
-        def raw(t):
-            return t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
-
-        runs, scaled, exponents, now, deployed = {}, None, {}, {}, None
+        inputs = load_inputs(fixture)
+        cases = dict(positive=tuple(map(_raw, inputs)))
+        inputs[flip['input_index']].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
+        cases['negative'] = tuple(map(_raw, inputs))
+        if sha256(cases['negative'][flip['input_index']]).hexdigest() != flip['input_after_sha256']:
+            raise Refusal('model checker and placed invocation mutated different inputs')
+        if self.lane_ports:  # The third input is compared with its own replay only.
+            cases['scaled'] = tuple(map(_raw, third_inputs(self.source.fixtures, self.fixture)))
+        replays = {label: self.pool.submit(_replayed, replace(self.source, fixtures=(fixture,)), selections, data)
+                   for label, data in cases.items()}
+        runs, scaled, captured, exponents = {}, None, {}, {}
         arguments = list(self.arguments)
-        # The third input is compared with its own replay only.
-        for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
+        for label, data in cases.items():
             if label != 'positive':
-                if label == 'negative':
-                    index = flip['input_index']
-                    inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
-                    if sha256(raw(inputs[index])).hexdigest() != flip['input_after_sha256']:
-                        raise Refusal('model checker and placed invocation mutated different inputs')
-                else:
-                    inputs = third_inputs(self.source.fixtures, self.fixture)
-                changed = tuple(map(raw, inputs))
-                for port, panel in zip(self.live, _panels(changed, fixture.inputs, self.inputs), strict=True):
+                for port, panel in zip(self.live, _panels(data, fixture.inputs, self.inputs), strict=True):
                     arguments[port] = panel
-            engine = replay(hw, graph, units)
-            expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
-            if label != 'scaled' and (expected == self.expected) != (label == 'positive'):
-                raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
             wrong = [name for name, _, results in hosts for number, data in enumerate(results)
@@ -803,42 +862,18 @@ class PlacedStages:
                 raise Refusal(f'placed {label} host regions make other constants than the link: {wrong}')
             if hosts or self.folded or self.lane_ports or self.moves:
                 # The captured program must itself reproduce the independent replay.
-                if deployed is None:
-                    deployed = self.captured
-                    names = set(deployed.graph_signature.user_inputs)  # torch builds this list again on every read
-                    live = [n.meta['val'] for n in deployed.graph.nodes if n.name in names]
-                engine = torch.fx.Interpreter(deployed.module(), garbage_collect_values=False)
-                captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
-                                        for i, v in zip(self.live, live, strict=True)))
-                launched = [(tuple(trace[i][2][a] for a in operands), trace[i][3][result])
-                            for i, ports in self.lane_ports.items() for operands, result in ports]
-                if not lanes_match(launched, engine, raw, self.regions):
-                    raise Refusal('placed lane launches differ from the captured operands or results')
-                now = {node.name: value for node, (_, value) in captured_lanes(engine, raw, self.regions).items()
-                       if engine.env[node].dtype == torch.int32}
-                nodes = list(engine.module.graph.nodes)
-                changed = changed_calls(nodes, engine.env, self.regions, self.folded)
-                if changed:
-                    raise Refusal(f'host calls that left no operation change their value: {changed}')
-                cuts = gathered(nodes, engine.env, self.regions, self.moves, raw,
-                                self.design.software['programming']['image_capacity']['slot_bytes'])
-                differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
-                                            [(*cut, self.ports[image]) for image, (cut, _) in cuts.items() if cut[0] is not None])
-                for group, call in zip(self.groups, trace, strict=True):
-                    if group['symbol'] in cuts:
-                        (_, tiles, _), codes = cuts[group['symbol']]
-                        differ += [group['symbol']] * ((tiles, codes) != (list(call[2]), list(call[3])))
-                if differ:
-                    raise Refusal(f'linked host boundaries differ from the captured program in {differ}')
-                if _join(tuple(map(raw, torch.utils._pytree.tree_leaves(captured))), fixture.outputs,
-                         self.outputs) != expected:
-                    raise Refusal('captured program differs from independent replay')
+                captured[label] = self.pool.submit(
+                    _captured, label, context['out'] / 'capture/deployed.pt2', self.design, set(selections.values()),
+                    [arguments[i] for i in self.live], [call[2:4] for call in trace], hosts,
+                    [group['symbol'] for group in self.groups], self.lane_ports, self.regions, self.folded, self.moves,
+                    self.ports)
+            expected = replays[label].result()
+            if label != 'scaled' and (expected == self.expected) != (label == 'positive'):
+                raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             if label == 'scaled':
                 if _join(actual, fixture.outputs, self.outputs) != expected:
                     raise Refusal('placed scaled input disagrees with independent replay')
-                scaled = moved_exponents(exponents, now, _read(context['out'] / 'capture/source.json')['occurrences'])
                 continue
-            exponents = exponents or now
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
             if (_join(actual, fixture.outputs, self.outputs) != expected
@@ -882,6 +917,13 @@ class PlacedStages:
             path = root / f'{label}.json'
             _write(path, timings)
             hashes[str(path)] = digest(path)
+        for label, run in captured.items():
+            results, exponents[label] = run.result()
+            if _join(results, fixture.outputs, self.outputs) != replays[label].result():
+                raise Refusal(f'captured program differs from independent replay on the {label} input')
+        if self.lane_ports:
+            scaled = moved_exponents(exponents['positive'], exponents['scaled'],
+                                     _read(context['out'] / 'capture/source.json')['occurrences'])
         gate.verify()
         placed = dict(fixture=self.fixture, compile_sha256=self.identity, groups=self.groups,
                       sites_on_atlas=self.sites, moves_on_atlas=self.moved_ops, host_ops=self.host_ops,
