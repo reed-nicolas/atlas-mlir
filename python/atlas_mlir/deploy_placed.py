@@ -742,7 +742,7 @@ class PlacedStages:
                         continue
                     expected[place[address]] = data
                     initial[place[address]] = bytes(byte ^ 255 for byte in data)
-                moved += moved_transfers(run['dma'], moves, abi['inputs'])
+                moved += moved_transfers(run['dma'], moves, abi['inputs'], 'lowered' in abi)
             base = min(initial)
             # All of VMEM goes from launch to launch, and on chip run_at has the ports there.
             carried = dict(vmem=[(0, begin)], dump_vmem=[(0, len(banks))]) if bus_target(base, 1)[0] == 'dram' else {}
