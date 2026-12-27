@@ -4,7 +4,7 @@ PenguinFunctionalRuntime serves the generated host's callback ABI, checks each l
 and executes every launch in the pinned penguin-perfmodel binary (penguin_model.py). The model stalls on hazards
 (--interlocked), as the RTL does when it arbitrates VMEM banks and backpressures DMA. Each launch
 gets the host's device memory as its DRAM (or as VMEM, when the device window is the VMEM bus window
-[0x2000_0000, 0x2018_0000)), VMEM filled with 0xCD, and the launched IMEM image. With DRAM, banks 3 to 5 of VMEM instead hold
+[0x2000_0000, 0x2018_0000)), VMEM filled with 0xCD, and the launched IMEM image. With DRAM, VMEM instead holds
 what the launch before left there. Afterwards the device memory is read
 back with --dump-dram or --dump-vmem and checked against the image's declared outputs.
 
@@ -43,7 +43,7 @@ def dma_window(base, load_bytes, store_bytes, *, memory=None):
 
 
 def check_dma_bounds(rows, window, launch, kept=()):
-    """Refuse a transfer outside the window, or outside the (address, bytes) of the launch's tiles in banks 3 to 5."""
+    """Refuse a transfer outside the window, or outside the (address, bytes) of the launch's tiles in VMEM."""
     base = window["base"]
     for row in rows:
         operation, address, length, vmem = row["op"], row["addr"], row["bytes"], row["vmem"]
@@ -171,7 +171,7 @@ class PenguinFunctionalRuntime:
         self.direct = direct
         self.memory = (memoryview((ct.c_ubyte * memory_bytes).from_address(self.base)).cast("B") if direct
                        else bytearray([0xa5]) * memory_bytes)
-        self.banks = bytearray([penguin_model.VMEM_FILL]) * (penguin_model.VMEM_BYTES // 2)  # Banks 3 to 5 between launches.
+        self.banks = bytearray([penguin_model.VMEM_FILL]) * penguin_model.VMEM_BYTES  # VMEM between launches.
         for address, data in immutable_loads:
             self.memory[address - self.base:address - self.base + len(data)] = data
         self.ranges = {d: output_ranges(plan, self.base, len(self.memory)) for d, plan in self.image_plans.items()}
@@ -321,7 +321,7 @@ class PenguinFunctionalRuntime:
         memory = ({"dram": preload, "dump_dram": [(at, active)]} if kind == "dram"
                   else {"vmem": preload, "dump_vmem": [(at, active)]})
         if kind == "dram":
-            memory.update(vmem=[(len(self.banks), bytes(self.banks))], dump_vmem=[(len(self.banks), len(self.banks))])
+            memory.update(vmem=[(0, bytes(self.banks))], dump_vmem=[(0, len(self.banks))])
         run = penguin_model.run_program(raw, max_cycles=self.max_cycles, interlocked=True,
                                         trace=True, binary=self.binary, scratch=self.output,
                                         **memory)
