@@ -411,25 +411,18 @@ def exact(context):
     interpreter = safe_path(Path(interpreter_command).resolve(strict=True))
     hashes[str(interpreter)] = digest(interpreter)
     # The checker's mutation flips bit 7 of the first byte of the selected input with a nonzero low seven bits. When that
-    # reaches no output (a low mantissa bit), the one retry flips the sign of the first nonzero element instead. The
-    # checker writes no receipt when it refuses, so its log line is the only signal of that case.
+    # reaches no output (a low mantissa bit), the one retry flips the sign of the first nonzero element instead.
     manifest = _json(context['bundle'] / 'manifest.json')
     deployment, input_row = manifest['deployment'], mutation_input(manifest)
     sign = _sign_offset(context['bundle'], deployment, input_row)
-    for retry in (False, True):
-        output.mkdir()
-        # Preserve the virtual environment selected by the executable path.
-        command = [str(interpreter_command), str(checker), '--bundle', str(context['bundle']),
-                   '--out', str(output), '--receipt', str(receipt), '--atlas-root', str(atlas),
-                   *(['--flip-offset', str(sign)] if retry else [])]
-        with (context['out'] / 'exact.log').open('w') as log:
-            completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
-        check_hashes(hashes)
-        if (retry or not completed.returncode or sign is None
-                or 'negative byte flip did not influence a declared output' not in (context['out'] / 'exact.log').read_text()):
-            break
-        output.rename(context['out'] / 'exact-first-flip')
-        (context['out'] / 'exact.log').rename(context['out'] / 'exact-first-flip.log')
+    output.mkdir()
+    # Preserve the virtual environment selected by the executable path.
+    command = [str(interpreter_command), str(checker), '--bundle', str(context['bundle']),
+               '--out', str(output), '--receipt', str(receipt), '--atlas-root', str(atlas),
+               *([] if sign is None else ['--retry-offset', str(sign)])]
+    with (context['out'] / 'exact.log').open('w') as log:
+        completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+    check_hashes(hashes)
     if completed.returncode:
         fault = ' by a memory fault, as when the host touches the window while a launch runs'
         raise Refusal('bound model execution refused' + fault * (completed.returncode == -signal.SIGSEGV)

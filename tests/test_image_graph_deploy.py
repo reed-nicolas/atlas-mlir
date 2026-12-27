@@ -1376,6 +1376,35 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
         assert some["moved"] == 1 and [row["call"] for row in some["unmoved"]] == names[1:]
 
 
+def test_a_changed_bit_that_no_output_shows_gives_way_to_a_changed_sign(tmp_path):
+    from scripts.tile_flow.export_module import export_module
+    from scripts.tile_flow.make_bundle_manifest import main as make_bundle_manifest
+
+    class Hidden(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = torch.nn.Linear(32, 32)
+
+        def forward(self, x):
+            return self.fc(torch.relu(x))
+
+    x = torch.ones((32, 32), dtype=torch.bfloat16)
+    x[0, 0] = -1.5  # The first change makes it -0.75.
+    cases = [(x,), (x * 2,)]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        assert export_module(lambda: Hidden().bfloat16(), cases, cases, algo="atlas_v1_awq_tile_static",
+                             out_dir=tmp_path / "source")["ok"]
+    make_bundle_manifest(tmp_path / "source")
+    source = load_export(tmp_path / "source")
+    stages = PlacedStages(design, replace(source, fixtures=source.fixtures[:1]), False)
+    out = deploy(source.root, out=tmp_path / "deployment", stages=stages)
+    record, = exact(out)
+    assert record["byte_flip"]["input_byte_offset"] == 1 and (out / "exact/negative-0").is_dir()
+    log = (out / "exact.log").read_text()
+    assert log.count("RUN positive\n") == 1 and log.count("RUN negative ") == 2
+
+
 def _fixtures(path, *cases):
     save_file({f"case_{i}.{kind}_{j}": value.clone() for i, inputs in enumerate(cases)
                for kind, values in (("input", inputs), ("output", inputs[:1])) for j, value in enumerate(values)}, path)

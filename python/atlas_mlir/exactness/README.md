@@ -4,7 +4,7 @@ Deploy's EXACT gate (`deployment_gate.exact`) runs `check_model.py` on the packa
 
 ```
 python check_model.py --bundle OUT/bundle --out OUT/exact --receipt OUT/check.json \
-  --atlas-root ATLAS_SUPPORT_FILES [--flip-offset N]
+  --atlas-root ATLAS_SUPPORT_FILES [--retry-offset N]
 ```
 
 The gate supplies every argument: the interpreter is `ATLAS_MODEL_CHECKER_PYTHON`, and `--atlas-root` is `toolchain.data_root()`. The gate hashes the Atlas interfaces and this directory's files before and after the run.

@@ -304,8 +304,9 @@ def main():
     parser.add_argument("--atlas-root", type=Path, required=True,
                         help="Atlas support files: tools/ (instruction decoder) and docs/ (variant inventory)")
     parser.add_argument("--prepare-only", action="store_true")
-    parser.add_argument("--flip-offset", type=int,
-                        help="byte offset in the selected input; default first byte with nonzero low seven bits or zero")
+    parser.add_argument("--retry-offset", type=int,
+                        help="byte offset in the selected input to change instead if the first change, of the first byte "
+                             "with nonzero low seven bits, reaches no output")
     args = parser.parse_args()
     bundle, output, atlas_root = args.bundle.resolve(), args.out.resolve(), args.atlas_root.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -360,25 +361,29 @@ def main():
         row = mutation
         start = row["address"] - deployment["window"]["address"]
         input_before = payload[start:start + row["bytes"]]
-        offset = args.flip_offset if args.flip_offset is not None else _default_flip_offset(input_before)
-        if not 0 <= offset < row["bytes"]:
-            raise ValueError("flip offset outside the selected input")
-        negative_payload = bytearray(payload)
-        absolute_offset = start + offset
-        old = negative_payload[absolute_offset]
-        negative_payload[absolute_offset] ^= 0x80
-        changed = dict(input_index=row["index"], input_name=row["id"], input_byte_offset=offset,
-            window_byte_offset=absolute_offset, address=row["address"] + offset, xor_mask=128,
-            before_byte=old, after_byte=negative_payload[absolute_offset],
-            input_before_sha256=digest(input_before),
-            input_after_sha256=digest(negative_payload[start:start + row["bytes"]]),
-            window_before_sha256=digest(payload), window_after_sha256=digest(negative_payload),
-            changed_byte_count=sum(a != b for a, b in zip(payload, negative_payload, strict=True)))
-        write_json(output / "negative-byte-flip.json", changed)
-        print("RUN negative", json.dumps(changed, sort_keys=True), flush=True)
-        negative = run_case("negative", bytes(negative_payload), library, deployment, images, plans,
-                            expected, output / "negative", arena=arena, atlas_root=atlas_root)
-        if negative["result"] != "MISMATCH" or negative["first_mismatch"] is None:
+        offsets = [_default_flip_offset(input_before), *([] if args.retry_offset is None else [args.retry_offset])]
+        for offset in dict.fromkeys(offsets):
+            if not 0 <= offset < row["bytes"]:
+                raise ValueError("flip offset outside the selected input")
+            negative_payload = bytearray(payload)
+            absolute_offset = start + offset
+            old = negative_payload[absolute_offset]
+            negative_payload[absolute_offset] ^= 0x80
+            changed = dict(input_index=row["index"], input_name=row["id"], input_byte_offset=offset,
+                window_byte_offset=absolute_offset, address=row["address"] + offset, xor_mask=128,
+                before_byte=old, after_byte=negative_payload[absolute_offset],
+                input_before_sha256=digest(input_before),
+                input_after_sha256=digest(negative_payload[start:start + row["bytes"]]),
+                window_before_sha256=digest(payload), window_after_sha256=digest(negative_payload),
+                changed_byte_count=sum(a != b for a, b in zip(payload, negative_payload, strict=True)))
+            write_json(output / "negative-byte-flip.json", changed)
+            print("RUN negative", json.dumps(changed, sort_keys=True), flush=True)
+            negative = run_case("negative", bytes(negative_payload), library, deployment, images, plans,
+                                expected, output / "negative", arena=arena, atlas_root=atlas_root)
+            if negative["result"] == "MISMATCH" and negative["first_mismatch"] is not None:
+                break
+            (output / "negative").rename(output / f"negative-{offset}")
+        else:
             raise AssertionError("negative byte flip did not influence a declared output")
         # Separate windows only: rerun the positive from each fill, so a host store of any value into
         # the host map's copy of the device window changes the final bytes of at least one run.
