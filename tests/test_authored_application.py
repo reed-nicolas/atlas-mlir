@@ -1258,9 +1258,9 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     groups = [calls[:2], *([call] for call in calls[2:])]
     table, first = launch_link.place_launches(groups, images, moves, constants, end)
     # A tile, the range of a loop with this tile, and the tile in another layout. The fourth image reads the first place.
-    assert first == end - 3 * 4096
+    assert first == end - 2 * 4096
     loaded = lambda call: [address for (op, _), (address, source) in table.items() if op is call and source == launch_link.LOADED]
-    assert [loaded(call) for call in calls] == [[first], [first + 4096, first + 5120], [first + 8192], [first], []]
+    assert [loaded(call) for call in calls] == [[first], [first + 2048, first + 3072], [first + 4096], [first], []]
     # An image alone leaves no hole where its constants stood, and one that cannot move keeps its addresses.
     monkeypatch.setattr(launch_link, "join_images", lambda *_: b"")
     link = lambda group, images: launch_link.link_launch(
@@ -1275,8 +1275,8 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     stuck = link(groups[3], images)
     assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
-    with pytest.raises(ValueError, match="more than the device memory beside 12288 bytes of constants"):
-        launch_link.place_launches(groups, images, moves, constants, base + 4 * 4096)  # One slot stays below the constants.
+    with pytest.raises(ValueError, match="more than the device memory beside 8192 bytes of constants"):
+        launch_link.place_launches(groups, images, moves, constants, base + 3 * 4096)  # One slot stays below the constants.
     # A result that waits for its reader pushes the next launch up a slot, also where the loader has no constants.
     alone = [[call] for call in calls]
     launch_link.place_launches(alone, images, moves, end=base + 4 * 4096)
@@ -1302,7 +1302,7 @@ func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
 }}""")).body.block
     calls, images = list(entry.ops)[:-1], {"image": (image, None), "turned": (turned, None)}
     table, first = launch_link.place_launches([calls], images, {"image": (set(), []), "turned": (set(), [])}, frozenset(entry.args), 0xC0000000)
-    assert [table[call, 0] for call in calls] == [(first + at, launch_link.LOADED) for at in (0, 4096, 0, 8192 + 1024)]
+    assert [table[call, 0] for call in calls] == [(first + at, launch_link.LOADED) for at in (0, 2048, 0, 4096 + 1024)]
 
 
 def _linked(monkeypatch, images, launches, returns, moves=None, end=0, own=None):
