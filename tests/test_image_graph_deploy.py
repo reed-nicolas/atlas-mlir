@@ -1374,44 +1374,60 @@ def test_two_tiles_in_place_can_have_rows_in_common(tmp_path, shape, compute, pl
     assert {(launch["addresses"][k][i] - entry, step) for k, taken in enumerate(launch["reached"]) for i, step in taken} == places
 
 
-class _CutInput(torch.nn.Module):
-    def __init__(self, width, cut):
+class _Alike(torch.nn.Module):
+    """The flipped byte of x reaches neither of the products of y and z, which have the same weights."""
+
+    def __init__(self, combine):
         super().__init__()
-        self.linear, self.cut = torch.nn.Linear(width, width, bias=False), cut
+        self.linear, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.third.weight.data, self.combine = self.second.weight.data.clone(), combine
 
-    def forward(self, x, y=None):
-        return self.linear(x) if y is None else self.linear(x) + self.cut(y)
+    def forward(self, x, y, z):
+        return self.combine(self.linear(x), self.second(y), self.third(z))
 
 
-@pytest.mark.parametrize("fault, cut, shapes", [
-    ("step", lambda y: y[::2], [(32, 32), (64, 32)]), ("end", lambda y: y[::2], [(32, 32), (64, 32)]),
-    ("first", lambda y: y[8:40], [(32, 32), (64, 32)]), ("count", lambda y: y[20:40], [(20, 32), (64, 32)]),
-    ("panel", None, [(64, 64)])])
-def test_a_launch_that_would_read_other_rows_than_the_graph_is_refused(tmp_path, monkeypatch, fault, cut, shapes):
-    """The program and the host take the same places, and rows that are all alike do not show the fault in the outputs."""
-    from atlas_mlir_native import authored_application
+@pytest.mark.parametrize("fault, module, inputs", [
+    ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) for _ in range(2)]),
+    ("step", partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, ::2])), lambda draw: [draw(1, 1, 32).expand(1, 64, 32)]),
+    ("join", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(1, 1).expand(32, 32)] * 3)],
+    ids=["cut", "step", "join", "order", "one value"])
+def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault, module, inputs):
+    """The outputs of the fixture and of its flipped byte are right, since rows, inputs, or all numbers are equal."""
+    name = dict(cut="publish_placed", step="_standing", join="_join_source", order="fill_launches")[fault]
+    right, planted = getattr(authored_application, name), []
 
-    publish, standing, panels = (getattr(authored_application, name) for name in ("publish_placed", "_standing", "_standing_panels"))
-    if fault in ("step", "end"):
-        monkeypatch.setattr(authored_application, "_standing", lambda *args: {
-            i: dict(step=64, end=256)[fault] if step == 128 else step for i, step in standing(*args).items()})
-    elif fault == "panel":
-        monkeypatch.setattr(authored_application, "_standing_panels", lambda *args: [
-            (first or step, step, rows) for first, step, rows in panels(*args)])
-    else:
-        def moved(out, linked, images, regions, *args, **more):
-            for region in regions.values():
-                region["source_rows"] = [pieces and [(i, at + 64 * (fault == "first"), step, 32) if at else (i, at, step, rows)
-                                                     for i, at, step, rows in pieces] for pieces in region["source_rows"]]
-            return publish(out, linked, images, regions, *args, **more)
+    def cut(out, linked, images, regions, *args, **more):
+        for region in regions.values():
+            for pieces in filter(None, region["source_rows"]):
+                planted.extend(at for _, at, size, _ in pieces if at >= size)
+                pieces[:] = [(i, at - size if at >= size else at, size, count) for i, at, size, count in pieces]
+        return right(out, linked, images, regions, *args, **more)
 
-        monkeypatch.setattr(authored_application, "publish_placed", moved)
-    generator = torch.Generator().manual_seed(41)
-    cases = [tuple(torch.zeros(shape, dtype=torch.bfloat16) if i else
-                   torch.rand((1, shape[1]) if fault == "panel" else shape, dtype=torch.bfloat16, generator=generator).expand(shape).clone()
-                   for i, shape in enumerate(shapes)) for _ in range(2)]
-    with pytest.raises(ValueError, match="would read other rows of (y|input) than the graph"):
-        _deploy_first(tmp_path, module=partial(_CutInput, shapes[0][1], cut), cases=cases)
+    def join(tiles, *parts):
+        planted.append(ports := [port for port, _ in tiles])
+        return right([(port, tile) for port, (_, tile) in zip((ports[0], ports[2], ports[1]), tiles, strict=True)], *parts)
+
+    def order(program, *args):
+        (call,) = program
+        one, two = [i for i, value in enumerate(call.arguments) if value.type == call.results[0].type][1:]
+        planted.append(values := list(call.arguments))
+        values[one], values[two] = values[two], values[one]
+        call.operands = values
+        return right(program, *args)
+
+    def step(*args):
+        found = right(*args)
+        planted.extend(size for size in found.values() if size == 128)
+        return {i: 64 if size == 128 else size for i, size in found.items()}
+
+    monkeypatch.setattr(authored_application, name, locals()[fault])
+    draw = partial(torch.rand, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(41))
+    cases = [tuple(value.clone() for value in inputs(draw)) for _ in range(2)]
+    with pytest.raises(Refusal, match="placed mixed disagrees with the deployed application or independent replay"):
+        _deploy_first(tmp_path, module=module, cases=cases)
+    assert planted
 
 
 def test_an_image_that_would_not_fit_with_its_tiles_in_place_keeps_its_ports(tmp_path, monkeypatch):

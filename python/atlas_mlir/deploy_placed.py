@@ -632,6 +632,7 @@ class PlacedStages:
 
     def _check_placed(self, context, gate):
         import torch
+        from .exactness.check_model import mixed_input
         from .exactness.goldens import hardware, replay, select_units
         from .exactness.penguin_model import verify_runner
         from .export_intake import load_saved_program
@@ -782,14 +783,17 @@ class PlacedStages:
 
         runs, scaled, exponents, now, deployed = {}, None, {}, {}, None
         arguments = list(self.arguments)
-        # The third input is compared with its own replay only.
-        for label in ('positive', 'negative', *(['scaled'] if self.lane_ports else [])):
+        # The mixed and the scaled inputs are compared with their own replays only.
+        for label in ('positive', 'negative', 'mixed', *(['scaled'] if self.lane_ports else [])):
             if label != 'positive':
                 if label == 'negative':
                     index = flip['input_index']
                     inputs[index].view(torch.uint8).reshape(-1)[flip['input_byte_offset']] ^= flip['xor_mask']
                     if sha256(raw(inputs[index])).hexdigest() != flip['input_after_sha256']:
                         raise Refusal('model checker and placed invocation mutated different inputs')
+                elif label == 'mixed':
+                    inputs = [torch.from_numpy(mixed_input(t.numel(), i)).view(t.dtype).reshape(t.shape)
+                              if t.dtype == torch.bfloat16 else t for i, t in enumerate(inputs)]
                 else:
                     inputs = third_inputs(self.source.fixtures, self.fixture)
                 changed = tuple(map(raw, inputs))
@@ -797,7 +801,7 @@ class PlacedStages:
                     arguments[port] = panel
             engine = replay(hw, graph, units)
             expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
-            if label != 'scaled' and (expected == self.expected) != (label == 'positive'):
+            if label in ('positive', 'negative') and (expected == self.expected) != (label == 'positive'):
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
@@ -850,6 +854,8 @@ class PlacedStages:
                     or [r['image_sha256'] for r in runtime['launches']] != programs
                     or case['launch_count'] != len(programs) or case['host_counters']['image_loads'] != loads):
                 raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
+            if label == 'mixed':
+                continue
             timings, sequence = [], sha256()
             for i, (image, call) in enumerate(zip(images, trace, strict=True)):
                 bound, _, _, _, run = call

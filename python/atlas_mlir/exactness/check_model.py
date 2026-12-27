@@ -296,6 +296,11 @@ def _default_flip_offset(data):
     return next((i for i, value in enumerate(data) if value & 0x7f), 0)
 
 
+def mixed_input(count, index):
+    """Return COUNT BF16 words from 2**-7 to 2 with either sign, which are the same for every deploy."""
+    return (np.random.RandomState(index).randint(1 << 16, size=count) & 0x83FF | 0x3C00).astype(np.uint16)
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
@@ -380,6 +385,14 @@ def main():
                             expected, output / "negative", arena=arena, atlas_root=atlas_root)
         if negative["result"] != "MISMATCH" or negative["first_mismatch"] is None:
             raise AssertionError("negative byte flip did not influence a declared output")
+        # Equal rows, tiles, or inputs of a fixture hide that a program takes one for the other. Deploy compares this run.
+        for row in deployment["inputs"]:
+            if row["type"]["dtype"] == "bf16":
+                at = row["address"] - deployment["window"]["address"]
+                negative_payload[at:at + row["bytes"]] = mixed_input(row["bytes"] // 2, row["index"]).tobytes()
+        print("RUN mixed", flush=True)
+        mixed = run_case("mixed", bytes(negative_payload), library, deployment, images, plans, expected, output / "mixed",
+                         arena=arena, atlas_root=atlas_root)
         # Separate windows only: rerun the positive from each fill, so a host store of any value into
         # the host map's copy of the device window changes the final bytes of at least one run.
         sentinels = []
@@ -402,7 +415,7 @@ def main():
         receipt = dict(schema="atlas.model_check.v1", status="PASS", model_revision=model_identity["revision"],
             model_checkout=model_identity, reference_model=REFERENCE_MODEL,
             scope=manifest["scope"],
-            positive=positive, negative=negative,
+            positive=positive, negative=negative, mixed=mixed,
             byte_flip=changed, same_application_library=True, same_instruction_images=True,
             independent_expected_unchanged=True, instruction_images=[dict(path=row["path"], sha256=row["sha256"],
                 bytes=row["bytes"]) for row in deployment["provider"]["images"]],

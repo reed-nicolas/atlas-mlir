@@ -1,6 +1,6 @@
 # Exactness checker
 
-Deploy's EXACT gate (`deployment_gate.exact`) runs `check_model.py` on the packaged bundle: it builds the generated host C as a shared library, runs it at the published addresses with every device launch executed by the pinned penguin-perfmodel (`penguin_model.PENGUIN_PIN`, built with `--features rtl-numerics`), compares the output bytes with the frozen expected output, and then runs a one-byte input mutation that must change an output. Staged deploys and `atlascc run OUT --simulate` run each step with the same `penguin_runtime.py`.
+Deploy's EXACT gate (`deployment_gate.exact`) runs `check_model.py` on the packaged bundle: it builds the generated host C as a shared library, runs it at the published addresses with every device launch executed by the pinned penguin-perfmodel (`penguin_model.PENGUIN_PIN`, built with `--features rtl-numerics`), compares the output bytes with the frozen expected output, then runs a one-byte input mutation that must change an output, and then random BF16 inputs, whose outputs a placed deploy compares with an independent replay. Staged deploys and `atlascc run OUT --simulate` run each step with the same `penguin_runtime.py`.
 
 ```
 python check_model.py --bundle OUT/bundle --out OUT/exact --receipt OUT/check.json \

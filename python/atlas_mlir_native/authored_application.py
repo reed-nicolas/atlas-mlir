@@ -1,5 +1,4 @@
 from dataclasses import asdict, replace
-from functools import cache
 from hashlib import sha256
 import json
 import os
@@ -21,7 +20,7 @@ from xdsl.dialects.tensor import ExtractSliceOp, InsertSliceOp
 from atlas_mlir.deploy_placed import direct_ports, panel_grid
 from atlas_mlir.toolchain import data_root
 
-from .authored_host import compile_region, constant_results, constant_values, result_places
+from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import (
@@ -988,7 +987,6 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
 
     block = ir.entry_function(ir.parse(linked.read_text())).body.block
     arguments, values, constant_tiles = _with_constant_tiles(block, linked, regions, arguments, values)
-    asked = {call: tuple(call.arguments) for call in block.ops}
     _share_cuts(block, regions)
     slots = {v: arg["name"] for v, arg in zip(block.args, arguments, strict=True)}
     constants = {arg["name"]: value for arg, value in zip(arguments, values, strict=True) if arg["kind"] != "input"}
@@ -1037,24 +1035,6 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         valid for _, _, valid, _ in _panel_places(*case.outputs, returned)[2]]
     formals = {name: ir.entry_function(ir.parse((linked.parent / name / "host.mlir").read_text())).body.block.args
                for name in regions}
-
-    @cache
-    def origins(maker):
-        """Return (input, first byte of each element there) for each tile of a host region, or for each argument of the entry.
-
-        The graph says it and not the plan, so a launch that reads another row differs from it.
-        """
-        if maker is not block:
-            found = result_places((linked.parent / symbol(maker) / "host.mlir").read_text())
-            return [tile and (slots[maker.arguments[tile[0]]], tile[1]) for tile in found]
-        if public == live:
-            return [slots[v] in live and (slots[v], np.arange(p.nbytes).reshape(*p.shape, -1)[..., 0])
-                    for v, p in ((v, types[slots[v]]) for v in block.args)]
-        rows, width, height, span = panel_grid(case.inputs, panels := [types[name] for name in live])
-        whole = np.pad(np.arange(rows * width).reshape(rows, width), ((0, -rows % height), (0, -width % span)), constant_values=-1)
-        found = (("input", whole[i:i + height, j:j + span:span // panels[0].shape[-1]])
-                 for i in range(0, len(whole), height) for j in range(0, whole.shape[1], span))
-        return [slots[v] in live and next(found) for v in block.args]
 
     def cleared(value, port):
         """Count the last bytes of an input that the host region leaves to the launch."""
@@ -1171,15 +1151,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     where = {row["id"]: row["address"] for row in placement["inputs"]}
     for number, (group, entry, pointers) in enumerate(pending):
         buffers = {}
-        for v, port, tile in [row for call in group for row in zip(
-                call.arguments, images[symbol(call)][0].abi["inputs"], asked[call], strict=True)]:
-            if step := port.get("step"):
+        for v, port in [row for call in group for row in zip(call.arguments, images[symbol(call)][0].abi["inputs"], strict=True)]:
+            if port.get("step"):
                 (at, first, *_), = views.get(v) or [(v, 0)]
-                size = v.type.element_type.size
-                read = first + np.arange(port["bytes"] // 64)[:, None] * step + np.arange(0, 64, size)
-                name, rows = origins(tile.owner)[tile.index] or (None, None)
-                if name != slots[at] or not np.array_equal(rows, read):
-                    raise ValueError(f"a launch would read other rows of {slots[at]} than the graph")
                 buffers[v] = where[slots[at]] + first
         if buffers:
             launches[number] = replace(link_launch(group, images, design, table, buffers), whole=launches[number].whole)
