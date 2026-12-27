@@ -159,7 +159,7 @@ def test_repeat_launch_rejects_an_omitted_transfer(monkeypatch):
     rt.memory, rt.banks = bytearray(WINDOW), bytearray(WINDOW)
     rt.max_cycles = rt.max_instructions = 100
     rt.binary = rt.output = None
-    rt.launches, rt._instructions = [], 0
+    rt.launches, rt._instructions, rt.hook = [], 0, False
     monkeypatch.setattr(rt, "_program", lambda: (b"program", "image", None))
 
     reports = iter([REPORT["dma"], REPORT["dma"][:1]])
