@@ -261,7 +261,8 @@ def test_a_run_has_a_copy_for_each_way_to_load_its_tiles(design, monkeypatch, ot
     from dataclasses import dataclass
 
     from atlas_mlir.exactness.penguin_model import run_at
-    from atlas_mlir_native.launch_link import _tool, by_call, in_place, join_images, moved_transfers, port_moves, row_spans
+    from atlas_mlir_native.launch_link import (WINDOW, _tool, by_call, in_place, join_images, moved_transfers, port_moves,
+                                                row_spans)
 
     @dataclass(frozen=True)
     class Image:
@@ -286,28 +287,38 @@ def test_a_run_has_a_copy_for_each_way_to_load_its_tiles(design, monkeypatch, ot
     # Tiles in place start at half a line, and the whole ones lie behind them.
     inputs = [dict(port, address=BASE + 0xA020 + 64 * i, reserved=0) if port["step"] else
               dict(port, address=BASE + 0x30020 + 2048 * i) for i, port in enumerate(ready.abi["inputs"])]
-    places = [port["address"] for port in (*inputs, *abi["outputs"])]
-    linked = join_images([("image", ready.code, ready.abi)], [places], design)
+    bank = 5 << 18
 
-    def ran(code, ports):
+    def places(kept):
+        return [port["address"] for port in inputs] + [
+            WINDOW.base + bank + 2048 * i if i in kept else port["address"] for i, port in enumerate(abi["outputs"])]
+
+    def ran(code, ports, kept=()):
         memory = bytearray(0x40000)
         for i, port in enumerate(ports):
             # Each tile has a value of its own in each half line.
             tile = b"".join(struct.pack("<H", 0x3C00 + 64 * i + half) * 16 for half in range(64))
             for at, row in row_spans(port, tile):
                 memory[at - BASE:at - BASE + len(row)] = row
-        found, after = run_at(code, BASE, bytes(memory), max_cycles=200_000)
+        found, after = run_at(code, BASE, bytes(memory), dump_vmem=[(bank, 8 * 2048)], max_cycles=200_000)
         assert found.halt == "ecall"
-        return found.dma, after[8 * 2048:16 * 2048]
+        return found.dma, b"".join((found.vmem[0] if i in kept else after[8 * 2048:])[2048 * i:][:2048] for i in range(8))
 
-    dma, stored = ran(alone, abi["inputs"])
-    moved = by_call(moved_transfers(dma, port_moves(abi, places), inputs), inputs)
+    before, stored = ran(alone, abi["inputs"])
 
-    def same(code, ports=inputs):
-        """Whether CODE moves what the image before both steps moves, and stores the same."""
-        dma, found = ran(code, ports)
-        return by_call([(row["op"], row["addr"], row["vmem"], row["bytes"]) for row in dma], inputs) == moved, found == stored
+    def same(code, ports=inputs, kept=()):
+        """Whether CODE moves what the image before all steps moves, and stores the same."""
+        dma, found = ran(code, ports, kept)
+        # A tile that stays in VMEM moves with one command, unless its copy of the run also stores one in DRAM.
+        assert sorted((row["addr"] - WINDOW.base - bank) // 2048 for row in dma if row["bytes"] == 2048) == [
+            i for i in range(8) if {n for n in range(8) if n == i or 3 not in (n, i) and wanted[n] == wanted[i]} <= {*kept}]
+        return (by_call([(row["op"], row["addr"], row["vmem"], row["bytes"]) for row in dma], inputs)
+                == by_call(moved_transfers(before, port_moves(abi, places(kept)), inputs), inputs)), found == stored
 
+    link = lambda kept: join_images([("image", ready.code, ready.abi)], [places(kept)], design)
+    for kept in (3, 5), range(8):
+        assert same(link(kept), kept=kept) == (True, True)
+    linked = link(())
     assert same(linked) == (True, True)
     assert same(linked, [inputs[1], inputs[0], *inputs[2:]]) == (True, False)
     if other:  # A call of the copy for another way loads other bytes.
