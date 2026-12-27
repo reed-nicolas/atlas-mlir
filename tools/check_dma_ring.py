@@ -43,8 +43,7 @@ def check_words(words: list[int], window: int, inventory: dict) -> dict:
     decoded: dict[int, tuple[str, dict]] = {}
 
     def at(pc: int) -> tuple[str, dict]:
-        if pc not in decoded:
-            word = words[pc]
+        if (word := words[pc]) not in decoded:
             matches = [row for row, mask, value in patterns if word & mask == value]
             if len(matches) != 1:
                 raise ValueError(f"word {pc}: word 0x{word:08x} has {len(matches)} selected RTL decode modes")
@@ -52,8 +51,8 @@ def check_words(words: list[int], window: int, inventory: dict) -> dict:
             operation = row["dialect_op"]
             fields = dict(row["mode_attrs"])
             fields.update(_operands(operation, word, fields))
-            decoded[pc] = operation, fields
-        return decoded[pc]
+            decoded[word] = operation, fields
+        return decoded[word]
 
     # Each state starts at the oldest pending launch and retains newer launches in order.
     def trim(state):

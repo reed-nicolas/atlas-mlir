@@ -438,8 +438,8 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
             verify_placed_kit(kit, status)
         second.write_bytes(second.read_bytes()[:-1])
         # The record names the inputs that Atlas reads in place, here none, with the bytes from row to row.
-        differs = "launch differs from its images"
-        for steps, message in ([[[0, 64]]], differs), ([[[0, 128]]], differs), (None, "deploy the export again"):
+        differs, again = "launch differs from its images", "deploy the export again"
+        for steps, message in ([[[0, 64]]], differs), ([[[0, 128]]], differs), ([[0]], again), (None, again):
             changed = json.loads(json.dumps(record))
             assert changed["placed"]["launches"][1].pop("reached") == [[]]
             if steps:
