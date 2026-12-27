@@ -12,6 +12,8 @@ import torch
 from atlas_mlir_native.model_executor import ModelExecutor
 from atlas_mlir_native.mxu1_lane import mxu1_cap448_lane
 from examples.merlin_models.check_results import executed, machine
+from tools.check_program_decode import INVENTORY, decode_binary
+from tools.transfer_calls import run_sites
 
 REQUIRED = ("MERLIN_OOT_DESIGN", "ATLAS_PENGUIN_ROOT", "ATLAS_MODEL_CHECKER_PYTHON")
 pytestmark = pytest.mark.skipif(
@@ -77,22 +79,30 @@ def test_compiled_image_matches_independent_scalar_lanes(executor, m, n, k, segm
     assert call["reference_model_binary_sha256"] and call["model_driver_sha256"]
 
 
-@pytest.mark.parametrize("fault", ["words behind the last routine", "a jump in the body"])
-def test_an_image_with_words_or_jumps_that_no_call_explains_is_refused(executor, tmp_path, monkeypatch, fault):
-    a = torch.full((3, 45), 0x38, dtype=torch.uint8)
+UNEXPLAINED = "word {}: a jump of a straight-line image, or a word that no call"
+
+
+@pytest.mark.parametrize("fault, why", [("words behind the last routine", UNEXPLAINED), ("a jump in the body", UNEXPLAINED),
+                                        ("a run without a product", "MXU1 instruction count differs")])
+def test_an_image_that_its_ports_or_calls_do_not_explain_is_refused(executor, tmp_path, monkeypatch, fault, why):
+    a = torch.full((3, 2048 if "run" in fault else 45), 0x38, dtype=torch.uint8)
     executor.contract(a, a)
     source, = map(Path, executor.receipt()["calls"][-1]["image_directories"])
     code, compiled = (source / "program.bin").read_bytes(), tmp_path / "build/compiled"
-    # The jump goes on at the second word after it, behind its delay slot.
-    code = code + b"\x13\0\0\0" if "behind" in fault else (0x40006F).to_bytes(4, "little") + code[4:]
+    word, new = len(code) // 4, 0x13
+    if "jump" in fault:
+        word, new = 0, 0x40006F  # It goes on at the second word after it, behind its delay slot.
+    elif "run" in fault:
+        rows = decode_binary(json.loads(INVENTORY.read_text()), code)["instructions"]
+        word = next(pc for pc in run_sites([row["word_u32"] for row in rows])[1] if rows[pc]["mode_id"] == "VMATMUL_ACC_MXU1")
+    code = code[:4 * word] + new.to_bytes(4, "little") + code[4 * word + 4:]
     compiled.mkdir(parents=True)
     (compiled / "program.bin").write_bytes(code)
     (compiled / "abi.json").write_bytes(abi := (source / "abi.json").read_bytes())
     (tmp_path / "ready.json").write_text(json.dumps(
         {"build": "build", "image": sha256(code).hexdigest(), "abi": sha256(abi).hexdigest()}))
     monkeypatch.setattr(executor, "_image", lambda *_: compiled)
-    word = len(code) // 4 - 1 if "behind" in fault else 0
-    with pytest.raises(RuntimeError, match=f"word {word}: a jump of a straight-line image, or a word that no call"):
+    with pytest.raises(RuntimeError, match=why.format(word)):
         executor.contract(a, a)
 
 
