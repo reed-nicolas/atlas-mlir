@@ -437,9 +437,9 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
             verify_placed_kit(kit, status)
         second.write_bytes(second.read_bytes()[:-1])
         # The record names the inputs whose LUI got an ADDI after the image was compiled.
-        for reached, message in ([[0]], "launch differs from its images"), (None, "deploy the export again"):
+        for reached, message in ([[0, 2]], "launch differs from its images"), (None, "deploy the export again"):
             changed = json.loads(json.dumps(record))
-            assert changed["placed"]["launches"][1].pop("reached") == [[]]
+            assert changed["placed"]["launches"][1].pop("reached") == [[2]]
             if reached:
                 changed["placed"]["launches"][1]["reached"] = reached
             check = kit / "qualification/check.json"
