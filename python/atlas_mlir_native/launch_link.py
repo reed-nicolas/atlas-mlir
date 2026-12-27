@@ -59,6 +59,7 @@ class Launch:
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
                     reached=[[[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                              for abi in self.ports],
+                    **({"lowered": low} if any(low := ["lowered" in abi for abi in self.ports]) else {}),
                     sha256=sha256(self.code).hexdigest())
 
 
@@ -307,13 +308,14 @@ def _launches(groups, images):
             for number, calls in enumerate(groups) if symbol(calls[0]) in images]
 
 
-def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
+def kept_tiles(groups, images, moves, constants=frozenset(), odd=None, final=True):
     """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
     last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
     the root of their time come first, and those without room stay in DRAM. No tile is on a byte while an image runs that may
-    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output, unless the
+    launches are not FINAL, since an image that stores one can still join them.
 
     One LUI without an ADDI states only whole slots. With ODD, a piece that finds none can also start in the middle of a slot,
     and ODD takes the ports that need an ADDI for that, by image.
@@ -377,7 +379,7 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
             if fits := base + top <= WINDOW.end and (not far or odd is not None):
                 break
         stored = Counter(number for _, _, stores, _ in places for number in stores)
-        if fits and all(left[number] > count for number, count in stored.items()):
+        if fits and (not final or all(left[number] > count for number, count in stored.items())):
             left -= stored
             for name, piece in far:
                 odd.setdefault(name, set()).update(piece)
@@ -496,17 +498,17 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
     return groups
 
 
-def fill_launches(calls, images, capacity, design, moves, constants=frozenset()):
+def fill_launches(calls, images, capacity, design, moves, constants=frozenset(), final=True):
     """Return the launches of `launch_groups`, filled once more, since a tile that stays in VMEM ends none.
 
     Other launches can keep other tiles, so the new ones count only if their own tiles lead to them again, and if they are not
-    more. On chip, where CAPACITY is 0, no tile stays in VMEM.
+    more. On chip, where CAPACITY is 0, no tile stays in VMEM. FINAL is for the tiles that lead to them, see `kept_tiles`.
     """
     filled = lambda stay=None: launch_groups(calls, images, capacity, design, moves, constants, stay)
     groups = filled()
     if not capacity:
         return groups
-    again = filled(kept_tiles(groups, images, moves, constants))
+    again = filled(kept_tiles(groups, images, moves, constants, None, final))
     fits = groups != again and len(again) <= len(groups) and again == filled(kept_tiles(again, images, moves, constants))
     return again if fits else groups
 
@@ -516,10 +518,10 @@ def plan_launches(calls, images, capacity, design, moves, constants=frozenset(),
 
     The words come in rounds, first for STANDS, the inputs that the host has with their rows, then for `odd_inputs`, and then
     for the tiles that could stay in VMEM in the middle of a slot. Each round is judged by the number of launches and then by
-    the bytes that go over DRAM. The first two may cost no more, and the last one has to cost less. MOVES takes what
-    `_can_move` returns for each image.
+    the bytes that go over DRAM. The first two may cost no more, and the last one has to cost less. Behind the rounds, the
+    loops that can leave bank 3 do so together if that costs less. MOVES takes what `_can_move` returns for each image.
     """
-    traffic = {}  # The words of `in_place` change none of it.
+    traffic = {}  # No round changes it.
 
     def cost(groups, images, moves):
         held, moved = kept_tiles(groups, images, moves, constants), 0
@@ -533,8 +535,8 @@ def plan_launches(calls, images, capacity, design, moves, constants=frozenset(),
             moved += sum(size for start, size in traffic[name].items() if start not in held.get(call, {}))
         return len(groups), moved
 
-    def planned(images, moves):
-        groups = fill_launches(calls, images, capacity, design, moves, constants)
+    def planned(images, moves, final=True):
+        groups = fill_launches(calls, images, capacity, design, moves, constants, final)
         return cost(groups, images, moves), groups, images, moves
 
     def reached(images, moves, wanted):
@@ -547,9 +549,26 @@ def plan_launches(calls, images, capacity, design, moves, constants=frozenset(),
                 images[name], moves[name] = (image, images[name][1]), row
         return images, moves
 
-    def halves(groups, images, moves):
-        kept_tiles(groups, images, moves, constants, odd := {})
+    def halves(groups, images, moves, final=True):
+        kept_tiles(groups, images, moves, constants, odd := {}, final)
         return {name: dict.fromkeys(ports, 0) for name, ports in odd.items()}
+
+    def lower(plan):
+        """Return the plan with all loops `lowered` that can be, if more tiles then stay in VMEM and it costs less than this one."""
+        _, groups, images, moves = plan
+        hope = {name: (bare, below) for name, (bare, own) in moves.items() if (below := _below(own, design))}
+        # A tile that stays now only with a new ADDI may find that the ADDI has no place.
+        more, now = (kept_tiles(groups, images, rows, constants, odd, False) for rows, odd in ((moves | hope, {}), (moves, None)))
+        if not hope or all(held.keys() <= now.get(call, {}).keys() for call, held in more.items()):
+            return plan
+        ready, moved = dict(images), dict(moves)
+        for name in hope:
+            try:
+                ready[name], moved[name] = (lowered(images[name][0], design), images[name][1]), hope[name]
+            except ValueError as error:
+                print(f"image {name} stays in bank 3, {error}", flush=True)
+        again = planned(*reached(ready, moved, halves(groups, ready, moved, False)), False)
+        return again if again[0] < plan[0] else plan
 
     if not capacity:  # On chip each image runs alone.
         return fill_launches(calls, images, capacity, design, moves, constants), images
@@ -560,9 +579,37 @@ def plan_launches(calls, images, capacity, design, moves, constants=frozenset(),
             again = planned(images, moved)
             if again[0] < plan[0] or tie and again[0] == plan[0]:
                 plan = again
-    _, groups, images, moved = plan
+    _, groups, images, moved = lower(plan)
     moves.update(moved)
     return groups, images
+
+
+def _below(own, design):
+    """Return the bytes that an image with its OWN ones uses once it is `lowered`, or None if it already uses bank 1 or its
+    bytes do not end in bank 3."""
+    bank = design.software["configuration"]["vmem_bank_bytes"]
+    if own and 3 * bank < own[-1][1] < 4 * bank and not any(start < 2 * bank and bank < end for start, end in own):
+        return sorted([*((start, min(end, 3 * bank)) for start, end in own if start < 3 * bank),
+                       *((max(start - 2 * bank, bank), end - 2 * bank) for start, end in own if end > 3 * bank)])
+
+
+def lowered(image, design):
+    """Return IMAGE with its bytes of bank 3 in bank 1, or raise if anything but an address in VMEM reads one of the constants
+    that change, or if one of them leads to another bank. The LUIs of bank 3 change, in words. One can also state bytes, or be
+    data or an offset in DRAM."""
+    bank, base, spans = design.software["configuration"]["vmem_bank_bytes"], image.abi["geometry"]["input_base"], []
+    words = [word - bank // 2 if word & 0x7F == 0x37 and bank * 3 // 4 <= word & ~0xFFF < bank else word
+             for word, in struct.iter_unpack("<I", image.code)]
+    low = replace(image, code=struct.pack(f"<{len(words)}I", *words), abi=dict(image.abi, lowered=True))
+    _follow(image.code, base, design, spans.append, {})
+    wanted = iter([(start - 2 * bank * (start >= 3 * bank), end - 2 * bank * (end > 3 * bank)) for start, end in spans])
+
+    def follow(span):
+        if span != next(wanted, ()):
+            raise ValueError(f"an access would come to {span}")
+
+    _follow(low.code, base, design, follow, {}, True)
+    return low
 
 
 def _can_move(name, image, design):
@@ -692,7 +739,7 @@ def _walk(code, abi, design, spans=None, sites=None):
     base = abi["geometry"]["input_base"]
     if (key := (code, base, id(design))) not in _WALKS:
         own, served = set(), {}
-        _WALKS[key] = _follow(code, base, design, own, served), own, served, design
+        _WALKS[key] = _follow(code, base, design, own.add, served), own, served, design
     found, own, served, _ = _WALKS[key]
     if spans is not None:
         spans |= own
@@ -701,13 +748,14 @@ def _walk(code, abi, design, spans=None, sites=None):
     return found
 
 
-def _follow(code, base, design, spans, sites):
+def _follow(code, base, design, spans, sites, low=False):
     """Run the scalar words of an image, and return (constant, address, bytes) for each DMA that it executes, in order. SPANS
-    takes the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each constant
-    serves each (call of a run or None, word with a DMA or call that has one).
+    is called with the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each
+    constant serves each (call of a run or None, word with a DMA or call that has one).
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
-    constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
+    constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it. If the
+    image is LOW, a constant of bank 1 is marked too, since only an address in VMEM may read one that `lowered` has changed.
     A branch on data runs both ways up to the word where they meet, without a DMA, and only what both agree on is known.
     An access before the wait of an earlier DMA is refused if they share bytes in VMEM or DRAM and one of them writes these,
     since no model shows how slow the memory is.
@@ -717,6 +765,7 @@ def _follow(code, base, design, spans, sites):
     a register with itself is one on data here, and the compiler makes none.
     """
     checker = _tool("check_delay_floors")
+    links = {pc: word >> 7 & 31 for pc, (word,) in enumerate(struct.iter_unpack("<I", code)) if word & 0xF80 and word & 0x7F == 0x6F}
     # A call of a transfer routine runs the routine in its place.
     words = [word for word, in struct.iter_unpack("<I", code)]
     flat, origin = _tool("transfer_calls").written_out(words)
@@ -729,6 +778,7 @@ def _follow(code, base, design, spans, sites):
     nothing = None, (), False
     registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
     call = run = doubt = None
+    bank, mark, users = design.software["configuration"]["vmem_bank_bytes"], ((), 0), {"VLOAD", "VSTORE", *checker._SCALAR_ACCESSES}
     flying, meet = {}, lambda one, two: one[0] < two[1] and two[0] < one[1]  # {channel: (bytes read, bytes written)}
     seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
@@ -762,16 +812,18 @@ def _follow(code, base, design, spans, sites):
             value = row["upper_immediate"] << 12
             # An ADDI can lead back from the end of WINDOW.
             address = value >= base or WINDOW.base <= value <= WINDOW.end
-            result = value, ((origin[pc],), value) if address else (), True
+            own = low and bank // 4 <= value < bank // 2
+            result = value, ((origin[pc],), value) if address else mark if own else (), not own
         elif name == "ADDI" and a is not None:
             whole = first and fresh and row["rd"] == row["rs1"]
             value = a + _signed(row["immediate"], 12) & 0xFFFFFFFF
             result = value, ((*first[0], origin[pc]), value) if whole else first, False
         elif name == "ADD" and None not in (a, b) and not (first and second):
             result = a + b & 0xFFFFFFFF, first or second, False
-        elif first or second or any(registers.get(row.get(field), nothing)[1] for field in (
-                "local_address_register", "size_register", "host_base_register")):
-            raise ValueError(f"word {origin[pc]}: {name} reads a DRAM address")
+        elif first and not (first is mark and name in users) or second or any(
+                registers.get(row.get(field), nothing)[1] for field in ("size_register", "host_base_register")) or registers.get(
+                row.get("local_address_register"), nothing)[1] not in ((), mark):
+            raise ValueError(f"word {origin[pc]}: {name} reads a {'VMEM' if low else 'DRAM'} address")
         elif name.startswith("DMA_CONFIG") and row["host_base_register"]:
             raise ValueError(f"word {origin[pc]}: a DMA base other than zero")
         elif name.startswith(_DMA):
@@ -792,7 +844,7 @@ def _follow(code, base, design, spans, sites):
             result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), False
         if (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
-            spans.add(span)
+            spans(span)
             moves, writes = name.startswith(_DMA), name.startswith("DMA_LOAD") or name in ("VSTORE", *checker._SCALAR_STORES)
             near, far = [WINDOW.base + at for at in span or (0, 0)], (address, address + size) if moves and address else (0, 0)
             read, written = (far, near) if writes else (near, far)
@@ -808,6 +860,7 @@ def _follow(code, base, design, spans, sites):
                 registers[row[field]] = (*registers[row[field]][:2], False)
         if row.get("rd"):
             registers[row["rd"]] = result
+        registers.pop(links.get(origin[pc]), None)  # A call writes its link, though a NOP stands here for the JAL.
         pc, later, before = pc + 1 if later is None else later, target, pc
     raise ValueError(f"the image does not end within {WALK_WORDS} words")
 
@@ -889,9 +942,9 @@ def by_call(transfers, ports):
     return ordered
 
 
-def moved_transfers(transfers, moves, ports=()):
+def moved_transfers(transfers, moves, ports=(), low=False):
     """Return the DMAs that an image ran as (operation, address, VMEM address, bytes) at its launch addresses. PORTS has the
-    launch's ports, of which some are read in place."""
+    launch's ports, of which some are read in place. An image that is LOW has bank 3, its last one, in bank 1."""
     port, moved = _ports(moves), []
     placed = {old: new for (old, *_), new in zip(moves, ports) if "reserved" in new}
     for row in transfers:
@@ -903,7 +956,8 @@ def moved_transfers(transfers, moves, ports=()):
             half = found[1] // 2
             line, byte = (offset % half // 32, offset // half * 32 + offset % 32) if _halves(new) else divmod(offset, 64)
             offset = line * new["step"] + byte
-        moved.append((row["op"], found[2] + offset, row["vmem"], size))
+        down = WINDOW.capacity_bytes // 3 if low and row["vmem"] >= WINDOW.capacity_bytes // 2 else 0
+        moved.append((row["op"], found[2] + offset, row["vmem"] - down, size))
     return moved
 
 
@@ -959,7 +1013,9 @@ def link_launch(calls, images, design, table, buffers=None):
     taken, direct, ports, outputs, kept = {}, {}, [], [], {}
     reads = {source: {} for source in (None, LOADED, RELAYED)}
     for call, image in zip(calls, members, strict=True):
-        abi = {}
+        abi = {"lowered": True} if "lowered" in image.abi else {}
+        if abi:  # It raises if anything but an address reads a constant of the bank that the loop has now.
+            _follow(image.code, image.abi["geometry"]["input_base"], design, set().add, {}, True)
         for role, values, start in ("inputs", call.arguments, 0), ("outputs", call.results, len(call.arguments)):
             places = [table.get((call, start + i), (port["address"], None)) for i, port in enumerate(image.abi[role])]
             abi[role] = [dict(port, address=address) for port, (address, _) in zip(image.abi[role], places, strict=True)]
