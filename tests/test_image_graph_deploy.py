@@ -1086,6 +1086,43 @@ def test_a_loop_reads_the_range_of_an_earlier_loop_whose_tiles_the_lanes_read_to
     assert [count for count in reads if count] == [2, 2, 2, 6]
 
 
+class _Twins(torch.nn.Module):
+    """Two later launches read one product each, which the host reads too, so that neither stays in VMEM."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.twin, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.twin.load_state_dict(self.linear.state_dict())
+
+    def forward(self, z, x, y):
+        x, y = self.linear(x), self.twin(y)
+        z = (x * y).cumsum(0) + self.second(z)
+        return x, y, (z.cumsum(0) + x).cumsum(0) * y
+
+
+@pytest.mark.parametrize("planted", (False, True))
+def test_a_launch_that_reads_another_tensor_with_the_same_bytes_is_refused(tmp_path, monkeypatch, planted):
+    _launched_alone(monkeypatch)
+    place = authored_application.place_launches
+
+    def placed(groups, *args):
+        table, base = place(groups, *args)
+        order = [call for group in groups for call in group]
+        one, two = sorted((port for port, (_, source) in table.items() if source == launch_link.RELAYED),
+                          key=lambda port: order.index(port[0]))[-2:]
+        assert one[0] is not two[0] and one[0].arguments[one[1]] is not two[0].arguments[two[1]]
+        return table | ({one: table[two]} if planted else {}), base
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    x, *others = (torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)) for seed in range(3))
+    cases = [(z, x.clone(), x.clone()) for z in others]
+    if planted:
+        with pytest.raises(Refusal, match="placed positive launch reads a tensor where another one lies"):
+            _deploy_first(tmp_path, module=_Twins, cases=cases)
+    else:
+        exact(_deploy_first(tmp_path, module=_Twins, cases=cases))
+
+
 class _Skips(torch.nn.Module):
     """Each product reads the row before it, so a tile waits while the next image runs."""
 
@@ -1247,6 +1284,27 @@ def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, 
     monkeypatch.setattr(launch_link, "_can_move", lambda name, *rest: uses.setdefault(name, can_move(name, *rest)))
     monkeypatch.setattr(PlacedStages, "_check_placed", checked)
     exact(_deploy_first(tmp_path, module=_Waits, shapes=[(64, 32), (32, 32)]))
+
+
+class _Zeros(_Skips):
+    """As before, and each tile that waits is zero, as is all that an image writes meanwhile."""
+
+    def __init__(self):
+        super().__init__()
+        self.zero = torch.nn.Linear(32, 32, bias=False)
+        torch.nn.init.zeros_(self.zero.weight)
+
+    def forward(self, x):
+        return super().forward(self.zero(x)) + x
+
+
+def test_an_image_that_writes_over_a_waiting_tile_is_refused_even_if_the_bytes_are_equal(tmp_path, monkeypatch, apart):
+    """The linker and its own check both take the scratch of a PACK for free, so the tile that waits goes there."""
+    can_move, scratch = launch_link._can_move, 0x20000
+    monkeypatch.setattr(launch_link, "_can_move", lambda *args: (can_move(*args)[0], [(0, scratch)]))
+    with pytest.raises(Refusal, match="or an image writes over it"):
+        _deploy_first(tmp_path, module=_Zeros, shapes=[(32, 32)])
+    assert "PASS positive EXACT; negative executed output MISMATCH" in (tmp_path / "deployment/exact.log").read_text()
 
 
 class _Modulate(torch.nn.Module):

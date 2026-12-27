@@ -631,6 +631,7 @@ class PlacedStages:
         return gate
 
     def _check_placed(self, context, gate):
+        import numpy as np
         import torch
         from .exactness.goldens import hardware, replay, select_units
         from .exactness.penguin_model import verify_runner
@@ -661,13 +662,21 @@ class PlacedStages:
         grade = grader['check']
         root = context['out'] / 'placed'
         root.mkdir()
-        checks, strict = {}, {}
+        checks, strict, written = {}, {}, {}
+        # Each bit of VMEM that nothing wrote has one value and then the other. Two fills sample what a launch may find
+        # there, and prove no more.
+        mixed = Random(0).randbytes(WINDOW.capacity_bytes)
+        fills = mixed, bytes(byte ^ 0xFF for byte in mixed)
 
         def check(label, i, call, expected, *, mismatch=None):
             image, kind, args, _, _ = call
-            directory = root / label / str(i)
+            directory, fill = root / label / str(i), None if self.jtag else fills[label == 'strict']
             summary = grade(image, args, expected, directory, runner=self.runner, runner_sha256=runner_sha,
-                            interlocked=label != 'strict', design=self.design, signature=kind)
+                            interlocked=label != 'strict', design=self.design, signature=kind, vmem=fill)
+            if fill:  # A byte that the image writes differs from one of the two fills, whatever its value.
+                after = np.fromfile(directory / 'vmem.bin', np.uint8)
+                written[i] = written.get(i, 0) | np.packbits(after != np.frombuffer(fill, np.uint8))
+                (directory / 'vmem.bin').unlink()
             if (not summary['completed'] or summary['model']['numerics'] != 'rtl'
                     or summary['model']['hardware'] != 'atlas' or summary['model']['cycles'] <= 0
                     or summary['passed'] != (mismatch is None) or summary['memory_exact'] != summary['passed']
@@ -676,12 +685,13 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls, stored, banks, fill):
+        def joined(label, launch, calls, stored, names, banks, fill):
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
             run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored, or the host wrote
-            for them, and nothing has written since, and a tensor that this launch reads in place must be there. BANKS has
+            for them, and nothing has written since, and a tensor that this launch reads in place must be there. NAMES has
+            the value that each address holds, so that one with the same bytes cannot stand in for it. BANKS has
             the bytes of VMEM, as the launch before left them, and each tile that an image reads there must be the one that
             an earlier image stored.
             When this one ends, the tiles that `check_kept` names must be right, and all bytes but those of the tiles that a
@@ -702,7 +712,9 @@ class PlacedStages:
                     del stored[at, size]
 
             overwrite(host)
-            for abi, (image, _, args, results, run) in zip(launch.ports, calls, strict=True):
+            names.update((port['address'], value) for value, port in launch.inputs if 'reserved' not in port)
+            for abi, values, (i, (image, _, args, results, run)) in zip(launch.ports, launch.values, calls, strict=True):
+                tiles, reads = [], len(abi['inputs'])
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
@@ -713,8 +725,7 @@ class PlacedStages:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
                         continue
                     if (at, len(data)) in kept:
-                        if banks[at - WINDOW.base:at - WINDOW.base + len(data)] != data:
-                            raise Refusal(f'placed {label} launch reads a tile in VMEM that no earlier image left there')
+                        tiles.append((at - WINDOW.base, data))
                         continue
                     if (at, len(data)) in relayed:
                         if stored.get((at, len(data))) != data:
@@ -723,13 +734,22 @@ class PlacedStages:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(at, data) != data and expected.get(at) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
+                # A constant and a tile in an input of the program have no name, since nothing else can lie there.
+                if any(names.get(port['address'], value) is not value for port, value in zip(abi['inputs'], values)):
+                    raise Refusal(f'placed {label} launch reads a tensor where another one lies')
+                names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
                 for address, data in stores:
                     if (place[address], len(data)) in kept:
-                        at = place[address] - WINDOW.base
+                        tiles.append((at := place[address] - WINDOW.base, data))
                         banks[at:at + len(data)] = data
                         continue
                     expected[place[address]] = data
                     initial[place[address]] = bytes(byte ^ 255 for byte in data)
+                if i in written:  # No tile has a byte that the image writes itself, also where the values are the same.
+                    np.frombuffer(banks, np.uint8)[:] ^= np.unpackbits(written[i]) * np.uint8(255)
+                if any(banks[at:at + len(data)] != data for at, data in tiles):
+                    raise Refusal(f'placed {label} launch reads a tile in VMEM that no earlier image left there, or an image '
+                                  'writes over it')
                 moved += moved_transfers(run['dma'], moves, abi['inputs'])
             base = min(initial)
             # All of VMEM goes from launch to launch, and on chip run_at has the ports there.
@@ -865,14 +885,12 @@ class PlacedStages:
                     checks.setdefault(name, []).append(sha)
             if label == 'positive':
                 original = [call[3] for call in trace]
-            # Each bit of VMEM that nothing wrote has one value and then the other. Two fills sample what a launch may find
-            # there, and prove no more.
-            mixed = Random(0).randbytes(WINDOW.capacity_bytes)
-            for fill in (mixed, bytes(byte ^ 0xFF for byte in mixed)):
-                calls, events, device = iter(trace), [], {}
+            for fill in fills:
+                calls, events, device, names = enumerate(trace), [], {}, {}
                 banks = bytearray(fill)
                 for i, launch in enumerate(self.launches):
-                    cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, banks, fill)
+                    cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, names,
+                                                       banks, fill)
                     if cycles != runtime['launches'][i]['cycles']:
                         raise Refusal(f'placed {label} launch took other cycles than in the application')
                     strict.setdefault(i, {})[label] = memory
