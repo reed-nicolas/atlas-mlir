@@ -25,6 +25,7 @@ LOAD, STORE = 0x7B, 0x200007B  # The commands without their fields.
 _JAL, _BRANCH, _BNE, _JALR, _WAIT = 0x6F, 0x63, 0x1063, 0x67, 0x200007F
 _HALTS = 0x73, 0x100073
 _WRITES = 0x03, 0x13, 0x17, 0x33, 0x37, _JAL, _JALR, 0x73  # The words that can write a scalar register.
+_SCALE = 0x6003  # SELD and SELI, which write a scale register.
 
 
 def distance(word):
@@ -112,7 +113,9 @@ def _runs(words):
             _need(_bounded(words, jumps, first), first, "the word before a run runs on into it")
             for at in range(first, last + 2):
                 _need(at not in inside and at not in calls, at, "a run holds another one or its call")
-                _need(words[at] & 0x7F not in _WRITES or words[at] >> 7 & 31 != link, at, "a run changes its link")
+                _need(at == last or words[at] & 0x707F != _JALR, at, "a run holds another JALR")
+                _need(words[at] & 0x7F not in _WRITES or words[at] & 0x607F == _SCALE or words[at] >> 7 & 31 != link, at,
+                      "a run changes its link")
                 inside[at] = first
         _need(links.setdefault(first, link) == link and pc - 1 not in jumps, pc, "a JAL that links calls no run")
     for pc, to in jumps.items():

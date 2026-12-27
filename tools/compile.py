@@ -599,8 +599,8 @@ def check_calls(design, before, after, abi):
     if results != called:
         raise ValueError("the image with calls computes something else")
     # Results can hide a wrong address, for example of a tile that no maximum comes from.
-    moves = [Counter((row["op"], row["addr"] + at, row["vmem"] + at) for row in timing["dma"] for at in range(0, row["bytes"], HALF))
-             for _, timing in found[1:]]
+    moves = [Counter((row["op"], row["addr"] + at, row["vmem"] + at, min(HALF, row["bytes"] - at))
+                     for row in timing["dma"] for at in range(0, row["bytes"], HALF)) for _, timing in found[1:]]
     if moves[0] != moves[1]:
         raise ValueError("the image with calls moves other bytes")
 

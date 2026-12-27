@@ -96,7 +96,8 @@ def test_only_equal_runs_that_save_words_are_shared(design):
 
 @pytest.mark.parametrize("fault, reason", [
     ("address", "moves other bytes|computes something else"), ("return", "a JAL that links calls no run"),
-    ("past", "a JAL that links calls no run"), ("into", "a jump into or out of a run"), ("link", "a run changes its link"),
+    ("past", "a JAL that links calls no run"), ("jalr", "a run holds another JALR"),
+    ("into", "a jump into or out of a run"), ("link", "a run changes its link"),
     ("entry", "a JAL that links calls no run|runs on into it"),
 ])
 def test_a_wrong_call_is_refused(design, fault, reason):
@@ -113,12 +114,23 @@ def test_a_wrong_call_is_refused(design, fault, reason):
         words[last] += 1 << 20
     elif fault == "into":
         words[2] = 0x63 | ((first - 2) & 15) << 8 | (first - 2 >> 4 & 63) << 25
+    elif fault == "jalr":
+        words[first + 1] = 0x100067 | 19 << 15
     elif fault == "link":
         words[first + 1] = 0x13 | (words[last] >> 15 & 31) << 7
     else:
         words[site] += 1 << 21
     with pytest.raises(ValueError, match=reason):
         check_calls(design, image, packed(words), abi)
+
+
+def test_a_scale_register_is_no_link(design):
+    """SELI writes a scale register, which can have the number of the link."""
+    image, _ = program(design, 8)
+    after, (run,), _ = call_runs(design, image, BASE)
+    words = unpacked(after)
+    words[run["word"] + 1] = 0x7003 | (words[run["word"] + run["words"]] >> 15 & 31) << 7
+    assert len(written_out(words)[0]) > len(words)
 
 
 def words_link(words, last):
