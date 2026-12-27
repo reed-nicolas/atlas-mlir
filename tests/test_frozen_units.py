@@ -8,6 +8,8 @@ import math
 import os
 from dataclasses import replace
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import warnings
@@ -1407,17 +1409,36 @@ def test_a_reader_takes_a_panel_through_a_cast_to_fp32_and_back(tmp_path, use, k
 @pytest.mark.parametrize("use", [
     # The host changes the FP32 value between the two casts.
     lambda y, cos, sin: -torch.cos(y.float().view(1, -1, 2, 64).transpose(1, 2)).to(torch.bfloat16),
-    # A ReLU passes a NaN word on, and the cast may write another one.
-    lambda y, cos, sin: torch.relu(y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16)),
-    # The model may view a widened value whose operand has no such view.
-    lambda y, cos, sin: torch.relu(y[:, None].expand(1, 2, 64, 128).float().view(1, 128, 128).to(torch.bfloat16)),
+    # A ReLU passes a NaN word of the program's input on, and the cast may write another one.
+    lambda y, cos, sin: y[..., :64] + torch.relu(torch.relu(cos).float().view(1, -1, 2, 32).transpose(1, 2).to(
+        torch.bfloat16)).reshape(1, 64, 64),
     # The cast goes to another type.
     lambda y, cos, sin: -(y.double().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16))])
 def test_a_reader_keeps_its_grid_after_any_other_cast(tmp_path, use):
     origins, calls = _capture_heads(tmp_path, use, 64)
-    readers = [call for site in ("neg", "relu") if site in origins for call in calls(site)]
+    readers = [call for site in ("neg", "relu_1") if site in origins for call in calls(site)]
     assert readers and all(str(call.args[0].target).startswith("aten.") for call in readers)
     assert origins["to"] and origins["to_1"]
+
+
+# The AVX512 kernels of PyTorch write 0xffff here, and then the casts have to stay.
+_KEEPS_NAN = bool((torch.full((1024,), torch.nan).bfloat16().view(torch.int16) == 0x7fc0).all())
+
+
+@pytest.mark.parametrize("site, use, module", [
+    ("rms_norm", lambda y, cos, sin: torch.nn.functional.rms_norm(y.float().to(torch.bfloat16), [96]), {"width": 96}),
+    ("relu", lambda y, cos, sin: torch.relu(y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16)), {}),
+    # The model may view a widened value whose operand has no such view.
+    ("relu", lambda y, cos, sin: torch.relu(y[:, None].expand(1, 2, 64, 128).float().view(1, 128, 128).to(torch.bfloat16)), {}),
+], ids=["row", "heads", "copies"])
+def test_a_reader_of_nan_words_takes_the_panels_of_a_linear_through_fp32_and_back(tmp_path, site, use, module):
+    """The bias lane of the linear writes every NaN as 0x7fc0, so a cast that gives this word back changes nothing."""
+    origins, calls = _capture_heads(tmp_path, use, 64, **module)
+    # The constant of the row operation is no call.
+    tiles = [tile for call in calls(site) for tile in torch.utils._pytree.tree_leaves(call.args[0])
+             if isinstance(tile, torch.fx.Node) and tile.op == "call_function"]
+    assert tiles and all(str(tile.target).startswith("aten.") != _KEEPS_NAN for tile in tiles)
+    assert [origins[name] for name in ("to", "to_1")] == ([[], []] if _KEEPS_NAN else [["to"], ["to_1"]])
 
 
 def test_a_view_behind_a_cast_that_goes_takes_a_slice(tmp_path):
@@ -1725,8 +1746,8 @@ def test_a_joined_row_that_the_model_cuts_or_joins_flat_keeps_its_calls(module, 
     _captured(tmp_path, module=module, shapes=[(32, 32), (1, 32), (1, 64)], panels=True)
 
 
-def _tail_graph(use, shape=None, tiles=3, later=0):
-    """Export use over tiles, with a site for the products by one that make its operands, and panelize it.
+def _tail_graph(use, shape=None, tiles=3, later=0, made=lambda x: _call.mul_bf16(x, None, 0x3f80)):
+    """Export use over tiles, with a site for the calls that make its operands, products by one if not given, and panelize it.
 
     The last calls of use, as many as later says, are a site of their own.
     """
@@ -1734,7 +1755,7 @@ def _tail_graph(use, shape=None, tiles=3, later=0):
 
     class Made(_Tail):
         def forward(self, *tiles):
-            return self.use(self, *(_call.mul_bf16(x, None, 0x3f80) for x in tiles))
+            return self.use(self, *map(made, tiles))
 
     model = Made(use, design)
     program = torch.export.export(model, tuple(torch.zeros(32, 32, dtype=torch.bfloat16) for _ in range(tiles)))
@@ -2121,11 +2142,58 @@ def test_a_returned_panel_may_hold_padding_that_its_crop_drops(rows, shape, alon
     (lambda m, x, s: _call.pack_scaled(x, s), False),
     (lambda m, x, s: _call.pack_scaled(x, s)[:24], True)], ids=["nan", "row", "padding", "neither"])
 def test_a_padded_tile_that_a_cast_rounds_meets_both_rules(use, taken):
-    program = _tail_graph(lambda m, x, y: use(m, _first(x.float(), 24).to(torch.bfloat16), _peak(y)), tiles=2)
-    panel = next(n for n in program.graph.nodes if n.target == _call.mul_bf16.default)
+    # A ReLU on an input of the program hands every NaN word on.
+    program = _tail_graph(lambda m, x, y: use(m, _first(x.float(), 24).to(torch.bfloat16), _peak(y)), tiles=2,
+                          made=_call.relu_bf16)
+    panel = next(n for n in program.graph.nodes if n.target == _call.relu_bf16.default)
     reader, = (n for n in program.graph.nodes if n.target in (
         _call.unary.default, _call.row_span.default, _call.pack_scaled.default))
     assert (panel in reader.all_input_nodes) == taken
+
+
+def _by_one(x):
+    return _call.mul_bf16(x, None, 0x3f80)
+
+
+def _round_trip(x):
+    return x.float().to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("make, taken", [
+    (lambda x: _round_trip(_by_one(x)), _KEEPS_NAN), (lambda x: _round_trip(_call.bias_bf16(x, None, 0)), _KEEPS_NAN),
+    # A ReLU hands on a NaN word that the rounding changes, also where a tile holds lanes of a product too.
+    (lambda x: _round_trip(_call.relu_bf16(x)), False),
+    (lambda x: _round_trip(torch.cat([_by_one(x), _call.relu_bf16(x)], 1)).view(32, 2, 2, 16).transpose(1, 2).reshape(32, 64),
+     False),
+    (lambda x: (_by_one(x).float() + 1).to(torch.bfloat16), False),
+    (lambda x: _by_one(x).double().to(torch.bfloat16), False)],
+    ids=["product", "sum", "relu", "product and relu", "a sum between", "another type"])
+def test_a_relu_reads_the_same_words_through_fp32_and_back(make, taken):
+    """A ReLU tells NaN words apart. It takes a panel only where the writer and the casts give no NaN but 0x7fc0."""
+    activate()
+
+    class Read(torch.nn.Module):
+        def forward(self, x):
+            made = make(x)
+            tiles = [made] if made.shape == x.shape else [made[:, :32], made[:, 32:]]
+            return tuple(map(_call.relu_bf16, tiles))
+
+    words = torch.arange(1 << 16, dtype=torch.int32).to(torch.uint16).view(torch.bfloat16).reshape(-1, 32, 32)
+    program = torch.export.export(Read(), (words[0],))
+    calls = [n for n in program.graph.nodes if n.op == "call_function"]
+    first = [n.name for n in calls if [v.op for v in n.all_input_nodes] == ["placeholder"]]
+    window_panels.panelize(program, {"first": first, "site": [n.name for n in calls if n.name not in first]})
+    readers = [n for n in program.graph.nodes if n.target == _call.relu_bf16.default and n.name not in first]
+    assert readers and all((n.args[0].name in first) == taken for n in readers)
+    for tile in words:
+        for value, own in zip(program.module()(tile), Read()(tile), strict=True):
+            assert torch.equal(value.contiguous().view(torch.uint8), own.contiguous().view(torch.uint8))
+
+
+def test_a_relu_reads_the_same_words_with_the_kernels_of_this_cpu():
+    """The tests run with the default kernels of PyTorch, and a capture may take others."""
+    subprocess.run([sys.executable, "-m", "pytest", "-q", __file__, "-k", "same_words_through_fp32"], check=True,
+                   env={name: value for name, value in os.environ.items() if name != "ATEN_CPU_CAPABILITY"})
 
 
 def _live(x):
