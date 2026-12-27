@@ -997,6 +997,55 @@ def run_launches(launches, *inputs):
 X, Y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
 
 
+@pytest.mark.parametrize("order, lengths", [
+    (["%b = one(%h)", "%c = one(%h)", "%d = one(%b)"], [1, 3]), (["%c = one(%y)", "%d = one(%h)"], [2, 1])],
+                         ids=("the next image", "a later one"))
+def test_a_host_step_without_a_phase_ends_a_launch_only_at_an_image_that_needs_its_new_rows(design, monkeypatch, order, lengths):
+    """The host puts %h together from the first halves of %y and of %a, which the first launch makes. Only images read %b."""
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    calls, = launches_of(["%a = one(%x)", "%h = host(%y, %a)", *order], dict(one=(1, 1), host=(2, 1)), ["%a", "%c", "%d"])
+    host = calls.pop(1)
+    images, moves, (x,), (y, a), (h,) = {"one": (program(design, 1), None)}, {}, calls[0].arguments, host.arguments, host.results
+    group, stays = launch_link.launch_groups, []
+    monkeypatch.setattr(launch_link, "launch_groups", lambda *args: stays.append(args[6]) or group(*args))
+    fill = lambda calls, **views: fill_launches(calls, images, 1 << 17, design, moves, **views)
+    assert [len(group) for group in fill([calls[0], host, *calls[1:]])] == [1, 1, len(calls) - 1]
+
+    def replay(groups):
+        """Whether two runs, the second on other tiles and the memories that the first left, store the right tiles."""
+        table, _ = place_launches(groups, images, moves)
+        launches, vmem = [link_launch(group, images, design, table) for group in groups], bytes(WINDOW.capacity_bytes)
+        memory, same = bytearray(16 * SLOT_BYTES), []
+        tiles = {a: bytes(SIZE)}
+        for given in (X, Y), (Y, X):
+            tiles |= {x: given[0], y: given[1]}
+            right = {x: given[0], y: given[1], h: given[1][:1024] + given[0][:1024]}
+            for call in calls:
+                right[call.results[0]] = right[call.arguments[0]]
+            for launch in launches:
+                # The host has only what the launches before have stored.
+                tiles[h] = tiles[y][:1024] + tiles[a][:1024]
+                for value, port in launch.inputs:
+                    at = port["address"] - BASE
+                    memory[at:at + SIZE] = tiles[value]
+                run, memory[:] = run_at(launch.code, BASE, bytes(memory), max_cycles=200_000, vmem=[(0, vmem)],
+                                        dump_vmem=[(0, len(vmem))])
+                assert run.halt == "ecall"
+                vmem = run.vmem[0]
+                tiles |= {value: bytes(memory[port["address"] - BASE:][:SIZE]) for value, port in launch.outputs}
+            same.append(all(tiles[value] == right[value] for launch in launches for value, _ in launch.outputs))
+        return same
+
+    stays.clear()
+    groups = fill(calls, views={h: [(y, 0, 64, 16), (a, 0, 64, 16)]})
+    assert [len(group) for group in groups] == lengths and replay(groups) == [True, True]
+    # The launches are filled again with %b in VMEM, where there is one.
+    assert any(stays) == (len(calls) == 4)
+    # Planted, the reader stands in the launch that makes the rows.
+    assert replay([calls]) == [False, False]
+
+
 def test_a_tile_waits_on_bytes_that_no_image_uses_meanwhile(design):
     """Image one copies its input and image two its second one. Image own writes the first KB of banks 0 and 3 besides."""
     groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],

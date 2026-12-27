@@ -1051,7 +1051,10 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     moves = {}
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = frozenset(() if onchip else (v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"))
-    program = list(block.ops)[:-1]
+    # The results that each host step writes. One that writes none gets no phase on the host and is no step of the program.
+    written = {op: [v for i, v in enumerate(op.results) if v not in views and i not in regions[symbol(op)]["constant_results"]]
+               for op in list(block.ops)[:-1] if symbol(op) in regions}
+    program = [op for op in list(block.ops)[:-1] if written.get(op, True)]
     # These words are there before the launches are filled, so that they count.
     steps_of = odd_inputs(program, images)
     for call in () if onchip else program:
@@ -1063,9 +1066,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     for name, wanted in steps_of.items():
         if len((ready := in_place(images[name][0], wanted, design)).code) <= capacity:
             images = images | {name: (ready, images[name][1])}
-    groups = fill_launches(program, images, capacity, design, moves, fixed)
+    groups = fill_launches(program, images, capacity, design, moves, fixed, views)
     if not onchip:
-        groups, images = fill_half_slots(groups, program, images, capacity, design, moves, fixed)
+        groups, images = fill_half_slots(groups, program, images, capacity, design, moves, fixed, views)
     # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
     join, join_source = None, _join_source
     if not direct_ports(case.outputs, returned):
@@ -1087,13 +1090,12 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         name = symbol(op)
         entry = f"atlas_phase_{index}"
         launch = None if name in regions else replace(link_launch(group, images, design, table), whole=whole.get(index, ()))
-        used, made = (op.arguments, op.results) if launch is None else (
+        used, made = (op.arguments, written[op]) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
-        if launch is None:
-            made = [v for i, v in enumerate(made) if v not in views and i not in regions[name]["constant_results"]]
-            if not made:
-                continue
-        reads = list(dict.fromkeys(slots[at] for v in used for at, *_ in views.get(v) or [(v,)]))
+        needed = [at for v in used for at, *_ in views.get(v) or [(v,)]]
+        if late := next((at for at in needed if at not in slots), None):
+            raise ValueError(f"{name} or its launch needs a result of {symbol(late.owner)}, which no step before it makes")
+        reads = list(dict.fromkeys(slots[at] for at in needed))
         pointers = {slot: i for i, slot in enumerate(reads)}
         writes = [parameter(f"call_{index}_{i}", v) for i, v in enumerate(made)]
         slots.update(zip(made, writes, strict=True))

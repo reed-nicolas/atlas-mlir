@@ -416,7 +416,7 @@ def check_kept(groups, images, table, moves):
     return left
 
 
-def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset(), stay=None):
+def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset(), stay=None, views=None):
     """Keep each host call alone and fill launches with adjacent images up to CAPACITY bytes of program.
 
     An image that needs a tensor of the launch in another layout or in another range starts the next one, since the host
@@ -424,9 +424,10 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
     of its own. One whose addresses cannot be followed runs alone and keeps them. The loops of a launch, which alone run
     long, stay below the cycles that a launch may take. MOVES takes what `_can_move` returns for each image. One of
     CONSTANTS ends no launch, since each of its layouts has a place of its own, and neither does a tile that STAY of
-    `kept_tiles` has.
+    `kept_tiles` has. VIEWS has the pieces, each with its tensor first, of the inputs that the host puts together from rows
+    of other tensors before a launch. An image that reads rows of a result of the launch so starts the next one.
     """
-    groups, room, cycles, forms, places = [], 0, 0, {}, _Places()
+    groups, room, cycles, forms, places, made = [], 0, 0, {}, _Places(), set()
     moves, walked = {} if moves is None else moves, {}
     for call in calls:
         if symbol(call) not in images:
@@ -447,25 +448,27 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
         rows = [row for i, row in enumerate(_forms(call, image)) if i not in held]
         alone = len(set(rows)) != len(dict(rows)) or bare is None
         cycles += (own_cycles := image.abi.get("loop", {}).get("cycles", 0))
-        if (not alone and len(image.code) <= room and cycles < IMAGE_MAX_CYCLES
+        rows_of = {tensor for value in call.arguments for tensor, *_ in (views or {}).get(value, ())}
+        if (not alone and len(image.code) <= room and cycles < IMAGE_MAX_CYCLES and not rows_of & made
                 and all(forms.get(value, form) == form for value, form in rows) and places.add(call, image, bare, fixed)):
             groups[-1].append(call)
         else:
             groups.append([call])
-            forms, places, cycles = {}, _Places(), own_cycles
+            forms, places, cycles, made = {}, _Places(), own_cycles, set()
             room = 0 if alone or not places.add(call, image, bare, fixed) else capacity
         forms.update(rows)
+        made.update(call.results)
         room -= len(image.code)
     return groups
 
 
-def fill_launches(calls, images, capacity, design, moves, constants=frozenset()):
+def fill_launches(calls, images, capacity, design, moves, constants=frozenset(), views=None):
     """Return the launches of `launch_groups`, filled once more, since a tile that stays in VMEM ends none.
 
     Other launches can keep other tiles, so the new ones count only if their own tiles lead to them again, and if they are not
     more. On chip, where CAPACITY is 0, no tile stays in VMEM.
     """
-    filled = lambda stay=None: launch_groups(calls, images, capacity, design, moves, constants, stay)
+    filled = lambda stay=None: launch_groups(calls, images, capacity, design, moves, constants, stay, views)
     groups = filled()
     if not capacity:
         return groups
@@ -474,7 +477,7 @@ def fill_launches(calls, images, capacity, design, moves, constants=frozenset())
     return again if fits else groups
 
 
-def fill_half_slots(groups, calls, images, capacity, design, moves, constants=frozenset()):
+def fill_half_slots(groups, calls, images, capacity, design, moves, constants=frozenset(), views=None):
     """Return the launches and IMAGES with the ADDIs that let more tiles stay in VMEM, if that is better than GROUPS of
     `fill_launches` by the number of launches and then by the bytes that go over DRAM. The ADDIs are not worth a tie."""
     kept_tiles(groups, images, moves, constants, odd := {})
@@ -501,7 +504,7 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
         return len(groups), moved
 
     ready = images | made
-    again = fill_launches(calls, ready, capacity, design, moved, constants)
+    again = fill_launches(calls, ready, capacity, design, moved, constants, views)
     if cost(again, ready, moved) >= cost(groups, images, moves):
         return groups, images
     moves.update(moved)
