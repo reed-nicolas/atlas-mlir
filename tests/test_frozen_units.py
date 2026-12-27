@@ -2195,7 +2195,7 @@ _NAN_READERS = {
     # The RMSNorm takes the panel, and the ReLU keeps the casts.
     "rms_norm and relu": lambda x, pin: (_call.rms_norm(x, 1e-6, pin), _call.relu_bf16(x)),
     # These two read the tile alike, so it stays for both.
-    "pack and silu": lambda x, pin: (_call.pack_fp8(x, 127), _call.unary(x, "silu", pin))}
+    "exponent and silu": lambda x, pin: (_peak(x), _call.unary(x, "silu", pin))}
 
 
 def _save_readers(root):
