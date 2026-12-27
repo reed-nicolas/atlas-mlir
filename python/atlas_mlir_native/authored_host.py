@@ -65,6 +65,20 @@ def source_rows(text, launched, rows):
     return found
 
 
+def result_places(text):
+    """Return (argument, first byte of each element there) for each result, or None for one that the host computes.
+
+    A zero has a place that no argument has.
+    """
+    block = ir.entry_function(ir.parse(text)).body.block
+    places, found = _places(block), []
+    for value in block.last_op.arguments:
+        tile = places.get(value)
+        argument = -1 if tile is None else int(tile.max()) >> _ARGUMENT
+        found.append(None if argument < 0 else (argument, (tile - (argument << _ARGUMENT)) * value.type.element_type.size))
+    return found
+
+
 def constant_results(text, launched, constants):
     """Return {number: places} of the LAUNCHED results that hold only fills and elements of the arguments whose numbers are
     in CONSTANTS. The program knows such a tile before it runs."""

@@ -1346,20 +1346,44 @@ def test_two_tiles_in_place_can_have_rows_in_common(tmp_path, shape, compute, pl
     assert {(launch["addresses"][k][i] - entry, step) for k, taken in enumerate(launch["reached"]) for i, step in taken} == places
 
 
-@pytest.mark.parametrize("wrong, message", [(256, "would read past the end of x"), (64, "bound model execution refused")],
-                         ids=["past the end", "other rows"])
-def test_a_wrong_distance_of_the_rows_is_refused(tmp_path, monkeypatch, wrong, message):
-    """The program and the host take the same distance, so only the size of the tensor and the outputs can show it."""
-    from atlas_mlir.deploy import Refusal
+class _CutInput(torch.nn.Module):
+    def __init__(self, width, cut):
+        super().__init__()
+        self.linear, self.cut = torch.nn.Linear(width, width, bias=False), cut
+
+    def forward(self, x, y=None):
+        return self.linear(x) if y is None else self.linear(x) + self.cut(y)
+
+
+@pytest.mark.parametrize("fault, cut, shapes", [
+    ("step", lambda y: y[::2], [(32, 32), (64, 32)]), ("end", lambda y: y[::2], [(32, 32), (64, 32)]),
+    ("first", lambda y: y[8:40], [(32, 32), (64, 32)]), ("count", lambda y: y[20:40], [(20, 32), (64, 32)]),
+    ("panel", None, [(64, 64)])])
+def test_a_launch_that_would_read_other_rows_than_the_graph_is_refused(tmp_path, monkeypatch, fault, cut, shapes):
+    """The program and the host take the same places, and rows that are all alike do not show the fault in the outputs."""
     from atlas_mlir_native import authored_application
 
-    standing = authored_application._standing
-    monkeypatch.setattr(authored_application, "_standing", lambda *args: {
-        i: wrong if step == 128 else step for i, step in standing(*args).items()})
-    with pytest.raises((Refusal, ValueError, subprocess.CalledProcessError), match=message):
-        _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, ::2])), shapes=[(1, 64, 32)])
-    if wrong == 64:
-        assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    publish, standing, panels = (getattr(authored_application, name) for name in ("publish_placed", "_standing", "_standing_panels"))
+    if fault in ("step", "end"):
+        monkeypatch.setattr(authored_application, "_standing", lambda *args: {
+            i: dict(step=64, end=256)[fault] if step == 128 else step for i, step in standing(*args).items()})
+    elif fault == "panel":
+        monkeypatch.setattr(authored_application, "_standing_panels", lambda *args: [
+            (first or step, step, rows) for first, step, rows in panels(*args)])
+    else:
+        def moved(out, linked, images, regions, *args, **more):
+            for region in regions.values():
+                region["source_rows"] = [pieces and [(i, at + 64 * (fault == "first"), step, 32) if at else (i, at, step, rows)
+                                                     for i, at, step, rows in pieces] for pieces in region["source_rows"]]
+            return publish(out, linked, images, regions, *args, **more)
+
+        monkeypatch.setattr(authored_application, "publish_placed", moved)
+    generator = torch.Generator().manual_seed(41)
+    cases = [tuple(torch.zeros(shape, dtype=torch.bfloat16) if i else
+                   torch.rand((1, shape[1]) if fault == "panel" else shape, dtype=torch.bfloat16, generator=generator).expand(shape).clone()
+                   for i, shape in enumerate(shapes)) for _ in range(2)]
+    with pytest.raises(ValueError, match="would read other rows of (y|input) than the graph"):
+        _deploy_first(tmp_path, module=partial(_CutInput, shapes[0][1], cut), cases=cases)
 
 
 def test_an_image_that_would_not_fit_with_its_tiles_in_place_keeps_its_ports(tmp_path, monkeypatch):
