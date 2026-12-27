@@ -25,12 +25,12 @@ would come while the store holds the bank. An image may grow, since a block pays
 
 Strict Penguin then runs the new words, first with a NOP for each transfer and each wait, so that no stall hides two
 instructions that are too close, and then as they are, on random operands and against the words before. A refusal,
-another transfer, or another result stops the build, and so does a transfer that would hold its slot of the DMA ring across a call. An
-image in which a loaded value may reach a branch or an address keeps its commands, since one run says nothing about
-its other paths. A command stays where a scalar load stands two or three words before it, since a wait between them
-could bring the write of the load and that of the link into one cycle. The delay, DMA order, and launch checks follow
-the routine at each of its calls, and the DMA order check refuses a routine that returns before its own transfers are
-complete.
+another transfer, or another result stops the build, and so does a transfer that would hold its slot of the DMA ring
+across a call. An image in which a loaded value may reach a branch or an address keeps its commands, since one run says
+nothing about its other paths. A command stays where a scalar load stands two or three words before it, since a wait
+between them could bring the write of the load and that of the link into one cycle. The delay, DMA order, and launch
+checks follow the routine at each of its calls, and the DMA order check refuses a routine that returns before its own
+transfers are complete.
 
 `call_runs` in `tools/call_runs.py` then keeps one copy of each run of words that the image repeats. Two runs are equal
 when only DRAM addresses differ. A call states these addresses in registers that the image does not use, and the run
