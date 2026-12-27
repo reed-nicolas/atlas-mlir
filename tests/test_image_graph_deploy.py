@@ -50,7 +50,7 @@ from atlas_mlir.torchao import activate
 from atlas_mlir_native import authored_application, export_loader, launch_link
 from atlas_mlir_native.export_capture import capture, panels
 from atlas_mlir_native.export_loader import load_export
-from atlas_mlir_native.launch_link import launch_groups, odd_inputs, reach
+from atlas_mlir_native.launch_link import in_place, launch_groups, odd_inputs
 from atlas_mlir_native.virtual_quantizer import peaks
 from merlin.compiler.placement import outlined
 from merlin.oot import repository
@@ -154,7 +154,7 @@ def test_a_later_launch_reads_a_tensor_that_the_host_never_copies(tmp_path, monk
     monkeypatch.setattr(PlacedStages, "_check_placed", checked)
     source = _cumsum(tmp_path / "source", -1).root
     if fault:
-        with pytest.raises(Refusal, match="reads a place where no earlier launch stored this tensor"):
+        with pytest.raises(Refusal, match="reads a place where no earlier launch left this tensor"):
             deploy(source, out=tmp_path / "deployment")
         return
     out = deploy(source, out=tmp_path / "deployment")
@@ -437,12 +437,13 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
         with pytest.raises(Refusal, match="image changed"):
             verify_placed_kit(kit, status)
         second.write_bytes(second.read_bytes()[:-1])
-        # The record names the inputs whose LUI got an ADDI after the image was compiled.
-        for reached, message in ([[0]], "launch differs from its images"), (None, "deploy the export again"):
+        # The record names the inputs that Atlas reads in place, here none, with the bytes from row to row.
+        differs = "launch differs from its images"
+        for steps, message in ([[[0, 64]]], differs), ([[[0, 128]]], differs), (None, "deploy the export again"):
             changed = json.loads(json.dumps(record))
             assert changed["placed"]["launches"][1].pop("reached") == [[]]
-            if reached:
-                changed["placed"]["launches"][1]["reached"] = reached
+            if steps:
+                changed["placed"]["launches"][1]["reached"] = steps
             check = kit / "qualification/check.json"
             check.write_text(json.dumps(changed))
             with pytest.raises(Refusal, match=message):
@@ -509,12 +510,14 @@ def test_deploy_refuses_a_copy_that_only_the_board_would_get_wrong(cumsum, tmp_p
 
 
 class _Sum(torch.nn.Module):
+    """The rows of y stand 80 bytes apart, so Atlas cannot read them in place and the host copies them."""
+
     def __init__(self):
         super().__init__()
         self.linear = torch.nn.Linear(32, 32, bias=False)
 
     def forward(self, x, y):
-        return self.linear(x) + y
+        return self.linear(x) + y[:, :32]
 
 
 @pytest.mark.parametrize("skip", (False, True))
@@ -528,7 +531,7 @@ def test_deploy_refuses_a_host_that_leaves_out_an_operand_of_zeros(tmp_path, mon
     if (write && !tile[0] && !memcmp(tile, tile + 1, unit * operand->used - 1)) continue;
 """ + copy))
     cases = [(torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)),
-              torch.zeros(32, 32, dtype=torch.bfloat16)) for seed in (41, 42)]
+              torch.zeros(32, 40, dtype=torch.bfloat16)) for seed in (41, 42)]
     if not skip:
         _deploy_first(tmp_path, module=_Sum, cases=cases)
         return
@@ -957,6 +960,116 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+class _CutTwice(torch.nn.Module):
+    """The first product and the sum at the end read the same rows, which the host cuts from the input, or from a SUM of its
+    own, whose rows no launch can load where they stand."""
+
+    def __init__(self, sum=False):
+        super().__init__()
+        self.sum = sum
+        self.linear, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(2))
+
+    def forward(self, x, z):
+        rows = (x.cumsum(0) if self.sum else x)[:32]
+        return self.second(self.linear(rows).cumsum(0) + z).cumsum(0) + rows
+
+
+@pytest.mark.parametrize("stale", (False, True))
+def test_the_host_writes_a_tile_once_for_all_launches_and_a_stale_one_is_refused(tmp_path, monkeypatch, stale):
+    launches, place, planted = _launched_alone(monkeypatch), launch_link.place_launches, []
+
+    def placed(groups, *args):
+        """If STALE, a launch in between gets a tile of its own where the first one waits for the last one."""
+        table, base = place(groups, *args)
+        order = [call for group in groups for call in group]
+        made = {value for call in order if launch_link.symbol(call).startswith("atlas_image_") for value in call.results}
+        call, i = next((call, i) for (call, i), (_, source) in table.items()
+                       if source == launch_link.RELAYED and call.arguments[i] not in made)
+        value = call.arguments[i]
+        first = next(use.operation for use in value.uses if use.operation is not call)
+        assert order.index(first) < order.index(call)
+        between = next(port for port, (_, source) in table.items() if source is None and port[1] < len(port[0].arguments)
+                       and order.index(first) < order.index(port[0]) < order.index(call))
+        planted.append(between)
+        return table | ({between: table[call, i][:1] + (None,)} if stale else {}), base
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    if stale:
+        with pytest.raises(ValueError, match="reads a tile in DRAM where it does not lie"):
+            _deploy_first(tmp_path / "linked", module=partial(_CutTwice, True), shapes=[(33, 32), (32, 32)])
+        monkeypatch.setattr(authored_application, "check_stored", lambda *_: None)  # The run finds it as well.
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, module=partial(_CutTwice, True), shapes=[(33, 32), (32, 32)])
+        assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        exact(_deploy_first(tmp_path, module=partial(_CutTwice, True), shapes=[(33, 32), (32, 32)]))
+        written = [value for launch, _ in launches for value, _ in launch.inputs]
+        assert len(written) == len(set(written))
+    assert planted
+
+
+@pytest.mark.parametrize("long", (None, 0, 1), ids=["both read it directly", "the last one does", "the first one does"])
+def test_a_tile_that_one_launch_reads_directly_is_not_left_in_its_port(tmp_path, monkeypatch, long):
+    prepare, asked = launch_link.in_place, []
+
+    def some(image, steps, design):
+        asked.append(steps)
+        ready = prepare(image, steps, design)
+        return replace(ready, code=ready.code + bytes(1 << 17)) if len(asked) - 1 == long else ready
+
+    _launched_alone(monkeypatch)
+    monkeypatch.setattr(launch_link, "in_place", some)
+    exact(_deploy_first(tmp_path, module=_CutTwice, shapes=[(33, 32), (32, 32)]))
+    assert len(asked) > 1
+
+
+class _Codes(torch.nn.Module):
+    """The first and the last launch read a tile that the host sums. Two launches in between make codes and read them."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+
+    def forward(self, x, z):
+        x = x.cumsum(0)
+        y = (self.linear(x).cumsum(0) + self.second(z)).cumsum(0)
+        return (self.third(z) + y).cumsum(0) + x
+
+
+@pytest.mark.parametrize("planted", (False, True))
+def test_a_launch_that_stores_into_a_waiting_tile_is_refused_even_if_its_bytes_are_right(tmp_path, monkeypatch, planted):
+    _launched_alone(monkeypatch)
+    place, seen = launch_link.place_launches, []
+
+    def placed(groups, *args):
+        table, base = place(groups, *args)
+        order = [call for group in groups for call in group if launch_link.symbol(call).startswith("atlas_image_")]
+        first, last = order[0], order[-1]
+        tile = next(value for value in last.arguments if value in first.arguments)
+        codes = next(value for call in order[1:-1] for value in call.results if "f8" in str(value.type))
+        port = last, [*last.arguments].index(tile)
+        assert table[port][1] == launch_link.RELAYED
+        seen.append(codes.owner)
+        return table | ({(codes.owner, len(codes.owner.arguments) + codes.index): (table[port][0], None),
+                         **{(use.operation, use.index): table[port] for use in codes.uses}} if planted else {}), base
+
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda *args, **options: {})
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    # The tile and the codes are zero where they meet.
+    cases = [tuple(torch.zeros(32, 32, dtype=torch.bfloat16) for _ in range(2)) for _ in range(2)]
+    for seed, (x, _) in enumerate(cases):
+        x[31, 16:] = torch.randn(16, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed))
+    if planted:
+        with pytest.raises(ValueError, match="reads a tile in DRAM where it does not lie"):
+            _deploy_first(tmp_path / "linked", module=_Codes, cases=cases)
+        monkeypatch.setattr(authored_application, "check_stored", lambda *_: None)  # The run finds it as well.
+        with pytest.raises(Refusal, match="placed positive launch reads a place where no earlier launch left this tensor"):
+            _deploy_first(tmp_path, module=_Codes, cases=cases)
+    else:
+        exact(_deploy_first(tmp_path, module=_Codes, cases=cases))
+    assert seen
+
+
 class _Shared(torch.nn.Module):
     """A loop makes six sums, the lanes read two of them at a time, and a later loop adds all six to its own."""
 
@@ -1216,8 +1329,9 @@ class _Alike(torch.nn.Module):
     # Every number up to 2 is zero at the scale of these inputs.
     ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) * 2 ** 20 for _ in range(2)]),
     ("join", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
-    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
-    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(1, 1).expand(32, 32)] * 3)],
+    # The host fills these tiles up. A launch reads a full one in the input, where the link compares its rows.
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(30, 32), *[draw(30, 32)] * 2]),
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(1, 1).expand(30, 32)] * 3)],
     ids=["cut", "large scale", "join", "order", "one value"])
 def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault, module, inputs):
     """The outputs of the fixture and of its flipped byte are right, since rows, inputs, or all numbers are equal."""
@@ -1236,7 +1350,7 @@ def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault
         return right([(port, tile) for port, (_, tile) in zip((ports[0], ports[2], ports[1]), tiles, strict=True)], *parts)
 
     def order(program, *args):
-        (call,) = program
+        _, call = program
         one, two = [i for i, value in enumerate(call.arguments) if value.type == call.results[0].type][1:]
         planted.append(values := list(call.arguments))
         values[one], values[two] = values[two], values[one]
@@ -1265,6 +1379,123 @@ class _CutAttention(torch.nn.Module):
         attention = ALL_ATTENTION_FUNCTIONS.get(self.config._attn_implementation, eager_attention_forward)
         states = self.q_proj(x), self.k_proj(x)[:, 3:15], self.v_proj(x)[:, 3:15]
         return attention(self, *(state[:, None] for state in states), None, scaling=32 ** -0.5)[0]
+
+
+def test_a_tile_is_read_from_the_tensor_that_has_its_rows(tmp_path, monkeypatch):
+    """The kit says where, the packaged words are those of its images, and the host hands over every row before the launch."""
+    from atlas_mlir.deploy import Refusal, verify_placed_kit
+    from atlas_mlir_native import authored_application
+
+    export = dict(module=_Modulate, shapes=[(1, 32, 512), (1, 1, 512), (1, 1, 512)])
+    out = _deploy_first(tmp_path / "right", **export)
+    kit, status = out / "kit", json.loads((out / "deploy-status.json").read_text())
+    launch, = json.loads((kit / "qualification/check.json").read_text())["placed"]["launches"]
+    # The 16 tiles of the first input stand side by side in rows of 512 BF16 words.
+    held = [(launch["addresses"][k][i], step) for k, taken in enumerate(launch["reached"]) for i, step in taken if step]
+    first = min(held)[0]
+    assert sorted(held) == [(first + 64 * i, 1024) for i in range(16)]
+    placement = json.loads((kit / "application/deployment.json").read_text())
+    assert first == placement["inputs"][0]["address"]
+    verify_placed_kit(kit, status)
+    check = kit / "qualification/check.json"
+    record, (k, i) = check.read_text(), next((k, i) for k, taken in enumerate(launch["reached"]) for i, step in taken if step)
+    others = [row for row in launch["reached"][k] if row[0] != i]
+    for changed in (*([[i, step], *others] for step in (0, -64, 1056)), others):
+        other = json.loads(record)
+        other["placed"]["launches"][0]["reached"][k] = changed
+        check.write_text(json.dumps(other))
+        with pytest.raises(Refusal, match="placed image changed since qualification|placed launch differs from its images"):
+            verify_placed_kit(kit, dict(status, placed_check_sha256=sha256(check.read_bytes()).hexdigest()))
+
+    write, span = authored_application._placed_source, f"{31 * 1024 + 64}u, ATLAS_HOST_DEVICE_READ"
+
+    def short(*args, **more):  # The cache hook would leave out all but the first two rows.
+        assert (text := write(*args, **more)).count(span) == 16
+        return text.replace(span, "2048u, ATLAS_HOST_DEVICE_READ")
+
+    monkeypatch.setattr(authored_application, "_placed_source", short)
+    with pytest.raises((Refusal, subprocess.CalledProcessError)):
+        _deploy_first(tmp_path / "wrong", **export)
+    assert "reads bytes that the host did not hand over before the start" in (tmp_path / "wrong/deployment/exact.log").read_text()
+
+
+class _Slices(torch.nn.Module):
+    """An image that takes two slices of its input which have bytes in common."""
+
+    def __init__(self, compute):
+        super().__init__()
+        self.linear, self.compute = torch.nn.Linear(32, 32), compute
+
+    def forward(self, x):
+        return self.compute(self.linear, x)
+
+
+@pytest.mark.parametrize("shape,compute,places", [
+    ((1, 32, 64), lambda linear, x: linear(x[..., :32] * x[..., 16:48]), {(0, 128), (32, 128)}),
+    ((1, 64, 32), lambda linear, x: linear(x[:, :32] * x[:, ::2]), {(0, 64), (0, 128)}),
+    # The first tile comes in halves and the second one in whole rows.
+    ((1, 48, 32), lambda linear, x: torch.relu(linear(x[:, :32]) + x[:, 16:]), {(0, 64), (16 * 64, 64)}),
+], ids=["half a row on", "every second row", "two layouts"])
+def test_two_tiles_in_place_can_have_rows_in_common(tmp_path, shape, compute, places):
+    out = _deploy_first(tmp_path, module=partial(_Slices, compute), shapes=[shape])
+    launch, *_ = json.loads((out / "kit/qualification/check.json").read_text())["placed"]["launches"]
+    entry = json.loads((out / "kit/application/deployment.json").read_text())["inputs"][0]["address"]
+    assert {(launch["addresses"][k][i] - entry, step) for k, taken in enumerate(launch["reached"]) for i, step in taken} == places
+
+
+class _CutInput(torch.nn.Module):
+    def __init__(self, width, cut):
+        super().__init__()
+        self.linear, self.cut = torch.nn.Linear(width, width, bias=False), cut
+
+    def forward(self, x, y=None):
+        return self.linear(x) if y is None else self.linear(x) + self.cut(y)
+
+
+@pytest.mark.parametrize("fault, cut, shapes", [
+    ("step", lambda y: y[::2], [(32, 32), (64, 32)]), ("end", lambda y: y[::2], [(32, 32), (64, 32)]),
+    ("first", lambda y: y[8:40], [(32, 32), (64, 32)]), ("count", lambda y: y[20:40], [(20, 32), (64, 32)]),
+    ("panel", None, [(64, 64)])])
+def test_a_launch_that_would_read_other_rows_than_the_graph_is_refused(tmp_path, monkeypatch, fault, cut, shapes):
+    """The program and the host take the same places, and rows that are all alike do not show the fault in the outputs."""
+    from atlas_mlir_native import authored_application
+
+    publish, standing, panels = (getattr(authored_application, name) for name in ("publish_placed", "_standing", "_standing_panels"))
+    if fault in ("step", "end"):
+        monkeypatch.setattr(authored_application, "_standing", lambda *args: {
+            i: dict(step=64, end=256)[fault] if step == 128 else step for i, step in standing(*args).items()})
+    elif fault == "panel":
+        monkeypatch.setattr(authored_application, "_standing_panels", lambda *args: [
+            (first or step, step, rows) for first, step, rows in panels(*args)])
+    else:
+        def moved(out, linked, images, regions, *args, **more):
+            for region in regions.values():
+                region["source_rows"] = [pieces and [(i, at + 64 * (fault == "first"), step, 32) if at else (i, at, step, rows)
+                                                     for i, at, step, rows in pieces] for pieces in region["source_rows"]]
+            return publish(out, linked, images, regions, *args, **more)
+
+        monkeypatch.setattr(authored_application, "publish_placed", moved)
+    generator = torch.Generator().manual_seed(41)
+    cases = [tuple(torch.zeros(shape, dtype=torch.bfloat16) if i else
+                   torch.rand((1, shape[1]) if fault == "panel" else shape, dtype=torch.bfloat16, generator=generator).expand(shape).clone()
+                   for i, shape in enumerate(shapes)) for _ in range(2)]
+    with pytest.raises(ValueError, match="would read other rows of (y|input) than the graph"):
+        _deploy_first(tmp_path, module=partial(_CutInput, shapes[0][1], cut), cases=cases)
+
+
+def test_an_image_that_would_not_fit_with_its_tiles_in_place_keeps_its_ports(tmp_path, monkeypatch):
+    from atlas_mlir_native import authored_application
+
+    prepare, asked = launch_link.in_place, []
+
+    def long(image, steps, design):
+        asked.append(steps)
+        return replace(ready := prepare(image, steps, design), code=ready.code + (b"\x13\0\0\0" * (1 << 15) if steps else b""))
+
+    monkeypatch.setattr(launch_link, "in_place", long)
+    out = _deploy_first(tmp_path, module=partial(_Slices, lambda linear, x: linear(x[:, :32] * x[:, ::2])), shapes=[(1, 64, 32)])
+    launches = json.loads((out / "kit/qualification/check.json").read_text())["placed"]["launches"]
+    assert asked and not any(taken for launch in launches for taken in launch["reached"])
 
 
 class _Cut(torch.nn.Module):
@@ -2240,7 +2471,7 @@ def _launched(source, design, cases):
     images = {group["symbol"]: (load_image(out / group["symbol"] / "compiled/compile.json", design),)
               for group in record["groups"]}
     calls = list(ir.entry_function(ir.parse((out / "linked.mlir").read_text())).body.block.ops)[:-1]
-    images |= {name: (reach(images[name][0], inputs, design),) for name, inputs in odd_inputs(calls, images).items()}
+    images |= {name: (in_place(images[name][0], steps, design),) for name, steps in odd_inputs(calls, images).items()}
     return len(launch_groups(calls, images, 4 * sum(len(image.code) for image, in images.values()), design))
 
 

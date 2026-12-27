@@ -54,10 +54,10 @@ def build_library(bundle, output):
     source.write_text('''#include "deployment_adapter.h"
 static atlas_host model_host;
 int model_bind(atlas_host_read32 read32,atlas_host_write32 write32,
-               atlas_tile_write write,atlas_tile_read read) {
+               atlas_tile_write write,atlas_tile_read read,atlas_host_cache_sync sync) {
   atlas_host_map map={MERLIN_DEPLOYMENT_IMEM_BASE,MERLIN_DEPLOYMENT_CSR_BASE,MERLIN_DEPLOYMENT_IMEM_BYTES};
   atlas_host_mmio mmio={read32,write32,0};
-  atlas_host_memory memory={1,0,0};
+  atlas_host_memory memory={0,sync,0};
   atlas_tile_memory_io io={write?write:atlas_host_direct_memory_write,read?read:atlas_host_direct_memory_read,0};
   int status=atlas_host_init(&model_host,map,mmio,memory);
   return status ? status : merlin_deployment_bind(&model_host,io,MERLIN_DEPLOYMENT_MAX_POLLS);
@@ -225,7 +225,7 @@ def run_case(label, payload, library, deployment, images, plans, expected, outpu
     memory = {None: None, "onchip": "vmem", "oot_fixed_window": "dram"}[placement]
     runtime = PenguinFunctionalRuntime(atlas_root, None,
         images, output / "execution", memory_base=device["address"], memory_bytes=device["bytes"], image_plans=plans,
-        dma_memory=memory, direct=device == host,
+        dma_memory=memory, direct=device == host, hook=True,
         max_instructions=128000000,
         # The device reads the resident arena in place, so the model's device memory starts with it loaded.
         **(dict(immutable_loads=[(deployment["resident"]["address"], arena)], capacity_base=device["address"],
