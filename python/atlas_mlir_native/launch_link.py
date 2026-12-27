@@ -63,8 +63,8 @@ def _signed(value, bits=32):
     return value - (value >> bits - 1 << bits)
 
 
-def _whole(size):
-    return -(-size // SLOT_BYTES) * SLOT_BYTES
+def _whole(size, step=SLOT_BYTES):
+    return -(-size // step) * step
 
 
 def port_addresses(abi):
@@ -237,7 +237,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
     This table alone says where a tile lies. The first rule that fits a piece of an image gives its place:
 
     LOADED   It holds only CONSTANTS and the image can move. The loader writes it once below END, and every launch that
-             reads the same tiles in the same layouts reads them there.
+             reads the same tiles in the same layouts reads them there. One that every image reaches with an ADDI can
+             start in the middle of a slot.
     KEPT     Only images make and read its tensors, and VMEM has room. They stay there until their last reader is through,
              also over the end of a launch.
     RELAYED  An earlier launch stored it, and this one can read it there. It keeps its place until its last reader is
@@ -247,12 +248,16 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
 
     Places only move up, so a program can need more memory than with copies.
     """
-    launches, slots, size = _launches(groups, images), {}, 0
+    launches, rooms, bare, slots, size = _launches(groups, images), {}, set(), {}, 0
     for call, image in [row for _, calls, members in launches for row in zip(calls, members, strict=True)]:
-        for _, room, _, key in _constants(call, image, constants, moves):
-            if key not in slots:
-                slots[key] = size
-                size += _whole(room)
+        for start, room, _, key in _constants(call, image, constants, moves):
+            rooms[key] = room
+            if start in moves[symbol(call)][0]:
+                bare.add(key)
+    for key, room in rooms.items():
+        slots[key] = size = _whole(size, SLOT_BYTES if key in bare else SLOT_BYTES // 2)
+        size += room
+    size = _whole(size)
     first, (reads, last, ranges, waiting) = end - size, _relayed(groups, images, moves, constants, join)
     held = kept_tiles(groups, images, moves, constants)
     live, table = {}, {}

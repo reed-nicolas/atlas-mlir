@@ -84,7 +84,9 @@ def transfers(design, code):
 
 def link(calls, images, design, constants=frozenset(), end=0):
     """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
-    table, _ = place_launches([calls], images, dict.fromkeys(images, (set(), [(0, WINDOW.capacity_bytes)])), constants, end)
+    moves = {name: (launch_link._can_move(name, image, design)[0], [(0, WINDOW.capacity_bytes)])
+             for name, (image, _) in images.items()}
+    table, _ = place_launches([calls], images, moves, constants, end)
     return link_launch(calls, images, design, table)
 
 
@@ -209,6 +211,28 @@ def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
     assert transfers(design, launch.code) == [(load, first), (store, BASE), (load, first + SLOT_BYTES),
                                               (load, BASE), (store, BASE + SLOT_BYTES)]
     assert not launch.inputs and [port["address"] for _, port in launch.constants] == [first, first + SLOT_BYTES]
+
+
+@pytest.mark.parametrize("second, places", [("%x, %z", [0, 2048, 4096]), ("%y, %z", [0, 4096, 6144])])
+def test_a_constant_that_an_addi_reaches_can_follow_another_one_in_its_slot(design, second, places):
+    tile = "tensor<32x32xbf16>"
+    module = ir.parse(f"""
+func.func private @a({tile}, {tile}) -> {tile}
+func.func private @b({tile}, {tile}) -> {tile}
+func.func @main(%x: {tile}, %y: {tile}, %z: {tile}) -> {tile} {{
+  %0 = func.call @a(%x, %y) : ({tile}, {tile}) -> {tile}
+  %1 = func.call @b({second}) : ({tile}, {tile}) -> {tile}
+  func.return %1 : {tile}
+}}
+""")
+    block = ir.entry_function(module).body.block
+    calls, images = list(block.ops)[:-1], {name: (program(design, 2), None) for name in "ab"}
+    launch = link(calls, images, design, frozenset(block.args), end := 0xC0000000)
+    first = end - 2 * SLOT_BYTES
+    at = dict(zip(block.args, [first + place for place in places], strict=True))
+    assert {value: port["address"] for value, port in launch.constants} == at
+    assert [address for name, address in transfers(design, launch.code) if name == "DMA_LOAD_ANY"] == [
+        at[value] for call in calls for value in call.arguments]
 
 
 def test_an_image_that_reads_one_tensor_twice_gets_both_ports(design):
