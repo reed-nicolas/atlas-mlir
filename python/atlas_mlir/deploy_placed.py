@@ -680,9 +680,10 @@ class PlacedStages:
             """Run one launch without interlocks and compare every tensor and transfer with its images run alone.
 
             The host must write each tensor whole that no earlier image stores and the loader does not place. The packaged
-            run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored and nothing has
-            written since, and a tensor that this launch reads in place must be there. BANKS has the bytes of VMEM, as the
-            launch before left them, and each tile that an image reads there must be the one that an earlier image stored.
+            run checks its values. STORED holds {(address, bytes): data} of what earlier launches stored, or the host wrote
+            for them, and nothing has written since, and a tensor that this launch reads in place must be there. BANKS has
+            the bytes of VMEM, as the launch before left them, and each tile that an image reads there must be the one that
+            an earlier image stored.
             When this one ends, the tiles that `check_kept` names must be right, and all bytes but those of the tiles that a
             later launch reads get FILL again.
             """
@@ -717,7 +718,7 @@ class PlacedStages:
                         continue
                     if (place[address], len(data)) in relayed:
                         if stored.get((place[address], len(data))) != data:
-                            raise Refusal(f'placed {label} launch reads a place where no earlier launch stored this tensor')
+                            raise Refusal(f'placed {label} launch reads a place where no earlier launch left this tensor')
                     elif (place[address], len(data)) not in host and place[address] not in expected:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
@@ -756,7 +757,8 @@ class PlacedStages:
             for at, data in tiles:
                 banks[at:at + len(data)] = data
             overwrite([(at, len(data)) for at, data in expected.items()])
-            stored.update(((at, len(data)), data) for at, data in expected.items())
+            stored.update({(at, size): initial[at] for at, size in host}
+                          | {(at, len(data)): data for at, data in expected.items()})
             return (run.cycles, sha256(actual).hexdigest(),
                     [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
 

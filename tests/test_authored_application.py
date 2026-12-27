@@ -8,7 +8,7 @@ from xdsl.dialects import arith, builtin, math
 
 from atlas_mlir_native.authored_application import (_MOVE, _TRANSFER, _device_bytes, _driver, _held_ports,
                                                     _host_objects, _join_source, _layout, _native_object_flags,
-                                                    _placed_source, _result_rows, _split_source, _standing_panels,
+                                                    _placed_source, _result_rows, _share_cuts, _split_source, _standing_panels,
                                                     _tile_ports, _turn_source, _used_rows, _with_constant_tiles)
 from atlas_mlir_native.tile_abi import TileABI
 from atlas_mlir.deploy import Refusal
@@ -893,6 +893,26 @@ func.func @forward(%a: {tile}, %b: {tile}) -> {tile} {{
         _with_constant_tiles(entry(), tmp_path / "linked.mlir", regions, rows, values)
 
 
+def test_tiles_that_the_host_cuts_from_the_same_rows_are_one():
+    tile = "tensor<2x2xi32>"
+    block = ir.entry_function(ir.parse(f"""
+func.func private @host({tile}) -> ({tile}, {tile}, {tile}, {tile})
+func.func private @again({tile}, {tile}) -> ({tile}, {tile}, tensor<2x2xf32>, {tile})
+func.func @forward(%a: {tile}, %b: {tile}) -> ({", ".join([tile] * 6)}, tensor<2x2xf32>, {tile}) {{
+  %0:4 = func.call @host(%a) : ({tile}) -> ({tile}, {tile}, {tile}, {tile})
+  %1:4 = func.call @again(%b, %a) : ({tile}, {tile}) -> ({tile}, {tile}, tensor<2x2xf32>, {tile})
+  func.return {", ".join(f"%{call}#{i}" for call in (0, 1) for i in range(4))} : {", ".join([tile] * 6)}, tensor<2x2xf32>, {tile}
+}}""")).body.block
+    whole, first = [[0, 0, 8, 2]], [[0, 0, 8, 1]]
+    regions = {"host": {"source_rows": [whole, first, None, []]},
+               "again": {"source_rows": [whole, [[1, 0, 8, 2]], [[1, 0, 8, 2]], None]}}
+    _share_cuts(block, regions)
+    host, again, end = block.ops
+    # The second step cuts %a as its other argument. Other rows, another tensor, another type, and a result that the host
+    # makes stay.
+    assert list(end.operands) == [*host.results, again.results[0], host.results[0], *again.results[2:]]
+
+
 def test_a_chain_of_inserts_keeps_one_array_and_changes_no_join_that_is_read_again():
     row, all_ = "tensor<1x4xbf16>", "tensor<4x4xbf16>"
     steps = "\n".join(f"  %{i + 1} = tensor.insert_slice %r{i} into %{i}[{i}, 0] [1, 4] [1, 1] : {row} into {all_}" for i in range(4))
@@ -1277,11 +1297,11 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
     with pytest.raises(ValueError, match="more than the device memory beside 12288 bytes of constants"):
         launch_link.place_launches(groups, images, moves, constants, base + 4 * 4096)  # One slot stays below the constants.
-    # A result that waits for its reader pushes the next launch up a slot, also where the loader has no constants.
+    # A tile that waits for its reader pushes the next launch up a slot, also where the loader has no constants.
     alone = [[call] for call in calls]
-    launch_link.place_launches(alone, images, moves, end=base + 4 * 4096)
+    launch_link.place_launches(alone, images, moves, end=base + 5 * 4096)
     with pytest.raises(ValueError, match="more than the device memory beside 0 bytes of constants"):
-        launch_link.place_launches(alone, images, moves, end=base + 3 * 4096)
+        launch_link.place_launches(alone, images, moves, end=base + 4 * 4096)
     assert sorted(walked) == sorted(images)
 
 
@@ -1556,7 +1576,7 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
         body = [f"  %{i} = func.call @{name}({a}, {b}) : ({tile}, {tile}) -> {tile}" for i, (name, a, b) in enumerate(rows)]
         returns = [f"%{len(rows) - 1}", *returns]
         types = ", ".join([tile] * len(returns))
-        text = "\n".join([*head, f"func.func @forward(%x: {tile}, %y: {tile}) -> ({types}) {{", *body,
+        text = "\n".join([*head, f"func.func @forward(%x: {tile}, %y: {tile}, %z: {tile}) -> ({types}) {{", *body,
                           f"  func.return {', '.join(returns)} : {types}", "}"])
         calls = list(ir.entry_function(ir.parse(text)).body.block.ops)[:-1]
         groups = [[call] for call in calls]
@@ -1582,8 +1602,8 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     copies = lambda launches: [(len(launch.inputs), len(launch.relayed), len(launch.outputs)) for launch in launches]
     chain = ("plain", "%x", "%y"), ("plain", "%y", "%0"), ("plain", "%0", "%1"), ("plain", "%1", "%2")
     launches = link(*chain)
-    # The host writes the two entry tensors and reads the last result, and nothing in between.
-    assert copies(launches) == [(2, 0, 0), (1, 1, 0), (0, 2, 0), (0, 2, 1)]
+    # The host writes the two entry tensors once and reads the last result, and nothing in between.
+    assert copies(launches) == [(2, 0, 0), (0, 2, 0), (0, 2, 0), (0, 2, 1)]
     # Once its last reader is through, a place is used again.
     assert address(launches[3]) == address(launches[0])
     # The platform hears of each range that the device touches, and a relayed one is a read.
@@ -1593,15 +1613,22 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     assert "static const atlas_operand reads[] = {};" in source
 
     # An image between the store and the last read has gaps, and its own input lies on the stored tensor.
-    launches = link(("gapped", "%x", "%y"), ("gapped", "%x", "%y"), ("plain", "%0", "%1"))
-    assert copies(launches) == [(2, 0, 0), (2, 0, 0), (0, 2, 1)]
+    launches = link(("plain", "%x", "%y"), ("gapped", "%x", "%z"), ("plain", "%0", "%1"))
+    assert copies(launches) == [(2, 0, 0), (1, 1, 0), (0, 2, 1)]
     assert address(launches[1], "inputs")[1] != base + 8192 == address(launches[0])[0]
+    # A tile of the host waits for its last reader too, though the launch in between gets another tile.
+    launches = link(("plain", "%x", "%y"), ("plain", "%z", "%0"), ("plain", "%x", "%1"), ("plain", "%z", "%2"))
+    assert copies(launches) == [(2, 0, 0), (1, 1, 0), (0, 2, 0), (0, 2, 1)]
+    # The host writes it again for a launch that reads it in another layout, and leaves the first one where it is.
+    assert copies(link(("plain", "%x", "%y"), ("other", "%0", "%y"), ("plain", "%x", "%y"))) == [(2, 0, 0), (1, 1, 0), (0, 2, 1)]
+    # An image that reads a tile twice can have it in two places, so the next launch gets its own.
+    assert copies(link(("plain", "%x", "%x"), ("plain", "%x", "%0"))) == [(2, 0, 0), (1, 1, 1)]
     # The host still reads a tensor that it returns, or that another launch cannot read in place.
-    assert copies(link(*chain[:2], returns=["%0"])) == [(2, 0, 1), (1, 1, 1)]
+    assert copies(link(*chain[:2], returns=["%0"])) == [(2, 0, 1), (0, 2, 1)]
     launches = link(("plain", "%x", "%y"), ("plain", "%x", "%0"), ("other", "%1", "%0"))
-    assert copies(launches) == [(2, 0, 1), (1, 1, 0), (1, 1, 1)]
+    assert copies(launches) == [(2, 0, 1), (0, 2, 0), (1, 1, 1)]
     # In another layout, and in the range of a loop that also holds a tile of the host, the host carries the tensor.
-    assert copies(link(*chain[:2], ("other", "%0", "%1"))) == [(2, 0, 0), (1, 1, 1), (1, 1, 1)]
+    assert copies(link(*chain[:2], ("other", "%0", "%1"))) == [(2, 0, 0), (0, 2, 1), (1, 1, 1)]
     assert not link(*chain[:2], ("ranged", "%x", "%1"))[-1].relayed
     assert link(*chain[:2], ("inner", "%x", "%1"))[-1].relayed
     # A launch that keeps its addresses can lie on every place, so no tensor stays in place across it.

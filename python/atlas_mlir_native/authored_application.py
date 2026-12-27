@@ -937,6 +937,16 @@ def _with_constant_tiles(block, linked, regions, arguments, values):
     return [*arguments, *(dict(name=name, kind="constant") for name in made)], [*values, *made.values()], results
 
 
+def _share_cuts(block, regions):
+    """Give the readers of each tile that a host region cuts from other tensors the first tile with the same rows."""
+    known = {}
+    for call in [op for op in list(block.ops)[:-1] if symbol(op) in regions]:
+        for value, pieces in zip(call.results, regions[symbol(call)]["source_rows"], strict=True):
+            rows = tuple((call.arguments[argument], *piece) for argument, *piece in pieces or ())
+            if rows and (first := known.setdefault((value.type, rows), value)) is not value:
+                value.replace_all_uses_with(first)
+
+
 def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip,
                    last_steps):
     """Use the checked linked entry's SSA edges for Merlin's static board driver.
@@ -952,6 +962,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
 
     block = ir.entry_function(ir.parse(linked.read_text())).body.block
     arguments, values, constant_tiles = _with_constant_tiles(block, linked, regions, arguments, values)
+    _share_cuts(block, regions)
     slots = {v: arg["name"] for v, arg in zip(block.args, arguments, strict=True)}
     constants = {arg["name"]: value for arg, value in zip(arguments, values, strict=True) if arg["kind"] != "input"}
     live = [arg["name"] for arg in arguments if arg["kind"] == "input"]

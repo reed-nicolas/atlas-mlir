@@ -705,7 +705,7 @@ FIXED = [("SW", dict(rs1=0, rs2=7, immediate_low=0, immediate_high=0))]  # An im
 
 
 @pytest.mark.parametrize("late, following, relayed", [
-    ((), ones, [0, 1, 1]), (FIXED, ones, [0, 0, 1]), (FIXED, lambda name: both(f"{name}, %c"), [0, 1, 1])])
+    ((), ones, [0, 1, 1]), (FIXED, ones, [0, 0, 1]), (FIXED, lambda name: both(f"{name}, %c"), [0, 2, 1])])
 def test_one_lui_reads_a_tensor_that_an_earlier_launch_stored(design, late, following, relayed):
     # Alone, an image stores half a slot after its base, where a LUI without an ADDI does not reach.
     rows = ones("%x").replace("@one", "@first", 1).splitlines()[:1] + [
@@ -978,18 +978,17 @@ def launches_of(rows, ports, returns):
 
 
 def run_launches(launches, *inputs):
-    """Run LAUNCHES on Penguin, each with VMEM as the one before left it. Return the tiles that each stores in DRAM."""
+    """Run LAUNCHES on Penguin, each with the memories as the one before left them. Return the tiles that each stores in DRAM."""
     from atlas_mlir.exactness.penguin_model import run_at
 
-    vmem, results = bytes(WINDOW.capacity_bytes), []
+    vmem, memory, results = bytes(WINDOW.capacity_bytes), bytearray(16 * SLOT_BYTES), []
     for launch in launches:
-        memory = bytearray(8 * SLOT_BYTES)
         for value, port in launch.inputs:
             at = port["address"] - BASE
             memory[at:at + SIZE] = inputs[value.index]
         run, after = run_at(launch.code, BASE, bytes(memory), max_cycles=200_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
         assert run.halt == "ecall"
-        vmem = run.vmem[0]
+        vmem, memory[:] = run.vmem[0], after
         results.append([after[port["address"] - BASE:][:SIZE] for port in launch.stored])
     return results
 
