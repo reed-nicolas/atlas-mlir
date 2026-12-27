@@ -674,8 +674,8 @@ def test_an_image_keeps_its_words_where_an_addi_has_no_place(design):
         changed = [*words[:second - behind], put, *words[second - behind:]]
         assert reached(IMAGE(struct.pack(f"<{len(changed)}I", *changed), whole.abi), 0, 2) == taken
     # One LUI states two ports, and a copy of its register the second one.
-    both = program(design, 1, late=[*constant(7, place := BASE + 2 * SLOT_BYTES), LOAD_OWN, ("ADDI", dict(rd=8, rs1=7, immediate=1024)),
-                                    (LOAD_OWN[0], dict(LOAD_OWN[1], host_address_register=8)), ("DMA_WAIT_ANY", dict(channel=2))])
+    both = program(design, 1, late=[*constant(7, place := BASE + 2 * SLOT_BYTES), LOAD_OWN, wait := ("DMA_WAIT_ANY", dict(channel=2)),
+                                    ("ADDI", dict(rd=8, rs1=7, immediate=1024)), (LOAD_OWN[0], dict(LOAD_OWN[1], host_address_register=8)), wait])
     both.abi["inputs"] += [dict(both.abi["inputs"][0], index=i, address=place + 1024 * (i - 1), bytes=1024) for i in (1, 2)]
     assert reached(IMAGE(both.code, both.abi), 0, 1, 2) == [0]
     # A LUI behind a jump runs before its target, and an ADDI behind that LUI would not run.
