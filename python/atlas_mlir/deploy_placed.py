@@ -452,8 +452,9 @@ class PlacedStages:
         return reasons
 
     def build(self, out):
-        from atlas_mlir_native.authored_application import publish_placed
+        from atlas_mlir_native.authored_application import WindowFull, publish_placed
         from atlas_mlir_native.export_capture import restore_windows
+        from atlas_mlir_native.soc import SOC
         from merlin.oot.repository import hooks
         from merlin.runtime.abi import signature
         from merlin.verification.numerical import load_program
@@ -503,10 +504,17 @@ class PlacedStages:
         if tuple(self.arguments[i] for i in self.live) != live:
             raise Refusal('placed live input differs from the selected fixture')
         settings = board_settings('onchip' if self.jtag else 'ddr')
-        self.launches, self.constants, self.constant_tiles = publish_placed(
-            compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
-            design=self.design, clock=settings['clock_hz'], onchip=self.jtag,
-            last_steps=_read(out / 'capture/source.json')['last_steps'])
+        start, last_steps = None, _read(out / 'capture/source.json')['last_steps']
+        while True:
+            try:
+                self.launches, self.constants, self.constant_tiles = publish_placed(
+                    compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
+                    design=self.design, clock=settings['clock_hz'], onchip=self.jtag, last_steps=last_steps, start=start)
+                break
+            except WindowFull as full:  # The final link refuses a host that does not fit below the window.
+                if self.jtag or start and full.start <= SOC.memory_region('ddr').base:
+                    raise
+                start = full.start if start else full.base
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
             compiled / 'application/manifest.json', self.runner)})

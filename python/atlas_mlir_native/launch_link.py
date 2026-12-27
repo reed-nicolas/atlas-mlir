@@ -63,8 +63,16 @@ def _signed(value, bits=32):
     return value - (value >> bits - 1 << bits)
 
 
-def _whole(size):
-    return -(-size // SLOT_BYTES) * SLOT_BYTES
+def _whole(size, step=SLOT_BYTES):
+    return -(-size // step) * step
+
+
+class WindowFull(ValueError):
+    """The window begins at BASE and does not end below the constants. It would if it began at START."""
+
+    def __init__(self, message, base, missing):
+        super().__init__(message)
+        self.base, self.start = base, base - _whole(missing)
 
 
 def port_addresses(abi):
@@ -231,7 +239,7 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
     return reads, last, ranges, waiting
 
 
-def place_launches(groups, images, moves, constants=frozenset(), end=0, join=None):
+def place_launches(groups, images, moves, constants=frozenset(), end=0, join=None, start=None):
     """Return {(call, port number): (address, source)} for each port of the launches, and the first byte of the constants.
 
     This table alone says where a tile lies. The first rule that fits a piece of an image gives its place:
@@ -245,17 +253,23 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
     WAITING  As None, for a result that only JOIN reads, the host step after the last launch. No later launch touches it.
     None     It lies beside the launch's other tensors in DRAM. The host or an image of the launch writes it.
 
-    Places only move up, so a program can need more memory than with copies.
+    Places only move up, so a program can need more memory than with copies. They begin at the address that the
+    images were compiled for. For a program that does not fit so, they begin at START, and constants that every image
+    reaches with an ADDI share slots.
     """
-    launches, slots, size = _launches(groups, images), {}, 0
+    launches, rooms, bare, slots, size = _launches(groups, images), {}, set(), {}, 0
     for call, image in [row for _, calls, members in launches for row in zip(calls, members, strict=True)]:
-        for _, room, _, key in _constants(call, image, constants, moves):
-            if key not in slots:
-                slots[key] = size
-                size += _whole(room)
+        for place, room, _, key in _constants(call, image, constants, moves):
+            rooms[key] = room
+            if place in moves[symbol(call)][0]:
+                bare.add(key)
+    for key, room in rooms.items():
+        slots[key] = size = _whole(size, min(room, SLOT_BYTES // 2) if start and key not in bare else SLOT_BYTES)
+        size += room
+    size = _whole(size)
     first, (reads, last, ranges, waiting) = end - size, _relayed(groups, images, moves, constants, join)
     held = kept_tiles(groups, images, moves, constants)
-    live, table = {}, {}
+    live, table, full = {}, {}, 0
     for number, calls, members in launches:
         live = {value: span for value, span in live.items() if last[value] >= number}
         fixed = [{start: (first + slots[key], LOADED) for start, *_, key in _constants(call, image, constants, moves)}
@@ -263,7 +277,10 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
                     if value in live}
                  | {start: (place, KEPT) for start, place in held.get(call, {}).items()}
                  for call, image in zip(calls, members, strict=True)]
-        base = members[0].abi["geometry"]["input_base"]
+        compiled = members[0].abi["geometry"]["input_base"]
+        base = origin = start or compiled
+        if base != compiled and moves[symbol(calls[0])][0] is None:
+            raise ValueError(f"the window has to begin at {base:#x}, and image {symbol(calls[0])} cannot move from {compiled:#x}")
         # Only pieces at whole slots serve every reader, so one image alone does not keep its addresses for a relay.
         whole = moves[symbol(calls[0])][0] is not None and any(value in last for call in calls for value in call.results)
         sources = [{i: still.get(start, (0, None))[1] for start, _, piece in _pieces(image.abi) for i in piece}
@@ -279,14 +296,16 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
             if not taken:
                 break
             base = _whole(max(taken))
-        if end and any(stop > first for _, stop in spans):
-            raise ValueError(f"a launch needs more than the device memory beside {size} bytes of constants")
+        if end and stops and stops[-1] > first:
+            full = max(full, stops[-1] - first)
         for call, image, places, source in zip(calls, members, placed, sources, strict=True):
             table.update(((call, i), (at, WAITING if value in waiting else source[i]))
                          for i, (value, at) in enumerate(zip([*call.arguments, *call.results], places, strict=True)))
             live.update((value, (at, at + port["bytes"])) for i, (value, port, at) in enumerate(zip(
                 call.results, image.abi["outputs"], places[len(call.arguments):], strict=True), len(call.arguments))
                 if value in last and source[i] != KEPT)
+    if full:
+        raise WindowFull(f"a launch needs more than the device memory beside {size} bytes of constants", origin, full)
     return table, first
 
 
@@ -486,8 +505,9 @@ def _can_move(name, image, design):
     return bare, own
 
 
-def odd_inputs(calls, images):
-    """Return {image: the inputs that it reads alone, though some loop has them in a range where one LUI does not reach}."""
+def odd_inputs(calls, images, constants=frozenset()):
+    """Return {image: the inputs that it reads alone, though some loop has them in a range where one LUI does not reach, or
+    though they are CONSTANTS, which the loader packs}."""
     odd, alone, found = set(), [], {}
     for call in calls:
         if symbol(call) in images:
@@ -497,7 +517,7 @@ def odd_inputs(calls, images):
                 odd.update(values[i] for i in members if (ports[i]["address"] - start) % SLOT_BYTES)
                 alone += [(symbol(call), i, values[i]) for i in members if len(members) == 1 and i < len(call.arguments)]
     for name, i, value in alone:
-        if value in odd:
+        if value in odd or value in constants:
             found.setdefault(name, set()).add(i)
     return found
 
@@ -537,9 +557,9 @@ def reach(image, inputs, design):
     return replace(image, code=struct.pack(f"<{len(code)}I", *code), abi=dict(image.abi, inputs=marked))
 
 
-def _walk(code, abi, design, spans=None):
+def _walk(code, abi, design, spans=None, base=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order. SPANS
-    takes the VMEM bytes of each access, and None for one that the walk does not know.
+    takes the VMEM bytes of each access, and None for one that the walk does not know. DRAM addresses start at BASE.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
@@ -553,7 +573,7 @@ def _walk(code, abi, design, spans=None):
     targets = checker.branch_targets(decoded, code)
     if (halts := [name for name, _ in decoded].count("ECALL")) != 1:
         raise ValueError(f"the image has {halts} ECALL words and not one")
-    base, nothing = abi["geometry"]["input_base"], (None, (), False)
+    base, nothing = base or abi["geometry"]["input_base"], (None, (), False)
     registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
     seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
@@ -690,7 +710,9 @@ def join_images(images, addresses, design):
         try:
             words, placed = move_ports(code, abi, port_moves(abi, new), design)
             moved = struct.pack(f"<{len(words)}I", *words)
-            if [address for _, address in _walk(moved, abi, design)] != placed:
+            # A window that starts lower holds addresses below the one that the image was compiled for.
+            base = min([abi["geometry"]["input_base"], *(a - a % SLOT_BYTES for a in new if a >= WINDOW.end)])
+            if [address for _, address in _walk(moved, abi, design, base=base)] != placed:
                 raise ValueError("a DMA of the moved words does not use its slot")
         except ValueError as error:
             raise ValueError(f"image {name}, {error}") from None
