@@ -56,19 +56,18 @@ FixedResourcePlacement selectedResources() {
   resources.loadChannel = 0;
   resources.storeChannel = 1;
   resources.inputWord = 0;
-  resources.outputWord = 131072;
+  resources.outputWord = 65536;
   resources.mailboxWord = 0;
   resources.inputWindowWords = 65536;
   resources.outputWindowWords = 65536;
   resources.packWord = 32768;
   resources.packRelayoutWord = 33024;
-  resources.stagingWord = 65536;
+  resources.stagingWord = 131072;
   resources.dmaBaseReg = 4;
   resources.dmaDramReg = 7;
   resources.dmaSizeReg = 9;
-  // Bank 1: eight DMA staging windows first, then the spill frame. The
-  // boundary windows and PACK scratch use banks 0 and 2, so an image without
-  // boundary outputs leaves whole banks free from bank 2 on.
+  // Bank 2: eight DMA staging windows first, then the spill frame. The
+  // boundary windows and PACK scratch use banks 0 and 1.
   resources.spillWord = resources.stagingWord + kAtlasDMAChannels * kStagingWindowWords;
   resources.spillWindowWords = 65536 - kAtlasDMAChannels * kStagingWindowWords;
   resources.loopSpillWindowWords = kAtlasVmemBytes / 4 - resources.spillWord;

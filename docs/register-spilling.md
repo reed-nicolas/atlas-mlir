@@ -93,12 +93,8 @@ Spills, edge-copy temporaries and declared scratch slots use one placement
 routine. Pinned allocations are placed first; the remaining allocations use the
 first aligned available range. Overlap and exhaustion are errors.
 
-The selected layout provides VMEM words `[69632, 131072)`, or bytes
-`[278528, 524288)`: 240 KiB after the eight DMA staging windows in bank 1.
-Bank 1 is the first bank with room for staging and spills, since bank 0 holds
-the inputs and the PACK scratch, and this leaves the longest free span above.
-A product loop has no boundary outputs, and its frame runs on to the end of
-VMEM unless its ports lie there.
+The selected layout provides VMEM words `[135168, 196608)`, or bytes
+`[540672, 786432)`: 240 KiB after the eight DMA staging windows in bank 2.
 The existing boundary buffers, PACK scratch and DMA windows retain their own
 reserved locations. This allocator does not move those buffers or assume that
 unused DMA windows are available as scratch.

@@ -21,7 +21,7 @@ from test_virtual_mxu_lowering import instructions
 
 MARKER = "atlas.virtual_dma_transfer"
 WINDOW = json.loads((ROOT / "runtime/selected-host-map.json").read_text())["dma_command_slots"] - 1
-STAGING_WORD = 65536
+STAGING_WORD = 131072
 MXU_EXAMPLES = {
     "fp8": ROOT / "test/examples/virtual_dma_mxu.mlir",
     "bf16": ROOT / "test/examples/virtual_dma_mxu_bf16.mlir",

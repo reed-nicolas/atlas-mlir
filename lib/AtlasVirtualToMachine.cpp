@@ -480,19 +480,13 @@ private:
       return failure();
     abi = *read;
     // The boundary tiles' VMEM windows, and the PACK scratch after the input.
-    bool hasPack = false, hasOutput = false;
-    function.walk([&](Operation *op) {
-      hasPack |= isa<VirtualPackFP8Op>(op);
-      hasOutput |= isa<VirtualOutputBF16Op>(op);
-    });
+    bool hasPack = false;
+    function.walk([&](Operation *op) { hasPack |= isa<VirtualPackFP8Op>(op); });
     if (abi.inputSlots > fixed().inputWindowWords / kAtlasBF16TileWords ||
         abi.outputSlots > fixed().outputWindowWords / kAtlasBF16TileWords)
       return function.emitOpError("input or output tile index exceeds its VMEM bank")
              << atlasLimit("window-slots", fixed().inputWindowWords / kAtlasBF16TileWords,
                            std::max(abi.inputSlots, abi.outputSlots));
-    // The spill frame of a product loop runs on through the bank of the output window.
-    if (hasOutput && function->hasAttr(kAtlasProductLoop))
-      return function.emitOpError("a product loop stores its outputs from its spill frame, not from the output window");
     if (hasPack &&
         abi.inputSlots > (fixed().packWord - fixed().inputWord) / kAtlasBF16TileWords)
       return function.emitOpError(

@@ -268,7 +268,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedDMAMemory(
   // program using it must keep every VMEM access in banks 0-2. DMA and vector
   // accesses must be proven there. A scalar access with an unknown address is
   // a spill-slot access, which the buffer contract bounds to the fixed spill
-  // frame, so that frame must end by bank 2.
+  // frame, so that frame must end in bank 2.
   bool vmemBusWindow = false;
   auto busBase = [&](Operation *op) {
     for (StringRef name : {"atlas.input_dram_base", "atlas.output_dram_base", "atlas.control_dram_base"})

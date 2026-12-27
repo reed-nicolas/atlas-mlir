@@ -1147,12 +1147,11 @@ def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design):
 @pytest.mark.parametrize("spare", [0, 3])
 def test_the_addis_for_the_middle_of_a_slot_cost_no_launch(design, spare):
     """The loop needs %b 2,048 bytes behind %a, so image two would state its result with an ADDI, in SPARE more words. If they
-    do not fit, they would push %b out of its launch. The loop has no room beside it, so %b would be the only output there,
-    which has to go to DRAM."""
+    do not fit, they would push %b out of its launch, where it is the only output, which has to go to DRAM."""
     (calls,) = launches_of(["%r = two(%x, %y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%c, %d = loop(%a, %b)"],
                            dict(two=(2, 1), loop=(2, 2)), ["%r", "%c", "%d"])
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
-        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE, extra=[NOP] * 10)))}
+        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
     capacity = 3 * len(images["two"][0].code) + 4 * spare
     groups, ready = with_half_slots(calls, images, capacity, design, moves := {})
     assert launch_groups(calls, images, capacity, design) == [calls[:3], calls[3:]] and len(groups) == 2
@@ -1235,35 +1234,6 @@ def test_the_middle_of_a_slot_costs_no_words_for_nothing(design):
     assert odd and fill_half_slots(groups, calls, images, 536, design, moves) == (groups, images)
 
 
-def test_the_middle_of_a_slot_is_planned_for_open_and_for_final_launches(design):
-    """In the first graph, the loop joins the only launch that stores its tiles once an ADDI leads to one of them. In the
-    second, two tiles would take the only free slot, but one of them goes to DRAM, since their launch stores nothing else. So
-    %c can have its place, which one more ADDI states."""
-    (calls,) = launches_of(["%a = two(%x, %y)", "%b = two(%y, %a)", "%c, %d = loop(%b, %a)", "%e = one(%x)"],
-                           dict(one=(1, 1), two=(2, 1), loop=(2, 2)), ["%c", "%d", "%e"])
-    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
-        ("one", program(design, 1)), ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
-    for name, inputs in odd_inputs(calls, images).items():
-        images[name] = in_place(images[name][0], inputs, design), None
-    assert len(fill_launches(calls, images, 536, design, {})) == 2
-    assert len(with_half_slots(calls, images, 536, design, {})[0]) == 1
-
-    (calls,) = launches_of(
-        ["%a = one(%x)", "%b = other(%y)", "%h = host(%x)", "%c = third(%y)", "%d = third(%x)", "%i = host(%h)",
-         *(f"%u{i} = two(%a, %b)" for i in range(4)), "%v = last(%c, %y)"],
-        dict(one=(1, 1), other=(1, 1), third=(1, 1), two=(2, 1), last=(2, 1), host=(1, 1)),
-        ["%d", "%i", *(f"%u{i}" for i in range(4)), "%v"])
-    writes = [*constant(10, SLOT_BYTES // 4), *constant(11, WINDOW.capacity_bytes // 4)]
-    body = [("VSTORE", dict(source=0, rs1=10, immediate=0)), *[NOP] * 40, ("ADDI", dict(rd=10, rs1=10, immediate=256))]
-    writes += [*body, ("BNE", dict(branch(-len(body))[1], rs1=10, rs2=11)), NOP]
-    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
-        (name, program(design, inputs, first=writes))
-        for name, inputs in (("one", 1), ("other", 1), ("third", 1), ("two", 2), ("last", 2)))}
-    groups, ready = with_half_slots(calls, images, 1 << 17, design, moves := {})
-    held = kept_tiles(groups, ready, moves)
-    assert calls[-1] in held and (calls[0] in held) != (calls[1] in held)
-
-
 @pytest.mark.parametrize("words", [2046, 2047])
 def test_a_branch_at_its_limit_leaves_no_room_for_an_addi(design, words):
     """A loop needs two results of image two in one slot, where a branch passes the LUI of the result. It reaches 2,047 words
@@ -1280,29 +1250,23 @@ def test_a_branch_at_its_limit_leaves_no_room_for_an_addi(design, words):
     assert [bool(link_launch(group, ready, design, table).kept) for group in groups] == ([True] if words == 2046 else [False, False])
 
 
-@pytest.mark.parametrize("first", [["%r = one(%y)"], []])
-def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch, first):
-    """The loop reads two tiles as one range, which two images stored each in a slot of its own. Without FIRST their launch
-    stores nothing else, so it can only leave them in VMEM once the loop has joined it."""
-    (calls,) = launches_of([*first, "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
-                           dict(one=(1, 1), loop=(2, 2)), [*(["%r"] if first else []), "%c", "%d"])
+def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch):
+    """The loop reads two tiles as one range, which two images stored each in a slot of its own."""
+    (calls,) = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
+                           dict(one=(1, 1), loop=(2, 2)), ["%r", "%c", "%d"])
     images = dict(one=(program(design, 1), None), loop=(looped(design, apart=SIZE), None))
     moves = {}
     groups = launch_groups(calls, images, 1 << 17, design, moves)
-    assert groups == [calls[:-1], calls[-1:]]
+    assert groups == [calls[:3], calls[3:]]
     assert fill_launches(calls, images, 1 << 17, design, moves) == [calls]
     # Planted, the joined launch keeps no tile, so it would not come out again.
-    monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest, **final: (
-        kept_tiles(groups, *rest, **final) if len(groups) > 1 else {}))
-    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls[:-1], calls[-1:]]
-    # Planted, a launch has to store a piece in DRAM already while the launches are filled.
-    monkeypatch.setattr(launch_link, "kept_tiles", lambda *given, final=True: kept_tiles(*given))
-    assert len(fill_launches(calls, images, 1 << 17, design, moves)) == (1 if first else 2)
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest: kept_tiles(groups, *rest) if len(groups) > 1 else {})
+    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls[:3], calls[3:]]
     monkeypatch.undo()
     table, _ = place_launches([calls], images, moves)
     check_kept([calls], images, table, moves)
     launch = link_launch(calls, images, design, table)
-    first, second = (table[call, 1] for call in calls[-3:-1])
+    first, second = (table[call, 1] for call in calls[1:3])
     assert second == (first[0] + SIZE, launch_link.KEPT) and len(launch.kept) == 2
 
 

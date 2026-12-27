@@ -50,14 +50,14 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
                              ["dma_load", "dma_wait"] + ["vload"] * halves + ["vstore"] * halves + ["dma_store", "dma_wait"])
             self.assertEqual([r["id"] for r in facts], list(range(4 + 2 * halves)))
             self.assertEqual((facts[0]["vmem_byte"], facts[0]["dram_byte"], facts[0]["bytes"], facts[0]["transfer"]),
-                             (0x40000, 0x80000000, size, 0))
+                             (0x80000, 0x80000000, size, 0))
             self.assertEqual(facts[1]["after"], (0,))
             for half in range(halves):
                 load, store = facts[2 + half], facts[2 + halves + half]
                 self.assertEqual((load["vmem_byte"], load["bytes"], load["after"], load["transfer"]),
-                                 (0x40000 + 1024 * half, 1024, (1,), 0))
+                                 (0x80000 + 1024 * half, 1024, (1,), 0))
                 self.assertEqual((store["vmem_byte"], store["bytes"], store["transfer"], store["reg"]),
-                                 (0x40000 + 1024 * half, 1024, 1, facts[2]["reg"] + half))
+                                 (0x80000 + 1024 * half, 1024, 1, facts[2]["reg"] + half))
             self.assertEqual(facts[-2]["after"], tuple(range(2 + halves, 2 + 2 * halves)))
             self.assertEqual(facts[-1]["after"], (2 + 2 * halves,))
             self.accepted(machine)
@@ -119,9 +119,9 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
                     self.rejected(changed, diagnostic)
         # A second half counts from the base that the first half set. Another value there is stale, also one that leaves
         # the access inside VMEM and 1 KiB aligned, or takes it over the end of its bank.
-        first, restored = line_index(machine, tag(2)), insert_after(machine, line_index(machine, tag(3)), constant(4, 0x10000))
+        first, restored = line_index(machine, tag(2)), insert_after(machine, line_index(machine, tag(3)), constant(4, 0x20000))
         self.accepted(restored)
-        for base in (0x10100, 0x1FF00):
+        for base in (0x20100, 0x2FF00):
             with self.subTest(stale_base=hex(base)):
                 self.rejected(insert_after(restored, first, constant(4, base)), "captured vector VMEM byte address mismatch")
         last = line_index(machine, tag(7))
@@ -135,7 +135,7 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
                     self.rejected(mutate(boundary, identity, f", {tag(identity)}", ""))
 
     def test_equivalent_base_and_signed_word_offsets_are_accepted(self) -> None:
-        machine = insert_after(lower(copy("bf16")), 2, constant(15, 0x10100))
+        machine = insert_after(lower(copy("bf16")), 2, constant(15, 0x20100))
         for identity in (2, 3, 4, 5):
             machine = mutate(machine, identity, "base = 4 : i32", "base = 15 : i32")
             old, new = (0, -8) if identity in (2, 4) else (8, 0)
@@ -145,7 +145,7 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
     def test_both_ends_of_the_offset_are_accepted_and_the_next_step_is_refused(self) -> None:
         # 2047 is no multiple of 1 KiB from an aligned base, so 2040 is the largest offset that such a base takes.
         source = lower(copy("bf16"))
-        for base, offset in ((0x20000, -2048), (0x1FF00, -2040), (0x100, 2040), (0x20, 2047)):
+        for base, offset in ((0x30000, -2048), (0x2FF00, -2040), (0x10100, 2040), (0x10020, 2047)):
             machine = insert_after(source, 2, constant(15, base))
             machine = mutate(mutate(machine, 2, "base = 4 : i32", "base = 15 : i32"), 2, "offset = 0 : i32", f"offset = {offset} : i32")
             with self.subTest(base=hex(base), offset=offset):
@@ -209,7 +209,7 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
                 self.rejected(changed, "predecessor is not established on every emitted path")
         # Give both stores a stable base so their independence does not depend
         # on the number of address-setup instructions emitted around them.
-        vector = insert_after(vector, 2, constant(15, 0x10000))
+        vector = insert_after(vector, 2, constant(15, 0x20000))
         for identity in (4, 5):
             vector = mutate(vector, identity, "base = 4 : i32", "base = 15 : i32")
         ops = operations(vector)
@@ -241,7 +241,7 @@ class TileContractVerificationTest(BoundaryChecks, unittest.TestCase):
                                ("dependency type", "after = array<i32>", "after = [0 : i32]"),
                                ("dropped dependency", "after = array<i32: 1>", "after = array<i32>"),
                                ("kind", 'kind = "vload"', 'kind = "foreign"'), ("bytes", "bytes = 1024 : i32", "bytes = 2048 : i32"),
-                               ("address", "vmem_byte = 262144 : i32", "vmem_byte = 262145 : i32"),
+                               ("address", "vmem_byte = 524288 : i32", "vmem_byte = 524289 : i32"),
                                ("channel", "channel = -1 : i32", "channel = 0 : i32"), ("register", "reg = 0 : i32", "reg = 64 : i32")):
             self.assertIn(old, text)
             mutations.append((name, text.replace(old, new, 1)))

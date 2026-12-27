@@ -10,7 +10,7 @@ from test_virtual_spilling import BF16, SAVED, STATE, compile_program, execute_c
 def indexed_source(*, initialized=True, store=True, index=513):
     body = [
         f'%s0 = "atlas.virtual_start"() : () -> {STATE}',
-        f'%slot = "atlas.virtual_slot"() {{kind="bf16",words=512:i32,slot_word=69632:i32,purpose="scratch",pinned=true}} : () -> {SAVED}',
+        f'%slot = "atlas.virtual_slot"() {{kind="bf16",words=512:i32,slot_word=135168:i32,purpose="scratch",pinned=true}} : () -> {SAVED}',
         f'%s1, %tile = "atlas.virtual_input_bf16"(%s0) {{index=0:i32}} : ({STATE}) -> ({STATE},{BF16})',
         f'%index = arith.constant {index} : i32',
         '%mask511 = arith.constant 511 : i32',
