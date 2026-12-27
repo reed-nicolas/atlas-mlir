@@ -25,7 +25,7 @@ from .authored_host import compile_region, constant_results, constant_values, re
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import (
-    RELAYED, WAITING, _pieces, check_kept, check_stored, fill_half_slots, fill_launches, in_place, link_launch, odd_inputs,
+    RELAYED, WAITING, _pieces, check_kept, check_stored, fill_half_slots, fill_launches, in_place, link_launch, odd_ports,
     only_launched, place_launches, row_spans, symbol)
 from .mixed import digest
 from .mixed_authored import _literals
@@ -1073,7 +1073,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     fixed = frozenset(() if onchip else (v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"))
     program = list(block.ops)[:-1]
     # These words are there before the launches are filled, so that they count.
-    steps_of = odd_inputs(program, images)
+    steps_of = odd_ports(program, images)
     for call in () if onchip else program:
         if (name := symbol(call)) in images and (stands := {
                 # Merlin's driver does not say where it puts a tensor that the host makes, so only an input of the program stands.
