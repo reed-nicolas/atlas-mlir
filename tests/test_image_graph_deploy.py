@@ -1254,7 +1254,7 @@ def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, m
 
 def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, monkeypatch, apart):
     """The scratch of a PACK lies in bank 0. Each launch finds only waiting tiles in VMEM, and the fill in the rest."""
-    can_move, run_at, check, uses = launch_link._can_move, penguin_model.run_at, PlacedStages._check_placed, {}
+    analyze, run_at, check, uses = launch_link.analyze_image, penguin_model.run_at, PlacedStages._check_placed, {}
     scratch, fills = range(0x20000, 0x20800), set()
 
     def checked(self, context, gate):
@@ -1269,7 +1269,7 @@ def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, 
             assert all(old == new for i, (old, new) in enumerate(zip(given, fill, strict=True)) if i not in tiles)
             kept = {port["address"] - launch_link.WINDOW.base + i for port in launch.kept for i in range(port["bytes"])}
             written = {i for i, (old, new) in enumerate(zip(given, run.vmem[0], strict=True)) if old != new} - kept
-            (_, own), = (uses[name] for name in launch.symbols)
+            own, = (uses[name].own for name in launch.symbols)
             assert all(any(start <= i < end for start, end in own) for i in written)
             joined.append(written and scratch.start <= min(written) < scratch.stop)
             return run, memory
@@ -1281,7 +1281,7 @@ def test_an_image_writes_only_bytes_that_the_linker_counts_as_its_own(tmp_path, 
         assert any(joined) and all(a ^ b == 0xFF for a, b in zip(one, other, strict=True))
         return placed
 
-    monkeypatch.setattr(launch_link, "_can_move", lambda name, *rest: uses.setdefault(name, can_move(name, *rest)))
+    monkeypatch.setattr(launch_link, "analyze_image", lambda name, *rest: uses.setdefault(name, analyze(name, *rest)))
     monkeypatch.setattr(PlacedStages, "_check_placed", checked)
     exact(_deploy_first(tmp_path, module=_Waits, shapes=[(64, 32), (32, 32)]))
 
@@ -1300,8 +1300,8 @@ class _Zeros(_Skips):
 
 def test_an_image_that_writes_over_a_waiting_tile_is_refused_even_if_the_bytes_are_equal(tmp_path, monkeypatch, apart):
     """The linker and its own check both take the scratch of a PACK for free, so the tile that waits goes there."""
-    can_move, scratch = launch_link._can_move, 0x20000
-    monkeypatch.setattr(launch_link, "_can_move", lambda *args: (can_move(*args)[0], [(0, scratch)]))
+    analyze, scratch = launch_link.analyze_image, 0x20000
+    monkeypatch.setattr(launch_link, "analyze_image", lambda *args: replace(analyze(*args), own=[(0, scratch)]))
     with pytest.raises(Refusal, match="or an image writes over it"):
         _deploy_first(tmp_path, module=_Zeros, shapes=[(32, 32)])
     assert "PASS positive EXACT; negative executed output MISMATCH" in (tmp_path / "deployment/exact.log").read_text()
