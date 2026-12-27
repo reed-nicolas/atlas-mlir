@@ -75,6 +75,32 @@ def test_dma_from_vmem_bus_window_and_back_to_dram():
     assert run.units["DMA0"]["instructions"] == 2  # dma.load and dma.store; dma.wait waits at issue
 
 
+# Each transfer is (a store, its VMEM end, its bus end) in units of 4,096 bytes, and the bus reaches VMEM too.
+@pytest.mark.parametrize("first, second, late", [
+    ((False, 1, 2), (True, 1, 3), True), ((False, 1, 2), (False, 3, 1), True), ((False, 1, 2), (False, 1, 3), True),
+    ((True, 1, 2), (True, 2, 3), True), ((True, 1, 2), (False, 2, 3), True), ((False, 1, 2), (False, 2, 3), True),
+    ((True, 1, 2), (False, 1, 3), False), ((True, 1, 2), (False, 3, 2), False), ((False, 1, 2), (True, 3, 2), False),
+    ((False, 1, 2), (True, 2, 3), False), ((False, 1, 2), (False, 3, 4), False)])
+def test_a_transfer_waits_for_an_earlier_one_of_the_same_bytes(first, second, late):
+    def run(*waits):
+        moves = [item for channel, (store, near, far) in enumerate((first, second)) for item in (
+            lui(1, 0x20000 + far), lui(2, near), 2 << 20 | 2 << 15 | 5 << 12 | 2 << 7 | 0x13,  # x2 counts words of 4 bytes
+            dma(store, *((1, 2) if store else (2, 1)), 3, channel), *waits[channel:channel + 1])]
+        return penguin_model.run_program(words(addi(3, 0, 64), *moves, dma_wait(0), dma_wait(1), EBREAK), interlocked=True,
+                                         trace=True)
+
+    done = run(dma_wait(0))
+    assert [(row["vmem"], row["addr"]) for row in done.dma] == [
+        (near << 12, 0x20000 + far << 12) for _, near, far in (first, second)]
+    assert penguin_runtime.check_dma_evidence(done).total() == 2
+    if late:
+        for other in run(), run(dma_wait(1)):
+            with pytest.raises(AssertionError, match="does not wait for"):
+                penguin_runtime.check_dma_evidence(other)
+    else:
+        assert penguin_runtime.check_dma_evidence(run()).total() == 2
+
+
 def test_real_ddr_store_one_beat_past_window_is_refused():
     base = 0x9000_0000
     window = penguin_runtime.dma_window(base, 64, 64, memory="dram")

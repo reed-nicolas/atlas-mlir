@@ -30,7 +30,7 @@ import penguin_model
 
 # Executed DMA commands, read from the Kanata trace's instruction labels to cross-check the JSON transfer list.
 # The model's DMA0 counter also counts dma.config, so the split keeps it to check the total.
-_DMA = re.compile(r"^L\t\d+\t0\t\s*\d+: dma\.(load|store|config)\b", re.MULTILINE)
+_DMA = re.compile(r"^L\t\d+\t0\t\s*\d+: dma\.(load|store|config|wait)\b(?:.*ch(\d))?", re.MULTILINE)
 _PC = re.compile(r"^L\t\d+\t0\t\s*(\d+):", re.M)
 _NOP = 0x00000013  # addi x0, x0, 0
 
@@ -65,13 +65,37 @@ def check_dma_evidence(run):
         raise AssertionError("penguin-perfmodel did not provide the requested Kanata trace")
     if not run.trace.startswith("Kanata\t0004\n") or not _PC.search(run.trace):
         raise AssertionError("penguin-perfmodel provided an invalid Kanata trace")
-    traced = Counter(_DMA.findall(run.trace))
+    commands = _DMA.findall(run.trace)
+    traced = Counter(name for name, _ in commands if name != "wait")
     if sum(traced.values()) != run.units["DMA0"]["instructions"]:
         raise AssertionError("traced DMA commands differ from the model's DMA0 instruction count")
     listed = Counter(row["op"] for row in run.dma)
     if any(traced[key] != listed[key] for key in ("load", "store")):
         raise AssertionError("penguin-perfmodel's DMA transfer list differs from its trace")
+    check_dma_order(commands, run.dma)
     return listed
+
+
+def check_dma_order(commands, rows):
+    """Refuse a transfer that needs the bytes of an earlier one before its wait, at either end, however slow the memory is.
+
+    DMA.scala sends the requests in order, and a store has read VMEM before the next command starts. So only what a load
+    writes in VMEM, and what the bus end of any transfer shares with the VMEM end of a later one, can come too late.
+    """
+    rows, flying = iter(rows), {}
+    meet = lambda one, two: one[0] < two[1] and two[0] < one[1]
+    for name, channel in commands:
+        if name == "wait":
+            flying.pop(channel, None)
+        if name not in ("load", "store"):
+            continue
+        row = next(rows)
+        near, far = ((at, at + row["bytes"]) for at in (penguin_model.VMEM_BUS_BASE + row["vmem"], row["addr"]))
+        for before, own, bus in (earlier for channel in flying.values() for earlier in channel):
+            if before == "load" and (meet(own, near) or meet(own, far)) or "load store" != f"{before} {name}" and meet(bus, near):
+                raise AssertionError(f"DMA {name} of {row['addr']:#x} and VMEM {row['vmem']:#x} does not wait for a {before} "
+                                     f"of the same bytes (cycle {row['cycle']})")
+        flying.setdefault(channel, []).append((name, near, far))
 
 
 def _jal_x0(imm: int) -> int:
