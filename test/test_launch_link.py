@@ -1,6 +1,8 @@
 """Join images made of a few real instruction words, and refuse the joins that would run wrong."""
 import os
+from dataclasses import replace
 from pathlib import Path
+import re
 import struct
 from types import SimpleNamespace
 
@@ -10,9 +12,10 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, join_images, launch_groups, link_launch, moved_transfers, place_launches)
+    SLOT_BYTES, WINDOW, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch, moved_transfers,
+    place_launches)
 
-BASE = 0x90000000
+BASE, BANK = 0x90000000, 256 << 10
 GRAPH = """
 func.func private @a(tensor<32x32xbf16>) -> tensor<32x32xbf16>
 func.func private @host(tensor<32x32xbf16>) -> tensor<32x32xbf16>
@@ -79,6 +82,12 @@ def transfers(design, code):
     return found
 
 
+def link(calls, images, design, constants=frozenset(), end=0):
+    """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
+    table, _ = place_launches([calls], images, dict.fromkeys(images, (set(), [(0, WINDOW.capacity_bytes)])), constants, end)
+    return link_launch(calls, images, design, table)
+
+
 @pytest.fixture
 def linked(design):
     module = ir.parse(GRAPH)
@@ -91,7 +100,7 @@ def test_adjacent_images_share_one_launch_and_a_stored_tensor(design, linked):
     calls, images, _ = linked
     groups = launch_groups(calls, images, 1 << 17, design)
     assert groups == [calls[:2], calls[2:3], calls[3:]]
-    launch = link_launch(groups[0], images, design)
+    launch = link(groups[0], images, design)
     slot = [BASE + SLOT_BYTES * i for i in range(3)]
     load, store = "DMA_LOAD_ANY", "DMA_STORE_ANY"
     assert transfers(design, launch.code) == [
@@ -106,7 +115,7 @@ def test_adjacent_images_share_one_launch_and_a_stored_tensor(design, linked):
 
 def test_a_launch_of_one_image_keeps_its_words(design, linked):
     calls, images, _ = linked
-    launch = link_launch(calls[3:], images, design)
+    launch = link(calls[3:], images, design)
     assert launch.code == images["a"][0].code and launch.ports[0] == {
         role: images["a"][0].abi[role] for role in ("inputs", "outputs")}
 
@@ -131,14 +140,14 @@ def test_a_wait_that_the_move_drops_is_refused(design, linked, monkeypatch):
 
     monkeypatch.setattr(launch_link, "move_ports", dropping)
     with pytest.raises(ValueError, match="image a, DMA order check failed"):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 def test_a_transfer_outside_the_ports_is_refused(design, linked):
     calls, images, _ = linked
     images["a"][0].abi["outputs"][0]["address"] += 8192
     with pytest.raises(ValueError, match="leaves the image's ports"):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 NOP = "ADDI", dict(rd=0, rs1=0, immediate=0)
@@ -170,12 +179,12 @@ def test_words_that_a_move_could_break_are_refused(design, linked, early, late, 
     calls, images, _ = linked
     images["a"] = program(design, 1, early=early, late=late), None
     with pytest.raises(ValueError, match=message):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 def test_the_record_rebuilds_the_launch(design, linked):
     calls, images, _ = linked
-    launch = link_launch(calls[:2], images, design)
+    launch = link(calls[:2], images, design)
     members = [(name, images[name][0].code, images[name][0].abi) for name in launch.record["images"]]
     assert join_images(members, launch.record["addresses"], design) == launch.code
     assert join_images(members[::-1], launch.record["addresses"][::-1], design) != launch.code
@@ -191,23 +200,23 @@ def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
     calls, images, _ = linked
     images["b"][0].abi["inputs"][0]["layout"] = "row_major"
     moves = {}
-    slots = launch_link.ConstantSlots(calls[0].arguments, 0xC0000000, moves)
+    constants, end = frozenset(calls[0].arguments), 0xC0000000
     assert launch_groups(calls, images, 1 << 17, design, moves)[:2] == [calls[:1], calls[1:2]]
-    assert launch_groups(calls, images, 1 << 17, design, moves, slots)[0] == calls[:2]
-    slots.add(calls[:2], images)
-    launch = link_launch(calls[:2], images, design, slots)
+    assert launch_groups(calls, images, 1 << 17, design, moves, constants)[0] == calls[:2]
+    launch = link(calls[:2], images, design, constants, end)
+    first = end - 2 * SLOT_BYTES
     load, store = "DMA_LOAD_ANY", "DMA_STORE_ANY"
-    assert transfers(design, launch.code) == [(load, slots.base), (store, BASE), (load, slots.base + SLOT_BYTES),
+    assert transfers(design, launch.code) == [(load, first), (store, BASE), (load, first + SLOT_BYTES),
                                               (load, BASE), (store, BASE + SLOT_BYTES)]
-    assert not launch.inputs and [port["address"] for _, port in launch.constants] == [slots.base, slots.base + SLOT_BYTES]
+    assert not launch.inputs and [port["address"] for _, port in launch.constants] == [first, first + SLOT_BYTES]
 
 
 def test_an_image_that_reads_one_tensor_twice_gets_both_ports(design):
     module = ir.parse(GRAPH.replace("@b(%x, %0)", "@b(%0, %0)"))
     calls = list(ir.entry_function(module).body.block.ops)[:-1]
     images = {"a": (program(design, 1), None), "b": (program(design, 2), None)}
-    assert [port["address"] for _, port in link_launch(calls[1:2], images, design).inputs] == [BASE, BASE + 2048]
-    joined = link_launch(calls[:2], images, design)
+    assert [port["address"] for _, port in link(calls[1:2], images, design).inputs] == [BASE, BASE + 2048]
+    joined = link(calls[:2], images, design)
     assert [address for _, address in transfers(design, joined.code)][2:4] == [BASE + SLOT_BYTES] * 2
 
 
@@ -217,7 +226,7 @@ def test_a_reader_at_the_head_of_a_loop_is_refused(design, linked):
     length = len(program(design, 1).code) // 4 - 3
     images["a"] = program(design, 1, first=[store], late=[branch(-1 - length), NOP]), None
     with pytest.raises(ValueError, match="SW reads a DRAM address"):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 @pytest.mark.parametrize("end, message", [
@@ -229,7 +238,7 @@ def test_an_image_must_end_with_its_completion(design, linked, end, message):
     calls, images, _ = linked
     images["a"] = program(design, 1, end=end), None
     with pytest.raises(ValueError, match=message):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 def test_a_store_in_flight_at_a_seam_is_refused(design, linked):
@@ -238,7 +247,7 @@ def test_a_store_in_flight_at_a_seam_is_refused(design, linked):
     images["a"] = program(design, 1, wait_store=False), None
     images["b"] = program(design, 2, late=[("DMA_WAIT_ANY", dict(channel=1))]), None
     with pytest.raises(ValueError, match="image a, DMA order check failed"):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 def test_a_result_that_is_read_too_soon_at_a_seam_is_refused(design, linked):
@@ -246,13 +255,13 @@ def test_a_result_that_is_read_too_soon_at_a_seam_is_refused(design, linked):
     images["a"] = program(design, 1, late=[("LW", dict(rd=5, rs1=0, immediate=0))]), None
     images["b"] = program(design, 2, first=[("ADDI", dict(rd=6, rs1=5, immediate=0))]), None
     with pytest.raises(ValueError, match="floor violation in the launch of a, b: "):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 def test_a_port_takes_as_many_slots_as_it_needs(design, linked):
     calls, images, _ = linked
     images["a"][0].abi["outputs"][0]["bytes"] = 2 * SLOT_BYTES
-    assert link_launch(calls[:2], images, design).record["addresses"][1] == [BASE, BASE + SLOT_BYTES, BASE + 3 * SLOT_BYTES]
+    assert link(calls[:2], images, design).record["addresses"][1] == [BASE, BASE + SLOT_BYTES, BASE + 3 * SLOT_BYTES]
 
 
 def test_an_image_that_reads_one_tensor_in_two_layouts_runs_alone(design):
@@ -310,10 +319,10 @@ def test_an_image_whose_addresses_cannot_be_followed_runs_alone(design, linked, 
     assert groups == [[calls[0]], [calls[1]], calls[2:]]
     line, = capsys.readouterr().out.splitlines()
     assert line.startswith("image b runs alone, ") and line.endswith(reason)
-    alone = link_launch(groups[1], images, design)
+    alone = link(groups[1], images, design)
     assert alone.code == images["b"][0].code and [port["address"] for _, port in alone.inputs] == [BASE, BASE + 2048]
     with pytest.raises(ValueError, match="image b, "):
-        link_launch(calls[:2], images, design)
+        link(calls[:2], images, design)
 
 
 def test_a_completion_in_a_delay_slot_runs_alone(design, linked, capsys):
@@ -334,7 +343,7 @@ def test_a_jump_forward_joins(design, linked):
     calls, images, _ = linked
     images["a"] = program(design, 1, late=[jump(2), NOP]), None
     assert launch_groups(calls, images, 1 << 17, design)[0] == calls[:2]
-    assert transfers(design, link_launch(calls[:2], images, design).code)[1] == ("DMA_STORE_ANY", BASE + SLOT_BYTES)
+    assert transfers(design, link(calls[:2], images, design).code)[1] == ("DMA_STORE_ANY", BASE + SLOT_BYTES)
 
 
 def test_a_store_that_a_jump_back_reaches_moves(design, linked):
@@ -345,7 +354,7 @@ def test_a_store_that_a_jump_back_reaches_moves(design, linked):
     # The first jump goes to the last one, which goes back to the store, and the second jump leaves.
     images["a"] = program(design, 1, late=[jump(8), NOP, *store, jump(4), NOP, jump(-6), NOP]), None
     assert launch_groups(calls, images, 1 << 17, design)[0] == calls[:2]
-    code = link_launch(calls[:2], images, design).code
+    code = link(calls[:2], images, design).code
     assert transfers(design, code)[1:3] == [("DMA_STORE_ANY", BASE + SLOT_BYTES)] * 2
 
 
@@ -354,7 +363,7 @@ def test_a_jump_over_a_constant_moves_the_one_that_the_store_uses(design, linked
     calls, images, _ = linked
     images["a"] = program(design, 1, early=[jump(words), *[NOP] * (words - 2), UPPER]), None
     assert launch_groups(calls, images, 1 << 17, design)[0] == calls[:2]
-    assert executed(link_launch(calls[:2], images, design).code)[0] == [0, 4096, 0, 4096, 8192]
+    assert executed(link(calls[:2], images, design).code)[0] == [0, 4096, 0, 4096, 8192]
 
 
 @pytest.mark.parametrize("late, stores", [
@@ -368,11 +377,66 @@ def test_an_address_may_be_used_again(design, linked, late, stores):
     calls, images, _ = linked
     images["a"] = program(design, 1, late=late), None
     assert launch_groups(calls, images, 1 << 17, design)[0] == calls[:2]
-    assert executed(link_launch(calls[:2], images, design).code)[0] == [0, 4096, *stores, 0, 4096, 8192]
+    assert executed(link(calls[:2], images, design).code)[0] == [0, 4096, *stores, 0, 4096, 8192]
 
 
 # The first lane that the image loaded, which scalar loads find at four times its VMEM address.
 READ = [("LUI", dict(rd=10, upper_immediate=128)), ("LHU", dict(rd=5, rs1=10, immediate=0)), *[NOP] * 3]
+
+
+STORE_WORD = "SW", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
+
+
+@pytest.mark.parametrize("late, uses", [
+    ([], [2]),
+    # The last tile of bank 2, one that ends a line later, and the first of bank 3.
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0xFF8))], [2]),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VLOAD", dict(destination=0, rs1=10, immediate=0))], [2, 3]),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("VSTORE", dict(source=0, rs1=10, immediate=0xFF9))], [2, 3]),
+    ([("LUI", dict(rd=10, upper_immediate=0xC0)), STORE_WORD], [2, 3]),
+    ([("LUI", dict(rd=4, upper_immediate=0x30)), ("LUI", dict(rd=7, upper_immediate=BASE >> 12)),
+      ("DMA_LOAD_ANY", dict(channel=5, host_address_register=7, local_address_register=4, size_register=9)),
+      ("DMA_WAIT_ANY", dict(channel=5))], [2, 3]),
+    # A slot at four times its index, and a shift that leaves the 32 bits of a register.
+    ([("LUI", dict(rd=10, upper_immediate=0x2F)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], [2]),
+    ([("LUI", dict(rd=10, upper_immediate=0x30)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], [2, 3]),
+    ([("LUI", dict(rd=10, upper_immediate=0x40030)), ("SLLI", dict(rd=10, rs1=10, shift=2)), STORE_WORD], [2, 3]),
+    # An address from data, the last line of VMEM, and one line behind it.
+    ([*READ, ("VLOAD", dict(destination=0, rs1=5, immediate=0))], range(6)),
+    ([("LUI", dict(rd=10, upper_immediate=0x60)), ("VLOAD", dict(destination=0, rs1=10, immediate=0xFF8))], [2, 5]),
+    ([("LUI", dict(rd=10, upper_immediate=0x60)), ("VLOAD", dict(destination=0, rs1=10, immediate=0))], range(6)),
+])
+def test_an_image_names_each_bank_that_it_may_use(design, late, uses):
+    _, own = launch_link._can_move("image", program(design, 1, late=late), design)
+    assert [i for i in range(6) if any(start < (i + 1) * BANK and i * BANK < end for start, end in own)] == [*uses]
+
+
+def test_a_design_with_another_vmem_than_the_model_is_refused(design, monkeypatch):
+    monkeypatch.setattr(launch_link, "WINDOW", replace(WINDOW, capacity_bytes=5 * BANK))
+    with pytest.raises(RuntimeError, match="the design has 1572864 bytes of VMEM, and the exactness model 1310720"):
+        launch_link._can_move("image", program(design, 1), design)
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_the_next_image_reads_a_tile_from_the_end_of_vmem(design, linked, short):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    calls, images, _ = linked
+    call_blocks = launch_link._tool("call_blocks").call_blocks
+    members = [(name, call_blocks(design, image.code)[0] if short else image.code, image.abi)
+               for name, (image, _) in images.items()]
+    memory, results = bytes(at * 31 % 253 for at in range(4 * SLOT_BYTES)), []
+    # An ADDI leads back from the first address behind the banks.
+    for place in BASE + SLOT_BYTES, WINDOW.end - 2048:
+        code = join_images(members, [[BASE, place], [BASE, place, BASE + 2 * SLOT_BYTES]], design)
+        run, after = run_at(code, BASE, memory, max_cycles=200_000)
+        assert run.halt == "ecall"
+        results.append(after[2 * SLOT_BYTES:])
+    assert results[0] == results[1] and results[1][:2048] == memory[:2048]
+    assert {row["mem"] for row in run.dma} == {"dram", "vmem"}
+    assert after[SLOT_BYTES:2 * SLOT_BYTES] == memory[SLOT_BYTES:2 * SLOT_BYTES]
+
+
 # Three rounds of a counter.
 LANES = [("ADDI", dict(rd=6, rs1=0, immediate=0)), ("ADDI", dict(rd=6, rs1=6, immediate=1)),
          ("SLTIU", dict(rd=8, rs1=6, immediate=3)), ("BNE", dict(branch(-2)[1], rs1=8, rs2=0)), NOP]
@@ -391,7 +455,7 @@ def test_a_branch_on_data_joins_when_both_ways_meet(design, linked, between):
     calls, images, _ = linked
     images["a"] = program(design, 1, early=between), None
     assert launch_groups(calls, images, 1 << 17, design)[0] == calls[:2]
-    code = link_launch(calls[:2], images, design).code
+    code = link(calls[:2], images, design).code
     lengths = set()
     for byte in b"\0\1":
         places, after, length = executed(code, bytes([byte]) * 2048 + bytes((1 << 16) - 2048))
@@ -513,7 +577,7 @@ def test_a_looped_image_joins_its_neighbors(design, following, first, second):
     calls, images = loops(design, following)
     assert launch_groups(calls, images, 1 << 17, design) == [calls]
     tiles = b"".join(bytes([n]) * SIZE for n in (1, 2))
-    places, after, _ = executed(link_launch(calls, images, design).code, tiles.ljust(1 << 16, b"\0"))
+    places, after, _ = executed(link(calls, images, design).code, tiles.ljust(1 << 16, b"\0"))
     # Each loop loads and stores one tile a round, and the ports of a range keep their distance.
     assert places[:4] == [0, 4096, 2048, 8192] and after[4096:][:SIZE] + after[8192:][:SIZE] == tiles
     assert places[4:6] == [first, second]
@@ -527,7 +591,7 @@ def test_a_tensor_in_another_piece_starts_the_next_launch(design, following):
     calls, images = loops(design, following)
     assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 1]
     with pytest.raises(ValueError, match="needs a tensor of the launch in another place"):
-        link_launch(calls, images, design)
+        link(calls, images, design)
 
 
 @pytest.mark.parametrize("following, loads", [
@@ -536,7 +600,7 @@ def test_a_tensor_in_another_piece_starts_the_next_launch(design, following):
 def test_a_port_uses_its_place_inside_an_earlier_range(design, following, loads):
     calls, images = loops(design, following)
     assert launch_groups(calls, images, 1 << 17, design) == [calls]
-    launch = link_launch(calls, images, design)
+    launch = link(calls, images, design)
     tiles = b"".join(bytes([n]) * SIZE for n in (1, 2))
     places, after, _ = executed(launch.code, tiles.ljust(1 << 16, b"\0"))
     assert places[4:] == [*loads, 12288, 12288, 16384]
@@ -551,7 +615,7 @@ def test_a_port_without_an_addi_needs_a_whole_slot(design, following):
     calls, images = loops(design, following)
     assert [len(group) for group in launch_groups(calls, images, 1 << 17, design)] == [1, 2]
     with pytest.raises(ValueError, match="does not use its slot"):
-        link_launch(calls, images, design)
+        link(calls, images, design)
 
 
 FIXED = [("SW", dict(rs1=0, rs2=7, immediate_low=0, immediate_high=0))]  # An image with this word cannot move.
@@ -568,8 +632,8 @@ def test_one_lui_reads_a_tensor_that_an_earlier_launch_stored(design, late, foll
     calls, images = loops(design, "\n  ".join(rows))
     images["first"], calls, moves = (program(design, 1, late=late), None), calls[1:], {}
     groups = launch_groups(calls, images, 1, design, moves)
-    placed, reads = place_launches(groups, images, moves)
-    launches = [link_launch(group, images, design, None, placed[number], reads) for number, group in enumerate(groups)]
+    table, _ = place_launches(groups, images, moves)
+    launches = [link_launch(group, images, design, table) for group in groups]
     assert [len(launch.relayed) for launch in launches] == relayed
     for before, after, held in zip(launches, launches[1:], relayed[1:], strict=False):
         (_, store), loads = transfers(design, before.code)[-1], transfers(design, after.code)[:-1]
@@ -587,7 +651,7 @@ def test_a_first_image_without_an_addi_for_a_port_inside_its_range_runs_alone(de
     calls, images["loop"] = list(ir.entry_function(ir.parse(text.replace("NEXT", ones("%z")))).body.block.ops)[:-1], (wide, None)
     groups = launch_groups(calls, images, 1 << 17, design)
     assert [len(group) for group in groups] == [1, 2]
-    assert link_launch(groups[0], images, design).code == wide.code
+    assert link(groups[0], images, design).code == wide.code
 
 
 def test_equal_code_with_other_ranges_is_followed_again(design):
@@ -637,14 +701,14 @@ def test_places_that_overlap_are_refused(design, monkeypatch):
 
     monkeypatch.setattr(launch_link._Places, "add", close)
     with pytest.raises(ValueError, match="two tensors of a launch overlap"):
-        link_launch(calls, images, design)
+        link(calls, images, design)
 
 
 def test_ports_that_overlap_in_one_range_are_refused(design):
     calls, images = loops(design, then("%x, %y"))
     images["loop"][0].abi["inputs"][1]["address"] -= SIZE // 2
     with pytest.raises(ValueError, match="two tensors of a launch overlap"):
-        link_launch(calls, images, design)
+        link(calls, images, design)
 
 
 def test_a_loop_whose_abi_names_no_range_runs_alone(design, capsys):
@@ -657,14 +721,14 @@ def test_a_loop_whose_abi_names_no_range_runs_alone(design, capsys):
 def test_a_range_moves_as_one_piece(design, monkeypatch):
     calls, images = loops(design, then("%x, %y"))
     members = [("loop", images["loop"][0].code, images["loop"][0].abi)] * 2
-    addresses = link_launch(calls, images, design).record["addresses"]
+    addresses = link(calls, images, design).record["addresses"]
     apart = [addresses[0], [addresses[1][0], addresses[1][1] + SLOT_BYTES, *addresses[1][2:]]]
     with pytest.raises(ValueError, match="the ports of one range move apart"):
         join_images(members, apart, design)
     move = launch_link.move_ports
     monkeypatch.setattr(launch_link, "move_ports", lambda code, *rest: ([w for w, in struct.iter_unpack("<I", code)], move(code, *rest)[1]))
     with pytest.raises(ValueError, match="does not use its slot"):
-        link_launch(calls, images, design)
+        link(calls, images, design)
 
 
 def test_a_constant_moves_with_the_addresses_that_it_reaches(design):
@@ -674,7 +738,7 @@ def test_a_constant_moves_with_the_addresses_that_it_reaches(design):
     calls, images = loops(design, then("%x, %y"), streamed=streamed, output=output,
                           bases=([*constant(18, streamed), upper], [NOP, lower]))
     assert launch_groups(calls, images, 1 << 17, design) == [calls]
-    places, _, _ = executed(link_launch(calls, images, design).code)
+    places, _, _ = executed(link(calls, images, design).code)
     assert places == [0, 4096, 2048, 8192, 0, 12288, 2048, 16384]
 
 
@@ -739,7 +803,7 @@ def test_the_walk_lists_the_transfers_that_the_words_run(design, value, compare)
 def test_a_range_takes_as_many_slots_as_it_needs(design):
     calls, images = loops(design, then("%x, %y"), output=BASE + 4 * SIZE)
     images["loop"][0].abi["loop"]["streamed_bytes"] = 3 * SIZE
-    assert link_launch(calls, images, design).record["addresses"][0] == [
+    assert link(calls, images, design).record["addresses"][0] == [
         BASE, BASE + SIZE, BASE + 8192, BASE + 8192 + SLOT_BYTES]
 
 
@@ -749,14 +813,14 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
 
     calls, images, _ = linked
     call_blocks = launch_link._tool("call_blocks").call_blocks
-    plain, called = link_launch(calls[:2], images, design), {}
+    plain, called = link(calls[:2], images, design), {}
     for name, (image, group) in images.items():
         code, record, _ = call_blocks(design, image.code)
         assert len(record["calls"]) == len(image.abi["inputs"]) + 1
         called[name] = SimpleNamespace(code=code, abi=image.abi), group
         assert launch_link._can_move(name, called[name][0], design) == launch_link._can_move(name, image, design)
     assert launch_groups(calls, called, 1 << 17, design) == launch_groups(calls, images, 1 << 17, design)
-    launch = link_launch(calls[:2], called, design)
+    launch = link(calls[:2], called, design)
     assert launch.record["addresses"] == plain.record["addresses"]
     # One jump and its NOP stand in place of the two words that publish the completion of the first image.
     assert len(launch.code) == sum(len(called[name][0].code) for name in "ab")
@@ -767,3 +831,234 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
         found.append((after, [sorted((row["op"], row["addr"] + at) for row in run.dma[start:start + 2048 // size]
                                      for at in range(0, size, 32)) for start in range(0, len(run.dma), 2048 // size)]))
     assert found[0] == found[1]
+
+
+def test_tiles_in_vmem_serve_later_launches_and_their_places_the_next_tiles(design):
+    """Image a copies its input, and image b its second one, so a wrong tile shows in the last result."""
+    from atlas_mlir.exactness.penguin_model import bus_target, run_at
+
+    tile = "tensor<32x32xbf16>"
+    module = ir.parse(f"""
+func.func private @a({tile}) -> {tile}
+func.func private @b({tile}, {tile}) -> {tile}
+func.func @main(%x: {tile}, %y: {tile}) -> ({tile}, {tile}, {tile}) {{
+  %0 = func.call @a(%x) : ({tile}) -> {tile}
+  %1 = func.call @a(%y) : ({tile}) -> {tile}
+  %2 = func.call @b(%x, %y) : ({tile}, {tile}) -> {tile}
+  %3 = func.call @b(%0, %1) : ({tile}, {tile}) -> {tile}
+  %4 = func.call @b(%3, %0) : ({tile}, {tile}) -> {tile}
+  %5 = func.call @a(%3) : ({tile}) -> {tile}
+  %6 = func.call @a(%4) : ({tile}) -> {tile}
+  %7 = func.call @b(%4, %6) : ({tile}, {tile}) -> {tile}
+  func.return %2, %5, %7 : {tile}, {tile}, {tile}
+}}""")
+    calls = list(ir.entry_function(module).body.block.ops)[:-1]
+    images, groups = {"a": (program(design, 1), None), "b": (program(design, 2), None)}, [calls[:3], calls[3:7], calls[7:]]
+    table, _ = place_launches(groups, images, {name: launch_link._can_move(name, image, design)
+                                               for name, (image, _) in images.items()})
+    launches = [link_launch(group, images, design, table) for group in groups]
+    places = [table[call, len(call.arguments)] for call in calls]
+    kept = launch_link.KEPT
+    assert [source for _, source in places] == [kept, kept, None, kept, kept, None, kept, None]
+    # The last one stands where %3 was until the image before it.
+    assert [at - WINDOW.base for at, source in places if source] == [8192, 2048, 0, 4096, 0]
+    x, y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
+    _, window = bus_target(WINDOW.base, WINDOW.capacity_bytes)
+    for handed_on in True, False:
+        banks, results = bytes(WINDOW.capacity_bytes), []
+        for launch in launches:
+            memory = bytearray(8 * SLOT_BYTES)
+            for value, port in launch.inputs:
+                at = port["address"] - BASE
+                memory[at:at + 2048] = (x, y)[value.index]
+            run, after = run_at(launch.code, BASE, bytes(memory), max_cycles=200_000, vmem=[(window, banks)],
+                                dump_vmem=[(window, len(banks))])
+            banks = run.vmem[0] if handed_on else banks
+            results += [after[port["address"] - BASE:][:2048] for _, port in launch.outputs]
+        assert (results == [y, y, x]) == handed_on
+
+
+def launches_of(rows, ports, returns):
+    """Return the calls of ROWS on the tiles %x and %y, where an empty row starts the next launch. PORTS has the number of
+    inputs and outputs of each image."""
+    kinds = {name: "({}) -> ({})".format(*(", ".join([PANEL] * n) for n in sizes)) for name, sizes in ports.items()}
+    body = [re.sub(r"= (\w+)(.*)", lambda m: f"= func.call @{m[1]}{m[2]} : {kinds[m[1]]}", row) for row in rows]
+    types = ", ".join([PANEL] * len(returns))
+    calls = iter(ir.entry_function(ir.parse("\n".join([
+        *(f"func.func private @{name}{kind}" for name, kind in kinds.items()),
+        f"func.func @main(%x: {PANEL}, %y: {PANEL}) -> ({types}) {{", *body,
+        f"func.return {', '.join(returns)} : {types}", "}"]))).body.block.ops)
+    groups = [[]]
+    for row in rows:
+        groups[-1].append(next(calls)) if row else groups.append([])
+    return groups
+
+
+def run_launches(launches, *inputs):
+    """Run LAUNCHES on Penguin, each with VMEM as the one before left it. Return the tiles that each stores in DRAM."""
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    vmem, results = bytes(WINDOW.capacity_bytes), []
+    for launch in launches:
+        memory = bytearray(8 * SLOT_BYTES)
+        for value, port in launch.inputs:
+            at = port["address"] - BASE
+            memory[at:at + SIZE] = inputs[value.index]
+        run, after = run_at(launch.code, BASE, bytes(memory), max_cycles=200_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
+        assert run.halt == "ecall"
+        vmem = run.vmem[0]
+        results.append([after[port["address"] - BASE:][:SIZE] for port in launch.stored])
+    return results
+
+
+X, Y = (bytes(at * step % 253 for at in range(2048)) for step in (31, 37))
+
+
+def test_a_tile_waits_on_bytes_that_no_image_uses_meanwhile(design):
+    """Image one copies its input and image two its second one. Image own writes the first KB of banks 0 and 3 besides."""
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), own=(1, 1), two=(2, 1)), ["%r", "%c"])
+    writes = [word for bank in (0, 3) for word in (("LUI", dict(rd=10, upper_immediate=bank << 4)),
+                                                   ("VSTORE", dict(source=0, rs1=10, immediate=0)), *[NOP] * 40)]
+    images = dict(one=(program(design, 1), None), own=(program(design, 1, late=writes), None), two=(program(design, 2), None))
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    assert {name: sorted({start // BANK for start, _ in own}) for name, (_, own) in moves.items()} == dict(
+        one=[2], own=[0, 2, 3], two=[2])
+    table, _ = place_launches(groups, images, moves)
+    tile = (groups[0][1], 1), (groups[2][0], 1)
+    assert [table[port] for port in tile] == [(WINDOW.base + SIZE, launch_link.KEPT)] * 2
+    # Planted, the same tile in the bytes that image own writes, right behind them, and where image own holds its input.
+    for at, right in (SIZE, True), (0, False), (1024, True), (3 * BANK, False), (2 * BANK, False):
+        placed = table | dict.fromkeys(tile, (WINDOW.base + at, launch_link.KEPT))
+        results = run_launches([link_launch(group, images, design, placed) for group in groups], X, Y)
+        assert (results == [[Y], [Y], [X]]) == right
+        if right:
+            check_kept(groups, images, placed, moves)
+        else:
+            with pytest.raises(ValueError, match="runs over a tile that waits in VMEM"):
+                check_kept(groups, images, placed, moves)
+
+
+def test_a_tile_is_whole_until_something_takes_its_bytes(design):
+    """Image two reads %a last, and a launch that ends right there still has it."""
+    ports = dict(one=(1, 1), own=(1, 1), two=(2, 1))
+    late = lambda line: [("LUI", dict(rd=10, upper_immediate=line >> 12)), ("VSTORE", dict(source=0, rs1=10, immediate=line & 0xFFF))]
+    groups = launches_of(["%a = one(%x)", "%b = two(%a, %y)", "%c = own(%y)", "%d = one(%y)", "", "%e = two(%b, %d)"], ports, ["%c", "%e"])
+    images = dict(one=(program(design, 1), None), two=(program(design, 2), None))
+    kept, whole = launch_link.KEPT, (0, SIZE, False)
+    tile = lambda *uses, at: dict.fromkeys(uses, (WINDOW.base + at, kept))
+    (one, two, own, last), (reader,) = groups
+    check = lambda table: check_kept(groups, images, table, {
+        name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()})
+    table = {(call, i): (BASE, None) for call in (one, two, own, last, reader) for i in range(3)} | tile((one, 1), (two, 0), at=0)
+    for line, there in ((None, [whole]), (SIZE // 32, [whole]), (0, []), (0x60000, [])):
+        # The last one leaves VMEM, so the walk does not know which bytes it takes.
+        images["own"] = program(design, 1, late=() if line is None else late(line)), None
+        assert check(table)[0] == (*there,)
+    images["own"] = images["one"]
+    # %d takes the bytes of %a or the ones behind it, and waits for the next launch.
+    for at, there in ((0, []), (1024, []), (SIZE, [whole])):
+        placed = table | tile((last, 1), (reader, 1), at=at)
+        assert check(placed) == {0: (*there, (at, SIZE, True)), 1: ((at, SIZE, False),)}
+    # An access that the walk does not know may touch a tile that still has a reader.
+    images["two"] = program(design, 2, late=late(0x60000)), None
+    with pytest.raises(ValueError, match="image two runs over a tile that waits in VMEM"):
+        check(table)
+
+
+BYTE = "SB", dict(rs1=10, rs2=0, immediate_high=0, immediate_low=0)
+
+
+@pytest.mark.parametrize("late, first, places", [
+    ([*constant(10, 5000), BYTE], 5000, {2048: True, 4096: False}),
+    # The second round of a loop writes this byte, and the first one byte 3,976.
+    ([*constant(10, 3976), *constant(11, 0), *constant(12, 2), BYTE, ("ADDI", dict(rd=11, rs1=11, immediate=1)), NOP,
+      ("BNE", dict(branch(-3)[1], rs1=11, rs2=12)), ("ADDI", dict(rd=10, rs1=10, immediate=1024))], 3976, {0: True, 4096: False}),
+    # A DMA to byte 2,052 takes whole lines from byte 2,048 on.
+    ([*constant(4, 513), *constant(7, BASE), ("DMA_LOAD_ANY", dict(
+        channel=5, host_address_register=7, local_address_register=4, size_register=9)), ("DMA_WAIT_ANY", dict(channel=5))],
+     2048, {0: True, 32: False})])
+def test_an_image_that_writes_a_byte_of_a_tile_in_its_bank_is_refused(design, late, first, places):
+    """Image own writes some bytes of bank 0 itself, the first one at FIRST, where a tile waits for image two."""
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "", "%b = own(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), own=(1, 1), two=(2, 1)), ["%r", "%c"])
+    images = dict(one=(program(design, 1), None), own=(program(design, 1, late=late), None), two=(program(design, 2), None))
+    moves = {name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()}
+    assert moves["own"][1][0][0] == first and X[904]
+    table, _ = place_launches(groups, images, moves)
+    tile = (groups[0][1], 1), (groups[2][0], 1)
+    for at, right in places.items():
+        placed = table | dict.fromkeys(tile, (WINDOW.base + at, launch_link.KEPT))
+        assert (run_launches([link_launch(group, images, design, placed) for group in groups], X, Y) == [[Y], [Y], [X]]) == right
+        if right:
+            check_kept(groups, images, placed, moves)
+        else:
+            with pytest.raises(ValueError, match="image own runs over a tile that waits in VMEM"):
+                check_kept(groups, images, placed, moves)
+
+
+def test_the_walk_knows_the_bytes_of_every_access(design):
+    """Register 10 holds 4,098, which is a byte for a scalar access and a word for the others. Register 11
+    holds 33, a size that Penguin refuses and that this step takes as it is. Nothing sets register 5."""
+    transfer = dict(channel=5, local_address_register=10, host_address_register=7, size_register=9)
+    accesses = [
+        ("VLOAD", dict(rs1=0), (0, 1024)), ("VLOAD", dict(rs1=10), (16384, 17408)), ("VLOAD", dict(rs1=5), None),
+        ("VSTORE", dict(rs1=0), (0, 1024)), ("VSTORE", dict(rs1=10, immediate=0xFFF), (16256, 17280)),
+        ("DMA_LOAD_ANY", transfer, (16384, 18432)), ("DMA_STORE_ANY", transfer, (16384, 18432)),
+        ("DMA_LOAD_ANY", transfer | dict(size_register=11), (16384, 16417)),
+        ("SB", dict(rs1=10, immediate_low=1), (4099, 4100)), ("SB", dict(rs1=10, immediate_high=127, immediate_low=29), (4095, 4096)),
+        ("SH", dict(rs1=10), (4098, 4100)), ("SW", dict(rs1=10), (4096, 4100)),
+        *((name, dict(rs1=10, immediate=3), (4100, 4104)) for name in ("LB", "LBU", "LH", "LHU", "LW", "SELD"))]
+    rows = {row["id"]: row for row in design.isa["instructions"]}
+    fields = {name: dict.fromkeys((operand["name"] for operand in row["operands"]), 0) for name, row in rows.items()}
+    assert {name for name, *_ in accesses} == {name for name, row in rows.items() if "local_address_register" in fields[name]
+                                               or any(domain["unit"].startswith("vmem") for domain in row["operand_domains"])}
+    for name, given, span in accesses:
+        image = program(design, 1, late=[*constant(7, BASE), *constant(10, 4098), *constant(11, 33), (name, fields[name] | given)])
+        launch_link._walk(image.code, image.abi, design, spans := set())
+        assert spans == {(0x80000, 0x80800), span}, name
+
+
+def test_two_tiles_that_wait_at_the_same_time_share_no_byte(design):
+    groups = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "", "%c = two(%b, %a)"],
+                         dict(one=(1, 1), two=(2, 1)), ["%r", "%c"])
+    images = dict(one=(program(design, 1), None), two=(program(design, 2), None))
+    table, _ = place_launches(groups, images, moves := dict.fromkeys(images, (set(), [])))
+    check_kept(groups, images, table, moves)
+    kept, (_, one, two), (last,) = launch_link.KEPT, *groups
+    assert table[one, 1] == table[last, 1] == (WINDOW.base + SIZE, kept) and table[two, 1] == (WINDOW.base, kept)
+    planted = table | dict.fromkeys([(one, 1), (last, 1)], (WINDOW.base + 1024, kept))
+    with pytest.raises(ValueError, match="image one runs over a tile that waits in VMEM"):
+        check_kept(groups, images, planted, moves)
+
+
+@pytest.mark.parametrize("place", [(BASE + 8 * SLOT_BYTES, None), (WINDOW.base + SIZE, launch_link.KEPT)], ids=("DRAM", "elsewhere"))
+def test_a_tile_that_is_read_in_vmem_was_stored_there(design, place):
+    groups = launches_of(["%a = one(%x)", "%b = one(%a)"], dict(one=(1, 1)), ["%b"])
+    images, moves = dict(one=(program(design, 1), None)), dict(one=(set(), []))
+    table, _ = place_launches(groups, images, moves)
+    check_kept(groups, images, table, moves)
+    maker, reader = groups[0]
+    assert table[maker, 1] == table[reader, 0] == (WINDOW.base, launch_link.KEPT)
+    with pytest.raises(ValueError, match="image one reads a tile in VMEM that no image has stored there"):
+        check_kept(groups, images, table | {(maker, 1): place}, moves)
+
+
+def test_a_tile_that_stays_in_vmem_ends_no_launch(design, monkeypatch):
+    """The loop reads two tiles as one range, which two images stored each in a slot of its own."""
+    (calls,) = launches_of(["%r = one(%y)", "%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)"],
+                           dict(one=(1, 1), loop=(2, 2)), ["%r", "%c", "%d"])
+    images = dict(one=(program(design, 1), None), loop=(looped(design), None))
+    moves = {}
+    groups = launch_groups(calls, images, 1 << 17, design, moves)
+    assert groups == [calls[:3], calls[3:]]
+    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls]
+    # Planted, the joined launch keeps no tile, so it would not come out again.
+    monkeypatch.setattr(launch_link, "kept_tiles", lambda groups, *rest: kept_tiles(groups, *rest) if len(groups) > 1 else {})
+    assert fill_launches(calls, images, 1 << 17, design, moves) == [calls[:3], calls[3:]]
+    monkeypatch.undo()
+    table, _ = place_launches([calls], images, moves)
+    check_kept([calls], images, table, moves)
+    launch = link_launch(calls, images, design, table)
+    first, second = (table[call, 1] for call in calls[1:3])
+    assert second == (first[0] + SIZE, launch_link.KEPT) and len(launch.kept) == 2
