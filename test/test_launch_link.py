@@ -12,7 +12,7 @@ from merlin.contracts import isa, load_design
 
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
-    SLOT_BYTES, WINDOW, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
+    SLOT_BYTES, WINDOW, WindowFull, check_kept, fill_launches, join_images, kept_tiles, launch_groups, link_launch,
     moved_transfers, odd_inputs, place_launches, reach, symbol)
 
 BASE, BANK = 0x90000000, 256 << 10
@@ -82,12 +82,26 @@ def transfers(design, code):
     return found
 
 
-def link(calls, images, design, constants=frozenset(), end=0):
+def link(calls, images, design, constants=frozenset(), end=0, start=None):
     """Link one launch whose images may use all of VMEM themselves, so that each port has its place in DRAM."""
     moves = {name: (launch_link._can_move(name, image, design)[0], [(0, WINDOW.capacity_bytes)])
              for name, (image, _) in images.items()}
-    table, _ = place_launches([calls], images, moves, constants, end)
+    table, _ = place_launches([calls], images, moves, constants, end, start=start)
     return link_launch(calls, images, design, table)
+
+
+def test_a_launch_that_does_not_fit_below_the_constants_begins_lower(design, linked):
+    calls, images, _ = linked
+    calls, constants = calls[:2], frozenset([calls[0].arguments[0]])
+    # The constant has the last slot, and the launch stores its two tiles in the slots below it.
+    fits, end = link(calls, images, design, constants, BASE + 3 * SLOT_BYTES), BASE + SLOT_BYTES
+    with pytest.raises(WindowFull) as full:
+        link(calls, images, design, constants, end)
+    assert full.value.start == BASE - 2 * SLOT_BYTES
+    lower = link(calls, images, design, constants, end, full.value.start)
+    moved = lambda launch: [address for _, address in transfers(design, launch.code)]
+    assert min(moved(lower)) == full.value.start < BASE and moved(lower) == [at - 2 * SLOT_BYTES for at in moved(fits)]
+    assert len(lower.code) == len(fits.code)
 
 
 @pytest.fixture
