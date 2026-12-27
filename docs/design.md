@@ -22,6 +22,8 @@ Merlin owns the target-neutral parts, which are matching and placement, the chec
 
 This repository owns the capture rules, the cut into images and launches, the lowering of each image, every instruction word, and the buffers of the host regions.
 
+`launch_link.py` also works out from the program which tiles stay in VMEM between images, and chooses the place of each tile, in VMEM or in DRAM. In [Merlin's placed contract](https://github.com/ucb-bar/merlin/blob/004226fe128fecafa5d54b9a4f9a93f9746c3367/docs/lowering.md#program-schedule), a device call completes with its results in host storage, and a backend that keeps something on the device has to show where it stays live. For the host the linked program is one such call. Its launches keep tiles in VMEM only among themselves, `check_kept` shows for each image that nothing else comes to their bytes, and the results are in DRAM when the program returns.
+
 ## Numerics
 
 Each device route declares its arithmetic, and admission refuses inputs outside the declared domain ([FP8 numerical contract](fp8-numerical-contract.md)). MXU1 contractions keep the ascending K32 order, the BF16 rounding after each K32 step, and the final exponent restoration. The [K32 domain proof](already-quantized-k32-domain.md) bounds every readout of admitted operands, and the [PACK scale audit](pack-scale-domain.md) covers the raw scale codes.

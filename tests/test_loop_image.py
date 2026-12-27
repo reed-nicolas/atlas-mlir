@@ -351,6 +351,10 @@ def test_a_loop_holds_its_tiles_past_bank_2_and_its_ports_past_one_frame(tmp_pat
     virtual, abi = lower(tmp_path, tile_ir)
     assert max(slot["address"] for slot in abi["outputs"]) - min(slot["address"] for slot in abi["inputs"]) > 1 << 20
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    # So the linker must keep no tile there while it runs.
+    abi["geometry"] = {"input_base": min(port_addresses(abi))}
+    _, own = _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())
+    assert own[-1][1] > 3 << 18
     ports = [bytes(slot["bytes"]) for slot in abi["inputs"]], [bytes(slot["bytes"]) for slot in abi["outputs"]]
     # Arc wraps at 1 MiB, and straight code keeps to one frame.
     with pytest.raises(ValueError, match="aperture"):
@@ -661,7 +665,8 @@ def test_a_loop_whose_rounds_state_a_bias_tile_can_move(tmp_path, steps):
     # With 31 steps the FP8 tiles end between two multiples of 4 KiB, and 7 rounds have an odd number of bias tiles.
     virtual, abi = lower(tmp_path, rectangle(2, 7, steps, bias="tile"))
     abi["geometry"] = {"input_base": min(port_addresses(abi))}
-    assert _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design()) is not None
+    bare, own = _can_move("loop", SimpleNamespace(code=image(tmp_path, virtual), abi=abi), design())
+    assert bare is not None and own[-1][1] <= 3 << 18
 
 
 def test_a_launch_moves_both_halves_of_each_bias_row(tmp_path):
