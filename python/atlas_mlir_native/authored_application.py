@@ -23,7 +23,8 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import RELAYED, WAITING, launch_groups, link_launch, odd_inputs, only_launched, place_launches, reach, symbol
+from .launch_link import (RELAYED, WAITING, check_kept, fill_launches, link_launch, odd_inputs, only_launched, place_launches, reach,
+                          symbol)
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -1014,7 +1015,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     for name, inputs in odd_inputs(list(block.ops)[:-1], images).items():
         if len((ready := reach(images[name][0], inputs, design)).code) <= capacity:
             images = images | {name: (ready, images[name][1])}
-    groups = launch_groups(list(block.ops)[:-1], images, capacity, design, moves, fixed)
+    groups = fill_launches(list(block.ops)[:-1], images, capacity, design, moves, fixed)
     # The step that only joins tiles into the output, with the parts that `joined_rows` or `turned_rows` returns.
     join, join_source = None, _join_source
     if not direct_ports(case.outputs, returned):
@@ -1028,13 +1029,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     held = {}  # the ports that keep a tile for the join
     end = deployment_ddr({})[0].end
     table, base = ({}, end) if onchip else place_launches(groups, images, moves, fixed, end, join)
+    whole = {} if onchip else check_kept(groups, images, table, moves)
     waiting = {call.results[i - len(call.arguments)] for (call, i), (_, source) in table.items() if source == WAITING}
     arena = bytearray(end - base)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
-        launch = None if name in regions else link_launch(group, images, design, table)
+        launch = None if name in regions else replace(link_launch(group, images, design, table), whole=whole.get(index, ()))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:

@@ -36,7 +36,9 @@ DRAM_BYTES = 64 << 30
 VMEM_BYTES = 6 * (256 << 10)
 VMEM_BUS_BASE = 0x2000_0000
 IMEM_BYTES = 128 << 10
-VMEM_FILL = 0xCD  # VMEM's contents before every launch, nonzero so a read of unwritten VMEM changes results
+# What VMEM holds before the first launch, nonzero so a read of unwritten VMEM can change results. Later launches find what the
+# one before left, but with the ports in VMEM each launch starts with this fill.
+VMEM_FILL = 0xCD
 REGISTER_SEED = 217
 IMAGE_MAX_CYCLES = 100_000_000
 
@@ -175,9 +177,9 @@ def run_dma(data: dict) -> list:
 
 
 def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(), max_cycles: int | None = None, interlocked: bool = False, trace: bool = False,
-                vmem_fill: int | None = VMEM_FILL, binary: Path | None = None, scratch: Path | None = None) -> PenguinRun:
+                vmem_fill: int | bytes | None = VMEM_FILL, binary: Path | None = None, scratch: Path | None = None) -> PenguinRun:
     """Run one launch. dram is (physical address, bytes) pairs; vmem is (byte offset, bytes) pairs, applied after the
-    whole VMEM is filled with vmem_fill (None leaves the model's zero reset). dump_* are (address or offset, length).
+    whole VMEM is filled with the byte vmem_fill, or holds the bytes vmem_fill (None leaves the model's zero reset). dump_* are (address or offset, length).
     REGISTER_SEED initializes the registers and MXU buffers for every launch."""
     if len(program) % 4 or len(program) > IMEM_BYTES:
         raise ValueError("program must be whole 32-bit words that fit IMEM")
@@ -197,7 +199,7 @@ def run_program(program: bytes, *, dram=(), vmem=(), dump_dram=(), dump_vmem=(),
             command += ["-o", str(work / "trace.log")]
         if vmem_fill is not None:
             # In the run's own folder, so nothing is left in scratch after the launch.
-            (work / "vmem-fill.bin").write_bytes(bytes([vmem_fill]) * VMEM_BYTES)
+            (work / "vmem-fill.bin").write_bytes(vmem_fill if isinstance(vmem_fill, bytes) else bytes([vmem_fill]) * VMEM_BYTES)
             command += ["--vmem", f"{work / 'vmem-fill.bin'}@0"]
         for kind, rows in (("dram", dram), ("vmem", vmem)):
             for index, (at, data) in enumerate(rows):

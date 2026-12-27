@@ -18,7 +18,7 @@ from merlin.verification.numerical import load_program
 
 
 def check(image, arguments, goldens, destination, *, runner, runner_sha256, interlocked=False, timeout=120, design=None,
-          signature=None):
+          signature=None, vmem=None):
     runner = Path(runner).resolve(strict=True)
     if verify_runner(runner) != runner_sha256:
         raise ValueError("Penguin runner differs from the selected panel")
@@ -59,6 +59,9 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
             "--json", str(report), "--max-cycles", str(IMAGE_MAX_CYCLES)]
     if interlocked:
         argv.append("--interlocked")
+    if vmem is not None:  # The bytes of VMEM before the run. The file then has those after it.
+        (destination / "vmem.bin").write_bytes(vmem)
+        argv += ["--vmem", "vmem.bin@0", "--dump-vmem", f"vmem.bin@0:{len(vmem)}"]
     with (destination / "penguin.log").open("w") as log:
         result = subprocess.run(argv, cwd=destination, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, timeout=timeout)

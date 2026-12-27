@@ -197,7 +197,7 @@ def vmem_span(configuration, name, operands, value):
     """Return the VMEM bytes (start, end) that an instruction accesses, () if it accesses none, or None if VALUE, which
     returns what a scalar register holds, does not know them.
 
-    Scalar addresses name bytes. Vector and DMA addresses name words, and vector transfers align the start to a line.
+    Scalar addresses name bytes. Vector and DMA addresses name words, and these transfers start with a line.
     """
     line_bytes = configuration["vmem_line_bytes"]
     if name in ("VLOAD", "VSTORE"):
@@ -207,7 +207,8 @@ def vmem_span(configuration, name, operands, value):
         return start, start + configuration["tile"] * line_bytes
     if name in ("DMA_STORE_ANY", "DMA_LOAD_ANY"):
         start, size = value(operands["local_address_register"]), value(operands["size_register"])
-        return None if None in (start, size) else (start * 4, start * 4 + (size & 0x1FFF))
+        return None if None in (start, size) else (
+            first := start * 4 // line_bytes * line_bytes, first + (size & 0x1FFF))
     if name in _SCALAR_ACCESSES:
         if (address := value(operands["rs1"])) is None:
             return None
