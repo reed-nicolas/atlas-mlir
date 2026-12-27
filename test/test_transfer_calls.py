@@ -255,6 +255,16 @@ def test_calls_that_move_other_bytes_stop_the_build(design, place, word):
         check_calls(design, new.old, pack(design, words), ports(4, 4))
 
 
+def test_calls_that_move_the_same_bytes_in_another_order_stop_the_build(design):
+    """Two blocks go to one place in VMEM, or one place in DRAM takes two. No result shows which one was the last."""
+    block = lambda op, slot, row: [lui(4, slot), lui(7, (DRAM >> 12) + row), delay(8), move(op, 0), wait(0)]
+    for one, two in ((block(LOAD, 8, 0), block(LOAD, 8, 1)), (block(STORE, 8, 8), block(LOAD, 9, 8))):
+        first, second = (called(design, straight(last=[*rows[0], *rows[1]])) for rows in ((one, two), (two, one)))
+        assert check_calls(design, first.old, first.new, ports(4, 4)) is None
+        with pytest.raises(ValueError, match="in another order"):
+            check_calls(design, first.old, second.new, ports(4, 4))
+
+
 def test_calls_that_pass_the_cycle_limit_are_refused(design, pair, monkeypatch):
     from atlas_mlir_native.reference_eval.device import penguin
 
