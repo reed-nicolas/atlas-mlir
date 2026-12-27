@@ -75,6 +75,8 @@ python -m pip install -e '.[oot,test]' -r tools/requirements-virtual-evaluator.t
 python -c 'from atlas_mlir.torchao import setup; setup()'
 export ATLAS_TORCHAO_ROOT="$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')"
 export ATLAS_PENGUIN_ROOT=/path/to/penguin-perfmodel
+export MERLIN_OOT_DESIGN=/path/to/merlin/examples/designs/atlas/spec
+export ATLAS_MERLIN_SPEC="$MERLIN_OOT_DESIGN"
 python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"
 cmake -S . -B build -G Ninja \
   -DMLIR_DIR=/path/to/llvm-install/lib/cmake/mlir -DCMAKE_BUILD_TYPE=Release \
