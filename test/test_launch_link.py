@@ -141,7 +141,7 @@ def test_a_wait_that_the_move_drops_is_refused(design, linked, monkeypatch):
         return words, addresses
 
     monkeypatch.setattr(launch_link, "move_ports", dropping)
-    with pytest.raises(ValueError, match="image a, DMA order check failed"):
+    with pytest.raises(RuntimeError, match="DMA_STORE_ANY comes before the wait of an earlier DMA"):
         link(calls[:2], images, design)
 
 
@@ -172,7 +172,7 @@ STORE = "DMA_STORE_ANY", dict(channel=1, host_address_register=7, local_address_
 
 @pytest.mark.parametrize("early, late, message", [
     # A branch on data skips a second LUI, so two different words can set the address of the store.
-    ([on_data(3), NOP, UPPER], [], "a DMA address does not start from a constant"),
+    ([on_data(3), NOP, UPPER], [], "the ways of a branch disagree on the host address register"),
     ([], [branch(2), NOP, ("SW", dict(rs1=0, rs2=7, immediate_low=0, immediate_high=0))], "SW reads a DRAM address"),
     ([], [("ECALL", {}), NOP], "the image has 2 ECALL words and not one"),
     ([], [branch(5), NOP, NOP], "ECALL halts without its completion"),
@@ -336,6 +336,11 @@ def jump(words):
 
 STEP = "ADDI", dict(rd=7, rs1=7, immediate=1024)
 WAIT_STORE = "DMA_WAIT_ANY", dict(channel=1)
+LOAD_OWN = "DMA_LOAD_ANY", dict(channel=2, host_address_register=7, local_address_register=4, size_register=9)
+WAIT_OWN = "DMA_WAIT_ANY", dict(channel=2)
+READ_OWN = "VLOAD", dict(destination=8, rs1=4, immediate=0)
+READ_NEXT, READ_ANY = ("VLOAD", dict(READ_OWN[1], immediate=32)), ("VLOAD", dict(READ_OWN[1], rs1=5))
+LOAD_ANY = LOAD_OWN[0], dict(LOAD_OWN[1], host_address_register=5)
 
 
 @pytest.mark.parametrize("late, reason", [
@@ -504,6 +509,154 @@ LANES = [("ADDI", dict(rd=6, rs1=0, immediate=0)), ("ADDI", dict(rd=6, rs1=6, im
          ("SLTIU", dict(rd=8, rs1=6, immediate=3)), ("BNE", dict(branch(-2)[1], rs1=8, rs2=0)), NOP]
 
 
+@pytest.mark.parametrize("first, then, refused", [
+    # The address in x7 is that of the port in DRAM, and x8 is where the bus has the second tile of VMEM.
+    ("load", "VLOAD", True), ("load", "VSTORE", True), ("store", "VSTORE", True), ("store", "VLOAD", False),
+    ("load", "load", True), ("load", "store", True), ("store", "load", True), ("store", "store", True),
+    # Two DMAs with other bytes of VMEM share only those in DRAM.
+    ("load", "load next", False), ("load", "store next", True), ("store", "load next", True), ("store", "store next", True),
+    ("load next", "load from next", True),
+    ("load", "VLOAD next", False), ("store to next", "VLOAD next", True), ("store to next", "VSTORE", True),
+    ("load from next", "VSTORE next", True), ("load from next", "VLOAD next", False), ("store to next", "load next", True)])
+def test_what_needs_the_bytes_of_a_transfer_comes_after_its_wait(design, linked, first, then, refused):
+    """No run shows a late wait if the model's memory has answered by then."""
+    calls, images, _ = linked
+
+    def word(what, channel):
+        name, _, place = what.partition(" ")
+        local = 5 if place == "next" else 4
+        if name[0] == "V":
+            return name, {"rs1": local, "immediate": 0, "source" if name == "VSTORE" else "destination": 8}
+        return f"DMA_{name.upper()}_ANY", dict(channel=channel, host_address_register=8 if place in ("to next", "from next") else 7,
+                                               local_address_register=local, size_register=9)
+
+    places = [("LUI", dict(rd=8, upper_immediate=0x20081)), ("ADDI", dict(rd=8, rs1=8, immediate=0)),
+              ("LUI", dict(rd=5, upper_immediate=32)), ("ADDI", dict(rd=5, rs1=5, immediate=1024))]
+    waits = [("DMA_WAIT_ANY", dict(channel=channel)) for channel in (2, 3)]
+    for between in [], waits[:1]:
+        images["a"] = program(design, 1, late=[*places, word(first, 2), *between, word(then, 3), *waits[len(between):]]), None
+        code, abi = images["a"][0].code, images["a"][0].abi
+        assert launch_link._tool("check_dma_ring").check_binary(code)["status"] == "PASS"
+        if refused and not between:
+            with pytest.raises(RuntimeError, match=f"{word(then, 3)[0]} comes before the wait of an earlier DMA"):
+                launch_groups(calls, images, 1 << 17, design)
+        else:
+            assert launch_link._walk(code, abi, design)
+
+
+def test_a_second_walk_of_the_same_words_gives_the_same(design):
+    image = program(design, 1)
+    (first, *_), again = [(launch_link._walk(image.code, image.abi, design, spans := set(), sites := {}), spans, sites) for _ in range(2)]
+    assert first == again[0] and all(again)
+    # An address below the first one of the inputs is no constant of a DMA.
+    with pytest.raises(ValueError, match="a DMA address does not start from a constant"):
+        launch_link._walk(image.code, dict(image.abi, geometry={"input_base": BASE + (1 << 24)}), design)
+
+
+@pytest.mark.parametrize("name, field, arg, expected", [
+    ("ANDI", "immediate", -5, -32), ("ORI", "immediate", -5, -5), ("SLTI", "immediate", 5, 1),
+    ("SRLI", "shift", 5, (1 << 27) - 1), ("SRAI", "shift", 5, -1),
+    *((name, "rs2", 6, value) for name, value in [
+        ("SUB", -37), ("AND", 0), ("OR", -27), ("XOR", -27), ("SLT", 1), ("SLTU", 0),
+        ("SLL", -1024), ("SRL", (1 << 27) - 1), ("SRA", -1)])])
+def test_a_known_scalar_decides_whether_a_read_needs_a_wait(design, name, field, arg, expected):
+    op = name, {"rd": 5, "rs1": 5, field: arg & 0xFFF}
+    setup = [*constant(5, -32), *constant(6, 5), *constant(10, expected), op, LOAD_OWN]
+    for kind in "BEQ", "BNE":
+        skip = kind, dict(branch(4)[1], rs1=5, rs2=10)
+        image = program(design, 1, late=[*setup, skip, NOP, READ_OWN, ("DELAY", dict(cycles=40)), WAIT_OWN])
+        with pytest.raises(RuntimeError, match="VLOAD comes before the wait") if kind == "BNE" else nullcontext():
+            assert launch_link._walk(image.code, image.abi, design)
+
+
+@pytest.mark.parametrize("fall, taken", [(32, 48), (48, 32), (48, 64)])
+def test_a_read_after_a_branch_uses_the_address_of_each_way(design, fall, taken):
+    # The load writes bank 2. The branch picks bank 2, 3 or 4 for the read.
+    choose = [on_data(5), NOP, *constant(5, fall << 12), jump(3), NOP, *constant(5, taken << 12)]
+    image = program(design, 1, late=[*READ, LOAD_OWN, *choose, READ_ANY, ("DELAY", dict(cycles=40)), WAIT_OWN])
+    if 32 in (fall, taken):
+        with pytest.raises(RuntimeError, match="VLOAD comes before the wait"):
+            launch_link._walk(image.code, image.abi, design)
+    else:
+        assert launch_link._walk(image.code, image.abi, design, spans := set())
+        assert {(bank * BANK, bank * BANK + 1024) for bank in (3, 4)} <= spans
+
+
+@pytest.mark.parametrize("when", ["before", "during", "twice"])
+def test_a_branch_that_both_ways_take_skips_the_early_read(design, when):
+    # Both ways give x5 and x6 the same value, though the value depends on the input.
+    choose = [on_data(5), NOP, *constant(5, 0), jump(4), *constant(6, 0), *constant(5, 4096), *constant(6, 4096)]
+    setup = [LOAD_OWN, *choose] if when == "during" else [*choose, LOAD_OWN]
+    if when == "twice":
+        # Read a different word, then let another branch change x12 on one of its ways.
+        setup += [("LW", dict(rd=11, rs1=0, immediate=0)), *[NOP] * 3,
+                  ("BNE", dict(branch(3)[1], rs1=11, rs2=0)), NOP, *constant(12, 0)]
+    for kind in "BEQ", "BNE":
+        skip = kind, dict(branch(4)[1], rs1=5, rs2=6)
+        image = program(design, 1, late=[*READ, *setup, skip, NOP, READ_OWN, ("DELAY", dict(cycles=40)), WAIT_OWN])
+        with pytest.raises(RuntimeError, match="VLOAD comes before the wait") if kind == "BNE" else nullcontext():
+            sites = {}
+            assert len(launch_link._walk(image.code, image.abi, design, sites=sites)) == 3
+            assert sum(count.total() for count in sites.values()) == 3
+
+
+def test_one_way_reads_the_lui_so_only_the_lui_moves(design, linked):
+    calls, images, _ = linked
+    early = [*READ, on_data(3), NOP, ("ADDI", dict(rd=6, rs1=7, immediate=0)), ("ADDI", dict(rd=7, rs1=7, immediate=0))]
+    images["b"] = program(design, 2, early=early), None
+    assert launch_groups(calls, images, 1 << 17, design)[0] == calls[:2]
+    code = link(calls[:2], images, design).code
+    for byte in (0, 1):
+        tile = bytes([byte]) * 2048
+        addresses, result, _ = executed(code, tile + bytes((1 << 16) - len(tile)))
+        assert addresses == [0, 4096, 0, 4096, 8192] and result[8192:10240] == tile
+
+
+def test_both_ways_resume_at_the_jump_target_after_a_shared_wait(design):
+    # The jump waits in its delay slot and skips a second transfer on both ways.
+    late = [*READ, LOAD_OWN, on_data(3), NOP, *constant(6, 0), jump(5), WAIT_OWN,
+            LOAD_OWN, READ_OWN, WAIT_OWN, READ_OWN, ("DELAY", dict(cycles=40))]
+    image = program(design, 1, late=late)
+    assert len(launch_link._walk(image.code, image.abi, design)) == 3
+
+
+def test_too_many_register_states_leave_an_image_alone(design, linked, monkeypatch):
+    monkeypatch.setattr(launch_link, "WALK_STATES", 1)
+    calls, images, _ = linked
+    for value in 0, 4096:
+        late = [*READ, *constant(6, 0), on_data(3), NOP, *constant(6, value), LOAD_OWN, WAIT_OWN]
+        images["a"] = program(design, 1, late=late), None
+        assert launch_groups(calls, images, 1 << 17, design)[0] == (calls[:1] if value else calls[:2])
+
+
+def test_a_zero_dma_base_in_a_branch_delay_slot_still_joins(design, linked):
+    calls, images, _ = linked
+    for base in 0, 5:
+        config = "DMA_CONFIG_ANY", dict(channel=0, host_base_register=base)
+        images["a"] = program(design, 1, early=[*READ, on_data(3), config, NOP]), None
+        assert launch_groups(calls, images, 1 << 17, design)[0] == (calls[:1] if base else calls[:2])
+
+
+@pytest.mark.parametrize("late, error, reason", [
+    ([LOAD_OWN, READ_OWN, WAIT_OWN], RuntimeError, "VLOAD comes before the wait of an earlier DMA"),
+    # Two ways of a branch on data that leave the transfers alone, with the wait behind them or behind the access.
+    ([LOAD_OWN, on_data(3), NOP, NOP, WAIT_OWN, READ_OWN], None, ""),
+    ([LOAD_OWN, on_data(3), NOP, NOP, READ_OWN, WAIT_OWN], RuntimeError, "VLOAD comes before the wait of an earlier DMA"),
+    ([LOAD_OWN, on_data(3), WAIT_OWN, NOP, READ_OWN], ValueError,
+     "DMA_WAIT_ANY comes before the two ways of a branch meet"),
+    # One way waits and reads the tile, and the other one reads another tile and waits then. That is right.
+    ([LOAD_OWN, on_data(6), NOP, WAIT_OWN, READ_OWN, jump(4), NOP, READ_NEXT, WAIT_OWN], ValueError,
+     "DMA_WAIT_ANY comes before the two ways of a branch meet"),
+    # The walk does not know every address, and the last one has another fault behind it.
+    ([STORE, READ_ANY, WAIT_STORE], ValueError, "VLOAD at an unknown place in VMEM"),
+    ([LOAD_ANY, WAIT_OWN, READ_OWN], ValueError, "a DMA address does not start from a constant"),
+    ([LOAD_ANY, READ_OWN, WAIT_OWN], RuntimeError, "VLOAD comes before the wait of an earlier DMA")])
+def test_the_walk_refuses_a_late_wait_on_the_ways_that_it_follows(design, late, error, reason):
+    image = program(design, 1, late=late)
+    with pytest.raises(error, match=reason) if error else nullcontext():
+        assert launch_link._walk(image.code, image.abi, design)
+
+
 @pytest.mark.parametrize("between", [
     [*READ, on_data(len(LANES) + 2), NOP, *LANES], [*READ, on_data(4, "BEQ"), NOP, jump(len(LANES) + 2), NOP, *LANES],
     # Each way sets a register of its own, and the delay slot that completes the address belongs to both.
@@ -528,8 +681,8 @@ def test_a_branch_on_data_joins_when_both_ways_meet(design, linked, between):
 
 @pytest.mark.parametrize("early, late, reason", [
     # Only one way changes the address, reads the LUI, or takes a DMA.
-    ([on_data(3), NOP, STEP], [], "a DMA address does not start from a constant"),
-    ([on_data(3), NOP, ("LUI", dict(rd=9, upper_immediate=1))], [], "a DMA size is not known"),
+    ([on_data(3), NOP, STEP], [], "the ways of a branch disagree on the host address register"),
+    ([on_data(3), NOP, ("LUI", dict(rd=9, upper_immediate=1))], [], "the ways of a branch disagree on the size register"),
     ([], [UPPER, on_data(3), NOP, ("ADDI", dict(rd=6, rs1=7, immediate=0)), ("ADDI", dict(rd=7, rs1=7, immediate=0x800)),
           STORE, WAIT_STORE], "one LUI does not state every place of its port or range"),
     ([], [on_data(4), NOP, STORE, WAIT_STORE], "ECALL comes before the two ways of a branch meet"),
@@ -543,15 +696,15 @@ def test_a_branch_on_data_joins_when_both_ways_meet(design, linked, between):
     ([], [on_data(4), NOP, jump(3), NOP, ("ADDI", dict(rd=6, rs1=7, immediate=0)),
           ("SW", dict(rs1=0, rs2=6, immediate_low=0, immediate_high=0))], "SW reads a DRAM address"),
     # Both ways set the same address from a LUI of their own, and a move must change both.
-    ([on_data(5), NOP, UPPER, jump(3), NOP, UPPER], [], "a DMA address does not start from a constant"),
+    ([on_data(5), NOP, UPPER, jump(3), NOP, UPPER], [], "the ways of a branch disagree on the host address register"),
     # The other way reads the LUI.
     ([], [UPPER, on_data(4), NOP, jump(3), NOP, ("ADDI", dict(rd=6, rs1=7, immediate=0)),
           ("ADDI", dict(rd=7, rs1=7, immediate=0x800)), STORE, WAIT_STORE],
      "one LUI does not state every place of its port or range"),
-    # Each way leaves another count, so the next branch is on data too, and it holds a store.
+    # Each way leaves another count, so only one reaches the store.
     ([], [("ADDI", dict(rd=6, rs1=0, immediate=0)), on_data(3), NOP, ("ADDI", dict(rd=6, rs1=0, immediate=1)),
           ("BNE", dict(branch(4)[1], rs1=6, rs2=0)), NOP, STORE, WAIT_STORE],
-     "ECALL comes before the two ways of a branch meet"),
+     "DMA_STORE_ANY comes before the two ways of a branch meet"),
     # A second branch on data comes before the two ways of the first one meet.
     ([], [on_data(4), NOP, jump(6), NOP, on_data(3), NOP, NOP, NOP], "BNE comes before the two ways of a branch meet"),
     ([], [branch(3), on_data(2), NOP], "illegal redirect delay slot"),
@@ -688,7 +841,6 @@ def test_a_port_without_an_addi_needs_a_whole_slot(design, following):
         link(calls, images, design)
 
 
-LOAD_OWN = "DMA_LOAD_ANY", dict(channel=2, host_address_register=7, local_address_register=4, size_register=9)
 @pytest.mark.parametrize("following, odd", [(both("%b, %a"), "%b"), (ones("%b"), "%b"), (ones("%y"), "%y")])
 def test_a_tile_between_two_others_of_a_loop_is_read_with_an_addi(design, following, odd):
     calls, images = loops(design, following, apart=SIZE)
