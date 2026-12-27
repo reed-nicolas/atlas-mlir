@@ -16,6 +16,7 @@ import tempfile
 import traceback
 
 from call_blocks import call_blocks
+from call_runs import call_runs
 from check_compiled_tile import Refused, mxu0_operand_domain
 from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_image, require_floors
 from check_dma_ring import check_binary
@@ -552,7 +553,7 @@ def check_loop(tile_ir, image, abi):
 
 
 def check_calls(design, before, after, abi):
-    """Refuse an image that strict Penguin refuses, BEFORE or AFTER its transfers became calls, or whose results changed.
+    """Refuse an image that strict Penguin refuses, BEFORE or AFTER its transfers became calls, or whose results or moves changed.
 
     A wait behind a call no longer stalls. So strict Penguin runs AFTER with a NOP for each transfer and each wait first,
     and the scheduler has allowed for every longer wait, and `call_blocks` for the link that a call writes. Then it runs
@@ -574,11 +575,17 @@ def check_calls(design, before, after, abi):
                          ("before the calls", before), ("with calls", after)):
         try:
             found.append(_execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600,
-                                          strict=True)[0])
+                                          strict=True))
         except Refused as error:
             raise ValueError(f"the words {which}: {error}") from None
-    if found[1] != found[2]:
+    _, (results, old), (called, new) = found
+    if results != called:
         raise ValueError("the image with calls computes something else")
+    # Random bytes are often NaN, which can hide a wrong address from the results.
+    moves = [Counter((row["op"], row["addr"] + at, row["vmem"] + at) for row in timing["dma"] for at in range(0, row["bytes"], HALF))
+             for timing in (old, new)]
+    if moves[0] != moves[1]:
+        raise ValueError("the image with calls moves other bytes")
 
 
 def check_gather(image, abi, window, scale):
@@ -772,15 +779,19 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
                              f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words.
-        called = places = None
+        called, places, runs = None, None, []
         if placed and context.get("atlas_placement") != "onchip":
             after, called, places = call_blocks(design, image)
+            after, runs, moved = call_runs(design, after, geometry.input_base)
             if len(after) > geometry.imem_bytes:
-                called, places = "the words with calls exceed the instruction memory", None
-            elif places is not None:
+                called, places, runs = "the words with calls exceed the instruction memory", None, []
+            elif places is not None or runs:
                 check_calls(design, image, after, abi)
         if places is not None:
-            called, image = {**called, "calls": len(called["calls"]), "words_before": len(image) // 4}, after
+            called = {"calls": len(called["calls"]), "routines": [moved[pc] for pc in called["routines"]], "words_before": len(image) // 4}
+        if places is not None or runs:
+            places = [moved[pc] for pc in places or range(len(image) // 4)]
+            image = after
             counts = dict(sorted(Counter(name for name, _ in decode_image(design, image)).items()))
             for row in (*acknowledged, *packed.values(), *binary_words.values()):
                 row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
@@ -812,7 +823,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             record["loop_fallback"] = fallback
         if called:
             # The machine IR stands for the words before this step.
-            record["transfer_calls_kept" if places is None else "transfer_calls"] = called
+            record["transfer_calls" if isinstance(called, dict) else "transfer_calls_kept"] = called
+        if runs:
+            record["shared_runs"] = runs
         if group is not None:
             record["connected_image"] = group
         if placed and (dense := dense_inputs(tile_ir)):
