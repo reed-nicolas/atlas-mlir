@@ -274,6 +274,8 @@ def test_the_linker_can_walk_an_instruction_memory_of_exponents(tmp_path, monkey
     share = len(code) / image_capacity(design)["imem_bytes"]
     monkeypatch.setattr(launch_link, "WALK_WORDS", int(launch_link.WALK_WORDS * share))
     assert launch_link._walk(code, abi, design)
+    # Its scalar stores lie in its own banks, so other images of its launch may keep tiles in the rest.
+    assert launch_link.WINDOW not in launch_link._can_move("alone", SimpleNamespace(code=code, abi=abi), design)
     # An image that moves alone is walked again, so words that kept an old address do not pass.
     move = launch_link.move_ports
     moved = [[address + (1 << 20) for address in launch_link.port_addresses(abi)]]

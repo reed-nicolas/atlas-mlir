@@ -2,6 +2,7 @@
 
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, replace
 from functools import partial
 from hashlib import sha256
@@ -39,7 +40,7 @@ from test_image_plan import SILU, SPEC, _framed, _grid, _with_lanes, design, sma
 from test_mixed_matrix_image import ROOT
 from atlas_mlir import deploy_placed, image_graph, image_graph as graph, shared_build, toolchain
 from atlas_mlir.deploy import deploy, digest, Refusal, same_program, verify_placed_kit
-from atlas_mlir.exactness import penguin_model
+from atlas_mlir.exactness import check_model, penguin_model
 from atlas_mlir.exactness.penguin_model import verify_runner
 from atlas_mlir.export_intake import load_inputs, load_saved_program
 from atlas_mlir.image_graph import (DENSE_ROWS, ROOT as DEPLOY, _ends, _launches, _loop_words, _looped, _ordered,
@@ -165,6 +166,54 @@ def test_a_later_launch_reads_a_tensor_that_the_host_never_copies(tmp_path, monk
         record, = exact(root)
         assert record["positive"]["launch_count"] == 2
         verify_placed_kit(root / "kit", json.loads((root / "deploy-status.json").read_text()))
+
+
+@pytest.mark.parametrize("fault", (None, "stray"))
+def test_a_tile_between_two_images_of_a_launch_stays_in_vmem(tmp_path, monkeypatch, straight, fault):
+    capacity, run_at, launches = image_graph.image_capacity, penguin_model.run_at, []
+    monkeypatch.setattr(image_graph, "image_capacity", lambda *args: _framed(capacity(*args), 5))
+
+    class Stages(PlacedStages):
+        def _check_placed(self, context, gate):
+            launches.extend(self.launches)
+            return super()._check_placed(context, gate)
+
+    def stray(*args, **options):
+        """One more bit in the part of banks 3 to 5 that holds no tile."""
+        run, memory = run_at(*args, **options)
+        if options.get("dump_vmem"):
+            run.vmem[0] = run.vmem[0][:-1] + bytes([run.vmem[0][-1] ^ 1])
+        return run, memory
+
+    source = _cumsum(tmp_path / "source", -1)
+    stages = Stages(design, replace(source, fixtures=source.fixtures[:1]), False)
+    if fault:
+        monkeypatch.setattr(penguin_model, "run_at", stray)
+        with pytest.raises(Refusal, match="launch differs from its images run alone"):
+            deploy(source.root, out=tmp_path / "deployment", stages=stages)
+        return
+    out = deploy(source.root, out=tmp_path / "deployment", stages=stages)
+    launch, = launches
+    assert len(launch.symbols) == 2 and len(launch.kept) == 1
+    exact(out)
+
+
+def test_a_deploy_with_its_ports_on_chip_keeps_no_tile_and_passes_the_placed_check(tmp_path):
+    launches = []
+
+    class Stages(PlacedStages):
+        def _check_placed(self, context, gate):
+            launches.extend(self.launches)
+            return super()._check_placed(context, gate)
+
+    source = _cumsum(tmp_path / "source", -1)
+    stages = Stages(design, replace(source, fixtures=source.fixtures[:1]), True)
+    # Every check is through when the kit asks for the tools of the board, which this repository does not have.
+    with pytest.raises(Refusal, match="JTAG requires runner tools from atlascc"):
+        deploy(source.root, out=tmp_path / "deployment", stages=stages, jtag=True)
+    launch, = launches
+    assert not launch.kept and launch.stored == launch.ports[0]["outputs"]
+    assert "PASS positive EXACT; negative executed output MISMATCH" in (tmp_path / "deployment/exact.log").read_text()
 
 
 def boundary(cumsum, x):
@@ -671,9 +720,9 @@ class _TurnedAndRead(_Turned):
 def test_the_host_reads_its_rows_of_a_result_that_a_later_launch_reads_in_place(tmp_path, monkeypatch, apart, hidden):
     count, both = authored_application._result_rows, []
 
-    def rows(value, group, last, joined, formals, seen, relayed=frozenset()):
-        used = count(value, group, last, joined, formals, seen, relayed)
-        if any((value, use.operation) in relayed for use in value.uses):
+    def rows(value, *args):
+        used, table = count(value, *args), args[-1]
+        if any(table.get((use.operation, use.index), (0, None))[1] == launch_link.RELAYED for use in value.uses):
             both.append(used)
             return 0 if hidden else used
         return used
@@ -886,6 +935,143 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+class _Skips(torch.nn.Module):
+    """Each product reads the row before it, so a tile waits while the next image runs."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+        self.more = torch.nn.ModuleList(torch.nn.Linear(32, 32, bias=False) for _ in range(6))
+
+    def forward(self, x):
+        before, x = x, self.linear(x)
+        for layer in self.more:
+            before, x = x, layer(x) * before + before
+        return x * before
+
+
+@pytest.mark.parametrize("early", (False, True))
+def test_a_tile_in_vmem_waits_for_a_later_launch_and_a_wrong_window_is_refused(tmp_path, monkeypatch, apart, early):
+    place, run_at, check = launch_link.place_launches, penguin_model.run_at, PlacedStages._check_placed
+
+    def placed(groups, *args):
+        """If EARLY, one tile takes the place of another that the next image still reads."""
+        (table, base), kept = place(groups, *args), {}
+        calls = [call for group in groups for call in group]
+        for number, call in enumerate(calls):
+            for i, value in enumerate(call.results, len(call.arguments)):
+                if table[call, i][1] == launch_link.KEPT:  # By the images that store it and that read it last.
+                    ports = [(call, i), *((use.operation, use.index) for use in value.uses)]
+                    kept[number, max(calls.index(user) for user, _ in ports)] = ports
+        at = {tile: table[ports[0]][0] for tile, ports in kept.items()}
+        assert any(at[one] == at[two] and one[1] < two[0] for one in kept for two in kept)
+        users = lambda tile: {call for call, _ in kept[tile]}  # The linker refuses two tiles of one image at one place.
+        one, two = next((one, two) for one in kept for two in kept
+                        if one[0] < two[0] == one[1] - 1 and not users(one) & users(two))
+        return table | (dict.fromkeys(kept[two], (at[one], launch_link.KEPT)) if early else {}), base
+
+    def checked(self, context, gate):
+        with monkeypatch.context() as patch:  # Each launch finds banks 3 to 5 as if none had run before it.
+            patch.setattr(penguin_model, "run_at", lambda *args, vmem=(), **options: run_at(*args, **options))
+            with pytest.raises(Refusal, match="launch differs from its images run alone"):
+                check(self, context, gate)
+        shutil.rmtree(context["out"] / "placed")
+        return check(self, context, gate)
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    monkeypatch.setattr(PlacedStages, "_check_placed", check if early else checked)
+    if early:
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, module=_Skips, shapes=[(32, 32)])
+        assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+        return
+    out = _deploy_first(tmp_path, module=_Skips, shapes=[(32, 32)])
+    exact(out)
+
+
+class _Waits(torch.nn.Module):
+    """A tile of the first image waits in VMEM while the image of the other product runs, which keeps none."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+
+    def forward(self, x, z):
+        a, b = self.linear(x), self.third(z)
+        return self.second(a) * a + a, b
+
+
+def test_a_launch_that_keeps_no_tile_cannot_overwrite_one_that_waits(tmp_path, monkeypatch, apart):
+    run_at, check = penguin_model.run_at, PlacedStages._check_placed
+
+    def checked(self, context, gate):
+        kept = [bool(launch.kept) for launch in self.launches]
+        between = next(i for i in range(1, len(kept) - 1) if kept[i - 1:i + 2] == [True, False, True])
+        joined = []
+
+        def writes(*args, **options):
+            run, memory = run_at(*args, **options)
+            joined.append(run)
+            if len(joined) == between + 1:
+                run.vmem[0] = bytes(byte ^ 255 for byte in run.vmem[0])
+            return run, memory
+
+        with monkeypatch.context() as patch:
+            patch.setattr(penguin_model, "run_at", writes)
+            with pytest.raises(Refusal, match="reads a tile in VMEM that no earlier image left there"):
+                check(self, context, gate)
+        shutil.rmtree(context["out"] / "placed")
+        return check(self, context, gate)
+
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    exact(_deploy_first(tmp_path, module=_Waits, shapes=[(64, 32), (32, 32)]))
+
+
+@pytest.mark.parametrize("fault", (False, True))
+def test_a_loaded_program_is_right_for_one_input_and_then_for_another(tmp_path, monkeypatch, apart, fault):
+    """The host program is bound once, and nothing clears DRAM, VMEM, or IMEM between the calls. With FAULT, each launch of
+    the second call finds VMEM as the first call left it."""
+    monkeypatch.syspath_prepend(str(Path(check_model.__file__).parent))
+    import penguin_runtime
+
+    class Runtime(penguin_runtime.PenguinFunctionalRuntime):
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            self.left = None
+            runtimes.append(self)
+
+        def _launch(self):
+            self.banks[:] = fault and self.left or self.banks
+            super()._launch()
+
+    out, runtimes = deploy(_source(tmp_path, module=_Skips, shapes=[(32, 32)]).root, out=tmp_path / "deployment"), []
+    monkeypatch.setattr(penguin_runtime, "PenguinFunctionalRuntime", Runtime)
+    first, second = out / "bundle", out / "fixtures/1/bundle"
+    deployment = json.loads((first / "application/deployment.json").read_text())
+    images, plans = [], {}
+    for row in deployment["provider"]["images"]:
+        path = first / "application" / row["path"]
+        images.append(path.read_bytes())
+        plans[digest(path)] = json.loads((path.parent / "execution_plan.json").read_text())
+    expected, wanted = ([value.tobytes() for value in np.load(bundle / "reference/expected.npz").values()] for bundle in (first, second))
+    arena = check_model.resident_arena(deployment, first / "application")
+    base = deployment["window"]["address"]
+    window = check_model.FixedWindow(base, deployment["window"]["bytes"] + len(arena))
+    try:
+        library = ctypes.CDLL(str(check_model.build_library(first, tmp_path)[0]))
+        assert check_model.run_case("first", (first / "window.bin").read_bytes(), library, deployment, images, plans, expected,
+                                    tmp_path / "first", arena=arena, atlas_root=ROOT)["result"] == "EXACT"
+        runtime, = runtimes
+        runtime.left, data = bytes(runtime.banks), (second / "window.bin").read_bytes()
+        for row in deployment["inputs"]:
+            ctypes.memmove(row["address"], data[row["address"] - base:][:row["bytes"]], row["bytes"])
+        assert library.model_run() == 0 and not runtime.errors
+        actual = [ctypes.string_at(row["address"], row["bytes"]) for row in deployment["outputs"]]
+    finally:
+        window.close()
+    assert wanted != expected and (actual == wanted) != fault
+
+
 class _Modulate(torch.nn.Module):
     """The graph and the sizes of the modulate case of the roster."""
 
@@ -1032,7 +1218,7 @@ def test_the_loader_puts_a_tile_that_the_host_would_make_of_constants_in_place(t
     if fault == "published":
         monkeypatch.setattr(authored_application, "_publish", published)
     if fault == "unseen":  # No output has row 20, and the host copies the tile since no image moves.
-        monkeypatch.setattr(launch_link.ConstantSlots, "pieces", lambda *_: [])
+        monkeypatch.setattr(launch_link, "_constants", lambda *_: [])
     source = _source(tmp_path, module=_CutTable, shapes=[(1, 20, 64)])
     if fault:
         message = {"seen": "bound model execution refused", "unseen": "host regions make other constants than the link",
@@ -1091,6 +1277,7 @@ def test_two_query_heads_share_one_key_and_value_head(tmp_path, monkeypatch):
 
     def twice(self, context, gate):
         """First check wrong lane operands in a program that shows no host call, and then the program itself."""
+        assert all(launch.kept for launch in self.launches)  # Live packs leave banks 3 to 5 to the kept tiles.
         ports, folded, invoke = self.lane_ports, self.folded, self.invoke
         self.lane_ports = {i: [(operands[::-1], *rest) for operands, *rest in rows] for i, rows in ports.items()}
         self.folded, self.invoke = set(), lambda arguments, trace: invoke(arguments, (trace[0], []))
