@@ -311,6 +311,7 @@ def _walk(code, abi, design):
     A branch on data runs both ways up to the word where they meet, without a DMA, and only what both agree on is known.
     """
     checker = _tool("check_delay_floors")
+    links = {pc: word >> 7 & 31 for pc, (word,) in enumerate(struct.iter_unpack("<I", code)) if word & 0xF80 and word & 0x7F == 0x6F}
     # A call of a transfer routine runs the routine in its place.
     flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)])
     code = struct.pack(f"<{len(flat)}I", *flat)
@@ -379,6 +380,7 @@ def _walk(code, abi, design):
                 registers[row[field]] = (*registers[row[field]][:2], False)
         if row.get("rd"):
             registers[row["rd"]] = result
+        registers.pop(links.get(origin[pc]), None)  # A call writes its link, though a NOP stands here for the JAL.
         pc, later, before = pc + 1 if later is None else later, target, pc
     raise ValueError(f"the image does not end within {WALK_WORDS} words")
 

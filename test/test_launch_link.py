@@ -743,6 +743,27 @@ def test_a_range_takes_as_many_slots_as_it_needs(design):
         BASE, BASE + SIZE, BASE + 8192, BASE + 8192 + SLOT_BYTES]
 
 
+@pytest.mark.parametrize("before, reason", [
+    ([], "a DMA address does not start from a constant"),
+    # Another branch behind it skips the second address, unless the bytes that the image loaded say otherwise.
+    ([("LHU", dict(rd=5, rs1=4, immediate=0)), *[NOP] * 4, on_data(3), NOP], "DMA_STORE_ANY comes before the two ways of a branch meet"),
+])
+def test_an_image_that_reads_the_link_of_a_call_runs_alone(design, linked, capsys, before, reason):
+    """The link was zero before the call, and with zero there the branch would skip a second address of the store."""
+    calls, images, _ = linked
+    tool, link = launch_link._tool("transfer_calls"), 24
+    skip = "BEQ", dict(branch(len(before) + 3)[1], rs1=link, rs2=0)
+    image = program(design, 2, first=[("ADDI", dict(rd=link, rs1=0, immediate=0))], early=[skip, NOP, *before, UPPER])
+    names, words = [name for name, _ in decoded(design, image.code)], [word for word, in struct.iter_unpack("<I", image.code)]
+    load = names.index("DMA_LOAD_ANY")
+    words[load:load + 2] = tool.call(link, len(words) - load), tool.SLOT
+    words += tool.routine(tool.LOAD, (7, 4, 9, link, 25, 26, 27, 28, 29))
+    images["b"] = SimpleNamespace(code=struct.pack(f"<{len(words)}I", *words), abi=image.abi), None
+    assert launch_groups(calls, images, 1 << 17, design)[:2] == [[calls[0]], [calls[1]]]
+    line, = capsys.readouterr().out.splitlines()
+    assert line.startswith("image b runs alone, word ") and line.endswith(reason)
+
+
 def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
     """The routines of an image stand behind its last word, and the launch jumps over them to the next image."""
     from atlas_mlir.exactness.penguin_model import run_at
