@@ -644,6 +644,28 @@ def test_a_run_takes_step_99_and_refuses_step_100(tmp_path):
     assert record["positive"]["result"] == "EXACT" and record["negative"]["result"] == "MISMATCH"
 
 
+class _GatedMLP(torch.nn.Module):
+    """Neither the 40 rows, nor the 70 inputs, nor the 700 products of each row fill their last tile."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.up = (torch.nn.Linear(70, 700, bias=False) for _ in range(2))
+        self.down = torch.nn.Linear(700, 40, bias=False)
+
+    def forward(self, x):
+        return self.down(torch.nn.functional.silu(self.linear(x)) * self.up(x))
+
+
+def test_a_loop_multiplies_the_factors_of_a_gated_layer_with_padding(tmp_path):
+    source = _source(tmp_path, module=_GatedMLP, shapes=[(1, 40, 70)])
+    out = deploy(source.root, out=tmp_path / "deployment")
+    exact(out, out / "fixtures/1")
+    # Two rows of tiles meet 22 columns of each factor, and only their products leave.
+    reports = [json.loads(path.read_text()) for path in (out / "compiled").glob("atlas_image_*/compiled/abi.json")]
+    assert [(abi["loop"]["held_lines"], abi["loop"]["rounds"], len(abi["outputs"]))
+            for abi in reports if "loop" in abi] == [(2, 44, 44)]
+
+
 class _LargeLimits(torch.nn.Module):
     """FP32 limits that xDSL prints as hex words."""
 
@@ -2527,10 +2549,10 @@ def test_the_bias_that_another_image_has_keeps_gates_out_of_a_loop(cases, tmp_pa
     assert _launched(source, design, cases) == 1
 
 
-@pytest.mark.parametrize("shared, taken", [(1, 7), (5, 0)])
-def test_the_tiles_that_every_round_loads_count_each_time(small, tmp_path, shared, taken):
-    """Gates that all chains share are loaded at the end of each of nine rounds, since another gate changes there."""
-    from atlas_mlir.image_graph import _bytes
+@pytest.mark.parametrize("shared, rounds, taken", [(1, 3, 7), (5, 3, 6), (1, 9, 7), (5, 9, 6)])
+def test_the_tiles_that_rounds_share_count_each_time_that_they_load(small, tmp_path, shared, rounds, taken):
+    """Gates that all nine rounds share are loaded once in front of them, and gates of three at the end of each."""
+    from atlas_mlir.image_graph import _image_cost
     from test_loop_image import native
 
     first = 2 * 9 * 13
@@ -2540,8 +2562,8 @@ def test_the_tiles_that_every_round_loads_count_each_time(small, tmp_path, share
     block = ir.entry_function(module).body.block
     calls = [op for op in block.ops if isinstance(op, CallOp)][first + 18 * len(lanes):]
     for n in range(shared):
-        for call in calls[18 * n + 1:18 * (n + 1)]:
-            call.operands[1] = calls[18 * n].operands[1]
+        for c in range(18):
+            calls[18 * n + c].operands[1] = calls[18 * n + c - c % (2 * rounds)].operands[1]
     if shared == 1:  # The scale of the last chain differs, so no two rounds end alike.
         calls[-1].operands[1] = block.insert_arg(calls[0].operands[1].type, len(block.args))
     for arg in [arg for arg in block.args if not arg.uses]:
@@ -2555,8 +2577,8 @@ def test_the_tiles_that_every_round_loads_count_each_time(small, tmp_path, share
     tiles = native.lower_placed_tiles(slices["atlas_image_0"], [])[0]
     virtual, abi = lower(tmp_path, tiles)
     timing = native.check_loop(tiles, image(tmp_path, virtual), abi)
-    assert "loop" in abi and again
-    assert sum(event["bytes"] for event in timing["dma"]) == again + sum(map(_bytes, program.image_ports(rows)))
+    assert "loop" in abi and again == {9: 0, 3: 6}[rounds] * shared * small["slot_bytes"]
+    assert sum(event["bytes"] for event in timing["dma"]) == _image_cost(program, everything, small)[1]
     # The deploy takes these loads and no others, and each result once.
     dma, gate, result = timing["dma"], abi["inputs"][-1], abi["outputs"][-1]
     load, store = (next(event for event in dma if (event["op"], event["addr"]) == (op, port["address"]))
@@ -2565,7 +2587,33 @@ def test_the_tiles_that_every_round_loads_count_each_time(small, tmp_path, share
     for wrong in ([event for event in dma if (event["op"], event["addr"]) != ("load", gate["address"])],
                   [*dma, load | {"addr": gate["address"] + (1 << 24)}], [*dma, *[load] * 9], [*dma, store]):
         assert not moves_its_ports(abi, wrong)
-    assert not moves_its_ports({key: abi[key] for key in ("inputs", "outputs")}, dma)
+    assert moves_its_ports({key: abi[key] for key in ("inputs", "outputs")}, dma) == (not again)
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_a_bias_that_the_gates_of_a_loop_share_loads_once(tmp_path, both):
+    """With `both`, the other factors read it too. The loop moves what straight code does, each port once."""
+    from atlas_mlir.image_graph import _bytes, _image_cost
+    from test_loop_image import native
+
+    text, bias, product = _grid(design, 2, 12, 10), ("bias", 0, "port"), ("scale", 0, "gate")
+    module = ir.parse(_with_lanes(design, _with_lanes(design, text, (bias,)), (product,)) if both else
+                      _with_lanes(design, text, (bias, product)))
+    block = ir.entry_function(module).body.block
+    calls = [row.call for row in outlined.dispatches(module) if row.mapping == "bias"]
+    for call in calls[1:]:
+        call.operands[1] = calls[0].operands[1]
+    for arg in [arg for arg in block.args if not arg.uses]:
+        block.erase_arg(arg)
+    ir.entry_function(module).update_function_type()
+    program, capacity = PlacedProgram(ir.print_generic(module), design), image_capacity(design)
+    loop, = plan_images(program, capacity)
+    _, slices, _ = program.image_graph({loop: "atlas_image_0"})
+    tiles = native.lower_placed_tiles(slices["atlas_image_0"], [])[0]
+    virtual, abi = lower(tmp_path, tiles)
+    moved = sum(event["bytes"] for event in native.check_loop(tiles, image(tmp_path, virtual), abi)["dma"])
+    assert len(calls) == (24 if both else 12) and "loop" in abi
+    assert moved == _image_cost(program, loop, capacity)[1] == sum(map(_bytes, program.image_ports(program.dispatches)))
 
 
 def test_a_refused_tail_goes_back_to_images_of_its_own(cases, tmp_path, small, monkeypatch, capsys):
@@ -2652,18 +2700,49 @@ def test_a_pack_far_from_the_scale_of_its_chain_stays_outside_the_loop(pack):
         assert count and (_looped(program, program.dispatches, capacity) is not None) == joins, code
 
 
-def test_a_loop_whose_packs_no_run_can_check_gives_them_back(cases, pack, tmp_path, capsys):
-    """A lane that makes every code zero hides what the loop packs. Its packs then get images of their own."""
-    module, _, made = _packed_between(design, pack, 2, 16, 8, (("scale", 0, 0x3F80), ("scale", 1, 0x8000)))
+@pytest.mark.parametrize("lanes", [SILU, ()])
+@pytest.mark.parametrize("leaves, more", [(None, 2), ("product", 1), ("gate", 0)])
+def test_a_loop_multiplies_two_of_its_chains(pack, lanes, leaves, more):
+    """The loop ends where one more of its values would leave, behind the packs, the products, or the lanes of each chain."""
+    module, _, made = _packed_between(design, pack, 2, 16, 30, (*lanes, ("scale", 0, "gate")))
+    entry = ir.entry_function(module)
+    product, = made[0].owner.operands
+    entry.body.block.last_op.operands = made + {None: [], "product": [product], "gate": [product.owner.operands[1]]}[leaves]
+    entry.update_function_type()
+    program, capacity = PlacedProgram(ir.print_generic(module), design), image_capacity(design)
+    loop, *others = plan_images(program, capacity)
+    chains = _looped(program, [program.dispatches[i] for i in loop], capacity)
+    assert sum(chain["hands"] for chain in chains) == (16 if more else 0)
+    assert sum(len(chain["tail"]) for chain in chains) == 16 * (len(lanes) + more) and bool(others) == (more < 2)
+
+
+@pytest.mark.parametrize("lanes, code, groups", [
+    ((("scale", 0, 0x3F80), ("scale", 1, 0x8000)), 127, [256, 96]),  # a lane that makes every code zero
+    ((("scale", 0, "gate"),), 250 - 256, [256, 32]),  # a pack far above every product of two chains
+])
+def test_a_loop_whose_packs_no_run_can_check_gives_them_back(cases, pack, tmp_path, capsys, lanes, code, groups):
+    """No operands show what such a loop packs. Its packs then get images of their own, and a selection of a caller is refused."""
+    module, _, made = _packed_between(design, pack, 2, 16, 8, lanes)
     ir.entry_function(module).body.block.last_op.operands = made
     ir.entry_function(module).update_function_type()
-    source = tmp_path / "packed.mlir"
-    source.write_text(re.sub(r"dense<-?\d+> : tensor<1x1xi8>", "dense<127> : tensor<1x1xi8>", ir.print_generic(module)))
-    record = link(source, tmp_path / "linked", context=cases[0]["source"].with_name("context.json"))
+    source, options = tmp_path / "packed.mlir", dict(context=cases[0]["source"].with_name("context.json"))
+    source.write_text(re.sub(r"dense<-?\d+> : tensor<1x1xi8>", f"dense<{code}> : tensor<1x1xi8>", ir.print_generic(module)))
+    record = link(source, tmp_path / "linked", **options)
     assert "is cut again, the compiler refused it: " in (err := capsys.readouterr().err) and "no operands show" in err
-    assert [len(group["indices"]) for group in record["groups"]] == [256, 96]
+    assert [len(group["indices"]) for group in record["groups"]] == groups
     # The launches are filled by the cycles that this check of the loop took.
     assert json.loads((tmp_path / "linked/atlas_image_0/compiled/abi.json").read_text())["loop"]["cycles"] > 0
+    with pytest.raises(RuntimeError, match=r"no operands show .*\(budget=loop-check-operand-sets, "):
+        link(tmp_path / "linked/placed.mlir", tmp_path / "selected", selection={tuple(range(sum(groups))): "whole"}, **options)
+
+
+def test_factors_that_wait_for_each_other_in_straight_code_are_cut_apart(cases, tmp_path, capsys):
+    """The ports of this layer fit the indexed windows, so the compiler writes straight code, where 120 factors wait."""
+    source = tmp_path / "gated.mlir"
+    source.write_text(_with_lanes(design, _grid(design, 4, 60, 2), (("scale", 0, "gate"),)))
+    record = link(source, tmp_path / "linked", context=cases[0]["source"].with_name("context.json"))
+    assert "the compiler refused it: " in (err := capsys.readouterr().err) and "budget=spill-frame-words" in err
+    assert [len(group["indices"]) for group in record["groups"]] == [480, 120]
 
 
 def test_a_call_behind_a_chain_waits_until_a_chain_needs_it(cases, pack, tmp_path, monkeypatch):
