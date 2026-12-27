@@ -2676,9 +2676,9 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     if trouble == "onchip":
         context["atlas_placement"] = "onchip"
     (tmp_path / "context.json").write_text(json.dumps(context))
-    call_blocks = image_compiler.call_blocks
+    call_runs = image_compiler.call_runs
     if trouble == "room":
-        monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
+        monkeypatch.setattr(image_compiler, "call_runs", lambda *args: (bytes((1 << 17) + 4), *call_runs(*args)[1:]))
     elif trouble == "memory":
         monkeypatch.setattr(image_compiler.TileABI, "imem_bytes", property(lambda _: 4, lambda *_: None), raising=False)
     elif trouble in ("before", "after", "result"):
@@ -2710,8 +2710,9 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     names, linked = [name for name, _ in words], sum(name == "JAL" and row["rd"] > 0 for name, row in words)
     assert record["device_image"]["instruction_counts"] == {name: names.count(name) for name in sorted(set(names))}
     if called:
-        assert called["words_before"] == len(before) // 4 and called["calls"] == linked > 0
-        assert names.count("JALR") == len(called["routines"])
+        runs = record.get("shared_runs", [])
+        assert called["words_before"] == len(before) // 4 and called["calls"] == linked - sum(run["calls"] for run in runs) > 0
+        assert names.count("JALR") == len(called["routines"]) + len(runs)
     else:
         assert image.code == before
 
