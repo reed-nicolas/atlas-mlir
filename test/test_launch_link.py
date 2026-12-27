@@ -14,7 +14,7 @@ from merlin.contracts import isa, load_design
 from atlas_mlir_native import launch_link
 from atlas_mlir_native.launch_link import (
     SLOT_BYTES, WINDOW, check_kept, check_stored, fill_launches, in_place, join_images, kept_tiles, launch_groups,
-    link_launch, moved_transfers, odd_inputs, place_launches, plan_launches, symbol)
+    link_launch, moved_transfers, odd_ports, place_launches, plan_launches, symbol)
 
 BASE, BANK = 0x90000000, 256 << 10
 GRAPH = """
@@ -707,7 +707,7 @@ def test_a_tile_between_two_others_of_a_loop_is_read_with_an_addi(design, follow
     images = {name: (IMAGE(made.code, made.abi), None) for name, (made, _) in images.items()}
     value = calls[0].results[1] if odd == "%b" else calls[0].arguments[1]
     reader, number = symbol(calls[1]), list(calls[1].arguments).index(value)
-    assert odd_inputs(calls, images) == {reader: {number: 0}}
+    assert odd_ports(calls, images) == {reader: {number: 0}}
     full = sum(len(images[symbol(call)][0].code) for call in calls)
     assert [len(group) for group in launch_groups(calls, images, full, design)] == [1, 2]
     ready = images | {reader: (in_place(images[reader][0], {number: 0}, design), None)}
@@ -1292,7 +1292,7 @@ def test_the_addis_for_the_tiles_of_a_loop_cost_no_launch(design, room):
                            dict(one=(1, 1), host=(1, 1), loop=(2, 2)), ["%a", "%h", "%c", "%d"])
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
         ("one", program(design, 1, late=[NOP] * 32)), ("loop", looped(design)))}
-    assert odd_inputs(calls, images) == {"one": {0: 0}}
+    assert odd_ports(calls, images) == {"one": {0: 0}}
     groups, ready = plan_launches(calls, images, 2 * (len(images["one"][0].code) + room), design, moves := {})
     assert groups == [calls[:2], calls[2:3], calls[3:]] and (ready == images) == (not room)
     assert moves == {name: launch_link._can_move(name, image, design) for name, (image, _) in ready.items()}
@@ -1307,6 +1307,82 @@ def test_a_tile_that_a_launch_loads_straight_from_an_input_lies_at_no_port(desig
     images["one"][0].abi["inputs"][0]["step"] = 64
     with pytest.raises(ValueError, match="reads a tile in DRAM where it does not lie"):
         check_stored(groups, images, table)
+
+
+def test_a_range_has_its_place_before_the_images_that_make_its_tiles(design, monkeypatch):
+    """The program returns %a, so the tiles of the first range are in DRAM. The second loop wants %b in another range, and the
+    first one has it."""
+    (calls,) = launches_of(
+        ["%a = one(%y)", "%b = one(%x)", "%c = one(%x)", "%d, %e = loop(%a, %b)", "%f, %g = loop(%b, %c)"],
+        dict(one=(1, 1), loop=(2, 2)), ["%a", "%d", "%e", "%f", "%g"])
+    images = dict(one=(program(design, 1), None), loop=(looped(design, apart=SIZE), None))
+    assert launch_groups(calls, images, 1 << 17, design) == [calls[:3], calls[3:4], calls[4:]]
+    groups = launch_groups(calls, images, 1 << 17, design, moves := {}, ranges=True)
+    assert groups == [calls[:4], calls[4:]]
+    table, _ = place_launches(groups, images, moves)
+    check_stored(groups, images, table)
+    (first, _), (second, _) = table[calls[0], 1], table[calls[1], 1]
+    assert second == first + SIZE and table[calls[4], 0][1] is table[calls[4], 1][1] is None
+    assert run_launches([link_launch(group, images, design, table) for group in groups], X, Y) == [[Y, X, X, Y, X], [X, X]]
+    # Planted, image two stores its tile elsewhere, or no range comes first where the places are given.
+    with pytest.raises(ValueError, match="launch 0 reads a tile in DRAM where it does not lie"):
+        check_stored(groups, images, table | {(calls[1], 1): (second + 4 * SLOT_BYTES, None)})
+    monkeypatch.setattr(launch_link, "_own_ranges", lambda rows: {})
+    with pytest.raises(ValueError, match="needs a tensor of the launch in another place"):
+        place_launches(groups, images, moves)
+
+
+def test_a_loop_that_reads_one_tile_twice_starts_a_launch(design):
+    (calls,) = launches_of(["%a = one(%x)", "%b, %c = loop(%a, %a)"], dict(one=(1, 1), loop=(2, 2)), ["%b", "%c"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("loop", looped(design, apart=SIZE)))}
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {})
+    assert groups == launch_groups(calls, images, 1 << 17, design, ranges=True) == [calls[:1], calls[1:]]
+    table, _ = place_launches(groups, ready, moves)
+    for group in groups:
+        link_launch(group, ready, design, table)
+
+
+def test_a_range_does_not_come_first_for_more_bytes_over_dram(design):
+    """With as many launches, the range alone would take 2,048 bytes more over DRAM."""
+    (calls,) = launches_of(["%a = one(%y)", "%b = one(%y)", "%c, %d = loop(%x, %a)", "%e = one(%y)"],
+                           dict(one=(1, 1), loop=(2, 2)), ["%b", "%d"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("loop", looped(design, apart=SIZE)))}
+    plain = fill_launches(calls, images, 280, design, {})
+    ranged = fill_launches(calls, images, 280, design, {}, ranges=True)
+    assert plain != ranged and len(plain) == len(ranged) == 2
+    assert plan_launches(calls, images, 280, design, {}) == (plain, images)
+
+
+@pytest.mark.parametrize("room, launches", [(8, 3), (10, 2)])
+def test_a_range_does_not_come_first_where_its_launch_has_no_room(design, room, launches):
+    """The program returns five tiles. The first loop can join the images before it, but then more tiles lie there at a time."""
+    (calls,) = launches_of(
+        ["%a = one(%y)", "%b = one(%x)", "%c = one(%x)", "%d, %e = loop(%a, %b)", "%f, %g = loop(%b, %c)"],
+        dict(one=(1, 1), loop=(2, 2)), ["%a", "%d", "%e", "%f", "%g"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("loop", looped(design, apart=SIZE)))}
+    end = BASE + room * SIZE
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {}, end=end)
+    assert len(groups) == launches
+    table, _ = place_launches(groups, ready, moves, end=end)
+    check_stored(groups, ready, table)
+
+
+def test_a_later_launch_reads_the_tiles_of_a_range_where_they_lie(design):
+    """The loop of the first launch has %b 2,048 bytes into a slot, where the LUI of image one does not reach."""
+    groups = launches_of(["%a = one(%y)", "%b = one(%x)", "%c, %d = loop(%a, %b)", "", "%e, %f = loop(%a, %b)", "", "%g = one(%b)"],
+                         dict(one=(1, 1), loop=(2, 2)), ["%a", "%c", "%d", "%e", "%f", "%g"])
+    images = dict(one=(program(design, 1), None), loop=(looped(design, apart=SIZE), None))
+    table, _ = place_launches(groups, images, {
+        name: launch_link._can_move(name, image, design) for name, (image, _) in images.items()})
+    check_stored(groups, images, table)
+    (first, _, loop), (again,), (last,) = groups
+    assert [table[again, i] for i in (0, 1)] == [(table[loop, i][0], launch_link.RELAYED) for i in (0, 1)]
+    assert table[last, 0][1] is None
+    launches = [link_launch(group, images, design, table) for group in groups]
+    assert run_launches(launches, X, Y) == [[Y, X, Y, X], [Y, X], [X]]
 
 
 def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design):
@@ -1333,6 +1409,19 @@ def test_a_tile_takes_the_middle_of_a_slot_where_an_addi_leads_there(design):
     assert run_launches(launches, X, Y) == [[Y], [X]]
 
 
+def test_an_image_stores_its_tile_in_the_middle_of_a_slot_for_the_range_of_a_loop(design):
+    """A LUI alone states the result of image two, and %b lies 2,048 bytes behind %a. The program returns %a."""
+    (calls,) = launches_of(["%a = two(%y, %x)", "%b = two(%x, %y)", "%c, %d = loop(%a, %b)"], dict(two=(2, 1), loop=(2, 2)),
+                           ["%a", "%c", "%d"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
+    assert launch_groups(calls, images, 1 << 17, design) == [calls[:2], calls[2:]]
+    groups, ready = plan_launches(calls, images, 1 << 17, design, moves := {})
+    assert groups == [calls] and "step" in ready["two"][0].abi["outputs"][0]
+    table, _ = place_launches(groups, ready, moves)
+    assert run_launches([link_launch(calls, ready, design, table)], X, Y) == [[X, Y, X, Y]]
+
+
 @pytest.mark.parametrize("spare", [0, 3])
 def test_the_addis_for_the_middle_of_a_slot_cost_no_launch(design, spare):
     """The loop needs %b 2,048 bytes behind %a, so image two would state its result with an ADDI, in SPARE more words. If they
@@ -1340,7 +1429,7 @@ def test_the_addis_for_the_middle_of_a_slot_cost_no_launch(design, spare):
     (calls,) = launches_of(["%r = two(%x, %y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%c, %d = loop(%a, %b)"],
                            dict(two=(2, 1), loop=(2, 2)), ["%r", "%c", "%d"])
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
-        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
+        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE, extra=[NOP] * 9)))}
     capacity = 3 * len(images["two"][0].code) + 4 * spare
     groups, ready = plan_launches(calls, images, capacity, design, moves := {})
     assert launch_groups(calls, images, capacity, design) == [calls[:3], calls[3:]] and len(groups) == 2
@@ -1409,18 +1498,17 @@ def test_an_image_that_could_not_move_past_an_addi_keeps_its_words(design, monke
 
 
 def test_the_middle_of_a_slot_costs_no_words_for_nothing(design):
-    """Both plans have three launches that move equal bytes over DRAM, and the ADDIs would be four words more."""
+    """All plans have two launches that move equal bytes over DRAM, and the ADDIs would be more words."""
     (calls,) = launches_of(
-        ["%a = two(%y, %x)", "%b = one(%x)", "%c = two(%y, %a)", "%d = two(%b, %a)", "%e, %f = loop(%y, %d)",
-         "%g, %h = loop(%a, %b)", "%i = two(%g, %e)", "%j, %k = loop(%c, %a)", "%l = one(%c)", "%m = one(%g)"],
-        dict(one=(1, 1), two=(2, 1), loop=(2, 2)), ["%i", "%m"])
+        ["%a = two(%y, %x)", "%b = two(%a, %y)", "%c = two(%x, %b)", "%d = two(%y, %a)", "%e, %f = loop(%d, %c)",
+         "%g = two(%f, %b)", "%h = two(%a, %b)"], dict(two=(2, 1), loop=(2, 2)), ["%e", "%g", "%h"])
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
-        ("one", program(design, 1)), ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
-    for name, inputs in odd_inputs(calls, images).items():
+        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
+    for name, inputs in odd_ports(calls, images).items():
         images[name] = in_place(images[name][0], inputs, design), None
-    groups = fill_launches(calls, images, 536, design, moves := {})
+    groups = fill_launches(calls, images, 304, design, moves := {})
     kept_tiles(groups, images, moves, odd=(odd := {}))
-    assert odd and plan_launches(calls, images, 536, design, moves) == (groups, images)
+    assert odd and plan_launches(calls, images, 304, design, moves) == (groups, images)
 
 
 def fills(first, tiles, register):
@@ -1632,8 +1720,31 @@ def test_a_lui_that_is_no_address_in_vmem_does_not_move(design, reader, words):
         launch_link.lowered(IMAGE(image.code, image.abi), design)
 
 
-def test_launches_stay_apart_if_no_loop_moves(design):
-    """Without the rule of the last store in DRAM they would join, also beside a loop that could leave bank 3."""
+@pytest.mark.parametrize("capacity", [610, 1 << 17])
+def test_a_loop_that_moves_for_no_tile_gets_its_addis_and_links(design, capacity):
+    """Image producer leaves bank 3 with image spilled, though no tile needs its place, and a later loop has its result in a range."""
+    rows = [*WAITS, "%h = host(%x)", "%p = producer(%y, %x)", "%v, %w = loop(%x, %p)", "%z = tail(%x)"]
+    (calls,) = launches_of(rows, dict(one=(1, 1), two=(2, 1), busy=(1, 1), spilled=(1, 1), early=(1, 1), host=(1, 1),
+                                      producer=(2, 1), tail=(1, 1), loop=(2, 2)), ["%r", "%s", "%c", "%p", "%v", "%w", "%z"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("one", program(design, 1)), ("two", program(design, 2)), ("early", program(design, 1)), ("loop", looped(design)),
+        ("spilled", program(design, 1, late=fills(3, 255, 14))), ("tail", program(design, 1, late=[NOP] * 94)),
+        ("busy", program(design, 1, late=[*fills(0, 768, 14), *fills(4, 512, 14)])),
+        ("producer", program(design, 2, late=[*fills(3, 2, 14), *[NOP] * 50])))}
+    groups, ready = plan_launches(calls, images, capacity, design, moves := {})
+    assert {name for name in ready if "lowered" in ready[name][0].abi} == {"spilled", "producer"}
+    table, _ = place_launches(groups, ready, moves)
+    check_kept(groups, ready, table, moves)
+    check_stored(groups, ready, table)
+    for group in groups:
+        if symbol(group[0]) in images:
+            link_launch(group, ready, design, table)
+
+
+def test_launches_stay_apart_if_no_loop_moves(design, monkeypatch):
+    """Without the rule of the last store in DRAM they would join, also beside a loop that could leave bank 3. The range of the
+    first loop could join them too, so none comes first here."""
+    monkeypatch.setattr(launch_link, "_own_ranges", lambda rows: {})
     (calls,) = launches_of(["%a = one(%x)", "%b = one(%y)", "%c, %d = loop(%a, %b)", "%r = spilled(%x)"],
                            dict(one=(1, 1), loop=(2, 2), spilled=(1, 1)), ["%c", "%d", "%r"])
     images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
