@@ -694,6 +694,11 @@ def _walk(code, abi, design, spans=None, sites=None):
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
     A branch on data runs both ways up to the word where they meet, without a DMA, and only what both agree on is known.
+    An access that needs the bytes of an earlier DMA before its wait is refused, since no model shows how slow the memory is.
+    The walk follows straight code, counted loops, and a branch on data with no DMA or wait on its ways or in its delay slot.
+    What it does not follow raises ValueError, also after an unknown address, and an early access behind that may not show.
+    The ring check has refused an image that starts a channel again before its wait or ends before one. A branch that compares
+    a register with itself is one on data here, and the compiler makes none.
     """
     checker = _tool("check_delay_floors")
     # A call of a transfer routine runs the routine in its place.
@@ -708,7 +713,8 @@ def _walk(code, abi, design, spans=None, sites=None):
         raise ValueError(f"the image has {halts} ECALL words and not one")
     base, nothing = abi["geometry"]["input_base"], (None, (), False)
     registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
-    call = run = None
+    call = run = doubt = None
+    flying, meet = {}, lambda one, two: one[0] < two[1] and two[0] < one[1]  # {channel: (whether it loads, VMEM bytes, bus bytes)}
     seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
         if pc == len(decoded):
@@ -727,15 +733,15 @@ def _walk(code, abi, design, spans=None, sites=None):
         run = at if at in runs else run if at in held or at in inside or at - 1 == run else None
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
         unknown = pc in targets and name != "JAL" and None in (a, b)
-        if seen is not None and (unknown or name == "ECALL" or name.startswith(_DMA)):
+        if seen is not None and (unknown or name == "ECALL" or name.startswith("DMA")):
             if not other:
                 raise ValueError(f"word {origin[pc]}: {name} comes before the two ways of a branch meet")
             (pc, registers, later, before), other = other, None
             continue
-        if name == "ECALL" and decoded[before][0] == "CSRRW":
+        if name == "ECALL" and decoded[before][0] == "CSRRW" and not doubt:
             return found
         if name in ("ECALL", "EBREAK") or name == "CSRRW" and later is not None:
-            raise ValueError(f"word {origin[pc]}: {name} halts without its completion")
+            raise ValueError(doubt or f"word {origin[pc]}: {name} halts without its completion")
         result, target = nothing, None
         if name == "LUI":
             value = row["upper_immediate"] << 12
@@ -756,7 +762,7 @@ def _walk(code, abi, design, spans=None, sites=None):
         elif name.startswith(_DMA):
             address, constant, _ = registers.get(row["host_address_register"], nothing)
             if address is None or not constant:
-                raise ValueError(f"word {origin[pc]}: a DMA address does not start from a constant")
+                doubt = doubt or f"word {origin[pc]}: a DMA address does not start from a constant"
             if (size := registers.get(row["size_register"], nothing)[0]) is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address, size))
@@ -770,9 +776,20 @@ def _walk(code, abi, design, spans=None, sites=None):
             target = targets[pc] if _BRANCHES[name](a, b) else None
         elif name in _SCALAR and a is not None:
             result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), False
-        if spans is not None and (span := checker.vmem_span(
+        if (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
-            spans.add(span)
+            (set() if spans is None else spans).add(span)
+            moves, load, stores = name.startswith(_DMA), name.startswith("DMA_LOAD"), name in ("VSTORE", *checker._SCALAR_STORES)
+            near, far = [WINDOW.base + at for at in span or (0, 0)], (address, address + size) if moves and address else (0, 0)
+            if span is None and (moves or flying):
+                doubt = doubt or f"word {origin[pc]}: {name} at an unknown place in VMEM"
+            # DMAs reach the bus in order, and a store has read VMEM before the next one starts.
+            if any((loads or stores) and meet(own, near) or loads and meet(own, far)
+                   or (load or stores or not loads) and meet(bus, near) for loads, own, bus in flying.values()):
+                raise RuntimeError(f"word {origin[pc]}: {name} comes before the wait of an earlier DMA")
+            flying |= {row["channel"]: (load, near, far)} if moves else {}
+        elif name.startswith("DMA_WAIT"):
+            flying.pop(row["channel"], None)
         for field in ("rs1", "rs2", "host_address_register"):
             if row.get(field) in registers:
                 registers[row[field]] = (*registers[row[field]][:2], False)
