@@ -35,7 +35,8 @@ _MASKED = (torch.ops.atlas_contract.pack_fp8.default, torch.ops.atlas_contract.p
 # Every NaN word gives these readers one result.
 _ANY_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default,
             torch.ops.atlas_contract.sub_bf16.default, *_MASKED)
-# These give every NaN as 0x7fc0, whatever NaN goes in.
+# These give every NaN as 0x7fc0, whatever NaN goes in, by `bias` and `scale` in the `spec/nums.py` of Merlin's Atlas design
+# and by `rtl-math/src/lib.rs` of Penguin.
 _ONE_NAN = (torch.ops.atlas_contract.bias_bf16.default, torch.ops.atlas_contract.mul_bf16.default)
 
 
@@ -82,9 +83,19 @@ def _writes(node, values):
     return node.target == torch.ops.aten.pad.default and (node.name in values or len(node.args) > 2)
 
 
-def _same_nans(tiles, readers):
-    """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel."""
-    return all(reader.target in _ANY_NAN for reader in readers) or not any(map(_rounds, _layout(tiles)))
+def _keeps_nan():
+    """Whether the casts of this process give 0x7fc0 back. The AVX512 kernels of PyTorch write every NaN as 0xffff."""
+    nans = torch.full((64,), 0x7fc0, dtype=torch.int16).view(torch.bfloat16)  # a kernel may treat a short tensor otherwise
+    return torch.equal(nans.float().bfloat16().view(torch.int16), nans.view(torch.int16))
+
+
+def _same_nans(tiles, panels, readers):
+    """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel.
+
+    A cast that gives 0x7fc0 back changes no word of panels whose calls write no other NaN.
+    """
+    return (all(reader.target in _ANY_NAN for reader in readers) or not any(map(_rounds, _layout(tiles)))
+            or all(panel.target in _ONE_NAN for panel in panels) and _keeps_nan())
 
 
 def _one_nan(value):
@@ -414,7 +425,7 @@ def _plan(owners, values, words, calls, returned):
         lanes = held[held > 0]
         used = ((lanes - 1) // 1024).unique().tolist()
         if (any(_moves(node) for node in firsts) and held.min() >= 0 and len(lanes)
-                and len(lanes.unique()) == len(lanes) and _same_nans(firsts, calls)):
+                and len(lanes.unique()) == len(lanes) and _same_nans(firsts, [panels[k] for k in used], calls)):
             break
     else:
         return None
@@ -958,7 +969,7 @@ def _panelize(graph, signature, constants, origins, cut, turn, trade, shape):
             size = int((tile[:, 0] > 0).sum()), int((tile[0] > 0).sum())
             real = (torch.arange(32)[:, None] < size[0]) & (torch.arange(32) < size[1])
             if (torch.equal(tile, number(panel) * real) and torch.equal(tile > 0, real)
-                    and node.meta["val"].dtype == panel.meta["val"].dtype and _same_nans([node], node.users)
+                    and node.meta["val"].dtype == panel.meta["val"].dtype and _same_nans([node], [panel], node.users)
                     and not _stranded(_layout([node]), {node}, [panel], number)):
                 readers, reached, (rows, columns) = list(node.users), [], size
                 if not real.all():
