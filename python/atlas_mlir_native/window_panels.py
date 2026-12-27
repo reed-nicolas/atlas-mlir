@@ -84,7 +84,7 @@ def _writes(node, values):
 
 
 def _keeps_nan():
-    """Whether the casts of this process give 0x7fc0 back. The AVX512 kernels of PyTorch write every NaN as 0xffff."""
+    """Whether the casts of this process give 0x7fc0 back. The AVX512 kernels of PyTorch give 0xffff for these."""
     nans = torch.full((64,), 0x7fc0, dtype=torch.int16).view(torch.bfloat16)  # a kernel may treat a short tensor otherwise
     return torch.equal(nans.float().bfloat16().view(torch.int16), nans.view(torch.int16))
 

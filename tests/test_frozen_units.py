@@ -1470,15 +1470,21 @@ def test_a_reader_keeps_its_grid_after_any_other_cast(tmp_path, use):
 _KEEPS_NAN = bool((torch.full((1024,), torch.nan).bfloat16().view(torch.int16) == 0x7fc0).all())
 
 
-@pytest.mark.parametrize("site, use, module", [
-    ("rms_norm", lambda y, cos, sin: torch.nn.functional.rms_norm(y.float().to(torch.bfloat16), [96]), {"width": 96}),
-    ("relu", lambda y, cos, sin: torch.relu(y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16)), {}),
+def _relu_heads(y, cos, sin):
+    return torch.relu(y.float().view(1, -1, 2, 64).transpose(1, 2).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("site, use, rows, module", [
+    ("rms_norm", lambda y, cos, sin: torch.nn.functional.rms_norm(y.float().to(torch.bfloat16), [96]), 64, {"width": 96}),
+    ("relu", _relu_heads, 64, {}),
+    # The host would cut each head out of a panel, so the ReLU moves onto the panels.
+    ("relu", _relu_heads, 5, {}),
     # The model may view a widened value whose operand has no such view.
-    ("relu", lambda y, cos, sin: torch.relu(y[:, None].expand(1, 2, 64, 128).float().view(1, 128, 128).to(torch.bfloat16)), {}),
-], ids=["row", "heads", "copies"])
-def test_a_reader_of_nan_words_takes_the_panels_of_a_linear_through_fp32_and_back(tmp_path, site, use, module):
+    ("relu", lambda y, cos, sin: torch.relu(y[:, None].expand(1, 2, 64, 128).float().view(1, 128, 128).to(torch.bfloat16)), 64, {}),
+], ids=["row", "heads", "five rows", "copies"])
+def test_a_reader_of_nan_words_takes_the_panels_of_a_linear_through_fp32_and_back(tmp_path, site, use, rows, module):
     """The bias lane of the linear writes every NaN as 0x7fc0, so a cast that gives this word back changes nothing."""
-    origins, calls = _capture_heads(tmp_path, use, 64, **module)
+    origins, calls = _capture_heads(tmp_path, use, rows, **module)
     # The constant of the row operation is no call.
     tiles = [tile for call in calls(site) for tile in torch.utils._pytree.tree_leaves(call.args[0])
              if isinstance(tile, torch.fx.Node) and tile.op == "call_function"]
