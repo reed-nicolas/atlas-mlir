@@ -11,11 +11,11 @@ import sys
 if __package__:
     from .check_program_decode import _mask, _operands
     from .check_variant_inventory import INVENTORY
-    from .transfer_calls import written_out
+    from .transfer_calls import run_sites, written_out
 else:
     from check_program_decode import _mask, _operands
     from check_variant_inventory import INVENTORY
-    from transfer_calls import written_out
+    from transfer_calls import run_sites, written_out
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_MAP = ROOT / "runtime/selected-host-map.json"
@@ -39,6 +39,10 @@ def check_words(words: list[int], window: int, inventory: dict) -> dict:
         return dict(status="REFUSED", word=int(word), reason=f"{reason}; the order rule cannot be followed")
     places = [*origin, len(origin) and origin[-1] + 1]
     returns = {at for at, pc in enumerate(origin) if code[pc] & 0x707F == 0x67}
+    if returns:  # Without a return, a JAL with a link and a NOP can be an ordinary jump.
+        # A run keeps its transfers where they were in the program, so one may still be on its way when the run returns.
+        _, held = run_sites(code)
+        returns = {at for at in returns if origin[at] not in held}
     patterns = [(row, *_mask(row["rtl_bitpat"])) for row in inventory["variants"]]
     decoded: dict[int, tuple[str, dict]] = {}
 

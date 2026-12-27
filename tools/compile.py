@@ -16,8 +16,9 @@ import tempfile
 import traceback
 
 from call_blocks import call_blocks, check_blocks
+from call_runs import call_runs, check_runs
 from check_compiled_tile import Refused, mxu0_operand_domain
-from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_image, require_floors
+from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, check_floors, decode_image, require_floors
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
@@ -778,16 +779,25 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
                              f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words.
-        called = places = None
+        called, places, runs, unshared = None, None, [], None
         if placed and context.get("atlas_placement") != "onchip":
             after, called, places = call_blocks(design, image)
-            if len(after) > geometry.imem_bytes:
-                called, places = "the words with calls exceed the instruction memory", None
-            elif places is not None:
-                check_blocks(design, image, after)
-                check_calls(design, image, after, abi)
+            # The checks follow one path, so an image that may have another one shares no run.
+            if places is not None:
+                check_blocks(design, image, alone := after)
+                after, runs, moved = call_runs(design, alone, geometry.input_base)
+                check_runs(design, alone, after)
+                if runs and (floors := check_floors(design, after)):  # A call can bring two writes of a bank into one cycle.
+                    after, runs, moved, unshared = alone, [], range(len(alone) // 4), str(floors[0])
+                if len(after) > geometry.imem_bytes:
+                    called, places, runs = "the words with calls exceed the instruction memory", None, []
+                else:
+                    check_calls(design, image, after, abi)
         if places is not None:
-            called, image = {**called, "calls": len(called["calls"]), "words_before": len(image) // 4}, after
+            called = {"calls": len({moved[pc] for pc in called["calls"]}), "routines": [moved[pc] for pc in called["routines"]],
+                      "words_before": len(image) // 4}
+            places = [moved[pc] for pc in places]
+            image = after
             counts = dict(sorted(Counter(name for name, _ in decode_image(design, image)).items()))
             for row in (*acknowledged, *packed.values(), *binary_words.values()):
                 row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
@@ -819,7 +829,11 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             record["loop_fallback"] = fallback
         if called:
             # The machine IR stands for the words before this step.
-            record["transfer_calls_kept" if places is None else "transfer_calls"] = called
+            record["transfer_calls" if isinstance(called, dict) else "transfer_calls_kept"] = called
+        if runs:
+            record["shared_runs"] = runs
+        if unshared:
+            record["shared_runs_refused"] = unshared
         if group is not None:
             record["connected_image"] = group
         if placed and (dense := dense_inputs(tile_ir)):

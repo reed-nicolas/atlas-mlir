@@ -130,8 +130,8 @@ def verify_placed_kit(kit, status):
     design = deployment_design(None)
     for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
         tile = application / 'tiles' / str(i)
-        if 'reached' not in launch:
-            raise Refusal('this kit is from an earlier compiler, whose record does not name the `reached` ports of an image; '
+        if any(isinstance(port, int) for ports in launch.get('reached', [[0]]) for port in ports):
+            raise Refusal('this kit is from an earlier compiler, whose record lacks the `reached` ports of an image or their steps; '
                           'deploy the export again')
         try:
             members = [(symbol, in_place(load_image(tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']),
