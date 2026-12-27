@@ -886,6 +886,38 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+class _Twins(torch.nn.Module):
+    """Two later launches read one product each, where an earlier launch stored it."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.twin, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.twin.load_state_dict(self.linear.state_dict())
+
+    def forward(self, z, x, y):
+        x, y = self.linear(x), self.twin(y)
+        z = (x * y).cumsum(0) + self.second(z)
+        return x, y, (z.cumsum(0) + x).cumsum(0) * y
+
+
+def test_a_launch_that_reads_another_tensor_with_the_same_bytes_is_refused(tmp_path, monkeypatch):
+    place = authored_application.place_launches
+
+    def placed(groups, *args):
+        places, relayed = place(groups, *args)
+        reads = [(ports, i) for number, images in places.items() for call, ports in zip(groups[number], images, strict=True)
+                 for i, value in enumerate(call.arguments) if (value, call) in relayed]
+        (ports, i), (others, k) = reads[-2:]
+        assert ports[i] != others[k]
+        ports[i] = others[k]
+        return places, relayed
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    x, *others = (torch.randn(32, 32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed)) for seed in range(3))
+    with pytest.raises(Refusal, match="placed positive launch reads a tensor where another one lies"):
+        _deploy_first(tmp_path, module=_Twins, cases=[(z, x.clone(), x.clone()) for z in others])
+
+
 class _Modulate(torch.nn.Module):
     """The graph and the sizes of the modulate case of the roster."""
 
