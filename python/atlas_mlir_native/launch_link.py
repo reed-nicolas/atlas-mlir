@@ -285,8 +285,12 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
         whole = moves[symbol(calls[0])][0] is not None and bool(homes)
         sources = [{i: still.get(start, (0, None))[1] for start, _, piece in _pieces(image.abi) for i in piece}
                    for image, still in zip(members, fixed, strict=True)]
+        kept = {call.results[i - len(call.arguments)] for call, source in zip(calls, sources, strict=True)
+                for i, place in source.items() if i >= len(call.arguments) and place == KEPT}
+        # The tiles of a range stay in VMEM together, and it then needs no room here.
+        ranged = {piece: size for piece, size in ranges.get(number, {}).items() if piece[0][0] not in kept}
         while True:
-            placed = _addresses(calls, members, fixed, base, whole, ranges.get(number))
+            placed = _addresses(calls, members, fixed, base, whole, ranged)
             spans = sorted((at, at + port["bytes"]) for image, places, source in zip(members, placed, sources, strict=True)
                            for i, (at, port) in enumerate(zip(
                                places, [*image.abi["inputs"], *image.abi["outputs"]], strict=True)) if source[i] is None)
@@ -902,7 +906,7 @@ def link_launch(calls, images, design, table, buffers=None):
                   values=tuple((*call.arguments, *call.results) for call in calls))
 
 
-def _addresses(calls, members, fixed, base, whole=False, ranges=None):
+def _addresses(calls, members, fixed, base, whole, ranges):
     """Return the address of each port of each image of a launch, with the pieces side by side from BASE but for the FIXED
     ones. An image alone at its own base keeps its addresses, gaps too, if it has no such piece and is not to be WHOLE.
     RANGES, {piece: bytes}, come first, and the tiles that they name go there."""
@@ -918,7 +922,7 @@ def _addresses(calls, members, fixed, base, whole=False, ranges=None):
             base += 0 if start in still else _whole(size)
         return [[addresses[i] for i in range(len(ports))]]
     places, found = _Places(base), []
-    for piece, size in (ranges or {}).items():
+    for piece, size in ranges.items():
         places.reserve(piece, size)
     for call, image, still in zip(calls, members, fixed, strict=True):
         found.append(places.add(call, image, fixed=still))

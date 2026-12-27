@@ -1264,6 +1264,19 @@ def test_the_middle_of_a_slot_is_planned_for_open_and_for_final_launches(design)
     assert calls[-1] in held and (calls[0] in held) != (calls[1] in held)
 
 
+def test_a_range_that_stays_in_vmem_takes_no_room_in_dram(design):
+    """The loop of the last launch reads %a and %b as one range. The first launch has three other tiles in DRAM."""
+    (calls,) = launches_of(["%r = two(%x, %y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%h = host(%r)", "%c, %d = loop(%a, %b)"],
+                           dict(two=(2, 1), host=(1, 1), loop=(2, 2)), ["%h", "%c", "%d"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("two", program(design, 2)), ("loop", looped(design, apart=SIZE)))}
+    groups, ready = with_half_slots(calls, images, 1 << 17, design, moves := {})
+    table, _ = place_launches(groups, ready, moves, end=BASE + 3 * SLOT_BYTES)
+    assert table[calls[-1], 0][1] == table[calls[-1], 1][1] == launch_link.KEPT
+    with pytest.raises(ValueError, match="needs more than the device memory"):
+        place_launches(groups, ready, moves, end=BASE + 2 * SLOT_BYTES)
+
+
 @pytest.mark.parametrize("words", [2046, 2047])
 def test_a_branch_at_its_limit_leaves_no_room_for_an_addi(design, words):
     """A loop needs two results of image two in one slot, where a branch passes the LUI of the result. It reaches 2,047 words
