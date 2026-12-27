@@ -9,12 +9,14 @@ what the launch before left there. Afterwards the device memory is read
 back with --dump-dram or --dump-vmem and checked against the image's declared outputs.
 
 Each DMA transfer must stay inside the declared bus window and VMEM, with DDR loads also allowed in the resident
-arena. A violation fails the launch before its memory is taken back.
+arena. If the host has a cache hook, each load from DDR must also stay inside the ranges that the hook got before the start,
+the launch's own outputs, or its constants. A violation fails the launch before its memory is taken back.
 
 What penguin-perfmodel computes is what the gate checks.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 import ctypes as ct
 from collections import Counter
 from hashlib import sha256
@@ -23,7 +25,7 @@ import mmap
 from pathlib import Path
 import re
 
-from model_runtime import READ, WRITE, MEMORY, output_ranges, active_dram_prefix, check_immutable_memory, constant_spans
+from model_runtime import READ, SYNC, WRITE, MEMORY, output_ranges, active_dram_prefix, check_immutable_memory, constant_spans
 import penguin_model
 
 # Executed DMA commands, read from the Kanata trace's instruction labels to cross-check the JSON transfer list.
@@ -126,7 +128,7 @@ class PenguinFunctionalRuntime:
                  *, memory_bytes=262144, memory_base=None, image_plans=None, max_instructions=1_000_000,
                  immutable_loads=(), capacity_base=None,
                  capacity_bytes=None, resident_images=None, max_cycles=None, dma_memory=None, dma_limits=None,
-                 direct=False):
+                 direct=False, hook=False):
         from tools.check_program_decode import decode_binary
 
         if type(memory_bytes) is not int or memory_bytes <= 0:
@@ -181,6 +183,9 @@ class PenguinFunctionalRuntime:
         self.constants = {d: constant_spans(plan, self.base + store, self.base + len(self.memory))
                           for d, plan in self.image_plans.items()}
         self.max_instructions = max_instructions
+        # With a HOOK the host is not coherent, and this has the (address, end) of each buffer that it wrote back for the next
+        # launch to read.
+        self.hook, self.handed = hook, []
         self.imem = {}
         self.starts, self.polls, self.running = 0, 0, False
         self.errors, self.launches, self.transfers = [], [], []
@@ -201,7 +206,7 @@ class PenguinFunctionalRuntime:
                                   words={digest: [int.from_bytes(raw[i:i+4], "little") for i in range(0, len(raw), 4)]
                                          for digest, (raw, _) in self.images.items()})
         access = (MEMORY(), MEMORY()) if direct else (MEMORY(self.put), MEMORY(self.get))
-        self.callbacks = READ(self.read), WRITE(self.write), *access
+        self.callbacks = READ(self.read), WRITE(self.write), *access, *([SYNC(self.sync)] if hook else [])
         self._refresh_progress("ready")
 
     def _refresh_progress(self, status):
@@ -334,6 +339,8 @@ class PenguinFunctionalRuntime:
             raise AssertionError("launch exceeded the instruction budget")
         listed = check_dma_evidence(run)
         self.check_dma(run.dma, active, constants, self.image_plans[digest].get("kept_ports", ()))
+        if self.hook:
+            self.check_handed(run.dma, [*constants, *((self.base + a, self.base + b) for a, b in self.ranges[digest])])
         if kind == "dram":
             self.banks[:] = run.vmem[0]
         actual = (run.dram if kind == "dram" else run.vmem)[0]
@@ -375,6 +382,27 @@ class PenguinFunctionalRuntime:
                 continue
             low, high = self.dma_spans.get(operation, (address, address + length))
             self.dma_spans[operation] = min(low, address), max(high, address + length)
+
+    def sync(self, _, buffer, before):
+        """The board's cache hook. Before a launch it writes back the lines of a buffer that the device reads."""
+        row = buffer.contents
+        if before and row.access != 1:  # ATLAS_HOST_DEVICE_WRITE
+            self.handed.append((row.address, row.address + row.bytes))
+        return 0
+
+    def check_handed(self, rows, others):
+        """Refuse the launch if a load read bytes that the host did not hand over before the start and that are not in OTHERS."""
+        spans, self.handed = [], sorted([*self.handed, *others])
+        for first, end in self.handed:
+            if spans and first <= spans[-1][1]:
+                spans[-1][1] = max(end, spans[-1][1])
+            else:
+                spans.append([first, end])
+        self.handed, starts = [], [first for first, _ in spans]
+        for row in rows:
+            address, at = row["addr"], bisect_right(starts, row["addr"]) - 1
+            if row["op"] == "load" and address >= self.base and (at < 0 or address + row["bytes"] > spans[at][1]):
+                raise AssertionError(f"a DMA load at {address:#x} reads bytes that the host did not hand over before the start")
 
     def dma_record(self):
         """The per-transfer bounds audit."""

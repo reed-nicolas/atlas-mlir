@@ -42,7 +42,7 @@ class Launch:
     inputs: tuple  # The (value, port) pairs that the host writes.
     outputs: tuple  # The (value, port) pairs that the host reads.
     constants: tuple = ()  # The (value, port) pairs that the loader writes.
-    relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place.
+    relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place, or that the host wrote for one.
     kept: tuple = ()  # The ports of the tiles that stay in VMEM, one for each place.
     whole: tuple = ()  # The tiles that the exactness check compares at its end, see `check_kept`.
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
@@ -56,7 +56,7 @@ class Launch:
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)),
-                    reached=[[i for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "reached" in port]
+                    reached=[[[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                              for abi in self.ports],
                     sha256=sha256(self.code).hexdigest())
 
@@ -158,9 +158,10 @@ def _read_in_place(call, image, reads):
 
 
 def _relayed(groups, images, moves, constants=frozenset(), join=None):
-    """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, the last such
-    launch of each value, the ranges that each launch stores for the loops of later ones, {launch: {piece: bytes}}, and
-    the tensors that wait in their ports for JOIN, the host step after the last launch, which alone reads them.
+    """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, or where the host
+    wrote it for one, {value: (that launch, the last one that reads it there)}, the ranges that each launch stores for the
+    loops of later ones, {launch: {piece: bytes}}, and the tensors that wait in their ports for JOIN, the host step after
+    the last launch, which alone reads them.
 
     That needs one form on both sides. A port of its own is read at its place, and one LUI without an ADDI reaches only a
     multiple of a slot. A loop's range is read where its tiles lie in one stored piece at its distances. Else one
@@ -218,18 +219,24 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
                 copied.update(value for value, _ in piece)
         if stays:
             stuck = number
+        twice = set()
         for call, abi, _ in rows:
-            relayed = {i: value for i, value in enumerate(call.arguments) if value in stored and value not in copied}
+            relayed = {i: value for i, value in enumerate(call.arguments)
+                       if value in stored and value not in copied and not abi["inputs"][i].get("step")}
             reads.update((call, i) for i in relayed)
-            last.update(dict.fromkeys(relayed.values(), number))
+            last.update((value, (stored[value][0], number)) for value in relayed.values())
             values, ports = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]]
-            # A launch that moves has its pieces at whole slots.
+            twice |= {value for value in values if values.count(value) > 1}
+            # A launch that moves has its pieces at whole slots. The host writes what no launch has stored, and an image that
+            # reads such a tensor twice can have it in two places.
             stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start), (call, start)))
-                          for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
+                          for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"])
+                          or not ports[i].get("step") and values[i] not in stored and values[i] not in constants
+                          and values[i] not in twice)
     # Those of the last launch wait without a place of their own, since no launch follows it.
     waiting = {value for value in (join.arguments if join else ()) if value in stored
                and stuck <= stored[value][0] < final and all(use.operation is join for use in value.uses)}
-    last.update(dict.fromkeys(waiting, final))
+    last.update((value, (stored[value][0], final)) for value in waiting)
     return reads, last, ranges, waiting
 
 
@@ -242,8 +249,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
              reads the same tiles in the same layouts reads them there.
     KEPT     Only images make and read its tensors, and VMEM has room. They stay there until their last reader is through,
              also over the end of a launch.
-    RELAYED  An earlier launch stored it, and this one can read it there. It keeps its place until its last reader is
-             through, and until then no launch puts another tensor there.
+    RELAYED  An earlier launch stored it, or the host wrote it for one, and this one can read it there. It keeps its place
+             until its last reader is through, and until then no launch puts another tensor there.
     WAITING  As None, for a result that only JOIN reads, the host step after the last launch. No later launch touches it.
     None     It lies beside the launch's other tensors in DRAM. The host or an image of the launch writes it.
 
@@ -259,7 +266,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
     held = kept_tiles(groups, images, moves, constants)
     live, table = {}, {}
     for number, calls, members in launches:
-        live = {value: span for value, span in live.items() if last[value] >= number}
+        live = {value: span for value, span in live.items() if last[value][1] >= number}
+        homes = {value for value, (home, _) in last.items() if home == number}
         fixed = [{start: (first + slots[key], LOADED) for start, *_, key in _constants(call, image, constants, moves)}
                  | {start: (live[value][0] - offset, RELAYED) for start, value, offset in _read_in_place(call, image, reads)
                     if value in live}
@@ -267,7 +275,7 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
                  for call, image in zip(calls, members, strict=True)]
         base = members[0].abi["geometry"]["input_base"]
         # Only pieces at whole slots serve every reader, so one image alone does not keep its addresses for a relay.
-        whole = moves[symbol(calls[0])][0] is not None and any(value in last for call in calls for value in call.results)
+        whole = moves[symbol(calls[0])][0] is not None and bool(homes)
         sources = [{i: still.get(start, (0, None))[1] for start, _, piece in _pieces(image.abi) for i in piece}
                    for image, still in zip(members, fixed, strict=True)]
         while True:
@@ -287,8 +295,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
             table.update(((call, i), (at, WAITING if value in waiting else source[i]))
                          for i, (value, at) in enumerate(zip([*call.arguments, *call.results], places, strict=True)))
             live.update((value, (at, at + port["bytes"])) for i, (value, port, at) in enumerate(zip(
-                call.results, image.abi["outputs"], places[len(call.arguments):], strict=True), len(call.arguments))
-                if value in last and source[i] != KEPT)
+                [*call.arguments, *call.results], [*image.abi["inputs"], *image.abi["outputs"]], places, strict=True))
+                if value in homes and source[i] != KEPT)
     return table, first
 
 
@@ -429,7 +437,7 @@ def check_stored(groups, images, table):
                 tile = place, port["bytes"], value
                 if source == RELAYED:
                     read.add(tile)
-                elif source in (None, WAITING):
+                elif source in (None, WAITING) and not port.get("step"):  # With a step the rows come straight from an input.
                     written.add(tile)
                 if source == WAITING:
                     waits.add(tile)
@@ -507,7 +515,7 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
     kept_tiles(groups, images, moves, constants, odd := {})
     made, moved, traffic = {}, dict(moves), {}
     for name, ports in odd.items():
-        image = reach(images[name][0], ports, design)
+        image = in_place(images[name][0], dict.fromkeys(ports, 0), design)
         if (len(images[name][0].code) < len(image.code) <= capacity
                 and (row := _can_move(name, image, design))[0] is not None):
             made[name], moved[name] = (image, images[name][1]), row
@@ -521,8 +529,9 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
             image = images[symbol(call)][0]
             if id(image) not in traffic:  # The bytes by piece. A loop can read a tile more than once.
                 port, traffic[id(image)] = _ports([(start, size, start) for start, size, _ in _pieces(image.abi)]), Counter()
-                for _, address, size in _walk(image.code, image.abi, design):
-                    traffic[id(image)][port(address, size)[2]] += size
+                home = _homes(image.abi)
+                for constant, address, size in _walk(image.code, image.abi, design):
+                    traffic[id(image)][port(home(constant, address), size)[2]] += size
             moved += sum(size for start, size in traffic[id(image)].items() if start not in held.get(call, {}))
         return len(groups), moved
 
@@ -541,10 +550,11 @@ def _can_move(name, image, design):
     size = memory["vmem_banks"] * memory["vmem_bank_bytes"]
     if size != WINDOW.capacity_bytes:
         raise RuntimeError(f"the design has {size} bytes of VMEM, and the exactness model {WINDOW.capacity_bytes}")
-    constants, bare, spans, own = {}, set(), set(), []
+    constants, bare, spans, own, home = {}, set(), set(), [], _homes(image.abi)
     try:
         for constant, address, _ in _walk(image.code, image.abi, design, spans):
             (word, *low), value = constant
+            address = home(constant, address)
             start = next((start for start, end in pieces if start <= address < end), None)
             if start is None or constants.setdefault(constant, start) != start:
                 raise ValueError(f"word {word}: a constant reaches {address:#x}, outside one port or range")
@@ -564,7 +574,7 @@ def _can_move(name, image, design):
 
 
 def odd_inputs(calls, images):
-    """Return {image: the inputs that it reads alone, though some loop has them in a range where one LUI does not reach}."""
+    """Return {image: {input: 0}} for the inputs that it reads alone, though some loop has them where one LUI does not reach."""
     odd, alone, found = set(), [], {}
     for call in calls:
         if symbol(call) in images:
@@ -575,50 +585,71 @@ def odd_inputs(calls, images):
                 alone += [(symbol(call), i, values[i]) for i in members if len(members) == 1 and i < len(call.arguments)]
     for name, i, value in alone:
         if value in odd:
-            found.setdefault(name, set()).add(i)
+            found.setdefault(name, {})[i] = 0
     return found
 
 
-def reach(image, numbers, design):
-    """Return IMAGE with an ADDI behind each LUI that alone states the address of a port in NUMBERS, so that these ports can lie
-    at any place.
+def in_place(image, wanted, design):
+    """Return IMAGE with words that can load the inputs in WANTED where the host has their rows, if it can.
 
-    A port whose LUI also serves another one, or has no place for an ADDI behind it, stays as it is, and so does an image
-    that cannot move, or whose branches would not reach their targets past the new words. The other ports are marked as
-    reached, so that a verifier can add the same words.
+    WANTED has the bytes from row to row for each number of an input, or 0 for one that stays whole and may lie at any place.
+    A port has whole rows, or the first halves of all rows before the second ones, so a call that loads other rows goes to a
+    routine for them. Each address gets an ADDI and can then state any place. An input stays in its port if one of its words
+    also serves another one, if an ADDI has no place there, or if it needs a routine and comes by anything but one call for the
+    tile, and all of them do if a branch would not reach its target past the new words, also with the calls written out. The
+    port of each other one gets its STEP, so that a verifier can add the same words. The numbers go on with the outputs, which
+    can only stay whole.
     """
-    transfer, checker, users = _tool("transfer_calls"), _tool("check_delay_floors"), {}
-    words, ports = [word for word, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
-    port = _ports([(p["address"], p["bytes"], i) for i, p in enumerate(ports)])
+    transfer, sites, users, taken, turned = _tool("transfer_calls"), {}, {}, set(), {}
+    words, ports = [w for w, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
+    port, home = _ports([(p["address"], p["bytes"], i) for i, p in enumerate(ports)]), _homes(image.abi)
     try:
-        for (stated, _), address, _ in _walk(image.code, image.abi, design):
-            users.setdefault(stated, set()).add(port(address, 1))
+        for constant, address, _ in _walk(image.code, image.abi, design, sites=sites):
+            if (found := port(home(constant, address), 1)) is None:
+                return image
+            users.setdefault(found[2], set()).add(constant)
+        calls, inside = transfer.call_sites(words)
     except ValueError:
         return image
+    checker, end = _tool("check_delay_floors"), len(words) - len(inside)
     # A scalar load takes the only port that writes a register in the third cycle behind it, so no ADDI may come there.
     barred = {pc + n for pc, (name, _) in enumerate(checker.decode_image(design, image.code)) for n in (1, 2)
               if name in checker._SCALAR_LOADS or n == 1 and name in _BRANCHES}
-    single = {stated[0]: used for stated, used in users.items() if len(stated) == 1}
-    fixed = {row for pc, used in single.items() if len(used) > 1 or pc in barred for row in used}
-    lone = {pc: row[2] for pc, (row, *_) in single.items() if row and row not in fixed and row[2] in numbers}
-    bare, code = sorted(lone), []
-    for pc, word in enumerate(words):
-        if word & 0x7F in (0x63, 0x6F):  # A branch goes past the new words between it and its target.
-            to = pc + transfer.distance(word)
-            try:
+    for i, step in wanted.items() if inside.keys() == set(range(end, len(words))) else ():
+        form, loads = (step, _halves(ports[i])), sum((sites[c] for c in users.get(i, ())), Counter())
+        others = {pc for n, used in users.items() if n != i for c in used for pc in (*c[0], *sites[c])}
+        own, routine = {pc for c in users.get(i, ()) for pc in c[0]}, step and form != (transfer.LINE, False)
+        if own and not (own | (loads.keys() if routine else set())) & others and not own & barred and (
+                not routine or ports[i]["bytes"] == transfer.TILE and {c[1] for c in users[i]} == {ports[i]["address"]}
+                and all(pc in calls and n == 64 for pc, n in loads.items())):
+            taken.add(i)
+            turned.update(dict.fromkeys(loads if routine else (), form))
+    new, placed, code = words[:end] if turned else words, {}, []
+    bare = sorted({c[0][0] for i in taken for c in users[i] if len(c[0]) == 1})
+    try:
+        for pc, first in calls.items() if turned else ():
+            registers, *form = transfer.routine_form(words[first:], link := words[pc] >> 7 & 31)
+            if (key := (first, turned.get(pc))) not in placed:
+                placed[key] = len(new)
+                new += transfer.routine(words[first + 6] & transfer.STORE, registers, *(turned.get(pc) or form))
+            new[pc] = transfer.call(link, placed[key] - pc)
+        for pc, word in enumerate(new):
+            if word & 0x7F in (0x63, 0x6F):  # A branch goes past the new words between it and its target.
+                to = pc + transfer.distance(word)
                 word = transfer.aimed(word, to + bisect_left(bare, to) - pc - bisect_left(bare, pc))
-            except ValueError:
-                return image
-        code += [word, transfer.NOP | (word & 0xF80) | (word & 0xF80) << 8] if pc in lone else [word]
-    marked = [dict(p, reached=True) if i in lone.values() else p for i, p in enumerate(ports)]
-    count = len(image.abi["inputs"])
+            code += [word, transfer.NOP | (word & 0xF80) | (word & 0xF80) << 8] if pc in bare else [word]
+        transfer.written_out(code)
+    except ValueError:
+        return image
+    marked, count = [dict(p, step=wanted[i]) if i in taken else p for i, p in enumerate(ports)], len(image.abi["inputs"])
     abi = dict(image.abi, inputs=marked[:count], outputs=marked[count:])
     return replace(image, code=struct.pack(f"<{len(code)}I", *code), abi=abi)
 
 
-def _walk(code, abi, design, spans=None):
+def _walk(code, abi, design, spans=None, sites=None):
     """Run the scalar words of an image, and return (constant, address, bytes) for each DMA that it executes, in order. SPANS
-    takes the VMEM bytes of each access, and None for one that the walk does not know.
+    takes the VMEM bytes of each access, and None for one that the walk does not know. SITES takes how often each constant
+    serves each word with a DMA, or each call that has one.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, and whether nothing has read it since its LUI, so that an ADDI still completes it.
@@ -626,7 +657,9 @@ def _walk(code, abi, design, spans=None):
     """
     checker = _tool("check_delay_floors")
     # A call of a transfer routine runs the routine in its place.
-    flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)])
+    words = [word for word, in struct.iter_unpack("<I", code)]
+    flat, origin = _tool("transfer_calls").written_out(words)
+    calls, inside = _tool("transfer_calls").call_sites(words) if sites is not None else ({}, {})
     code = struct.pack(f"<{len(flat)}I", *flat)
     decoded = checker.decode_image(design, code)
     targets = checker.branch_targets(decoded, code)
@@ -634,7 +667,7 @@ def _walk(code, abi, design, spans=None):
         raise ValueError(f"the image has {halts} ECALL words and not one")
     base, nothing = abi["geometry"]["input_base"], (None, (), False)
     registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
-    seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
+    seen, other, call = None, None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
         if pc == len(decoded):
             raise ValueError(f"word {origin[before]}: the image has no word after it")
@@ -647,6 +680,7 @@ def _walk(code, abi, design, spans=None):
                 registers = {n: (*a[:2], a[2] and b[2]) if a[:2] == b[:2] else (None, a[1] or b[1], False)
                              for n, (a, b) in pairs.items()}
         name, row = decoded[pc]
+        call = origin[pc] if origin[pc] in calls else call
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
         unknown = pc in targets and name != "JAL" and None in (a, b)
         if seen is not None and (unknown or name == "ECALL" or name.startswith(_DMA)):
@@ -682,6 +716,8 @@ def _walk(code, abi, design, spans=None):
             if (size := registers.get(row["size_register"], nothing)[0]) is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address, size))
+            if sites is not None:
+                sites.setdefault(constant, Counter())[call if origin[pc] in inside else origin[pc]] += 1
         elif unknown:
             seen, other = {}, (pc + 1, dict(registers), targets[pc], pc)
         elif pc in targets:
@@ -700,6 +736,13 @@ def _walk(code, abi, design, spans=None):
             registers[row["rd"]] = result
         pc, later, before = pc + 1 if later is None else later, target, pc
     raise ValueError(f"the image does not end within {WALK_WORDS} words")
+
+
+def _homes(abi):
+    """Return the function that gives an address in the port of a DMA from its constant and its address. A call that loads
+    other rows of a tile goes past the end of the port, so there the constant tells it."""
+    starts = {port["address"] for port in abi["inputs"] if port.get("step")}
+    return lambda constant, address: constant[1] if constant[1] in starts else address
 
 
 def _ports(moves):
@@ -724,10 +767,10 @@ def move_ports(code, abi, moves, design):
     from merlin.contracts import isa
 
     modes, words, addresses, distances = design.isa["instructions"], [w for w, in struct.iter_unpack("<I", code)], [], {}
-    port = _ports(moves)
+    port, home = _ports(moves), _homes(abi)
     for constant, value, _ in _walk(code, abi, design):
         word = constant[0][0]
-        if (found := port(value, 1)) is None:
+        if (found := port(home(constant, value), 1)) is None:
             raise ValueError(f"word {word}: a DMA at {value:#x} leaves the image's ports")
         distance = found[2] - found[0]
         if distances.setdefault(constant, distance) != distance:
@@ -741,14 +784,52 @@ def move_ports(code, abi, moves, design):
     return words, addresses
 
 
-def moved_transfers(transfers, moves):
-    """Return the DMAs that an image ran as (operation, address, VMEM address, bytes) at its launch addresses."""
+def _halves(port):
+    return port["layout"] == "bf16_column_halves"
+
+
+def row_spans(port, data=None):
+    """Return (address, bytes) of a port, or of each row of a tile that is read in place. With DATA, the bytes of the port
+    come instead of their number."""
+    if "reserved" not in port:
+        return [(port["address"], port["bytes"] if data is None else data)]
+    rows = range(0, port["bytes"], 64)
+    if data is not None:
+        data = [data[at // 2:at // 2 + 32] + data[(at + len(data)) // 2:][:32] if _halves(port) else data[at:at + 64] for at in rows]
+    return [(port["address"] + at // 64 * port["step"], 64 if data is None else data[at // 64]) for at in rows]
+
+
+def by_call(transfers, ports):
+    """Return TRANSFERS with the 64 loads of a tile of PORTS sorted where they follow each other from its first byte on, since
+    a routine for other rows has them in another order. All others keep their order."""
+    tiles, ordered, at = {}, [], 0
+    for port in ports:
+        if "reserved" in port:
+            rows = [("load", row + half, 32) for row, _ in row_spans(port) for half in (0, 32)]
+            tiles.setdefault(port["address"], []).append(sorted(rows))
+    while at < len(transfers):
+        rows = tiles.get(transfers[at][1])
+        count = 64 if rows and sorted((op, start, size) for op, start, _, size in transfers[at:at + 64]) in rows else 1
+        ordered += sorted(transfers[at:at + count])
+        at += count
+    return ordered
+
+
+def moved_transfers(transfers, moves, ports=()):
+    """Return the DMAs that an image ran as (operation, address, VMEM address, bytes) at its launch addresses. PORTS has the
+    launch's ports, of which some are read in place."""
     port, moved = _ports(moves), []
+    placed = {old: new for (old, *_), new in zip(moves, ports) if "reserved" in new}
     for row in transfers:
         address, size = row["addr"], row["bytes"]
         if (found := port(address, size)) is None:
             raise ValueError(f"a DMA of {size} bytes at {address:#x} leaves its port")
-        moved.append((row["op"], found[2] + address - found[0], row["vmem"], size))
+        offset = address - found[0]
+        if new := placed.get(found[0]):
+            half = found[1] // 2
+            line, byte = (offset % half // 32, offset // half * 32 + offset % 32) if _halves(new) else divmod(offset, 64)
+            offset = line * new["step"] + byte
+        moved.append((row["op"], found[2] + offset, row["vmem"], size))
     return moved
 
 
@@ -794,26 +875,30 @@ def join_images(images, addresses, design):
     return code
 
 
-def link_launch(calls, images, design, table):
+def link_launch(calls, images, design, table, buffers=None):
     """Join the images of adjacent calls, with each port where the TABLE of `place_launches` has it.
 
-    A port that is not in the table stays at its address in the image.
+    A port that is not in the table stays at its address in the image. BUFFERS has the address of each tensor that an image
+    which `in_place` returned can read there. Its port keeps its place, and nothing uses it.
     """
     names, members = tuple(map(symbol, calls)), [images[symbol(call)][0] for call in calls]
-    taken, ports, outputs, kept = {}, [], [], {}
+    taken, direct, ports, outputs, kept = {}, {}, [], [], {}
     reads = {source: {} for source in (None, LOADED, RELAYED)}
     for call, image in zip(calls, members, strict=True):
         abi = {}
         for role, values, start in ("inputs", call.arguments, 0), ("outputs", call.results, len(call.arguments)):
             places = [table.get((call, start + i), (port["address"], None)) for i, port in enumerate(image.abi[role])]
             abi[role] = [dict(port, address=address) for port, (address, _) in zip(image.abi[role], places, strict=True)]
+            if role == "inputs" and buffers:
+                abi[role] = [dict(port, address=buffers[value], reserved=port["address"]) if port.get("step") else port
+                             for value, port in zip(values, abi[role], strict=True)]
             for value, port, (address, source) in zip(values, abi[role], places, strict=True):
                 if source == KEPT:
                     if any(table.get((use.operation, use.index)) != (address, KEPT) for use in value.uses):
                         raise ValueError(f"image {symbol(call)}: the host or a later launch reads a tile that stays in VMEM")
                     kept[address, port["bytes"]] = port
                 elif role == "inputs" and value.owner not in calls:
-                    reads[source].setdefault(address, (value, port))
+                    reads[source].setdefault((port["address"], port.get("step", 0)), (value, port))
                 elif role == "outputs" and any(use.operation not in calls and table.get(
                         (use.operation, use.index), (0, None))[1] != RELAYED for use in value.uses):
                     outputs.append((value, port))
@@ -822,10 +907,14 @@ def link_launch(calls, images, design, table):
                     [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]], strict=True)):
                 # A place in WINDOW can serve one tensor after another, but not two of one image.
                 user = call if table.get((call, i), (0, None))[1] == KEPT else None
-                taken.setdefault(user, {})[value, port["address"]] = port["bytes"]
+                rows = direct if "reserved" in port else taken.setdefault(user, {})
+                rows.update(((value, at), size) for at, size in row_spans(port))
         ports.append(abi)
-    spans = [sorted((address, size) for (_, address), size in rows.items()) for rows in taken.values()]
-    if any(start + size > after for rows in spans for (start, size), (after, _) in zip(rows, rows[1:])):
+    # The rows that Atlas reads where the host has them may share bytes with each other, and with no tile.
+    spans = [sorted((at, size, held is direct) for held in (rows, direct) for (_, at), size in held.items())
+             for rows in taken.values()]
+    if any(start + size > after and not (read and also) for rows in spans
+           for (start, size, read), (after, _, also) in zip(rows, rows[1:])):
         raise ValueError("two tensors of a launch overlap")
     code = join_images([(name, image.code, image.abi) for name, image in zip(names, members, strict=True)],
                        list(map(port_addresses, ports)), design)
