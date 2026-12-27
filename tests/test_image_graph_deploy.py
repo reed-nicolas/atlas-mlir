@@ -400,7 +400,7 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
     with _limit(300):
         out = deploy(cumsum.root, out=tmp_path / "deployment")
     monkeypatch.undo()
-    assert loaded.count("deployed.pt2") == 2  # The capture reads its file back, and all checks after it share one read.
+    assert loaded.count("deployed.pt2") == 2  # The capture reads its file back, and the check of its rows reads it.
     # A copy keeps the time of its source, so the second fixture took the seal of the first.
     seals = [root / "capture/goldens/seal.json" for root in (out, out / "fixtures/1")]
     assert seals[0].stat().st_mtime_ns == seals[1].stat().st_mtime_ns
