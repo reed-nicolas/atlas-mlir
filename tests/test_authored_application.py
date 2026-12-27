@@ -1210,7 +1210,7 @@ def test_the_loops_of_a_launch_stay_below_the_cycles_that_it_may_take(monkeypatc
     abi = dict(inputs=[port(base)], outputs=[port(base + 4096)], geometry=dict(input_base=base))
     third = dict(abi, loop=dict(cycles=IMAGE_MAX_CYCLES // 3))
     images = dict(loop=(SimpleNamespace(code=b"code", abi=third), None), image=(SimpleNamespace(code=b"code", abi=abi), None))
-    monkeypatch.setattr(launch_link, "_can_move", lambda *_: set())
+    monkeypatch.setattr(launch_link, "_can_move", lambda *_: (set(), []))
     names = "loop", "image", "loop", "loop", "loop", "image"
     calls = "\n".join(f"  %{n + 1} = func.call @{name}(%{n}) : ({tile}) -> {tile}" for n, name in enumerate(names))
     block = ir.entry_function(ir.parse(f"""
@@ -1249,7 +1249,7 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
   func.return %4 : {tile}
 }}""")).body.block
     walked, moves = [], {}
-    monkeypatch.setattr(launch_link, "_can_move", lambda name, *_: walked.append(name) or (None if name == "stuck" else set()))
+    monkeypatch.setattr(launch_link, "_can_move", lambda name, *_: walked.append(name) or (None if name == "stuck" else set(), []))
     calls, constants, end = list(entry.ops)[:-1], frozenset(entry.args[1:]), 0xC0000000
     # Only the image that cannot move has a launch of its own. If the host copies the constants, another layout or range ends one.
     order = [calls[i] for i in (0, 2, 1, 3, 4)]
@@ -1301,11 +1301,11 @@ func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
   func.return %3 : {tile}
 }}""")).body.block
     calls, images = list(entry.ops)[:-1], {"image": (image, None), "turned": (turned, None)}
-    table, first = launch_link.place_launches([calls], images, {"image": set(), "turned": set()}, frozenset(entry.args), 0xC0000000)
+    table, first = launch_link.place_launches([calls], images, {"image": (set(), []), "turned": (set(), [])}, frozenset(entry.args), 0xC0000000)
     assert [table[call, 0] for call in calls] == [(first + at, launch_link.LOADED) for at in (0, 4096, 0, 8192 + 1024)]
 
 
-def _linked(monkeypatch, images, launches, returns, moves=None, end=0):
+def _linked(monkeypatch, images, launches, returns, moves=None, end=0, own=None):
     """Link LAUNCHES, rows of (image, operands), over tiles. A row whose image is "host" is a host step."""
     tile, rows = "tensor<32x32xf8E4M3FN>", [row for launch in launches for row in launch]
     outputs = {name: len(abi["outputs"]) for name, abi in images.items()} | {"host": 1}
@@ -1320,7 +1320,8 @@ def _linked(monkeypatch, images, launches, returns, moves=None, end=0):
     groups = [[next(calls) for _ in launch] for launch in launches]
     images = {name: (SimpleNamespace(code=b"", abi=abi), None) for name, abi in images.items()}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
-    table, _ = launch_link.place_launches(groups, images, {name: set() for name in images} | (moves or {}), frozenset(), end)
+    moves = {name: ((moves or {}).get(name, set()), (own or {}).get(name, [])) for name in images}
+    table, _ = launch_link.place_launches(groups, images, moves, frozenset(), end)
     return [launch_link.link_launch(group, images, None, table) for group in groups if launch_link.symbol(group[0]) in images]
 
 
@@ -1334,7 +1335,7 @@ def _tile_abi(inputs, outputs, base=0x90000000, **loop):
 def test_a_tile_that_only_images_need_stays_in_vmem(monkeypatch):
     base, window = 0x90000000, launch_link.WINDOW
     images = {name: _tile_abi([0, 4096], [8192]) for name in ("plain", "wide")}
-    link = lambda *launches, returns, **moves: _linked(monkeypatch, images, launches, returns, moves)
+    link = lambda *launches, returns, **own: _linked(monkeypatch, images, launches, returns, own=own)
     kept = lambda launch: [port["address"] - window.base for port in launch.kept]
     chain = ("plain", "%x", "%y"), ("plain", "%y", "%0"), ("plain", "%0", "%1")
     launch, = link(chain, returns=["%2"])
@@ -1354,13 +1355,17 @@ def test_a_tile_that_only_images_need_stays_in_vmem(monkeypatch):
     longer = *chain, ("plain", "%1", "%2"), ("plain", "%2", "%3")
     launch, = link(longer, returns=["%4"])
     assert [abi["outputs"][0]["address"] - window.base for abi in launch.ports[:4]] == [0, 2048, 4096, 0]
-    # An image that may use these banks itself keeps its whole launch out of them, and each tile that is there meanwhile.
-    assert not link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide={window})[0].kept
+    # A tile takes no byte that an image of its time may use itself, but every other one, also in the launch of that image.
+    whole, bank = (0, window.capacity_bytes), (2 << 18, 3 << 18)
+    assert kept(link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide=[whole])[0]) == [0, 2048]
+    assert kept(link((*chain, ("wide", "%2", "%2")), returns=["%3"], wide=[(0, 1024)])[0]) == [0, 4096, 2048]
     split = [*chain, ("plain", "%1", "%0")], [("wide", "%x", "%x")], [("plain", "%2", "%3")]
     first, *_, last = link(*split, returns=["%5"])
     assert kept(first) == [0, 2048, 4096] and kept(last) == [4096]
-    first, *_, last = link(*split, returns=["%5"], wide={window})
+    first, *_, last = link(*split, returns=["%5"], wide=[whole])
     assert kept(first) == [0, 2048] and not last.kept
+    first, *_, last = link(*split, returns=["%5"], wide=[(0, 1 << 18), bank])
+    assert kept(first) == [0, 2048, 1 << 18] and kept(last) == [1 << 18]
     # What finds no room stays in DRAM.
     monkeypatch.setattr(launch_link, "WINDOW", replace(window, capacity_bytes=2048))
     launch, = link(chain, returns=["%2"])
@@ -1420,7 +1425,7 @@ func.func @forward(%x: {tile}) -> ({tile}, {tile}) {{
   func.return %3, {returned} : {tile}, {tile}
 }}""")).body.block.ops)[:-1]
         groups, join = [[call] for call in calls[:3]], calls[3]
-        table, _ = launch_link.place_launches(groups, images, dict(one=set(), stuck=None), join=join)
+        table, _ = launch_link.place_launches(groups, images, dict(one=(set(), []), stuck=(None, [])), join=join)
         launches = [launch_link.link_launch(group, images, None, table) for group in groups]
         # The check of the kit still copies a tile that waits.
         assert [value for launch in launches for value, _ in launch.outputs] == [call.results[0] for call in calls[:3]]
@@ -1542,7 +1547,7 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
                   inner=abi(0, 5120, 8192, rhs_base=base + 4096, rhs_bytes=2048))
     images = {name: (SimpleNamespace(code=b"", abi=dict(abi, geometry=dict(input_base=base))), None)
               for name, abi in images.items()}
-    moves = {name: None if name == "stuck" else set() for name in images}
+    moves = {name: (None if name == "stuck" else set(), []) for name in images}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
 
     def link(*rows, returns=()):
