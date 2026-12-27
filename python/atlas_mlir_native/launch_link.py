@@ -399,14 +399,15 @@ def check_kept(groups, images, table, moves):
     return left
 
 
-def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset()):
+def launch_groups(calls, images, capacity, design, moves=None, constants=frozenset(), stay=None):
     """Keep each host call alone and fill launches with adjacent images up to CAPACITY bytes of program.
 
     An image that needs a tensor of the launch in another layout or in another range starts the next one, since the host
     carries it there. One that reads the same tensor in two layouts or places runs alone, where each port has a place
     of its own. One whose addresses cannot be followed runs alone and keeps them. The loops of a launch, which alone run
     long, stay below the cycles that a launch may take. MOVES takes what `_can_move` returns for each image. One of
-    CONSTANTS ends no launch, since each of its layouts has a place of its own.
+    CONSTANTS ends no launch, since each of its layouts has a place of its own, and neither does a tile that STAY of
+    `kept_tiles` has.
     """
     groups, room, cycles, forms, places = [], 0, 0, {}, _Places()
     moves, walked = {} if moves is None else moves, {}
@@ -424,7 +425,8 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
             moves[name] = walked[same]
         bare, _ = moves[name]
         own = _constants(call, image, constants, moves)
-        fixed, held = {start: (0, LOADED) for start, *_ in own}, {i for _, _, piece, _ in own for i in piece}
+        fixed = {start: (0, LOADED) for start, *_ in own} | {start: (0, KEPT) for start in (stay or {}).get(call, ())}
+        held = {i for start, _, piece in _pieces(image.abi) if start in fixed for i in piece}
         rows = [row for i, row in enumerate(_forms(call, image)) if i not in held]
         alone = len(set(rows)) != len(dict(rows)) or bare is None
         cycles += (own_cycles := image.abi.get("loop", {}).get("cycles", 0))
@@ -438,6 +440,21 @@ def launch_groups(calls, images, capacity, design, moves=None, constants=frozens
         forms.update(rows)
         room -= len(image.code)
     return groups
+
+
+def fill_launches(calls, images, capacity, design, moves, constants=frozenset()):
+    """Return the launches of `launch_groups`, filled once more, since a tile that stays in VMEM ends none.
+
+    Other launches can keep other tiles, so the new ones count only if their own tiles lead to them again, and if they are not
+    more. On chip, where CAPACITY is 0, no tile stays in VMEM.
+    """
+    filled = lambda stay=None: launch_groups(calls, images, capacity, design, moves, constants, stay)
+    groups = filled()
+    if not capacity:
+        return groups
+    again = filled(kept_tiles(groups, images, moves, constants))
+    same = again == filled(kept_tiles(again, images, moves, constants))
+    return again if same and len(again) <= len(groups) else groups
 
 
 def _can_move(name, image, design):
