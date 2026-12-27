@@ -768,8 +768,12 @@ def row_spans(port, data=None):
 
 def by_call(transfers, ports):
     """Return TRANSFERS with the 64 loads of a tile of PORTS sorted where they follow each other from its first byte on, since
-    a routine for other rows has them in another order. All others keep their order."""
+    a routine for other rows has them in another order. A command to or from WINDOW comes as those of a routine that it stands
+    for. All others keep their order."""
     tiles, ordered, at = {}, [], 0
+    transfers = [(op, start + n, vmem + n, 32) if near else (op, start, vmem, size) for op, start, vmem, size in transfers
+                 for near in [WINDOW.base <= start < WINDOW.end]
+                 for n in ((*range(0, size, 64), *range(32, size, 64)) if near else (0,))]
     for port in ports:
         if "reserved" in port:
             rows = [("load", row + half, 32) for row, _ in row_spans(port) for half in (0, 32)]
@@ -806,6 +810,37 @@ def port_moves(abi, addresses):
     return [(port["address"], port["bytes"], address) for port, address in zip(ports, addresses, strict=True)]
 
 
+def _one_command(words, transfers, sites):
+    """Return WORDS with one DMA command and its wait in the two words of each call that moves only tiles in WINDOW.
+
+    The short commands of a routine are for the lines of DRAM. VMEM answers a request every other cycle, so there one command
+    for the whole block keeps the engine at work. Each call stands where the compiler had such a command, so its size and its
+    place are allowed. No transfer on the first channel past those of a routine is under way at a call, since `check_dma_ring`
+    refuses a routine that returns before one. A call right behind a scalar load stays, since the wait could end in the cycle
+    in which its word arrives. A routine that no call needs any more goes.
+    """
+    transfer, code = _tool("transfer_calls"), []
+    calls, inside = transfer.call_sites(words)
+    far = {constant for constant, address, _ in transfers if not WINDOW.base <= address < WINDOW.end}
+    needed, channel, words = set(), transfer.CHANNELS << 12, list(words)
+    for pc, first in calls.items():
+        (dram, vmem, size, *_), *form = transfer.routine_form(words[first:], 0)
+        users = {constant for constant, used in sites.items() if pc in used}
+        if not users or users & far or form != [transfer.LINE, False] or words[pc - 1] & 0x7F == 3:
+            needed.add(first)
+            continue
+        command = words[first + 6] & transfer.STORE
+        fields = dram << 15 | vmem << 7 if command == transfer.LOAD else dram << 7 | vmem << 15
+        words[pc:pc + 2] = command | channel | fields | size << 20, transfer._WAIT | channel
+    gone = sorted(pc for pc, first in inside.items() if first not in needed)
+    for pc, word in enumerate(words):
+        if word & 0x7F in (0x63, 0x6F):
+            to = pc + transfer.distance(word)
+            word = transfer.aimed(word, to - bisect_left(gone, to) - pc + bisect_left(gone, pc))
+        code += [word] if pc not in inside or inside[pc] in needed else []
+    return code
+
+
 def join_images(images, addresses, design):
     """Join IMAGES, (name, code, ABI) in order, with their ports at ADDRESSES. One image that stays keeps its words."""
     from merlin.contracts import isa
@@ -816,9 +851,12 @@ def join_images(images, addresses, design):
     for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
         try:
             words, placed = move_ports(code, abi, port_moves(abi, new), design)
-            moved = struct.pack(f"<{len(words)}I", *words)
-            if [address for _, address, _ in _walk(moved, abi, design)] != placed:
+            moved, sites = struct.pack(f"<{len(words)}I", *words), {}
+            transfers = _walk(moved, abi, design, sites=sites)
+            if [address for _, address, _ in transfers] != placed:
                 raise ValueError("a DMA of the moved words does not use its slot")
+            words = _one_command(words, transfers, sites)
+            moved = struct.pack(f"<{len(words)}I", *words)
         except ValueError as error:
             raise ValueError(f"image {name}, {error}") from None
         # An image may publish its completion before the body of its loop.
