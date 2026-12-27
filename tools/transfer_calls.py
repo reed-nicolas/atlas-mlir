@@ -23,7 +23,7 @@ _JAL, _BRANCH, _BNE, _JALR, _WAIT = 0x6F, 0x63, 0x1063, 0x67, 0x200007F
 _HALTS = 0x73, 0x100073
 
 
-def _distance(word):
+def distance(word):
     """The words from a JAL or a branch to its target."""
     if word & 0x7F == _JAL:
         value, bits = (word >> 21 & 0x3FF) | (word >> 20 & 1) << 10 | (word >> 12 & 0xFF) << 11 | (word >> 31) << 19, 20
@@ -72,7 +72,7 @@ SIZE = len(routine(LOAD, range(1, 10)))
 
 def _routines(words):
     """Return {call: first word of its routine}, and refuse every other use of a link or a JALR."""
-    jumps = {pc: pc + _distance(word) for pc, word in enumerate(words) if word & 0x7F in (_JAL, _BRANCH)}
+    jumps = {pc: pc + distance(word) for pc, word in enumerate(words) if word & 0x7F in (_JAL, _BRANCH)}
     calls = {pc: target for pc, target in jumps.items() if words[pc] & 0x7F == _JAL and words[pc] >> 7 & 31}
     returns = {pc for pc, word in enumerate(words) if word & 0x707F == _JALR}
 
@@ -125,7 +125,7 @@ def written_out(words, once=False):
     starts[len(words)] = len(flat)
     for pc, at in starts.items():
         if pc < len(words) and pc not in calls and words[pc] & 0x7F in (_JAL, _BRANCH):
-            target = pc + _distance(words[pc])
+            target = pc + distance(words[pc])
             if target not in starts:
                 raise ValueError(f"word {pc}: redirect leaves the program")
             try:
