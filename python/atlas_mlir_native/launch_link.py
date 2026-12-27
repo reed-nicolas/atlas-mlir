@@ -297,13 +297,14 @@ def _launches(groups, images):
             for number, calls in enumerate(groups) if symbol(calls[0]) in images]
 
 
-def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
+def kept_tiles(groups, images, moves, constants=frozenset(), odd=None, final=True):
     """Return {call: {address in the image: place in WINDOW}} of the pieces whose tensors stay in VMEM.
 
     Pieces that share a tensor move together, over all launches. A tensor has its place from the image that stores it to the
     last one that reads it, and no other tensor lies there meanwhile. Pieces that move the most bytes for their room and for
     the root of their time come first, and those without room stay in DRAM. No tile is on a byte while an image runs that may
-    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output.
+    use this byte itself. Each launch still stores a piece in DRAM, since its record has to name an output, unless the
+    launches are not FINAL, since an image that stores one can still join them.
 
     One LUI without an ADDI states only whole slots. With ODD, a piece that finds none can also start in the middle of a slot,
     and ODD takes the ports that need an ADDI for that, by image.
@@ -367,7 +368,7 @@ def kept_tiles(groups, images, moves, constants=frozenset(), odd=None):
             if fits := base + top <= WINDOW.end and (not far or odd is not None):
                 break
         stored = Counter(number for _, _, stores, _ in places for number in stores)
-        if fits and all(left[number] > count for number, count in stored.items()):
+        if fits and (not final or all(left[number] > count for number, count in stored.items())):
             left -= stored
             for name, piece in far:
                 odd.setdefault(name, set()).update(piece)
@@ -463,23 +464,17 @@ def fill_launches(calls, images, capacity, design, moves, constants=frozenset())
     groups = filled()
     if not capacity:
         return groups
-    again = filled(kept_tiles(groups, images, moves, constants))
-    fits = groups != again and len(again) <= len(groups) and again == filled(kept_tiles(again, images, moves, constants))
-    return again if fits else groups
+    for final in False, True:
+        again = filled(kept_tiles(groups, images, moves, constants, final=final))
+        if len(again) <= len(groups) and again == filled(kept_tiles(again, images, moves, constants)):
+            return again
+    return groups
 
 
 def fill_half_slots(groups, calls, images, capacity, design, moves, constants=frozenset()):
     """Return the launches and IMAGES with the ADDIs that let more tiles stay in VMEM, if that is better than GROUPS of
     `fill_launches` by the number of launches and then by the bytes that go over DRAM. The ADDIs are not worth a tie."""
-    kept_tiles(groups, images, moves, constants, odd := {})
-    made, moved, traffic = {}, dict(moves), {}
-    for name, ports in odd.items():
-        image = reach(images[name][0], ports, design)
-        if (len(images[name][0].code) < len(image.code) <= capacity
-                and (row := _can_move(name, image, design))[0] is not None):
-            made[name], moved[name] = (image, images[name][1]), row
-    if not made:
-        return groups, images
+    traffic = {}
 
     def cost(groups, images, moves):
         held, moved = kept_tiles(groups, images, moves, constants), 0
@@ -493,12 +488,25 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
             moved += sum(size for start, size in traffic[id(image)].items() if start not in held.get(call, {}))
         return len(groups), moved
 
-    ready = images | made
-    again = fill_launches(calls, ready, capacity, design, moved, constants)
-    if cost(again, ready, moved) >= cost(groups, images, moves):
-        return groups, images
-    moves.update(moved)
-    return again, ready
+    plans, tried = [(groups, images, moves)], [{}]
+    for final in True, False:
+        kept_tiles(groups, images, moves, constants, odd := {}, final=final)
+        if odd in tried:
+            continue
+        tried.append(odd)
+        made, moved = {}, dict(moves)
+        for name, ports in odd.items():
+            image = reach(images[name][0], ports, design)
+            if (len(images[name][0].code) < len(image.code) <= capacity
+                    and (row := _can_move(name, image, design))[0] is not None):
+                made[name], moved[name] = (image, images[name][1]), row
+        if made:
+            ready = images | made
+            plans.append((fill_launches(calls, ready, capacity, design, moved, constants), ready, moved))
+    if len(plans) > 1:
+        groups, images, moved = min(plans, key=lambda plan: cost(*plan))
+        moves.update(moved)
+    return groups, images
 
 
 def _can_move(name, image, design):
