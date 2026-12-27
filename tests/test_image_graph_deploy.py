@@ -941,6 +941,56 @@ def test_a_case_of_the_roster_loads_its_tiles_line_by_line(tmp_path):
     assert "transfer_calls_kept" not in record and record["transfer_calls"]["calls"]
 
 
+class _Alike(torch.nn.Module):
+    """The flipped byte of x reaches neither of the products of y and z, which have the same weights."""
+
+    def __init__(self, combine):
+        super().__init__()
+        self.linear, self.second, self.third = (torch.nn.Linear(32, 32, bias=False) for _ in range(3))
+        self.third.weight.data, self.combine = self.second.weight.data.clone(), combine
+
+    def forward(self, x, y, z):
+        return self.combine(self.linear(x), self.second(y), self.third(z))
+
+
+@pytest.mark.parametrize("fault, module, inputs", [
+    ("cut", partial(_Products, 64), lambda draw: [draw(1, 1, 64).expand(1, 40, 64) for _ in range(2)]),
+    ("join", partial(_Alike, lambda *parts: torch.cat(parts)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(32, 32), *[draw(32, 32)] * 2]),
+    ("order", partial(_Alike, lambda x, y, z: x + (y - z)), lambda draw: [draw(1, 1).expand(32, 32)] * 3)],
+    ids=["cut", "join", "order", "one value"])
+def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault, module, inputs):
+    """The outputs of the fixture and of its flipped byte are right, since rows, inputs, or all numbers are equal."""
+    name = dict(cut="publish_placed", join="_join_source", order="launch_groups")[fault]
+    right, planted = getattr(authored_application, name), []
+
+    def cut(out, linked, images, regions, *args, **more):
+        for region in regions.values():
+            for pieces in filter(None, region["source_rows"]):
+                planted.extend(at for _, at, size, _ in pieces if at >= size)
+                pieces[:] = [(i, at - size if at >= size else at, size, count) for i, at, size, count in pieces]
+        return right(out, linked, images, regions, *args, **more)
+
+    def join(tiles, *parts):
+        planted.append(ports := [port for port, _ in tiles])
+        return right([(port, tile) for port, (_, tile) in zip((ports[0], ports[2], ports[1]), tiles, strict=True)], *parts)
+
+    def order(program, *args):
+        (call,) = program
+        one, two = [i for i, value in enumerate(call.arguments) if value.type == call.results[0].type][1:]
+        planted.append(values := list(call.arguments))
+        values[one], values[two] = values[two], values[one]
+        call.operands = values
+        return right(program, *args)
+
+    monkeypatch.setattr(authored_application, name, locals()[fault])
+    draw = partial(torch.rand, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(41))
+    cases = [tuple(value.clone() for value in inputs(draw)) for _ in range(2)]
+    with pytest.raises(Refusal, match="placed mixed disagrees with the deployed application or independent replay"):
+        _deploy_first(tmp_path, module=module, cases=cases)
+    assert planted
+
+
 class _CutAttention(torch.nn.Module):
     """The keys and values are 12 rows from the middle of a tile, and the rows after them hold larger numbers."""
 
