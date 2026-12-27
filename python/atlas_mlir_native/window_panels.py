@@ -82,9 +82,15 @@ def _writes(node, values):
     return node.target == torch.ops.aten.pad.default and (node.name in values or len(node.args) > 2)
 
 
+def _any_nan(reader):
+    """Whether every NaN word gives a reader one result. RMSNorm squares each NaN to 0, and its last product writes 0x7fc0."""
+    program = reader.args[1] if str(reader.target) == "atlas_contract.row_span.default" else str(reader.target)
+    return reader.target in _ANY_NAN or program in ("rms_norm", "atlas_contract.rms_norm.default")
+
+
 def _same_nans(tiles, readers):
     """Whether no reader can tell a NaN word that a cast to BF16 rewrites from the word of the panel."""
-    return all(reader.target in _ANY_NAN for reader in readers) or not any(map(_rounds, _layout(tiles)))
+    return all(map(_any_nan, readers)) or not any(map(_rounds, _layout(tiles)))
 
 
 def _one_nan(value):

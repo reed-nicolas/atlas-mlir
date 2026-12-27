@@ -8,6 +8,8 @@ import math
 import os
 from dataclasses import replace
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import warnings
@@ -1449,6 +1451,16 @@ def test_a_reader_takes_a_panel_through_a_cast_to_fp32_and_back(tmp_path, use, k
     assert origins["to"] == kept and origins["to_1"] == []
 
 
+@pytest.mark.parametrize("rows", [5, 64])
+def test_an_rms_norm_takes_its_panels_through_a_cast_to_fp32_and_back(tmp_path, rows):
+    """Its rows of 96 lie on three panels of the linear, which end in padding for five rows."""
+    origins, calls = _capture_heads(tmp_path, lambda y, cos, sin: torch.nn.functional.rms_norm(
+        y.float().to(torch.bfloat16), [96]), rows, width=96)
+    tiles = [tile for call in calls("rms_norm") for tile in call.args[0]]
+    assert tiles and all(not str(tile.target).startswith("aten.") for tile in tiles)
+    assert origins["to"] == origins["to_1"] == []
+
+
 @pytest.mark.parametrize("use", [
     # The host changes the FP32 value between the two casts.
     lambda y, cos, sin: -torch.cos(y.float().view(1, -1, 2, 64).transpose(1, 2)).to(torch.bfloat16),
@@ -2162,15 +2174,72 @@ def test_a_returned_panel_may_hold_padding_that_its_crop_drops(rows, shape, alon
     (lambda m, x, s: _call.unary(x, "silu", m.pin)[:24], False),
     # A softmax of a row that is all NaN gives 0 for some of these words.
     (lambda m, x, s: _call.row_span([x], "softmax", 32, None, 0, m.pin)[:24], False),
+    # An RMSNorm gives every NaN word one result.
+    (lambda m, x, s: _call.row_span([x], "rms_norm", 32, 1e-6, 0, m.pin)[:24], True),
     # A PACK gives every NaN word one result, but the rows of padding are returned.
     (lambda m, x, s: _call.pack_scaled(x, s), False),
-    (lambda m, x, s: _call.pack_scaled(x, s)[:24], True)], ids=["nan", "row", "padding", "neither"])
+    (lambda m, x, s: _call.pack_scaled(x, s)[:24], True)], ids=["nan", "row", "rms", "padding", "neither"])
 def test_a_padded_tile_that_a_cast_rounds_meets_both_rules(use, taken):
     program = _tail_graph(lambda m, x, y: use(m, _first(x.float(), 24).to(torch.bfloat16), _peak(y)), tiles=2)
     panel = next(n for n in program.graph.nodes if n.target == _call.mul_bf16.default)
     reader, = (n for n in program.graph.nodes if n.target in (
         _call.unary.default, _call.row_span.default, _call.pack_scaled.default))
     assert (panel in reader.all_input_nodes) == taken
+
+
+_NAN_READERS = {
+    "rms_norm": lambda x, pin: (_call.rms_norm(x, 1e-6, pin),),
+    "row": lambda x, pin: (_call.row_span([x], "rms_norm", 32, 1e-6, 0, pin),),
+    "relu": lambda x, pin: (_call.relu_bf16(x),),
+    "softmax": lambda x, pin: (_call.softmax(x, pin),),
+    # The RMSNorm takes the panel, and the ReLU keeps the casts.
+    "rms_norm and relu": lambda x, pin: (_call.rms_norm(x, 1e-6, pin), _call.relu_bf16(x)),
+    # These two read the tile alike, so it stays for both.
+    "pack and silu": lambda x, pin: (_call.pack_fp8(x, 127), _call.unary(x, "silu", pin))}
+
+
+def _save_readers(root):
+    """Save each reader of a tile that goes to FP32 and back, before and after panelize. A ReLU hands it every NaN word."""
+    activate()
+    pin = row_capture.register_rows(design, rows)
+    for name, read in _NAN_READERS.items():
+        class Read(torch.nn.Module):
+            def forward(self, x):
+                return read(_call.relu_bf16(x).float().to(torch.bfloat16), pin)
+
+        program = torch.export.export(Read(), (torch.zeros(32, 32, dtype=torch.bfloat16),))
+        discharge_metadata_checks(program)
+        torch.export.save(program, root / f"{name}.pt2")
+        calls = [n.name for n in program.graph.nodes if n.op == "call_function"]
+        window_panels.panelize(program, {"first": calls[:1], "site": calls[1:]})
+        assert sum(map(window_panels._casts, program.graph.nodes)) == (0 if name in ("rms_norm", "row") else 2)
+        torch.export.save(program, root / f"{name}-panels.pt2")
+
+
+def _replay_readers(root):
+    activate()
+    row_capture.register_rows(design, rows)
+    words = torch.arange(1 << 16, dtype=torch.int32)
+    alone = torch.full((256, 32), 0x3f80, dtype=torch.int32)  # each positive NaN in a row of ones
+    alone[:, 5] = 0x7f80 + torch.arange(256) % 128
+    for name in _NAN_READERS:
+        whole, taken = (torch.export.load(root / f"{name}{end}.pt2").module() for end in ("", "-panels"))
+        for tile in torch.cat([words, alone.view(-1)]).to(torch.uint16).view(torch.bfloat16).view(-1, 32, 32):
+            assert list(map(_bytes, taken(tile))) == list(map(_bytes, whole(tile))), name
+
+
+@pytest.mark.parametrize("child", [_save_readers, _replay_readers])
+def test_panels_behind_a_cast_give_the_same_words_with_other_kernels(tmp_path, child):
+    """The AVX512 kernels of PyTorch may round a NaN to 0xffff, and the default ones round it to 0x7fc0."""
+    env = {name: value for name, value in os.environ.items() if name != "ATEN_CPU_CAPABILITY"}
+    if "ATEN_CPU_CAPABILITY" not in os.environ:
+        env["ATEN_CPU_CAPABILITY"] = "default"
+    for step in (_save_readers, _replay_readers):
+        if step is child:
+            subprocess.run([sys.executable, "-c", f"from pathlib import Path; import test_frozen_units as t; t.{step.__name__}("
+                            f"Path({str(tmp_path)!r}))"], check=True, cwd=Path(__file__).parent, env=env)
+        else:
+            step(tmp_path)
 
 
 def _live(x):
