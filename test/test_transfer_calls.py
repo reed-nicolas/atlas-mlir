@@ -609,13 +609,13 @@ def test_a_tile_is_loaded_where_its_rows_stand(design, pair, wanted, layout):
         assert launch_link.by_call([*ran[:row], wrong, *ran[row + 1:]], inputs) != launch_link.by_call(moved, inputs)
 
 
-def test_an_image_keeps_its_ports_if_a_branch_would_not_reach_over_a_long_routine(design, pair):
+def test_an_image_keeps_its_ports_if_a_long_routine_is_too_much_for_a_branch_or_a_check(design, pair, monkeypatch):
     from atlas_mlir_native import launch_link
 
     abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
     image, words, far = SimpleImage(pair.new, abi), straight(), 507 * 2016
     # The branch at the end of a routine reaches over 507 ADDIs in each of its four lines.
-    assert launch_link.in_place(image, {0: far, 3: 1536}, design) != image
+    assert (new := launch_link.in_place(image, {0: far, 3: 1536}, design)) != image
     for step in (far + 32, 2_000_000):
         assert launch_link.in_place(image, {0: step, 3: 1536}, design) == image
     # Another one leads over the first call, which each tool writes out.
@@ -623,6 +623,10 @@ def test_an_image_keeps_its_ports_if_a_branch_would_not_reach_over_a_long_routin
     words[at:at] = [jump("BNE", 12, rs1=0, rs2=0), NOP]
     over = SimpleImage(called(design, words).new, abi)
     assert launch_link.in_place(over, {0: 1536}, design) != over == launch_link.in_place(over, {0: far}, design)
+    # The DMA order check follows the calls written out, up to a number of states.
+    monkeypatch.setattr(launch_link._tool("check_dma_ring"), "STATE_LIMIT", len(new.code) // 4)
+    assert check_binary(image.code)["status"] == "PASS" != check_binary(new.code)["status"]
+    assert launch_link.in_place(image, {0: far, 3: 1536}, design) == image
 
 
 @pytest.mark.parametrize("other", [("store", DRAM, 0, 32), ("load", DRAM + 0x9000, 0, 32)], ids=("store", "load"))

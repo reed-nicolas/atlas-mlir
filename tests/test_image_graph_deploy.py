@@ -438,8 +438,8 @@ def test_deploy_packages_linked_images_and_host(cumsum, tmp_path, monkeypatch):
             verify_placed_kit(kit, status)
         second.write_bytes(second.read_bytes()[:-1])
         # The record names the inputs that Atlas reads in place, here none, with the bytes from row to row.
-        differs = "launch differs from its images"
-        for steps, message in ([[[0, 64]]], differs), ([[[0, 128]]], differs), (None, "deploy the export again"):
+        differs, again = "launch differs from its images", "deploy the export again"
+        for steps, message in ([[[0, 64]]], differs), ([[[0, 128]]], differs), ([[0]], again), (None, again):
             changed = json.loads(json.dumps(record))
             assert changed["placed"]["launches"][1].pop("reached") == [[]]
             if steps:
@@ -3006,10 +3006,10 @@ exec '{bin_dir()}/atlas-opt' "$@"
 
 
 @pytest.mark.parametrize("trouble, reason", [
-    (None, None), ("loop", None), ("onchip", None), ("room", "exceed the instruction memory"),
+    (None, None), ("loop", None), ("onchip", None), ("room", "exceed the instruction memory"), ("data", "a loaded value"), ("floor", None),
     ("before", "the words before the calls: a refusal"), ("after", "the words with calls: a refusal"),
-    ("result", "computes something else"), ("word", "another word than the program had"),
-    ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
+    ("result", "computes something else"), ("transfer", "another word than the program had"),
+    ("word", "another word than the program had"), ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
 ])
 def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, trouble, reason):
     """An image keeps its words where the calls do not fit, and its record says why. A refused run stops the build."""
@@ -3020,11 +3020,27 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     if trouble == "onchip":
         context["atlas_placement"] = "onchip"
     (tmp_path / "context.json").write_text(json.dumps(context))
-    call_blocks = image_compiler.call_blocks
+    call_runs = image_compiler.call_runs
     if trouble == "room":
-        monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
-    elif trouble == "word":
-        monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes(4) + (new := call_blocks(*args))[0][4:], *new[1:]))
+        monkeypatch.setattr(image_compiler, "call_runs", lambda *args: (bytes((1 << 17) + 4), *call_runs(*args)[1:]))
+        monkeypatch.setattr(image_compiler, "check_runs", lambda *_: None)
+    elif trouble == "data":  # The checks follow one path, so no run is shared where another may exist.
+        monkeypatch.setattr(image_compiler, "call_blocks", lambda _, image: (image, "a loaded value may reach a branch", None))
+        monkeypatch.setattr(sys.modules[call_runs.__module__], "LEAST", 2)
+    elif trouble == "floor":  # The image keeps the calls of its transfers without a shared run.
+        monkeypatch.setattr(sys.modules[call_runs.__module__], "LEAST", 2)
+        monkeypatch.setattr(image_compiler, "check_floors", lambda *_: ["a floor"])
+    elif trouble in ("transfer", "word"):
+        name = dict(transfer="call_blocks", word="call_runs")[trouble]
+        change = getattr(image_compiler, name)
+
+        def longer(*args):
+            """Lengthen a DELAY of the program by a cycle, which no run of the image shows."""
+            image, *rest = change(*args)
+            at = next(4 * pc for pc, (name, row) in enumerate(image_compiler.decode_image(design, image))
+                      if name == "DELAY" and row["cycles"] > 3)
+            return image[:at] + (int.from_bytes(image[at:at + 4], "little") + (1 << 20)).to_bytes(4, "little") + image[at + 4:], *rest
+        monkeypatch.setattr(image_compiler, name, longer)
     elif trouble == "memory":
         monkeypatch.setattr(image_compiler.TileABI, "imem_bytes", property(lambda _: 4, lambda *_: None), raising=False)
     elif trouble in ("before", "after", "result"):
@@ -3041,7 +3057,7 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
                     bin_dir())
-    if trouble in ("before", "after", "result", "word", "memory"):
+    if trouble in ("before", "after", "result", "transfer", "word", "memory"):
         with pytest.raises(ValueError, match=reason):
             build()
         assert not (tmp_path / "image").exists()
@@ -3049,15 +3065,18 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     build()
     image = load_image(tmp_path / "image/compile.json", design)
     record, called = image.record, image.record.get("transfer_calls")
-    assert ("loop" in image.abi) == (trouble == "loop") and bool(called) == (trouble in (None, "loop"))
+    assert ("loop" in image.abi) == (trouble == "loop") and bool(called) == (trouble in (None, "loop", "floor"))
+    assert record.get("shared_runs_refused") == ("a floor" if trouble == "floor" else None)
+    assert trouble != "floor" or "shared_runs" not in record
     assert reason in record["transfer_calls_kept"] if reason else "transfer_calls_kept" not in record
     before = subprocess.check_output([bin_dir() / "atlas-emit", "--raw-le32", tmp_path / "image/machine.mlir"])
     words = image_compiler.decode_image(design, image.code)
     names, linked = [name for name, _ in words], sum(name == "JAL" and row["rd"] > 0 for name, row in words)
     assert record["device_image"]["instruction_counts"] == {name: names.count(name) for name in sorted(set(names))}
     if called:
-        assert called["words_before"] == len(before) // 4 and called["calls"] == linked > 0
-        assert names.count("JALR") == len(called["routines"])
+        runs = record.get("shared_runs", [])
+        assert called["words_before"] == len(before) // 4 and called["calls"] == linked - sum(run["calls"] for run in runs) > 0
+        assert names.count("JALR") == len(called["routines"]) + len(runs)
     else:
         assert image.code == before
 

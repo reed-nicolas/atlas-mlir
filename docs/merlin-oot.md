@@ -185,11 +185,15 @@ back.
 
 The driver then replaces the DMA commands of 1 KiB or more, also in a loop, by calls of a routine that moves
 the block line by line (see [instruction memory](instruction-memory.md#capacity-and-control-flow)).
-`transfer_calls` in `compile.json` gives the number of calls, the first words of the routines, and the number of
-words before. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before this step. An
-image that keeps its commands has `transfer_calls_kept` with the reason, for example the instruction memory, and a
-deploy prints it. A build stops if strict Penguin refuses the words before or after this step, or if the results
-differ. An image whose tiles stay on the chip has neither. `abi.json` gives the address, size,
+`transfer_calls` in `compile.json` gives the number of calls, the first words of the routines, and the number
+of words before. `shared_runs` gives the first word, the words, the calls, and the addresses of each run that
+the image holds once. If a call would break an issue floor, `shared_runs_refused` gives it and the image holds
+no such run. `machine.mlir` and the word map of `atlas-emit --map-json` stand for the words before these
+steps. An image that keeps its commands shares no run and has `transfer_calls_kept` with the reason, for
+example the instruction memory, and a deploy prints it. A build stops, and does not go back to the words
+before these steps, if strict Penguin refuses the words before or after them, if the results differ, or if the
+runs, put back where they are called, do not give the program from before word for word. An image whose tiles
+stay on the chip has neither. `abi.json` gives the address, size,
 order and layout of each argument and result. For an MXU0 image, `mxu0_operands` lists the
 declared operand domain with the inputs and in-image packs that MXU0 multiplies. The checkers
 refuse NaN codes and out-of-range exponents in those inputs only, and the compile refuses a pack
