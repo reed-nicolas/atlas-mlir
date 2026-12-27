@@ -355,11 +355,11 @@ def test_a_dma_beside_a_vector_access_waits_only_for_its_own_bytes(design, name,
 def test_a_dma_stays_in_the_vmem(design, dma):
     cfg = design.software["configuration"]
     end = cfg["vmem_banks"] * cfg["vmem_bank_bytes"] // 4
-    for start in (end - 256, end - 248):  # One line more leaves the VMEM.
+    for start in (end - 256, end - 255, end - 248):  # A transfer starts with a line, and one line more leaves the VMEM.
         code = image(design, ("ADDI", {"rd": 1, "immediate": 1024}), ("LUI", {"rd": 2, "upper_immediate": end >> 12}),
                      ("ADDI", {"rd": 2, "rs1": 2, "immediate": start - end & 4095}),
                      (dma, {"local_address_register": 2, "size_register": 1}), ("ADDI", {}), ("ECALL", {}))
-        if start + 256 <= end:
+        if start < end - 248:
             assert not check_floors(design, code)
         else:
             with pytest.raises(ValueError, match=f"word 3: {dma} leaves the VMEM"):
@@ -403,7 +403,13 @@ def test_a_reader_behind_a_jump_waits_for_the_result(design, name):
 
 
 def test_dma_after_scalar_store(design):
-    boundary(design, ("SW", {}), DMA, TABLE["kScalarLsuTiming"][1] + 1)
+    boundary(design, ("SW", {}), DMA, floor := TABLE["kScalarLsuTiming"][1] + 1)
+    # A transfer from word 1 on also takes byte 0.
+    for gap in (floor, floor - 1):
+        code = image(design, ("ADDI", {"rd": 1, "immediate": 32}), ("ADDI", {"rd": 2, "immediate": 1}), ("SB", {}),
+                     *[("ADDI", {})] * (gap - 1), ("DMA_STORE_ANY", {"local_address_register": 2, "size_register": 1}),
+                     ("DELAY", {"cycles": 256}), ("ADDI", {}), ("ECALL", {}))
+        assert len(check_floors(design, code)) == (gap < floor)
 
 
 def test_halt(design):
