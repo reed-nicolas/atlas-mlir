@@ -788,7 +788,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             elif places is not None or runs:
                 check_calls(design, image, after, abi)
         if places is not None:
-            called = {"calls": len(called["calls"]), "routines": [moved[pc] for pc in called["routines"]], "words_before": len(image) // 4}
+            called = {"calls": len({moved[pc] for pc in called["calls"]}), "routines": [moved[pc] for pc in called["routines"]],
+                      "words_before": len(image) // 4}
         if places is not None or runs:
             places = [moved[pc] for pc in places or range(len(image) // 4)]
             image = after
