@@ -577,6 +577,61 @@ def test_an_image_keeps_its_ports_if_a_long_routine_is_too_much_for_a_branch_or_
     assert launch_link.in_place(image, {0: far, 3: 1536}, design) == image
 
 
+@pytest.mark.parametrize("kept", ((1, 6), (0, 1, 2, 3), range(4, 8), range(8), ()), ids=str)
+def test_a_call_that_moves_only_a_tile_in_vmem_becomes_one_command(design, pair, kept):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native import launch_link
+
+    image, bank = SimpleImage(pair.new, dict(ports(4, 4), geometry=dict(input_base=DRAM))), 5 << 18
+    places = [launch_link.WINDOW.base + bank + i * SIZE if i in kept else DRAM + i * SIZE for i in range(8)]
+    code = launch_link.join_images([("image", image.code, image.abi)], [places], design)
+    # The command and its wait take the two words of the call, and a routine without a call goes.
+    left = sum(any(i not in kept for i in half) for half in (range(4), range(4, 8)))
+    assert len(code) == len(pair.new) - 4 * (2 - left) * ROUTINE
+    data = bytes((7 * at + at // 256) % 251 for at in range(4 * SIZE))
+    vmem, memory = bytearray(6 << 18), bytearray(8 * SIZE)
+    for i in range(4):
+        where, at = (vmem, bank + i * SIZE) if i in kept else (memory, i * SIZE)
+        where[at:at + SIZE] = data[i * SIZE:][:SIZE]
+    found, after = run_at(code, DRAM, bytes(memory), vmem=[(0, bytes(vmem))], dump_vmem=[(0, len(vmem))], max_cycles=200_000)
+    assert found.halt == "ecall"
+    assert b"".join((found.vmem[0][bank:] if i in kept else after)[i * SIZE:][:SIZE] for i in range(4, 8)) == data
+    ran = [(row["op"], row["addr"], row["vmem"], row["bytes"]) for row in found.dma]
+    assert [size for _, address, _, size in ran if address < DRAM] == [SIZE] * len(kept)
+    assert {size for _, address, _, size in ran if address >= DRAM} <= {32}
+    moved = launch_link.moved_transfers(run(pair.new)[0].dma, launch_link.port_moves(image.abi, places))
+    assert launch_link.by_call(ran, ()) == launch_link.by_call(moved, ())
+    for at, (op, address, place, size) in enumerate(ran):
+        if address < DRAM and at + 1 < len(ran):
+            swapped = [*ran[:at], ran[at + 1], ran[at], *ran[at + 2:]]
+            assert launch_link.by_call(swapped, ()) != launch_link.by_call(moved, ())
+        if address < DRAM:
+            for wrong in ((op, address + 32, place, size), (op, address, place + 32, size), (op, address, place, size - 32)):
+                assert launch_link.by_call([*ran[:at], wrong, *ran[at + 1:]], ()) != launch_link.by_call(moved, ())
+
+
+@pytest.mark.parametrize("before", (delay(8), LW), ids=("DELAY", "LW"))
+def test_a_call_that_also_moves_a_tile_in_dram_or_stands_behind_a_scalar_load_stays(design, before):
+    """Two rounds of a loop load two tiles with one call."""
+    from atlas_mlir_native import launch_link
+
+    words = [addi(8, 0, 2), ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), lui(9, 1), addi(9, 9, SIZE - 4096),
+             lui(4, VMEM >> 12), lui(7, DRAM >> 12), delay(8), before, move(LOAD, 0), lui(4, (VMEM >> 12) + 1), wait(0),
+             lui(7, (DRAM >> 12) + 1), addi(8, 8, -1), jump("BNE", -7, rs1=8, rs2=0), NOP,
+             NOP, addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT]
+    code, record = call_blocks(design, pack(design, words))[:2]
+    assert len(record["calls"]) == 1
+    abi, kept = dict(ports(2, 0), geometry=dict(input_base=DRAM)), launch_link.WINDOW.base + (5 << 18)
+    abi["inputs"][1]["address"] = DRAM + 4096
+
+    def calls(*places):
+        joined = launch_link.join_images([("image", code, abi)], [places], design)
+        return len(launch_link._tool("transfer_calls").call_sites(unpack(joined))[0])
+
+    assert calls(kept, kept + 4096) == (before[0] == "LW")
+    assert calls(kept, DRAM) == calls(DRAM, kept) == calls(DRAM + 4096, DRAM) == 1
+
+
 @pytest.mark.parametrize("other", [("store", DRAM, 0, 32), ("load", DRAM + 0x9000, 0, 32)], ids=("store", "load"))
 def test_only_the_loads_of_a_tile_in_place_may_change_their_order(other):
     from atlas_mlir_native.launch_link import by_call
