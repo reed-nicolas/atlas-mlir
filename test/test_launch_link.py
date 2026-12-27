@@ -1343,6 +1343,22 @@ def test_a_loop_stays_in_bank_3_if_it_saves_nothing_or_cannot_move_whole(design,
     assert not any("lowered" in launch.record for launch in launches)
 
 
+@pytest.mark.parametrize("words", [2046, 2047])
+def test_a_branch_at_its_limit_leaves_no_room_for_an_addi(design, words):
+    """A loop needs two results of image two in one slot, where a branch passes the LUI of the result. It reaches 2,047 words
+    forward."""
+    (calls,) = launches_of(["%r = two(%x, %y)", "%a = two(%x, %y)", "%b = two(%y, %x)", "%c, %d = loop(%a, %b)"],
+                           dict(two=(2, 1), loop=(2, 2)), ["%r", "%c", "%d"])
+    made = program(design, 2, first=[("BNE", dict(branch(words)[1], rs2=0)), NOP], late=[NOP] * 2048)
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (("two", made), ("loop", looped(design, apart=SIZE)))}
+    groups, ready = with_half_slots(calls, images, 1 << 17, design, moves := {})
+    assert ready["loop"] == images["loop"] and (ready["two"] == images["two"]) == (words == 2047)
+    table, _ = place_launches(groups, ready, moves)
+    check_kept(groups, ready, table, moves)
+    # Without the ADDI the loop finds its two tiles in DRAM, and the launches link all the same.
+    assert [bool(link_launch(group, ready, design, table).kept) for group in groups] == ([True] if words == 2046 else [False, False])
+
+
 def test_addis_that_are_not_worth_it_do_not_hold_a_loop_back(design):
     """The ADDIs that `one_free_slot` refuses would lose more bytes than the loop saves behind it."""
     more = ["%k = early(%x)", "%l = plain(%x)", "%m = spilled(%y)", "%n = busy(%m)", "%o = pair(%n, %l)"]
@@ -1353,6 +1369,26 @@ def test_addis_that_are_not_worth_it_do_not_hold_a_loop_back(design):
         ("busy", program(design, 1, late=[*fills(0, 768, 14), *fills(4, 512, 14)])))}
     _, ready = with_half_slots(calls, images, 1 << 17, design, {})
     assert [name for name in images if ready[name] != images[name]] == ["spilled"]
+
+
+def test_a_tile_whose_addi_has_no_place_does_not_hide_a_loop_that_gains(design):
+    """The last 2,048 bytes of bank 3 are free for the tile, and a branch of the image that makes it leaves no room for the ADDI."""
+    (calls,) = launches_of(["%r = early(%x)", "%a = wide(%x, %y)", "%b = spilled(%y)", "%s = busy(%b)", "%c = two(%a, %s)"], dict(
+        early=(1, 1), wide=(2, 1), spilled=(1, 1), busy=(1, 1), two=(2, 1)), ["%r", "%b", "%s", "%c"])
+    images = {name: (IMAGE(image.code, image.abi), None) for name, image in (
+        ("early", program(design, 1)), ("two", program(design, 2)), ("spilled", program(design, 1, late=fills(3, 254, 14))),
+        ("wide", program(design, 2, first=[("BNE", dict(branch(2047)[1], rs2=0)), NOP], late=[NOP] * 2048)),
+        ("busy", program(design, 1, late=[*fills(0, 768, 14), *fills(4, 512, 14)])))}
+    _, ready = with_half_slots(calls, images, 1 << 17, design, {})
+    assert [name for name in images if ready[name] != images[name]] == ["spilled"]
+
+
+def test_a_lui_that_is_an_offset_in_dram_does_not_move(design):
+    late = [*constant(7, BASE), ("LUI", dict(rd=8, upper_immediate=0x30)), ("ADD", dict(rd=7, rs1=7, rs2=8)), LOAD_OWN,
+            ("DMA_WAIT_ANY", dict(channel=2))]
+    image = program(design, 1, late=late)
+    with pytest.raises(ValueError, match="a DMA would come to another place"):
+        launch_link.lowered(IMAGE(image.code, image.abi), design)
 
 
 def test_launches_stay_apart_if_no_loop_moves(design):

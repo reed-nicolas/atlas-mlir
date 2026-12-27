@@ -499,13 +499,13 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
         ready, moved, traffic = dict(images), dict(moves), {}  # An image of the other round can be gone, and its id reused.
         if low:
             hope = {name: (bare, below) for name, (bare, own) in moves.items() if (below := _below(own, design))}
-            more, now = (kept_tiles(groups, images, rows, constants, {}, False) for rows in (moves | hope, moves))
-            if all(held.keys() <= now.get(call, {}).keys() for call, held in more.items()):
+            # A tile that stays now only with a new ADDI may find that the ADDI has no place.
+            more, now = (kept_tiles(groups, images, rows, constants, odd, False) for rows, odd in ((moves | hope, {}), (moves, None)))
+            if not hope or all(held.keys() <= now.get(call, {}).keys() for call, held in more.items()):
                 break
             for name in hope:
                 try:
-                    image = _lowered(images[name][0], design)
-                    ready[name], moved[name] = (image, images[name][1]), _can_move(name, image, design)
+                    ready[name], moved[name] = (lowered(images[name][0], design), images[name][1]), hope[name]
                 except ValueError as error:
                     print(f"image {name} stays in bank 3, {error}", flush=True)
         kept_tiles(groups, ready, moved, constants, odd := {}, not low)
@@ -530,36 +530,32 @@ def fill_half_slots(groups, calls, images, capacity, design, moves, constants=fr
     return groups, images
 
 
-def lowered(image, design):
-    """Return IMAGE with its bytes of bank 3 in bank 1. That is a round number for a LUI, and a LUI of VMEM states words."""
-    bank = design.software["configuration"]["vmem_bank_bytes"] // 4
-    words = [word - 2 * bank if word & 0x7F == 0x37 and 3 * bank <= word & ~0xFFF < 4 * bank else word
-             for word, in struct.iter_unpack("<I", image.code)]
-    return replace(image, code=struct.pack(f"<{len(words)}I", *words), abi=dict(image.abi, lowered=True))
-
-
 def _below(own, design):
     """Return the bytes that an image with its OWN ones uses once it is `lowered`, or None if they are in bank 1, where other
     images have their outputs, or do not end in bank 3."""
     bank = design.software["configuration"]["vmem_bank_bytes"]
     if own and 3 * bank < own[-1][1] < 4 * bank and not any(start < 2 * bank and bank < end for start, end in own):
-        return [(start, min(end, 3 * bank)) for start, end in own if start < 3 * bank] + [
-            (max(start - 2 * bank, bank), end - 2 * bank) for start, end in own if end > 3 * bank]
+        return sorted([*((start, min(end, 3 * bank)) for start, end in own if start < 3 * bank),
+                       *((max(start - 2 * bank, bank), end - 2 * bank) for start, end in own if end > 3 * bank)])
 
 
-def _lowered(image, design):
-    """Return IMAGE `lowered`, or raise if its accesses to VMEM are not the same ones in the same order then, with those of
-    bank 3 in bank 1. A LUI can also lead to another bank, or state bytes."""
-    low, bank, spans = lowered(image, design), design.software["configuration"]["vmem_bank_bytes"], []
-    _walk(image.code, image.abi, design, spans.append)
+def lowered(image, design):
+    """Return IMAGE with its bytes of bank 3 in bank 1, or raise if its DMAs and its accesses to VMEM are not the same ones in
+    the same order then. The LUIs of bank 3 move, in words. One can also lead to another bank, state bytes, or be an offset in
+    DRAM. One that is data moves too, and only the run of the linked launch with the real inputs finds that."""
+    bank, spans = design.software["configuration"]["vmem_bank_bytes"], []
+    words = [word - bank // 2 if word & 0x7F == 0x37 and bank * 3 // 4 <= word & ~0xFFF < bank else word
+             for word, in struct.iter_unpack("<I", image.code)]
+    low = replace(image, code=struct.pack(f"<{len(words)}I", *words), abi=dict(image.abi, lowered=True))
+    transfers = _walk(image.code, image.abi, design, spans.append)
     wanted = iter([(start - 2 * bank * (start >= 3 * bank), end - 2 * bank * (end > 3 * bank)) for start, end in spans])
 
     def follow(span):
         if span != next(wanted, ()):
             raise ValueError(f"an access would come to {span}")
 
-    _walk(low.code, low.abi, design, follow)
-    follow(())
+    if _walk(low.code, low.abi, design, follow) != transfers or next(wanted, ()):
+        raise ValueError("a DMA would come to another place, or an access is missing")
     return low
 
 
