@@ -15,6 +15,7 @@ native loader builds the verification library.
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from functools import cache
+from io import StringIO
 from itertools import accumulate, chain, count, islice, zip_longest
 import json
 import math
@@ -42,6 +43,7 @@ from merlin.verification.reference import storage_dtype
 from xdsl.dialects import func
 from xdsl.dialects.builtin import StringAttr, TensorType, UnitAttr, bf16
 from xdsl.ir import Operation
+from xdsl.printer import Printer
 
 from atlas_mlir_native.authored_host import (compile_static_host, constant_results, joined_rows, keep_roundings, source_rows,
                                              turned_rows, without_zero_rows)
@@ -243,13 +245,17 @@ def _tails(rows, chains):
     return tails
 
 
-_LANES = WeakKeyDictionary()
+_LANES, _BODIES = WeakKeyDictionary(), {}
 
 
 def _lane(row):
-    """What an elementwise call computes. Reading it from its function takes milliseconds, and every plan asks again."""
+    """What an elementwise call computes. Reading it from its function takes milliseconds, every plan asks again, and most
+    functions have the body of another one. The text of a body holds all of it and leaves out the name of the function."""
     if row.function not in _LANES:
-        _LANES[row.function] = row.elementwise()
+        Printer(text := StringIO(), print_generic_format=True).print_region(row.function.body)
+        if (body := text.getvalue()) not in _BODIES:
+            _BODIES[body] = row.elementwise()
+        _LANES[row.function] = _BODIES[body]
     return _LANES[row.function]
 
 
@@ -323,7 +329,7 @@ def _held(program, rows, chains, capacity):
 
 def _packed_alike(rows, chains):
     """Whether each K step has one kind of pack in every row, since a loop that streams the rows loads them all alike."""
-    kinds = {row.call: (row.elementwise(), DENSE_ROWS in row.function.attributes)
+    kinds = {row.call: (_lane(row), DENSE_ROWS in row.function.attributes)
              for row in rows if row.mapping == "pack_fp8"}
     return len({tuple(kinds.get(v.owner) for v in c["row"]) for c in chains}) == 1
 

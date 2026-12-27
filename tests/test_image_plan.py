@@ -12,8 +12,8 @@ from merlin.contracts import load_design
 from merlin.oot.placement import PlacedProgram
 from merlin.verification import native
 from xdsl.dialects import arith
-from xdsl.dialects.builtin import ArrayAttr, DenseArrayBase, i64, StringAttr
-from xdsl.dialects.func import CallOp, ReturnOp
+from xdsl.dialects.builtin import ArrayAttr, bf16, DenseArrayBase, i64, StringAttr, TensorType
+from xdsl.dialects.func import CallOp, FuncOp, ReturnOp
 from atlas_mlir import image_graph, image_graph as graph
 from atlas_mlir.image_graph import (WORD_BYTES, _chains, _cuts, _ends, _image_cost, _loop_words, _looped,
                                     _recut, _reloads, _split, image_capacity, localize_scalars, order_by_kind,
@@ -321,6 +321,24 @@ def test_a_gather_is_judged_in_the_order_of_the_images(tmp_path, monkeypatch):
     assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]
     assert list(image_graph._runs(_named_rows(image_graph._to_plan(source, capacity)), capacity)) == [(0, 1), (1, 2), (2, 5)]
     assert not image_graph.split_gathers(source, None)
+
+
+def test_equal_bodies_are_read_once_and_another_literal_is_another_body(monkeypatch):
+    tile, reads = TensorType(bf16, (32, 32)), []
+    read = outlined.Dispatch.elementwise
+    monkeypatch.setattr(outlined.Dispatch, "elementwise", lambda row: reads.append(row) or read(row))
+    monkeypatch.setattr(image_graph, "_BODIES", {})
+
+    def scale(name, bits):
+        block = Block(arg_types=[tile])
+        ops = emit_binary(dict(operations=["multiply"], rounding="nearest_even", nan=0x7FC0), block.args[0], bits)
+        block.add_ops([*ops, ReturnOp(*ops[1].results)])
+        return outlined.Dispatch(None, FuncOp(name, ([tile], [tile]), Region(block)))
+
+    rows = [scale("a", 0x4000), scale("b", 0x4080), scale("c", 0x4000)]
+    assert [image_graph._lane(row) for row in rows] == [read(row) for row in rows]
+    assert [image_graph._lane(row).immediate_bits for row in rows] == [0x4000, 0x4080, 0x4000]
+    assert reads == rows[:2]
 
 
 def test_the_calls_take_the_order_by_kind_before_the_order_by_product(tmp_path, monkeypatch):
