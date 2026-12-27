@@ -311,6 +311,9 @@ def _walk(code, abi, design):
     A branch on data runs both ways up to the word where they meet, without a DMA, and only what both agree on is known.
     """
     checker = _tool("check_delay_floors")
+    # A JAL and an AUIPC write their own place in the launch, so no word may read it.
+    places = {pc: {word >> 7 & 31: (None, ((pc,), None), False)} for pc, (word,) in enumerate(struct.iter_unpack("<I", code))
+              if word & 0x7F in (0x17, 0x6F) and word & 0xF80}
     # A call of a transfer routine runs the routine in its place.
     flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)])
     code = struct.pack(f"<{len(flat)}I", *flat)
@@ -356,7 +359,7 @@ def _walk(code, abi, design):
             result = a + b & 0xFFFFFFFF, first or second, False
         elif first or second or any(registers.get(row.get(field), nothing)[1] for field in (
                 "local_address_register", "size_register", "host_base_register")):
-            raise ValueError(f"word {origin[pc]}: {name} reads a DRAM address")
+            raise ValueError(f"word {origin[pc]}: {name} reads {'its own place or ' if places else ''}a DRAM address")
         elif name.startswith("DMA_CONFIG") and row["host_base_register"]:
             raise ValueError(f"word {origin[pc]}: a DMA base other than zero")
         elif name.startswith(_DMA):
@@ -379,6 +382,7 @@ def _walk(code, abi, design):
                 registers[row[field]] = (*registers[row[field]][:2], False)
         if row.get("rd"):
             registers[row["rd"]] = result
+        registers |= places.get(origin[pc], {})
         pc, later, before = pc + 1 if later is None else later, target, pc
     raise ValueError(f"the image does not end within {WALK_WORDS} words")
 
