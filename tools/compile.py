@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import asdict, replace
 from io import StringIO
 import json
+import operator
 from pathlib import Path
 from random import Random
 import re
@@ -580,11 +581,12 @@ def check_calls(design, before, after, abi):
     _, (results, old), (called, new) = found
     if results != called:
         raise ValueError("the image with calls computes something else")
-    # Random bytes are often NaN, which can hide a wrong address from the results.
-    moves = [Counter((row["op"], row["addr"] + at, row["vmem"] + at) for row in timing["dma"] for at in range(0, row["bytes"], HALF))
-             for timing in (old, new)]
-    if moves[0] != moves[1]:
-        raise ValueError("the image with calls moves other bytes")
+    # Random bytes are often NaN, which can hide a wrong address from the results. A routine moves a block in other pieces and
+    # in another order, but each place in DRAM and in VMEM still takes part in the same moves, one after the other.
+    halves = [[(row["op"], row["addr"] + at, row["vmem"] + at) for row in timing["dma"] for at in range(0, row["bytes"], HALF)]
+              for timing in (old, new)]
+    if any(operator.ne(*(sorted(rows, key=operator.itemgetter(place)) for rows in halves)) for place in (1, 2)):
+        raise ValueError("the image with calls moves other bytes, or in another order")
 
 
 def check_gather(image, abi, window, scale):
