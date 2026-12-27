@@ -87,6 +87,8 @@ def machine(receipt, evidence):
     # The reference binary must be the clean, pinned, rtl-numerics build in this environment (ATLAS_PENGUIN_ROOT).
     binary = penguin_model.penguin_identity()["binary_sha256"]
     driver = digest(oot / "tools/run_model_images.py")
+    # The words of one launch, with its ECALL. No data changes them.
+    executed = lru_cache()(lambda path: penguin_model.run_program(path.read_bytes(), interlocked=True).instructions + 1)
     for call in calls:
         verify(call.get("reference_model") == "penguin-perfmodel", "unrecognized device execution engine")
         revisions.add(call["reference_model_revision"])
@@ -118,7 +120,7 @@ def machine(receipt, evidence):
             panels += count
             verify(image_hash == program["program_sha256"] and program["words"] * 4 == path.stat().st_size,
                    f"physical image hash or size mismatch in {directory}")
-            verify(program["instructions_executed"] == program["words"] * program["launches"] > 0,
+            verify(program["instructions_executed"] == executed(path) * program["launches"] > 0,
                    f"physical instruction count disagrees with issued image in {directory}")
             images.add(image_hash)
             instructions += program["instructions_executed"]

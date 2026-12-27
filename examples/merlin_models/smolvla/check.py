@@ -4,6 +4,7 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
+import sys
 
 from safetensors.torch import load_file
 import torch
@@ -11,6 +12,8 @@ import torch
 from merlin.compiler.frontend.ir import float_contraction, parse
 from m2m.bundle import validate_bundle
 from run_smolvla import digest, tensor_digest, write
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from check_results import machine
 
 
 def read(path):
@@ -141,8 +144,8 @@ def verify(args):
     for program in manifest["programs"]:
         mlir = args.bundle / program["dir"] / "model.mlir"
         stages[program["name"]] = {"mlir_sha256": digest(mlir), "regions": source_regions(mlir)}
-    physical = native["execution"]["calls"]
-    pos = lanes = launches = retired = 0
+    physical, images = native["execution"]["calls"], machine(native["execution"], base)
+    pos = lanes = 0
     seen = set()
     phases = defaultdict(list)
     for row in rows:
@@ -163,11 +166,6 @@ def verify(args):
             if call["k32_instructions"] != math.ceil(m/32)*math.ceil(lk/32)*math.ceil(n/32):
                 raise ValueError(f"physical tile count differs at {phase}/{idx}")
             lanes += call["k32_instructions"]
-            for image in call["programs"]:
-                launches += image["launches"]
-                retired += image["instructions_executed"]
-                if image["instructions_executed"] != image["words"] * image["launches"]:
-                    raise ValueError("incomplete physical model program")
         phases[phase].append({"index": idx, "source_region": source["region"], "site": row["site"],
                               "role": row["role"], "physical_start": pos, "physical_count": batch})
         pos += batch
@@ -180,7 +178,7 @@ def verify(args):
         raise ValueError("unexpected contraction in action_decode")
     report = {"model2mlir_bundle_sha256": digest(args.bundle / "bundle.json"), "stages": stages, "phases": phases,
               "device": {"logical_products": len(rows), "physical_products": pos, "k32_instructions": lanes,
-                         "instruction_executions": retired, "image_launches": launches,
+                         "instruction_executions": images["physical_instructions"], "image_launches": images["image_launches"],
                          "unused_owners": sorted(set(map(tuple, device["owners"])) - seen)},
               "physical_actions": {"shape": list(expected.shape), "stats_sha256": digest(args.stats),
                                    "sha256": tensor_digest(expected)}, "source_binding": "all product regions checked in order"}
