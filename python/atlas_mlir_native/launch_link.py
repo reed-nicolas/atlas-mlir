@@ -156,9 +156,10 @@ def _read_in_place(call, image, reads):
 
 
 def _relayed(groups, images, moves, constants=frozenset(), join=None):
-    """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, the last such
-    launch of each value, the ranges that each launch stores for the loops of later ones, {launch: {piece: bytes}}, and
-    the tensors that wait in their ports for JOIN, the host step after the last launch, which alone reads them.
+    """Return the (call, port number) pairs that can read a tensor where an earlier launch stored it, or where the host
+    wrote it for one, {value: (that launch, the last one that reads it there)}, the ranges that each launch stores for the
+    loops of later ones, {launch: {piece: bytes}}, and the tensors that wait in their ports for JOIN, the host step after
+    the last launch, which alone reads them.
 
     That needs one form on both sides. A port of its own is read at its place, and one LUI without an ADDI reaches only a
     multiple of a slot. A loop's range is read where its tiles lie in one stored piece at its distances. Else one
@@ -217,17 +218,21 @@ def _relayed(groups, images, moves, constants=frozenset(), join=None):
         if stays:
             stuck = number
         for call, abi, _ in rows:
-            relayed = {i: value for i, value in enumerate(call.arguments) if value in stored and value not in copied}
+            relayed = {i: value for i, value in enumerate(call.arguments)
+                       if value in stored and value not in copied and "step" not in abi["inputs"][i]}
             reads.update((call, i) for i in relayed)
-            last.update(dict.fromkeys(relayed.values(), number))
+            last.update((value, (stored[value][0], number)) for value in relayed.values())
             values, ports = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]]
-            # A launch that moves has its pieces at whole slots.
+            # A launch that moves has its pieces at whole slots. The host writes what no launch has stored, and an image that
+            # reads such a tensor twice can have it in two places.
             stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start), (call, start)))
-                          for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"]))
+                          for start, _, members in _pieces(abi) for i in members if i >= len(abi["inputs"])
+                          or "step" not in ports[i] and values[i] not in stored and values[i] not in constants
+                          and values.count(values[i]) == 1)
     # Those of the last launch wait without a place of their own, since no launch follows it.
     waiting = {value for value in (join.arguments if join else ()) if value in stored
                and stuck <= stored[value][0] < final and all(use.operation is join for use in value.uses)}
-    last.update(dict.fromkeys(waiting, final))
+    last.update((value, (stored[value][0], final)) for value in waiting)
     return reads, last, ranges, waiting
 
 
@@ -240,8 +245,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
              reads the same tiles in the same layouts reads them there.
     KEPT     Only images make and read its tensors, and VMEM has room. They stay there until their last reader is through,
              also over the end of a launch.
-    RELAYED  An earlier launch stored it, and this one can read it there. It keeps its place until its last reader is
-             through, and until then no launch puts another tensor there.
+    RELAYED  An earlier launch stored it, or the host wrote it for one, and this one can read it there. It keeps its place
+             until its last reader is through, and until then no launch puts another tensor there.
     WAITING  As None, for a result that only JOIN reads, the host step after the last launch. No later launch touches it.
     None     It lies beside the launch's other tensors in DRAM. The host or an image of the launch writes it.
 
@@ -257,7 +262,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
     held = kept_tiles(groups, images, moves, constants)
     live, table = {}, {}
     for number, calls, members in launches:
-        live = {value: span for value, span in live.items() if last[value] >= number}
+        live = {value: span for value, span in live.items() if last[value][1] >= number}
+        homes = {value for value, (home, _) in last.items() if home == number}
         fixed = [{start: (first + slots[key], LOADED) for start, *_, key in _constants(call, image, constants, moves)}
                  | {start: (live[value][0] - offset, RELAYED) for start, value, offset in _read_in_place(call, image, reads)
                     if value in live}
@@ -265,7 +271,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
                  for call, image in zip(calls, members, strict=True)]
         base = members[0].abi["geometry"]["input_base"]
         # Only pieces at whole slots serve every reader, so one image alone does not keep its addresses for a relay.
-        whole = moves[symbol(calls[0])][0] is not None and any(value in last for call in calls for value in call.results)
+        whole = moves[symbol(calls[0])][0] is not None and any(
+            value in homes for call in calls for value in (*call.arguments, *call.results))
         sources = [{i: still.get(start, (0, None))[1] for start, _, piece in _pieces(image.abi) for i in piece}
                    for image, still in zip(members, fixed, strict=True)]
         while True:
@@ -285,8 +292,8 @@ def place_launches(groups, images, moves, constants=frozenset(), end=0, join=Non
             table.update(((call, i), (at, WAITING if value in waiting else source[i]))
                          for i, (value, at) in enumerate(zip([*call.arguments, *call.results], places, strict=True)))
             live.update((value, (at, at + port["bytes"])) for i, (value, port, at) in enumerate(zip(
-                call.results, image.abi["outputs"], places[len(call.arguments):], strict=True), len(call.arguments))
-                if value in last and source[i] != KEPT)
+                [*call.arguments, *call.results], [*image.abi["inputs"], *image.abi["outputs"]], places, strict=True))
+                if value in homes and source[i] != KEPT)
     return table, first
 
 

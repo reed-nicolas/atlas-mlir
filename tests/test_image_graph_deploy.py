@@ -154,7 +154,7 @@ def test_a_later_launch_reads_a_tensor_that_the_host_never_copies(tmp_path, monk
     monkeypatch.setattr(PlacedStages, "_check_placed", checked)
     source = _cumsum(tmp_path / "source", -1).root
     if fault:
-        with pytest.raises(Refusal, match="reads a place where no earlier launch stored this tensor"):
+        with pytest.raises(Refusal, match="reads a place where no earlier launch left this tensor"):
             deploy(source, out=tmp_path / "deployment")
         return
     out = deploy(source, out=tmp_path / "deployment")
@@ -958,6 +958,66 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     waiting = places(first.stored) & places(port for _, port in last.relayed)
     assert between and waiting and not any(waiting & places(launch.stored) for launch, _ in between)
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
+
+
+class _CutTwice(torch.nn.Module):
+    """The first product and the sum at the end read the same rows, which the host cuts from the input, or from a SUM of its
+    own, whose rows no launch can load where they stand."""
+
+    def __init__(self, sum=False):
+        super().__init__()
+        self.sum = sum
+        self.linear, self.second = (torch.nn.Linear(32, 32, bias=False) for _ in range(2))
+
+    def forward(self, x, z):
+        x = x.cumsum(0) if self.sum else x
+        return self.second(self.linear(x[:32]).cumsum(0) + z).cumsum(0) + x[:32]
+
+
+@pytest.mark.parametrize("stale", (False, True))
+def test_the_host_writes_a_tile_once_for_all_launches_and_a_stale_one_is_refused(tmp_path, monkeypatch, stale):
+    launches, place, planted = _launched_alone(monkeypatch), launch_link.place_launches, []
+
+    def placed(groups, *args):
+        """If STALE, a launch in between gets a tile of its own where the first one waits for the last one."""
+        table, base = place(groups, *args)
+        order = [call for group in groups for call in group]
+        made = {value for call in order if launch_link.symbol(call).startswith("atlas_image_") for value in call.results}
+        call, i = next((call, i) for (call, i), (_, source) in table.items()
+                       if source == launch_link.RELAYED and call.arguments[i] not in made)
+        value = call.arguments[i]
+        first = next(use.operation for use in value.uses if use.operation is not call)
+        assert order.index(first) < order.index(call)
+        between = next(port for port, (_, source) in table.items() if source is None and port[1] < len(port[0].arguments)
+                       and order.index(first) < order.index(port[0]) < order.index(call))
+        planted.append(between)
+        return table | ({between: table[call, i][:1] + (None,)} if stale else {}), base
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    if stale:
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, module=partial(_CutTwice, True), shapes=[(33, 32), (32, 32)])
+        assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        exact(_deploy_first(tmp_path, module=partial(_CutTwice, True), shapes=[(33, 32), (32, 32)]))
+        written = [value for launch, _ in launches for value, _ in launch.inputs]
+        assert len(written) == len(set(written))
+    assert planted
+
+
+@pytest.mark.parametrize("long", (None, 0, 1), ids=["both read it directly", "the last one does", "the first one does"])
+def test_a_tile_that_one_launch_reads_directly_is_not_left_in_its_port(tmp_path, monkeypatch, long):
+    prepare, asked = authored_application.in_place, []
+
+    def some(image, steps, design):
+        asked.append(steps)
+        ready = prepare(image, steps, design)
+        return replace(ready, code=ready.code + bytes(1 << 17)) if len(asked) - 1 == long else ready
+
+    _launched_alone(monkeypatch)
+    monkeypatch.setattr(authored_application, "in_place", some)
+    exact(_deploy_first(tmp_path, module=_CutTwice, shapes=[(33, 32), (32, 32)]))
+    assert len(asked) > 1
 
 
 class _Shared(torch.nn.Module):
