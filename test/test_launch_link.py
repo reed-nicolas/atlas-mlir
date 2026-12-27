@@ -611,6 +611,38 @@ def executed(code, memory=bytes(1 << 16)):
     return [row["addr"] - BASE for row in run.dma], after, run.instructions
 
 
+@pytest.mark.parametrize("more", (0, 32))
+def test_a_read_past_a_constant_into_its_neighbor_is_refused(design, linked, more):
+    """The neighbor hides it from the memory of the launch, so the ports of the image have to show it."""
+    from atlas_mlir.deploy_placed import moves_its_ports
+    from atlas_mlir.exactness.model_runtime import constant_spans
+    from atlas_mlir.exactness.penguin_model import penguin_binary, run_at
+
+    calls, images, _ = linked
+    call, end = calls[1], BASE + 8 * SLOT_BYTES
+    # The first load takes its size from a register of its own.
+    made = program(design, 2, first=(("LUI", dict(rd=10, upper_immediate=1)), ("ADDI", dict(rd=10, rs1=10, immediate=2048 + more))))
+    rows = list(decoded(design, made.code))
+    at = [name for name, _ in rows].index("DMA_LOAD_ANY")
+    word = isa.encode(design.isa["instructions"], "DMA_LOAD_ANY", rows[at][1] | dict(size_register=10))
+    code = made.code[:4 * at] + struct.pack("<I", word) + made.code[4 * at + 4:]
+    images["b"] = IMAGE(code, made.abi), None
+    launch = link([call], images, design, frozenset(call.arguments), end)
+    spans = constant_spans(dict(input_addresses=[port["address"] for _, port in launch.constants],
+                                input_payload_bytes=[port["bytes"] for _, port in launch.constants]), BASE, end)
+    assert spans == [(end - 2 * SIZE, end)]
+    ran = lambda code, **constants: run_at(code, BASE, bytes(3 * SIZE), max_cycles=100_000, binary=penguin_binary(), **constants)
+    joined, _ = ran(launch.code, constants=[(start, bytes(stop - start)) for start, stop in spans])
+    assert joined.halt == "ecall" and [row["bytes"] for row in joined.dma] == [SIZE + more, SIZE, SIZE]
+    alone, moves = ran(code)[0].dma, launch_link.port_moves(made.abi, launch_link.port_addresses(launch.ports[0]))
+    assert moves_its_ports(made.abi, alone) == (not more)
+    if more:
+        with pytest.raises(ValueError, match="a DMA of 2080 bytes at 0x90000000 leaves its port"):
+            moved_transfers(alone, moves)
+    else:
+        assert [address for _, address, *_ in moved_transfers(alone, moves)] == [row["addr"] for row in joined.dma]
+
+
 @pytest.mark.parametrize("following, first, second", [
     # The next loop reads the range that this one read.
     (then("%x, %y"), 0, 12288),
