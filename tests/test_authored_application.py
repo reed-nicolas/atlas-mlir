@@ -1317,7 +1317,7 @@ def test_the_loops_of_a_launch_stay_below_the_cycles_that_it_may_take(monkeypatc
     abi = dict(inputs=[port(base)], outputs=[port(base + 4096)], geometry=dict(input_base=base))
     third = dict(abi, loop=dict(cycles=IMAGE_MAX_CYCLES // 3))
     images = dict(loop=(SimpleNamespace(code=b"code", abi=third), None), image=(SimpleNamespace(code=b"code", abi=abi), None))
-    monkeypatch.setattr(launch_link, "_can_move", lambda *_: (set(), []))
+    monkeypatch.setattr(launch_link, "analyze_image", lambda *_: launch_link.ImageUse(set(), []))
     names = "loop", "image", "loop", "loop", "loop", "image"
     calls = "\n".join(f"  %{n + 1} = func.call @{name}(%{n}) : ({tile}) -> {tile}" for n, name in enumerate(names))
     block = ir.entry_function(ir.parse(f"""
@@ -1356,7 +1356,8 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
   func.return %4 : {tile}
 }}""")).body.block
     walked, moves = [], {}
-    monkeypatch.setattr(launch_link, "_can_move", lambda name, *_: walked.append(name) or (None if name == "stuck" else set(), []))
+    monkeypatch.setattr(launch_link, "analyze_image",
+                        lambda name, *_: walked.append(name) or launch_link.ImageUse(None if name == "stuck" else set(), []))
     calls, constants, end = list(entry.ops)[:-1], frozenset(entry.args[1:]), 0xC0000000
     # Only the image that cannot move has a launch of its own. If the host copies the constants, another layout or range ends one.
     order = [calls[i] for i in (0, 2, 1, 3, 4)]
@@ -1370,16 +1371,17 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     assert [loaded(call) for call in calls] == [[first], [first + 4096, first + 5120], [first + 8192], [first], []]
     # An image alone leaves no hole where its constants stood, and one that cannot move keeps its addresses.
     monkeypatch.setattr(launch_link, "join_images", lambda *_: b"")
-    link = lambda group, images: launch_link.link_launch(
-        group, images, None, launch_link.place_launches([group], images, moves, constants, end)[0])
-    alone = link(groups[2], images)
+    own = lambda group: {symbol: images[symbol] for symbol in map(launch_link.symbol, group)}  # No other image runs.
+    link = lambda group: launch_link.link_launch(
+        group, images, None, launch_link.place_launches([group], own(group), moves, constants, end)[0])
+    alone = link(groups[2])
     assert launch_link.port_addresses(alone.ports[0]) == [base, end - 4096, base + 4096]
     assert [v for v, _ in alone.inputs] == [calls[3].arguments[0]] and [v for v, _ in alone.constants] == [entry.args[1]]
     # Two tensors at one place stay two, also when they have the same bytes.
-    clash = launch_link.place_launches([groups[2]], images, moves, constants, end)[0] | {(calls[3], 2): (base, None)}
+    clash = launch_link.place_launches([groups[2]], own(groups[2]), moves, constants, end)[0] | {(calls[3], 2): (base, None)}
     with pytest.raises(ValueError, match="two tensors of a launch overlap"):
         launch_link.link_launch(groups[2], images, None, clash)
-    stuck = link(groups[3], images)
+    stuck = link(groups[3])
     assert launch_link.port_addresses(stuck.ports[0]) == launch_link.port_addresses(single)
     assert [v for v, _ in stuck.inputs] == [calls[3].results[0], entry.args[3]] and not stuck.constants
     with pytest.raises(ValueError, match="more than the device memory beside 12288 bytes of constants"):
@@ -1408,7 +1410,8 @@ func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
   func.return %3 : {tile}
 }}""")).body.block
     calls, images = list(entry.ops)[:-1], {"image": (image, None), "turned": (turned, None)}
-    table, first = launch_link.place_launches([calls], images, {"image": (set(), []), "turned": (set(), [])}, frozenset(entry.args), 0xC0000000)
+    moves = dict.fromkeys(images, launch_link.ImageUse(set(), []))
+    table, first = launch_link.place_launches([calls], images, moves, frozenset(entry.args), 0xC0000000)
     assert [table[call, 0] for call in calls] == [(first + at, launch_link.LOADED) for at in (0, 4096, 0, 8192 + 1024)]
 
 
@@ -1427,7 +1430,7 @@ def _linked(monkeypatch, images, launches, returns, moves=None, end=0, own=None)
     groups = [[next(calls) for _ in launch] for launch in launches]
     images = {name: (SimpleNamespace(code=b"", abi=abi), None) for name, abi in images.items()}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
-    moves = {name: ((moves or {}).get(name, set()), (own or {}).get(name, [])) for name in images}
+    moves = {name: launch_link.ImageUse((moves or {}).get(name, set()), (own or {}).get(name, [])) for name in images}
     table, _ = launch_link.place_launches(groups, images, moves, frozenset(), end)
     return [launch_link.link_launch(group, images, None, table) for group in groups if launch_link.symbol(group[0]) in images]
 
@@ -1532,7 +1535,7 @@ func.func @forward(%x: {tile}) -> ({tile}, {tile}) {{
   func.return %3, {returned} : {tile}, {tile}
 }}""")).body.block.ops)[:-1]
         groups, join = [[call] for call in calls[:3]], calls[3]
-        table, _ = launch_link.place_launches(groups, images, dict(one=(set(), []), stuck=(None, [])), join=join)
+        table, _ = launch_link.place_launches(groups, images, dict(one=launch_link.ImageUse(set(), []), stuck=launch_link.ImageUse(None, [])), join=join)
         launches = [launch_link.link_launch(group, images, None, table) for group in groups]
         # The check of the kit still copies a tile that waits.
         assert [value for launch in launches for value, _ in launch.outputs] == [call.results[0] for call in calls[:3]]
@@ -1654,7 +1657,7 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
                   inner=abi(0, 5120, 8192, rhs_base=base + 4096, rhs_bytes=2048))
     images = {name: (SimpleNamespace(code=b"", abi=dict(abi, geometry=dict(input_base=base))), None)
               for name, abi in images.items()}
-    moves = {name: (None if name == "stuck" else set(), []) for name in images}
+    moves = {name: launch_link.ImageUse(None if name == "stuck" else set(), []) for name in images}
     monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
 
     def link(*rows, returns=()):
