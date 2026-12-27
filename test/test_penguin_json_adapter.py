@@ -84,6 +84,26 @@ def test_malformed_dma_records_are_refused():
             penguin_model.run_dma({"dma": [row]})
 
 
+def test_runs_hold_every_transfer_in_order():
+    row = REPORT["dma"][0]
+    blocks = [row | dict(addr=BASE + 0x1000 * at + 64 * n, vmem=32 * n, cycle=9 * n * n) for at in range(3) for n in range(16)]
+    back = [row | dict(op="store", addr=BASE + 64 * n, vmem=0) for n in reversed(range(4))]
+    rows = [*blocks, *back, row | dict(bytes=32), row]
+    wanted = [{key: value for key, value in row.items() if key != "cycle"} for row in rows]
+    written = penguin_model.transfer_runs(rows)
+    runs = written["runs"]
+    assert [run.get("count", 1) for run in runs] == [16, 16, 16, 4, 1, 1]
+    assert runs[3]["step"] == dict(addr=-64, vmem=0) and runs[-1] == row
+    assert list(penguin_model.each_transfer(written)) == wanted
+    assert list(penguin_model.each_transfer(rows)) == wanted  # A list written before there were runs reads the same.
+    with pytest.raises(TypeError):  # A reader of such a list does not count a run as one transfer.
+        sum(row["bytes"] for row in written)
+    for wrong in ([*rows[:5], rows[5] | dict(addr=BASE + 32), *rows[6:]], rows[:5] + rows[6:], rows[:6] + rows[5:],
+                  [*rows[:5], rows[6], rows[5], *rows[7:]]):
+        assert penguin_model.transfer_runs(wrong) != written
+        assert list(penguin_model.each_transfer(penguin_model.transfer_runs(wrong))) != wanted
+
+
 def test_run_program_passes_the_seed_and_reads_the_report(tmp_path):
     binary = fake_binary(tmp_path, REPORT)
     run = penguin_model.run_program(b"\0" * 8, binary=binary, scratch=tmp_path,

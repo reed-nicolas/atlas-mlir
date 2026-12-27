@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from check_compiled_tile import _check_operands, _frame, _mappings, validate_image
-from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, bus_target, verify_runner
+from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES, bus_target, transfer_runs, verify_runner
 from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
 from merlin.oot.grading.image_panel import load_panel, result_record
 from merlin.runtime.device_image import DeviceImage
@@ -63,6 +63,8 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
         result = subprocess.run(argv, cwd=destination, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, timeout=timeout)
     stats = json.loads(report.read_text()) if report.is_file() else {}
+    if "dma" in stats:
+        stats["dma"] = transfer_runs(stats["dma"])
     actual = dump.read_bytes() if dump.is_file() else b""
     correct = actual == expected
     finished = (result.returncode == 0 and stats.get("error") is None
@@ -80,6 +82,7 @@ def check(image, arguments, goldens, destination, *, runner, runner_sha256, inte
                "actual_memory_sha256": sha256_bytes(actual), "memory_exact": correct, "completed": finished,
                "exit": result.returncode, "model": stats}
     write_pretty_json(destination / "verification.json", receipt)
+    report.unlink(missing_ok=True)  # The receipt holds it, but for the later cycles of a run.
     return receipt
 
 
