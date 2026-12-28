@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import check_dma_ring  # noqa: E402
+from transfer_calls import aimed, call  # noqa: E402
 
 WINDOW = json.loads((ROOT / "runtime/selected-host-map.json").read_text())["dma_command_slots"] - 1
 HALT, NOP = 0x00000073, 0x00000013
@@ -80,6 +81,10 @@ class DMARingCheckTest(unittest.TestCase):
         self.assert_refused([branch(3), dma(0), wait(0), HALT], 3, "program ends while the DMA launch at word 1")
         self.assertEqual(check([branch(3), dma(0), NOP, wait(0), HALT])["status"], "PASS")
 
+    def test_a_direct_jump_can_write_a_link_without_calling_a_run(self) -> None:
+        self.assertEqual(check([dma(0), call(9, 2), NOP, wait(0), HALT])["status"], "PASS")
+        self.assert_refused([dma(0), call(9, 3), NOP, wait(0), HALT], 4, "program ends")
+
     def test_a_terminal_redirect_requires_a_delay_slot(self) -> None:
         self.assert_refused([NOP, branch(-1)], 1, "redirect is missing its delay slot")
 
@@ -91,3 +96,12 @@ class DMARingCheckTest(unittest.TestCase):
     def test_an_indirect_jump_is_refused(self) -> None:
         jalr = (1 << 15) | 0x67
         self.assert_refused([jalr, NOP, HALT], 0, "JALR")
+
+    def test_a_jump_to_the_return_slot_would_skip_the_wait_after_the_call(self) -> None:
+        # Word 7 returns to the wait at word 2. Starting at word 8 instead falls through to a jump to HALT.
+        def program(jump):
+            return [call(9, 4), NOP, wait(0), HALT, dma(0), jump, NOP, 0x100067 | 9 << 15, NOP, aimed(0x6F, -6), NOP]
+
+        self.assertEqual(check(program(aimed(0x6F, 2)))["status"], "PASS")
+        for jump in (aimed(0x6F, 3), branch(3)):
+            self.assert_refused(program(jump), 5, "delay slot of a return")

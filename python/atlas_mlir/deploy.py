@@ -130,8 +130,8 @@ def verify_placed_kit(kit, status):
     design = deployment_design(None)
     for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
         tile = application / 'tiles' / str(i)
-        if 'reached' not in launch:
-            raise Refusal('placed kit lacks `reached` port records. To rebuild the kit, deploy the export again')
+        if any(isinstance(port, int) for ports in launch.get('reached', [[0]]) for port in ports):
+            raise Refusal('placed kit lacks `reached` port or step records. To rebuild the kit, deploy the export again')
         try:
             members = [(symbol, in_place(load_image(tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']),
                                          dict(steps), design))

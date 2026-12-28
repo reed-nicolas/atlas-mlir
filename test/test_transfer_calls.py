@@ -235,6 +235,36 @@ def ports(inputs, outputs):
                 outputs=[dict(tile, index=at) for at, tile in enumerate(tiles[inputs:])])
 
 
+@pytest.mark.parametrize("same", ["LUI", "ADDI"])
+def test_a_run_leaves_both_words_of_a_split_address_free_to_move(design, same):
+    """A jump separates the two words. Moving the tiles needs a different page or offset at each call."""
+    from atlas_mlir_native.launch_link import join_images
+    from call_runs import call_runs, check_runs
+
+    abi = dict(ports(2, 2), geometry=dict(input_base=DRAM))
+    words = [lui(4, VMEM >> 12), lui(9, 1), addi(9, 9, -SIZE)]
+    repeat = [delay(n) for n in range(4, 32)]
+    for i, offset in enumerate((SIZE if same == "LUI" else 0, 4096)):
+        address = abi["inputs"][i]["address"] = DRAM + offset
+        output = abi["outputs"][i]["address"] = DRAM + (2 + i) * 4096
+        words += repeat if same == "LUI" else []
+        words += [lui(7, address + 2048 >> 12), jump("JAL", 2, rd=0), NOP, addi(11, 0, i), addi(7, 7, address)]
+        words += repeat if same == "ADDI" else []
+        words += [move(LOAD, 0), wait(0), lui(7, output >> 12), move(STORE, 0), wait(0)]
+    words += [addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT]
+    alone, _, places = call_blocks(design, pack(design, words))
+    shared, runs, _ = call_runs(design, alone, DRAM)
+    assert places and runs
+    check_runs(design, alone, shared)
+    sources, outputs = (0, 6144), (8192, 12288)
+    targets = [DRAM + offset for offset in (*sources, *outputs)]
+    linked = join_images([("copy", shared, abi)], [targets], design)
+    result, data = run(linked)
+    assert result.halt == "ecall"
+    for src, dst in zip(sources, outputs, strict=True):
+        assert data[dst:dst + SIZE] == data[src:src + SIZE]
+
+
 def test_calls_that_compute_something_else_stop_the_build(design, pair):
     assert check_calls(design, pair.old, pair.new, ports(4, 4)) is None
     words = list(pair.words)
@@ -609,13 +639,13 @@ def test_a_tile_is_loaded_where_its_rows_stand(design, pair, wanted, layout):
         assert launch_link.by_call([*ran[:row], wrong, *ran[row + 1:]], inputs) != launch_link.by_call(moved, inputs)
 
 
-def test_an_image_keeps_its_ports_if_a_branch_would_not_reach_over_a_long_routine(design, pair):
+def test_an_image_keeps_its_ports_if_a_long_routine_is_too_much_for_a_branch_or_a_check(design, pair, monkeypatch):
     from atlas_mlir_native import launch_link
 
     abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
     image, words, far = SimpleImage(pair.new, abi), straight(), 507 * 2016
     # The branch at the end of a routine reaches over 507 ADDIs in each of its four lines.
-    assert launch_link.in_place(image, {0: far, 3: 1536}, design) != image
+    assert (new := launch_link.in_place(image, {0: far, 3: 1536}, design)) != image
     for step in (far + 32, 2_000_000):
         assert launch_link.in_place(image, {0: step, 3: 1536}, design) == image
     # Another one leads over the first call, which each tool writes out.
@@ -623,6 +653,10 @@ def test_an_image_keeps_its_ports_if_a_branch_would_not_reach_over_a_long_routin
     words[at:at] = [jump("BNE", 12, rs1=0, rs2=0), NOP]
     over = SimpleImage(called(design, words).new, abi)
     assert launch_link.in_place(over, {0: 1536}, design) != over == launch_link.in_place(over, {0: far}, design)
+    # The DMA order check follows the calls written out, up to a number of states.
+    monkeypatch.setattr(launch_link._tool("check_dma_ring"), "STATE_LIMIT", len(new.code) // 4)
+    assert check_binary(image.code)["status"] == "PASS" != check_binary(new.code)["status"]
+    assert launch_link.in_place(image, {0: far, 3: 1536}, design) == image
 
 
 @pytest.mark.parametrize("other", [("store", DRAM, 0, 32), ("load", DRAM + 0x9000, 0, 32)], ids=("store", "load"))
