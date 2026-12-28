@@ -887,6 +887,41 @@ def test_launches_read_what_a_loop_with_line_loads_stored_until_the_last_one_is_
     assert left == [0, 1]  # The output joins both tiles from the ports of the last launch.
 
 
+class _Waits(torch.nn.Module):
+    """The launch after the host's cumsum reads the tiles of the first product, which the launch before it stored."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear, self.second = (torch.nn.Linear(32, 32) for _ in range(2))
+
+    def forward(self, x):
+        first = self.linear(x)
+        return self.second(first).cumsum(0) + first
+
+
+@pytest.mark.parametrize("lost", (False, True))
+def test_a_later_launch_reads_the_tiles_that_wait_in_vmem(tmp_path, monkeypatch, lost):
+    place, run_at, waiting = authored_application.place_launches, penguin_model.run_at, []
+
+    def placed(groups, *rest):
+        places, reads = place(groups, *rest)
+        waiting.extend(address for address in places[max(places)][0] if address < penguin_model.DRAM_BASE)
+        return places, reads
+
+    def forgets(*args, **kwargs):
+        run, memory = run_at(*args, **kwargs)
+        return replace(run, vmem=[bytes(len(tile)) for tile in run.vmem]), memory
+
+    monkeypatch.setattr(authored_application, "place_launches", placed)
+    if lost:
+        monkeypatch.setattr(penguin_model, "run_at", forgets)
+        with pytest.raises(Refusal, match="reads a place where no earlier launch stored this tensor"):
+            _deploy_first(tmp_path, module=_Waits, shapes=[(96, 32)])
+    else:
+        exact(_deploy_first(tmp_path, module=_Waits, shapes=[(96, 32)]))
+    assert len(waiting) > 1
+
+
 class _Twins(torch.nn.Module):
     """Two later launches read one product each, where an earlier launch stored it. All weights have the same bytes."""
 
