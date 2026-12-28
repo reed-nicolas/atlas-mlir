@@ -14,8 +14,8 @@ delay slot still executes on both paths. The jump gets its own NOP slot.
 Layout expansion repeats until offsets stabilize. Generated correspondence,
 physical hazards, and timing remain checked.
 
-The native lowering needs no indirect return. The one step that adds some is `call_blocks` in `tools/call_blocks.py`,
-which works on the final words of a placed image. It replaces a DMA command of 1 KiB or more in whole groups of 256
+The native lowering needs no indirect return. Two steps on the final words of a placed image add some. The first one,
+`call_blocks` in `tools/call_blocks.py`, replaces a DMA command of 1 KiB or more in whole groups of 256
 bytes, also in a loop, by `JAL link, routine` with a `DELAY` of 3 in the delay slot, in which a scalar load right
 before the call ends. The routine stands behind the last word of the image, one for loads and one for stores, moves
 the block by commands of 32 bytes on four DRAM lines, waits for them, and returns by `JALR x0, link, 1`. The link
@@ -31,9 +31,17 @@ across a call. An image in which a loaded value may reach a branch or an address
 says nothing about its other paths. A command stays where a scalar load stands two or three words before it, since a
 wait between them could bring the write of the load and that of the link into one cycle. The linker may later replace
 the `DELAY` in the slot by the `ADDI` that completes the DRAM address, and give a routine a step from line to line and
-another order in VMEM. `tools/transfer_calls.py` admits these forms and no other `JALR`. The delay, DMA order, and
-launch checks follow the routine at each of its calls, and the DMA order check refuses a routine that returns before its
-own transfers are complete.
+another order in VMEM.
+
+The second step, `call_runs` in `tools/call_runs.py`, keeps one copy of each run of words that the image repeats, between
+the last word and the routines. A call of a run has a `NOP` in its slot, and the calls link by one register that the image
+does not use. A run holds no part of a loop, no call of a routine, and no address in DRAM, since the linker changes
+these. Each call takes four more cycles. The build stops unless the words with each run written out are those from before,
+but for these four `NOP`s. An image in which they break a delay floor stays without runs.
+
+`tools/transfer_calls.py` admits these forms and no other `JALR`. The delay, DMA order, and launch checks follow a routine or a
+run at each of its calls. The DMA order check refuses a routine that returns before its own transfers are complete. A run may
+return earlier, since the program has its waits.
 
 Final encoding checks capacity after spills, DMA waits, delay instructions,
 branch expansion and termination. Set `program-size-limit-bytes`
