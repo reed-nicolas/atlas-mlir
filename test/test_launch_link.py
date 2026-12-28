@@ -1193,3 +1193,77 @@ func.func @main(%x: {PANEL}) -> {PANEL} {{
               "read": (abi([0, 1, 2, 3, 4], [6], lhs_base=BASE, lhs_bytes=2 * SIZE, rhs_base=BASE + 2 * SIZE, rhs_bytes=2 * SIZE), None)}
     relayed = lambda bare: launch_link._relayed([[call] for call in calls], images, {"store": (set(), 0), "read": (bare, 0)})[0]
     assert {value.name_hint for value, _ in relayed(set())} == {"a", "b", "c"} and not relayed({BASE + 4 * SIZE})
+
+
+BANK = launch_link.BANK
+STORE = ("VSTORE", dict(source=7, rs1=14, immediate=0))
+SPILL = [*constant(14, 3 * BANK // 4), STORE, *[NOP] * 40]
+
+
+def spill_loop(design, extra=SPILL):
+    """Only bank 3 has room across the two launches for the range of %a and %b."""
+    calls, images = loops(design, f"""%e = func.call @one(%z) : ({PANEL}) -> {PANEL}
+  {both("%b, %a")}""", extra=extra)
+    moves = {}
+    launch_groups(calls, images, 1 << 17, design, moves)
+    room = (1 << ((SLOT_BYTES + SIZE) // PLACE)) - 1
+    moves["two"] = moves["two"][0], ALL_USED ^ (room << (3 * BANK // PLACE))
+    return [calls[:2], calls[2:]], images, moves
+
+
+def test_a_range_waits_in_the_bank_that_a_loop_leaves(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    groups, images, moves = spill_loop(design)
+    assert not launch_link._keep(groups, images, moves)
+    codes = launch_link.lower_loops(groups, images, moves, design)
+    assert list(codes) == ["loop"]
+    loop = images["loop"][0]
+    assert moves["loop"] == launch_link._can_move("loop", SimpleNamespace(abi=loop.abi, code=codes["loop"]), design)
+    places, reads = place_launches(groups, images, moves)
+    tiles = [bytes([n]) * SIZE for n in (1, 2, 3)]
+    memory, vmem = b"".join(tiles).ljust(1 << 16, b"\0"), bytes(len(KEPT))
+    for number, group in enumerate(groups):
+        launch = link_launch(group, images, design, None, places[number], reads, codes)
+        assert launch.record["lowered"] == (["loop"] if number == 0 else [])
+        assert {KEPT.start + 3 * BANK + i for i in (0, SLOT_BYTES)} <= launch.kept
+        run, memory = run_at(launch.code, BASE, memory, max_cycles=100_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
+        assert run.halt == "ecall"
+        vmem, = run.vmem
+        assert [vmem[3 * BANK + i:][:SIZE] for i in (0, SLOT_BYTES)] == tiles[:2]
+    assert memory[launch.stored[-1]["address"] - BASE:][:SIZE] == tiles[0]
+
+
+@pytest.mark.parametrize("extra", [
+    [*SPILL, ("SW", dict(rs1=0, rs2=14, immediate_low=0, immediate_high=0))],
+    [*SPILL, ("LW", dict(rd=16, rs1=14, immediate=0))],
+    [*SPILL, ("ADDI", dict(rd=9, rs1=14, immediate=0))],
+    [*SPILL, ("ADDI", dict(rd=4, rs1=14, immediate=0))],
+    [*SPILL, ("ADD", dict(rd=18, rs1=18, rs2=14))],
+    [*SPILL, ("BEQ", dict(branch(2)[1], rs1=14, rs2=0)), NOP],
+    [*SPILL, *constant(14, 3 * BANK // 4 - 512), STORE, *[NOP] * 40],
+    [*constant(14, 3 * BANK // 4 - 4096), ("VSTORE", dict(source=7, rs1=14, immediate=128)), *[NOP] * 40],
+])
+def test_a_loop_stays_when_a_moved_lui_has_another_use(design, extra):
+    groups, images, moves = spill_loop(design, extra)
+    before = dict(moves)
+    with pytest.raises(ValueError, match="moved"):
+        launch_link.lowered(images["loop"][0], design)
+    assert not launch_link.lower_loops(groups, images, moves, design) and moves == before
+
+
+def test_a_vector_store_cannot_move_halfway_across_a_bank(design):
+    groups, images, moves = spill_loop(design, [*constant(14, 3 * BANK // 4 - 128), STORE, *[NOP] * 40])
+    with pytest.raises(ValueError, match="crosses bank 3"):
+        launch_link.lowered(images["loop"][0], design)
+    assert not launch_link.lower_loops(groups, images, moves, design)
+
+
+@pytest.mark.parametrize("other", [1, 4, None])
+def test_a_loop_stays_when_bank_1_is_busy_or_no_more_tiles_wait(design, other):
+    groups, images, moves = spill_loop(design, SPILL + (
+        [*constant(14, other * BANK // 4), STORE, *[NOP] * 40] if other else []))
+    if not other:
+        moves["two"] = moves["two"][0], 0
+    before = dict(moves)
+    assert not launch_link.lower_loops(groups, images, moves, design) and moves == before
