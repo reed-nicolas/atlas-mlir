@@ -139,6 +139,8 @@ def in_place(image, steps, design):
     for constant, address in _walk(image.code, image.abi, design):
         loads.setdefault(constant, []).append(address)
     calls, inside = transfer._routines(words)
+    runs = {pc: first for pc, first in calls.items() if words[pc + 1] == transfer.NOP}
+    calls, inside = ({at: first for at, first in row.items() if first not in runs.values()} for row in (calls, inside))
     new, end = words[:min(inside, default=0)], max(p["address"] + p["bytes"] for p in ports)
     for i, step in steps.items():
         port, start = ports[i], ports[i]["address"]
@@ -147,7 +149,7 @@ def in_place(image, steps, design):
         if len(users) != 1 or sorted(loads[users[0]]) != [*tile]:
             continue
         (lui, *low), register = users[0][0], words[users[0][0][0]] >> 7 & 31
-        call = next((pc for pc in range(lui, len(new)) if words[pc] & 0x7F in (0x63, 0x6F)), None)
+        call = next((pc for pc in range(lui, len(new)) if words[pc] & 0x7F in (0x63, 0x6F) and pc not in runs), None)
         if call not in calls or words[calls[call] + 1] >> 15 & 31 != register or not low and words[call - 1] & 0x7F == 0x03:
             continue
         end = -(-end // SLOT_BYTES) * SLOT_BYTES
