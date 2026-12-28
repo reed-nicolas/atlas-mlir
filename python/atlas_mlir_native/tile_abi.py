@@ -54,7 +54,7 @@ class TileABI:
         policy = design.reduction_policy(mapping)
         m, n, k = binding["tile"]
         cfg = design.software["configuration"]
-        mem = design.memory(binding["operand_storage"])
+        mem = design.memory("vmem")
         reduction = design.numerics["reductions"][binding["reduction"]]
         formats = design.numerics["formats"]
         operand, acc = (formats[reduction[key]] for key in ("operand", "accumulator"))
@@ -103,8 +103,7 @@ class TileABI:
         ):
             raise ValueError("physical FP8 or BF16 register layout differs from selected numerical widths")
         if (
-            binding["operand_storage"] != binding["result_storage"]
-            or mem["banks"] != cfg["vmem_banks"]
+            mem["banks"] != cfg["vmem_banks"]
             or mem["bytes"] != cfg["vmem_bank_bytes"] * mem["banks"]
             or mem["bytes"] != native["vmem_bytes"]
             or mem["address_unit"]["bytes"] != native["word_bytes"]

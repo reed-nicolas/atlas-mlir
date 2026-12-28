@@ -53,7 +53,7 @@ No cost is compared for a gather, so an image that has more tiles than its windo
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `004226fe1`, model2MLIR `2f699c9e1`, xDSL 0.80.0,
+The OOT extra pins Merlin `d270e8266`, model2MLIR `2f699c9e1`, xDSL 0.80.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
@@ -109,10 +109,14 @@ export PYTHONPATH="$MERLIN/src:$MERLIN${PYTHONPATH:+:$PYTHONPATH}"
 export ATEN_CPU_CAPABILITY=default
 export ATLAS_TORCHAO_ROOT=$(python -c 'from atlas_mlir.torchao import source_root; print(source_root())')
 export MERLIN_OOT_DESIGN="$MERLIN/examples/designs/atlas/spec"
+merlin design import-numerics "$MERLIN_OOT_DESIGN" "$ATLAS_PENGUIN_ROOT/rtl-math/src/tables"
 python tools/build_oot.py
 python tests/test_merlin_oot_compiler.py
 python -m pytest tests/test_delay_floors.py tests/test_mixed_matrix_image.py
 ```
+
+The Atlas spec names each unary table by its digest. `import-numerics` copies the tables of Penguin with these digests
+to `out/numerics` of the Merlin checkout, or to `MERLIN_NUMERICS_DIR`.
 
 `ATLAS_OOT_BIN_DIR` selects an already built pair of tools. They must contain the
 Atlas tile dialect and the two Merlin conversion passes. Each input operation
@@ -268,7 +272,7 @@ merlin schedule dma examples/handoff/memref_dma/two_slots.mlir \
   --external-buffers-disjoint --out out/memref-dma-checked
 python tools/compile_memref_dma.py out/memref-dma-checked/dma.mlir \
   --design "$MERLIN_OOT_DESIGN" --facts "$MERLIN_ATLAS_FACTS" \
-  --commands "$MERLIN_OOT_DESIGN/../cca.json" \
+  --commands "$MERLIN_OOT_DESIGN" \
   --bind 0=0x90000000 1=0x90002000 --out out/memref-dma-image
 ```
 
