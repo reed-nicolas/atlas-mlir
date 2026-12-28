@@ -155,6 +155,8 @@ def in_place(image, steps, design):
     for constant, address in _walk(image.code, image.abi, design, moves=before):
         loads.setdefault(constant, []).append(address)
     calls, inside = transfer._routines(words)
+    runs = {first for pc, first in calls.items() if words[pc + 1] == transfer.NOP}
+    calls, inside = ({at: first for at, first in row.items() if first not in runs} for row in (calls, inside))
     new, end = words[:min(inside, default=0)], max(p["address"] + p["bytes"] for p in ports)
     for i, step in steps.items():
         port, start = ports[i], ports[i]["address"]
@@ -477,7 +479,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
     places = {pc: {word >> 7 & 31: (None, ((pc,), None), False)} for pc, (word,) in enumerate(struct.iter_unpack("<I", code))
               if word & 0x7F in (0x17, 0x6F) and word & 0xF80}
     stated = [word for word, in struct.iter_unpack("<I", unmoved or code)]
-    # A call of a transfer routine runs the routine in its place.
+    # A call of a transfer routine or of a run runs it in its place.
     flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)])
     code = struct.pack(f"<{len(flat)}I", *flat)
     decoded = checker.decode_image(design, code)
