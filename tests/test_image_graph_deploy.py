@@ -901,6 +901,7 @@ def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, l
     place, run_at, sizes, last = authored_application.place_launches, penguin_model.run_at, {}, []
 
     def placed(groups, images, *rest):
+        sizes.clear(), last.clear()  # The last placement counts.
         places, reads = place(groups, images, *rest)
         for number, rows in places.items():
             for call, at in zip(groups[number], rows, strict=True):
@@ -931,6 +932,46 @@ def test_a_launch_on_chip_keeps_nothing_in_vmem_beside_its_ports(tmp_path):
     # Deploy packages the kit after all checks, and this test has no tools for the board.
     with pytest.raises(Refusal, match="JTAG requires runner tools"):
         deploy(source.root, out=tmp_path / "deployment", jtag=True, stages=stages)
+
+
+class _RowsApart(torch.nn.Module):
+    """The tiles of the input have their rows 128 bytes apart."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, 32, bias=False)
+
+    def forward(self, x):
+        return self.linear(x)
+
+
+@pytest.mark.parametrize("fault, reason", [
+    (None, None), ("row", "bound model execution refused"), ("address", "bound model execution refused"),
+    ("replay", "reads other rows of an input than its image")])
+def test_a_launch_loads_tiles_from_the_rows_of_the_input(tmp_path, monkeypatch, fault, reason):
+    find, place, spans = authored_application._standing, authored_application.place_launches, launch_link.row_spans
+
+    def lower(*args):
+        found = find(*args)
+        return {tile: (slot, first + 128, step) for tile, (slot, first, step) in found.items()} if fault == "row" else found
+
+    def elsewhere(groups, images, moves, fixed):
+        fixed.where = {tile: at + 64 * (fault == "address") for tile, at in fixed.where.items()}
+        return place(groups, images, moves, fixed)
+
+    monkeypatch.setattr(authored_application, "_standing", lower)
+    monkeypatch.setattr(authored_application, "place_launches", elsewhere)
+    if fault == "replay":
+        monkeypatch.setattr(launch_link, "row_spans", lambda port: [at + 128 for at in spans(port)])
+    if fault:
+        with pytest.raises(Refusal, match=reason):
+            _deploy_first(tmp_path, module=_RowsApart, shapes=[(64, 64)])
+        return
+    out = _deploy_first(tmp_path, module=_RowsApart, shapes=[(64, 64)])
+    exact(out)
+    launch, = json.loads((out / "check.json").read_text())["placed"]["launches"]
+    assert [step for steps in launch["steps"] for _, step in steps] == [128] * 4
+    verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
 class _Twins(torch.nn.Module):

@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from itertools import groupby
 import json
 from math import prod
 from pathlib import Path
@@ -506,6 +507,7 @@ class PlacedStages:
             compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
             design=self.design, clock=settings['clock_hz'], onchip=self.jtag,
             last_steps=_read(out / 'capture/source.json')['last_steps'])
+        self.placed_inputs = [row['address'] for row in _read(compiled / 'application/deployment.json')['inputs']]
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
             compiled / 'application/manifest.json', self.runner)})
@@ -685,11 +687,12 @@ class PlacedStages:
             launch last wrote at each port start, and the first one recorded at each place that the loader wrote. A launch that
             reads another one there is refused, whatever its bytes.
             """
-            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
+            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves, row_spans
             from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE, VMEM_FILL, run_at
 
-            initial, expected, moved = {}, {}, []
+            initial, expected, moved, standing = {}, {}, [], set()
+            given = list(zip(self.placed_inputs, map(raw, inputs)))
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
             in_vmem = set().union(*(launch.kept for launch in self.launches))
@@ -698,6 +701,11 @@ class PlacedStages:
                 for at, size in [(at, size) for at, size in stored if any(
                         at < start + count and start < at + size for start, count in spans)]:
                     del stored[at, size]
+
+            def ordered(transfers):
+                """Sort the loads that follow each other in tiles with their rows apart, since that routine has its own order."""
+                return [row for apart, rows in groupby(transfers, lambda row: row[1] in standing)
+                        for row in (sorted(rows) if apart else rows)]
 
             overwrite(host)
             names.update((port['address'], value) for value, port in launch.inputs)
@@ -708,7 +716,17 @@ class PlacedStages:
                 preloads, stores, _ = grader['_frame'](image.abi, args, results)
                 moves = port_moves(image.abi, port_addresses(abi))
                 place = {old: new for old, _, new in moves}
+                apart = {old['address']: row_spans(port) for old, port in zip(image.abi['inputs'], abi['inputs'], strict=True)
+                         if 'step' in port}
                 for address, data in preloads:
+                    if spans := apart.get(address):
+                        rows = {at: data[HALF_LINE_BYTES * i:HALF_LINE_BYTES * (i + 1)] for i, at in enumerate(spans)}
+                        if any(row not in [tensor[at - start:at - start + HALF_LINE_BYTES]
+                                           for start, tensor in given if at >= start] for at, row in rows.items()):
+                            raise Refusal(f'placed {label} launch reads other rows of an input than its image')
+                        initial.update(rows)
+                        standing.update(spans)
+                        continue
                     if (at := place[address] - arena) >= 0 and constants:
                         if constants[at:at + len(data)] != data:
                             raise Refusal(f'placed {label} launch reads another constant than the loader writes')
@@ -720,13 +738,14 @@ class PlacedStages:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
-                if any(names.get(port['address']) is not value for port, value in zip(abi['inputs'], values[:reads], strict=True)):
+                if any(names.get(port['address']) is not value for port, value in zip(abi['inputs'], values[:reads], strict=True)
+                       if 'step' not in port):
                     raise Refusal(f'placed {label} launch reads a tensor where another one lies')
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
                 for address, data in stores:
                     expected[place[address]] = data
                     initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
-                moved += moved_transfers(run['dma'], moves)
+                moved += moved_transfers(run['dma'], moves, abi['inputs'])
             kept = {at: data for (at, _), data in stored.items() if at in in_vmem}
             kept |= {at: initial.pop(at) for at in in_vmem & initial.keys()}
             base = min(initial)
@@ -750,7 +769,7 @@ class PlacedStages:
                 raise Refusal(f'placed {label} launch of {", ".join(launch.symbols)} ran for {run.cycles} cycles, '
                               f'and a launch may take fewer than {IMAGE_MAX_CYCLES}')
             if (not run.halted or run.halt != 'ecall' or actual != after
-                    or [(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma] != moved):
+                    or ordered([(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma]) != ordered(moved)):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
             overwrite([(at, len(data)) for at, data in expected.items()])
             stored.update(((at, len(data)), data) for at, data in expected.items())
@@ -758,7 +777,7 @@ class PlacedStages:
             for place in [place for place, data in stored.items() if left.get(place[0], data) != data]:
                 del stored[place]
             return (run.cycles, sha256(actual).hexdigest(),
-                    [dict(op=op, addr=address, bytes=size) for op, address, _, size in moved])
+                    [{key: row[key] for key in ('op', 'addr', 'bytes')} for row in run.dma])
 
         def frames(i):
             call = trace[i]
