@@ -540,3 +540,56 @@ def test_a_call_takes_longer_than_any_instruction_is_at_work(design, pair):
             target = pc + _distance(pair.words[pc])
         pc, later = (pc + 1, target) if later is None else (later, target)
     assert longest == 130 < cycles
+
+
+def apart(design, words, steps, layout="row_major"):
+    """The image of WORDS that loads the tiles in STEPS with their rows apart. Tiles 0 and 2 have one LUI for their address."""
+    from atlas_mlir_native import launch_link
+    from merlin.runtime.device_image import DeviceImage
+
+    code = called(design, [NOP if word == addi(7, 7, 0) else word for word in words]).new
+    abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
+    abi["inputs"] = [dict(port, layout=layout) for port in abi["inputs"]]
+    return launch_link.in_place(DeviceImage(code=code, abi=abi, record={}, compile_sha256=""), steps, design)
+
+
+@pytest.mark.parametrize("layout", ("bf16_column_halves", "row_major"))
+@pytest.mark.parametrize("steps", ({1: 64, 3: 64}, dict.fromkeys(range(4), 1536), {0: 64, 1: 4096, 2: 4096}), ids=str)
+def test_a_tile_is_loaded_where_its_rows_stand(design, steps, layout):
+    """The image then stores the same bytes and moves the same ones, and it stores others if the tiles lie a row lower."""
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native import launch_link
+
+    image = apart(design, straight(), steps, layout)
+    assert {i: port["step"] for i, port in enumerate(image.abi["inputs"]) if "step" in port} == steps
+    tiles = [bytes((7 * at + at // 256 + i) % 251 for at in range(SIZE)) for i in range(4)]
+    # Tiles start at half a line, and those with a step stand side by side.
+    where = [DRAM + (SIZE * i if i not in steps else 0xA020 + 64 * i if steps[i] > 64 else 0x9020 + 0x840 * i) for i in range(4)]
+    inputs = [dict(port, address=at) for port, at in zip(image.abi["inputs"], where)]
+    places = [*where, *(port["address"] for port in image.abi["outputs"])]
+    code = launch_link.join_images([("image", image.code, image.abi)], [places], design)
+
+    def outputs(lower):
+        memory = bytearray(0x2A000)
+        for port, tile in zip(inputs, tiles):
+            rows = launch_link.row_spans(port) if "step" in port else range(port["address"], port["address"] + SIZE, 32)
+            for i, at in enumerate(rows):
+                at += lower * port.get("step", 0) - DRAM
+                memory[at:at + 32] = tile[32 * i:32 * i + 32]
+        found, after = run_at(code, DRAM, bytes(memory), max_cycles=200_000)
+        return found.dma, after[4 * SIZE:8 * SIZE]
+
+    dma, stored = outputs(0)
+    assert stored == b"".join(tiles) != outputs(1)[1]
+    alone, moves = run(called(design, straight()).new)[0], launch_link.port_moves(ports(4, 4), places)
+    moved = launch_link.moved_transfers(alone.dma, moves, inputs)
+    assert sorted((row["op"], row["addr"], row["vmem"], row["bytes"]) for row in dma) == sorted(moved)
+
+
+def test_a_tile_stays_in_its_port_if_no_words_can_load_its_rows(design):
+    tile = DRAM + SIZE
+    again = lui(7, tile + 0x800 >> 12), addi(7, 7, tile), move(LOAD, 0), wait(0)
+    image = apart(design, straight(before=(delay(8), LW), last=again), dict.fromkeys(range(4), 1536))
+    # The load before each call would write its register together with the ADDI in the slot of tiles 0 and 2. Tile 1 has two
+    # calls.
+    assert [i for i, port in enumerate(image.abi["inputs"]) if "step" in port] == [3]

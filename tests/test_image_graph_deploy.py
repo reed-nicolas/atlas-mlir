@@ -933,6 +933,48 @@ def test_a_launch_on_chip_keeps_nothing_in_vmem_beside_its_ports(tmp_path):
         deploy(source.root, out=tmp_path / "deployment", jtag=True, stages=stages)
 
 
+class _RowsApart(torch.nn.Module):
+    """The tiles of the input have their rows 128 bytes apart."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, 32, bias=False)
+
+    def forward(self, x):
+        return self.linear(x)
+
+
+@pytest.mark.parametrize("fault, reason", [
+    (None, None), ("row", "bound model execution refused"), ("address", "bound model execution refused"),
+    ("replay", "reads other rows of an input than its image")])
+def test_a_launch_loads_tiles_from_the_rows_of_the_input(tmp_path, monkeypatch, fault, reason):
+    find, write, publish = (getattr(authored_application, name) for name in ("_standing", "_placed_source", "publish_placed"))
+
+    def published(*args, **options):
+        *found, places = publish(*args, **options)
+        return *found, [at + 128 * (fault == "replay") for at in places]
+
+    def lower(*args):
+        found = find(*args)
+        return {tile: (slot, first + 128, step) for tile, (slot, first, step) in found.items()} if fault == "row" else found
+
+    def elsewhere(*args, standing, **options):
+        return write(*args, standing=[(i, at + 64 * (fault == "address")) for i, at in standing], **options)
+
+    monkeypatch.setattr(authored_application, "_standing", lower)
+    monkeypatch.setattr(authored_application, "_placed_source", elsewhere)
+    monkeypatch.setattr(authored_application, "publish_placed", published)
+    if fault:
+        with pytest.raises(Refusal, match=reason):
+            _deploy_first(tmp_path, module=_RowsApart, shapes=[(64, 64)])
+        return
+    out = _deploy_first(tmp_path, module=_RowsApart, shapes=[(64, 64)])
+    exact(out)
+    launch, = json.loads((out / "check.json").read_text())["placed"]["launches"]
+    assert [step for steps in launch["steps"] for _, step in steps] == [128] * 4
+    verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
+
+
 class _Twins(torch.nn.Module):
     """Two later launches read one product each, where an earlier launch stored it. All weights have the same bytes."""
 

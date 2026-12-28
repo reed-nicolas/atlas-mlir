@@ -23,7 +23,7 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import ConstantSlots, launch_groups, link_launch, only_launched, place_launches, symbol
+from .launch_link import ConstantSlots, in_place, launch_groups, link_launch, only_launched, place_launches, symbol
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -191,7 +191,8 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
 
     for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
         folder = f"tiles/{index}"
-        held = {i: p for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end}
+        # A tile whose rows stand in an input of the program is no part of the ports.
+        held = {i: p for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end and "step" not in p}
         if any(p["address"] + p["bytes"] > (end if i in held else memory.end) for i, p in enumerate([*inputs, *outputs])):
             raise ValueError(f"a port of {folder} leaves the device window")
         extent = max(extent, *(p["address"] + p["bytes"] - base for p in held.values()))
@@ -220,9 +221,10 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         return dict(**row, id=slot, index=index, layout="dense", endianness="little", ownership="caller",
                     type=dict(dtype=dtype, shape=shape, numerical_policy="raw-bit-pattern"))
 
-    workspace = allocate("workspace", workspace_bytes, "application_workspace")
+    # The inputs follow the ports, so their places are known before the launches are linked.
     inputs = [dict(**public(slot, i, "input"), path=f"inputs/input_{i:03d}.bin")
               for i, slot in enumerate(public_inputs)]
+    workspace = allocate("workspace", workspace_bytes, "application_workspace")
     outputs = [public(slot, i, "output") for i, slot in enumerate(returns)]
     params, offsets = bytearray(), {}
     for slot, value in constants.items():
@@ -777,17 +779,19 @@ def _result_rows(value, group, last, joined, formals, seen, relayed=frozenset())
     return used
 
 
-def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=()):
+def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=(), standing=()):
     """Move the logical operands of one launch through its physical ports.
 
     SOURCES has the pieces of each input as (pointer, first byte, bytes from row to row, rows). The bytes from row to row are
     None for a tile of its own, which is one piece.
     The last CLEARED bytes of each input are zero and not in the host's tile. Nothing reads the last UNREAD bytes of a result.
-    The results whose numbers are in LEFT stay in their ports for the join of the output.
+    The results whose numbers are in LEFT stay in their ports for the join of the output. Pointers that STANDING names have to
+    be the inputs of the program at the addresses that the launch reads.
     """
     reads, stored = [port for _, port in launch.inputs], launch.stored
     access = [f"{{{port['address']}u, {port['bytes']}u, ATLAS_HOST_DEVICE_{direction}}}" for direction, ports in
-              (("READ", reads), ("WRITE", stored), ("READ", [port for _, port in launch.relayed])) for port in ports]
+              (("READ", reads), ("WRITE", stored), ("READ", [
+                  port for _, port in (*launch.relayed, *launch.standing)])) for port in ports]
     # The host reads some of the stored ports, each at its own place in the table.
     place = {port["address"]: len(reads) + i for i, port in enumerate(stored)}
 
@@ -812,7 +816,9 @@ int {entry}(void *context, const void *const *inputs, void *const *outputs) {{
   static const atlas_operand reads[] = {{{', '.join(moved)}}};
   static const atlas_operand writes[] = {{{', '.join(writes) or '{0}'}}};
   atlas_authored_context *ctx = context;
-  uint64_t begin = atlas_host_now(ctx->host);
+  uint64_t begin = atlas_host_now(ctx->host);{"".join(
+      f"""
+  if ((uintptr_t)inputs[{pointer}] != {address}u) return -2;""" for pointer, address in standing)}
   if (move(ctx, ports, reads, {len(moved)}, (void *const *)inputs, 1)) return -2;
   int status = atlas_host_ensure_loaded(ctx->host, {symbol}, sizeof({symbol}) / sizeof(uint32_t));
   if (!status) status = atlas_host_start(ctx->host, ports, sizeof(ports) / sizeof(ports[0]));
@@ -851,6 +857,18 @@ def _standing_panels(record, panels):
     width, span, places = _panel_places(record, panels)
     return [(top * width + left, width, valid) if cols == span and len(panel.shape) == 2 else None
             for panel, (top, left, valid, cols) in zip(panels, places, strict=True)]
+
+
+def _standing(block, regions, views, public):
+    """Return {tile: (input, first byte, bytes from row to row)} of the tiles whose rows stand whole in one PUBLIC input.
+
+    VIEWS has the rows of the panels of an input, and a host region says it of the tiles that it cuts.
+    """
+    rows = views | {v: [(public.get(op.arguments[i]), *piece) for i, *piece in pieces]
+                    for op in list(block.ops)[:-1] if symbol(op) in regions
+                    for v, pieces in zip(op.results, regions[symbol(op)]["source_rows"], strict=True) if pieces}
+    return {v: (slot, first, step) for v, ((slot, first, step, count), *more) in rows.items()
+            if not more and slot and step and count == v.type.get_shape()[0] and not (first | step) % 32}
 
 
 def _split_source(record, panels, kept):
@@ -939,7 +957,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                    last_steps):
     """Use the checked linked entry's SSA edges for Merlin's static board driver.
 
-    Return its launches, and the address and bytes of the constants that the loader puts in place. The application
+    Return its launches, the address and bytes of the constants that the loader puts in place, the constant tiles, and the
+    address of each input of which a launch reads rows in place. The application
     refuses to start with a value outside 0 to the one that LAST_STEPS has for its input, where that is not None.
 
     The scratchpad window holds the ports of one image at a time, so a launch there keeps one image.
@@ -1010,6 +1029,10 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = None if onchip else ConstantSlots(
         [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"], deployment_ddr({})[0].end, moves)
+    standing = {} if onchip else _standing(block, regions, views, {v: slot for v, slot in slots.items() if slot in public})
+    images = images | {symbol(call): (in_place(images[symbol(call)][0], apart, design), images[symbol(call)][1])
+                       for call in list(block.ops)[:-1] if symbol(call) in images
+                       if (apart := {i: standing[v][2] for i, v in enumerate(call.arguments) if v in standing})}
     groups = launch_groups(list(block.ops)[:-1], images, capacity, design, moves, fixed)
     for group in groups if fixed else ():
         if symbol(group[0]) in images:
@@ -1027,6 +1050,17 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports of the last launch that keep a tile for the join
     placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, moves, fixed)
+    where = {}
+    if standing:
+        # The inputs follow the last port, see `_layout`.
+        end = max(at + port["bytes"] for number, places in placed.items()
+                  for call, row in zip(groups[number], places, strict=True) for abi in [images[symbol(call)][0].abi]
+                  for port, at in zip([*abi["inputs"], *abi["outputs"]], row, strict=True) if at < fixed.base)
+        for slot in public:
+            where[slot] = _align(end)
+            end = where[slot] + types[slot].nbytes
+        fixed.where = {v: where[slot] + first for v, (slot, first, _) in standing.items()}
+        placed, relayed = place_launches(groups, images, moves, fixed)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
@@ -1042,7 +1076,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             made = [v for i, v in enumerate(made) if v not in views and i not in regions[name]["constant_results"]]
             if not made:
                 continue
-        reads = list(dict.fromkeys(slot for v in used for slot, *_ in views.get(v) or [(slots[v],)]))
+        reads = list(dict.fromkeys([slot for v in used for slot, *_ in views.get(v) or [(slots[v],)]] + [
+            standing[v][0] for v, _ in (launch.standing if launch else ())]))
         pointers = {slot: i for i, slot in enumerate(reads)}
         writes = [parameter(f"call_{index}_{i}", v) for i, v in enumerate(made)]
         slots.update(zip(made, writes, strict=True))
@@ -1069,7 +1104,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                                           [unread(v, port, group) for v, port in launch.outputs],
                                           [[(pointers[slot], *piece) for slot, *piece in
                                             views.get(v) or [(slots[v], 0, None, None)]] for v in used],
-                                          left=[i for i, (v, _) in enumerate(launch.outputs) if v in held]))
+                                          left=[i for i, (v, _) in enumerate(launch.outputs) if v in held],
+                                          standing=sorted({(pointers[standing[v][0]], where[standing[v][0]])
+                                                           for v, _ in launch.standing})))
             entries.append((entry, None))
             calls.append(dict(placement="accelerator", launches_per_invocation=1))
             for i, member in enumerate(launch.symbols):
@@ -1080,7 +1117,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 at = port["address"] - fixed.base
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
-            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
+            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants, *launch.standing)],
+                          launch.stored))
     returns = [slots[v] for v in last.arguments] if join is None else ["out"]
     if join:
         record, = case.outputs
@@ -1100,4 +1138,4 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
              identity={"placed_compile_sha256": identity}, arena=bytes(arena),
              last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
-    return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles
+    return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles, list(where.values())
