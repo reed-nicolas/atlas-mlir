@@ -269,7 +269,7 @@ def keep_roundings(text):
 
 def static_host_ir(ir):
     """Bufferize a synchronous host phase for the allocator-free RV64 leaf ABI."""
-    pipeline = tensor_to_llvm(bare_pointers=True).split(",buffer-deallocation-pipeline,", 1)[0]
+    pipeline = tensor_to_llvm(bare_pointers=True, join_in_place=True).split(",buffer-deallocation-pipeline,", 1)[0]
     # The common LLVM lowering expands the resulting BF16 casts.
     pipeline += ",func.func(arith-emulate-unsupported-floats{source-types=bf16 target-type=f32}))"
     path = ir.with_name("host.buffers.mlir")
@@ -302,7 +302,7 @@ def compile_region(directory, reads, writes, operations, profile):
     """Use Merlin to outline, lower, and assemble one Atlas host region."""
     directory.mkdir(parents=True)
     source = directory / "source.mlir"
-    text = outline_host(reads, writes, operations)
+    text = outline_host(reads, writes, operations, join_in_place=True)
     source.write_text(text)
     return compile_static_host(source, directory, profile)
 

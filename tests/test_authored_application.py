@@ -815,7 +815,7 @@ func.func @forward(%a: {tile}, %b: {tile}, %c: {tile}, %d: {tile}) -> tensor<{sh
     text = region("%out", cut + view.format("cut"))
     block = ir.entry_function(ir.parse(text)).body.block
     *steps, last = block.ops
-    outlined = outline_host(block.args, last.operands, steps)
+    outlined = outline_host(block.args, last.operands, steps, join_in_place=True)
     assert "bufferization.materialize_in_destination" in outlined and joined_rows(outlined) == joined_rows(text)
     # Its other form writes into a buffer and returns nothing.
     into = ("  %m = \"memref.alloc\"() : () -> memref<40x64xbf16>\n"
@@ -1101,7 +1101,7 @@ func.func @forward({", ".join(f"%{name}: {tile}" for name in names)}) -> (tensor
 }}""")
     block, seen = ir.entry_function(module).body.block, {}
     *steps, last = block.ops
-    region = ir.parse(outline_host(block.args, last.operands, steps))  # with the joins as Merlin writes them
+    region = ir.parse(outline_host(block.args, last.operands, steps, join_in_place=True))  # with the joins as Merlin writes them
     used = [_used_rows(value, seen) for value in ir.entry_function(region).body.block.args]
     # The four rows of the tall one are the last row of its first tile and the first three of its second.
     assert dict(zip(names, used)) == dict(left=24, right=24, top=32, bottom=3, whole=32, strided=32, dropped=32,

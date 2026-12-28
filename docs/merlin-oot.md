@@ -53,7 +53,7 @@ No cost is compared for a gather, so an image that has more tiles than its windo
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.
-The OOT extra pins Merlin `004226fe1`, model2MLIR `2f699c9e1`, xDSL 0.80.0,
+The OOT extra pins Merlin `d270e8266`, model2MLIR `2f699c9e1`, xDSL 0.80.0,
 PyTorch 2.10.0, and TorchAO 0.17.0. The Atlas encoder and `to_fp8_saturated`
 gave identical bytes with TorchAO 0.16.0 and 0.17.0 for every BF16 bit pattern
 at every E8M0 scale code. The pin follows the atlascc compiler environment.
@@ -78,7 +78,10 @@ git clone https://github.com/ucb-ee194-tapeout/penguin-perfmodel "$ATLAS_PENGUIN
 git -C "$ATLAS_PENGUIN_ROOT" checkout 6184baa9c659e76b5cc6c053dfd2dac0b04f77b9
 python -m atlas_mlir.exactness.penguin_model "$ATLAS_PENGUIN_ROOT"
 export MERLIN_PENGUIN_PERFMODEL="$ATLAS_PENGUIN_ROOT/target/release/npu-model-rs"
+merlin design import-numerics "$MERLIN/examples/designs/atlas/spec" "$ATLAS_PENGUIN_ROOT/rtl-math/src/tables"
 ```
+
+The Atlas spec names each unary table by its digest. The last command copies the tables of Penguin that have these digests to `out/numerics` of the Merlin checkout, or to `MERLIN_NUMERICS_DIR`.
 
 The builder checks the revision, runs Cargo with `--locked --release --features rtl-numerics`,
 and probes the Atlas configuration. Keep the local `npu-model-rs.build.json`
@@ -268,7 +271,7 @@ merlin schedule dma examples/handoff/memref_dma/two_slots.mlir \
   --external-buffers-disjoint --out out/memref-dma-checked
 python tools/compile_memref_dma.py out/memref-dma-checked/dma.mlir \
   --design "$MERLIN_OOT_DESIGN" --facts "$MERLIN_ATLAS_FACTS" \
-  --commands "$MERLIN_OOT_DESIGN/../cca.json" \
+  --commands "$MERLIN_OOT_DESIGN" \
   --bind 0=0x90000000 1=0x90002000 --out out/memref-dma-image
 ```
 
