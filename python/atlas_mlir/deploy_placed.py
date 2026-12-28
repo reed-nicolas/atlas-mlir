@@ -106,6 +106,21 @@ def passes_through(node, env):
             and torch.equal(*(v.contiguous().reshape(-1).view(torch.uint8) for v in (result, value))))
 
 
+def turn_stored(engine, turned):
+    """Give each captured tensor that Merlin turned, and its views, the order in which the loader writes it.
+
+    The captured call that turns the tensor then hands on its input, or the checks of its value refuse it.
+    """
+    bound = {}
+    for node in engine.module.graph.nodes:
+        if node.op == 'get_attr' and node.target in turned:
+            bound[node] = engine.env[node].permute(turned[node.target])
+        elif node.op == 'call_function' and node.args and node.args[0] in bound and passes_through(node, engine.env):
+            bound[node] = bound[node.args[0]]
+    for node, value in bound.items():
+        engine.env[node] = value.reshape_as(engine.env[node])
+
+
 def unnamed_constants(nodes, regions):
     """Return the constants that no host region names.
 
@@ -455,7 +470,6 @@ class PlacedStages:
         from atlas_mlir_native.export_capture import restore_windows
         from merlin.oot.repository import hooks
         from merlin.runtime.abi import signature
-        from merlin.verification.numerical import load_program
         from .deploy import board_settings
 
         root, bundle = data_root(), out / 'capture/bundle'
@@ -491,8 +505,9 @@ class PlacedStages:
         self.invoke = self._bind(linked, regions)
         manifest, = _read(bundle / 'bundle.json')['programs']
         rows = manifest['arguments']
-        values = load_program(bundle, 'forward', io_only=True).arguments
+        values, _, layouts = shared_build.load_values(bundle, lowered)
         self.arguments = tuple(value.tobytes() for value in values)
+        self.turned = {rows[row['argument']]['target']: row['permutation'] for row in layouts}
         self.live = [row['index'] for row in rows if row['kind'] == 'input']
         params = signature(linked.read_text())
         self.inputs = [params[i] for i in self.live]
@@ -807,6 +822,7 @@ class PlacedStages:
                 engine = torch.fx.Interpreter(deployed.module(), garbage_collect_values=False)
                 captured = engine.run(*(torch.frombuffer(bytearray(arguments[i]), dtype=v.dtype).reshape(v.shape)
                                         for i, v in zip(self.live, live, strict=True)))
+                turn_stored(engine, self.turned)
                 launched = [(tuple(trace[i][2][a] for a in operands), trace[i][3][result])
                             for i, ports in self.lane_ports.items() for operands, result in ports]
                 if not lanes_match(launched, engine, raw, self.regions):
