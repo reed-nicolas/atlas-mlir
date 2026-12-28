@@ -7,7 +7,7 @@ line first. It stands behind a word that does not run on into it. `JAL link` wit
 first word, and it returns by `JALR x0, link, 1`, since the link names that slot. The slot can also hold the ADDI that
 completes the address in DRAM.
 
-A run is a part of the program that stands there once and is called wherever it belongs. `JAL link` with a NOP
+A run is a part of the program that stands there once and is called wherever it belongs (call_runs.py). `JAL link` with a NOP
 in the delay slot enters it, and it returns as a routine does. It holds no call itself.
 
 A tool that follows an image writes the calls out first, and then needs no rule for a call or a return.
