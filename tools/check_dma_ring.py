@@ -11,11 +11,11 @@ import sys
 if __package__:
     from .check_program_decode import _mask, _operands
     from .check_variant_inventory import INVENTORY
-    from .transfer_calls import written_out
+    from .transfer_calls import NOP, _routines, written_out
 else:
     from check_program_decode import _mask, _operands
     from check_variant_inventory import INVENTORY
-    from transfer_calls import written_out
+    from transfer_calls import NOP, _routines, written_out
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_MAP = ROOT / "runtime/selected-host-map.json"
@@ -33,12 +33,14 @@ def launch_window() -> int:
 def check_words(words: list[int], window: int, inventory: dict) -> dict:
     """Follow the launches and waits of a program on every path. The routine of a call is followed at each of its calls."""
     try:
-        code, (words, origin) = words, written_out(words)
+        code, (words, origin), (calls, inside) = words, written_out(words), _routines(words)
     except ValueError as error:
         word, _, reason = str(error).removeprefix("word ").partition(": ")
         return dict(status="REFUSED", word=int(word), reason=f"{reason}; the order rule cannot be followed")
     places = [*origin, len(origin) and origin[-1] + 1]
-    returns = {at for at, pc in enumerate(origin) if code[pc] & 0x707F == 0x67}
+    # A run keeps the transfers of the program where they were, so one may still be on its way when the run returns.
+    runs = {first for pc, first in calls.items() if code[pc + 1] == NOP}
+    returns = {at for at, pc in enumerate(origin) if code[pc] & 0x707F == 0x67 and inside[pc] not in runs}
     patterns = [(row, *_mask(row["rtl_bitpat"])) for row in inventory["variants"]]
     decoded: dict[int, tuple[str, dict]] = {}
 

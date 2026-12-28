@@ -54,13 +54,12 @@ def image(path):
         raise ValueError("invalid FP8 inputs, BF16 continuation seed, or physical return layout")
     inventory = json.loads((ROOT / "docs/selected-variant-inventory.json").read_text())
     rows = decode_binary(inventory, raw)["instructions"]
-    products = [row for row in rows if row["mode_id"] in ("VMATMUL_MXU1", "VMATMUL_ACC_MXU1")]
-    if len(products) != len(ports) // 2:
-        raise ValueError("physical MXU1 instruction count differs from the per-panel ABI")
     if len(rows) * 4 != len(raw):
         raise ValueError("decoded program differs from the emitted bytes")
-    # With the routine of each call written out once in its place, no jump is left and nothing stands behind the ECALL.
+    # With what each call names written out once in its place, no jump is left and nothing stands behind the ECALL.
     flat, origin = written_out([row["word_u32"] for row in rows], once=True)
+    if sum(rows[pc]["mode_id"] in ("VMATMUL_MXU1", "VMATMUL_ACC_MXU1") for pc in origin) != len(ports) // 2:
+        raise ValueError("physical MXU1 instruction count differs from the per-panel ABI")
     end = flat.index(0x73)
     if wrong := [n for n, word in enumerate(flat) if n > end or word & 0x7F in (0x63, 0x6F)]:
         raise ValueError(f"word {origin[wrong[0]]}: a jump of a straight-line image, or a word that no call reaches")
