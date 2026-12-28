@@ -622,18 +622,30 @@ def test_a_port_inside_a_padded_range_needs_a_whole_slot_at_the_base_of_the_rang
     assert places.add(SimpleNamespace(arguments=["a"], results=[]), padded, {BASE}) is None
 
 
-def test_a_range_does_not_take_the_place_of_an_earlier_port(design):
-    calls, images = loops(design, both("%a, %b"))
-    first, second, _ = calls
-    assert [len(group) for group in launch_groups([second, first], images, 1 << 17, design)] == [1, 1]
+def test_a_range_gets_its_place_before_an_earlier_port(design):
+    """The first image stores one tile of the range that the loop reads."""
+    _, images = loops(design, ones("%a"))
+    calls = list(ir.entry_function(ir.parse(LOOPS.replace("@loop(%x, %y)", "@loop(%c, %y)").replace(
+        "  %a, %b =", f"  %c = func.call @one(%x) : ({PANEL}) -> {PANEL}\n  %a, %b =").replace("  NEXT\n", "").replace(
+        "return %c, %d", "return %a, %b"))).body.block.ops)[:-1]
+    assert launch_groups(calls, images, 1 << 17, design) == [calls]
+    places, after, _ = executed(link_launch(calls, images, design).code, b"".join(bytes([n]) * SIZE for n in range(32)))
+    (load, made), (first, stored, second, last) = places[:2], places[2:]
+    assert (first, second) == (made, made + SIZE)
+    assert (after[stored], after[last]) == (load // SIZE, second // SIZE)
+
+
+def test_a_range_with_an_earlier_tile_twice_starts_a_launch(design):
+    calls, images = loops(design, f"%e = func.call @one(%z) : ({PANEL}) -> {PANEL}\n  {then('%e, %e')}")
+    assert launch_groups(calls, images, 1 << 17, design) == [calls[:-1], calls[-1:]]
 
 
 def test_places_that_overlap_are_refused(design, monkeypatch):
     calls, images = loops(design, then("%x, %y"))
     add = launch_link._Places.add
 
-    def close(places, call, image, fixed):
-        addresses = add(places, call, image, fixed=fixed)
+    def close(places, *image, **ranges):
+        addresses = add(places, *image, **ranges)
         places.end -= SLOT_BYTES
         return addresses
 
@@ -978,7 +990,9 @@ def test_a_range_waits_only_where_every_image_reaches_its_tiles(design, names, w
   %h = func.call @one(%z) : ({PANEL}) -> {PANEL}
   {then(names)}""")
     moves = {}
-    groups = launch_groups(calls, images, 1 << 17, design, moves)
+    # The room ends before the last loop.
+    room = sum(len(images[launch_link.symbol(call)][0].code) for call in calls[:-1])
+    groups = launch_groups(calls, images, room, design, moves)
     assert groups == [calls[:-1], calls[-1:]]
     places, reads = place_launches(groups, images, moves)
     first, last = (link_launch(group, images, design, None, places[number], reads) for number, group in enumerate(groups))
