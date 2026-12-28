@@ -7,27 +7,26 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from merlin.common.digest import sha256_bytes, write_pretty_json
+from merlin.common.digest import sha256_bytes, sha256_file, write_pretty_json
 from merlin.contracts import load_design
 from merlin.contracts.dialects.virtual import virtual_tile_signatures
-from merlin.oot.repository.quantization import QuantizationProvider
 from merlin.testgen.workload.contraction_tiles import captured_contraction
-from merlin.testgen.workload.pytorch_corpus import package_cases
-from merlin.testgen.workload.tile_references import reference_source
+from merlin.testgen.workload.pytorch_corpus import lower_cases
 
 
 def build(design, backend, section_bundle, out, *, program, fqn=None, region=None, batch_index=None):
-    provider = QuantizationProvider(backend, design)
-    mapping = "mxu1_matmul"
+    from atlas_mlir_native.mxu1_capture import MAPPING as mapping, capture, instruction_inputs, recipe
+    from m2m import convert
+    from m2m.bundle import write_manifest, write_program
+    from m2m.inspect import census
+
     signature = virtual_tile_signatures(design)[mapping]
     contraction = captured_contraction(section_bundle, program, fqn=fqn, region=region, batch_index=batch_index)
     tile, = contraction.panels(signature, full_depth=True)
     # MXU1 observes complete source operands before choosing the output tile.
-    report = provider.capture(mapping, contraction.lhs, contraction.rhs, out / "quantization", full_reduction=True)
+    report = capture(backend, design, contraction.lhs, contraction.rhs, out / "quantization", full_reduction=True)
     if report["logical_k"] != tile.lhs.shape[1]:
         raise ValueError("Atlas quantization dropped source reduction lanes")
-
-    from atlas_mlir_native.mxu1_capture import instruction_inputs
 
     with np.load(out / "quantization/tensors.npz", allow_pickle=False) as arrays:
         encoded = [torch.from_numpy(arrays[key]).view(torch.float8_e4m3fn) for key in ("lhs_fp8", "rhs_fp8")]
@@ -35,12 +34,21 @@ def build(design, backend, section_bundle, out, *, program, fqn=None, region=Non
         golden = arrays["result_bf16"]
         restored = torch.from_numpy(arrays["restored_bf16"]).view(torch.bfloat16).float()
     check = tile.compare_float(restored.numpy())
-    capsule = package_cases(
-        design, out / "bound", [("full_k", out / "quantization", args, [golden])],
-        tile_recipe=provider.recipe(mapping),
-        cpu_reference={"kind": "atlas_anchored_fp8_bf16", "unit": design.name},
-        reference_source=reference_source("atlas_anchored_fp8_bf16"),
-    )
+    # Merlin packages only its own references, so the bundle is written here with the golden of the Atlas reference.
+    product = convert(torch.export.load(out / "quantization/program.pt2"), args)
+    if product.mlir_text != (out / "quantization/program.mlir").read_text():
+        raise ValueError("model2MLIR replay differs from the saved MLIR")
+    bundle, body = out / "bound/bundle", recipe(design)
+    entry = write_program(bundle / "programs/full_k", mlir_text=product.mlir_text, arguments=product.arguments,
+                          outputs=[torch.from_numpy(golden).view(torch.bfloat16)])
+    write_pretty_json(bundle / "recipe.json", body)
+    write_manifest(bundle, {
+        "format": "as_authored", "workload": {"name": "bound"}, "bindings": [],
+        "quantization": {"recipe": {"path": "recipe.json", "schema": body["schema"],
+                                    "sha256": sha256_file(bundle / "recipe.json")}},
+        "programs": [{"name": "full_k", "dir": "programs/full_k", **entry, "census": census(product.module)}],
+    })
+    capsule = lower_cases(design, out / "bound", bundle, tile_recipe=body)
     receipt = {"source": contraction.source, "mapping": mapping,
                "logical_output": {"m": list(tile.rows), "n": list(tile.columns)},
                "quantizer": report, "quantized_vs_fp32": {key: check[key] for key in ("max_abs", "rel_l2", "cosine")},
