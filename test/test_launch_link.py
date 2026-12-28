@@ -459,9 +459,8 @@ def constant(register, value):
             ("ADDI", dict(rd=register, rs1=register, immediate=value & 0xFFF))][:1 + bool(value & 0xFFF)]
 
 
-def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, extra=()):
-    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand a slot of a
-    launch apart."""
+def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SIZE, apart=SLOT_BYTES, extra=()):
+    """Copy two tiles in a loop of two rounds. Its completion comes before its body, and its results stand APART."""
     first, last = bases or (constant(18, streamed), constant(19, output))
     transfer = dict(host_address_register=7, local_address_register=4, size_register=9)
     body = [("ADDI", dict(rd=7, rs1=18, immediate=0)), ("DMA_LOAD_ANY", dict(channel=0, **transfer)),
@@ -470,13 +469,13 @@ def looped(design, *, streamed=BASE, output=BASE + 3 * SIZE, bases=None, step=SI
             ("ADD", dict(rd=18, rs1=18, rs2=22)), ("ADD", dict(rd=19, rs1=19, rs2=23)),
             ("ADDI", dict(rd=20, rs1=20, immediate=1))]
     words = [*constant(9, SIZE), ("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), *constant(4, 0x20000), *first, *last,
-             *constant(22, step), *constant(23, SLOT_BYTES), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
+             *constant(22, step), *constant(23, apart), ("ADDI", dict(rd=20, rs1=0, immediate=0)),
              ("SLTIU", dict(rd=21, rs1=20, immediate=2)), ("BNE", dict(branch(5)[1], rs1=21, rs2=0)), NOP,
              ("ADDI", dict(rd=1, rs1=0, immediate=1)), *COMPLETION, *body, jump(-len(body) - 6), NOP]
     code = b"".join(struct.pack("<I", isa.encode(design.isa["instructions"], *word)) for word in words)
-    ports = [[dict(index=i, address=base + apart * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
-             for base, apart in ((streamed, SIZE), (output, SLOT_BYTES))]
-    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * SLOT_BYTES)
+    ports = [[dict(index=i, address=base + away * i, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in (0, 1)]
+             for base, away in ((streamed, SIZE), (output, apart))]
+    ranges = dict(streamed_base=streamed, streamed_bytes=2 * SIZE, output_base=output, output_bytes=2 * apart)
     return SimpleNamespace(code=code, abi=dict(geometry=dict(input_base=BASE), inputs=ports[0], outputs=ports[1], loop=ranges))
 
 
@@ -1044,3 +1043,102 @@ def test_the_walk_finds_the_vmem_that_an_image_uses(design):
     assert used([], early=[("ADDI", dict(rd=4, rs1=4, immediate=SIZE // 2 // 4))]) == 0b11 << 256
     # An address from data can be anywhere.
     assert used(data) == ALL_USED
+
+
+def reader(design, apart=SLOT_BYTES, pad=0, **form):
+    """A loop that reads its two tiles APART, in a range that starts PAD bytes before the first one."""
+    image = looped(design, streamed=BASE + pad, step=apart, output=BASE + 4 * SLOT_BYTES, **form)
+    image.abi["inputs"][1]["address"] = BASE + pad + apart
+    image.abi["loop"].update(streamed_base=BASE, streamed_bytes=pad + 2 * apart)
+    return image
+
+
+def carried(launches, values):
+    """Run LAUNCHES on one memory, with the host's copies between them. VALUES has the tiles that the host holds."""
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    memory = b"\xee" * (1 << 17)
+    for launch in launches:
+        for value, port in launch.inputs:
+            at = port["address"] - BASE
+            memory = memory[:at] + values[value] + memory[at + len(values[value]):]
+        memory = run_at(launch.code, BASE, memory, max_cycles=100_000)[1]
+        values.update((value, bytes(memory[port["address"] - BASE:][:port["bytes"]])) for value, port in launch.outputs)
+    return values
+
+
+NEXT = f"%c, %d = func.call @next(%a, %b) : ({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})"
+
+
+@pytest.mark.parametrize("first, form, apart, relayed, copied", [
+    # The results of @loop stand a slot apart, and @next reads them there.
+    ("", {}, SLOT_BYTES, 2, 0),
+    ("", dict(pad=SLOT_BYTES), SLOT_BYTES, 2, 0),
+    ("", {}, SIZE, 0, 2),
+    ("", dict(apart=SIZE), SIZE, 2, 0),
+    # Another launch runs between the two, and one that cannot move may lie on any tile.
+    (f"%e = func.call @one(%z) : ({PANEL}) -> {PANEL}", {}, SLOT_BYTES, 2, 0),
+    (f"%e = func.call @busy(%z) : ({PANEL}) -> {PANEL}", {}, SLOT_BYTES, 0, 2),
+    # The host reads a tile too.
+    (f"%e = func.call @host(%b) : ({PANEL}) -> {PANEL}", {}, SLOT_BYTES, 2, 0),
+    # @next itself cannot move.
+    ("", dict(extra=FIXED), SLOT_BYTES, 0, 2)])
+def test_a_loop_reads_its_range_where_an_earlier_launch_stored_it(design, first, form, apart, relayed, copied):
+    calls, images = loops(design, f"{first}\n  {NEXT}", apart=apart)
+    images |= {"next": (reader(design, **form), None), "busy": (program(design, 1, late=FIXED), None)}
+    moves = {}
+    groups = launch_groups(calls, images, 1, design, moves)
+    places, reads = place_launches(groups, images, {name: move and (move[0], ALL_USED) for name, move in moves.items()})
+    launches = [link_launch(group, images, design, None, places[n], reads) for n, group in enumerate(groups) if n in places]
+    assert (len(launches[-1].relayed), len(launches[-1].inputs)) == (relayed, copied)
+    values = {value: bytes([n]) * SIZE for n, value in enumerate(calls[0].parent.args, 1)}
+    carried(launches, values)
+    assert [values[value] for value in calls[-1].results] == [values[value] for value in calls[0].arguments]
+
+
+@pytest.mark.parametrize("following, launched, change, relayed", [
+    # An image of the same launch reads one tile alone, at the same place.
+    (f"%e = func.call @one(%a) : ({PANEL}) -> {PANEL}\n  {NEXT}", 2, None, 2),
+    # Alone, a tile in the middle of a slot needs an ADDI, so the host copies it for @one. The range needs none.
+    (f"%e = func.call @one(%b) : ({PANEL}) -> {PANEL}\n  {NEXT}", 2, SIZE, 2),
+    # The tiles come from two launches.
+    (f"%e = func.call @one(%z) : ({PANEL}) -> {PANEL}\n  {NEXT.replace('%b', '%e')}", 1, None, 0),
+    # They come from two ranges of one launch, which happen to have them at the same distance.
+    (f"%e, %f = func.call @loop(%x, %y) : ({PANEL}, {PANEL}) -> ({PANEL}, {PANEL})\n  {NEXT.replace('%b', '%f')}", 1, None, 0),
+    # An image reads one tile through two ports of its own.
+    (f"%c = func.call @two(%a, %a) : ({PANEL}, {PANEL}) -> {PANEL}\n  %d = func.call @one(%z) : ({PANEL}) -> {PANEL}", 2, None, 1),
+    # The loop reads one tile twice, in its range or beside it.
+    (NEXT.replace("%b", "%a"), 1, None, 0),
+    (NEXT.replace("@next(%a, %b) : (", f"@wide(%a, %b, %b) : ({PANEL}, "), 1, None, 0),
+    # Two images make the tiles that a loop of their launch reads side by side. The next loop finds both there, and an
+    # image without an ADDI does not reach the second one.
+    ("""%p = func.call @one(%z) : (PANEL) -> PANEL
+  %q = func.call @one(%a) : (PANEL) -> PANEL
+  %e, %f = func.call @loop(%p, %q) : (PANEL, PANEL) -> (PANEL, PANEL)
+  %c, %d = func.call @near(%p, %q) : (PANEL, PANEL) -> (PANEL, PANEL)
+  %g = func.call @one(%q) : (PANEL) -> PANEL""".replace("PANEL", PANEL), 2, None, 2),
+    # The reader takes the tiles in another layout.
+    (NEXT, 1, "bf16_row_halves", 0)])
+def test_a_range_is_read_in_place_only_if_all_its_tiles_can_be(design, following, launched, change, relayed):
+    apart = change if change == SIZE else SLOT_BYTES
+    calls, images = loops(design, following, apart=apart)
+    beside = BASE + 6 * SLOT_BYTES
+    images |= {"next": (reader(design, apart), None), "near": (reader(design, SIZE), None), "wide": (reader(design, extra=[
+        *constant(8, beside), ("DMA_LOAD_ANY", dict(LOAD[1], channel=2, host_address_register=8)),
+        ("DMA_WAIT_ANY", dict(channel=2))]), None)}
+    images["wide"][0].abi["inputs"].append(dict(images["wide"][0].abi["inputs"][1], index=2, address=beside))
+    for port in images["next"][0].abi["inputs"] if isinstance(change, str) else ():
+        port["layout"] = change
+    moves = {}
+    launch_groups(calls, images, 1 << 17, design, moves)
+    groups = [[call] for call in calls[:-launched]] + [calls[-launched:]]
+    if len(calls) > 3 or "%f)" in following:
+        groups = [calls[:-launched], calls[-launched:]]
+    places, reads = place_launches(groups, images, {name: (bare, ALL_USED) for name, (bare, _) in moves.items()})
+    launches = [link_launch(group, images, design, None, places[n], reads) for n, group in enumerate(groups)]
+    assert len(launches[-1].relayed) == relayed
+    values = carried(launches, {value: bytes([n]) * SIZE for n, value in enumerate(calls[0].parent.args, 1)})
+    held = dict(zip(calls[0].results, calls[0].arguments, strict=True))
+    for call in calls[1:]:
+        held.update(zip(call.results, [held.get(value, value) for value in call.arguments], strict=False))
+    assert all(values[value] == values[held[value]] for value in values if value in held)

@@ -309,38 +309,37 @@ def _relayed(groups, images, moves):
     """Return the (value, call) pairs that can read a tensor where an earlier launch stored it, and the last such launch
     of each value.
 
-    That needs one form on both sides and a port of its own in the reader. The launch then reads the tensor there in all
-    its images, and one LUI without an ADDI reaches only a multiple of a slot. A launch that cannot move may lie on any
-    place, so no relay goes past it.
+    That needs one form on both sides, and one LUI without an ADDI reaches only a multiple of a slot. An image reads the
+    tiles of a range there if one stored piece has them at the same distances and it reads each of them once. A launch
+    that cannot move may lie on any place, so no relay goes past it.
     """
-    stored, reads, last, stuck = {}, set(), {}, -1
+    stored, reads, last = {}, set(), {}  # STORED has the piece of each (value, form) and its offset there.
     for number, calls in enumerate(groups):
         if symbol(calls[0]) not in images:
             continue
-        rows, fits = [(call, images[symbol(call)][0].abi, (moves[symbol(call)] or (None,))[0]) for call in calls], {}
+        rows, made = [(call, images[symbol(call)][0].abi, (moves[symbol(call)] or (None,))[0]) for call in calls], {}
         stays = any(bare is None for *_, bare in rows)
-        for call, abi, bare in rows:
-            values = call.arguments
-            for start, _, members in _pieces(abi):
-                for i in members:
-                    if i < len(values) and (value := values[i]) in stored:
-                        launch, form, offset = stored[value]
-                        port = abi["inputs"][i]
-                        fits[value] = (fits.get(value, True) and not stays and launch >= stuck and len(members) == 1
-                                       and port["address"] == start and _form(port) == form
-                                       and not (start in bare and offset % SLOT_BYTES))
         if stays:
-            stuck = number
-        for call, abi, _ in rows:
-            values = [*call.arguments, *call.results]
-            relayed = {value for value in call.arguments if fits.get(value)}
+            stored = {}
+        for call, abi, bare in rows:
+            values, ports, copied = [*call.arguments, *call.results], [*abi["inputs"], *abi["outputs"]], set()
+            for start, _, members in _pieces(abi):
+                found = set()  # The stored piece of each tile, and where this piece would start in it.
+                for i in members:
+                    tile, offset = (values[i], _form(ports[i])), ports[i]["address"] - start
+                    piece, place = stored.get(tile, (None, 0))
+                    found.add((piece, place - offset))
+                    # A tile that a range of the launch holds stands there, and else at a whole slot if the launch moves.
+                    if values[i].owner in calls and (len(members) > 1 or tile not in made):
+                        made[tile] = (call, start), offset + (start if stays else 0)
+                (piece, first), *others = found
+                twice = len(members) > 1 and any(values.count(values[i]) > 1 for i in members)
+                if piece is None or others or twice or start in bare and first % SLOT_BYTES:
+                    copied.update(values[i] for i in members)
+            relayed = set(call.arguments) - copied
             reads.update((value, call) for value in relayed)
             last.update(dict.fromkeys(relayed, number))
-            ports = [*abi["inputs"], *abi["outputs"]]
-            # Free DRAM pieces start at whole slots. A result read in a range in this launch takes its offset from that range.
-            stored.update((values[i], (number, _form(ports[i]), ports[i]["address"] - (0 if stays else start)))
-                          for start, _, members in _pieces(abi) for i in members
-                          if i >= len(abi["inputs"]) or len(members) > 1 and values[i].owner in calls)
+        stored |= made
     return reads, last
 
 
@@ -361,11 +360,10 @@ def place_launches(groups, images, moves, slots=None):
         live = {value: span for value, span in live.items() if last[value] >= number}
         fixed = slots.places(calls, images) if slots else [{} for _ in calls]
         for call, image, still in zip(calls, members, fixed, strict=True):
-            still.update((port["address"], live[value][0]) for value, port in
-                         zip(call.arguments, image.abi["inputs"], strict=True) if (value, call) in reads)
             values, ports = [*call.arguments, *call.results], [*image.abi["inputs"], *image.abi["outputs"]]
-            still.update((start, kept[values[i]] - ports[i]["address"] + start) for start, _, (i, *_) in _pieces(image.abi)
-                         if values[i] in kept)
+            known = {value: live[value][0] for value in call.arguments if (value, call) in reads} | kept
+            still.update((start, known[values[i]] - ports[i]["address"] + start) for start, _, (i, *_) in _pieces(image.abi)
+                         if values[i] in known)
         base = members[0].abi["geometry"]["input_base"]
         # Only pieces at whole slots serve every reader, so one image alone does not keep its addresses for a relay.
         whole = moves[symbol(calls[0])] is not None and any(value in last for call in calls for value in call.results)
