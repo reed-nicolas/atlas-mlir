@@ -138,6 +138,7 @@ def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
     for record in exact(out, out / "fixtures/1"):
         assert not record["placed"]["host_ops"] and record["positive"]["launch_count"] == 1
         assert record["random"]["result"] == "EXACT"
+        assert record["placed"]["launches"][0]["steps"] == [[[0, 64]]]  # The input is one tile.
 
 
 @pytest.mark.parametrize("fault", (None, "overwritten"))
@@ -702,8 +703,8 @@ class _Products(torch.nn.Module):
         return self.linear(x) + self.second(y)
 
 
-@pytest.mark.parametrize("width", (64, 72))
-def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, monkeypatch, width):
+@pytest.mark.parametrize("width, rows, places", [(64, 5, (0, 64)), (72, 37, (0, 64, 32 * 144, 32 * 144 + 64))])
+def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, monkeypatch, width, rows, places):
     write, read = authored_application._placed_source, []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
@@ -711,10 +712,11 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
-    source = _source(tmp_path, module=lambda: _Products(width), shapes=[(1, 5, width)] * 2)
+    source = _source(tmp_path, module=lambda: _Products(width), shapes=[(1, rows, width)] * 2)
     out = deploy(source.root, out=tmp_path / "deployment")
     # The last 8 columns of 72 are no whole rows of a tile, so the region still makes their tiles, and else it has no work.
-    assert sorted(set(read)) == [(0, 2 * width), (64, 2 * width)]
+    # The host copies a whole tile too if its rows are 144 bytes apart, since no DMA starts at 16 bytes.
+    assert sorted(set(read)) == [(place, 2 * width) for place in places]
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
     assert ("atlas_phase_0(" in driver) == (width == 72)
 
@@ -901,6 +903,7 @@ def test_a_later_launch_reads_a_tile_that_waits_in_vmem(tmp_path, monkeypatch, l
     place, run_at, sizes, last = authored_application.place_launches, penguin_model.run_at, {}, []
 
     def placed(groups, images, *rest):
+        sizes.clear(), last.clear()  # The last placement counts.
         places, reads = place(groups, images, *rest)
         for number, rows in places.items():
             for call, at in zip(groups[number], rows, strict=True):
@@ -932,6 +935,57 @@ def test_a_launch_on_chip_keeps_nothing_in_vmem_beside_its_ports(tmp_path):
     # Deploy packages the kit after all checks, and this test has no tools for the board.
     with pytest.raises(Refusal, match="JTAG requires runner tools"):
         deploy(source.root, out=tmp_path / "deployment", jtag=True, stages=stages)
+
+
+class _RowsApart(torch.nn.Module):
+    """The tiles of the input have their rows 128 bytes apart."""
+
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, 32, bias=False)
+
+    def forward(self, x):
+        return self.linear(x)
+
+
+@pytest.mark.parametrize("fault, reason", [
+    (None, None), ("row", "bound model execution refused"), ("address", "bound model execution refused"),
+    ("replay", "launch differs from its images run alone")])
+def test_a_launch_loads_tiles_from_the_rows_of_the_input(tmp_path, monkeypatch, fault, reason):
+    find, place, run_at = authored_application._standing, authored_application.place_launches, penguin_model.run_at
+
+    def lower(*args):
+        found = find(*args)
+        return {tile: (slot, first + 128, step) for tile, (slot, first, step) in found.items()} if fault == "row" else found
+
+    def elsewhere(groups, images, moves, fixed):
+        fixed.where = {tile: at + 64 * (fault == "address") for tile, at in fixed.where.items()}
+        return place(groups, images, moves, fixed)
+
+    def swapped(code, base, memory, **more):
+        """Show the launch two rows of the input in the other order, and return them as they were."""
+        application = json.loads((tmp_path / "deployment/compiled/application/deployment.json").read_text())
+        at = application["inputs"][0]["address"] - base
+
+        def swap(memory):
+            return memory[:at] + memory[at + 128:at + 256] + memory[at:at + 128] + memory[at + 256:]
+
+        run, after = run_at(code, base, swap(memory), **more)
+        return run, swap(after)
+
+    monkeypatch.setattr(authored_application, "_standing", lower)
+    monkeypatch.setattr(authored_application, "place_launches", elsewhere)
+    if fault == "replay":
+        monkeypatch.setattr(penguin_model, "run_at", swapped)
+    if fault:
+        with pytest.raises(Refusal, match=reason):
+            _deploy_first(tmp_path, module=_RowsApart, shapes=[(64, 64)])
+        return
+    out = _deploy_first(tmp_path, module=_RowsApart, shapes=[(64, 64)])
+    exact(out)
+    launch, = json.loads((out / "check.json").read_text())["placed"]["launches"]
+    assert [step for steps in launch["steps"] for _, step in steps] == [128] * 4
+    verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
 class _Twins(torch.nn.Module):
