@@ -276,12 +276,10 @@ def _keep(groups, images, moves):
             piece = tuple((values[i], ports[i]["address"] - start) for i in members)
             for i in members:
                 uses.setdefault(values[i], []).append((number, _form(ports[i]), start in bare, piece))
-    # The published launch names an output in DRAM, so its last result stays there.
-    stay = {group[-1].results[-1] for group in groups if symbol(group[0]) in images}
 
     def waits(value, offset, piece):
         rows = uses[value]
-        return (calls[rows[0][0]] is value.owner and len(rows) > 1 and value not in stay and only_launched(value, images)
+        return (calls[rows[0][0]] is value.owner and len(rows) > 1 and only_launched(value, images)
                 and len({form for _, form, *_ in rows}) == 1 and all(
                     other == piece or other == ((value, 0),) and not (bare and offset % SLOT_BYTES) for *_, bare, other in rows))
 
