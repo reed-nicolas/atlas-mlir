@@ -785,7 +785,8 @@ def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):
         code, record, _ = call_blocks(design, image.code)
         assert len(record["calls"]) == len(image.abi["inputs"]) + 1
         called[name] = SimpleNamespace(code=code, abi=image.abi), group
-        assert launch_link._can_move(name, called[name][0], design) == launch_link._can_move(name, image, design)
+        # Each call has the ADDI of its address, so every port reaches any half slot.
+        assert launch_link._can_move(name, called[name][0], design) == (set(), launch_link._can_move(name, image, design)[1])
     assert launch_groups(calls, called, 1 << 17, design) == launch_groups(calls, images, 1 << 17, design)
     launch = link_launch(calls[:2], called, design)
     assert launch.record["addresses"] == plain.record["addresses"]
