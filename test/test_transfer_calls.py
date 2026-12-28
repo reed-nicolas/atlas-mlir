@@ -219,6 +219,51 @@ def test_a_branch_that_the_calls_put_out_of_reach_is_refused_with_its_word(desig
     assert (result["status"], result["word"]) == ("REFUSED", 0) and "a branch over" in result["reason"]
 
 
+# Two rounds of a loop step the address of a transfer, which is still on its way at the end of the run.
+LOOP = [wait(3), addi(13, 0, 2), addi(12, 12, 64), addi(13, 13, -1), jump("BNE", -2, rs1=13, rs2=0), addi(10, 0, 32),
+        lui(7, DRAM >> 12), ("ADD", dict(rd=7, rs1=7, rs2=12)), lui(4, 8), delay(8), move(LOAD, 3, size=10)]
+BACK = ("JALR", dict(rd=0, rs1=8, immediate=1)), NOP
+RUN = 12  # The first word of the run in `twice`.
+
+
+def twice(run=LOOP, back=BACK, between=addi(14, 12, 0), slot=NOP):
+    """An image that calls the words of RUN from words 1 and 5."""
+    return [addi(12, 0, 0), jump("JAL", RUN - 1, rd=8), slot, between, NOP, jump("JAL", RUN - 5, rd=8), slot, wait(3),
+            addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT, ("EBREAK", {}), *run, *back]
+
+
+def test_a_run_that_is_called_twice_is_the_program_with_both_in_place(design):
+    image = pack(design, twice())
+    flat, origin = written_out(unpack(image))
+    once = [NOP, NOP, *LOOP, NOP, NOP]
+    assert flat == unpack(pack(design, [addi(12, 0, 0), *once, addi(14, 12, 0), NOP, *once, *twice()[7:RUN]]))
+    assert written_out(unpack(image), once=True) == (flat, origin)  # The loops of a run are those of the program.
+    assert check_binary(image)["status"] == "PASS" and not check_floors(design, image)
+    (found, _), (wanted, _) = run(image), run(pack(design, flat))
+    assert found.halt == "ecall" and [row["addr"] - DRAM for row in found.dma] == [128, 256] and found.dma == wanted.dma
+
+
+@pytest.mark.parametrize("words, reason", [
+    (twice(back=[("JALR", dict(rd=0, rs1=8, immediate=0)), NOP]), "returns to another word"),
+    (twice(back=[BACK[0], addi(12, 12, 1)]), "calls no run"), (twice(back=[jump("JAL", 2, rd=0), *BACK]), "calls no run"),
+    (twice(slot=addi(12, 12, 1)), "calls no routine"), (twice(run=[*LOOP, jump("JAL", -11, rd=8), NOP]), "calls no run"),
+    (twice(between=jump("BNE", RUN - 2, rs1=12, rs2=0)), "a jump into or out of"),
+    (twice(run=[addi(13, 0, 2), jump("BNE", -8, rs1=13, rs2=0), NOP]), "a jump into or out of"),
+    (twice(run=[jump("BNE", 3, rs1=13, rs2=0), NOP]), "to the delay slot"),
+    (twice(between=jump("JAL", RUN - 2, rd=8)), "a call goes into a run"),
+    (twice(run=[BACK[0], *LOOP[1:]]), "JALR target is unknown"),
+    ([*twice()[:RUN - 2], NOP, NOP, *twice()[RUN:]], "runs on into it"),
+    ([NOP, *BACK, NOP, *BACK, jump("JAL", -3, rd=8), NOP, jump("JAL", -11, rd=8), NOP, HALT, NOP, NOP, NOP], "runs on into it"),
+], ids=("a return to the slot", "a word in the slot of the return", "a return in a delay slot", "a word in the slot of a call",
+        "a call in it", "a jump into it", "a jump out of it", "a jump to the slot of the return", "a call of its second word",
+        "a return at its first word", "words that run on into it", "a call of a word before the first"))
+def test_a_run_that_is_called_otherwise_is_refused(design, words, reason):
+    image = pack(design, words)
+    assert check_binary(image)["status"] == "REFUSED"
+    with pytest.raises(ValueError, match=reason):
+        check_floors(design, image)
+
+
 def ports(inputs, outputs):
     """The ABI of an image whose operands and results are tiles of 2 KiB, one behind the other."""
     tiles = [dict(address=DRAM + at * SIZE, bytes=SIZE, dtype="bf16", layout="row_major") for at in range(inputs + outputs)]
