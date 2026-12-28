@@ -155,6 +155,8 @@ def in_place(image, steps, design):
     for constant, address in _walk(image.code, image.abi, design, moves=before):
         loads.setdefault(constant, []).append(address)
     calls, inside = transfer._routines(words)
+    runs = {first for pc, first in calls.items() if words[pc + 1] == transfer.NOP}
+    calls, inside = ({at: first for at, first in row.items() if first not in runs} for row in (calls, inside))
     new, end = words[:min(inside, default=0)], max(p["address"] + p["bytes"] for p in ports)
     for i, step in steps.items():
         port, start = ports[i], ports[i]["address"]
