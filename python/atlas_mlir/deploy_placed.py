@@ -759,6 +759,8 @@ class PlacedStages:
                 moved += moved_transfers(run['dma'], moves)
             kept = {at: data for (at, _), data in stored.items() if at in in_vmem}
             kept |= {at: initial.pop(at) for at in in_vmem & initial.keys()}
+            # The launch can read a tile that waits and then store one of its own inside that place, so the first one lies on top.
+            kept = dict(sorted(kept.items(), key=lambda tile: stored.get((tile[0], len(tile[1]))) == tile[1]))
             base = min(initial)
             before = bytearray(b'\x5a') * (max(at + len(data) for at, data in initial.items()) - base)
             after = bytearray(before)
