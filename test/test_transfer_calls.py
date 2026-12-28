@@ -540,3 +540,91 @@ def test_a_call_takes_longer_than_any_instruction_is_at_work(design, pair):
             target = pc + _distance(pair.words[pc])
         pc, later = (pc + 1, target) if later is None else (later, target)
     assert longest == 130 < cycles
+
+
+def apart(design, words, steps, layout="row_major"):
+    """The image of WORDS that loads the tiles in STEPS with their rows apart. Tiles 0 and 2 have one LUI for their address."""
+    from atlas_mlir_native import launch_link
+    from merlin.runtime.device_image import DeviceImage
+
+    code = called(design, [NOP if word == addi(7, 7, 0) else word for word in words]).new
+    abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
+    abi["inputs"] = [dict(port, layout=layout) for port in abi["inputs"]]
+    return launch_link.in_place(DeviceImage(code=code, abi=abi, record={}, compile_sha256=""), steps, design)
+
+
+@pytest.mark.parametrize("layout", ("bf16_column_halves", "row_major"))
+@pytest.mark.parametrize("steps", ({1: 64, 3: 64}, dict.fromkeys(range(4), 1536), {0: 64, 1: 4096, 2: 4096}), ids=str)
+def test_a_tile_is_loaded_where_its_rows_stand(design, steps, layout):
+    """The image then stores the same bytes and moves the same ones, and it stores others if the tiles lie a row lower."""
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native import launch_link
+
+    image = apart(design, straight(), steps, layout)
+    assert {i: port["step"] for i, port in enumerate(image.abi["inputs"]) if "step" in port} == steps
+    tiles = [bytes((7 * at + at // 256 + i) % 251 for at in range(SIZE)) for i in range(4)]
+    # Tiles start at half a line, and those with a step stand side by side.
+    where = [DRAM + (SIZE * i if i not in steps else 0xA020 + 64 * i if steps[i] > 64 else 0x9020 + 0x840 * i) for i in range(4)]
+    places = [*where, *(port["address"] for port in image.abi["outputs"])]
+    halves = [(row, half) for half in (0, 32) for row in range(32)] if layout == "bf16_column_halves" else [
+        (row, half) for row in range(32) for half in (0, 32)]
+    rows = [[at + row * steps[i] + half for row, half in halves] if i in steps else range(at, at + SIZE, 32)
+            for i, at in enumerate(places)]
+    code = launch_link.join_images([("image", image.code, image.abi)], [places], design)
+
+    def outputs(lower):
+        memory = bytearray(0x2A000)
+        for number, tile in enumerate(tiles):
+            for i, at in enumerate(rows[number]):
+                at += lower * steps.get(number, 0) - DRAM
+                memory[at:at + 32] = tile[32 * i:32 * i + 32]
+        found, after = run_at(code, DRAM, bytes(memory), max_cycles=200_000)
+        return found.dma, after[4 * SIZE:8 * SIZE]
+
+    dma, stored = outputs(0)
+    assert stored == b"".join(tiles) != outputs(1)[1]
+    moved = [(row["op"], rows[(row["addr"] - DRAM) // SIZE][(row["addr"] - DRAM) % SIZE // 32], row["vmem"], row["bytes"])
+             for row in run(called(design, straight()).new)[0].dma]
+    assert sorted((row["op"], row["addr"], row["vmem"], row["bytes"]) for row in dma) == sorted(moved)
+
+
+def test_a_tile_stays_in_its_port_if_no_words_can_load_its_rows(design):
+    tile = DRAM + SIZE
+    again = lui(7, tile + 0x800 >> 12), addi(7, 7, tile), move(LOAD, 0), wait(0)
+    image = apart(design, straight(before=(delay(8), LW), last=again), dict.fromkeys(range(4), 1536))
+    # The load before each call would write its register together with the ADDI in the slot of tiles 0 and 2. Tile 1 has two
+    # calls.
+    assert [i for i, port in enumerate(image.abi["inputs"]) if "step" in port] == [3]
+    # Words outside of the routine load the last tile, and the call after them loads tile 0.
+    tile = DRAM + 7 * SIZE
+    words = [lui(7, tile + 0x800 >> 12), addi(7, 7, tile), addi(10, 0, 32), *[move(LOAD, 0, 10), wait(0), addi(7, 7, 32)] * 64]
+    image = apart(design, straight(blocks=3, first=words), {7: 1536})
+    assert not any("step" in port for port in image.abi["outputs"])
+
+
+@pytest.mark.parametrize("slot", (False, True), ids=("one call for two tiles", "calls in the other order"))
+def test_a_tile_stays_in_its_port_if_a_jump_brings_another_tile_to_the_call_behind_its_address(design, slot):
+    """The rows are 64 bytes apart, so all addresses would be right, and only the halves would trade places."""
+    words = straight()
+    head, (one, other, third), rest = words[:23], [words[at:at + 7] for at in (23, 30, 37)], words[37:]
+    if slot:  # The slots of two jumps state the addresses of the first and the third tile, and the third call stands first.
+        first, last = ([*tile[:2], *tile[4:]] for tile in (one, third))
+        words = [*head, jump("JAL", 11, rd=0), one[2], *last, jump("JAL", 11, rd=0), NOP, jump("JAL", -7, rd=0), third[2],
+                 *first, jump("JAL", -7, rd=0), NOP, *other, *rest[7:]]
+    else:  # The call of the first tile runs again for the second one.
+        words = [*head, addi(20, 0, 0), *one, jump("BNE", 10, rs1=20, rs2=0), NOP, addi(20, 0, 1), *other[:5],
+                 jump("JAL", -10, rd=0), NOP, *rest]
+    image = apart(design, words, {0: 64}, "bf16_column_halves")
+    assert not any("step" in port for port in image.abi["inputs"])
+
+
+def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
+    from atlas_mlir_native.authored_application import _standing
+    from xdsl.dialects.builtin import BFloat16Type, TensorType
+    from xdsl.ir import Block
+
+    block, far = Block(arg_types=[TensorType(BFloat16Type(), [32, 32])]), 1 << 19
+    tile, = block.args
+    assert routine(0x7B, range(1, 10), far)
+    for step, stands in ((32, True), (far, True), (far + 32, False), (-32, False)):
+        assert (tile in _standing(block, {}, {tile: [("x", 0, step, 32)]}, {})) is stands
