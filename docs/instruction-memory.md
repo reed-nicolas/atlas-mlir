@@ -29,8 +29,9 @@ instructions that are too close, and then as they are, on random operands and ag
 another result, or another moved byte stops the build, and so does a transfer that would hold its slot of the DMA ring
 across a call. An image in which a loaded value may reach a branch or an address keeps its commands, since one run
 says nothing about its other paths. A command stays where a scalar load stands two or three words before it, since a
-wait between them could bring the write of the load and that of the link into one cycle. The linker may later replace the
-`DELAY` in the slot by the `ADDI` that completes the DRAM address, and give a routine a step from line to line.
+wait between them could bring the write of the load and that of the link into one cycle. Where a `LUI` alone
+states the DRAM address, the slot holds an `ADDI` of 0 instead of the `DELAY`, so that the linker can place the tile on
+any half slot. It may also give a routine a step from line to line.
 
 The second step, `call_runs` in `tools/call_runs.py`, keeps one copy of each run of words that the image repeats, between
 the last word and the routines. A call of a run has a `NOP` in its slot, and the calls link by one register that the image

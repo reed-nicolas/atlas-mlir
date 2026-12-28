@@ -128,8 +128,8 @@ def _pieces(abi):
 def in_place(image, steps, design):
     """Return IMAGE with words that load each input in STEPS from rows that lie that many bytes apart at any place.
 
-    That takes an input that one call of the transfer routine loads, and no other word. The call gets a routine with the step,
-    and its delay slot completes the address if the LUI has no ADDI. The port gets the step, all its bytes from the first row
+    That takes an input that one call of the transfer routine loads, and no other word. The call gets a routine with the step.
+    The port gets the step, all its bytes from the first row
     to the last one, and an address behind the others. Any other input keeps its port.
     """
     if _can_move("with rows apart", image, design) is None:
@@ -150,11 +150,11 @@ def in_place(image, steps, design):
             continue
         (lui, *low), register = users[0][0], words[users[0][0][0]] >> 7 & 31
         call = next((pc for pc in range(lui, len(new)) if words[pc] & 0x7F in (0x63, 0x6F) and pc not in runs), None)
-        if call not in calls or words[calls[call] + 1] >> 15 & 31 != register or not low and words[call - 1] & 0x7F == 0x03:
+        if call not in calls or words[calls[call] + 1] >> 15 & 31 != register or not low:
             continue
         end = -(-end // SLOT_BYTES) * SLOT_BYTES
         new[lui] = new[lui] & 0xFFF | end
-        new[low[0] if low else call + 1] = transfer.completed(register)
+        new[low[0]] = transfer.completed(register)
         forms[call] = step, port["layout"] == "bf16_column_halves"
         moved.update((at, end + (at - start) // transfer.LINE * step + at % transfer.LINE) for at in tile)
         ports[i] = dict(port, address=end, bytes=step * 31 + 64, step=step)
