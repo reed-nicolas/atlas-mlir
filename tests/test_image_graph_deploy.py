@@ -2674,7 +2674,7 @@ exec '{bin_dir()}/atlas-opt' "$@"
     (None, None), ("loop", None), ("onchip", None), ("room", "exceed the instruction memory"),
     ("before", "the words before the calls: a refusal"), ("after", "the words with calls: a refusal"),
     ("result", "computes something else"), ("word", "another word than the program had"),
-    ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
+    ("run", "another word than the program had"), ("memory", r"\(budget=imem-bytes, limit=4, used=\d+\)$"),
 ])
 def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, trouble, reason):
     """An image keeps its words where the calls do not fit, and its record says why. A refused run stops the build."""
@@ -2690,6 +2690,9 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes((1 << 17) + 4), *call_blocks(*args)[1:]))
     elif trouble == "word":
         monkeypatch.setattr(image_compiler, "call_blocks", lambda *args: (bytes(4) + (new := call_blocks(*args))[0][4:], *new[1:]))
+    elif trouble == "run":
+        call_runs = image_compiler.call_runs
+        monkeypatch.setattr(image_compiler, "call_runs", lambda *args: (bytes(4) + (new := call_runs(*args))[0][4:], *new[1:]))
     elif trouble == "memory":
         monkeypatch.setattr(image_compiler.TileABI, "imem_bytes", property(lambda _: 4, lambda *_: None), raising=False)
     elif trouble in ("before", "after", "result"):
@@ -2706,7 +2709,7 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     (tmp_path / "slice.mlir").write_text(slices["atlas_image_0"])
     build = partial(image_compiler.compile_image, tmp_path / "slice.mlir", tmp_path / "context.json", tmp_path / "image",
                     bin_dir())
-    if trouble in ("before", "after", "result", "word", "memory"):
+    if trouble in ("before", "after", "result", "word", "run", "memory"):
         with pytest.raises(ValueError, match=reason):
             build()
         assert not (tmp_path / "image").exists()
@@ -2721,8 +2724,9 @@ def test_transfers_in_straight_code_become_calls(cases, tmp_path, monkeypatch, t
     names, linked = [name for name, _ in words], sum(name == "JAL" and row["rd"] > 0 for name, row in words)
     assert record["device_image"]["instruction_counts"] == {name: names.count(name) for name in sorted(set(names))}
     if called:
-        assert called["words_before"] == len(before) // 4 and called["calls"] == linked > 0
-        assert names.count("JALR") == len(called["routines"])
+        assert called["words_before"] == len(before) // 4 and called["calls"] == linked - sum(
+            run["calls"] for run in called["runs"]) > 0
+        assert names.count("JALR") == len(called["routines"]) + len(called["runs"])
     else:
         assert image.code == before
 
