@@ -1711,6 +1711,8 @@ def test_chains_over_one_image_run_as_one_loop_or_share_their_panels_across_cuts
     options = dict(context=interface.with_name("context.json"))
 
     program = PlacedProgram(interface.read_text(), design)
+    tiles = [row for row in program.dispatches if row.is_tile]
+    assert (len(tiles), len({row.function for row in tiles})) == (130, 2)  # equal tiles share one body
     whole = tuple(range(len(program.dispatches)))
     entry = ir.entry_function(program.module).body.block.args
     assert len({v for row in program.dispatches for v in row.call.arguments} & set(entry)) > capacity["row_input_slots"]
