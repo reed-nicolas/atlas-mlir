@@ -20,6 +20,7 @@ from xdsl.dialects.func import CallOp
 SLOT_BYTES = 4096  # One LUI states any multiple of this, so a move never adds a word.
 PLACE = 1024  # A tile or a range waits in VMEM from a multiple of the size of an FP8 tile on.
 KEPT = range(VMEM_BUS_BASE, VMEM_BUS_BASE + VMEM_BYTES)  # The VMEM, which a DMA also reaches as memory.
+BANK = VMEM_BYTES // 6
 WALK_WORDS = 1 << 24  # The most words that an image may execute, 34 seconds of walking.
 COMPLETION_CSR = 0xC10  # The design lists this register as writable and gives it no name.
 _DMA = "DMA_LOAD", "DMA_STORE"
@@ -40,6 +41,7 @@ class Launch:
     relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place, or that stand in an input.
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
+    lowered: tuple = ()  # Images that use bank 1 in place of bank 3.
 
     @property
     def stored(self):
@@ -50,7 +52,7 @@ class Launch:
         """What a verifier needs to join the images again and compare the bytes."""
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
                         [[i, port["step"]] for i, port in enumerate(abi["inputs"]) if "step" in port] for abi in self.ports],
-                    sha256=sha256(self.code).hexdigest())
+                    lowered=list(self.lowered), sha256=sha256(self.code).hexdigest())
 
 
 def _signed(value, bits=32):
@@ -311,6 +313,51 @@ def _keep(groups, images, moves):
     return kept
 
 
+def lowered(image, design):
+    """Move the vector accesses of bank 3 to bank 1. No other use of a changed LUI may move with them."""
+    words = [word for word, in struct.iter_unpack("<I", image.code)]
+    changed = {i for i, word in enumerate(words) if word & 0x7F == 0x37 and 3 * BANK <= (word & ~0xFFF) * 4 < 4 * BANK}
+    for i in changed:
+        words[i] -= 2 * BANK // 4  # Vector addresses count words.
+    code = struct.pack(f"<{len(words)}I", *words)
+    before, after = [], []
+    _walk(image.code, image.abi, design, before.append)
+    _walk(code, image.abi, design, after.append, changed=changed)
+    if None in before:
+        raise ValueError("a VMEM access is not known")
+    for (start, end), moved in zip(before, after, strict=True):
+        if start < 2 * BANK and end > BANK:
+            raise ValueError("bank 1 is not free")
+        if start < 3 * BANK < end or start < 4 * BANK < end:
+            raise ValueError("an access crosses bank 3")
+        distance = 2 * BANK if 3 * BANK <= start < 4 * BANK else 0
+        if moved != (start - distance, end - distance):
+            raise ValueError("a VMEM access moved to another place")
+    return code
+
+
+def lower_loops(groups, images, moves, design):
+    """Return the new code and update MOVES only if more tiles wait in VMEM and none stops waiting."""
+    bank, free, codes = BANK // PLACE, {}, {}
+    for name, row in moves.items():
+        if row is None or "loop" not in images[name][0].abi:
+            continue
+        bare, used = row
+        high, low = divmod(used, 1 << (3 * bank))
+        if 0 < high < 1 << bank and not low & ((1 << bank) - 1) << bank:
+            free[name] = bare, low | high << bank
+    if not free or not _keep(groups, images, moves | free).keys() > _keep(groups, images, moves).keys():
+        return {}
+    for name in free:
+        try:
+            codes[name] = lowered(images[name][0], design)
+        except ValueError as error:
+            print(f"image {name} stays in bank 3, {error}", flush=True)
+            return {}
+    moves.update(free)
+    return codes
+
+
 def _relayed(groups, images, moves):
     """Return the (value, call) pairs that can read a tensor where an earlier launch stored it, and the last such launch
     of each value.
@@ -445,7 +492,7 @@ def _can_move(name, image, design):
     pieces, constants, bare = [(start, start + size) for start, size, _ in _pieces(image.abi)], {}, set()
     used = set()
     try:
-        for constant, address in _walk(image.code, image.abi, design, used):
+        for constant, address in _walk(image.code, image.abi, design, used.add):
             (word, *low), value = constant
             start = next((start for start, end in pieces if start <= address < end), None)
             if start is None or constants.setdefault(constant, start) != start:
@@ -459,15 +506,16 @@ def _can_move(name, image, design):
         return None
     # An access at an address from data can be anywhere.
     places = range(len(KEPT) // PLACE) if None in used else {
-        place for start, end in filter(None, used) for place in range(start // PLACE, -(-end // PLACE))}
+        place for start, end in used for place in range(start // PLACE, -(-end // PLACE))}
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
-    USED takes the VMEM bytes (start, end) of each access, or None where they are not known.
+    USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte, address) for each half line of a DMA, or None in place of a byte that is not known.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
+    Only a vector address may use a LUI in CHANGED.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, or its word alone if it depends on where the image stands, and whether nothing has
@@ -487,6 +535,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
     if (halts := [name for name, _ in decoded].count("ECALL")) != 1:
         raise ValueError(f"the image has {halts} ECALL words and not one")
     base, nothing = abi["geometry"]["input_base"], (None, (), False)
+    vector = object()
     registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
     seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
@@ -501,9 +550,12 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
                 registers = {n: (*a[:2], a[2] and b[2]) if a[:2] == b[:2] else (None, a[1] or b[1], False)
                              for n, (a, b) in pairs.items()}
         name, row = decoded[pc]
-        if used is not None:
-            used.add(checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0]))
+        if used is not None and (span := checker.vmem_span(
+                design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
+            used(span)
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
+        if first is vector and name in ("VLOAD", "VSTORE"):
+            first = ()
         unknown = pc in targets and name != "JAL" and None in (a, b)
         if seen is not None and (unknown or name == "ECALL" or name.startswith(_DMA)):
             if not other:
@@ -518,6 +570,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
         if name == "LUI":
             value = row["upper_immediate"] << 12
             result = value, ((origin[pc],), value) if stated[origin[pc]] & 0xFFFFF000 >= base else (), True
+            if origin[pc] in changed:
+                result = value, vector, False
         elif name == "ADDI" and a is not None:
             whole = first and fresh and row["rd"] == row["rs1"]
             value = a + _signed(row["immediate"], 12) & 0xFFFFFFFF
@@ -526,12 +580,14 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
             result = a + b & 0xFFFFFFFF, first or second, False
         elif first or second or any(registers.get(row.get(field), nothing)[1] for field in (
                 "local_address_register", "size_register", "host_base_register")):
+            if changed:
+                raise ValueError(f"word {origin[pc]}: {name} reads a moved address")
             raise ValueError(f"word {origin[pc]}: {name} reads {'its own place or ' if places else ''}a DRAM address")
         elif name.startswith("DMA_CONFIG") and row["host_base_register"]:
             raise ValueError(f"word {origin[pc]}: a DMA base other than zero")
         elif name.startswith(_DMA):
             address, constant, _ = registers.get(row["host_address_register"], nothing)
-            if address is None or not constant:
+            if address is None or not constant or constant is vector:
                 raise ValueError(f"word {origin[pc]}: a DMA address does not start from a constant")
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
@@ -649,11 +705,11 @@ def join_images(images, addresses, design):
     return code
 
 
-def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset()):
+def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), lowered=None):
     """Join the images of adjacent calls, and give each of their tensors one place.
 
     A constant with a place in SLOTS stays there, and the loader writes it. ADDRESSES and READS are what `place_launches`
-    returns for this launch. One image alone moves only for these.
+    returns for this launch. One image alone moves only for these. LOWERED has the words from `lower_loops`.
     """
     names, members = tuple(map(symbol, calls)), [images[symbol(call)][0] for call in calls]
     fixed = slots.places(calls, images) if slots else [{}] * len(calls)
@@ -684,10 +740,10 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
     spans = sorted((address, size) for (_, address), size in taken.items())
     if any(start + size > after for (start, size), (after, _) in zip(spans, spans[1:])):
         raise ValueError("two tensors of a launch overlap")
-    code = join_images([(name, image.code, image.abi) for name, image in zip(names, members, strict=True)],
-                       list(map(port_addresses, ports)), design)
+    words = [(name, (lowered or {}).get(name, image.code), image.abi) for name, image in zip(names, members, strict=True)]
+    code = join_images(words, list(map(port_addresses, ports)), design)
     return Launch(names, code, tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
-                  tuple(relayed.values()),
+                  tuple(relayed.values()), lowered=tuple(name for name in names if name in (lowered or {})),
                   values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
 
 
