@@ -543,12 +543,13 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), copies=False):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte, address) for each half line of a DMA, or None in place of a byte that is not known.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
     Only a vector address may use a LUI in CHANGED.
+    With COPIES, scalar loads give unknown values that only a store may read as data.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, or its word alone if it depends on where the image stands, and whether nothing has
@@ -587,6 +588,9 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
             used(span)
         (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
+        if copies and ("rs1" in row and a is None or "rs2" in row and b is None and name not in ("SB", "SW")
+                       or name.startswith(_DMA) and registers.get(row["local_address_register"], nothing)[0] is None):
+            raise ValueError(f"word {origin[pc]}: {name} uses gathered data outside a copy")
         if first is vector and name in ("VLOAD", "VSTORE"):
             first = ()
         unknown = pc in targets and name != "JAL" and None in (a, b)

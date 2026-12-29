@@ -47,6 +47,7 @@ from atlas_mlir_native.authored_host import (compile_static_host, constant_resul
                                              turned_rows, without_zero_rows)
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
+from atlas_mlir_native.virtual_gather import window_copy
 from .deployment_link import _parallel, step_workers, worker_pool
 from .toolchain import bin_dir, data_root
 
@@ -679,7 +680,7 @@ def plan_images(program, capacity):
                 sum(WORD_BYTES * words + moved for words, moved in counts))
 
     for first, end in _runs(rows, capacity):
-        if rows[end - 1].is_move:  # A gather takes its PACKs into one image. There is no other plan to compare it with.
+        if rows[end - 1].is_move:  # A gather and any attached PACKs make one image.
             selection[tuple(range(first, end))] = f"atlas_image_{len(selection)}"
             continue
         # A product takes its loops where they need fewer launches than its straight-line images, or as many and a lower
@@ -708,15 +709,19 @@ def plan_images(program, capacity):
     return selection
 
 
+def _convolution(row):
+    return row.is_move and window_copy(row.block) is not None
+
+
 def _runs(rows, capacity):
     """Yield the bounds of each run, whose calls stand side by side and can share an image."""
     def packs(row):  # for a gather, which takes them into its own image
         return row.mapping == "pack_fp8" and all(use.operation in moves for use in row.call.results[0].uses)
 
-    first, moves = 0, {row.call for row in rows if row.is_move}
+    first, moves = 0, {row.call for row in rows if _convolution(row)}
     for end, row in enumerate(rows, 1):
         if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
-                or row.is_move or packs(rows[end]) and not packs(row)
+                or row.is_move or rows[end].is_move and rows[end].call not in moves or packs(rows[end]) and not packs(row)
                 or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
             yield first, end
             first = end
@@ -725,14 +730,14 @@ def _runs(rows, capacity):
 def split_gathers(source, design):
     """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
 
-    Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
-    codes to another call, as when two equal images became one.
+    A flatten takes codes directly. A window can lose a PACK to an earlier device step or share it with another call.
     """
     capacity = image_capacity(design)
     rows = dispatches(_to_plan(source, capacity))
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
-               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
+               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images
+               if _convolution(gather))
 
 
 def order_by_kind(rows, capacity):
@@ -748,7 +753,7 @@ def order_by_kind(rows, capacity):
         kind = row.mapping if _separate(row, capacity) else ""
         before = [place[v.owner] for v in row.call.operands if v.owner in place and place[v.owner][0] == stretch]
         place[row.call] = stretch, max((level + (kind != other) for _, level, other in before), default=0), kind
-        if row.is_move:  # A gather takes its PACKs into one image, so those that only it reads wait for it.
+        if _convolution(row):  # The PACKs that only this gather reads wait for it.
             place |= {v.owner: place[row.call] for v in row.call.operands
                       if v.has_one_use() and v.owner in place and place[v.owner][0] == stretch}
         last = row.call
@@ -997,20 +1002,16 @@ def pack_dense_rows(module):
     """Let each pack read dense rows where the host writes its tile and no other dispatch reads it.
 
     A pack of dense rows needs no copy loop after it. A tensor has one layout in a launch, so a tile that an image
-    makes, or that another lane or a product reads too, keeps its column halves. So does each tile that a gather reads
-    beside such a one.
+    makes, or that another lane or a product reads too, keeps its column halves. So do the other PACKs of its convolution.
     """
     rows = {row.call: row for row in dispatches(module)}
     packs = {call for call, row in rows.items() if row.mapping == "pack_fp8"}
-    dense = [rows[call] for call in packs if call.operands[0].owner not in rows
-             and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)]
-    # A gather reads all its tiles in one layout.
-    mixed = [row for row in rows.values() if row.mapping == "gather"
-             and not {rows[value.owner].call for value in row.call.operands} <= {row.call for row in dense}]
-    held = {value.owner for row in mixed for value in row.call.operands}
-    dense = [row for row in dense if row.call not in held]
-    for row in dense:
-        row.function.attributes[DENSE_ROWS] = UnitAttr()
+    dense = {call for call in packs if call.operands[0].owner not in rows
+             and all(use.operation in packs or use.operation not in rows for use in call.operands[0].uses)}
+    groups = [{v.owner for v in row.call.operands} for row in rows.values() if _convolution(row)]
+    dense -= {call for group in groups if not group <= dense for call in group}
+    for call in dense:
+        rows[call].function.attributes[DENSE_ROWS] = UnitAttr()
     return bool(dense)
 
 
