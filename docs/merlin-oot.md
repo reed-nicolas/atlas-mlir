@@ -50,6 +50,10 @@ The host cuts the image into whole tiles in memory order, which no captured call
 If Merlin refuses a marked group, or no image can hold a group with all the PACKs of its codes, the deploy lowers the program from before the PACKs traded places, in which the host gathers every window, and `gathers` keeps the reason. A group that is missing without a reason stops the deploy.
 No cost is compared for a gather, so an image that has more tiles than its windows is gathered too. It moves 2,048 bytes more for each tile of the image and takes more Atlas cycles than the PACKs alone, and its image may take half of an instruction memory, so a program near that limit can need one more launch.
 
+A `gather` can also flatten a tiled FP8 matrix in column order. Capture checks every lane against the trace and marks
+one region for Merlin. Atlas copies the codes into the first row of each output tile. One `VFP8PACK` initializes
+the padding to zero. The compiler checks all 256 byte values at every live position.
+
 ## Python environments
 
 Use Python 3.12 and install the compiler and test dependencies from the checkout.

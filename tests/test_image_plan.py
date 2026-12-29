@@ -314,7 +314,7 @@ def _named_rows(module):
     """The calls of a program as the planner reads them, each with the name of its function as its mapping."""
     functions = {op.sym_name.data: op for op in module.ops}
     return [SimpleNamespace(call=op, unit=0, is_move=name == "gather", is_elementwise=False, mapping=name,
-                            function=functions[name])
+                            function=functions[name], block=functions[name].body)
             for op in ir.entry_function(module).body.block.ops if op.name == "func.call"
             for name in [op.callee.string_value()]]
 
@@ -337,6 +337,7 @@ def test_a_gather_is_judged_in_the_order_of_the_images(tmp_path, monkeypatch):
     source = tmp_path / "interface.mlir"
     source.write_text(_program(types, calls, dict(a=tile, b=tile), {"%4": code}))
     capacity = {"separate_port_types": ["i32"]}
+    monkeypatch.setattr(image_graph, "window_copy", lambda block: True)
     monkeypatch.setattr(image_graph, "dispatches", _named_rows)
     monkeypatch.setattr(image_graph, "image_capacity", lambda design: capacity)
     assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]

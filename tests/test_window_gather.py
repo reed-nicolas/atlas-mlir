@@ -700,3 +700,91 @@ def test_the_ports_of_a_gather_come_from_the_linked_program():
           %d = func.call @other(%a) : ({tile}) -> {tile}
           return %c, %d : {tile}, {tile} }} }}""")).body.block
     assert gather_ports(block, {"gather": set()}) == {"gather": {("host", 1): (0, True), ("host", 0): (2, False)}}
+
+
+@pytest.mark.parametrize("height,width", [(3, 5), (11, 37), (49, 128)])
+def test_flatten_moves_codes_in_column_order(tmp_path, height, width):
+    size = height, width
+    form = Window(1, size, size, (1, 1), (0, 0), (1, 1), cut=True, column_major=True)
+    shape = SimpleNamespace(get_shape=lambda: (32, 32))
+    block = SimpleNamespace(args=[SimpleNamespace(type=shape)] * form.tiles[0], ops=())
+    numbers = form.numbers()
+    assert virtual_gather.flatten(block, numbers, LIMITS) == form
+    for i in range(len(LIMITS)):
+        assert virtual_gather.flatten(block, numbers, (*LIMITS[:i], 1, *LIMITS[i + 1:])) is None
+    for at in [(0, 0, 0), (-1, 31, 31)]:
+        wrong = numbers.copy()
+        wrong[at] ^= 1
+        assert virtual_gather.flatten(block, wrong, LIMITS) is None
+
+    # Check every lane independently of the generator, including unused rows and the last partial row.
+    order = [(y // 32 * form.across + x // 32) * 1024 + y % 32 * 32 + x % 32
+             for x in range(width) for y in range(height)]
+    runs = []
+    for inputs, outputs in virtual_gather.numbered(form, None):
+        source = b"".join(inputs)
+        live = bytes(source[i] for i in order)
+        assert outputs == [live[i:i + 32].ljust(1024, b'\0') for i in range(0, len(live), 32)]
+        runs.append(live)
+    lanes = set(zip(*runs))
+    assert len(lanes) == height * width
+    assert all(len(set(lane)) == 256 for lane in lanes)
+    image, abi = gather(tmp_path, form)
+    assert len(image) <= 4 * form.words
+    native.check_gather(image, abi, form, None)
+
+
+@pytest.mark.parametrize("fault", ["sign", "one"])
+def test_a_byte_fault_in_just_one_row_is_refused(tmp_path, monkeypatch, fault):
+    write = virtual_gather.Program.write
+
+    def faulty(b, slot, kind, index, offset, value):
+        if kind == 'sb' and offset == 0 and fault == "sign":
+            value = b.mask(value, 127)
+        if kind == 'sb' and offset == 1 and fault == "one":
+            value = b.binary('sub', value, b.compare('eq', value, b.constant(1)))
+        write(b, slot, kind, index, offset, value)
+
+    monkeypatch.setattr(virtual_gather.Program, "write", faulty)
+    form = Window(1, (3, 5), (3, 5), (1, 1), (0, 0), (1, 1), cut=True, column_major=True)
+    image, abi = gather(tmp_path, form)
+    with pytest.raises(ValueError, match="tiles of the gather image differ"):
+        native.check_gather(image, abi, form, None)
+
+
+class _Flattened(torch.nn.Module):
+    """A product reads the sum of a convolution and an input after a flatten."""
+
+    def __init__(self):
+        super().__init__()
+        self.conv, self.linear = torch.nn.Conv2d(3, 8, 3), torch.nn.Linear(200, 8)
+
+    def forward(self, x, y):
+        return self.linear(torch.relu((self.conv(x) + y).flatten(1)))
+
+
+def test_the_codes_of_a_product_are_flattened_on_atlas(tmp_path):
+    root, _ = _deploy(tmp_path, _Flattened, [(1, 3, 7, 7), (1, 8, 5, 5)])
+    for record in exact(root, root / "fixtures/1"):
+        placed = record["placed"]
+        assert placed["gathers"] == dict(marked=2, placed=2, refused=[]) and len(placed["launches"]) == 1
+
+
+def test_an_ambiguous_trace_keeps_its_convolution_packs():
+    from merlin.compiler.discovery.moves import computation, marked_outputs
+    from merlin.compiler.interface.moves import trace
+
+    module = windows((8, 1, 1), kernel=1)
+    assert pack_before_windows(module, LIMITS) == 1
+    members = [op for op in ir.entry_function(module).body.block.ops if REGION in op.attributes]
+    block = computation(members, marked_outputs(members))[1].block
+    maps = trace(block)
+    assert virtual_gather.window(block, maps, LIMITS)
+    assert virtual_gather.flatten(block, maps, LIMITS) is None
+    assert virtual_gather.flatten(SimpleNamespace(args=block.args, ops=()), maps, LIMITS)
+
+
+def test_one_window_keeps_its_packs(tmp_path):
+    root, _ = _deploy(tmp_path, lambda: torch.nn.Sequential(torch.nn.Conv2d(3, 8, 3)), [(1, 3, 3, 3)])
+    for record in exact(root, root / "fixtures/1"):
+        assert record["placed"]["gathers"]["placed"] == 1

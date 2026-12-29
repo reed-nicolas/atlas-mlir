@@ -47,6 +47,7 @@ from atlas_mlir_native.authored_host import (compile_static_host, constant_resul
                                              turned_rows, without_zero_rows)
 from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
+from atlas_mlir_native.virtual_gather import window_copy
 from .deployment_link import _parallel, step_workers, worker_pool
 from .toolchain import bin_dir, data_root
 
@@ -714,9 +715,10 @@ def _runs(rows, capacity):
         return row.mapping == "pack_fp8" and all(use.operation in moves for use in row.call.results[0].uses)
 
     first, moves = 0, {row.call for row in rows if row.is_move}
+    direct = {row.call for row in rows if row.is_move and window_copy(row.block) is None}
     for end, row in enumerate(rows, 1):
         if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
-                or row.is_move or packs(rows[end]) and not packs(row)
+                or row.is_move or rows[end].call in direct or packs(rows[end]) and not packs(row)
                 or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
             yield first, end
             first = end
@@ -725,14 +727,14 @@ def _runs(rows, capacity):
 def split_gathers(source, design):
     """Count the gathers of a lowered program that link cannot give an image with every PACK of their codes.
 
-    Such an image holds these PACKs and nothing else. A PACK can also run a device step before the others, or give its
-    codes to another call, as when two equal images became one.
+    A flatten takes codes directly. A window can lose a PACK to an earlier device step or share it with another call.
     """
     capacity = image_capacity(design)
     rows = dispatches(_to_plan(source, capacity))
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
-               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
+               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images
+               if window_copy(gather.block) is not None)
 
 
 def order_by_kind(rows, capacity):

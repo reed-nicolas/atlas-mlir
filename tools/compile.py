@@ -175,11 +175,17 @@ def checked_input(source: Path, context: dict):
 
 
 def gathered_windows(dispatches, gathers, design):
-    """The windows that an image gathers, the exponent byte and layout of its PACKs, which are all that it holds, and its limits."""
+    """The gather, its input PACK scale and layout, and the image limits. A flatten takes FP8 inputs directly."""
     from merlin.compiler.interface.moves import trace
 
     (*packs, last), (gather, *more) = dispatches, gathers
     block = gather.call.parent
+    limits = virtual_gather.limits(design)
+    maps = trace(gather.block)
+    if (not more and not packs and list(gather.call.operands) == list(block.args)
+            and list(block.last_op.operands) == list(gather.call.results)
+            and (flat := virtual_gather.flatten(gather.block, maps, limits))):
+        return flat, None, True, limits
     scales = {row.elementwise().scale_code for row in packs if row.mapping == "pack_fp8"}
     if (more or last is not gather or any(row.mapping != "pack_fp8" for row in packs) or len(scales) != 1
             or [value for row in packs for value in row.call.results] != list(gather.call.operands)
@@ -188,8 +194,7 @@ def gathered_windows(dispatches, gathers, design):
             or list(block.last_op.operands) != list(gather.call.results)):
         raise ValueError("a gather image takes the PACKs of its codes, all with one exponent and each on the port of its "
                          "place, and returns its tiles")
-    limits = virtual_gather.limits(design)
-    window = virtual_gather.window(gather.block, trace(gather.block), limits)
+    window = virtual_gather.window(gather.block, maps, limits)
     if window is None:
         raise ValueError("a gather image takes the windows of one image that fits its slots")
     return window, *scales, all("atlas.dense_rows" in row.function.attributes for row in packs), limits
@@ -598,9 +603,10 @@ def check_gather(image, abi, window, scale):
     from atlas_mlir_native.reference_eval.device import penguin
 
     model, _ = penguin()
+    binary = model.penguin_binary()
     for operands, expected in virtual_gather.numbered(window, scale):
         blank = [bytes([0x5d]) * len(tile) for tile in expected]
-        actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+        actual, timing = _execute_penguin(binary, image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
         if wrong := sum(a != b for a, b in zip(actual, expected, strict=True)):
             raise ValueError(f"{wrong} tiles of the gather image differ from the windows of its body")
     return timing

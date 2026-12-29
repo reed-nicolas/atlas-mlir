@@ -1,15 +1,16 @@
-"""One image that packs a BF16 image and gathers the windows of a convolution from its codes.
+"""Gather convolution windows from BF16 pixels or one column-major window from tiled FP8 codes.
 
 The scalar core lays the packed codes out in VMEM with zero padding and copies the codes of one window after another into
 a band of 32 rows, which goes out as complete tiles. The codes reach no address, no size, and no branch.
 """
 from dataclasses import dataclass, replace
+from itertools import chain
 from math import prod
 
 import numpy as np
 
 from .launch_link import SLOT_BYTES as SPACING  # A product image can share each tile's address.
-from .virtual_quantizer import BF16, FP8, PORT, SLOT, STATE, Builder
+from .virtual_quantizer import BF16, FP8, PORT, SLOT, STATE, Builder, _port
 
 CODES = PORT // 2  # the bytes of one tile of codes
 
@@ -66,6 +67,7 @@ class Window:
     after: tuple[int, int] | None = None
     spread: Spread | None = None
     cut: bool = False
+    column_major: bool = False  # One window covers the whole tiled matrix of codes.
 
     @property
     def across(self):
@@ -114,6 +116,8 @@ class Window:
     @property
     def slots(self):
         """The bytes of the codes, which wait in the stages if the image is cut, and of the padded image, in whole tiles."""
+        if self.column_major:  # A masked column start plus up to 31 more bytes from its tile.
+            return 0, max(CODES, self.whole + 1) + CODES
         room = self.plane + (self.channels - 1) * prod(self.padded) + self.reach + 1
         if self.cut:
             room = max(room, self.whole + self.size[1])
@@ -123,13 +127,18 @@ class Window:
     def words(self):
         """No fewer than the words of the image. A code takes one load and one store, with their addresses, and a channel
         takes the address of its plane."""
+        if self.column_major:
+            return 12 * self.size[0] * self.across + 150 * self.tiles[0] + 300
         return (6 * self.depth + 3 * self.channels + 600 + (220 * self.across if self.cut else 0)
                 + (8 * sum(self.spread.lines) if self.spread else 0))
 
     def fits(self, limits):
         slots, words, offsets = limits
         stages = self.across if self.cut else 1
-        return (sum(self.slots) + CODES * (stages + self.tiles[2]) <= slots and self.reach < offsets
+        tiles, reach = stages + self.tiles[2], self.reach
+        if self.column_major:  # One input and one output tile. The loop steps by a column and loads at row offsets.
+            tiles, reach = 2, max(self.size[0], (min(32, self.size[0]) - 1) * 32)
+        return (sum(self.slots) + CODES * tiles <= slots and reach < offsets
                 and 4 * self.words <= words and (self.spread is None or self.spread.fits()))
 
     def numbers(self):
@@ -139,6 +148,8 @@ class Window:
             tiles = np.arange(1, self.tiles[0] * CODES + 1).reshape(-1, self.across, 32, 32)
             lines = tiles.swapaxes(1, 2).reshape(-1, 32 * self.across)
             numbers = lines[:self.channels * self.size[0], :self.size[1]]
+            if self.column_major:
+                numbers = numbers.T
         image = np.pad(numbers.reshape(self.channels, *self.size),
                        ((0, 0), *zip(self.pad, self.after or self.pad)))
         rows = [image[:, y * self.stride[0]:, x * self.stride[1]:][
@@ -176,18 +187,41 @@ def _spread(found, maps):
                                         tuple((order[0] * grid[1] + order[1]).tolist())))
 
 
+def flatten(block, maps, limits):
+    """The second code starts column two. Check the inferred rectangle against every traced lane."""
+    if any(v.type.get_shape() != (32, 32) for v in block.args) or window_copy(block) is not None:
+        return None
+    maps = np.asarray(maps)
+    if not maps.size or maps.ndim != 3 or maps.shape[1:] != (32, 32):
+        return None
+    order = maps[:, 0, :].ravel()
+    height = int(np.argmax(order == 2))  # Also zero if the second column is missing.
+    if not height or not (width := int(np.count_nonzero(order)) // height):
+        return None
+    form = Window(1, (height, width), (height, width), (1, 1), (0, 0), (1, 1), cut=True, column_major=True)
+    if form.tiles == (len(block.args), 1, len(maps)) and form.fits(limits) and np.array_equal(form.numbers(), maps):
+        return form
+    return None
+
+
+def window_copy(block):
+    """Reserve the six-axis convolution copy for its PACKs even when it makes just one row."""
+    from merlin.compiler.interface.moves import copies
+
+    gathers = [op for op in block.ops if copies(op) and op.indexing_maps.data[0] != op.indexing_maps.data[1]]
+    return gathers[0] if len(gathers) == 1 and len(gathers[0].results[0].type.get_shape()) == 6 else None
+
+
 def window(block, maps, limits):
     """The windows that a body of static moves gathers, or None if no image within the LIMITS gathers them.
 
     MAPS are the numbers that Merlin traced through the body. The sizes read from its operations have to give them too.
     """
-    from merlin.compiler.interface.moves import copies
     from xdsl.dialects.tensor import InsertSliceOp
 
-    gathers = [op for op in block.ops if copies(op) and op.indexing_maps.data[0] != op.indexing_maps.data[1]]
-    if len(gathers) != 1 or len(shape := gathers[0].results[0].type.get_shape()) != 6 or shape[0] != 1:
+    gather = window_copy(block)
+    if gather is None or (shape := gather.results[0].type.get_shape())[0] != 1:
         return None
-    gather, = gathers
     access = gather.indexing_maps.data[0].data.results
     if len(access) != 4:
         return None
@@ -290,14 +324,15 @@ class Program(Builder):
 
 
 def program(entry, base, window, scale, dense, limits):
-    """The virtual program and its ports. The host writes DENSE tiles row by row, and an image writes column halves."""
+    """Gather FP8 codes directly, or PACK BF16 tiles from DENSE rows or column halves before gathering."""
     (count, rows, columns), (stride, _), (_, width) = window.tiles, window.stride, window.padded
     plane, spreads, out = prod(window.padded), window.spread, base + -(-count * PORT // SPACING) * SPACING
     b = Program()
     c = b.constant
-    stages = [b.slot('fp8', CODES // 4) for _ in range(window.across if window.cut else 1)]
+    flat = window.column_major
+    stages = [b.slot('fp8', CODES // 4) for _ in range(window.across if window.cut and not flat else 1)]
     codes, image = (b.slot('raw', size // 4) if size else None for size in window.slots)
-    band = [b.slot('fp8', CODES // 4) for _ in range(columns)]
+    band = [b.slot('fp8', CODES // 4) for _ in range(1 if flat else columns)]
 
     def clear(slot, size):
         words = 16 if size // 64 < limits[2] else 32  # a launch follows a loop whose count is in its comparison
@@ -378,7 +413,25 @@ def program(entry, base, window, scale, dense, limits):
 
     # A slot counts as written only by a counted fill, so it is cleared before its codes come.
     corner = window.pad[0] * width + window.pad[1]
-    if window.cut:
+    if flat:
+        clear(image, window.slots[1])
+        height, width = window.size
+        out = base + count * SPACING
+        for n in range(count):
+            y, x = (32 * p for p in divmod(n, window.across))
+            b.state, tile = b.op('virtual_dma_load_fp8', [b.state, c(base + n * SPACING), c(CODES)],
+                                 [STATE, 'i32', 'i32'], [STATE, FP8])
+            b.state = b.save(b.state, stages[0], tile, FP8)
+
+            def column(places):
+                index, cursor = places
+                source, target = b.mask(index, 31), b.mask(cursor, window.whole)
+                for lane in range(min(32, height - y)):
+                    b.write(image, 'sb', target, lane, b.read(stages[0], 'lbu', source, 32 * lane))
+                return [b.add(index, 1), b.add(cursor, height)]
+
+            b.repeat(min(32, width - x), [c(0), c(x * height + y)], column)
+    elif window.cut:
         clear(image, window.slots[1])
         b.repeat(count // window.across, [c(base), c(window.channels * window.size[0]), c(corner), c(0)], lines)
     else:
@@ -421,7 +474,7 @@ def program(entry, base, window, scale, dense, limits):
         for n, slot in enumerate(band):
             b.state, tile = b.op('virtual_restore', [b.state, slot], [STATE, SLOT], [STATE, FP8])
             store(b.add(address, SPACING * n), tile)
-        return b.add(address, SPACING * columns)
+        return b.add(address, CODES if flat else SPACING * columns)
 
     def gather(places):
         address, source, across, left = places
@@ -456,6 +509,23 @@ def program(entry, base, window, scale, dense, limits):
         return [address, *b.choose(b.cmp('ult', across, c(spreads.grid[1])), [within, across, down],
                                    [b.add(source, past), c(0), b.add(down, 1)])]
 
+    if flat:
+        blank()
+
+        def emit(places):
+            address, cursor = places
+            source = b.mask(cursor, max(CODES, window.whole + 1) // 4 - 8)
+            for word in range(8):
+                b.write(band[0], 'sw', c(0), 4 * word, b.read(image, 'lw', source, 4 * word))
+            return [send(address), b.add(cursor, 8)]
+
+        b.repeat(columns, [c(out), c(0)], emit)
+        abi = dict(schema='atlas.oot.tile-abi.v1', entry=entry,
+                   inputs=[_port(n, base + n * SPACING, 'fp8_e4m3fn') for n in range(count)],
+                   outputs=[_port(n, out + n * CODES, 'fp8_e4m3fn') for n in range(columns)],
+                   loop=dict(output_base=out, output_bytes=columns * CODES))
+        return b.module(b.state, abi), abi
+
     b.repeat(rows, [c(out), c(0), c(0), c(0 if spreads else prod(window.out))], spread if spreads else gather)
 
     def port(index, address, dtype, size, layout="row_major"):
@@ -471,12 +541,20 @@ def program(entry, base, window, scale, dense, limits):
 
 
 def numbered(window, scale):
-    """Runs that show where every code goes. Each gives the BF16 input tiles and the tiles of codes that they become.
+    """Number image lanes from one, one digit per run. Padding has number zero.
 
-    A code is one digit of its place in the image, counted from 1, and no digit is the zero of the padding. The places
-    of a cut image are those of its tiles. A lane beside the image holds a code too, which no tile may read. PACK takes the exponent byte 255 as 254.
+    For raw codes, sweep the low byte at every position and retain the higher digits to distinguish tiles.
     """
-    scale = min(scale, 254)
+    if window.column_major:
+        numbers = window.numbers()
+        places = np.arange(window.tiles[0] * CODES + 1)
+        digits = range(8, int(places[-1]).bit_length(), 8)
+        for values in chain((places >> bit for bit in digits), (places + byte for byte in range(256))):
+            lanes = values.astype(np.uint8)
+            lanes[0] = 0
+            yield [tile.tobytes() for tile in lanes[1:].reshape(-1, CODES)], [tile.tobytes() for tile in lanes[numbers]]
+        return
+    scale = min(scale, 254)  # PACK takes the exponent byte 255 as 254.
     codes = np.array([code for code in range(256) if 8 <= code & 127 < 127
                       and 0 < (code >> 3 & 15) - 7 + scale < 255], np.int64)
     values = (codes >> 7 << 15 | (codes >> 3 & 15) - 7 + scale << 7 | (codes & 7) << 4).astype(np.uint16)
