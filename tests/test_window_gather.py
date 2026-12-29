@@ -700,3 +700,23 @@ def test_the_ports_of_a_gather_come_from_the_linked_program():
           %d = func.call @other(%a) : ({tile}) -> {tile}
           return %c, %d : {tile}, {tile} }} }}""")).body.block
     assert gather_ports(block, {"gather": set()}) == {"gather": {("host", 1): (0, True), ("host", 0): (2, False)}}
+
+
+@pytest.mark.parametrize("height,width", [(11, 37), (49, 128)])
+def test_flatten_moves_codes_in_column_order(tmp_path, height, width):
+    form = virtual_gather.Flatten(height, width)
+    shape = SimpleNamespace(get_shape=lambda: (32, 32))
+    block = SimpleNamespace(args=[SimpleNamespace(type=shape)] * form.tiles[0], ops=())
+    numbers = form.numbers()
+    assert virtual_gather.flatten(block, numbers, LIMITS) == form
+    wrong = numbers.copy()
+    wrong[0, 0, 0] = wrong[0, 0, 1]
+    assert virtual_gather.flatten(block, wrong, LIMITS) is None
+    image, abi = gather(tmp_path, form)
+    native.check_gather(image, abi, form, None)
+
+
+def test_one_window_keeps_its_packs(tmp_path):
+    root, _ = _deploy(tmp_path, lambda: torch.nn.Sequential(torch.nn.Conv2d(3, 8, 3)), [(1, 3, 3, 3)])
+    for record in exact(root, root / "fixtures/1"):
+        assert record["placed"]["gathers"]["placed"] == 1
