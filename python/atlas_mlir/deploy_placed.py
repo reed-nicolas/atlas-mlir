@@ -691,16 +691,14 @@ class PlacedStages:
             path = directory / 'verification.json'
             return summary, (label, str(path), digest(path))
 
-        def joined(label, launch, calls, stored, names):
+        def joined(label, launch, calls, stored, names, packed):
             """Run one launch without interlocks and compare its transfers, and what it leaves, with its images run alone.
 
-            The host must write each tensor whole that no earlier image stores, that the loader does not place, and that does
-            not stand in an input of the program. The packaged run checks its values. The loads from such an input are not
-            compared, only what the launch makes of them. STORED holds {(address, bytes): data} of what earlier launches stored
-            and nothing has written since, and a tensor that this launch reads in place must be there. A tile in VMEM leaves
-            STORED once a launch writes over it, for example with tiles of its own. NAMES has the value that the host or a
-            launch last wrote at each port start, and the first one recorded at each place that the loader wrote. A launch that
-            reads another one there is refused, whatever its bytes.
+            STORED holds {(address, bytes): data} of what earlier launches stored or the host packed and nothing has
+            written since. A tensor that this launch reads in place must be there. PACKED gives the digests of the tiles
+            packed by the running application. NAMES has the value or public input rows last written at each port start,
+            and the first value recorded at each place that the loader wrote. Reading another is refused, whatever its bytes.
+            For loads straight from public inputs we compare only what the launch makes of them.
             """
             from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
@@ -727,7 +725,7 @@ class PlacedStages:
                 return [row for row in transfers if row[0] == 'store' or not in_input(row[1])]
 
             overwrite(host)
-            names.update((port['address'], value) for value, port in launch.inputs)
+            names.update((port['address'], port.get('source_rows', value)) for value, port in launch.inputs)
             for value, port in launch.constants:  # The loader writes each place once, so its first name stays.
                 names.setdefault(port['address'], value)
             for abi, values, (image, _, args, results, run) in zip(launch.ports, launch.values, calls, strict=True):
@@ -749,7 +747,8 @@ class PlacedStages:
                         raise Refusal(f'placed {label} launch reads a place that neither the host nor an earlier image wrote')
                     if initial.setdefault(place[address], data) != data and expected.get(place[address]) != data:
                         raise Refusal(f'placed {label} launch reads a tensor that differs from the stored one')
-                if any(names.get(port['address']) is not value for port, value in zip(abi['inputs'], values[:reads], strict=True)
+                if any(names.get(port['address']) != port.get('source_rows', value)
+                       for port, value in zip(abi['inputs'], values[:reads], strict=True)
                        if not in_input(port['address'])):
                     raise Refusal(f'placed {label} launch reads a tensor where another one lies')
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
@@ -757,6 +756,10 @@ class PlacedStages:
                     expected[place[address]] = data
                     initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
                 moved += moved_transfers(run['dma'], moves)
+            for _, port in (*launch.inputs, *launch.relayed):
+                at = port['address']
+                if 'source_rows' in port and packed.get(str(at)) != sha256(initial[at]).hexdigest():
+                    raise Refusal(f'placed {label} launch reads a tile the host packed incorrectly')
             kept = {at: data for (at, _), data in stored.items() if at in in_vmem - initial.keys()}
             # A tile can take the place of one that the launch read before, so what comes first in the launch lies on top.
             kept |= {at: initial.pop(at) for at in reversed([*initial]) if at in in_vmem}
@@ -783,6 +786,9 @@ class PlacedStages:
             if (not run.halted or run.halt != 'ecall' or actual != after
                     or others([(d['op'], d['addr'], d['vmem'], d['bytes']) for d in run.dma]) != others(moved)):
                 raise Refusal(f'placed {label} launch differs from its images run alone')
+            for _, port in launch.inputs:
+                if 'source_rows' in port:
+                    stored[port['address'], port['bytes']] = initial[port['address']]
             overwrite([(at, len(data)) for at, data in expected.items()])
             stored.update(((at, len(data)), data) for at, data in expected.items())
             left = dict(zip(kept, run.vmem, strict=True)) if kept else {}
@@ -911,7 +917,8 @@ class PlacedStages:
                 original = [call[3] for call in trace]
             calls, events, device, names = iter(trace), [], {}, {}
             for i, launch in enumerate(self.launches):
-                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, names)
+                packed = runtime['launches'][i].get('packed_sha256', {})
+                cycles, memory, transfers = joined(label, launch, [next(calls) for _ in launch.symbols], device, names, packed)
                 if cycles != runtime['launches'][i]['cycles']:
                     raise Refusal(f'placed {label} launch took other cycles than in the application')
                 strict.setdefault(i, []).append(memory)
