@@ -38,7 +38,7 @@ class Launch:
     inputs: tuple  # The (value, port) pairs that the host writes.
     outputs: tuple  # The (value, port) pairs that the host reads.
     constants: tuple = ()  # The (value, port) pairs that the loader writes.
-    relayed: tuple = ()  # The (value, port) pairs that an earlier launch stored in place, or that stand in an input.
+    relayed: tuple = ()  # The (value, port) pairs that stand in an input or were stored or packed earlier.
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
     lowered: tuple = ()  # Images that use bank 1 in place of bank 3.
@@ -211,12 +211,13 @@ class ConstantSlots:
     CONSTANTS holds the entry's constant arguments. A constant that two images read in other layouts, or as a tile and in
     the range of a loop, has a slot for each. The slots end at END, and a slot has its address once every launch is added.
     A tile whose rows stand in an input of the program is no part of a launch either, and WHERE has the place of each.
+    ROWS names the public input rows of whole tiles. PACKED says which of their readers fills the shared slot.
     MOVES has what `_can_move` returns for each image, and one that cannot move has no slots.
     """
 
     def __init__(self, constants, end, moves):
         self.constants, self.end, self.bytes, self.slots, self.moves = frozenset(constants), end, 0, {}, moves
-        self.where = {}
+        self.where, self.rows, self.packed = {}, {}, {}
 
     @property
     def base(self):
@@ -252,6 +253,37 @@ class ConstantSlots:
         for number, start, _, key in self._rows(calls, images):
             found[number][start] = self.base + self.slots[key] if key in self.slots else self.where.get(key[0][0], self.end)
         return found
+
+    def pack(self, groups, images, placed, end):
+        """Give equal tiles of public inputs one slot after the live ports. Only the first launch fills it."""
+        self.packed.clear()
+        uses, blocked = {}, set()
+        for number, addresses in placed.items():
+            for call, row in zip(groups[number], addresses, strict=True):
+                abi = images[symbol(call)][0].abi
+                if not any(value in self.rows for value in call.arguments):
+                    continue
+                pieces = {members[0]: (start, size) for start, size, members in _pieces(abi) if len(members) == 1}
+                for i, (value, port) in enumerate(zip(call.arguments, abi["inputs"], strict=True)):
+                    if value not in self.rows or "step" in port:
+                        continue
+                    key = self.rows[value], _form(port)
+                    if self.moves[symbol(call)] is None or pieces.get(i) != (port["address"], port["bytes"]):
+                        blocked.add(key)
+                    uses.setdefault(key, []).append((number, call, row, i))
+        for key, ports in uses.items():
+            _, form = key
+            launches = {n for n, *_ in ports}
+            if key in blocked or len(launches) < 2 or len({(n, row[i]) for n, _, row, i in ports}) != len(launches):
+                continue
+            size = form[2]
+            end = -(-end // SLOT_BYTES) * SLOT_BYTES
+            if end + size > self.base:
+                break
+            for number, call, row, i in ports:
+                row[i] = end
+                self.packed[call, i] = number == ports[0][0]
+            end += size
 
 
 def _keep(groups, images, moves):
@@ -409,7 +441,7 @@ def place_launches(groups, images, moves, slots=None):
     """
     kept = _keep(groups, images, moves)
     reads, last = _relayed(groups, images, moves)
-    live, placed = {}, {}
+    live, placed, end = {}, {}, 0
     for number, calls in enumerate(groups):
         if symbol(calls[0]) not in images:
             continue
@@ -435,11 +467,14 @@ def place_launches(groups, images, moves, slots=None):
             if not taken:
                 break
             base = -(-max(taken) // SLOT_BYTES) * SLOT_BYTES
-        if slots and any(end > slots.base for _, end in spans):
+        end = max(end, max((stop for _, stop in spans), default=0))
+        if slots and end > slots.base:
             raise ValueError(f"{slots.bytes} bytes of constants leave too little device memory for a launch")
         for call, image, at in zip(calls, members, placed[number], strict=True):
             live.update((value, (address, address + port["bytes"])) for value, port, address in zip(
                 call.results, image.abi["outputs"], at[len(call.arguments):], strict=True) if value in last)
+    if slots and slots.rows:
+        slots.pack(groups, images, placed, end)
     return placed, reads
 
 
@@ -732,8 +767,12 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
             if role == "inputs":
                 for i, (value, port) in enumerate(rows):
                     if value.owner not in calls and port["address"] not in kept:
-                        source = (relayed if (value, call) in reads or "step" in port else
-                                  constants if i in held else inputs)
+                        if slots and (call, i) in slots.packed:
+                            port["source_rows"] = slots.rows[value]
+                            source = inputs if slots.packed[call, i] else relayed
+                        else:
+                            source = (relayed if (value, call) in reads or "step" in port else
+                                      constants if i in held else inputs)
                         source.setdefault(port["address"], (value, port))
             else:
                 outputs += [(value, port) for value, port in rows if port["address"] not in kept and any(
