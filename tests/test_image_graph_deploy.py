@@ -138,7 +138,8 @@ def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
     for record in exact(out, out / "fixtures/1"):
         assert not record["placed"]["host_ops"] and record["positive"]["launch_count"] == 1
         assert record["random"]["result"] == "EXACT"
-        assert record["placed"]["launches"][0]["steps"] == [[[0, 64]]]  # The input is one tile.
+        steps, = record["placed"]["launches"][0]["steps"]
+        assert steps[0] == [0, 64]  # The input is one tile.
 
 
 @pytest.mark.parametrize("fault", (None, "overwritten"))
@@ -513,6 +514,7 @@ def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(c
         return text.replace(wait, "") if fault == "unwaited" else text.replace(copy, "").replace(wait, copy + wait)
 
     monkeypatch.setattr(authored_application, "_placed_source", last)
+    monkeypatch.setattr(authored_application, "_direct_launches", lambda *args: {})
     cases = [(torch.zeros(32, 32, dtype=torch.bfloat16),) for _ in range(2)]
     for seed, (x,) in enumerate(cases):
         x[31] = torch.randn(32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed))
@@ -537,7 +539,7 @@ class _Planes(torch.nn.Module):
         return self.linear(x).transpose(-1, -2)
 
 
-@pytest.mark.parametrize("module, name", [(lambda: _Apart(False), "_join_source"), (_Planes, "_turn_source")])
+@pytest.mark.parametrize("module, name", [(lambda: _Apart(True), "_join_source"), (_Planes, "_turn_source")])
 def test_deploy_refuses_an_output_that_reads_the_port_of_another_tile(tmp_path, monkeypatch, module, name):
     source, seen = getattr(authored_application, name), []
 
@@ -915,7 +917,7 @@ class _Apart(torch.nn.Module):
 
 
 @pytest.mark.parametrize("again", (False, True))
-def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, monkeypatch, again):
+def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch, again):
     """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
     write, launches = authored_application._placed_source, []
 
@@ -927,14 +929,33 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
     source = _source(tmp_path, module=lambda: _Apart(again), shapes=[(32, 32)])
     out = deploy(source.root, out=tmp_path / "deployment")
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
+    (first, _, made), (last, relayed, ports) = launches
+    if not again:
+        assert "join_outputs" not in driver
+        assert (first, last, len(made), relayed, ports) == ([], [], 1, [], [])
+        return
     # A later launch can write over the ports of the first one, so that one copies both of its tiles to memory.
     parts = driver.split("atlas_joined parts[] = {{")[1].split("}};")[0].split("}, {")
-    (first, _, made), (last, relayed, ports) = launches
     assert (first, last, len(made), len(relayed)) == ([], [0], 2, again) and set(relayed) <= set(made)
     assert [int(part.split(", ")[0]) for part in parts] == [0, *ports]
     # The kit names every port of a launch, also one that the host does not write.
     named = json.loads((out / "kit/application/deployment.json").read_text())["provider"]["reservations"]
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
+
+
+def test_a_loop_stores_its_tiles_in_the_public_output(tmp_path):
+    width = 66 * 32
+    out = _deploy_first(tmp_path, shapes=[(32, width)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(width, 64))))
+    record, = exact(out)
+    launch, = record["placed"]["launches"]
+    strides = []
+    for i, steps in enumerate(launch["steps"]):
+        abi = json.loads((out / f"kit/application/tiles/0/{i}/abi.json").read_text())
+        if "loop" in abi:
+            strides.extend(step for port, step in steps if port >= len(abi["inputs"]))
+    assert strides == [128] * 2
+    verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
 class _Line(torch.nn.Module):
@@ -1154,7 +1175,9 @@ def test_a_launch_loads_tiles_from_the_rows_of_the_input(tmp_path, monkeypatch, 
     out = _deploy_first(tmp_path, width=64, shapes=[(64, 64)])
     exact(out)
     launch, = json.loads((out / "check.json").read_text())["placed"]["launches"]
-    assert [step for steps in launch["steps"] for _, step in steps] == [128] * 4
+    inputs = [len(json.loads((out / f"kit/application/tiles/0/{i}/abi.json").read_text())["inputs"])
+              for i in range(len(launch["images"]))]
+    assert [step for steps, count in zip(launch["steps"], inputs, strict=True) for i, step in steps if i < count] == [128] * 4
     verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
