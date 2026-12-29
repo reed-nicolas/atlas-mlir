@@ -30,9 +30,9 @@ def _scale(op, positions):
     return lane.scale_code if lane.operation == "scaled_e4m3_rne" else None
 
 
-def _groups(ops):
-    """Connected BF16 moves, each group in operation order."""
-    parent = {op: op for op in ops if is_move(op) and op.results[0].type.element_type == bf16}
+def _groups(ops, element=bf16):
+    """Connected moves of one element type, each group in operation order."""
+    parent = {op: op for op in ops if is_move(op) and op.results[0].type.element_type == element}
 
     def find(op):
         while parent[op] is not op:
@@ -138,7 +138,7 @@ def _in_order(tiles, sources, cut):
 
 
 def pack_before_windows(module, limits):
-    """Let the PACKs of gathered tiles trade places with the moves that gather them, and return how many groups did.
+    """Let the PACKs of gathered tiles trade places with the moves that gather them, and return how many groups Atlas gathers.
 
     A fixed PACK works on each element alone and packs zero to zero, so it gives the same codes before a move and after
     it. The exponent of a live PACK is a peak over the tiles that it reads, so such a PACK stays where it is. The moves
@@ -202,6 +202,21 @@ def pack_before_windows(module, limits):
         for op in reversed(moves):
             if not any(value.uses for value in op.results):
                 Rewriter.erase_op(op)
+        regions += 1
+    # Maps that already move FP8 codes do not have a PACK to trade. Mark only an exact transpose into first rows.
+    for members in _groups(list(ir.entry_function(module).body.block.ops), FP8):
+        inside = set(members)
+        outputs = [v for op in members for v in op.results if any(use.operation not in inside for use in v.uses)]
+        if (not outputs or any("merlin.region" in op.attributes for op in members)
+                or len(outputs) * 32 > limits[0] or any(v.type.get_shape() != (32, 32) for v in outputs)):
+            continue
+        try:
+            body = computation(members, outputs)[1]
+            if virtual_gather.flatten(body.block, trace(body.block), limits) is None:
+                continue
+            mark(members, outputs, regions, "gather")
+        except InterfaceError:
+            continue
         regions += 1
     if regions:
         module.verify()
