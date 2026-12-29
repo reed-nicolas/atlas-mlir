@@ -714,12 +714,21 @@ def _runs(rows, capacity):
         return row.mapping == "pack_fp8" and all(use.operation in moves for use in row.call.results[0].uses)
 
     first, moves = 0, {row.call for row in rows if row.is_move}
+    flat = {row.call for row in rows if row.is_move and _flatten(row, capacity)}
     for end, row in enumerate(rows, 1):
         if (end == len(rows) or rows[end].unit != row.unit or rows[end].call.prev_op is not row.call
-                or row.is_move or packs(rows[end]) and not packs(row)
+                or row.is_move or rows[end].call in flat or packs(rows[end]) and not packs(row)
                 or row.mapping != rows[end].mapping and (_separate(row, capacity) or _separate(rows[end], capacity))):
             yield first, end
             first = end
+
+
+def _flatten(row, capacity):
+    from merlin.compiler.interface.moves import trace
+    from atlas_mlir_native.virtual_gather import flatten
+
+    limits = capacity["spill_bytes"], capacity["imem_bytes"] // 2, 2048
+    return flatten(row.block, trace(row.block), limits)
 
 
 def split_gathers(source, design):
@@ -731,8 +740,8 @@ def split_gathers(source, design):
     capacity = image_capacity(design)
     rows = dispatches(_to_plan(source, capacity))
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
-    return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
-               or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images)
+    return sum(not _flatten(gather, capacity) and (list(gather.call.operands) != [row.call.results[0] for row in packs]
+               or not all(value.has_one_use() for value in gather.call.operands)) for *packs, gather in images)
 
 
 def order_by_kind(rows, capacity):
