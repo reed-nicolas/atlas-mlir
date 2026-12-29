@@ -901,6 +901,50 @@ def _held_ports(results, join):
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
+def _short_ports(launch, slots, constants, views, input_rectangles, cleared, unread, join, rectangles, forwarded):
+    """Describe dead DRAM half lines. Inputs may omit only zeros. Stored lanes must have no device or host reader."""
+    from .compact_transfers import live_lines
+
+    def tile(value, port):
+        shape = value.type.get_shape()
+        size = port["bytes"]
+        return (len(shape) == 2 and shape[0] == 32 and size in (1024, 2048)
+                and port.get("logical_bytes", size) == size and "step" not in port)
+
+    def spec(write, port, rows, width):
+        size = port["bytes"]
+        return write, port["address"], size, live_lines(rows, width, size // 32, port["layout"] == "bf16_column_halves")
+
+    inputs = {port["address"] for abi in launch.ports for port in abi["inputs"]}
+    for value, port in launch.inputs:
+        if tile(value, port):
+            stride = port["bytes"] // 32
+            pieces = views.get(value, ())
+            used = sum(piece[-1] for piece in pieces) if pieces else 32 - cleared(value, port) // stride
+            rows, width = input_rectangles.get(value, (used, stride))
+            plan = spec(False, port, rows, width)
+            if plan[-1].bit_count() < port["bytes"] // 32:
+                yield plan
+    for value, port in launch.constants:
+        if not tile(value, port):
+            continue
+        data = _device_bytes(constants[slots[value]], port, 32)
+        mask = sum(1 << i for i in range(len(data) // 32) if any(data[i * 32:i * 32 + 32]))
+        if mask.bit_count() <= len(data) // 64:
+            yield False, port["address"], len(data), mask
+    for value, port in launch.outputs:
+        if not tile(value, port) or port["address"] in inputs or value in forwarded:
+            continue
+        stride = port["bytes"] // 32
+        if value in rectangles and all(use.operation is join for use in value.uses):
+            rows, width = rectangles[value]
+        else:
+            rows, width = 32 - unread(value, port) // stride, stride
+        plan = spec(True, port, rows, width)
+        if plan[-1].bit_count() < port["bytes"] // 32:
+            yield plan
+
+
 def _join_source(tiles, parts):
     """Join TILES, each a (port of the last launch or None, parameter), at PARTS as `joined_rows` returns them."""
     rows = [prod(tile.shape[:-1]) for _, tile in tiles]
@@ -997,6 +1041,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             return names
         record, = case.inputs
         types["input"] = Param("input", record.dtype.lower(), record.shape)
+        input_rectangles.update((v, (rows, cols)) for v, (_, _, rows, cols) in
+                                zip(values, _panel_places(record, panels)[2], strict=True))
         for value, standing in zip(values, _standing_panels(record, panels), strict=True):
             if standing and only_launched(value, images):
                 views[value] = [("input", *standing)]
@@ -1010,7 +1056,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     for v, name in slots.items():
         parameter(name, v)
     # A tile in VIEWS stands in other tensors, in pieces of (slot, first byte, bytes from row to row, rows).
-    views, live_rows = {}, {}
+    views, live_rows, input_rectangles = {}, {}, {}
     public = split(live, [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] == "input"])
     last, seen = block.last_op, {}
     returned = [Param("", str(v.type.element_type), v.type.get_shape()) for v in last.arguments]
@@ -1056,6 +1102,16 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     elif parts := regions.get(symbol(groups[-1][0]), {}).get("turned_rows"):
         join, join_source = groups.pop()[0], _turn_source
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
+    rectangles = {}
+    if join and join_source is _join_source:
+        for value, (_, _, rows, cols) in zip(join.arguments, parts[0], strict=True):
+            end, width = rectangles.get(value, (0, 0))
+            rectangles[value] = max(end, rows), max(width, cols)
+    elif join:
+        for index, first, rows, _, cols, _, _ in parts[1]:
+            value = join.arguments[index]
+            end, width = rectangles.get(value, (0, 0))
+            rectangles[value] = max(end, first + rows), max(width, 2 * cols)
     held = {}  # the ports of the last launch that keep a tile for the join
     lowered = {} if onchip else lower_loops(groups, images, moves, design)
     placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, moves, fixed)
@@ -1070,12 +1126,15 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             end = where[slot] + types[slot].nbytes
         fixed.where = {v: where[slot] + first for v, (slot, first, _) in standing.items()}
         placed, relayed = place_launches(groups, images, moves, fixed)
+    forwarded = {value for value, _ in relayed}
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
         launch = None if name in regions else link_launch(
-            group, images, design, fixed, placed.get(index), relayed, lowered)
+            group, images, design, fixed, placed.get(index), relayed, lowered, compact=None if onchip else
+            lambda launch: tuple(_short_ports(launch, slots, constants, views, input_rectangles, cleared,
+                                              lambda v, port: unread(v, port, group), join, rectangles, forwarded)))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:

@@ -812,3 +812,51 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
     assert routine(0x7B, range(1, 10), far)
     for step, stands in ((32, True), (far, True), (far + 32, False), (0, False), (-32, False)):
         assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands
+
+
+def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native.compact_transfers import live_lines, omitted
+    from atlas_mlir_native.launch_link import join_images
+
+    old = called(design, straight(blocks=1)).new
+    image = ("tile", old, dict(geometry={"input_base": DRAM},
+                               inputs=[dict(address=DRAM, bytes=SIZE)],
+                               outputs=[dict(address=DRAM + SIZE, bytes=SIZE)]))
+    ports = [[DRAM, DRAM + SIZE]]
+    mask = live_lines(5, 24, 64, True)
+    shape = ((False, DRAM, SIZE, mask),)
+    shortened = []
+    short = join_images([image], ports, design, shape, shortened)
+    assert tuple(shortened) == shape
+    dead = omitted(shape, False)
+    live = {DRAM + 32 * i for i in range(SIZE // 32)} - dead
+    data = bytes((at % 253 + 1) if (DRAM + at // 32 * 32) in live else 0 for at in range(SIZE))
+    poison = bytes(byte if byte else 0xff for byte in data)
+    original, expect = run_at(old, DRAM, data + b'\x6a' * SIZE, max_cycles=150_000)
+    assert original.halted and expect[SIZE:] == data
+
+    def verify(code):
+        run, actual = run_at(code, DRAM, poison + b'\x6a' * SIZE, max_cycles=150_000)
+        assert run.halted
+        loads = {row["addr"] for row in run.dma if row["op"] == "load"}
+        assert not loads & dead, "dead lane read"
+        assert loads == live, "wrong row count"
+        assert actual[SIZE:] == expect[SIZE:], "stale byte"
+
+    verify(short)
+    wrong = ((False, DRAM, SIZE, live_lines(4, 24, 64, True)),)
+    with pytest.raises(AssertionError, match="wrong row count"):
+        verify(join_images([image], ports, design, wrong))
+    with pytest.raises(AssertionError, match="dead lane read"):
+        verify(old)
+    stale = unpack(short)
+    line = next(index for index, word in enumerate(stale) if word & 0x707f == 0x2023)
+    stale[line] = 0x13
+    with pytest.raises(AssertionError, match="stale byte"):
+        verify(struct.pack(f"<{len(stale)}I", *stale))
+
+    shape = ((True, DRAM + SIZE, SIZE, mask),)
+    compact = join_images([image], ports, design, shape)
+    _, actual = run_at(compact, DRAM, data + b'\x6a' * SIZE, max_cycles=150_000)
+    assert actual[SIZE:] == bytes(byte or 0x6a for byte in data)

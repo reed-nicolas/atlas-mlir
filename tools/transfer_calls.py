@@ -139,7 +139,7 @@ def _routines(words):
     return calls, inside
 
 
-def written_out(words, once=False):
+def written_out(words, once=False, callers=None):
     """Return the words with each call replaced by what it calls, and the word that each of them comes from.
 
     The JAL and the JALR become NOPs, which take the same cycle. With ONCE the loops of a routine run once, so that the time
@@ -158,6 +158,8 @@ def written_out(words, once=False):
         origin.append(pc)
         if first := calls.get(pc - 1):
             body = [at for at, start in inside.items() if start == first]
+            if callers is not None and word != NOP:
+                callers.update((at, pc - 1) for at in range(len(flat), len(flat) + len(body)))
             single = once and word != NOP
             flat += [NOP if words[at] & 0x707F == _JALR or single and words[at] & 0x7F == _BRANCH else words[at] for at in body]
             origin += body if word != NOP else [*body[:-2], pc, pc]
