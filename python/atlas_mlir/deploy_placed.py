@@ -700,7 +700,7 @@ class PlacedStages:
             and the first value recorded at each place that the loader wrote. Reading another is refused, whatever its bytes.
             For loads straight from public inputs we compare only what the launch makes of them.
             """
-            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
+            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves, row_offset
             from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE, VMEM_FILL, run_at
 
@@ -708,7 +708,7 @@ class PlacedStages:
             # the same numbers.
             given = dict(zip(self.placed_inputs, map(raw, inputs))) if any(
                 'step' in port for _, port in launch.relayed) else {}
-            initial, expected, moved = dict(given), {}, []
+            initial, expected, moved, direct = dict(given), {}, [], set()
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
             in_vmem = set().union(*(launch.kept for launch in self.launches))
@@ -722,7 +722,13 @@ class PlacedStages:
                 return any(start <= address < start + len(data) for start, data in given.items())
 
             def others(transfers):
-                return [row for row in transfers if row[0] == 'store' or not in_input(row[1])]
+                public, rest = [], []
+                for row in transfers:
+                    if row[0] == 'store' and row[1] in direct:
+                        public.append(row)
+                    elif row[0] == 'store' or not in_input(row[1]):
+                        rest.append(row)
+                return rest, sorted(public)
 
             overwrite(host)
             names.update((port['address'], port.get('source_rows', value)) for value, port in launch.inputs)
@@ -752,10 +758,18 @@ class PlacedStages:
                        if not in_input(port['address'])):
                     raise Refusal(f'placed {label} launch reads a tensor where another one lies')
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
+                strided = {p['address']: (q['step'], p['layout'] == 'bf16_column_halves')
+                           for p, q in zip(image.abi['outputs'], abi['outputs'], strict=True) if 'staging' in q}
                 for address, data in stores:
-                    expected[place[address]] = data
-                    initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
-                moved += moved_transfers(run['dma'], moves)
+                    step, halves = strided.get(address, (0, False))
+                    for offset in range(0, len(data), 32 if step else len(data)):
+                        at = place[address] + (row_offset(offset, step, halves) if step else 0)
+                        part = data[offset:offset + 32] if step else data
+                        if step:
+                            direct.add(at)
+                        expected[at] = part
+                        initial.setdefault(at, bytes(byte ^ 255 for byte in part))
+                moved += moved_transfers(run['dma'], moves, strided)
             for _, port in (*launch.inputs, *launch.relayed):
                 at = port['address']
                 if 'source_rows' in port and packed.get(str(at)) != sha256(initial[at]).hexdigest():
@@ -789,8 +803,9 @@ class PlacedStages:
             for _, port in launch.inputs:
                 if 'source_rows' in port:
                     stored[port['address'], port['bytes']] = initial[port['address']]
-            overwrite([(at, len(data)) for at, data in expected.items()])
-            stored.update(((at, len(data)), data) for at, data in expected.items())
+            made = {(at, len(data)): data for at, data in expected.items() if at not in direct}
+            overwrite(made)
+            stored.update(made)
             left = dict(zip(kept, run.vmem, strict=True)) if kept else {}
             for place in [place for place, data in stored.items() if left.get(place[0], data) != data]:
                 del stored[place]
