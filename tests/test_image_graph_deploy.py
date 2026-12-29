@@ -915,7 +915,7 @@ class _Apart(torch.nn.Module):
 
 
 @pytest.mark.parametrize("again", (False, True))
-def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, monkeypatch, again):
+def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch, again):
     """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
     write, launches = authored_application._placed_source, []
 
@@ -927,9 +927,13 @@ def test_the_output_is_joined_from_the_ports_of_the_last_launch_only(tmp_path, m
     source = _source(tmp_path, module=lambda: _Apart(again), shapes=[(32, 32)])
     out = deploy(source.root, out=tmp_path / "deployment")
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
+    (first, _, made), (last, relayed, ports) = launches
+    if not again:
+        assert "join_outputs" not in driver
+        assert (first, last, len(made), relayed, ports) == ([], [], 1, [], [])
+        return
     # A later launch can write over the ports of the first one, so that one copies both of its tiles to memory.
     parts = driver.split("atlas_joined parts[] = {{")[1].split("}};")[0].split("}, {")
-    (first, _, made), (last, relayed, ports) = launches
     assert (first, last, len(made), len(relayed)) == ([], [0], 2, again) and set(relayed) <= set(made)
     assert [int(part.split(", ")[0]) for part in parts] == [0, *ports]
     # The kit names every port of a launch, also one that the host does not write.
