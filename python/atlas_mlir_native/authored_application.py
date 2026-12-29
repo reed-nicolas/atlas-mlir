@@ -167,10 +167,10 @@ def _align(size, alignment=64):
 
 
 def _layout(public_inputs, returns, constants, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None,
-            arena=b""):
+            arena=b"", direct_output=False):
     # Every image has its frame at one base, which is its lowest port. A looped image keeps its bias rows there, and
     # in a joined launch any port can come first.
-    base = min(port["address"] for image in ports for side in image for port in side)
+    base = min(port.get("staging", port["address"]) for image in ports for side in image for port in side)
     if any("source_rows" in port for inputs, _ in ports for port in inputs):
         # Packing the first port elsewhere can leave the next one partway into the first page.
         base -= base % DDR_ALIGNMENT
@@ -191,24 +191,30 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     # The read-only constants of the images end the DDR, and the window ends where they start.
     end = memory.end - len(arena)
     window = dict(address=base, bytes=end - base)
-    extent, reservations, image_rows, plans = 0, [], [], []
+    extent, reservations, image_rows, plans, written = 0, [], [], [], []
 
     for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
         folder = f"tiles/{index}"
-        # A tile whose rows stand in an input of the program is no part of the ports.
-        held = {i: p for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end and "step" not in p}
-        if any(p["address"] + p["bytes"] > (end if i in held else memory.end) for i, p in enumerate([*inputs, *outputs])):
+        # Keep the frame extent that the in-place addresses were computed from.
+        held = {i: dict(p, address=p["staging"], bytes=2048) if "staging" in p else p
+                for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end and "step" not in p}
+        if (any(p["address"] + p["bytes"] > end for p in held.values())
+                or any(p["address"] + p["bytes"] > memory.end for p in [*inputs, *outputs])):
             raise ValueError(f"a port of {folder} leaves the device window")
-        extent = max(extent, *(p["address"] + p["bytes"] - base for p in held.values()))
+        extent = max([extent, *(p["address"] + p["bytes"] - base for p in held.values())])
         reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"]) for i, p in held.items())
         image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
                                capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
                                upload_convention="counted_ensure_loaded"))
-        sizes = [p["bytes"] for p in outputs]
+        ranges = [(p["address"] + offset, 64) for p in outputs if "staging" in p
+                  for offset in range(0, p["bytes"], p["step"])]
+        written.extend(at for at, _ in ranges)
+        ranges += [(p["address"], p["bytes"]) for p in outputs if "staging" not in p]
+        sizes = [size for _, size in ranges]
         footprint = dict(output_bytes=sizes[0]) if len(set(sizes)) == 1 else dict(output_payload_bytes=sizes)
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
-                          output_addresses=[p["address"] for p in outputs], **footprint))
+                          output_addresses=[at for at, _ in ranges], **footprint))
         if packed := [i for i, port in enumerate(inputs) if "source_rows" in port]:
             plans[-1]["packed_inputs"] = packed
     cursor, allocations = _align(extent), []
@@ -230,8 +236,14 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     # The inputs follow the ports, so their places are known before the launches are linked.
     inputs = [dict(**public(slot, i, "input"), path=f"inputs/input_{i:03d}.bin")
               for i, slot in enumerate(public_inputs)]
+    outputs = [public(slot, i, "output") for i, slot in enumerate(returns)] if direct_output else None
     workspace = allocate("workspace", workspace_bytes, "application_workspace")
-    outputs = [public(slot, i, "output") for i, slot in enumerate(returns)]
+    if outputs is None:
+        outputs = [public(slot, i, "output") for i, slot in enumerate(returns)]
+    if direct_output:
+        output, = outputs
+        if output["bytes"] % 64 or sorted(written) != list(range(output["address"], output["address"] + output["bytes"], 64)):
+            raise ValueError("direct stores do not cover the public output")
     params, offsets = bytearray(), {}
     for slot, value in constants.items():
         offsets[slot] = len(params)
@@ -569,10 +581,11 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 
 
 def _publish(out, runtime, public, returns, constants, types, inputs, driver, images, ports, *,
-             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={}):
+             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={},
+             direct_output=False):
     placement, plans, workspace, params, offsets = _layout(public, returns, constants, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
-                                                         target_memory=target_memory, arena=arena)
+                                                         target_memory=target_memory, arena=arena, direct_output=direct_output)
     for row in placement["inputs"]:
         if row["id"] in last_steps:
             row["last_step"] = last_steps[row["id"]]
@@ -901,6 +914,53 @@ def _held_ports(results, join):
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
+def _output_rows(join, parts, size):
+    """Map exclusively returned tiles to rows that partition the output."""
+    destinations, spans = {}, []
+    for tile, (first, step, rows, width) in zip(join.arguments, parts, strict=True):
+        if (tile in destinations or any(use.operation is not join for use in tile.uses)
+                or tile.type.get_shape() != (32, 32) or str(tile.type.element_type) != "bf16"
+                or rows != 32 or width != 64 or not width <= step <= 1 << 19 or (first | step) % 32 or first < 0):
+            return {}
+        destinations[tile] = first, step
+        spans.extend(range(first, first + rows * step, step))
+    return destinations if not size % 64 and sorted(spans) == list(range(0, size, 64)) else {}
+
+
+def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity):
+    """Rewrite the fixed launch partition, committing only if every writer can move."""
+    launches, written = {}, set()
+    for index, addresses in placed.items():
+        calls, edited, places = groups[index], {}, [list(row) for row in addresses]
+        for call, row in zip(calls, places, strict=True):
+            name = symbol(call)
+            image, receipt = images[name]
+            inputs = len(call.arguments)
+            selected = {i: destinations[v] for i, v in enumerate(call.results) if v in destinations}
+            if not selected:
+                continue
+            if name in lowered:
+                return {}
+            moved = in_place(image, {inputs + i: step for i, (_, step) in selected.items()}, design)
+            outputs = list(moved.abi["outputs"])
+            for i, (first, step) in selected.items():
+                if outputs[i].get("step") != step:
+                    return {}
+                outputs[i] = dict(outputs[i], staging=row[inputs + i])
+                row[inputs + i] = base + first
+                written.add(call.results[i])
+            edited[name] = replace(moved, abi=dict(moved.abi, outputs=outputs)), receipt
+        if edited:
+            try:
+                launch = link_launch(calls, images | edited, design, fixed, places, relayed, lowered)
+            except ValueError:
+                return {}
+            if len(launch.code) > capacity:
+                return {}
+            launches[index] = launch
+    return launches if written == destinations.keys() else {}
+
+
 def _join_source(tiles, parts):
     """Join TILES, each a (port of the last launch or None, parameter), at PARTS as `joined_rows` returns them."""
     rows = [prod(tile.shape[:-1]) for _, tile in tiles]
@@ -1059,7 +1119,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     held = {}  # the ports of the last launch that keep a tile for the join
     lowered = {} if onchip else lower_loops(groups, images, moves, design)
     placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, moves, fixed)
-    if standing:
+    direct, output = {}, "out"
+    if fixed and placed:
         # The inputs follow the last port, see `_layout`.
         end = max(at + port["bytes"] for number, places in placed.items()
                   for call, row in zip(groups[number], places, strict=True) for abi in [images[symbol(call)][0].abi]
@@ -1069,15 +1130,29 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             where[slot] = _align(end)
             end = where[slot] + types[slot].nbytes
         fixed.where = {v: where[slot] + first for v, (slot, first, _) in standing.items()}
-        placed, relayed = place_launches(groups, images, moves, fixed)
+        if standing:
+            placed, relayed = place_launches(groups, images, moves, fixed)
+        if len(case.outputs) == 1 and case.outputs[0].dtype.lower() == "bf16" and join_source is _join_source and (
+                join in (None, last) or tuple(join.results) == tuple(last.arguments)):
+            record, = case.outputs
+            rows = parts[0] if join is not None else [(0, 64, 32, 64)]
+            if destinations := _output_rows(join if join is not None else last, rows, record.nbytes):
+                direct = _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations,
+                                          _align(end), capacity)
+                if direct and join is not None:
+                    types["out"] = Param("out", record.dtype.lower(), record.shape)
     for index, group in enumerate(groups):
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
-        launch = None if name in regions else link_launch(
+        launch = None if name in regions else direct.get(index) or link_launch(
             group, images, design, fixed, placed.get(index), relayed, lowered)
+        if index in direct and join is None:
+            i, = (i for i, (_, port) in enumerate(launch.outputs) if "staging" in port)
+            output = parameter(f"call_{index}_{i}", last.arguments[0])
+        copied_results = [] if launch is None else [(v, port) for v, port in launch.outputs if "staging" not in port]
         used, made = (op.arguments, op.results) if launch is None else (
-            [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
+            [v for v, _ in launch.inputs], [v for v, _ in copied_results])
         if launch is None:
             for v, pieces in zip(made, regions[name]["source_rows"], strict=True):
                 if pieces:
@@ -1087,7 +1162,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 continue
         reads = list(dict.fromkeys(slot for v in used for slot, *_ in views.get(v) or [(slots[v],)]))
         pointers = {slot: i for i, slot in enumerate(reads)}
-        writes = [parameter(f"call_{index}_{i}", v) for i, v in enumerate(made)]
+        numbers = range(len(made)) if launch is None else (
+            i for i, (_, port) in enumerate(launch.outputs) if "staging" not in port)
+        writes = [parameter(f"call_{index}_{i}", v) for i, v in zip(numbers, made, strict=True)]
         slots.update(zip(made, writes, strict=True))
         steps.append((entry, reads, writes, None))
         if launch is None:
@@ -1105,11 +1182,12 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
             entries.append((entry, params))
             calls.append(dict(placement="host"))
         else:
-            if index == final:
+            if index == final and not direct:
                 held = _held_ports(launch.outputs, join)
-            sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
+            visible = replace(launch, outputs=copied_results) if index in direct else launch
+            sources.append(_placed_source(entry, visible, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
-                                          [unread(v, port, group) for v, port in launch.outputs],
+                                          [unread(v, port, group) for v, port in copied_results],
                                           [[(pointers[slot], *piece) for slot, *piece in
                                             views.get(v) or [(slots[v], 0, None, None)]] for v in used],
                                           left=[i for i, (v, _) in enumerate(launch.outputs) if v in held]))
@@ -1124,8 +1202,8 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
             ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
-    returns = [slots[v] for v in last.arguments] if join is None else ["out"]
-    if join:
+    returns = [] if direct else [slots[v] for v in last.arguments] if join is None else ["out"]
+    if join is not None and not direct:
         record, = case.outputs
         types["out"] = Param("out", record.dtype.lower(), record.shape)
         tiles = [types[slots[v]] for v in join.arguments]
@@ -1138,9 +1216,10 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     graph = link_calls(steps, inputs=inputs, returns=returns)
     driver = static_driver(graph, inputs=inputs, returns=returns, types=types, entries=entries,
                            host_temporaries=temporaries, pointer_lists=True, results_in_place=True)
-    _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
+    _publish(out, data_root() / "runtime", public, [output] if direct else returns, constants, types, inputs, driver,
              [launch.code for launch in launches], ports, clock=clock, onchip=onchip, target_memory=None,
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
              identity={"placed_compile_sha256": identity}, arena=bytes(arena),
-             last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
+             last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None},
+             direct_output=bool(direct))
     return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles

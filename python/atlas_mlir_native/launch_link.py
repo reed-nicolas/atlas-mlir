@@ -51,7 +51,8 @@ class Launch:
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
-                        [[i, port["step"]] for i, port in enumerate(abi["inputs"]) if "step" in port] for abi in self.ports],
+                        [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
+                        for abi in self.ports],
                     lowered=list(self.lowered), sha256=sha256(self.code).hexdigest())
 
 
@@ -142,12 +143,19 @@ def _pieces(abi):
     return [(*piece, members) for piece, members in pieces.items()]
 
 
-def in_place(image, steps, design):
-    """Return IMAGE with words that load each input in STEPS from rows that lie that many bytes apart at any place.
+def row_offset(offset, step, halves):
+    row, column = divmod(offset, 64)
+    if halves:
+        half, row = divmod(offset // 32, 32)
+        column = half * 32 + offset % 32
+    return row * step + column
 
-    That takes an input that one call of the transfer routine loads, and no other word. The call gets a routine with the step,
-    and its delay slot completes the address if the LUI has no ADDI. The port gets the step, all its bytes from the first row
-    to the last one, and an address behind the others. Any other input keeps its port.
+
+def in_place(image, steps, design):
+    """Return IMAGE with words that transfer each port in STEPS at its row stride.
+
+    A strided tile needs one call of a transfer routine. The call gets a routine with the step,
+    and its delay slot completes the address if the LUI has no ADDI. A contiguous row-major store can move as it stands.
     """
     if not steps or _can_move("with rows apart", image, design) is None:
         return image
@@ -160,9 +168,18 @@ def in_place(image, steps, design):
     runs = {first for pc, first in calls.items() if words[pc + 1] == transfer.NOP}
     calls, inside = ({at: first for at, first in row.items() if first not in runs} for row in (calls, inside))
     new, end = words[:min(inside, default=0)], max(p["address"] + p["bytes"] for p in ports)
+    count = len(image.abi["inputs"])
     for i, step in steps.items():
         port, start = ports[i], ports[i]["address"]
+        halves = port["layout"] == "bf16_column_halves"
         tile = range(start, start + transfer.TILE, transfer.HALF)
+        if i >= count:
+            if port["bytes"] != transfer.TILE or sorted((at, kind.startswith("DMA_STORE")) for _, at, kind in before
+                    if start <= at < start + transfer.TILE) != [(at, True) for at in tile]:
+                continue
+            if step == transfer.LINE and not halves:
+                ports[i] = dict(port, step=step)
+                continue
         users = [constant for constant, places in loads.items() if {*tile} & {*places}]
         if len(users) != 1 or sorted(loads[users[0]]) != [*tile]:
             continue
@@ -173,13 +190,13 @@ def in_place(image, steps, design):
         end = -(-end // SLOT_BYTES) * SLOT_BYTES
         new[lui] = new[lui] & 0xFFF | end
         new[low[0] if low else call + 1] = transfer.completed(register)
-        forms[call] = step, port["layout"] == "bf16_column_halves"
-        for number, at in enumerate(tile):
-            half, row = divmod(number, 32) if forms[call][1] else divmod(number, 2)[::-1]
-            moved[at] = end + row * step + half * transfer.HALF
+        forms[call] = step, halves
+        moved.update((at, end + row_offset(at - start, step, halves)) for at in tile)
         ports[i] = dict(port, address=end, bytes=step * 31 + 64, step=step)
         end += ports[i]["bytes"]
-    if not forms or {*inside} != {*range(len(new), len(words))}:
+    if not forms:
+        return image if ports[count:] == image.abi["outputs"] else replace(image, abi=dict(image.abi, outputs=ports[count:]))
+    if {*inside} != {*range(len(new), len(words))}:
         return image
     for pc, first in calls.items():
         registers, *form = transfer.routine_form(words[first:], link := words[pc] >> 7 & 31)
@@ -189,7 +206,6 @@ def in_place(image, steps, design):
         new[pc] = transfer.call(link, routines[key] - pc)
     if 4 * len(new) > design.software["programming"]["image_capacity"]["imem_bytes"]:
         return image
-    count = len(image.abi["inputs"])
     try:
         result = replace(image, code=struct.pack(f"<{len(new)}I", *new),
                          abi=dict(image.abi, inputs=ports[:count], outputs=ports[count:]))
@@ -201,8 +217,8 @@ def in_place(image, steps, design):
         return image
     # The next call may be another one than the one that loads the tile, so each place in VMEM has to get the same half lines
     # in the same order, and has to be known.
-    right, place = [(at, moved.get(address, address)) for at, address in before], operator.itemgetter(0)
-    return result if None not in dict(right + after) and sorted(after, key=place) == sorted(right, key=place) else image
+    right, place = [(at, moved.get(address, address), kind) for at, address, kind in before], operator.itemgetter(0)
+    return result if all(at is not None for at, *_ in right + after) and sorted(after, key=place) == sorted(right, key=place) else image
 
 
 class ConstantSlots:
@@ -548,7 +564,7 @@ def _can_move(name, image, design):
 def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
-    MOVES takes (VMEM byte, address) for each half line of a DMA, or None in place of a byte that is not known.
+    MOVES takes (VMEM byte, address, operation) for each half line, or None in place of a VMEM byte that is not known.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
     Only a vector address may use a LUI in CHANGED.
 
@@ -631,7 +647,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
             found.append((constant, address))
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
-                moves += [(at, address + at - span[0]) for at in range(*span, 32)] if span else [(None, address)]
+                moves += [(at, address + at - span[0], name) for at in range(*span, 32)] if span else [(None, address, name)]
         elif unknown:
             seen, other = {}, (pc + 1, dict(registers), targets[pc], pc)
         elif pc in targets:
@@ -689,14 +705,18 @@ def move_ports(code, abi, moves, design):
     return words, addresses
 
 
-def moved_transfers(transfers, moves):
+def moved_transfers(transfers, moves, strided=()):
     """Return the DMAs that an image ran as (operation, address, VMEM address, bytes) at its launch addresses."""
     port, moved = _ports(moves), []
     for row in transfers:
         address, size = row["addr"], row["bytes"]
         if (found := port(address, size)) is None:
             raise ValueError(f"a DMA of {size} bytes at {address:#x} leaves its port")
-        moved.append((row["op"], found[2] + address - found[0], row["vmem"], size))
+        offset = address - found[0]
+        if found[0] in strided:
+            step, halves = strided[found[0]]
+            offset = row_offset(offset, step, halves)
+        moved.append((row["op"], found[2] + offset, row["vmem"], size))
     return moved
 
 

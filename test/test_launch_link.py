@@ -1,4 +1,5 @@
 """Join images made of a few real instruction words, and refuse the joins that would run wrong."""
+from dataclasses import dataclass
 import itertools
 import os
 from pathlib import Path
@@ -838,6 +839,30 @@ def test_an_image_that_uses_its_own_place_as_a_value_runs_alone(design, linked, 
     assert launch_groups(calls, images, 1 << 17, design)[:2] == [[calls[0]], [calls[1]]]
     line, = capsys.readouterr().out.splitlines()
     assert line.startswith("image b runs alone, word ") and line.endswith(f"{reader} reads its own place or a DRAM address")
+
+
+def test_a_strided_store_writes_both_halves_to_each_output_row(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    @dataclass
+    class Image:
+        code: bytes
+        abi: dict
+
+    plain = program(design, 1)
+    code, _, _ = launch_link._tool("call_blocks").call_blocks(design, plain.code)
+    moved = launch_link.in_place(Image(code, plain.abi), {1: 128}, design)
+    output = BASE + SLOT_BYTES
+    words = join_images([("direct", moved.code, moved.abi)], [[BASE, output]], design)
+    original = bytes(i // 32 for i in range(2048))
+    before = original.ljust(2 * SLOT_BYTES, b"\xff")
+    run, actual = run_at(words, BASE, before, max_cycles=200_000)
+    assert run.halt == "ecall"
+    expected = before[:SLOT_BYTES] + b"".join(
+        bytes([row]) * 32 + bytes([row + 32]) * 32 + b"\xff" * 64 for row in range(32))
+    assert actual == expected
+    assert sorted((d["addr"], d["bytes"]) for d in run.dma if d["op"] == "store") == [
+        (output + row * 128 + half, 32) for row in range(32) for half in (0, 32)]
 
 
 def test_images_with_calls_share_a_launch_and_a_stored_tensor(design, linked):

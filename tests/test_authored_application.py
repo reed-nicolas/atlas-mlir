@@ -19,7 +19,7 @@ from atlas_mlir.exactness.model_runtime import active_dram_prefix, check_immutab
 from atlas_mlir.exactness.penguin_model import IMAGE_MAX_CYCLES
 from atlas_mlir.image_graph import compile_host_region, native_host_binder
 from atlas_mlir.toolchain import data_root
-from atlas_mlir_native import launch_link
+from atlas_mlir_native import authored_application, launch_link
 from atlas_mlir_native.authored_host import (_ARGUMENT, _places, _row_steps, compile_region, compile_static_host, constant_results,
                                              constant_values, joined_rows, keep_roundings, source_rows, static_host_ir,
                                              turned_rows, without_zero_rows)
@@ -1079,6 +1079,22 @@ func.func @forward({", ".join(f"%{name}: {tile}" for name in names)}) -> ({tile}
     results = list(zip(block.args, names, strict=True))
     assert list(_held_ports(results, list(block.ops)[1]).values()) == ["joined", "twice"]
     assert list(_held_ports(results, block.last_op).values()) == ["returned"]
+
+
+@pytest.mark.parametrize("fault", (None, "stride", "missing", "twice", "reader"))
+def test_direct_output_requires_an_exclusive_partition(fault):
+    typ = "tensor<32x32xbf16>"
+    reader = f"  %read = func.call @read(%a) : ({typ}) -> {typ}" if fault == "reader" else ""
+    block = ir.entry_function(ir.parse(f"""
+func.func private @read({typ}) -> {typ}
+func.func @forward(%a: {typ}, %b: {typ}) -> ({typ}, {typ}) {{
+{reader}
+  func.return %a, %b : {typ}, {typ}
+}}""")).body.block
+    parts = [(0, 64 if fault == "stride" else 128, 32, 64),
+             (0 if fault == "twice" else 64, 128, 31 if fault == "missing" else 32, 64)]
+    rows = authored_application._output_rows(block.last_op, parts, 4096)
+    assert rows == ({} if fault else dict(zip(block.args, [(0, 128), (64, 128)], strict=True)))
 
 
 def test_the_code_of_a_launch_does_not_grow_with_its_ports():
