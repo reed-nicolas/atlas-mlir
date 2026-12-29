@@ -165,12 +165,12 @@ def _lowered_values(nodes, env, regions):
     return folded, source
 
 
-def gathered(nodes, env, regions, moves, raw, size):
+def gathered(nodes, env, regions, moves, raw, size, direct=()):
     """Return for each image of moves its cut, which is a captured value with its tiles and readers, and its codes.
 
     Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles of SIZE bytes
-    that zeros complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
-    tiles, and there is no cut.
+    that zeros complete, and returns what the captured PACKs of the moved tiles return. DIRECT gathers already read
+    complete code tiles and return the captured moves themselves.
     """
     _, source = _lowered_values(nodes, env, regions)
     constants = unnamed_constants(nodes, regions)
@@ -179,6 +179,10 @@ def gathered(nodes, env, regions, moves, raw, size):
         inside = [n for n in nodes if n.name in names]
         values = list(dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                                     if a.name not in names and a not in constants))
+        if symbol in direct:
+            outputs = [n for n in inside if any(user.name not in names for user in n.users)]
+            found[symbol] = (None, [raw(env[v]) for v in values], names), [raw(env[n]) for n in outputs]
+            continue
         packs = {user for n in inside for user in n.users if user.name not in names}
         tiles = [data[at:at + size].ljust(size, b'\0') for data in (raw(env[v]) for v in values)
                  for at in range(0, len(data), size)]
@@ -838,6 +842,7 @@ class PlacedStages:
 
         runs, scaled, exponents, now, deployed = {}, None, {}, {}, None
         arguments = list(self.arguments)
+        direct = {name for name in self.moves if self.images[name][0].abi['inputs'][0]['dtype'] == 'fp8_e4m3fn'}
         # No fixture holds what the random and the scaled inputs give, so their own replays decide.
         for label in ('positive', 'negative', *(['random'] if 'random' in record else []),
                       *(['scaled'] if self.lane_ports else [])):
@@ -889,7 +894,7 @@ class PlacedStages:
                 if changed:
                     raise Refusal(f'host calls that left no operation change their value: {changed}')
                 cuts = gathered(nodes, engine.env, self.regions, self.moves, raw,
-                                self.design.software['programming']['image_capacity']['slot_bytes'])
+                                self.design.software['programming']['image_capacity']['slot_bytes'], direct)
                 differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
                                             [(*cut, self.ports[image]) for image, (cut, _) in cuts.items() if cut[0] is not None])
                 for group, call in zip(self.groups, trace, strict=True):

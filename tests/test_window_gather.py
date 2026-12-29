@@ -291,9 +291,9 @@ def _deploy(path, build, shapes, spoil=None):
             spoil([op for op in ir.entry_function(module).walk() if REGION in op.attributes])
         return count
 
-    def compare(nodes, env, regions, moves, raw, size):
+    def compare(nodes, env, regions, moves, raw, size, direct=()):
         compared.append(bool(moves))
-        return gathered(nodes, env, regions, moves, raw, size)
+        return gathered(nodes, env, regions, moves, raw, size, direct)
 
     with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patch:
         torch.manual_seed(17)
@@ -700,3 +700,17 @@ def test_the_ports_of_a_gather_come_from_the_linked_program():
           %d = func.call @other(%a) : ({tile}) -> {tile}
           return %c, %d : {tile}, {tile} }} }}""")).body.block
     assert gather_ports(block, {"gather": set()}) == {"gather": {("host", 1): (0, True), ("host", 0): (2, False)}}
+
+
+@pytest.mark.parametrize("height,width", [(11, 37), (49, 128)])
+def test_flatten_moves_codes_in_column_order(tmp_path, height, width):
+    form = virtual_gather.Flatten(height, width)
+    shape = SimpleNamespace(get_shape=lambda: (32, 32))
+    block = SimpleNamespace(args=[SimpleNamespace(type=shape)] * form.tiles[0])
+    numbers = form.numbers()
+    assert virtual_gather.flatten(block, numbers, LIMITS) == form
+    wrong = numbers.copy()
+    wrong[0, 0, 0] = wrong[0, 0, 1]
+    assert virtual_gather.flatten(block, wrong, LIMITS) is None
+    image, abi = gather(tmp_path, form)
+    native.check_gather(image, abi, form, None)

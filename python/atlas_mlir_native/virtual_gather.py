@@ -217,6 +217,48 @@ def window(block, maps, limits):
     return None
 
 
+@dataclass(frozen=True)
+class Flatten:
+    """Read a tiled matrix in column order into the first rows of contraction tiles."""
+
+    height: int
+    width: int
+
+    @property
+    def tiles(self):
+        return -(-self.height // 32) * -(-self.width // 32), 1, -(-self.height * self.width // 32)
+
+    def numbers(self):
+        height, width = -(-self.height // 32), -(-self.width // 32)
+        matrix = np.arange(1, height * width * CODES + 1).reshape(height, width, 32, 32)
+        order = matrix.swapaxes(1, 2).reshape(32 * height, 32 * width)[:self.height, :self.width].T.ravel()
+        rows = np.zeros((self.tiles[2], 32, 32), dtype=np.int64)
+        rows[:, 0, :] = np.pad(order, (0, rows.shape[0] * 32 - len(order))).reshape(-1, 32)
+        return rows
+
+
+def flatten(block, maps, limits):
+    """Recognize the permutation by comparing every lane with the static move trace."""
+    if not block.args or any(v.type.get_shape() != (32, 32) for v in block.args):
+        return None
+    maps = np.asarray(maps)
+    if maps.ndim != 3 or maps.shape[1:] != (32, 32) or maps[:, 1:, :].any():
+        return None
+    order = maps[:, 0, :].ravel()
+    starts = np.flatnonzero(order == 2)
+    if len(starts) != 1 or not (height := int(starts[0])):
+        return None
+    width, rest = divmod(int(np.count_nonzero(order)), height)
+    form = Flatten(height, width)
+    dense = max(CODES, 1 << (max(1, form.tiles[2] * 32) - 1).bit_length())
+    words = 12 * height * -(-width // 32) + 150 * form.tiles[0] + 300
+    if (rest or form.tiles[0] != len(block.args) or form.tiles[2] != len(maps)
+            or dense + (form.tiles[0] + 2) * CODES + -(-height // CODES) * CODES > limits[0]
+            or height >= limits[2] or 4 * words > limits[1]):
+        return None
+    return form if np.array_equal(form.numbers(), maps) else None
+
+
 class Program(Builder):
     """The builder with its state threaded, slots declared first, and the loops whose path a launch can follow."""
 
@@ -289,8 +331,64 @@ class Program(Builder):
         return self.choose(self.cmp('ult', value, self.constant(most)), [value], [self.constant(most)])[0]
 
 
+def _flatten_program(entry, base, form):
+    """Transpose the live rectangle to a dense scratch slot, then store it in the padded contraction layout."""
+    count, _, tiles = form.tiles
+    out, length = base + count * SPACING, max(CODES, 1 << (tiles * 32 - 1).bit_length())
+    b = Program()
+    c = b.constant
+    sources = [b.slot('fp8', CODES // 4) for _ in range(count)]
+    # The scalar bound checker admits the whole masked range plus the last static byte offset.
+    room = length + -(-form.height // CODES) * CODES
+    stream, band = b.slot('raw', room // 4), b.slot('fp8', CODES // 4)
+    for n, slot in enumerate(sources):
+        b.state, tile = b.op('virtual_dma_load_fp8', [b.state, c(base + n * SPACING), c(CODES)],
+                             [STATE, 'i32', 'i32'], [STATE, FP8])
+        b.state = b.save(b.state, slot, tile, FP8)
+
+    def clear(place):
+        for word in range(8):
+            b.write(stream, 'sw', place[0], 4 * word, c(0))
+        return [b.add(place[0], 8)]
+
+    b.repeat(room // 32, [c(0)], clear)
+    across = -(-form.width // 32)
+    for group in range(across):
+        def channel(places):
+            index, cursor = places
+            for y in range(form.height):
+                byte = b.read(sources[(y // 32) * across + group], 'lbu', b.mask(index, 31), y % 32 * 32)
+                b.write(stream, 'sb', b.mask(cursor, length - 1), y, byte)
+            return [b.add(index, 1), b.add(cursor, form.height)]
+
+        b.repeat(min(32, form.width - group * 32), [c(0), c(group * 32 * form.height)], channel)
+    blank = b.op('virtual_vpu_splat', [], [], [BF16], 'bits = 0 : i32')
+    zero = b.op('virtual_raw_pack_fp8', [blank, c(127)], [BF16, 'i32'], [FP8])
+    b.state = b.save(b.state, band, zero, FP8)
+
+    def emit(places):
+        address, cursor = places
+        for word in range(8):
+            b.write(band, 'sw', c(0), 4 * word, b.read(stream, 'lw', b.mask(cursor, length // 4 - 8), 4 * word))
+        b.state, tile = b.op('virtual_restore', [b.state, band], [STATE, SLOT], [STATE, FP8])
+        b.state = b.op('virtual_dma_store_fp8', [b.state, tile, address, c(CODES)], [STATE, FP8, 'i32', 'i32'], [STATE])
+        return [b.add(address, CODES), b.add(cursor, 8)]
+
+    b.repeat(tiles, [c(out), c(0)], emit)
+
+    def ports(start, n, step):
+        return [dict(index=i, address=start + i * step, dtype='fp8_e4m3fn', layout='row_major', bytes=CODES)
+                for i in range(n)]
+
+    abi = dict(schema='atlas.oot.tile-abi.v1', entry=entry, inputs=ports(base, count, SPACING), outputs=ports(out, tiles, CODES),
+               loop=dict(output_base=out, output_bytes=tiles * CODES))
+    return b.module(b.state, abi), abi
+
+
 def program(entry, base, window, scale, dense, limits):
     """The virtual program and its ports. The host writes DENSE tiles row by row, and an image writes column halves."""
+    if isinstance(window, Flatten):
+        return _flatten_program(entry, base, window)
     (count, rows, columns), (stride, _), (_, width) = window.tiles, window.stride, window.padded
     plane, spreads, out = prod(window.padded), window.spread, base + -(-count * PORT // SPACING) * SPACING
     b = Program()
@@ -476,6 +574,15 @@ def numbered(window, scale):
     A code is one digit of its place in the image, counted from 1, and no digit is the zero of the padding. The places
     of a cut image are those of its tiles. A lane beside the image holds a code too, which no tile may read. PACK takes the exponent byte 255 as 254.
     """
+    if isinstance(window, Flatten):
+        count = window.tiles[0] * CODES
+        places, numbers, power = np.arange(1, count + 1), window.numbers(), 1
+        while power <= count:
+            lanes = (1 + places // power % 120).astype(np.uint8)
+            expected = np.where(numbers, 1 + numbers // power % 120, 0).astype(np.uint8)
+            yield ([tile.tobytes() for tile in lanes.reshape(-1, CODES)], [tile.tobytes() for tile in expected])
+            power *= 120
+        return
     scale = min(scale, 254)
     codes = np.array([code for code in range(256) if 8 <= code & 127 < 127
                       and 0 < (code >> 3 & 15) - 7 + scale < 255], np.int64)
