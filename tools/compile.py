@@ -46,7 +46,7 @@ BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "
 
 sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir.toolchain import bin_dir
-from atlas_mlir_native import virtual_gather
+from atlas_mlir_native import launch_link, virtual_gather
 from atlas_mlir_native.soc import MXU_FP8_POP, SOC
 from atlas_mlir_native.tile_abi import TileABI
 
@@ -175,11 +175,17 @@ def checked_input(source: Path, context: dict):
 
 
 def gathered_windows(dispatches, gathers, design):
-    """The windows that an image gathers, the exponent byte and layout of its PACKs, which are all that it holds, and its limits."""
+    """The gather, its input PACK scale and layout, and the image limits. A flatten takes FP8 inputs directly."""
     from merlin.compiler.interface.moves import trace
 
     (*packs, last), (gather, *more) = dispatches, gathers
     block = gather.call.parent
+    limits = virtual_gather.limits(design)
+    maps = trace(gather.block)
+    if (not more and not packs and list(gather.call.operands) == list(block.args)
+            and list(block.last_op.operands) == list(gather.call.results)
+            and (flat := virtual_gather.flatten(gather.block, maps, limits))):
+        return flat, None, True, limits
     scales = {row.elementwise().scale_code for row in packs if row.mapping == "pack_fp8"}
     if (more or last is not gather or any(row.mapping != "pack_fp8" for row in packs) or len(scales) != 1
             or [value for row in packs for value in row.call.results] != list(gather.call.operands)
@@ -188,8 +194,7 @@ def gathered_windows(dispatches, gathers, design):
             or list(block.last_op.operands) != list(gather.call.results)):
         raise ValueError("a gather image takes the PACKs of its codes, all with one exponent and each on the port of its "
                          "place, and returns its tiles")
-    limits = virtual_gather.limits(design)
-    window = virtual_gather.window(gather.block, trace(gather.block), limits)
+    window = virtual_gather.window(gather.block, maps, limits)
     if window is None:
         raise ValueError("a gather image takes the windows of one image that fits its slots")
     return window, *scales, all("atlas.dense_rows" in row.function.attributes for row in packs), limits
@@ -588,7 +593,7 @@ def check_calls(design, before, after, abi):
         raise ValueError("the image with calls moves other bytes")
 
 
-def check_gather(image, abi, window, scale):
+def check_gather(design, image, abi, window, scale):
     """Run a gather on images whose codes number their places, and compare every tile with the numbers of its body.
 
     The path of the image does not depend on its codes, so these runs show where it takes each code from, and all take the
@@ -597,10 +602,13 @@ def check_gather(image, abi, window, scale):
     from check_compiled_tile import _execute_penguin
     from atlas_mlir_native.reference_eval.device import penguin
 
+    if window.column_major:
+        launch_link._walk(image, abi, design, copies=True)
     model, _ = penguin()
+    binary = model.penguin_binary()
     for operands, expected in virtual_gather.numbered(window, scale):
         blank = [bytes([0x5d]) * len(tile) for tile in expected]
-        actual, timing = _execute_penguin(model.penguin_binary(), image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
+        actual, timing = _execute_penguin(binary, image, abi, operands, blank, model.IMAGE_MAX_CYCLES, 600)
         if wrong := sum(a != b for a, b in zip(actual, expected, strict=True)):
             raise ValueError(f"{wrong} tiles of the gather image differ from the windows of its body")
     return timing
@@ -797,7 +805,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             for row in (*acknowledged, *packed.values(), *binary_words.values()):
                 row.update({key: places[value] for key, value in row.items() if key == "word" or key.endswith("_word")})
         if gather:
-            abi["loop"]["cycles"] = check_gather(image, abi, *gather[:2])["cycles"]
+            abi["loop"]["cycles"] = check_gather(design, image, abi, *gather[:2])["cycles"]
         elif looped:
             # The model charges each short load, so a loop can pass its cycle limit only for that. It is refused here.
             timing = check_loop((work / "tile.mlir").read_text(), image, abi)
