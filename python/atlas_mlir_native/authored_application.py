@@ -166,11 +166,20 @@ def _align(size, alignment=64):
     return -(-size // alignment) * alignment
 
 
+class _PackedOverflow(ValueError):
+    """The shared input slots and the rest of the application do not fit together."""
+
+
 def _layout(public_inputs, returns, constants, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None,
             arena=b""):
     # Every image has its frame at one base, which is its lowest port. A looped image keeps its bias rows there, and
     # in a joined launch any port can come first.
     base = min(port["address"] for image in ports for side in image for port in side)
+    overflow = ValueError
+    if any("source_rows" in port for inputs, _ in ports for port in inputs):
+        overflow = _PackedOverflow
+        # Packing the first port elsewhere can leave the next one partway into the first page.
+        base -= base % DDR_ALIGNMENT
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
     memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
@@ -195,7 +204,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         # A tile whose rows stand in an input of the program is no part of the ports.
         held = {i: p for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end and "step" not in p}
         if any(p["address"] + p["bytes"] > (end if i in held else memory.end) for i, p in enumerate([*inputs, *outputs])):
-            raise ValueError(f"a port of {folder} leaves the device window")
+            raise overflow(f"a port of {folder} leaves the device window")
         extent = max(extent, *(p["address"] + p["bytes"] - base for p in held.values()))
         reservations.extend(dict(name=f"{folder}/{i}", address=p["address"], bytes=p["bytes"]) for i, p in held.items())
         image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
@@ -206,6 +215,8 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
                           output_addresses=[p["address"] for p in outputs], **footprint))
+        if packed := [i for i, port in enumerate(inputs) if "source_rows" in port]:
+            plans[-1]["packed_inputs"] = packed
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -238,7 +249,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
     if cursor + image_bytes > window["bytes"]:
         target = "device scratchpad" if onchip else "DDR window"
-        raise ValueError(f"OOT application and instruction images exceed the {target}")
+        raise overflow(f"OOT application and instruction images exceed the {target}")
     provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
                     window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
                     sys_clk_freq_hz=clock, images=image_rows, reservations=reservations)
@@ -564,10 +575,12 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
 
 
 def _publish(out, runtime, public, returns, constants, types, inputs, driver, images, ports, *,
-             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={}):
+             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={}, objects=()):
     placement, plans, workspace, params, offsets = _layout(public, returns, constants, types, images, ports, clock=clock,
                                                          workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
                                                          target_memory=target_memory, arena=arena)
+    for directory, rv64, entry, size in objects:
+        _host_objects(directory, rv64, entry, phases, members, temporary_bytes=size)
     for row in placement["inputs"]:
         if row["id"] in last_steps:
             row["last_step"] = last_steps[row["id"]]
@@ -856,19 +869,21 @@ def _standing_panels(record, panels):
             for panel, (top, left, valid, cols) in zip(panels, places, strict=True)]
 
 
-def _standing(block, regions, views, public):
-    """Return {tile: (input, first byte, bytes from row to row)} of the tiles whose rows stand whole in one PUBLIC input.
-
-    VIEWS has the rows of the panels of an input, and a host region says it of the tiles that it cuts. An input can also be
-    one tile itself. The branches of the routine reach over the ADDIs of a step of up to 512 KiB.
-    """
+def _input_rows(block, regions, views, public):
+    """The complete tiles whose pieces all come from public inputs."""
     rows = {v: [(slot, 0, 64, 32)] for v, slot in public.items()
             if v.type.get_shape() == (32, 32) and v.type.element_type.size == 2}
     rows |= views | {v: [(public.get(op.arguments[i]), *piece) for i, *piece in pieces]
                      for op in list(block.ops)[:-1] if symbol(op) in regions
                      for v, pieces in zip(op.results, regions[symbol(op)]["source_rows"], strict=True) if pieces}
-    return {v: (slot, first, step) for v, ((slot, first, step, count), *_) in rows.items()
-            if slot and 0 < step <= 1 << 19 and count == v.type.get_shape()[0] and not (first | step) % 32}
+    return {v: tuple(pieces) for v, pieces in rows.items()
+            if all(slot for slot, *_ in pieces) and sum(p[-1] for p in pieces) == v.type.get_shape()[0]}
+
+
+def _standing(rows):
+    """One transfer routine can step up to 512 KiB between aligned rows of one input."""
+    return {v: (slot, first, step) for v, ((slot, first, step, _), *rest) in rows.items()
+            if not rest and 0 < step <= 1 << 19 and not (first | step) % 32}
 
 
 def _split_source(record, panels, kept):
@@ -962,6 +977,15 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
 
     The scratchpad window holds the ports of one image at a time, so a launch there keeps one image.
     """
+    args = out, linked, images, regions, arguments, values, case, identity, design, clock, onchip, last_steps
+    try:
+        return _placed(*args, share=True)
+    except _PackedOverflow:
+        pass
+    return _placed(*args, share=False)
+
+
+def _placed(out, linked, images, regions, arguments, values, case, identity, design, clock, onchip, last_steps, *, share):
     from merlin.compiler.frontend import ir
     from merlin.runtime.abi import signature
     from merlin.runtime import link_calls
@@ -976,7 +1000,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     staged = max((g["register_bytes"] * g["result_registers"] for g in (image.abi["geometry"] for image, _ in images.values())),
                  default=1)
     launches, ports, sources = [], [], [_TRANSFER % staged + _MOVE]
-    temporaries = {}
+    temporaries, objects = {}, []
     members["image-graph.json"] = linked.with_name("image-graph.json").read_bytes()
 
     def parameter(name, value):
@@ -1028,7 +1052,11 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = None if onchip else ConstantSlots(
         [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"], deployment_ddr({})[0].end, moves)
-    standing = {} if onchip else _standing(block, regions, views, {v: slot for v, slot in slots.items() if slot in public})
+    if fixed:
+        fixed.rows = _input_rows(block, regions, views, {v: slot for v, slot in slots.items() if slot in public})
+    standing = _standing(fixed.rows) if fixed else {}
+    if fixed and not share:
+        fixed.rows.clear()
     images = images | {symbol(call): (in_place(images[symbol(call)][0], apart, design), images[symbol(call)][1])
                        for call in list(block.ops)[:-1] if symbol(call) in images
                        if (apart := {i: standing[v][2] for i, v in enumerate(call.arguments) if v in standing})}
@@ -1092,7 +1120,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
                     types[slot] = replace(types[slot], shape=(kept_rows, *v.type.get_shape()[1:]))
             rv64 = linked.parent / regions[name]["rv64_object"]
             temporaries[entry] = regions[name]["temporary_bytes"]
-            _host_objects(root / "rv64", rv64, entry, phases, members, temporary_bytes=temporaries[entry])
+            objects.append((root / "rv64", rv64, entry, temporaries[entry]))
             entries.append((entry, params))
             calls.append(dict(placement="host"))
         else:
@@ -1132,6 +1160,6 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
              [launch.code for launch in launches], ports, clock=clock, onchip=onchip, target_memory=None,
              calls=calls, phases=phases, members=members, implementation="\n".join(sources),
-             identity={"placed_compile_sha256": identity}, arena=bytes(arena),
+             identity={"placed_compile_sha256": identity}, arena=bytes(arena), objects=objects,
              last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
     return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles
