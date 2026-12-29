@@ -811,4 +811,4 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
     tile, = block.args
     assert routine(0x7B, range(1, 10), far)
     for step, stands in ((32, True), (far, True), (far + 32, False), (0, False), (-32, False)):
-        assert (tile in _standing(block, {}, {tile: [("x", 0, step, 32)]}, {})) is stands
+        assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands

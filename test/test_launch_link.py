@@ -188,6 +188,28 @@ def test_a_layout_change_between_images_ends_the_launch(design, linked):
     assert launch_groups(calls, images, 1 << 17, design) == [[call] for call in calls]
 
 
+@pytest.mark.parametrize("change", (None, "rows", "range", "fixed", "full"))
+def test_only_a_whole_movable_input_tile_gets_a_shared_slot(design, linked, change):
+    calls, images, _ = linked
+    groups = [calls[:1], calls[2:3], calls[3:]]
+    first, last = calls[0], calls[3]
+    moves = {"a": (set(), -1)}
+    slots = launch_link.ConstantSlots([], BASE + (1 if change == "full" else 2) * SLOT_BYTES, moves)
+    rows = (("x", 0, 70, 20), ("y", 64, 80, 12))
+    slots.rows = {first.arguments[0]: rows, last.arguments[0]: rows[::-1] if change == "rows" else rows}
+    if change == "range":
+        images["a"][0].abi["loop"] = dict(lhs_base=BASE, lhs_bytes=SLOT_BYTES)
+    if change == "fixed":
+        moves["a"] = None
+    placed, reads = place_launches(groups, images, moves, slots)
+    assert placed[0] == placed[2]
+    assert placed[0][0][0] == (BASE if change else BASE + SLOT_BYTES)
+    if not change:
+        a, b = (link_launch(groups[i], images, design, slots, placed[i], reads) for i in (0, 2))
+        assert len(a.inputs) == len(b.relayed) == 1 and not b.inputs
+        assert a.inputs[0][1]["source_rows"] == b.relayed[0][1]["source_rows"] == rows
+
+
 def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
     calls, images, _ = linked
     images["b"][0].abi["inputs"][0]["layout"] = "row_major"
