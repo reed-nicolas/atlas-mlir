@@ -180,6 +180,12 @@ def gathered_windows(dispatches, gathers, design):
 
     (*packs, last), (gather, *more) = dispatches, gathers
     block = gather.call.parent
+    limits = virtual_gather.limits(design)
+    maps = trace(gather.block)
+    if (not more and not packs and list(gather.call.operands) == list(block.args)
+            and list(block.last_op.operands) == list(gather.call.results)
+            and (flat := virtual_gather.flatten(gather.block, maps, limits))):
+        return flat, None, True, limits
     scales = {row.elementwise().scale_code for row in packs if row.mapping == "pack_fp8"}
     if (more or last is not gather or any(row.mapping != "pack_fp8" for row in packs) or len(scales) != 1
             or [value for row in packs for value in row.call.results] != list(gather.call.operands)
@@ -188,8 +194,7 @@ def gathered_windows(dispatches, gathers, design):
             or list(block.last_op.operands) != list(gather.call.results)):
         raise ValueError("a gather image takes the PACKs of its codes, all with one exponent and each on the port of its "
                          "place, and returns its tiles")
-    limits = virtual_gather.limits(design)
-    window = virtual_gather.window(gather.block, trace(gather.block), limits)
+    window = virtual_gather.window(gather.block, maps, limits)
     if window is None:
         raise ValueError("a gather image takes the windows of one image that fits its slots")
     return window, *scales, all("atlas.dense_rows" in row.function.attributes for row in packs), limits
