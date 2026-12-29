@@ -188,6 +188,61 @@ def test_a_layout_change_between_images_ends_the_launch(design, linked):
     assert launch_groups(calls, images, 1 << 17, design) == [[call] for call in calls]
 
 
+@pytest.mark.parametrize("change", (None, "rows", "range", "fixed", "full", "layout"))
+def test_only_a_whole_movable_input_tile_gets_a_shared_slot(design, linked, change):
+    calls, images, _ = linked
+    groups = [calls[:1], calls[2:3], calls[3:]]
+    first, last = calls[0], calls[3]
+    moves = {"a": (set(), -1)}
+    slots = launch_link.ConstantSlots([], BASE + (1 if change == "full" else 2) * SLOT_BYTES, moves)
+    rows = (("x", 0, 70, 20), ("y", 64, 80, 12))
+    slots.rows = {first.arguments[0]: rows, last.arguments[0]: rows[::-1] if change == "rows" else rows}
+    if change == "layout":
+        last.callee = calls[1].callee
+        images["b"] = program(design, 1), None
+        images["b"][0].abi["inputs"][0]["layout"] = "row_major"
+        moves["b"] = moves["a"]
+    if change == "range":
+        images["a"][0].abi["loop"] = dict(lhs_base=BASE, lhs_bytes=SLOT_BYTES)
+    if change == "fixed":
+        moves["a"] = None
+    placed, reads = place_launches(groups, images, moves, slots)
+    assert placed[0] == placed[2]
+    assert placed[0][0][0] == (BASE if change else BASE + SLOT_BYTES)
+    if not change:
+        # The launch order alone decides which reader fills the slot.
+        slots.pack(groups, images, dict(reversed(placed.items())), BASE + SLOT_BYTES)
+        a, b = (link_launch(groups[i], images, design, slots, placed[i], reads) for i in (0, 2))
+        assert len(a.inputs) == len(b.relayed) == 1 and not b.inputs
+        assert a.inputs[0][1]["source_rows"] == b.relayed[0][1]["source_rows"] == rows
+
+
+@pytest.mark.parametrize("room, shared", [(15 * 1024, False), (17 * 1024, True)])
+def test_the_shared_slot_must_fit_beside_the_application(tmp_path, monkeypatch, design, room, shared):
+    tile = "tensor<32x32xbf16>"
+    linked = tmp_path / "linked.mlir"
+    linked.write_text(f"""
+func.func private @a({tile}) -> {tile}
+func.func @main(%x: {tile}) -> ({tile}, {tile}) {{
+  %0 = func.call @a(%x) : ({tile}) -> {tile}
+  %1 = func.call @a(%x) : ({tile}) -> {tile}
+  func.return %0, %1 : {tile}, {tile}
+}}""")
+    image = program(design, 1)
+    image.abi["geometry"].update(tile_m=32, register_bytes=1024, result_registers=2)
+    image.abi["loop"] = dict(cycles=launch_link.IMAGE_MAX_CYCLES // 2 + 1)
+    for name in ("image-graph.json", "compile.json", "input.mlir", "abi.json", "program.bin"):
+        (tmp_path / name).touch()
+    arg = SimpleNamespace(dtype="bf16", shape=(32, 32), nbytes=2048)
+    case = SimpleNamespace(inputs=[arg], outputs=[arg, arg])
+    memory = SimpleNamespace(base=BASE - SLOT_BYTES, end=BASE + room)
+    monkeypatch.setattr(authored_application, "deployment_ddr", lambda _: (memory,))
+    (_, last), *_ = authored_application.publish_placed(
+        tmp_path / "out", linked, {"a": (image, tmp_path / "compile.json")}, {}, [dict(name="x", kind="input")],
+        [None], case, "test", design=design, clock=1, onchip=False, last_steps=[None])
+    assert bool(last.relayed) == shared and bool(last.inputs) != shared
+
+
 def test_a_constant_in_two_layouts_ends_no_launch(design, linked):
     calls, images, _ = linked
     images["b"][0].abi["inputs"][0]["layout"] = "row_major"
