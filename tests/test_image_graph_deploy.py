@@ -790,6 +790,79 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     assert ("atlas_phase_0(" in driver) == (width == 72)
 
 
+class _Repeated(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(32, 32, bias=False)
+
+    def forward(self, x, y):
+        tile = x[:, :32]
+        return (self.linear(y) + tile).cumsum(-2) + tile
+
+
+@pytest.mark.parametrize("fault", (None, "rows", "overwritten", "early", "stale", "digest"))
+def test_the_host_packs_input_rows_once_per_run(tmp_path, monkeypatch, fault):
+    write, check = authored_application._placed_source, PlacedStages._check_placed
+
+    def source(entry, launch, rows, cleared, unread, pieces, **more):
+        first = "source_rows" in launch.inputs[0][1]
+        if first and fault == "rows":
+            pieces[0][0] = (0, 2, 80, 32)
+        text = write(entry, launch, rows, cleared, unread, pieces, **more)
+        if first and fault == "stale":
+            start = "  int status = atlas_host_ensure_loaded"
+            assert start in text
+            text = text.replace(start, """
+  static int filled;
+  static uint8_t previous[2048];
+  void *slot = (void *)ports[0].address;
+  if (filled) memcpy(slot, previous, sizeof(previous));
+  else memcpy(previous, slot, sizeof(previous));
+  filled = 1;
+""" + start)
+        return text
+
+    def checked(self, context, gate):
+        first, last = self.launches
+        (value, port), = first.inputs
+        assert port["source_rows"] == (("x", 0, 80, 32),)
+        (other, read), = last.relayed
+        assert other is value and read["address"] == port["address"]
+        if fault == "early":
+            self.launches[0] = replace(first, inputs=(), relayed=(*first.relayed, *first.inputs))
+        if fault == "overwritten":
+            overlap = dict(port, address=port["address"] + 32, bytes=32)
+            self.launches[1] = replace(last, inputs=(*last.inputs, (value, overlap)))
+        return check(self, context, gate)
+
+    if fault == "digest":
+        read = deploy_placed._read
+
+        def corrupted(path):
+            record = read(path)
+            if path.name == "runtime.json" and "negative" in path.parts:
+                packed = record["launches"][-1]["packed_sha256"]
+                packed[next(iter(packed))] = "0" * 64
+            return record
+
+        monkeypatch.setattr(deploy_placed, "_read", corrupted)
+    monkeypatch.setattr(authored_application, "_placed_source", source)
+    monkeypatch.setattr(PlacedStages, "_check_placed", checked)
+    case = dict(module=_Repeated, shapes=[(32, 40), (32, 32)])
+    if not fault:
+        exact(_deploy_first(tmp_path, **case))
+        return
+    if fault in ("rows", "stale"):
+        with pytest.raises(Refusal, match="bound model execution refused"):
+            _deploy_first(tmp_path, **case)
+        reason = "positive execution differs" if fault == "rows" else "negative byte flip did not influence"
+        assert reason in (tmp_path / "deployment/exact.log").read_text()
+    else:
+        reason = "host packed incorrectly" if fault == "digest" else "no earlier launch stored this tensor"
+        with pytest.raises(Refusal, match=reason):
+            _deploy_first(tmp_path, **case)
+
+
 class _Joined(torch.nn.Module):
     """A product reads 20 rows of an input and after them 24 rows that a launch made."""
 
