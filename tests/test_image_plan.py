@@ -339,6 +339,7 @@ def test_a_gather_is_judged_in_the_order_of_the_images(tmp_path, monkeypatch):
     capacity = {"separate_port_types": ["i32"]}
     monkeypatch.setattr(image_graph, "dispatches", _named_rows)
     monkeypatch.setattr(image_graph, "image_capacity", lambda design: capacity)
+    monkeypatch.setattr(image_graph, "_flatten", lambda row, capacity: None)
     assert list(image_graph._runs(_named_rows(image_graph._to_plan(source)), capacity)) == [(0, 1), (1, 2), (2, 3), (3, 5)]
     assert list(image_graph._runs(_named_rows(image_graph._to_plan(source, capacity)), capacity)) == [(0, 1), (1, 2), (2, 5)]
     assert not image_graph.split_gathers(source, None)

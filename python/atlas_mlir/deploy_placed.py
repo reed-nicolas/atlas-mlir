@@ -170,8 +170,10 @@ def gathered(nodes, env, regions, moves, raw, size):
 
     Such an image packs before it moves. It reads the elements of the value in memory order, as whole tiles of SIZE bytes
     that zeros complete, and returns what the captured PACKs of the moved tiles return. If it reads several values, they are its
-    tiles, and there is no cut.
+    tiles, and there is no cut. A move of FP8 tiles already returns codes and needs no PACK.
     """
+    import torch
+
     _, source = _lowered_values(nodes, env, regions)
     constants = unnamed_constants(nodes, regions)
     found = {}
@@ -179,6 +181,10 @@ def gathered(nodes, env, regions, moves, raw, size):
         inside = [n for n in nodes if n.name in names]
         values = list(dict.fromkeys(a for n in inside for a in map(source, n.all_input_nodes)
                                     if a.name not in names and a not in constants))
+        if values and all(env[v].dtype == torch.float8_e4m3fn for v in values):
+            outputs = [n for n in inside if any(user.name not in names for user in n.users)]
+            found[symbol] = (None, [raw(env[v]) for v in values], names), [raw(env[n]) for n in outputs]
+            continue
         packs = {user for n in inside for user in n.users if user.name not in names}
         tiles = [data[at:at + size].ljust(size, b'\0') for data in (raw(env[v]) for v in values)
                  for at in range(0, len(data), size)]
