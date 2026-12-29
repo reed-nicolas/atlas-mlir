@@ -171,6 +171,9 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     # Every image has its frame at one base, which is its lowest port. A looped image keeps its bias rows there, and
     # in a joined launch any port can come first.
     base = min(port["address"] for image in ports for side in image for port in side)
+    if any("source_rows" in port for inputs, _ in ports for port in inputs):
+        # Packing the first port elsewhere can leave the next one partway into the first page.
+        base -= base % DDR_ALIGNMENT
     if onchip and target_memory is not None:
         raise ValueError("external DDR profiles require a board deployment")
     memory = SOC.memory_region("atlas_data") if onchip else deployment_ddr({"target_memory": target_memory})[0]
@@ -206,6 +209,8 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
                           output_addresses=[p["address"] for p in outputs], **footprint))
+        if packed := [i for i, port in enumerate(inputs) if "source_rows" in port]:
+            plans[-1]["packed_inputs"] = packed
     cursor, allocations = _align(extent), []
 
     def allocate(name, count, role):
@@ -856,19 +861,21 @@ def _standing_panels(record, panels):
             for panel, (top, left, valid, cols) in zip(panels, places, strict=True)]
 
 
-def _standing(block, regions, views, public):
-    """Return {tile: (input, first byte, bytes from row to row)} of the tiles whose rows stand whole in one PUBLIC input.
-
-    VIEWS has the rows of the panels of an input, and a host region says it of the tiles that it cuts. An input can also be
-    one tile itself. The branches of the routine reach over the ADDIs of a step of up to 512 KiB.
-    """
+def _input_rows(block, regions, views, public):
+    """The complete tiles whose pieces all come from public inputs."""
     rows = {v: [(slot, 0, 64, 32)] for v, slot in public.items()
             if v.type.get_shape() == (32, 32) and v.type.element_type.size == 2}
     rows |= views | {v: [(public.get(op.arguments[i]), *piece) for i, *piece in pieces]
                      for op in list(block.ops)[:-1] if symbol(op) in regions
                      for v, pieces in zip(op.results, regions[symbol(op)]["source_rows"], strict=True) if pieces}
-    return {v: (slot, first, step) for v, ((slot, first, step, count), *_) in rows.items()
-            if slot and 0 < step <= 1 << 19 and count == v.type.get_shape()[0] and not (first | step) % 32}
+    return {v: tuple(pieces) for v, pieces in rows.items()
+            if all(slot for slot, *_ in pieces) and sum(p[-1] for p in pieces) == v.type.get_shape()[0]}
+
+
+def _standing(rows):
+    """One transfer routine can step up to 512 KiB between aligned rows of one input."""
+    return {v: (slot, first, step) for v, ((slot, first, step, _), *rest) in rows.items()
+            if not rest and 0 < step <= 1 << 19 and not (first | step) % 32}
 
 
 def _split_source(record, panels, kept):
@@ -1028,7 +1035,9 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     # The loader writes each constant of an image once, and the scratchpad has no room beside the live ports.
     fixed = None if onchip else ConstantSlots(
         [v for v, arg in zip(block.args, arguments, strict=True) if arg["kind"] != "input"], deployment_ddr({})[0].end, moves)
-    standing = {} if onchip else _standing(block, regions, views, {v: slot for v, slot in slots.items() if slot in public})
+    if fixed:
+        fixed.rows = _input_rows(block, regions, views, {v: slot for v, slot in slots.items() if slot in public})
+    standing = _standing(fixed.rows) if fixed else {}
     images = images | {symbol(call): (in_place(images[symbol(call)][0], apart, design), images[symbol(call)][1])
                        for call in list(block.ops)[:-1] if symbol(call) in images
                        if (apart := {i: standing[v][2] for i, v in enumerate(call.arguments) if v in standing})}
