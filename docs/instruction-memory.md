@@ -37,8 +37,9 @@ The DMA order check refuses a routine that returns before its own transfers are 
 
 The second is `call_runs` in `tools/call_runs.py`. In an image with such calls, it keeps one copy of a run of words that
 repeats, if that saves 16 words or more, between the last word and the routines, and calls it with a `NOP` in the slot. A
-run holds a loop whole or not at all. It holds no call of a routine and no DRAM address, since the linker changes these.
-Each call takes four more cycles. The build stops unless the image has exactly the words from before once each run stands
+run holds a loop whole or not at all. It can call transfer routines. Each caller passes any complete DRAM addresses in
+unused registers, so the linker still relocates them separately. A run takes four extra cycles per call and two per
+address. The build stops unless the image has exactly the words from before once each run stands
 in the places of its calls again. An image in which a call breaks a delay floor stays without runs.
 
 `tools/transfer_calls.py` admits these two forms and no other `JALR`, and the delay, DMA order, and launch checks follow a

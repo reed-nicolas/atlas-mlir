@@ -8,7 +8,7 @@ first word, and it returns by `JALR x0, link, 1`, since the link names that slot
 completes the address in DRAM.
 
 A run is a part of the program that stands there once and is called wherever it belongs (call_runs.py). `JAL link` with a NOP
-in the delay slot enters it, and it returns as a routine does. It holds no call itself.
+in the delay slot enters it, and it returns as a routine does. A run may call a transfer routine, but never another run.
 
 A tool that follows an image writes the calls out first, and then needs no rule for a call or a return.
 """
@@ -108,13 +108,15 @@ def _routines(words):
         if not good:
             raise ValueError(f"word {pc}: {why}")
 
+    links = {}
     for pc, first in calls.items():
         body, slot = words[max(first, 0):], words[pc + 1:pc + 2]
         if run := slot == [NOP]:
+            links[first] = words[pc] >> 7 & 31
             last = min((at for at in returns if at >= first), default=first - 2)
             body = body[:last + 2 - first]
-            need(body[-1:] == [NOP] and last - 1 not in jumps and not calls.keys() & {*range(first, last)}, pc,
-                 "a JAL that links calls no run")
+            need(body[-1:] == [NOP] and last - 1 not in jumps and not any(
+                at in calls and words[at + 1:at + 2] == [NOP] for at in range(first, last)), pc, "a JAL that links calls no run")
         else:
             need(len(body) >= SIZE, pc, "a JAL that links calls no routine")
             registers, *form = routine_form(body, words[pc] >> 7 & 31)
@@ -134,6 +136,10 @@ def _routines(words):
     for pc in returns:
         need(pc in inside, pc, "JALR target is unknown")
     for pc, target in jumps.items():
+        if pc in calls and pc in inside:
+            # A transfer inside a run must preserve its caller's return address.
+            registers, *_ = routine_form(words[target:], words[pc] >> 7 & 31)
+            need(links[inside[pc]] not in registers, pc, "a transfer uses its caller's link")
         need(pc in calls or inside.get(pc) == inside.get(target), pc, "a jump into or out of a routine")
         need(target - 1 not in calls and target - 1 not in returns, pc, "a jump to the delay slot of a call")
     return calls, inside
@@ -149,9 +155,20 @@ def written_out(words, once=False):
     if not any(word & 0x707F == _JALR for word in words):
         return list(words), range(len(words))
     calls, inside = _routines(words)
+    # Expand transfers first. That leaves each run with just its own branches.
+    runs = {first for pc, first in calls.items() if words[pc + 1] == NOP}
+    if any(inside.get(pc) in runs for pc in calls):
+        flat, origin = _expand(words, calls, inside, once, runs)
+        flat, places = written_out(flat, once)
+        return flat, [origin[at] for at in places]
+    return _expand(words, calls, inside, once, set())
+
+
+def _expand(words, calls, inside, once, keep):
+    calls = {pc: first for pc, first in calls.items() if first not in keep}
     flat, origin, starts = [], [], {}
     for pc, word in enumerate(words):
-        if pc in inside:
+        if pc in inside and inside[pc] not in keep:
             continue
         starts[pc] = len(flat)
         flat.append(NOP if pc in calls else word)

@@ -295,11 +295,18 @@ def test_equal_runs_have_one_copy(design):
 
 @pytest.mark.parametrize("low", [[], [addi(7, 7, 0x400), addi(7, 7, 0x400)]], ids=("a LUI", "a LUI and an ADDI"))
 def test_a_run_holds_no_address_that_the_linker_changes(design, low):
-    """The rounds load one block by one address, and each of its words stays at its place."""
+    """An address can move to an argument, but the linker must still see one LUI per load."""
     new = shared(design, rounds(lambda at: [lui(4, 8), lui(7, DRAM >> 12), *low, delay(8), move(LOAD, 0), wait(0), *BODY]))
-    was, inside = unpack(new.old), min(row["word"] for row in new.runs)
-    kept = [pc for pc, word in enumerate(was) if word & 0xFFF in (7 << 7 | 0x37, 7 << 7 | 0x13, 0x6F | was[-2] >> 8 & 0xF80)]
-    assert len(kept) >= 32 and all(new.places[pc] < inside for pc in kept)
+    inside = min(row["word"] for row in new.runs)
+
+    def addresses(words):
+        return [pc for pc, word in enumerate(words) if word & 0x7F == 0x37 and word >= DRAM]
+
+    kept = addresses(new.words)
+    assert len(kept) == len(addresses(unpack(new.old))) >= 8
+    assert all(pc < inside for pc in kept)
+    assert not any(word & 0xFFFFF == 7 << 15 | 7 << 7 | 0x13 and word >> 20 for word in new.words[inside:])
+
 
 
 @pytest.mark.parametrize("block, words", [
@@ -812,3 +819,54 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
     assert routine(0x7B, range(1, 10), far)
     for step, stands in ((32, True), (far, True), (far + 32, False), (0, False), (-32, False)):
         assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands
+
+
+def test_a_shared_run_passes_each_address_to_its_transfer(design):
+    """The same load into one slot from each of four tiles. A wrong address can hide behind the last load."""
+    def load(i):
+        address = DRAM + i % 4 * SIZE
+        return [lui(7, address + 0x800 >> 12), addi(7, 7, address), lui(4, 8), delay(8), move(LOAD, 0), wait(0)]
+
+    new = shared(design, rounds(load))
+    assert len(unpack(new.old)) - len(new.words) >= 16
+    # Point the outer link and its return at the register the inner call overwrites.
+    from transfer_calls import _routines
+    calls, inside = _routines(new.words)
+    inner = next(at for at in calls if at in inside)
+    target, link = inside[inner], new.words[inner] >> 7 & 31
+    changed = new.words.copy()
+    for at, first in calls.items():
+        if first == target:
+            changed[at] = changed[at] & ~0xF80 | link << 7
+    last = max(at for at in inside if inside[at] == target) - 1
+    changed[last] = changed[last] & ~0xF8000 | link << 15
+    with pytest.raises(ValueError, match="caller.s link"):
+        check_runs(design, new.old, pack(design, changed))
+    # Corrupt the upper and lower parts of a passed address separately.
+    pc = next(i for i, w in enumerate(new.words) if w & 0x7F == 0x37 and w >= DRAM and w >> 7 & 31 != 7)
+    for at in (pc, pc + 1):
+        changed = new.words.copy()
+        changed[at] ^= 1 << 31
+        with pytest.raises(ValueError, match="another word"):
+            check_runs(design, new.old, pack(design, changed))
+
+
+def test_inputs_of_one_shared_transfer_can_stand_in_rows(design):
+    from atlas_mlir_native import launch_link
+    from merlin.runtime.device_image import DeviceImage
+
+    loads = []
+    for i in range(4):
+        address = DRAM + i * SIZE
+        loads += [lui(7, address + 0x800 >> 12), addi(7, 7, address), lui(4, 8), delay(8), move(LOAD, 0), wait(0),
+                  *[addi(5, 5, at) for at in range(16)]]
+    code = called(design, straight(blocks=0, last=loads)).new
+    code, runs, _ = call_runs(design, code, DRAM)
+    assert any(run["calls"] == 4 for run in runs)
+    abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
+    abi["inputs"] = [dict(port, layout="row_major") for port in abi["inputs"]]
+    image = DeviceImage(code=code, abi=abi, record={}, compile_sha256="")
+    rows = launch_link.in_place(image, dict.fromkeys(range(4), 1536), design)
+    assert all(port.get("step") == 1536 for port in rows.abi["inputs"])
+    # Changing the step for just one user of a shared transfer would also change the other loads.
+    assert launch_link.in_place(image, {0: 1536}, design) == image

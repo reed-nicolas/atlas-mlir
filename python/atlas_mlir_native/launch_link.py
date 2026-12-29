@@ -152,12 +152,13 @@ def in_place(image, steps, design):
     if not steps or _can_move("with rows apart", image, design) is None:
         return image
     transfer, loads, moved, forms, routines = _tool("transfer_calls"), {}, {}, {}, {}
-    before, after = [], []
+    before, after, sites = [], [], {}
     words, ports = [w for w, in struct.iter_unpack("<I", image.code)], [*image.abi["inputs"], *image.abi["outputs"]]
-    for constant, address in _walk(image.code, image.abi, design, moves=before):
+    for constant, address in _walk(image.code, image.abi, design, moves=before, sites=sites):
         loads.setdefault(constant, []).append(address)
     calls, inside = transfer._routines(words)
     runs = {first for pc, first in calls.items() if words[pc + 1] == transfer.NOP}
+    nested = calls.keys() & inside.keys()
     calls, inside = ({at: first for at, first in row.items() if first not in runs} for row in (calls, inside))
     new, end = words[:min(inside, default=0)], max(p["address"] + p["bytes"] for p in ports)
     for i, step in steps.items():
@@ -167,7 +168,9 @@ def in_place(image, steps, design):
         if len(users) != 1 or sorted(loads[users[0]]) != [*tile]:
             continue
         (lui, *low), register = users[0][0], words[users[0][0][0]] >> 7 & 31
-        call = next((pc for pc in calls if pc > lui), None)
+        call = sites.get(users[0])
+        if call not in nested:
+            call = next((pc for pc in calls if pc > lui), None)
         if call is None or not low and words[call - 1] & 0x7F == 0x03:
             continue
         end = -(-end // SLOT_BYTES) * SLOT_BYTES
@@ -545,9 +548,10 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), sites=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
+    SITES maps each constant to the call that uses it, even inside a shared run.
     MOVES takes (VMEM byte, address) for each half line of a DMA, or None in place of a byte that is not known.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
     Only a vector address may use a LUI in CHANGED.
@@ -567,6 +571,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
     code = struct.pack(f"<{len(flat)}I", *flat)
     decoded = checker.decode_image(design, code)
     targets = checker.branch_targets(decoded, code)
+    site = None
     if (halts := [name for name, _ in decoded].count("ECALL")) != 1:
         raise ValueError(f"the image has {halts} ECALL words and not one")
     base, nothing = abi["geometry"]["input_base"], (None, (), False)
@@ -585,6 +590,11 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
                 registers = {n: (*a[:2], a[2] and b[2]) if a[:2] == b[:2] else (None, a[1] or b[1], False)
                              for n, (a, b) in pairs.items()}
         name, row = decoded[pc]
+        if sites is not None:
+            if origin[pc] in places:
+                site = origin[pc]
+            elif stated[origin[pc]] & 0x707F == 0x67:
+                site = None
         if used is not None and (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
             used(span)
@@ -629,6 +639,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=()):
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
+            if sites is not None:
+                sites[constant] = site
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
                 moves += [(at, address + at - span[0]) for at in range(*span, 32)] if span else [(None, address)]
