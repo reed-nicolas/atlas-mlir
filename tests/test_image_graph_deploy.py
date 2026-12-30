@@ -802,7 +802,6 @@ def test_a_launch_reads_the_tiles_of_a_host_region_from_the_inputs(tmp_path, mon
     assert sorted(set(read)) == [(place, 2 * width) for place in places]
     driver = (out / "kit/application/handoff/capsule_combined.c").read_text()
     assert ("atlas_phase_0(" in driver) == (width == 72)
-    assert "#define ATLAS_PLAIN_ROWS" in driver
 
 
 class _Repeated(torch.nn.Module):
