@@ -108,13 +108,26 @@ def source_rows(text, launched, rows):
 
 
 def constant_results(text, launched, constants):
-    """Return {number: places} of the LAUNCHED results that hold only fills and elements of the arguments whose numbers are
-    in CONSTANTS. The program knows such a tile before it runs."""
+    """Find launched results made of fills and elements of the immutable arrays in CONSTANTS."""
     block = ir.entry_function(ir.parse(text)).body.block
     found = _places(block, constants)
-    tiles = {i: found.get(value) for i, value in enumerate(block.last_op.arguments) if i in launched}
-    return {i: places for i, places in tiles.items()
-            if places is not None and constants.issuperset(np.unique(places[places >= 0] >> _ARGUMENT))}
+    tiles = {}
+    for i, value in enumerate(block.last_op.arguments):
+        if i not in launched or (places := found.get(value)) is None:
+            continue
+        arguments = places >> _ARGUMENT
+        numbers = np.unique(arguments[arguments >= 0])
+        if any(number not in constants for number in numbers):
+            continue
+        # Native and RV64 can produce different BF16 NaN payloads when narrowing FP32.
+        if value.type.element_type == bf16 and any(
+            block.args[number].type.element_type == f32
+            and np.isnan(constants[number].reshape(-1)[places[arguments == number] & (1 << _ARGUMENT) - 1]).any()
+            for number in numbers
+        ):
+            continue
+        tiles[i] = places
+    return tiles
 
 
 def constant_values(places, arguments, dtype):
@@ -124,10 +137,8 @@ def constant_values(places, arguments, dtype):
         at = places >> _ARGUMENT == number
         values = arguments[number].reshape(-1)[places[at] & (1 << _ARGUMENT) - 1]
         if values.dtype == np.float32 and dtype.name == "bfloat16":
-            # Match the RV64 truncf expansion, including canonical NaNs.
             bits = values.view(np.uint32)
-            rounded = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
-            tile.view(np.uint16)[at] = np.where((bits & 0x7fffffff) > 0x7f800000, 0x7fc0, rounded)
+            tile.view(np.uint16)[at] = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
         else:
             tile[at] = values
     return tile
@@ -257,6 +268,7 @@ def _rounds(op, constants):
             and op.indexing_maps.data[-1].data == AffineMap.identity(len(op.iterator_types))
             and all(it.data.value == "parallel" for it in op.iterator_types)
             and isinstance(cast, TruncFOp) and cast.input is body.args[0] and cast.input.type == f32
+            and "roundingmode" not in cast.properties and "roundingmode" not in cast.attributes
             and cast.result.type == bf16 and cast.next_op is body.last_op
             and list(body.last_op.operands) == [cast.result])
 
