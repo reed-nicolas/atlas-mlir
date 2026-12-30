@@ -1433,12 +1433,23 @@ def test_a_launch_clears_the_rows_after_a_cut_tile_since_an_exponent_reads_them(
     assert cut == [[3 * 64, 64, 12]] * 2
 
 
+def _publish_wrong_arena(monkeypatch, corrupt):
+    """Seal and publish the same wrong bytes, leaving the independent placed constants intact."""
+    def altered(fn):
+        def call(*args, arena, **kwargs):
+            return fn(*args, arena=corrupt(bytes(arena)), **kwargs)
+        return call
+
+    for name in ("_layout", "_publish"):
+        monkeypatch.setattr(authored_application, name, altered(getattr(authored_application, name)))
+
+
 @pytest.mark.parametrize("fault", (None, "swapped", "stale"))
 def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypatch, fault):
-    publish, check = authored_application._publish, PlacedStages._check_placed
+    check = PlacedStages._check_placed
 
-    def swapped(*args, arena, **kwargs):
-        return publish(*args, arena=arena[4096:8192] + arena[:4096] + arena[8192:], **kwargs)
+    def swapped(arena):
+        return arena[4096:8192] + arena[:4096] + arena[8192:]
 
     def stale(self, context, gate):
         base, arena = self.constants
@@ -1449,7 +1460,7 @@ def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypa
         return check(self, context, gate)
 
     if fault == "swapped":
-        monkeypatch.setattr(authored_application, "_publish", swapped)
+        _publish_wrong_arena(monkeypatch, swapped)
     if fault == "stale":
         monkeypatch.setattr(PlacedStages, "_check_placed", stale)
     source = _source(tmp_path, module=_Turned, shapes=[(1, 5, 40)])
@@ -1457,6 +1468,8 @@ def test_the_loader_puts_the_constants_of_the_images_in_place(tmp_path, monkeypa
         with pytest.raises(Refusal, match="bound model execution refused" if fault == "swapped" else
                            "reads another constant than the loader writes"):
             deploy(source.root, out=tmp_path / "deployment")
+        if fault == "swapped":
+            assert "positive execution differs from frozen expected output" in (tmp_path / "deployment/exact.log").read_text()
         return
     out = deploy(source.root, out=tmp_path / "deployment")
     for root in (out, out / "fixtures/1"):
@@ -1498,15 +1511,14 @@ def test_the_loader_puts_a_tile_that_the_host_would_make_of_constants_in_place(t
         return tiles[-1]
 
     monkeypatch.setattr(authored_application, "constant_values", seen)
-    publish = authored_application._publish
 
-    def published(*args, arena, **kwargs):  # The sign of a zero in row 20, which no output has.
+    def published(arena):  # The sign of a zero in row 20, which no output has.
         tile = tiles[0].view(np.uint8).reshape(32, 2, 32).transpose(1, 0, 2).tobytes()
         at = arena.index(tile) + 20 * 32 + 1
-        return publish(*args, arena=arena[:at] + b"\x80" + arena[at + 1:], **kwargs)
+        return arena[:at] + b"\x80" + arena[at + 1:]
 
     if fault == "published":
-        monkeypatch.setattr(authored_application, "_publish", published)
+        _publish_wrong_arena(monkeypatch, published)
     if fault == "unseen":  # No output has row 20, and the host copies the tile since no image moves.
         monkeypatch.setattr(launch_link.ConstantSlots, "pieces", lambda *_: [])
     source = _source(tmp_path, module=_CutTable, shapes=[(1, 20, 64)])
