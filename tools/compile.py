@@ -619,7 +619,7 @@ def check_rounds(loop, transfers):
     base, size = loop["streamed_base"], loop["streamed_bytes"]
     pieces = [(row["addr"] - base, row["vmem"]) for row in transfers
               if row["op"] == "load" and base <= row["addr"] < base + size and row["bytes"] == HALF]
-    length = loop["steps"] * TILE
+    length = loop.get("strip_steps", loop["steps"]) * TILE
     first = min((vmem for _, vmem in pieces), default=0)
     for start in range(0, size, length):
         count = length // HALF

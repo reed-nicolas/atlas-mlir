@@ -455,6 +455,19 @@ def test_a_design_with_another_frame_than_the_native_compiler_is_refused(key):
         image_capacity(other)
 
 
+def test_a_long_product_can_hold_partials_in_place_of_whole_rows():
+    # Lower the per-block budget so even this short example needs strips. Put all columns of a row together.
+    program = PlacedProgram(_grid(design, 32, 16, 16), design)
+    rows = program.dispatches
+    ordered = [row for i in range(32) for j in range(16) for row in rows[(j * 32 + i) * 16:(j * 32 + i + 1) * 16]]
+    capacity = dict(image_capacity(design), block_words=2000)
+    chains = _chains(ordered)
+    cuts = graph._loop_cuts(program, ordered, chains, capacity)
+    assert cuts == [0, 4096, 8192]
+    assert _looped(program, ordered[:4096], capacity)
+    assert not _looped(program, ordered[:4096], dict(capacity, loop_spill_bytes=capacity["spill_bytes"]))
+
+
 def test_a_loop_in_ddr_takes_more_tiles_and_ports_than_straight_code():
     ddr = image_capacity(design)
 

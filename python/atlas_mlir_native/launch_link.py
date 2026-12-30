@@ -219,17 +219,19 @@ def in_place(image, steps, design):
                 continue
             if len(uses) != 1 or not 0 < pc < len(new):
                 return image
-            (_, delta), = uses
+            ((_, delta), producers), = uses.items()
             if delta % transfer.TILE:
                 return image
             offset = loop_offset(delta, step)
             if offset < 2048:
                 increments.add(pc)
                 new[pc] = offset << 20 | words[pc] & 0xF8F80 | transfer.NOP
-            elif offset < 1 << 31 and not offset % SLOT_BYTES and words[pc - 1] & 127 in (0x13, 0x37) and (
-                    words[pc - 1] >> 7 & 31) == (words[pc] >> 20 & 31):
-                new[pc - 1] = offset | words[pc - 1] & 0xF80 | 0x37
-                increments.add(pc - 1)
+            elif offset < 1 << 31 and not offset % SLOT_BYTES and len(producers) == 1:
+                producer, = producers
+                if producer is None or producer >= len(new):
+                    return image
+                new[producer] = offset | words[producer] & 0xF80 | 0x37
+                increments.add(producer)
             else:
                 return image
     if not forms or {*inside} != {*range(len(new), len(words))}:
@@ -611,7 +613,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
     """
     checker = _tool("check_delay_floors")
     # What a JAL and an AUIPC write depends on where the image stands in the launch. Only the return of a call may read it.
-    places = {pc: {word >> 7 & 31: (None, ((pc,), None), False)} for pc, (word,) in enumerate(struct.iter_unpack("<I", code))
+    places = {pc: {word >> 7 & 31: (None, ((pc,), None), None)} for pc, (word,) in enumerate(struct.iter_unpack("<I", code))
               if word & 0x7F in (0x17, 0x6F) and word & 0xF80}
     stated = [word for word, in struct.iter_unpack("<I", unmoved or code)]
     # A call of a transfer routine or of a run runs it in its place.
@@ -621,9 +623,10 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
     targets = checker.branch_targets(decoded, code)
     if (halts := [name for name, _ in decoded].count("ECALL")) != 1:
         raise ValueError(f"the image has {halts} ECALL words and not one")
-    base, nothing = abi["geometry"]["input_base"], (None, (), False)
+    base, nothing = abi["geometry"]["input_base"], (None, (), None)
+    # Keep the word that wrote an unread immediate. Scheduling may separate a loop step from its ADD.
     vector, stride = object(), object()
-    registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
+    registers, found, pc, later, before = {0: (0, (), None)}, [], 0, None, 0
     seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
         if pc == len(decoded):
@@ -634,13 +637,13 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
             elif pc in seen:
                 first, seen = seen[pc], None
                 pairs = {n: (first.get(n, nothing), registers.get(n, nothing)) for n in {*first, *registers}}
-                registers = {n: (*a[:2], a[2] and b[2]) if a[:2] == b[:2] else (None, a[1] or b[1], False)
+                registers = {n: (*a[:2], a[2] if a[2] == b[2] else None) if a[:2] == b[:2] else (None, a[1] or b[1], None)
                              for n, (a, b) in pairs.items()}
         name, row = decoded[pc]
         if used is not None and (span := checker.vmem_span(
                 design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])) != ():
             used(span)
-        (a, first, fresh), (b, second, _) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
+        (a, first, fresh), (b, second, producer) = (registers.get(row.get(field), nothing) for field in ("rs1", "rs2"))
         if second is stride and name == "ADD" and first:
             second = ()
         if first is stride or second is stride or (name == "ADDI" and origin[pc] in increments and not first):
@@ -663,26 +666,26 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
         result, target = nothing, None
         if name == "LUI":
             value = row["upper_immediate"] << 12
-            result = value, ((origin[pc],), value) if stated[origin[pc]] & 0xFFFFF000 >= base else (), True
+            result = value, ((origin[pc],), value) if stated[origin[pc]] & 0xFFFFF000 >= base else (), origin[pc]
             if origin[pc] in increments:
-                result = value, stride, False
+                result = value, stride, None
             if origin[pc] in changed:
-                result = value, vector, False
+                result = value, vector, None
         elif name == "ADDI" and a is not None:
-            whole = first and fresh and row["rd"] == row["rs1"]
+            whole = first and fresh is not None and row["rd"] == row["rs1"]
             value = a + _signed(row["immediate"], 12) & 0xFFFFFFFF
-            result = value, ((*first[0], origin[pc]), value) if whole else first, False
+            result = value, ((*first[0], origin[pc]), value) if whole else first, None if first else origin[pc]
         elif name == "ADD" and None not in (a, b) and not (first and second):
             if adds is not None and first:
-                adds.setdefault(origin[pc], set()).add((first[1], b))
-            result = a + b & 0xFFFFFFFF, first or second, False
+                adds.setdefault(origin[pc], {}).setdefault((first[1], b), set()).add(producer)
+            result = a + b & 0xFFFFFFFF, first or second, None
         elif first or second or any(registers.get(row.get(field), nothing)[1] for field in (
                 "local_address_register", "size_register", "host_base_register")):
             if changed:
                 raise ValueError(f"word {origin[pc]}: {name} reads a moved address")
             raise ValueError(f"word {origin[pc]}: {name} reads {'its own place or ' if places else ''}a DRAM address")
         elif name in ("SUB", "AND") and None not in (a, b):
-            result = (a - b if name == "SUB" else a & b) & 0xFFFFFFFF, (), False
+            result = (a - b if name == "SUB" else a & b) & 0xFFFFFFFF, (), None
         elif name.startswith("DMA_CONFIG") and row["host_base_register"]:
             raise ValueError(f"word {origin[pc]}: a DMA base other than zero")
         elif name.startswith(_DMA):
@@ -703,10 +706,10 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
                 raise ValueError(f"word {origin[pc]}: {name} is a branch that the walk does not take")
             target = targets[pc] if _BRANCHES[name](a, b) else None
         elif name in _SCALAR and a is not None:
-            result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), False
+            result = _SCALAR[name](a, row["shift" if name == "SLLI" else "immediate"]), (), None
         for field in ("rs1", "rs2", "host_address_register"):
             if row.get(field) in registers:
-                registers[row[field]] = (*registers[row[field]][:2], False)
+                registers[row[field]] = (*registers[row[field]][:2], None)
         if row.get("rd"):
             registers[row["rd"]] = result
         registers |= places.get(origin[pc], {})

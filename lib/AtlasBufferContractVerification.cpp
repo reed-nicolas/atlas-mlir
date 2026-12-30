@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -513,13 +514,57 @@ public:
     bool changed = common != ranges; ranges = std::move(common); return changed;
   }
 };
+// A block of partials can fill VMEM. Share unchanged registers across control-flow edges, keeping
+// the same per-word origins for scalar stores and PACK copies.
+class WordOrigins {
+  using Page = std::array<std::optional<Word>, kAtlasRegisterWords>;
+  std::map<uint32_t, std::shared_ptr<Page>> pages;
+
+  static Page &writable(std::shared_ptr<Page> &page) {
+    if (!page)
+      page = std::make_shared<Page>();
+    else if (!page.unique())
+      page = std::make_shared<Page>(*page);
+    return *page;
+  }
+
+public:
+  std::optional<Word> get(uint32_t word) const {
+    auto found = pages.find(word / kAtlasRegisterWords);
+    return found == pages.end() ? std::nullopt : (*found->second)[word % kAtlasRegisterWords];
+  }
+  std::optional<Word> &operator[](uint32_t word) {
+    return writable(pages[word / kAtlasRegisterWords])[word % kAtlasRegisterWords];
+  }
+  void erase(uint32_t word) {
+    if (get(word))
+      (*this)[word].reset();
+  }
+  void clear() { pages.clear(); }
+
+  bool intersect(const WordOrigins &other) {
+    bool changed = false;
+    for (auto &[id, page] : pages) {
+      auto found = other.pages.find(id);
+      if (found != other.pages.end() && page == found->second)
+        continue;
+      for (unsigned i = 0; i < page->size(); ++i)
+        if ((*page)[i] && (found == other.pages.end() || (*page)[i] != (*found->second)[i])) {
+          writable(page)[i].reset();
+          changed = true;
+        }
+    }
+    return changed;
+  }
+};
+
 struct State {
   RegValues x = unknownRegs();
   std::array<std::optional<Word>, 32> carried{}; // the word a scalar register holds since its LW
   std::array<std::optional<Word>, kAtlasTensorRegisters> tensor{}; // first of 256 consecutive words in a raw register
   InitializedRanges initialized;
   std::set<unsigned> zeroTensor;
-  std::map<uint32_t, Word> memory;               // by VMEM word index; absent is unproved
+  WordOrigins memory;
 };
 // Must-facts: a word survives a join only when every reaching path agrees.
 bool merge(State &to, const State &from) {
@@ -530,11 +575,7 @@ bool merge(State &to, const State &from) {
     if (to.x[r] && to.x[r] != from.x[r]) { to.x[r].reset(); changed = true; }
     if (to.carried[r] && to.carried[r] != from.carried[r]) { to.carried[r].reset(); changed = true; }
   }
-  for (auto i = to.memory.begin(); i != to.memory.end();) {
-    auto other = from.memory.find(i->first);
-    if (other == from.memory.end() || other->second != i->second) { i = to.memory.erase(i); changed = true; }
-    else ++i;
-  }
+  changed |= to.memory.intersect(from.memory);
   changed |= to.initialized.intersect(from.initialized);
   for (auto it = to.zeroTensor.begin(); it != to.zeroTensor.end();)
     if (!from.zeroTensor.count(*it)) { it = to.zeroTensor.erase(it); changed = true; } else ++it;
@@ -652,20 +693,20 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     StringRef kind = tiles[r.command].kind;
     for (uint32_t i = 0; i < r.bytes / 4; ++i) {
       Word expected{r.writer, r.pack ? packWord(i) : r.word + i};
-      auto found = state.memory.find(r.vmem / 4 + i);
-      if (found != state.memory.end() && found->second == expected) continue;
+      auto found = state.memory.get(r.vmem / 4 + i);
+      if (found == expected) continue;
       StringRef what = kind == "dma_store" ? "DMA store captures a word its VSTORE did not write"
           : kind == "mailbox_load" ? "mailbox LW reads a word its mailbox DMA load did not write"
           : !r.pack ? "VLOAD reads a word its writer did not write"
-          : found != state.memory.end() && found->second.writer == r.writer ? "PACK relayout word differs from the selected row interleave"
+          : found && found->writer == r.writer ? "PACK relayout word differs from the selected row interleave"
           : "PACK relayout word is not a copy of its current raw conversion store";
       return op->emitOpError("buffer contract: ") << what << " (VMEM byte " << r.vmem + 4 * i << ", expected word " << expected.word << " of tile command " << r.writer << ")";
     }
     return success();
   };
   auto write = [](State &state, int32_t writer, const Tile &t, uint32_t first = 0) {
-    for (uint32_t i = 0; i < t.bytes; ++i) state.initialized.insert(t.vmem + i);
-    for (uint32_t i = 0; i < t.bytes / 4; ++i) state.memory[t.vmem / 4 + i] = {writer, first + i};
+    state.initialized.insert(t.vmem, t.vmem + t.bytes);
+    for (uint32_t i = 0; i < t.bytes / 4; ++i) state.memory[t.vmem / 4 + i] = Word{writer, first + i};
   };
   auto step = [&](size_t pc, State &state, bool diagnose, const Pack *helper) -> LogicalResult {
     atlasProofTransfer(AtlasProofKind::Buffer);
@@ -686,7 +727,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
         uint32_t word = t.vmem / 4;
         bool complete = true;
         for (unsigned byte = 0; byte < 4; ++byte) complete &= state.initialized.count(word * 4 + byte);
-        if (complete) state.memory[word] = {-int32_t(found->second)-1, word-found->second};
+        if (complete) state.memory[word] = Word{-int32_t(found->second)-1, word-found->second};
         else state.memory.erase(word);
       }
       if (auto found = derived->copyWrites.find(*id); found != derived->copyWrites.end()) {
@@ -723,8 +764,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     if (auto load = dyn_cast<VLoadOp>(op)) {
       auto id = contractTag(op, kAtlasTagTileCommand);
       state.tensor[load.getDst()].reset();
-      if (id) if (auto found = state.memory.find(tiles[*id].vmem / 4); found != state.memory.end())
-        state.tensor[load.getDst()] = found->second;
+      if (id) state.tensor[load.getDst()] = state.memory.get(tiles[*id].vmem / 4);
     } else {
       unsigned reg = 0, width = 0;
       if (auto p = dyn_cast<VPUUnaryOp>(op)) { reg = p.getDst(); width = 2; }
@@ -744,7 +784,7 @@ LogicalResult mlir::atlas::verifyAtlasGeneratedBufferContract(const AtlasVerific
     if (auto load = dyn_cast<ScalarLoadOp>(op); load && load.getKind() == "lw") {
       auto a = address(load.getBase(), load.getOffsetAttr());
       if (a && *a % 4 == 0)
-        if (auto found = state.memory.find(*a / 4); found != state.memory.end()) loaded = found->second;
+        loaded = state.memory.get(*a / 4);
     } else if (auto store = dyn_cast<ScalarStoreOp>(op);
                store && !(contractTag(op, kAtlasTagTileCommand) &&
                (derived->slotWrites.count(*contractTag(op, kAtlasTagTileCommand)) ||

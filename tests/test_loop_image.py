@@ -208,6 +208,24 @@ def test_a_loop_without_load_slots_keeps_sums_that_fit_in_the_mxu(tmp_path, held
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
+def test_a_block_keeps_each_partial_across_strips(tmp_path):
+    tile_ir = rectangle(16, 16, 16, bias="tile")
+    virtual, abi = lower(tmp_path, tile_ir)
+    loop = abi["loop"]
+    assert (loop["held_lines"], loop["rounds"], loop["steps"], loop["strip_steps"]) == (16, 16, 16, 8)
+    code = image(tmp_path, virtual)
+    moves = native.check_loop(tile_ir, code, abi)["dma"]
+    native.check_rounds(loop, moves)
+    assert sum(row["bytes"] for row in moves) == sum(p["bytes"] for p in (*abi["inputs"], *abi["outputs"]))
+    # Trade the weight strips of two columns only in the second half of the reduction.
+    inputs = [dict(p) for p in abi["inputs"]]
+    for k in range(8):
+        a, b = inputs[16 * 16 + 8 + k], inputs[16 * 17 + 8 + k]
+        a["address"], b["address"] = b["address"], a["address"]
+    with pytest.raises(ValueError, match="differs from a replay"):
+        native.check_loop(tile_ir, code, {**abi, "inputs": inputs})
+
+
 def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):
     tile_ir = rectangle(3, 2, 30)
     virtual, abi = lower(tmp_path, tile_ir)

@@ -22,6 +22,8 @@ namespace {
 // From this many steps on, a round loads its streamed tiles together into slots, where they can be loaded line by line.
 // The loop that does it takes about 45 words and then 2 for each tile, against 7 to 9 for a tile of its own.
 constexpr unsigned kSlotLoadSteps = 12;
+// Two groups can share one weight strip. Only one group's partials need registers at a time.
+constexpr unsigned kRowGroup = 8, kStripSteps = 8;
 
 bool isTile(Type type, bool bf16) {
   auto t = dyn_cast<RankedTensorType>(type);
@@ -525,7 +527,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
 
   // Where a product rectangle lies in the frame, and what each round of its loop reads.
   struct LoopLayout {
-    unsigned steps = 0, held = 0, streamed = 0;
+    unsigned steps = 0, held = 0, streamed = 0, strip = 0;
     bool slotLoads = false;  // a round loads its streamed tiles into slots first
     bool holdRows = false, fixed = true;  // the epilogue is fixed when the tails do not change along the stream
     bool hands = false;                   // a round can leave a tile of each held line to the next one
@@ -603,6 +605,14 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // image_graph.py). A loop without that room loads each tile where it uses it.
     at.slotLoads = slotLoads && at.streamedBytes == kAtlasRegisterBytes && at.steps >= kSlotLoadSteps &&
                    at.slotWords() <= atlasLoopSpillFrameWords(windowBase);
+    // Leave five register slots per row for the working sums and spills, as in image_graph._held.
+    size_t blocked = 2 * chains.size() + (kStripSteps + 5) * at.held + kStripSteps;
+    if (at.held == 2 * kRowGroup && at.holdRows && !at.hands && at.heldBytes == kAtlasRegisterBytes &&
+        at.streamedBytes == kAtlasRegisterBytes && at.steps % kStripSteps == 0 && at.steps > kStripSteps &&
+        blocked * kAtlasRegisterWords <= atlasLoopSpillFrameWords(windowBase)) {
+      at.strip = kStripSteps;
+      at.slotLoads = slotLoads;
+    }
     // Every round runs the packs of the first one, so its packs take the same scales and layouts.
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
       if (Operation *pack = tile.getDefiningOp();
@@ -632,8 +642,13 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       at.address[cast<BlockArgument>(tile).getArgNumber()] = at.biasBase + slot * uint64_t(kAtlasBF16TileBytes);
     for (auto [i, tile] : llvm::enumerate(at.heldTiles))
       at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.heldBase + i * at.heldBytes;
-    for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
-      at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.streamedBase + i * at.streamedBytes;
+    for (auto [i, tile] : llvm::enumerate(at.streamedTiles)) {
+      // Keep the weight range contiguous in the order in which the inner loop consumes it.
+      size_t index = i;
+      if (at.strip)
+        index = (i % at.steps / at.strip * at.streamed + i / at.steps) * at.strip + i % at.strip;
+      at.address[cast<BlockArgument>(portOf(tile)).getArgNumber()] = at.streamedBase + index * at.streamedBytes;
+    }
     bool packed = !source.getOps<PackFP8Op>().empty();
     VirtualAllocationPlan plan;
     uint64_t rowWindow = (packed ? plan.fixed().packWord - plan.fixed().inputWord : plan.fixed().inputWindowWords) *
@@ -643,9 +658,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
            at.outputBase + chains.size() * kAtlasBF16TileBytes + kAtlasFrameGuardBytes <= (uint64_t(1) << 32);
   }
 
-  // One round: each K step loads its streamed tile once and advances the partial of every held line.
+  // One round of a group. A later strip starts with the BF16 values read out at the end of its predecessor.
   SmallVector<Value> emitRound(LoopCode &c, const LoopLayout &at, ArrayRef<Value> slots, ArrayRef<Value> streamedSlots,
-                               Value streamedAt) {
+                               Value streamedAt, unsigned row, unsigned lines, ArrayRef<Value> sums = {},
+                               bool resume = false) {
     auto wType = VirtualMXUWeightType::get(c.b.getContext(), 1);
     auto aType = VirtualMXUAccType::get(c.b.getContext(), 1);
     SmallVector<Value> partials(at.held);
@@ -654,36 +670,39 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       c.state = restore.getNext();
       return restore.getValue();
     };
-    for (auto [k, slot] : llvm::enumerate(streamedSlots))
-      c.state = VirtualDMALoadSlotOp::create(c.b, c.loc, c.token, c.state, c.offset(streamedAt, k * at.streamedBytes),
-                                             c.constant(kAtlasRegisterBytes), slot).getNext();
+    unsigned width = at.strip ? at.strip : at.steps;
     // When every line has an accumulator, no other group needs the streamed tiles.
     // Wider rounds share a short strip between groups only when loading through slots.
-    unsigned strip = at.held <= kVirtualMXUSlots ? at.steps : at.slotLoads ? 8 : 1;
+    unsigned strip = lines <= kVirtualMXUSlots ? width : streamedSlots.empty() ? 1 : kStripSteps;
     // Budget one BF16 spill per accumulator group at each strip boundary. A loop
     // needs distinct slots across boundaries. Keep K-major order in a tighter frame.
-    if (strip > 1 && strip < at.steps) {
-      uint64_t groups = llvm::divideCeil(at.held, kVirtualMXUSlots);
-      uint64_t spills = groups * ((at.steps - 1) / strip);
+    if (strip > 1 && strip < width) {
+      uint64_t groups = llvm::divideCeil(row + lines, kVirtualMXUSlots);
+      uint64_t spills = groups * ((width - 1) / strip);
       if (at.slotWords() + spills * kAtlasBF16TileWords > atlasLoopSpillFrameWords(windowBase))
         strip = 1;
     }
-    for (unsigned first = 0; first < at.steps; first += strip) {
-      unsigned end = std::min(first + strip, at.steps);
+    for (unsigned first = 0; first < width; first += strip) {
+      unsigned end = std::min(first + strip, width);
       SmallVector<Value> tiles(end - first);
-      for (unsigned pair = 0; pair < at.held; pair += kVirtualMXUSlots)
+      for (unsigned pair = row; pair < row + lines; pair += kVirtualMXUSlots)
         for (unsigned k = first; k < end; ++k) {
           Value &tile = tiles[k - first];
           if (!tile)
-            tile = at.slotLoads ? restored(streamedSlots[k])
-                                : c.loadTile(at.streamedTiles[k], c.offset(streamedAt, k * at.streamedBytes));
-          for (unsigned h = pair; h < std::min(pair + kVirtualMXUSlots, at.held); ++h) {
-            Value held = restored(slots[h * at.steps + k]);
+            tile = streamedSlots.empty() ? c.loadTile(at.streamedTiles[k], c.offset(streamedAt, k * at.streamedBytes))
+                                         : restored(streamedSlots[k]);
+          for (unsigned h = pair; h < std::min(pair + kVirtualMXUSlots, row + lines); ++h) {
+            Value held = restored(slots[h * width + k]);
+            if (!k && resume) {
+              auto load = VirtualRestoreOp::create(c.b, c.loc, c.token, c.bf16, c.state, sums[h]);
+              c.state = load.getNext();
+              partials[h] = load.getValue();
+            }
             Value activation = at.holdRows ? held : tile, weight = at.holdRows ? tile : held;
             auto load = VirtualMXULoadWeightOp::create(c.b, c.loc, c.token, wType, c.state, weight, 1);
             c.state = load.getNext();
             Value &acc = partials[h];
-            if (k) {
+            if (k || resume) {
               if (k == first) {
                 auto seed = VirtualMXULoadAccBF16Op::create(c.b, c.loc, c.token, aType, c.state, acc, 1);
                 c.state = seed.getNext();
@@ -702,6 +721,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
               auto read = VirtualMXUReadoutBF16Op::create(c.b, c.loc, c.token, c.bf16, c.state, acc);
               c.state = read.getNext();
               acc = read.getValue();
+              if (!sums.empty() && k + 1 == width)
+                c.state = VirtualSaveOp::create(c.b, c.loc, c.token, c.state, sums[h], acc).getNext();
             }
           }
         }
@@ -834,6 +855,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
       return added;
     };
     Block *entry = lowered.addEntryBlock();
+    Block *panel = at.strip ? block({token, i32}) : nullptr;
     Block *header = block({token, i32, i32, i32}), *body = block({token});
     SmallVector<Block *> cases;  // the block that picks the ending of each round, and the test after each but the last
     for (unsigned s = 0; !at.fixed && s + 1 < at.streamed; ++s)
@@ -870,13 +892,22 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     };
     // Allocation keeps the order of a round's slots, so they follow each other in VMEM as its tiles do in DRAM. If they
     // did not, load-atlas-lines would leave the loads as they are.
-    SmallVector<Value> streamedSlots = slotsFor(at.slotLoads ? at.steps : 0), slots = slotsFor(at.heldTiles.size());
+    unsigned width = at.strip ? at.strip : at.steps;
+    SmallVector<Value> streamedSlots = slotsFor(at.slotLoads || at.strip ? width : 0), slots = slotsFor(at.held * width);
+    SmallVector<Value> saved = slotsFor(at.strip ? chains.size() : 0, "bf16", kAtlasBF16TileWords);
+    SmallVector<Value> sums = slotsFor(at.strip ? at.held : 0, "bf16", kAtlasBF16TileWords);
     // Each held tile has its own constant, so it can move as a port of its own. The other ranges have one base each.
     Value biasAt = c.biasAt = at.tileSlot.empty() ? Value() : c.constant(c.biasBase = at.biasBase);
-    for (auto [i, tile] : llvm::enumerate(at.heldTiles)) {
-      Value held = c.loadTile(tile, c.constant(at.heldBase + i * at.heldBytes));
-      c.state = VirtualSaveOp::create(b, loc, token, c.state, slots[i], held).getNext();
-    }
+    auto loadHeld = [&](unsigned start) {
+      for (unsigned h = 0; h < at.held; ++h)
+        for (unsigned k = 0; k < width; ++k) {
+          unsigned i = h * at.steps + start + k;
+          Value held = c.loadTile(at.heldTiles[i], c.constant(at.heldBase + i * at.heldBytes));
+          c.state = VirtualSaveOp::create(b, loc, token, c.state, slots[h * width + k], held).getNext();
+        }
+    };
+    if (!at.strip)
+      loadHeld(0);
     // A slot is read only where every path has written it, so the entry writes those that the rounds hand over in.
     c.handed = slotsFor(at.hands ? at.held : 0, "bf16", kAtlasBF16TileWords);
     for (Value slot : c.handed) {
@@ -890,25 +921,120 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
           for (Value port : op->getOperands())
             if (isa<BlockArgument>(port) && !fixedPorts.count(port))
               fixedPorts[port] = loadPort(c, at, port, op->getLoc());
-    cf::BranchOp::create(b, loc, header,
-                         ValueRange{c.state, c.constant(0), c.constant(at.streamedBase), c.constant(at.outputBase)});
+    auto enter = [&](Block *target) {
+      b.setInsertionPointToStart(target);
+      c.state = target->getArgument(0);
+    };
+    auto select = [&](Value index, unsigned count, auto emit) {
+      for (unsigned i = 0; i + 1 < count; ++i) {
+        Block *hit = block({token}), *miss = block({token});
+        Value is = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, index, c.constant(i));
+        cf::CondBranchOp::create(b, loc, is, hit, ValueRange{c.state}, miss, ValueRange{c.state});
+        enter(hit);
+        emit(i);
+        enter(miss);
+      }
+      emit(count - 1);
+    };
+    Value strip;
+    if (at.strip) {
+      // The outer loop selects one group of held ports at a time. Keep separate constants for the linker.
+      Value base = c.constant(at.streamedBase), output = c.constant(at.outputBase);
+      Value zero = VirtualVPUSplatOp::create(b, loc, c.bf16, b.getI32IntegerAttr(0)).getDst();
+      for (Value slot : saved)
+        c.state = VirtualSaveOp::create(b, loc, token, c.state, slot, zero).getNext();
+      cf::BranchOp::create(b, loc, panel, ValueRange{c.state, c.constant(0)});
+      enter(panel);
+      strip = panel->getArgument(1);
+      Block *ready = block({token, i32});
+      select(strip, at.steps / width, [&](unsigned i) {
+        loadHeld(i * width);
+        Value start = c.offset(base, uint64_t(i) * width * at.streamed * at.streamedBytes);
+        cf::BranchOp::create(b, loc, ready, ValueRange{c.state, start});
+      });
+      enter(ready);
+      cf::BranchOp::create(b, loc, header, ValueRange{c.state, c.constant(0), ready->getArgument(1), output});
+    } else {
+      cf::BranchOp::create(b, loc, header,
+                           ValueRange{c.state, c.constant(0), c.constant(at.streamedBase), c.constant(at.outputBase)});
+    }
 
     Value round = header->getArgument(1), streamedAt = header->getArgument(2), resultAt = header->getArgument(3);
     b.setInsertionPointToStart(header);
     Value more = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, round, c.constant(at.streamed));
-    cf::CondBranchOp::create(b, loc, more, body, ValueRange{header->getArgument(0)}, done,
+    Block *end = at.strip ? block({token}) : done;
+    cf::CondBranchOp::create(b, loc, more, body, ValueRange{header->getArgument(0)}, end,
                              ValueRange{header->getArgument(0)});
 
     b.setInsertionPointToStart(body);
     c.state = body->getArgument(0);
-    SmallVector<Value> partials = emitRound(c, at, slots, streamedSlots, streamedAt);
+    for (auto [k, slot] : llvm::enumerate(streamedSlots)) {
+      Value from = c.offset(streamedAt, k * at.streamedBytes);
+      if (at.slotLoads) {
+        c.state = VirtualDMALoadSlotOp::create(b, loc, token, c.state, from, c.constant(kAtlasRegisterBytes), slot).getNext();
+      } else {
+        Value tile = c.loadTile(at.streamedTiles[k], from);
+        c.state = VirtualSaveOp::create(b, loc, token, c.state, slot, tile).getNext();
+      }
+    }
+    SmallVector<Value> partials;
+    if (!at.strip) {
+      partials = emitRound(c, at, slots, streamedSlots, streamedAt, 0, at.held);
+    } else {
+      // Each column has a fixed set of slots. Move this round's column through the shared working slots.
+      auto copy = [&](bool save, Block *target) {
+        select(round, at.streamed, [&](unsigned s) {
+          for (unsigned h = 0; h < at.held; ++h) {
+            Value slot = saved[s * at.held + h];
+            c.state = VirtualSlotCopyOp::create(b, loc, token, c.state, save ? sums[h] : slot,
+                                                save ? slot : sums[h]).getNext();
+          }
+          cf::BranchOp::create(b, loc, target, ValueRange{c.state});
+        });
+      };
+      Block *first = block({token}), *load = block({token}), *resume = block({token}), *finish = block({token});
+      Block *save = block({token}), *last = block({token});
+      Value start = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, strip, c.constant(0));
+      cf::CondBranchOp::create(b, loc, start, first, ValueRange{c.state}, load, ValueRange{c.state});
+      auto groups = [&](Block *start, bool seeded) {
+        enter(start);
+        emitRound(c, at, slots, streamedSlots, streamedAt, 0, kRowGroup, sums, seeded);
+        Block *second = block({token});
+        cf::BranchOp::create(b, loc, second, ValueRange{c.state});
+        enter(second);
+        emitRound(c, at, slots, streamedSlots, streamedAt, kRowGroup, kRowGroup, sums, seeded);
+        cf::BranchOp::create(b, loc, finish, ValueRange{c.state});
+      };
+      groups(first, false);
+      enter(load);
+      copy(false, resume);
+      groups(resume, true);
+      enter(finish);
+      Value again = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, strip, c.constant(at.steps / width - 1));
+      cf::CondBranchOp::create(b, loc, again, save, ValueRange{c.state}, last, ValueRange{c.state});
+      enter(save);
+      copy(true, next);
+      enter(end);
+      Value another = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult, strip, c.constant(at.steps / width - 1));
+      cf::CondBranchOp::create(b, loc, another, panel, ValueRange{c.state, c.offset(strip, 1)},
+                               done, ValueRange{c.state});
+      enter(last);
+    }
     // Finish and store every held line of one streamed line, then go on to the next round.
     auto store = [&](unsigned s) {
       llvm::DenseMap<Attribute, Value> factors;
       llvm::DenseMap<Value, Value> ports = fixedPorts;
       for (unsigned h = 0; h < at.held; ++h) {
         const Chain &chain = *at.grid[h * at.streamed + s];
-        Value value = emitTail(c, at, chain, partials[h], factors, ports);
+        Value product;
+        if (at.strip) {
+          auto load = VirtualRestoreOp::create(b, loc, token, c.bf16, c.state, sums[h]);
+          c.state = load.getNext();
+          product = load.getValue();
+        } else {
+          product = partials[h];
+        }
+        Value value = emitTail(c, at, chain, product, factors, ports);
         if (chain.hands) {
           c.state = VirtualSaveOp::create(b, loc, token, c.state, c.handed[h], value).getNext();
           continue;
@@ -957,7 +1083,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     b.setInsertionPointToStart(next);
     Value one = arith::AddIOp::create(b, loc, round, c.constant(1));
     cf::BranchOp::create(b, loc, header,
-                         ValueRange{next->getArgument(0), one, c.offset(streamedAt, at.steps * at.streamedBytes),
+                         ValueRange{next->getArgument(0), one, c.offset(streamedAt, width * at.streamedBytes),
                                     c.offset(resultAt, uint64_t(at.held) * kAtlasBF16TileBytes)});
     b.setInsertionPointToStart(done);
     func::ReturnOp::create(b, loc, ValueRange(done->getArgument(0)));
@@ -968,6 +1094,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                             {"streamed_bytes", at.streamedTiles.size() * at.streamedBytes},
                             {"bias_base", at.biasBase}, {"bias_bytes", at.outputBase - at.biasBase},
                             {"output_base", at.outputBase}, {"output_bytes", outputBytes}};
+    if (at.strip)
+      loop["strip_steps"] = at.strip;
     return report(module, name, std::move(inputs), std::move(outputs), std::move(loop));
   }
 };
