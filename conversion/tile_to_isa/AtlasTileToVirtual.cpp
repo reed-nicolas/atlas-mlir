@@ -3,6 +3,7 @@
 #include "Atlas/AtlasBoundaryABI.h"
 #include "Atlas/AtlasOps.h"
 #include "Atlas/AtlasVirtualAllocation.h"
+#include "Atlas/AtlasVirtualVerification.h"
 #include "AtlasTile/AtlasTile.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -654,19 +655,19 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     for (auto [k, slot] : llvm::enumerate(streamedSlots))
       c.state = VirtualDMALoadSlotOp::create(c.b, c.loc, c.token, c.state, c.offset(streamedAt, k * at.streamedBytes),
                                              c.constant(kAtlasRegisterBytes), slot).getNext();
-    // Two lines can keep their BF16 sums in MXU1. With more lines, share a short strip of
-    // streamed FP8 tiles between pairs, leaving registers for the held tiles and the tail.
-    unsigned strip = !at.slotLoads ? 1 : at.held <= 2 ? at.steps : 8;
+    // When every line has an accumulator, no other group needs the streamed tiles.
+    // Wider rounds share a short strip between groups only when loading through slots.
+    unsigned strip = at.held <= kVirtualMXUSlots ? at.steps : at.slotLoads ? 8 : 1;
     for (unsigned first = 0; first < at.steps; first += strip) {
       unsigned end = std::min(first + strip, at.steps);
       SmallVector<Value> tiles(end - first);
-      for (unsigned pair = 0; pair < at.held; pair += 2)
+      for (unsigned pair = 0; pair < at.held; pair += kVirtualMXUSlots)
         for (unsigned k = first; k < end; ++k) {
           Value &tile = tiles[k - first];
           if (!tile)
             tile = at.slotLoads ? restored(streamedSlots[k])
                                 : c.loadTile(at.streamedTiles[k], c.offset(streamedAt, k * at.streamedBytes));
-          for (unsigned h = pair; h < std::min(pair + 2, at.held); ++h) {
+          for (unsigned h = pair; h < std::min(pair + kVirtualMXUSlots, at.held); ++h) {
             Value held = restored(slots[h * at.steps + k]);
             Value activation = at.holdRows ? held : tile, weight = at.holdRows ? tile : held;
             auto load = VirtualMXULoadWeightOp::create(c.b, c.loc, c.token, wType, c.state, weight, 1);

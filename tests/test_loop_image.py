@@ -196,6 +196,18 @@ def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
         r * loop["steps"] * 1024 + upper + 64 * line for r in range(rounds) for upper in (0, 32) for line in range(half)]
 
 
+@pytest.mark.parametrize("held", [1, 2, 3])
+def test_a_loop_without_load_slots_keeps_sums_that_fit_in_the_mxu(tmp_path, held):
+    steps = 11
+    tile_ir = rectangle(held, 14, steps, bias=True)
+    virtual, abi = lower(tmp_path, tile_ir)
+    assert abi["loop"]["held_lines"] == held and "virtual_dma_load_slot" not in virtual
+    strips = 1 if held <= 2 else steps
+    assert virtual.count('"atlas.virtual_mxu_readout_bf16"') == held * strips
+    assert virtual.count('"atlas.virtual_mxu_load_acc_bf16"') == held * (strips - 1)
+    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+
+
 def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):
     tile_ir = rectangle(3, 2, 30)
     virtual, abi = lower(tmp_path, tile_ir)
