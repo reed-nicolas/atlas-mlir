@@ -817,6 +817,9 @@ def moved_transfers(transfers, moves, strided=()):
         offset = address - found[0]
         if found[0] in strided:
             step, halves = strided[found[0]]
+            # A repeated input loads just the first row of each column half. The other rows are local copies.
+            if step == 0 and halves and row["op"] == "load" and offset % 1024:
+                continue
             offset = row_offset(offset, step, halves)
         moved.append((row["op"], found[2] + offset, row["vmem"], size))
     return moved

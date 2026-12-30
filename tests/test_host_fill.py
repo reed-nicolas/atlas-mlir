@@ -134,3 +134,17 @@ def test_serviced_launch_quarantines_late_completion_until_reset(tmp_path):
     subprocess.run(["cc", "-O2", "-Wall", "-Werror", "-I", root / "runtime", "-I", tmp_path,
                     root / "tests/host_fill_recovery.c", "-o", tmp_path / "service"], check=True)
     subprocess.run([tmp_path / "service"], check=True, timeout=10)
+
+
+def test_repeated_input_before_host_fill():
+    from atlas_mlir_native.launch_link import moved_transfers
+
+    rows = [dict(op="load", addr=BASE+k, vmem=k, bytes=32) for k in range(0, 2048, 32)]
+    public = BASE + 4096
+    moved = moved_transfers(rows, [(BASE, 2048, public)], {BASE: (0, True)})
+    plan = dict(events=[[24, BASE, 0, 16384, 2]])
+    assert remaining_dma(moved + HALVES, plan) == [
+        ("load", public, 0, 32), ("load", public+32, 1024, 32)]
+    with pytest.raises(ValueError, match="ordered DMA"):
+        remaining_dma(moved + [STORE] + HALVES, plan)
+    assert len(moved_transfers(rows, [(BASE, 2048, public)], {BASE: (64, True)})) == 64
