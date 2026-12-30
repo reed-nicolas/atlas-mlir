@@ -321,6 +321,13 @@ def moved_exponents(first, now, calls):
     return dict(result='EXACT', lane_results=len(now), moved=len(now) - len(unmoved), unmoved=unmoved)
 
 
+def require_exact_outputs(check):
+    # Merlin can accept a floating-point difference even when the final check passes.
+    outputs = check['outputs_bit_exact']
+    if not outputs or not all(outputs) or check.get('cpu_golden_bit_exact', outputs) != outputs:
+        raise Refusal('placed outputs differ bit for bit from the prepared program or its goldens')
+
+
 def _read(path):
     return json.loads(path.read_bytes())
 
@@ -489,6 +496,7 @@ class PlacedStages:
                                  elements=frozenset({'bf16', 'f8E4M3FN'}))
             if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
                 raise Refusal('authored placement did not pass final verification')
+            require_exact_outputs(_read(lowered / 'forward/lowering.json')['check']['final'])
 
         if not self.shared:
             lower()
