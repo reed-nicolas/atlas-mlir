@@ -224,7 +224,7 @@ def _layout(public_inputs, returns, constants, types, ports, *, clock, workspace
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
                           output_addresses=[at for at, _ in ranges], **footprint))
-        if packed := [i for i, port in enumerate(inputs) if "source_rows" in port]:
+        if packed := [i for i, port in enumerate(inputs) if port.get("packed") or "source_rows" in port]:
             plans[-1]["packed_inputs"] = packed
     cursor, allocations = _align(extent), []
 
@@ -942,19 +942,19 @@ def _placed_source(entry, launch, rows, cleared, unread, sources=None, left=()):
     # The host reads some of the stored ports, each at its own place in the table.
     place = {port["address"]: len(reads) + i for i, port in enumerate(stored)}
 
-    def operands(ports, places, unread, sources):
+    def operands(ports, places, unread, sources, *, inputs=False):
         for port, i, skip, pieces in zip(ports, places, unread, sources, strict=True):
             size = port.get("logical_bytes", port["bytes"])
             halves = port["layout"] == "bf16_column_halves"
             for tile, first, step, count in pieces:
                 # A row of column halves moves as a whole, and so does one that stands in a larger tensor.
-                row = ((0, size, size - skip) if step is None and not halves else
+                row = ((0, port["bytes"] if inputs else size, size - skip) if step is None and not halves else
                        (rows, size // (2 * rows), rows - skip // (size // rows) if step is None else count))
                 yield f"{{{', '.join(map(str, (i, *row, tile, first, size // rows if step is None else step, int(not halves))))}}}"
 
     results, alone = [port for _, port in launch.outputs], lambda ports: [[(i, 0, None, None)] for i in range(len(ports))]
     writes = list(operands(results, [place[port["address"]] for port in results], unread, alone(results)))
-    moved = list(operands(reads, range(len(reads)), cleared, sources or alone(reads)))
+    moved = list(operands(reads, range(len(reads)), cleared, sources or alone(reads), inputs=True))
     writes = [w for i, w in enumerate(writes) if i not in left]
     symbol = f"{entry}_image"
     return program_array(symbol, launch.code) + f"""
@@ -1410,7 +1410,8 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
                 at = port["address"] - fixed.base
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
-            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
+            packed = [dict(port, packed=True) for _, port in launch.inputs]
+            ports.append((packed + [port for _, port in (*launch.relayed, *launch.constants)], launch.stored))
     if join is not None or direct:
         record, = case.outputs
         types["out"] = Param("out", record.dtype.lower(), record.shape)

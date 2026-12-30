@@ -815,7 +815,7 @@ class PlacedStages:
                 moved += moved_transfers(run['dma'], moves, strided)
             for _, port in (*launch.inputs, *launch.relayed):
                 at = port['address']
-                if 'source_rows' in port and packed.get(str(at)) != sha256(initial[at]).hexdigest():
+                if ((at, port['bytes']) in host or 'source_rows' in port) and packed.get(str(at)) != sha256(initial[at]).hexdigest():
                     raise Refusal(f'placed {label} launch reads a tile the host packed incorrectly')
             kept = {at: data for (at, _), data in stored.items() if at in in_vmem - initial.keys()}
             # A tile can take the place of one that the launch read before, so what comes first in the launch lies on top.
