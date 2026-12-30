@@ -1378,7 +1378,7 @@ func.func @forward(%x: {tile}, %a: {tile}, %b: {tile}, %c: {tile}) -> {tile} {{
     at = base + 4096
     assert places == [[{at: slots.base}, {at: slots.base + 4096}], [{at: slots.base + 8192}], [{at: slots.base}], [{}]]
     # An image alone leaves no hole where its constants stood, and one that cannot move keeps its addresses.
-    monkeypatch.setattr(launch_link, "join_images", lambda *_: b"")
+    monkeypatch.setattr(launch_link, "join_images", lambda *_, preload: b"")
     alone = launch_link.link_launch(groups[2], images, None, slots)
     assert launch_link.port_addresses(alone.ports[0]) == [base, slots.base, base + 4096]
     assert [v for v, _ in alone.inputs] == [calls[3].arguments[0]] and [v for v, _ in alone.constants] == [entry.args[1]]
@@ -1430,7 +1430,7 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
               for name, abi in images.items()}
     # The images use all of the VMEM, so every tensor goes over DRAM.
     moves = {name: None if name == "stuck" else (set(), -1) for name in images}
-    monkeypatch.setattr(launch_link, "join_images", lambda *_: bytes(4))
+    monkeypatch.setattr(launch_link, "join_images", lambda *_, preload: bytes(4))
 
     def link(*rows, returns=()):
         """Link one image for each launch, (name, operand, operand), and replay two calls of the program."""
