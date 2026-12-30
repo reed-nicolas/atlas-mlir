@@ -909,8 +909,8 @@ def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
         for ch in range(4):
             body.extend([wait(ch), (LOAD, dict(channel=ch, host_address_register=host,
                                                local_address_register=local, size_register=1)), addi(local, local, 16)])
-            if ch == 3:
-                body.append(jump("BNE", -15, rs1=local, rs2=6))
+            if ch == 3 and local == 5:
+                body.append(jump("BNE", -31, rs1=4, rs2=6))
             body.append(addi(host, host, 64))
         return body
 
@@ -918,7 +918,7 @@ def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
     size = 4096
     words = [("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), addi(1, 0, 32),
              lui(2, DRAM >> 12), addi(3, 2, 32), lui(4, VMEM >> 12), addi(5, 4, 8), addi(6, 4, size // 4),
-             *parity(2, 4), addi(6, 6, 8), *parity(3, 5), *(wait(ch) for ch in range(4)),
+             *parity(2, 4), *parity(3, 5), *(wait(ch) for ch in range(4)),
              lui(7, (DRAM + size) >> 12), lui(4, VMEM >> 12), lui(9, 1), call(8, 5), SLOT,
              addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT,
              *routine(0x200007B, (7, 4, 9, 8, 10, 11, 12, 13, 14))]
@@ -942,8 +942,10 @@ def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
         assert actual[size:] == data, "skipped a live byte or left a stale one"
         return [event["addr"] for event in result.dma if event["op"] == "load"]
 
-    full = check(old, data)
-    assert check(new, poison) == [a for a in full if (a - DRAM) % 1024 < 32 * rows]
+    assert len(check(old, data)) * 32 == size
+    lines = [a + offset for a in inputs for offset in range(0, 32 * rows, 64)]
+    assert check(new, poison) == [a + half for i in range(0, len(lines), 4)
+                                  for half in (0, 32) for a in lines[i:i + 4]]
     broken = unpack(new)
     broken[next(i for i, word in enumerate(broken) if word & 0x707f == 0x2023)] = 0x13
     with pytest.raises(AssertionError, match="stale"):

@@ -35,8 +35,11 @@ def _clear(pointer):
     return [0x2023 | pointer << 15 | offset << 7 for offset in range(0, 32, 4)] + [add(pointer, pointer, 32)]
 
 
+STREAM_WORDS = 37  # Two sets of four loads, one branch, and four final waits.
+
+
 def _stream(tool, words, abi, moves, by_port):
-    """Skip a common zero suffix in both four-channel loops over the even and odd halves of FP8 tiles."""
+    """Skip a common zero suffix in the four-channel loop over both halves of FP8 lines."""
     loop = abi.get("loop", {})
     size = loop.get("streamed_bytes", 0)
     base = next((at for old, _, at in moves if old == loop.get("streamed_base")), None)
@@ -49,11 +52,11 @@ def _stream(tool, words, abi, moves, by_port):
     rows = mask.bit_count()
     if any(spec[0] for spec in specs) or tile != 1024 or rows not in (2, 4, 8) or mask != (1 << rows) - 1:
         return None
-    for pc, word in enumerate(words[:-38]):
-        if word != WAITS[0]:
+    for pc in range(len(words) - STREAM_WORDS + 1):
+        if words[pc] != WAITS[0]:
             continue
-        a, b = words[pc + 1], words[pc + 19]
-        half, end = a >> 20 & 31, words[pc + 15] >> 20 & 31
+        a, b = words[pc + 1], words[pc + 17]
+        half, end = a >> 20 & 31, words[pc + 31] >> 20 & 31
         host, other = a >> 15 & 31, b >> 15 & 31
         local, upper = a >> 7 & 31, b >> 7 & 31
         if len({0, half, end, host, other, local, upper}) != 7:
@@ -64,18 +67,18 @@ def _stream(tool, words, abi, moves, by_port):
             for ch, wait in enumerate(WAITS):
                 step = 64 + (1024 - live * 32 if (ch + 1) % (live // 2) == 0 else 0)
                 run += [wait, tool.LOAD | ch << 12 | dst << 7 | src << 15 | half << 20, add(dst, dst, step // 4)]
-                if ch == 3:
-                    run.append(tool.aimed(0x1063 | dst << 15 | end << 20, -len(run)))
+                if ch == 3 and dst == upper:
+                    run.append(tool.aimed(0x1063 | local << 15 | end << 20, -31))
                 run.append(add(src, src, step))
             return run
 
-        def pair(live):
-            return body(host, local, live) + [add(end, end, 8)] + body(other, upper, live) + WAITS
+        def loads(live):
+            return body(host, local, live) + body(other, upper, live) + WAITS
 
-        if words[pc:pc + 39] != pair(32):
+        if words[pc:pc + STREAM_WORDS] != loads(32):
             continue
-        if any(pc < i + tool._distance(w) < pc + 39 for i, w in enumerate(words)
-               if w & 127 in (99, 111) and not pc <= i < pc + 39):
+        if any(pc < i + tool._distance(w) < pc + STREAM_WORDS for i, w in enumerate(words)
+               if w & 127 in (99, 111) and not pc <= i < pc + STREAM_WORDS):
             continue
         # VMEM addresses of a DMA count words and those of a scalar store count bytes.
         clear = WAITS + [0x201013 | rd << 7 | rs << 15 for rd, rs in ((upper, local), (half, end))]
@@ -88,18 +91,18 @@ def _stream(tool, words, abi, moves, by_port):
                     and reg(half) == 32 and reg(upper) == start + 8
                     and reg(end) == start + size // 4 and reg(host) == base and reg(other) == base + 32)
 
-        return pc, specs, check, clear + pair(rows)
+        return pc, specs, check, clear + loads(rows)
     return None
 
 
 def _insert(tool, words, pc, body):
-    """Replace the pair of loops and redirect branches that cross it."""
-    extra = len(body) - 39
+    """Replace the load loop and redirect branches that cross it."""
+    extra = len(body) - STREAM_WORDS
     for i, word in enumerate(words):
         if word & 127 in (99, 111):
             distance = tool._distance(word)
             words[i] = tool.aimed(word, distance + extra * ((i + distance > pc) - (i > pc)))
-    words[pc:pc + 39] = body
+    words[pc:pc + STREAM_WORDS] = body
 
 
 def _body(transfer, command, registers, halves, size, mask, slot):
@@ -155,7 +158,7 @@ def compact(code, moved, words, abi, moves, design, specs):
         spec = lines.get(address)
         if size != 32 or address % 32:
             raise ValueError("unproven tile access")
-        if stream and stream[0] <= pc < stream[0] + 39:
+        if stream and stream[0] <= pc < stream[0] + STREAM_WORDS:
             if not streamed and (pc != stream[0] + 1 or not stream[2](reg)):
                 raise ValueError("unexpected streamed load pointers")
             streamed.append(address)
@@ -174,7 +177,8 @@ def compact(code, moved, words, abi, moves, design, specs):
     applied = {spec for pc in kept for spec in seen[pc]}
     if stream:
         stream_pc, tiles, _, stream_body = stream
-        if streamed != [at + i for parity in (0, 32) for _, at, _, _ in tiles for i in range(parity, 1024, 64)]:
+        if streamed != [at + group + half + line for _, at, _, _ in tiles for group in range(0, 1024, 256)
+                        for half in (0, 32) for line in range(0, 256, 64)]:
             return words, ()
         applied.update(tiles)
     if not applied or any(applied & uses for pc, uses in seen.items() if pc not in kept):
