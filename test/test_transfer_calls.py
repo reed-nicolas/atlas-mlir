@@ -825,7 +825,7 @@ def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
                                inputs=[dict(address=DRAM, bytes=SIZE)],
                                outputs=[dict(address=DRAM + SIZE, bytes=SIZE)]))
     ports = [[DRAM, DRAM + SIZE]]
-    mask = live_lines(5, 24, 64, True)
+    mask = live_lines(5, 24, True)
     shape = ((False, DRAM, SIZE, mask),)
     shortened = []
     short = join_images([image], ports, design, shape, shortened)
@@ -846,7 +846,7 @@ def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
         assert actual[SIZE:] == expect[SIZE:], "stale byte"
 
     verify(short)
-    wrong = ((False, DRAM, SIZE, live_lines(4, 24, 64, True)),)
+    wrong = ((False, DRAM, SIZE, live_lines(4, 24, True)),)
     with pytest.raises(AssertionError, match="wrong row count"):
         verify(join_images([image], ports, design, wrong))
     with pytest.raises(AssertionError, match="dead lane read"):
@@ -940,3 +940,41 @@ def test_short_store_must_preserve_an_in_image_readback(design):
         assert run.halt == "ecall" and any(r["op"] == "load" and r["addr"] == output + 32 for r in run.dma)
         assert actual[2 * SIZE:2 * SIZE + 32] == b"\x5c" * 32
     assert new == old and not applied
+
+
+def test_short_store_cannot_skip_a_join_row_equal_to_the_fill(design, tmp_path, monkeypatch):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native import authored_application as app
+    from atlas_mlir_native.launch_link import join_images
+
+    code = called(design, straight(blocks=1)).new
+    src = dict(address=DRAM, bytes=SIZE, dtype="bf16", layout="row_major")
+    dst = dict(src, address=DRAM + SIZE)
+    geometry = dict(input_base=DRAM, tile_m=32, register_bytes=64, result_registers=32)
+    abi = dict(geometry=geometry, inputs=[src], outputs=[dst])
+    short = ((True, dst["address"], SIZE, 3),)  # Only the first of two live rows.
+    bad = join_images([("tile", code, abi)], [[DRAM, DRAM + SIZE]], design, short)
+    data = b"\x41" * 64 + b"\x7f" * (SIZE - 64)
+    for fill in (0x7f, 0xa7):
+        run, actual = run_at(bad, DRAM, data + bytes([fill]) * SIZE)
+        assert run.halted and (actual[SIZE:SIZE + 128] == data[:128]) == (fill == 0x7f)
+
+    ty = "tensor<32x32xbf16>"
+    linked = tmp_path / "linked.mlir"
+    linked.write_text(f"""
+func.func private @tile({ty}) -> {ty}
+func.func @forward(%x: {ty}) -> {ty} {{
+  %a = func.call @tile(%x) : ({ty}) -> {ty}
+  func.return %a : {ty}
+}}""")
+    for name in ("image-graph.json", "receipt.json", "input.mlir", "abi.json", "program.bin"):
+        (tmp_path / name).touch()
+    images = {"tile": (SimpleNamespace(code=code, abi=abi), tmp_path / "receipt.json")}
+    case = SimpleNamespace(inputs=[SimpleNamespace(dtype="bf16", shape=(32, 32), nbytes=SIZE)],
+                           outputs=[SimpleNamespace(dtype="bf16", shape=(2, 32), nbytes=128)])
+    monkeypatch.setattr(app, "_standing", lambda rows: {})
+    monkeypatch.setattr(app, "_publish", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app, "_short_ports", lambda *args: short)
+    with pytest.raises(ValueError, match="shortened store.*join"):
+        app.publish_placed(tmp_path, linked, images, {}, [dict(name="x", kind="input")], [data], case, "",
+                           design=design, clock=500_000_000, onchip=False, last_steps=[None])

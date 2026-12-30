@@ -943,7 +943,7 @@ def _short_ports(launch, views, slots, constants, join, parts):
             # The host transfer zeroes the suffix after the last piece.
             rows = sum(piece[-1] for piece in views[value])
             if 0 < rows < 32:
-                yield False, port["address"], 2048, live_lines(rows, 64, 64, port["layout"] == "bf16_column_halves")
+                yield False, port["address"], 2048, live_lines(rows, 64, port["layout"] == "bf16_column_halves")
     for value, port in launch.constants:
         if port["bytes"] == 1024 and port["layout"] == "row_major" and port["dtype"] == "fp8_e4m3fn":
             data = _device_bytes(constants[slots[value]], port, 32)
@@ -957,7 +957,7 @@ def _short_ports(launch, views, slots, constants, join, parts):
     masks = {}
     for value, (_, _, rows, width) in zip(join.arguments, parts, strict=True):
         if value in held and tile(value, port := held[value]):
-            mask = live_lines(rows, width, 64, port["layout"] == "bf16_column_halves")
+            mask = live_lines(rows, width, port["layout"] == "bf16_column_halves")
             masks[port["address"]] = masks.get(port["address"], 0) | mask
     for address, mask in masks.items():
         if mask.bit_count() < 64:
@@ -1011,11 +1011,22 @@ def _frame_end(groups, images, placed, fixed):
                if at < fixed.base and at not in KEPT and "step" not in port)
 
 
-def _join_source(tiles, parts):
+def _join_source(tiles, parts, skipped=()):
     """Join TILES, each a (port of the last launch or None, parameter), at PARTS as `joined_rows` returns them."""
     rows = [prod(tile.shape[:-1]) for _, tile in tiles]
     table = [(port["address"] if port else 0, int(not port or port["layout"] != "bf16_column_halves"), tile.nbytes // n, n, *part)
              for (port, tile), n, part in zip(tiles, rows, parts, strict=True)]
+    # Follow the source addresses of the emitted join independently of the rectangle masks.
+    if skipped:
+        for port, whole, row, total, _, _, rows, width in table:
+            if not port or not width:
+                continue
+            half = row // 2
+            stride, apart = (row, half) if whole else (half, total * half)
+            for i in range(rows):
+                at = port + i * stride
+                if at in skipped or (width > half and at + apart in skipped):
+                    raise ValueError(f"shortened store omits bytes the join reads from row {i} of port {port:#x}")
     return f"""{_JOIN}
 void join_outputs(void *context, void *const *list) {{
   static const atlas_joined parts[] = {{{', '.join('{' + ', '.join(map(str, part)) + '}' for part in table)}}};
@@ -1244,6 +1255,11 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         else:
             if index == final and not direct:
                 held = _held_ports(launch.outputs, join)
+            if stores := {at for write, at, _, _ in launch.short if write}:
+                from .compact_transfers import omitted
+                if output_join is None or not stores <= {port["address"] for port in held.values()}:
+                    raise ValueError("shortened store must have only the final join as a reader")
+                parts += (omitted(launch.short, True),)
             sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],
