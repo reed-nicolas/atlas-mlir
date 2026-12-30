@@ -873,6 +873,37 @@ def shared_constants(images, addresses, design, base, size):
     return ()
 
 
+def repeat_launch(launch, image, design, count, stride, base, size):
+    """Relocate one placed image per private window, keeping the complete immutable arena fixed."""
+    if (len(launch.symbols) != 1 or launch.kept or launch.lowered or not launch.constants
+            or not 2 <= count <= 8 or stride <= 0 or stride % SLOT_BYTES):
+        return
+    name, = launch.symbols
+    steps, = launch.record["steps"]
+    image = in_place(image, dict(steps), design)
+    words = [(name, image.code, image.abi)] * count
+
+    def moved(port, i):
+        return dict(port, address=port["address"] + (i * stride if port["address"] < base else 0))
+
+    def repeat(pairs):
+        return tuple((v, moved(p, i)) for i in range(count) for v, p in pairs)
+
+    ports = tuple({role: [moved(p, i) for p in rows] for role, rows in launch.ports[0].items()}
+                  for i in range(count))
+    addresses = list(map(port_addresses, ports))
+    preload = shared_constants(words, addresses, design, base, size)
+    if not preload:
+        return
+    try:
+        code = join_images(words, addresses, design, preload=preload)
+    except ValueError:
+        return
+    return replace(launch, symbols=launch.symbols * count, code=code, ports=ports, inputs=repeat(launch.inputs),
+                   outputs=repeat(launch.outputs), relayed=repeat(launch.relayed), values=launch.values * count,
+                   preload=preload, short=())
+
+
 def _prefix(preload):
     # LUI states the VMEM address in words. The line routine waits on every channel before it returns.
     base, offset, size = preload
