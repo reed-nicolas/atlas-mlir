@@ -113,7 +113,7 @@ def verify_placed(receipt, compile_sha256, fixture):
 def verify_placed_kit(kit, status):
     from merlin.runtime.device_image import load_image
 
-    from atlas_mlir_native.launch_link import KEPT, in_place, join_images, lowered, shared_constants
+    from atlas_mlir_native.launch_link import KEPT, in_place, join_images, shared_constants
     from .deploy_authored import deployment_design
 
     check = kit / 'qualification/check.json'

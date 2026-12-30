@@ -581,7 +581,7 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False, transfer=None):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, adds=None, increments=(), copies=False, transfer=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
@@ -894,7 +894,7 @@ def _join(images, addresses, design, short, shortened, preload=()):
     return code
 
 
-def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), lowered=None, compact=None):
+def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), compact=None):
     """Join the images of adjacent calls, and give each of their tensors one place.
 
     A constant with a place in SLOTS stays there, and the loader writes it. ADDRESSES and READS are what `place_launches`
@@ -940,7 +940,7 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
             and all(v in slots.constants for v, _ in constants.values())):
         preload = shared_constants(words, addresses, design, slots.base, slots.bytes)
     launch = Launch(names, b"", tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
-                    tuple(relayed.values()), preload=preload, lowered=tuple(name for name in names if name in (lowered or {})),
+                    tuple(relayed.values()), preload=preload,
                     values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
     shortened = []
     short = compact(launch) if compact and not preload else ()

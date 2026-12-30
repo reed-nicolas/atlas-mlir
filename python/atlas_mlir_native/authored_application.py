@@ -1284,7 +1284,7 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         entry = f"atlas_phase_{index}"
         output_join = join if index == len(groups) - 1 and not direct and join_source is _join_source else None
         launch = None if name in regions else direct.get(index) or link_launch(
-            group, images, design, fixed, placed.get(index), relayed, lowered, compact=None if onchip else
+            group, images, design, fixed, placed.get(index), relayed, compact=None if onchip else
             lambda launch: tuple(_short_ports(launch, views, slots, constants, output_join, parts[0] if output_join else ())))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])

@@ -1394,15 +1394,6 @@ def _placed_kit(design, tmp_path, monkeypatch, image, code, launch, arena=None):
     return dict(placed_compile_sha256=graph_sha, fixture=0, placed_check_sha256=deploy.digest(check))
 
 
-def test_the_kit_reconstructs_a_lowered_image(design, tmp_path, monkeypatch):
-    from atlas_mlir import deploy
-
-    image = program(design, 1, late=SPILL)
-    launch = dict(images=["loop"], lowered=["loop"], steps=[[]], addresses=[launch_link.port_addresses(image.abi)])
-    status = _placed_kit(design, tmp_path, monkeypatch, image, launch_link.lowered(image, design), launch)
-    deploy.verify_placed_kit(tmp_path, status)
-
-
 @pytest.fixture
 def shared(design):
     module = ir.parse(f"""
