@@ -17,6 +17,10 @@ struct AtlasCompileOptions : PassPipelineOptions<AtlasCompileOptions> {
   Option<bool> enhancedVirtualScheduling{
       *this, "enhanced-virtual-scheduling", llvm::cl::init(false),
       llvm::cl::desc("Enable register-aware scheduling and address sinking")};
+  Option<unsigned> matrixLimit{*this, "matrix-limit", llvm::cl::init(0),
+                               llvm::cl::desc("Maximum products per window across both MXUs")};
+  Option<unsigned> matrixWindow{*this, "matrix-window", llvm::cl::init(0),
+                                llvm::cl::desc("Sliding issue window in cycles")};
   Option<bool> mxuPackRelayout{
       *this, "mxu-pack-relayout", llvm::cl::init(true),
       llvm::cl::desc("Use an MXU FP8 pop for PACK layout conversion when available")};
