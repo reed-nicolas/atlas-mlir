@@ -53,8 +53,8 @@ from .toolchain import bin_dir, data_root
 
 ROOT = data_root()
 # The code that ends the line of a refusal of the OOT compiler that smaller images can avoid (`atlasLimit` in its C++).
-# Merlin joins the lines of an error with " | ". Any other failure ends a deploy, also one that quotes a path like a code.
-TOO_LARGE = re.compile(r"\(budget=[\w.-]+, limit=\d+, used=\d+(, requested=\d+)?\)(?= \| |$)", re.MULTILINE)
+CAPACITY_ERROR = "Atlas capacity error: "
+TOO_LARGE = re.compile(r"\(budget=[\w.-]+, limit=\d+, used=\d+(, requested=\d+)?\)$", re.MULTILINE)
 # The most held lines that a loop is planned with. It is fitted to the 256 spills of the native compiler. It and the bounds
 # of `_held` only save compiles: an image that the compiler refuses is cut again.
 # LOOP_CALLS bounds the calls of a loop, since its compile runs it three times or more.
@@ -67,20 +67,15 @@ DENSE_ROWS = "atlas.dense_rows"
 
 
 class CapacityError(ValueError):
-    """One placed dispatch needs more than an Atlas image holds."""
+    """The selected work exceeds the capacity of an Atlas image."""
 
 
-def capacity_reason(text, *, native=False):
-    """Accept one error diagnostic, never a code quoted in a note or beside another error."""
-    if not native:
-        text = text.removeprefix("exit 1: ").replace(" | ", "\n")
-    diagnostics = [m.groups() for line in text.splitlines()
-                   if (m := re.search(r"(?:^|: )(error|note|warning|remark): (.*)$", line.strip()))]
-    errors = [reason for severity, reason in diagnostics if severity == "error"]
-    if native or diagnostics:
-        return errors[0] if len(errors) == 1 and TOO_LARGE.search(errors[0]) else None
-    # The image compiler also raises its own capacity errors, for example on instruction memory.
-    return text if TOO_LARGE.search(text) else None
+def capacity_reason(text):
+    """Merlin keeps the last two lines containing 'error'. Only the compiler's final verdict can request a cut."""
+    if not text.startswith("exit 1: "):
+        return None
+    last = text.removeprefix("exit 1: ").rsplit(" | ", 1)[-1]
+    return last if last.startswith(CAPACITY_ERROR) and TOO_LARGE.search(last) else None
 
 
 def image_capacity(design, onchip=False):
@@ -1148,8 +1143,8 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
                 if symbol in refused and len(indices) == 1:
                     raise refused[symbol]
             for symbol, refusal in refused.items():
-                reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
-                print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
+                reason = capacity_reason(str(refusal))
+                print(f"{symbol} is cut again, the compiler refused it: {reason}", file=sys.stderr)
             program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)

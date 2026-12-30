@@ -45,6 +45,7 @@ BINARY_KINDS = {"add": "add", "multiply": "mul", "subtract": "sub", "maximum": "
 
 
 sys.path.insert(0, str(ROOT / "python"))
+from atlas_mlir.image_graph import CAPACITY_ERROR, TOO_LARGE, CapacityError
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native import launch_link, virtual_gather
 from atlas_mlir_native.soc import MXU_FP8_POP, SOC
@@ -553,8 +554,8 @@ def check_loop(tile_ir, image, abi):
             return timing
     n = min(hidden)
     does = "computes" if abi["outputs"][n]["dtype"] == "bf16" else "packs"
-    raise ValueError(f"no operands show whether the looped image {does} its result {n} right "
-                     f"(budget=loop-check-operand-sets, limit={run + 1}, used={run + 1})")
+    raise CapacityError(f"no operands show whether the looped image {does} its result {n} right "
+                        f"(budget=loop-check-operand-sets, limit={run + 1}, used={run + 1})")
 
 
 def check_calls(design, before, after, abi):
@@ -680,9 +681,10 @@ def capacity_refusal(error):
     command = error.args if isinstance(error, subprocess.CompletedProcess) else error.cmd
     if error.returncode != 1 or not any(str(arg).partition("=")[0] == "--atlas-compile" for arg in command):
         return None
-    from atlas_mlir.image_graph import capacity_reason
-
-    return capacity_reason(error.stderr or "", native=True)
+    diagnostics = [m.groups() for line in (error.stderr or "").splitlines()
+                   if (m := re.search(r"(?:^|: )(error|note|warning|remark): (.*)$", line.strip()))]
+    errors = [reason for severity, reason in diagnostics if severity == "error"]
+    return errors[0] if len(errors) == 1 and TOO_LARGE.search(errors[0]) else None
 
 
 def allocate_product_loop(convert):
@@ -826,8 +828,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         )
         # The size comes before the run of a loop, which would end past the memory with another text.
         if len(image) > geometry.imem_bytes:
-            raise ValueError("emitted image exceeds selected instruction memory capacity "
-                             f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
+            raise CapacityError("emitted image exceeds selected instruction memory capacity "
+                                f"(budget=imem-bytes, limit={geometry.imem_bytes}, used={len(image)})")
         # A transfer of a block becomes a call of a routine with short commands. The lines of DRAM make it
         # pay, so an image whose tiles never leave the chip keeps its words. Then try to share repeated runs.
         called = places = None
@@ -901,10 +903,11 @@ def main() -> None:
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         # Merlin keeps only the last two error lines. Preserve the verdict from the full native diagnostics.
         if isinstance(error, subprocess.CalledProcessError):
-            if capacity_refusal(error):
-                sys.exit(1)  # The unhandled allocation diagnostic was already printed.
+            if reason := capacity_refusal(error):
+                sys.exit(f"{CAPACITY_ERROR}{reason}")
             sys.exit(f"error: Atlas compile failed in {args.input}: {error}")
-        # Merlin keeps only the lines of a failure that hold "error", so the whole reason stands on this one.
+        if isinstance(error, CapacityError):
+            sys.exit(f"{CAPACITY_ERROR}{error}")
         reason = " | ".join(line.strip() for line in str(error).splitlines() if line.strip())
         if not reason:
             last = traceback.extract_tb(error.__traceback__)[-1]
