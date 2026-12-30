@@ -1511,6 +1511,38 @@ func.func @main(%x: tensor<32x32xbf16>, %y: tensor<32x32xbf16>) -> tensor<32x32x
     return calls, images, slots
 
 
+@pytest.mark.parametrize("overlap", [0, 32])
+def test_small_overlaps_of_the_same_constant_range_do_not_preload(design, shared, overlap):
+    calls, images, slots = shared
+    image = images["a"][0]
+    loads = [i for i, (op, _) in enumerate(decoded(design, image.code)) if op == "DMA_LOAD_ANY"]
+    for name, skip in zip(images, reversed(loads), strict=True):
+        code = bytearray(image.code)
+        if overlap and name == "a":
+            modes = design.isa["instructions"]
+            small = isa.encode(modes, "ADDI", dict(rd=9, rs1=0, immediate=overlap))
+            restore = isa.encode(modes, "ADDI", dict(rd=9, rs1=9, immediate=2048 - overlap))
+            at, end = 4 * skip, 4 * (skip + 2)
+            code[at:end] = struct.pack("<I", small) + code[at:end] + struct.pack("<I", restore)
+        else:
+            struct.pack_into("<II", code, 4 * skip, 0x13, 0x13)  # Omit this load and its wait.
+        images[name] = SimpleNamespace(code=bytes(code), abi=image.abi), None
+    launch = link_launch(calls, images, design, slots)
+    members = [(name, image.code, image.abi) for name, (image, _) in images.items()]
+    assert not launch.preload and launch.code == join_images(members, launch.record["addresses"], design)
+
+
+def test_shared_constants_ignore_interleaved_output_rows(design, shared):
+    _, images, slots = shared
+    image = images["a"][0]
+    output, = image.abi["outputs"]
+    image.abi["outputs"] = [dict(output, index=i, address=output["address"] + 64 * i, step=128, bytes=4096)
+                            for i in range(2)]
+    members = [(name, image.code, image.abi) for name in images]
+    rows = [[slots.base, slots.base + 2048, at, at + 64] for at in (BASE, BASE + 4096)]
+    assert launch_link.shared_constants(members, rows, design, slots.base, slots.bytes)
+
+
 def test_shared_constant_load(design, shared):
     calls, images, slots = shared
     launch = link_launch(calls, images, design, slots)

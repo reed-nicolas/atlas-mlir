@@ -804,7 +804,7 @@ def port_moves(abi, addresses):
 
 
 def shared_constants(images, addresses, design, base, size):
-    """Find space outside every image for a dense constant arena read in full by each image."""
+    """Find space for a dense constant arena only when loading it once saves DRAM bytes."""
     if (len(images) < 2 or not 0 < size <= VMEM_BYTES or (base | size) % SLOT_BYTES
             or sum(abi.get("loop", {}).get("cycles", 0) for _, _, abi in images) + size >= IMAGE_MAX_CYCLES):
         return ()
@@ -812,7 +812,7 @@ def shared_constants(images, addresses, design, base, size):
     capacity = design.software["programming"]["image_capacity"]["imem_bytes"]
     if sum(len(code) for _, code, _ in images) + 4 * (8 + transfer.SIZE) > capacity:
         return ()
-    busy = 0
+    busy = loaded = 0
     for (_, code, abi), row in zip(images, addresses, strict=True):
         spans = []
         for i, (at, port) in enumerate(zip(row, [*abi["inputs"], *abi["outputs"]], strict=True)):
@@ -828,12 +828,23 @@ def shared_constants(images, addresses, design, base, size):
             cursor = end
         if cursor != base + size:
             return ()
+        resident = _ports(move for move in port_moves(abi, row) if base <= move[2] < base + size)
+
+        def count_load(_, store, address, length, registers):
+            nonlocal loaded
+            length &= 0x1FFF
+            if not store and resident(address, length):
+                loaded += length
+
         used = set()
-        _walk(code, abi, design, used.add)
+        _walk(code, abi, design, used.add, transfer=count_load)
         if None in used:
             return ()
         for start, end in used:
             busy |= (1 << -(-end // PLACE)) - (1 << (start // PLACE))
+    # Small overlaps can cost more cycles than they save. Require a full block of savings.
+    if loaded < 2 * size:
+        return ()
     # Each image starts with the same scalar inputs as when it runs alone.
     for _, code, _ in images:
         flat, _ = transfer.written_out([w for w, in struct.iter_unpack("<I", code)])
