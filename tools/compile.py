@@ -717,7 +717,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             options += " share-inputs=true" + " slot-loads=true" * (fallback is None)
         if generated or gather:
             offset = -design.software["programming"]["scaled_pack_headroom"]
-            virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather) if gather
+            virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather,
+                                                   packed=context.get("atlas_pack_gathers", False)) if gather
                             else lower_live(tile_ir, geometry.input_base, offset))
             (work / "virtual.mlir").write_text(virtual)
             passes.append("lower-atlas-tile-to-virtual")

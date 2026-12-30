@@ -571,6 +571,21 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
     return groups
 
 
+def keeps_gathers(calls, images, packed, capacity, design, constants):
+    """Accept the packed images only if every tile waits in VMEM and no launch splits."""
+    moves = {}
+    slots = ConstantSlots(constants, 0, moves)
+    before = launch_groups(calls, images, capacity, design, moves, slots)
+    for name in packed:
+        del moves[name]
+    images = images | packed
+    after = launch_groups(calls, images, capacity, design, moves, slots)
+    if not {group[0] for group in after} <= {group[0] for group in before}:
+        return False
+    kept = _keep(after, images, moves)
+    return all(value in kept for call in calls if symbol(call) in packed for value in call.results)
+
+
 def _can_move(name, image, design):
     """Return the ports and ranges that a LUI without an ADDI reaches, and the places in the VMEM that the image uses as
     the bits of a number, or None if the image cannot move."""

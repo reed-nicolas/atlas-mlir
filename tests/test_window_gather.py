@@ -50,9 +50,9 @@ def pack(value, scale):
     return emit_function(design, "pack_fp8", value, scale)
 
 
-def gather(directory, window, dense=True):
+def gather(directory, window, dense=True, *, packed=False):
     """Compile the image of one window shape and return its words and ports."""
-    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE, dense, LIMITS)
+    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE, dense, LIMITS, packed=packed)
     abi["geometry"] = {"input_base": BASE}
     (directory / "virtual.mlir").write_text(virtual)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "virtual.mlir", "--atlas-compile=mxu-pack-relayout=false", "-o",
@@ -82,13 +82,44 @@ def test_every_code_reaches_its_place(tmp_path, window, dense):
 
 def test_gather_packs_a_range_that_would_exceed_vmem():
     slot, tile = launch_link.SLOT_BYTES, virtual_gather.CODES
-    wide, packed = launch_link.VMEM_BYTES // slot, launch_link.VMEM_BYTES // tile
+    wide, packed = len(launch_link.KEPT) // slot, len(launch_link.KEPT) // tile
     for count, step in ((wide, slot), (wide + 1, tile), (packed, tile), (packed + 1, slot)):
         window = Window(1, (count, 32), (1, 1), (1, 1), (0, 0), (1, 1))
-        _, abi = virtual_gather.program("forward", BASE, window, SCALE, True, LIMITS)
+        _, abi = virtual_gather.program("forward", BASE, window, SCALE, True, LIMITS, packed=True)
         start = abi["loop"]["output_base"]
         assert abi["loop"]["output_bytes"] == count * step
         assert [p["address"] for p in abi["outputs"]] == [start + i * step for i in range(count)]
+
+
+def test_a_flatten_with_only_a_lui_stays_with_its_gather(tmp_path):
+    count = len(launch_link.KEPT) // launch_link.SLOT_BYTES + 3
+    window = Window(1, (count, 32), (1, 1), (1, 1), (0, 0), (1, 1))
+    flat = Window(1, (2, 16), (2, 16), (1, 1), (0, 0), (1, 1), cut=True, column_major=True)
+
+    def image(form, packed=False):
+        code, abi = gather(tmp_path, form, packed=packed)
+        return SimpleNamespace(code=code, abi=abi), None
+
+    images = {"gather": image(window), "flatten": image(flat)}
+    args = ", ".join(f"%x{i}: tensor<32x32xbf16>" for i in range(window.tiles[0]))
+    names = ", ".join(f"%x{i}" for i in range(window.tiles[0]))
+    ins = ", ".join(["tensor<32x32xbf16>"] * window.tiles[0])
+    tile = "tensor<32x32xf8E4M3FN>"
+    outs = ", ".join([tile] * count)
+    calls = list(ir.entry_function(ir.parse(f"""
+func.func private @gather({ins}) -> ({outs})
+func.func private @flatten({tile}) -> {tile}
+func.func @forward({args}) -> {tile} {{
+  %g:{count} = func.call @gather({names}) : ({ins}) -> ({outs})
+  %last = func.call @flatten(%g#{count - 1}) : ({tile}) -> {tile}
+  func.return %last : {tile}
+}}""")).body.block.ops)[:-1]
+    moves = {}
+    groups = launch_link.launch_groups(calls, images, 1 << 17, design, moves)
+    assert BASE in moves["flatten"][0]
+    assert groups == [calls]
+    trial = {"gather": image(window, packed=True)}
+    assert not launch_link.keeps_gathers(calls, images, trial, 1 << 17, design, ())
 
 
 def test_the_limits_of_an_image_are_those_of_the_design_and_the_native_compiler():

@@ -9,9 +9,7 @@ from math import prod
 
 import numpy as np
 
-from atlas_mlir.exactness.penguin_model import VMEM_BYTES
-
-from .launch_link import SLOT_BYTES as SPACING
+from .launch_link import KEPT, SLOT_BYTES as SPACING
 from .virtual_quantizer import BF16, FP8, PORT, SLOT, STATE, Builder, _port
 
 CODES = PORT // 2  # the bytes of one tile of codes
@@ -324,14 +322,18 @@ class Program(Builder):
         return self.choose(self.cmp('ult', value, self.constant(most)), [value], [self.constant(most)])[0]
 
 
-def program(entry, base, window, scale, dense, limits):
+def can_pack(tiles):
+    return tiles * CODES <= len(KEPT) < tiles * SPACING
+
+
+def program(entry, base, window, scale, dense, limits, *, packed=False):
     """Gather FP8 codes directly, or PACK BF16 tiles from DENSE rows or column halves before gathering."""
     (count, rows, columns), (stride, _), (_, width) = window.tiles, window.stride, window.padded
     plane, spreads, flat = prod(window.padded), window.spread, window.column_major
     spacing = SPACING if flat else PORT
     # Prefer whole slots for readers with only a LUI. Pack the range if that makes it fit in VMEM.
     tiles = rows * columns
-    step = CODES if flat or tiles * CODES <= VMEM_BYTES < tiles * SPACING else SPACING
+    step = CODES if flat or packed and can_pack(tiles) else SPACING
     out = base + -(-count * spacing // SPACING) * SPACING
     b = Program()
     c = b.constant
@@ -524,7 +526,7 @@ def program(entry, base, window, scale, dense, limits):
     else:
         b.repeat(rows, [c(out), c(0), c(0), c(0 if spreads else prod(window.out))], spread if spreads else gather)
 
-    loop = dict(output_base=out, output_bytes=step * rows * columns)
+    loop = dict(output_base=out, output_bytes=step * tiles)
     if not flat:
         loop.update(input_base=base, input_bytes=spacing * count)
     layout = "row_major" if flat or dense else "bf16_column_halves"

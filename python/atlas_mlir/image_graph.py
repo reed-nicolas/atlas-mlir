@@ -35,7 +35,7 @@ from merlin.compiler.placement.outlined import dispatches
 from merlin.oot.grading.probe import compile as compile_oot
 from merlin.oot.placement import PlacedProgram
 from merlin.oot.repository.dispatch_checks import verify_image_graph
-from merlin.runtime.device_image import link_runtime_calls
+from merlin.runtime.device_image import link_runtime_calls, load_image
 from merlin.runtime.host_phase import HostProfile
 from merlin.verification import native
 from merlin.verification.reference import storage_dtype
@@ -45,9 +45,9 @@ from xdsl.ir import Operation
 
 from atlas_mlir_native.authored_host import (compile_static_host, constant_results, joined_rows, keep_roundings, source_rows,
                                              turned_rows, without_zero_rows)
-from atlas_mlir_native.launch_link import only_launched, symbol as call_symbol
+from atlas_mlir_native.launch_link import keeps_gathers, only_launched, symbol as call_symbol
 from atlas_mlir_native.soc import SOC
-from atlas_mlir_native.virtual_gather import window_copy
+from atlas_mlir_native.virtual_gather import can_pack, window_copy
 from .deployment_link import _parallel, step_workers, worker_pool
 from .toolchain import bin_dir, data_root
 
@@ -1106,12 +1106,12 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
 
     out.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out) as work:
-        def compile_image(sliced):
-            folder = Path(work, sha256_text(sliced))
+        def compile_image(sliced, packed=None):
+            folder = Path(work, ("packed-" if packed else "") + sha256_text(sliced))
             folder.mkdir()
             (folder / "slice.mlir").write_text(sliced)
             try:
-                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=context, design=design_path,
+                compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=packed or context, design=design_path,
                             timeout_s=timeout)
             except RuntimeError as refusal:
                 if not planned or not TOO_LARGE.search(str(refusal).replace(str(folder), "")):
@@ -1136,19 +1136,35 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
                 reason = next(line for line in str(refusal).splitlines() if TOO_LARGE.search(line))
                 print(f"{symbol} is cut again, the compiler refused it: {reason.strip()}", file=sys.stderr)
             program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
+        unlinked = ir.parse(graph)
+        entry = ir.entry_function(unlinked)
+        constants = {arg for arg, row in zip(entry.args, entry.arg_attrs or ())
+                     if (kind := row.data.get("prov.arg_kind")) and kind.data != "input"}
+        candidates = {symbol: slices[symbol] for indices, symbol in selection.items()
+                      if len(indices) > 1 and (last := program.dispatches[indices[-1]]).is_move
+                      and can_pack(len(last.call.results))}
+        if capacity["imem_bytes"] and candidates:
+            packed = Path(work, "packed.json")
+            write_pretty_json(packed, dict(json.loads(Path(context).read_text()), atlas_pack_gathers=True))
+            trial = _parallel(lambda text: compile_image(text, packed), dict.fromkeys(candidates.values()))
+
+            def members(names, folders):
+                return {name: (load_image(folders[text] / "compiled/compile.json", design), None)
+                        for name, text in names.items()}
+
+            if not any(isinstance(row, RuntimeError) for row in trial.values()) and keeps_gathers(
+                    list(entry.body.block.ops)[:-1], members(slices, compiled), members(candidates, trial),
+                    capacity["imem_bytes"], design, constants):
+                compiled.update(trial)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
     images = {symbol: (out / symbol / "slice.mlir", out / symbol / "compiled/compile.json") for symbol in slices}
     for symbol, (_, record) in images.items():
         if kept := json.loads(record.read_text()).get("transfer_calls_kept"):
             print(f"{symbol} moves its blocks without calls: {' '.join(kept.split())}", file=sys.stderr)
-    unlinked = ir.parse(graph)
-    entry = ir.entry_function(unlinked)
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
-    constants = {arg for arg, row in zip(entry.args, entry.arg_attrs or ())
-                 if (kind := row.data.get("prov.arg_kind")) and kind.data != "input"}
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
     text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)
