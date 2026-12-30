@@ -766,6 +766,8 @@ class PlacedStages:
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
                 strided = {p['address']: (q['step'], p['layout'] == 'bf16_column_halves')
                            for p, q in zip(image.abi['outputs'], abi['outputs'], strict=True) if 'staging' in q}
+                strided.update((p['address'], (q['step'], p['layout'] == 'bf16_column_halves'))
+                               for p, q in zip(image.abi['inputs'], abi['inputs'], strict=True) if 'step' in q)
                 for address, data in stores:
                     step, halves = strided.get(address, (0, False))
                     for offset in range(0, len(data), 32 if step else len(data)):

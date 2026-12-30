@@ -903,7 +903,7 @@ def _input_rows(block, regions, views, public):
 def _standing(rows):
     """One transfer routine can step up to 512 KiB between aligned rows of one input."""
     return {v: (slot, first, step) for v, ((slot, first, step, _), *rest) in rows.items()
-            if not rest and 0 < step <= 1 << 19 and not (first | step) % 32}
+            if not rest and 0 <= step <= 1 << 19 and not (first | step) % 32}
 
 
 def _split_source(record, panels, kept):

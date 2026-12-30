@@ -811,5 +811,36 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
     block, far = Block(arg_types=[TensorType(BFloat16Type(), [32, 32])]), 1 << 19
     tile, = block.args
     assert routine(0x7B, range(1, 10), far)
-    for step, stands in ((32, True), (far, True), (far + 32, False), (0, False), (-32, False)):
+    for step, stands in ((32, True), (far, True), (far + 32, False), (0, True), (-32, False)):
         assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands
+
+
+def test_public_row_repeated_in_both_column_halves(design, pair):
+    from atlas_mlir.exactness.penguin_model import run_at
+    from atlas_mlir_native.launch_link import in_place
+    from merlin.runtime.device_image import DeviceImage
+
+    ports = [dict(address=DRAM + i * SIZE, bytes=SIZE, dtype="bf16", layout="bf16_column_halves") for i in range(8)]
+    abi = dict(inputs=ports[:4], outputs=ports[4:], geometry=dict(input_base=DRAM))
+    original = DeviceImage(record={}, abi=abi, code=pair.new, compile_sha256="")
+    image = in_place(original, {0: 0, 2: 0}, design)
+    assert [p["bytes"] for p in image.abi["inputs"]] == [64, SIZE, 64, SIZE]
+    data = bytearray([0x5a]) * (16 * SIZE)
+    expected = b""
+    for i, port in enumerate(image.abi["inputs"]):
+        start = port["address"] - DRAM
+        raw = bytes((k * 7 + k // 256 + i) % 256 for k in range(port["bytes"]))
+        data[start:start + len(raw)] = raw
+        expected += raw if len(raw) == SIZE else raw[:32] * 32 + raw[32:] * 32
+    result, memory = run_at(image.code, DRAM, data, max_cycles=200000)
+    assert result.halted and result.halt == "ecall"
+    assert memory[4 * SIZE:8 * SIZE] == expected
+    assert sum(d["bytes"] for d in result.dma if d["op"] == "load") == 2 * (SIZE + 64)
+    words = unpack(image.code)
+    words[next(i for i, w in enumerate(words) if w & 0x707f == 0x2023)] = 0x13
+    assert check_binary(pack(design, words))["status"] == "REFUSED"
+    assert in_place(original, {4: 0}, design) is original
+    ports[0]["layout"] = "row_major"
+    assert in_place(original, {0: 0}, design) is original
+    mixed = in_place(original, {0: 0, 1: 64}, design)
+    assert [p.get("step") for p in mixed.abi["inputs"]] == [None, 64, None, None]
