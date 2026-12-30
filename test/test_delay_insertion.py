@@ -77,6 +77,20 @@ def cycles(fields: str) -> int:
 
 
 class DelayInsertionTest(unittest.TestCase):
+    def test_an_idle_dma_wait_does_not_break_the_issue_window(self):
+        mul = [("mxu_matmul", f"unit = {i % 2} : i32, src = {i % 8} : i32, weight_slot = 0 : i32, "
+                              "acc_slot = 0 : i32, accumulate = true") for i in range(80)]
+        result = run(OPT, program((mul + [("dma_wait", "channel = 0 : i32")]) * 6),
+                     "--insert-atlas-delays=matrix-limit=83 matrix-window=6792")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        issues, cycle = [], 0
+        for name, fields, _ in stream(result.stdout):
+            if name == "mxu_matmul":
+                issues.append(cycle)
+            cycle += 1 + (cycles(fields) if name == "delay" else 0)
+        self.assertEqual(len(issues), 480)
+        self.assertGreaterEqual(min(b - a for a, b in zip(issues, issues[83:])), 6792)
+
     def test_handoff_examples(self) -> None:
         for name in ("mlp", "attention"):
             with self.subTest(example=name):

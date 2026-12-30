@@ -167,7 +167,8 @@ LogicalResult writeAtlasStream(ModuleOp module, const AtlasStream &stream,
                                llvm::ArrayRef<size_t> order,
                                llvm::ArrayRef<DelayInsertion> before,
                                llvm::ArrayRef<DelayInsertion> after = {},
-                               llvm::StringRef timedBy = {});
+                               llvm::StringRef timedBy = {},
+                               unsigned matrixLimit = 0, unsigned matrixWindow = 0);
 std::vector<uint32_t> idleDelays(int idle);
 bool isNop(Operation *op);
 // The `addi x0, x0, 0` that fills a delay slot no instruction can.
