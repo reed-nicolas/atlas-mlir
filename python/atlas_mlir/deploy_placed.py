@@ -321,6 +321,13 @@ def moved_exponents(first, now, calls):
     return dict(result='EXACT', lane_results=len(now), moved=len(now) - len(unmoved), unmoved=unmoved)
 
 
+def require_exact_outputs(check):
+    # Merlin can accept a floating-point difference even when the final check passes.
+    outputs = check['outputs_bit_exact']
+    if not outputs or not all(outputs) or check.get('cpu_golden_bit_exact', outputs) != outputs:
+        raise Refusal('placed outputs differ bit for bit from the prepared program or its goldens')
+
+
 def _read(path):
     return json.loads(path.read_bytes())
 
@@ -362,7 +369,7 @@ class PlacedStages:
         self.sealed = out / 'capture/goldens'
         return out
 
-    def _compile(self, interface, compiled):
+    def _compile(self, interface, compiled, arguments):
         from merlin.compiler.frontend import ir
         from merlin.runtime.device_image import load_image
         from . import image_graph
@@ -377,7 +384,7 @@ class PlacedStages:
             self.shared['compiled'] = taken
             graph = _read(compiled / 'image-graph.json')
         else:
-            graph = image_graph.link(interface, compiled, design=self.design, context=context,
+            graph = image_graph.link(interface, compiled, design=self.design, context=context, arguments=arguments,
                                      design_path=Path(_read(context)['designs']['atlas']))
             if self.gives:
                 shared_build.publish(compiled)
@@ -489,6 +496,7 @@ class PlacedStages:
                                  elements=frozenset({'bf16', 'f8E4M3FN'}))
             if not (report['ok'] and report['quantization']['admitted'] and report['programs']['forward']['check']):
                 raise Refusal('authored placement did not pass final verification')
+            require_exact_outputs(_read(lowered / 'forward/lowering.json')['check']['final'])
 
         if not self.shared:
             lower()
@@ -501,10 +509,10 @@ class PlacedStages:
                 shutil.rmtree(lowered)
                 lower()
         interface = lowered / 'forward/interface.mlir'
-        linked, regions = self._compile(interface, compiled)
-        self.invoke = self._bind(linked, regions)
         manifest, = _read(bundle / 'bundle.json')['programs']
         rows = manifest['arguments']
+        linked, regions = self._compile(interface, compiled, rows)
+        self.invoke = self._bind(linked, regions)
         values, _, layouts = shared_build.load_values(bundle, lowered)
         self.arguments = tuple(value.tobytes() for value in values)
         self.turned = {rows[row['argument']]['target']: row for row in layouts}
