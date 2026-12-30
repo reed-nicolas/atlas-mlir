@@ -300,7 +300,7 @@ def test_a_loop_keeps_the_scale_of_every_pack(tmp_path, shape, code, loops, dens
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
-@pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True)])
+@pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True), (12, False)])
 def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias):
     # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots, and a round has a product for each
     # held tile. The planner (`_held` in atlas_mlir.image_graph) takes up to 12 held lines, and this is that edge.

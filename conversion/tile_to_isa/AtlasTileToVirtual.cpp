@@ -660,10 +660,11 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // When every line has an accumulator, no other group needs the streamed tiles.
     // Wider rounds share a short strip between groups only when loading through slots.
     unsigned strip = at.held <= kVirtualMXUSlots ? at.steps : at.slotLoads ? 8 : 1;
-    // Each fixed tail operand can displace a BF16 sum at every strip boundary. In a loop
-    // those spills need distinct slots for the entire invocation. Fall back to K-major order.
-    if (at.fixed && strip > 1 && strip < at.steps) {
-      uint64_t spills = (at.rowSlot.size() + at.tileSlot.size()) * ((at.steps - 1) / strip);
+    // Budget one BF16 spill per accumulator group at each strip boundary. A loop
+    // needs distinct slots across boundaries. Keep K-major order in a tighter frame.
+    if (strip > 1 && strip < at.steps) {
+      uint64_t groups = llvm::divideCeil(at.held, kVirtualMXUSlots);
+      uint64_t spills = groups * ((at.steps - 1) / strip);
       if (at.slotWords() + spills * kAtlasBF16TileWords > atlasLoopSpillFrameWords(windowBase))
         strip = 1;
     }
