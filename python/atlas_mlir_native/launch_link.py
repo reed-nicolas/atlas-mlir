@@ -190,6 +190,8 @@ def in_place(image, steps, design):
     for i, step in steps.items():
         port, start = ports[i], ports[i]["address"]
         halves = port["layout"] == "bf16_column_halves"
+        if step == 0 and (outputs or _form(port) != ("bf16", "bf16_column_halves", transfer.TILE, transfer.TILE)):
+            continue
         tile = range(start, start + transfer.TILE, transfer.HALF)
         if loop:
             target = base + loop_offset(start - base, step)
@@ -206,6 +208,8 @@ def in_place(image, steps, design):
         end = -(-end // SLOT_BYTES) * SLOT_BYTES
         new[lui] = new[lui] & 0xFFF | end
         new[low[0] if low else call + 1] = transfer.completed(register)
+        if not step and words[calls[call] + 6] & transfer.STORE != transfer.LOAD:
+            return image
         forms[call] = step, halves
         moved.update((at, end + row_offset(at - start, step, halves)) for at in tile)
         ports[i] = dict(port, address=end, bytes=step * 31 + 64, step=step)
@@ -254,6 +258,13 @@ def in_place(image, steps, design):
     # The next call may be another one than the one that loads the tile, so each place in VMEM has to get the same half lines
     # in the same order, and has to be known.
     right, place = [(at, moved.get(address, address), kind, size) for at, address, kind, size in before], operator.itemgetter(0)
+    if 0 in steps.values():
+        # Account for each local copy of a repeated row as a load of that same half of the source.
+        repeated = {p["address"] + half for p in ports if p.get("step") == 0 for half in (0, 32)}
+        if any(at is None for at, *_ in after):
+            return image
+        after = [(at + off, address, kind, size) for at, address, kind, size in after
+                 for off in (range(0, 1024, 32) if address in repeated else (0,))]
     return result if all(at is not None for at, *_ in right + after) and sorted(after, key=place) == sorted(right, key=place) else image
 
 
