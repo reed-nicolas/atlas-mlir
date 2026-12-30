@@ -1027,14 +1027,13 @@ static size_t count;
 #define read_ahead(p) (trace[count++] = (uintptr_t)(p))
 {"#define ATLAS_PLAIN_ROWS" if plain else ""}
 {_TRANSFER % 2048}{_join_source(kinds, parts)}
-int run(const uint8_t *ports, void *const *list, uintptr_t *reads) {{
+int run(const uint8_t *ports, void *const *list) {{
   void *at = mmap((void *){base}ul, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (at != (void *){base}ul) return -1;
   memcpy(at, ports, 16384);
   join_outputs(0, list);
   munmap(at, 16384);
-  memcpy(reads, trace, sizeof trace);
-  return count;
+  return 0;
 }}
 """)
     ports = random.integers(0, 256, 16384, np.uint8)
