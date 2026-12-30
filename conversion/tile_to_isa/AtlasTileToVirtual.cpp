@@ -654,30 +654,46 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     for (auto [k, slot] : llvm::enumerate(streamedSlots))
       c.state = VirtualDMALoadSlotOp::create(c.b, c.loc, c.token, c.state, c.offset(streamedAt, k * at.streamedBytes),
                                              c.constant(kAtlasRegisterBytes), slot).getNext();
-    for (unsigned k = 0; k < at.steps; ++k) {
-      Value tile = at.slotLoads ? restored(streamedSlots[k])
+    // Two lines can keep their BF16 sums in MXU1. With more lines, share a short strip of
+    // streamed FP8 tiles between pairs, leaving registers for the held tiles and the tail.
+    unsigned strip = !at.slotLoads ? 1 : at.held <= 2 ? at.steps : 8;
+    for (unsigned first = 0; first < at.steps; first += strip) {
+      unsigned end = std::min(first + strip, at.steps);
+      SmallVector<Value> tiles(end - first);
+      for (unsigned pair = 0; pair < at.held; pair += 2)
+        for (unsigned k = first; k < end; ++k) {
+          Value &tile = tiles[k - first];
+          if (!tile)
+            tile = at.slotLoads ? restored(streamedSlots[k])
                                 : c.loadTile(at.streamedTiles[k], c.offset(streamedAt, k * at.streamedBytes));
-      for (unsigned h = 0; h < at.held; ++h) {
-        Value held = restored(slots[h * at.steps + k]);
-        Value activation = at.holdRows ? held : tile, weight = at.holdRows ? tile : held;
-        auto load = VirtualMXULoadWeightOp::create(c.b, c.loc, c.token, wType, c.state, weight, 1);
-        c.state = load.getNext();
-        Value acc;
-        if (k) {
-          auto seed = VirtualMXULoadAccBF16Op::create(c.b, c.loc, c.token, aType, c.state, partials[h], 1);
-          auto step = VirtualMXUAccumulateOp::create(c.b, c.loc, c.token, aType, seed.getNext(), activation,
-                                                     load.getWeight(), seed.getAcc());
-          c.state = step.getNext();
-          acc = step.getNextAcc();
-        } else {
-          auto reset = VirtualMXUResetOp::create(c.b, c.loc, c.token, aType, c.state, activation, load.getWeight());
-          c.state = reset.getNext();
-          acc = reset.getAcc();
+          for (unsigned h = pair; h < std::min(pair + 2, at.held); ++h) {
+            Value held = restored(slots[h * at.steps + k]);
+            Value activation = at.holdRows ? held : tile, weight = at.holdRows ? tile : held;
+            auto load = VirtualMXULoadWeightOp::create(c.b, c.loc, c.token, wType, c.state, weight, 1);
+            c.state = load.getNext();
+            Value &acc = partials[h];
+            if (k) {
+              if (k == first) {
+                auto seed = VirtualMXULoadAccBF16Op::create(c.b, c.loc, c.token, aType, c.state, acc, 1);
+                c.state = seed.getNext();
+                acc = seed.getAcc();
+              }
+              auto step = VirtualMXUAccumulateOp::create(c.b, c.loc, c.token, aType, c.state, activation,
+                                                         load.getWeight(), acc);
+              c.state = step.getNext();
+              acc = step.getNextAcc();
+            } else {
+              auto reset = VirtualMXUResetOp::create(c.b, c.loc, c.token, aType, c.state, activation, load.getWeight());
+              c.state = reset.getNext();
+              acc = reset.getAcc();
+            }
+            if (k + 1 == end) {
+              auto read = VirtualMXUReadoutBF16Op::create(c.b, c.loc, c.token, c.bf16, c.state, acc);
+              c.state = read.getNext();
+              acc = read.getValue();
+            }
+          }
         }
-        auto read = VirtualMXUReadoutBF16Op::create(c.b, c.loc, c.token, c.bf16, c.state, acc);
-        c.state = read.getNext();
-        partials[h] = read.getValue();
-      }
     }
     return partials;
   }
@@ -769,11 +785,10 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     return values.lookup(chain.result);
   }
 
-  // Lower a product rectangle as one loop. The smaller operand is held in VMEM slots and the other one is
-  // streamed, one tile at a time, along the loop. Each streamed tile meets every held line before the next one
-  // loads, so each port is loaded once. Every chain keeps its own BF16 partial, read out and seeded again at
-  // each K step in ascending order, as its placed tiles are. Ports take contiguous addresses: bias rows in
-  // indexed slots, then the held tiles, the streamed tiles, the bias tiles, and the results round by round.
+  // Hold the smaller operand in VMEM and stream the other one through the loop. Each round loads its
+  // streamed tiles once and advances each BF16 partial in ascending K order, reading it out at strip
+  // boundaries. The frame holds bias rows in indexed slots, then the held tiles, the streamed tiles,
+  // the bias tiles, and the results round by round.
   // A round that hands its values to the next one leaves its result slots empty.
   LogicalResult lowerLoop(ModuleOp module, func::FuncOp source, ArrayRef<Chain> chains,
                           const llvm::DenseMap<Value, unsigned> &chainOf, const LoopLayout &at) {

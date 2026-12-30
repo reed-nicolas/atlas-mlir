@@ -185,6 +185,11 @@ def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
     virtual, abi = lower(tmp_path, tile_ir)
     loop = abi["loop"]
     timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
+    # A pair of lines keeps its accumulators through K. Wider rounds share eight streamed tiles at a time.
+    held = loop["held_lines"]
+    strips = 1 if held <= 2 else math.ceil(loop["steps"] / 8)
+    assert virtual.count('"atlas.virtual_mxu_readout_bf16"') == held * strips
+    assert virtual.count('"atlas.virtual_mxu_load_acc_bf16"') == held * (strips - 1)
     rounds, half = loop["rounds"], loop["steps"] * 1024 // 64
     # Neighbors in time stand on neighboring lines: first the lower half of every line of a round, then the upper one.
     assert [event["addr"] - loop["streamed_base"] for event in timing["dma"] if event["bytes"] == 32 and event["op"] == "load"] == [
