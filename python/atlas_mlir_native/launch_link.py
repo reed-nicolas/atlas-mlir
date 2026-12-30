@@ -595,9 +595,11 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False,
+          visit_dma=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
+    VISIT_DMA receives the original word index, registers and operation for each executed transfer.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
     A replacement LUI in INCREMENTS may only provide such an offset.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
@@ -692,6 +694,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
+            if visit_dma is not None:
+                visit_dma(origin[pc], registers, name)
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
                 size = registers[row["size_register"]][0]
