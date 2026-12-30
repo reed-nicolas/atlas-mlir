@@ -96,6 +96,7 @@ typedef struct {
   void *clock_context;
   atlas_host_timings timings;
   int active;
+  int quarantined; /* An aborted host service requires a drained platform reset. */
   int launch_acknowledged;
   uint32_t start_retired;
   int raw_completion;
@@ -150,6 +151,13 @@ uint32_t atlas_host_entry_jump(size_t entry_word);
  * drained DMA must instead be acknowledged with atlas_host_reset_completed. */
 atlas_host_result atlas_host_invalidate_program(atlas_host *host);
 atlas_host_result atlas_host_reset_completed(atlas_host *host);
+/* Pin the original port descriptors on any error after issuing a serviced
+ * launch. They must outlive recovery, even if a poll observed a halt. */
+void atlas_host_quarantine(atlas_host *host, const atlas_host_buffer *buffers, size_t count);
+/* Called after the serving CPU has stopped. The platform callback returns zero
+ * only after a full reset and drain, including all outstanding memory writes.
+ * On any failure the caller must keep all active buffers reserved. */
+atlas_host_result atlas_host_recover(atlas_host *host, int (*reset_and_drain)(void *), void *context);
 /* Raw reset-entry streams have no graph shape restriction. The original stream
  * must end at its only ECALL, drain every engine before that ECALL, and never
  * write DBG0/DBG1. The loader replaces the final ECALL with a mailbox epilogue;
