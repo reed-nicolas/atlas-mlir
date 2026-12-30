@@ -12,8 +12,8 @@ from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
 from xdsl.dialects.arith import (AddfOp, ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr, SIToFPOp,
-                                 UIToFPOp)
-from xdsl.dialects.builtin import BoolAttr, FloatAttr, f32, f64
+                                 TruncFOp, UIToFPOp)
+from xdsl.dialects.builtin import BoolAttr, FloatAttr, bf16, f32, f64
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
@@ -69,7 +69,7 @@ def constant_results(text, launched, constants):
     """Return {number: places} of the LAUNCHED results that hold only fills and elements of the arguments whose numbers are
     in CONSTANTS. The program knows such a tile before it runs."""
     block = ir.entry_function(ir.parse(text)).body.block
-    found = _places(block)
+    found = _places(block, constants)
     tiles = {i: found.get(value) for i, value in enumerate(block.last_op.arguments) if i in launched}
     return {i: places for i, places in tiles.items()
             if places is not None and constants.issuperset(np.unique(places[places >= 0] >> _ARGUMENT))}
@@ -80,7 +80,14 @@ def constant_values(places, arguments, dtype):
     tile = np.where(places < 0, -1 - places, 0).astype(f"u{dtype.itemsize}").view(dtype)
     for number in np.unique(places[places >= 0] >> _ARGUMENT):
         at = places >> _ARGUMENT == number
-        tile[at] = arguments[number].reshape(-1)[places[at] & (1 << _ARGUMENT) - 1]
+        values = arguments[number].reshape(-1)[places[at] & (1 << _ARGUMENT) - 1]
+        if values.dtype == np.float32 and dtype.name == "bfloat16":
+            # Match the RV64 truncf expansion, including canonical NaNs.
+            bits = values.view(np.uint32)
+            rounded = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+            tile.view(np.uint16)[at] = np.where((bits & 0x7fffffff) > 0x7f800000, 0x7fc0, rounded)
+        else:
+            tile[at] = values
     return tile
 
 
@@ -163,7 +170,7 @@ def _turned_runs(widths, planes):
 _ARGUMENT = 40  # The bits of a place above the number of the element have the number of the argument.
 
 
-def _places(block):
+def _places(block, constants=()):
     """Return for each value that only cuts, joins, reshapes, permutes, and repeats arguments which of their elements stand in it.
 
     A zero is -1, and so is an element that nothing wrote. Another fill is as far below -1 as its word says.
@@ -179,7 +186,7 @@ def _places(block):
             places[op.results[0]] = places[op.operands[0]]  # Merlin returns a reshaped join in the memory of the result.
         elif isinstance(op, TransposeOp) and op.inputs[0] in places:
             places[op.results[0]] = places[op.inputs[0]].transpose(op.permutation.get_values())
-        elif isinstance(op, GenericOp) and _repeats(op) and op.operands[0] in places:
+        elif isinstance(op, GenericOp) and op.operands[0] in places and (_repeats(op) or _rounds(op, constants)):
             shape = op.results[0].type.get_shape()
             at = op.indexing_maps.data[0].data.eval(np.ogrid[tuple(map(slice, shape))], ())
             places[op.results[0]] = np.broadcast_to(places[op.operands[0]][at], shape)
@@ -197,6 +204,19 @@ def _places(block):
                 places[op.result] = whole = places.pop(op.dest) if alone else places[op.dest].copy()
                 whole[cut] = places[op.source].reshape(whole[cut].shape)
     return places
+
+
+def _rounds(op, constants):
+    """Only the constant tile builder may follow a direct f32 argument through a BF16 rounding."""
+    body = op.body.block
+    cast = body.first_op
+    return (constants and len(op.inputs) == len(op.outputs) == 1 and op.inputs[0] in op.parent.args
+            and op.inputs[0].index in constants and not op.library_call
+            and op.indexing_maps.data[-1].data == AffineMap.identity(len(op.iterator_types))
+            and all(it.data.value == "parallel" for it in op.iterator_types)
+            and isinstance(cast, TruncFOp) and cast.input is body.args[0] and cast.input.type == f32
+            and cast.result.type == bf16 and cast.next_op is body.last_op
+            and list(body.last_op.operands) == [cast.result])
 
 
 def _repeats(op):

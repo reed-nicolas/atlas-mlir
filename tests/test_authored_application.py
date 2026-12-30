@@ -866,6 +866,31 @@ func.func @forward(%a: {tile}, %x: {tile}, %b: tensor<4x2xbf16>) -> ({tile}, {ti
     assert words == [[[21, 22, 23, 0x7F80], [0x7F80] * 4], [[0x8000] * 4] * 2, [[48, 50, 52, 54], [49, 51, 53, 55]]]
 
 
+def test_only_a_constant_argument_can_round_into_a_resident_tile():
+    tile = "tensor<2x6xbf16>"
+    region = f"""
+func.func @forward(%a: tensor<6xf32>) -> {tile} {{
+  %dest = tensor.empty() : {tile}
+  %out = linalg.generic {{indexing_maps = [affine_map<(i, j) -> (j)>, affine_map<(i, j) -> (i, j)>],
+                         iterator_types = ["parallel", "parallel"]}}
+      ins(%a : tensor<6xf32>) outs(%dest : {tile}) {{
+    ^bb0(%x: f32, %y: bf16):
+      %z = arith.truncf %x : f32 to bf16
+      linalg.yield %z : bf16
+  }} -> {tile}
+  func.return %out : {tile}
+}}"""
+    assert not constant_results(region, {0}, set())
+    assert not constant_results(region, set(), {0})
+    assert source_rows(region, {0}, 2) == [None]
+    changed = region.replace("%z = arith.truncf %x", "%v = arith.negf %x : f32\n      %z = arith.truncf %v")
+    assert not constant_results(changed, {0}, {0})
+    words = np.array([0x3f808000, 0x3f818000, 0x80000000, 0x7f800001, 0xffc00001, 0x7f7fffff], dtype=np.uint32)
+    places = constant_results(region, {0}, {0})[0]
+    tile = constant_values(places, [words.view(np.float32)], np.dtype(storage_dtype("bf16")))
+    assert tile.view(np.uint16).tolist() == [[0x3f80, 0x3f82, 0x8000, 0x7fc0, 0x7fc0, 0x7f80]] * 2
+
+
 def test_a_tile_with_a_word_of_an_input_is_never_a_constant(tmp_path):
     tile = "tensor<2x2xi32>"
     (tmp_path / "host").mkdir()
