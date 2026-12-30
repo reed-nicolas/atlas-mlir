@@ -1,0 +1,53 @@
+add_mlir_dialect_library(MLIRAtlas
+  ../dialect/tile/AtlasTile.cpp
+  ../conversion/input_to_tile/MerlinInputToTile.cpp
+  ../conversion/tile_to_isa/AtlasTileToVirtual.cpp
+  AtlasProofWork.cpp
+  AtlasWorkBudget.cpp
+  AtlasDialect.cpp
+  AtlasTypes.cpp
+  AtlasOps.cpp
+  AtlasAddressAnalysis.cpp
+  AtlasMemoryInitialization.cpp
+  AtlasAddressVerification.cpp
+  AtlasEncoding.cpp
+  AtlasToLLVM.cpp
+  AtlasStreamVerification.cpp
+  AtlasTiming.cpp
+  AtlasTimingProvider.cpp
+  AtlasStream.cpp
+  AtlasLoop.cpp
+  AtlasPackLoop.cpp
+  AtlasDelayInsertion.cpp
+  AtlasDMAWaitInsertion.cpp
+  AtlasScheduling.cpp
+  AtlasLineLoads.cpp
+  AtlasPipeline.cpp
+  AtlasVirtualVerification.cpp
+  AtlasBoundaryABI.cpp
+  AtlasImmutableWeightReuse.cpp
+  AtlasGuardedPack.cpp
+  AtlasVirtualToMachine.cpp
+  AtlasVirtualAllocation.cpp
+  AtlasSpilling.cpp
+  AtlasMXUSpilling.cpp
+  AtlasVirtualBoundaryToDMA.cpp
+  AtlasVirtualScheduling.cpp
+  AtlasRegisterAllocationVerification.cpp
+  AtlasDMAAllocationVerification.cpp
+  AtlasMXUAllocationVerification.cpp
+  AtlasDMAContractVerification.cpp
+  AtlasMXUContractVerification.cpp
+  AtlasTileContractVerification.cpp
+  AtlasCFGContractVerification.cpp
+  AtlasSourceMemoryEffectContract.cpp
+  AtlasBufferContractVerification.cpp
+  AtlasGeneratedArtifact.cpp
+  AtlasBranchRelaxation.cpp
+  AtlasProgramComposition.cpp
+  AtlasGeneratedSchedule.cpp
+  AtlasVerificationContext.cpp
+  DEPENDS MLIRAtlasOpsIncGen MLIRAtlasTileOpsIncGen
+  LINK_LIBS PUBLIC MLIRIR MLIRAnalysis MLIRSideEffectInterfaces MLIRArithDialect
+                   MLIRControlFlowDialect MLIRFuncDialect MLIRLLVMDialect
+                   MLIRPass)
