@@ -869,3 +869,14 @@ def test_frame_takes_fp8_ports_at_their_own_size():
         frame([(base + 1024, 2048)])  # a BF16 tile starts a slot
     with pytest.raises(ValueError, match="aperture"):
         frame([(base - 1024, 1024)])
+
+
+@pytest.mark.parametrize("held", [1, 2, 3])
+def test_loop_accumulator_slots(tmp_path, held):
+    steps = 34
+    virtual, abi = lower(tmp_path, rectangle(held, 16 if held == 1 else 4, steps))
+    assert abi["loop"]["held_lines"] == held
+    binary = image(tmp_path, virtual)
+    counts = Counter(name for name, _ in native.decode_image(design(), binary))
+    assert counts["VMATPOP_BF16_MXU1"] == (held if held <= 2 else held * steps)
+    assert counts["VMATPUSH_ABF16_MXU1"] == (0 if held <= 2 else held * (steps - 1))
