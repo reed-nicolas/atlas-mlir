@@ -558,6 +558,47 @@ def test_packs_that_read_the_tiles_of_each_other_are_refused_without_an_output_t
         _deploy(tmp_path, _Masked, [(1, 3, 20, 20)], spoil)
 
 
+@pytest.mark.parametrize("planned", [True, False])
+@pytest.mark.parametrize("reason, fallback", [
+    ("timed out after 17s", True),
+    ("exit 1: error: no room (budget=imem, limit=1, used=2)", True),
+    ("exit 1: error: bad operand | 1:1: error: no room (budget=imem, limit=1, used=2)", False),
+    ("exit 1: error: timed out after 17s", False),
+])
+def test_only_a_packed_trial_may_time_out_or_run_out_of_room(deployed, tmp_path, monkeypatch, planned, reason, fallback):
+    compiled = deployed[0] / "compiled"
+    group, = (g for g in json.loads((compiled / "image-graph.json").read_text())["groups"] if g.get("moves"))
+    source = compiled / group["symbol"] / "slice.mlir"
+    selection = {tuple(range(len(group["indices"]))): "atlas_image_0"}
+    attempts = []
+
+    def compile_trial(root, path, out, *, context, **kwargs):
+        packed = json.loads(context.read_text()).get("atlas_pack_gathers", False)
+        attempts.append(packed)
+        if packed:
+            raise RuntimeError(reason)
+        native.compile_image(path, context, out, bin_dir(ROOT))
+
+    monkeypatch.setattr(image_graph, "can_pack", lambda tiles: True)
+    monkeypatch.setattr(image_graph, "compile_oot", compile_trial)
+    out = tmp_path / "linked"
+
+    def link():
+        image_graph.link(source, out, design=design, design_path=Path(os.environ["MERLIN_OOT_DESIGN"]),
+                         context=deployed[0] / "lowered/forward/context.json", timeout=17,
+                         selection=None if planned else selection)
+
+    if fallback:
+        link()
+        program = "compiled/program.bin"
+        assert (out / "atlas_image_0" / program).read_bytes() == (source.parent / program).read_bytes()
+    else:
+        with pytest.raises(RuntimeError) as error:
+            link()
+        assert str(error.value) == reason
+    assert attempts == [False, True]
+
+
 def test_the_compiler_runs_the_check_of_a_gather(deployed, tmp_path, monkeypatch):
     context = deployed[0] / "lowered/forward/context.json"
     source, = (path for path in (deployed[0] / "compiled").glob("*/slice.mlir")

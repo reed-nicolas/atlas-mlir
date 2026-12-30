@@ -70,6 +70,19 @@ class CapacityError(ValueError):
     """One placed dispatch needs more than an Atlas image holds."""
 
 
+def capacity_reason(text, *, native=False):
+    """Accept one error diagnostic, never a code quoted in a note or beside another error."""
+    if not native:
+        text = text.removeprefix("exit 1: ").replace(" | ", "\n")
+    diagnostics = [m.groups() for line in text.splitlines()
+                   if (m := re.search(r"(?:^|: )(error|note|warning|remark): (.*)$", line.strip()))]
+    errors = [reason for severity, reason in diagnostics if severity == "error"]
+    if native or diagnostics:
+        return errors[0] if len(errors) == 1 and TOO_LARGE.search(errors[0]) else None
+    # The image compiler also raises its own capacity errors, for example on instruction memory.
+    return text if TOO_LARGE.search(text) else None
+
+
 def image_capacity(design, onchip=False):
     """The design's image capacity and separate port types, and what the native compiler has for rows and spilled tiles."""
     programming = design.software["programming"]
@@ -1114,9 +1127,13 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
                 compile_oot(ROOT, folder / "slice.mlir", folder / "compiled", context=packed or context, design=design_path,
                             timeout_s=timeout)
             except RuntimeError as refusal:
-                if not planned or not TOO_LARGE.search(str(refusal).replace(str(folder), "")):
-                    raise
-                return refusal
+                reason = str(refusal).replace(str(folder), "")
+                if packed:
+                    if reason == f"timed out after {timeout:.0f}s" or capacity_reason(reason):
+                        return refusal
+                elif planned and TOO_LARGE.search(reason):
+                    return refusal
+                raise
             return folder
 
         # Equal slices are one compiler input, also after a cut. Each image still gets its own folder, which the link checks.
