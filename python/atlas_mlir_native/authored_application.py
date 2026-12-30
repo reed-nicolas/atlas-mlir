@@ -227,7 +227,7 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
         plans.append(dict(schema="atlas.oot.tile-abi.v1", input_addresses=[p["address"] for p in inputs],
                           input_payload_bytes=[p["bytes"] for p in inputs],
                           output_addresses=[at for at, _ in ranges], **footprint))
-        if packed := [i for i, port in enumerate(inputs) if "source_rows" in port]:
+        if packed := [i for i, port in enumerate(inputs) if port.get("packed") or "source_rows" in port]:
             plans[-1]["packed_inputs"] = packed
     cursor, allocations = _align(extent), []
 
@@ -1338,7 +1338,8 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
                 at = port["address"] - fixed.base
                 arena[at:at + port["bytes"]] = _device_bytes(constants[slots[v]], port, images[name][0].abi["geometry"]["tile_m"])
             launches.append(launch)
-            ports.append(([port for _, port in (*launch.inputs, *launch.relayed, *launch.constants)], launch.stored))
+            packed = [dict(port, packed=True) for _, port in launch.inputs]
+            ports.append((packed + [port for _, port in (*launch.relayed, *launch.constants)], launch.stored))
     if join is not None or direct:
         record, = case.outputs
         types["out"] = Param("out", record.dtype.lower(), record.shape)
