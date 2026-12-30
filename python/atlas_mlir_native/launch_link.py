@@ -600,10 +600,11 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False, loads=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
+    LOADS takes (address, bytes) once per executed DMA load.
     A replacement LUI in INCREMENTS may only provide such an offset.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
     Only a vector address may use a LUI in CHANGED.
@@ -697,6 +698,8 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
+            if loads is not None and name.startswith("DMA_LOAD"):
+                loads.append((address, registers[row["size_register"]][0] & 0x1FFF))
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
                 size = registers[row["size_register"]][0]
@@ -784,7 +787,7 @@ def port_moves(abi, addresses):
 
 
 def shared_constants(images, addresses, design, base, size):
-    """Find space outside every image for a dense constant arena read in full by each image."""
+    """Find space for a dense constant arena only when loading it once saves DRAM bytes."""
     if (len(images) < 2 or not 0 < size <= VMEM_BYTES or (base | size) % SLOT_BYTES
             or sum(abi.get("loop", {}).get("cycles", 0) for _, _, abi in images) + size >= IMAGE_MAX_CYCLES):
         return ()
@@ -792,7 +795,7 @@ def shared_constants(images, addresses, design, base, size):
     capacity = design.software["programming"]["image_capacity"]["imem_bytes"]
     if sum(len(code) for _, code, _ in images) + 4 * (8 + transfer.SIZE) > capacity:
         return ()
-    busy = 0
+    busy = loaded = 0
     for (_, code, abi), row in zip(images, addresses, strict=True):
         spans = []
         for i, (at, port) in enumerate(zip(row, [*abi["inputs"], *abi["outputs"]], strict=True)):
@@ -808,12 +811,16 @@ def shared_constants(images, addresses, design, base, size):
             cursor = end
         if cursor != base + size:
             return ()
-        used = set()
-        _walk(code, abi, design, used.add)
+        used, loads = set(), []
+        _walk(code, abi, design, used.add, loads=loads)
+        port = _ports(port_moves(abi, row))
+        loaded += sum(n for at, n in loads if (move := port(at, n)) and base <= move[2] < base + size)
         if None in used:
             return ()
         for start, end in used:
             busy |= (1 << -(-end // PLACE)) - (1 << (start // PLACE))
+    if loaded <= size:
+        return ()
     # Each image starts with the same scalar inputs as when it runs alone.
     for _, code, _ in images:
         flat, _ = transfer.written_out([w for w, in struct.iter_unpack("<I", code)])

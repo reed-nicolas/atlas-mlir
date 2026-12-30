@@ -1511,6 +1511,17 @@ func.func @main(%x: tensor<32x32xbf16>, %y: tensor<32x32xbf16>) -> tensor<32x32x
     return calls, images, slots
 
 
+def test_disjoint_reads_of_the_same_constant_range_do_not_preload(design, shared):
+    calls, images, slots = shared
+    image = images["a"][0]
+    loads = [i for i, (op, _) in enumerate(decoded(design, image.code)) if op == "DMA_LOAD_ANY"]
+    for name, skip in zip(images, reversed(loads), strict=True):
+        code = bytearray(image.code)
+        struct.pack_into("<II", code, 4 * skip, 0x13, 0x13)  # Omit this load and its wait.
+        images[name] = SimpleNamespace(code=bytes(code), abi=image.abi), None
+    assert not link_launch(calls, images, design, slots).preload
+
+
 def test_shared_constant_load(design, shared):
     calls, images, slots = shared
     launch = link_launch(calls, images, design, slots)
