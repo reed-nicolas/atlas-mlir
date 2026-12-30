@@ -110,10 +110,10 @@ def rectangle(rows, columns, steps, *, pack=None, plain=0, bias=False, relu=Fals
         f'    "func.return"({", ".join(results)}) : ({returned}) -> ()', "  }) : () -> ()", "}) : () -> ()", ""])
 
 
-def lower(directory, tile_ir, options=""):
+def lower(directory, tile_ir, options="", *, order=native.RETAIN_SUMS):
     (directory / "tile.mlir").write_text(tile_ir)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "tile.mlir", "-o", "virtual.mlir",
-                    f"--lower-atlas-tile-to-virtual=abi-report=abi.json share-inputs=true slot-loads=true{options}"],
+                    f"--lower-atlas-tile-to-virtual=abi-report=abi.json share-inputs=true slot-loads=true{options}{order}"],
                    cwd=directory, check=True)
     return (directory / "virtual.mlir").read_text(), json.loads((directory / "abi.json").read_text())
 
@@ -127,7 +127,8 @@ def image(directory, virtual):
     (directory / "loop.mlir").write_text(virtual)
     for source, dest, name in (("loop.mlir", "whole.mlir", "atlas-compile=mxu-pack-relayout=false"),
                                ("whole.mlir", "machine.mlir", "load-atlas-lines")):
-        subprocess.run([bin_dir(ROOT) / "atlas-opt", source, f"--{name}", "-o", dest], cwd=directory, check=True)
+        subprocess.run([bin_dir(ROOT) / "atlas-opt", source, f"--{name}", "-o", dest], cwd=directory,
+                       check=True, stderr=subprocess.PIPE, text=True)
     # Every run of loads into slots becomes a loop of half lines. None may keep its whole tiles unnoticed.
     assert "atlas.line_loads_kept" not in (directory / "machine.mlir").read_text()
     return subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--raw-le32", "machine.mlir"], cwd=directory)
@@ -307,8 +308,30 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     limits = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
     steps = math.isqrt(limits["max_work"]) // (11 * held + 6)
     assert held <= HELD_LINES and held * (steps + 5) * limits["register_bytes"] <= limits["loop_spill_window_bytes"]
-    virtual, abi = lower(tmp_path, rectangle(held + 1, held, steps, bias=bias, relu=True))
-    assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps) and image(tmp_path, virtual)
+    tile_ir = rectangle(held + 1, held, steps, bias=bias, relu=True)
+
+    attempts = []
+
+    def convert(order):
+        attempts.append(order)
+        virtual, abi = lower(tmp_path, tile_ir, order=order)
+        assert (abi["loop"]["held_lines"], abi["loop"]["steps"]) == (held, steps)
+        return image(tmp_path, virtual)
+
+    assert native.allocate_product_loop(convert)
+    if held == HELD_LINES:
+        assert attempts == [native.RETAIN_SUMS, ""]
+        assert (tmp_path / "virtual.mlir").read_text().count('"atlas.virtual_dma_load_slot"') == steps
+
+
+@pytest.mark.parametrize("code, reason", [(1, "budget=imem-bytes,"), (-9, "budget=spill-frame-words,")])
+def test_another_refusal_or_crash_does_not_retry_the_product_order(code, reason):
+    def convert(order):
+        assert order == native.RETAIN_SUMS
+        raise subprocess.CalledProcessError(code, "atlas-opt", stderr=reason)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        native.allocate_product_loop(convert)
 
 
 @pytest.mark.parametrize("shape, slots", [

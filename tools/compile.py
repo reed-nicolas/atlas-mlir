@@ -672,6 +672,23 @@ def lower_live(text, base, offset):
     return virtual_quantizer.packs(name, base, ports, reads)
 
 
+RETAIN_SUMS = " retain-sums=true"
+
+
+def spill_frame_full(error):
+    return error.returncode == 1 and "budget=spill-frame-words," in (error.stderr or "")
+
+
+def allocate_product_loop(convert):
+    """Try retaining BF16 sums. Only a full spill frame warrants another order with the same loads."""
+    try:
+        return convert(RETAIN_SUMS)
+    except subprocess.CalledProcessError as error:
+        if not spill_frame_full(error):
+            raise
+    return convert("")
+
+
 def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, fallback: str | None = None) -> None:
     """Compile one image into OUT. FALLBACK says why its loop must load each tile where it uses it, and is recorded."""
     context = json.loads(context_path.read_text())
@@ -715,6 +732,13 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         options = f"abi-report=abi.json window-base={geometry.input_base}"
         if placed:
             options += " share-inputs=true" + " slot-loads=true" * (fallback is None)
+        before = len(passes)
+
+        def lower_tile(order):
+            del passes[before:]
+            lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}{order}"])
+            return json.loads((work / "abi.json").read_text())
+
         if generated or gather:
             offset = -design.software["programming"]["scaled_pack_headroom"]
             virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather) if gather
@@ -722,8 +746,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             (work / "virtual.mlir").write_text(virtual)
             passes.append("lower-atlas-tile-to-virtual")
         else:
-            lower("tile.mlir", "virtual.mlir", [f"lower-atlas-tile-to-virtual={options}"])
-            abi = json.loads((work / "abi.json").read_text())
+            abi = lower_tile(RETAIN_SUMS if placed else "")
         looped = "loop" in abi  # a product rectangle or a gather, with its ports at the addresses that its loops walk
         # A loop that loads its streamed tiles into slots pays only with load-atlas-lines below. Without it, or if it
         # does not fit, the loop loads each tile where it uses it.
@@ -740,22 +763,36 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # A placed image moves its tiles through DMA staging, and the native compiler checks the rows in the window.
         if not placed and (len(abi["inputs"]) > geometry.input_slots or len(abi["outputs"]) > geometry.output_slots):
             raise ValueError("tile boundary exceeds the selected design and native allocator window")
-        abi["geometry"] = asdict(geometry)
-        if operands is not None:
-            abi["mxu0_operands"] = operands
-        lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
         # The board erratum rules out MXU FP8 pop, including layout-only copies.
         if not MXU_FP8_POP:
             conversion += "=mxu-pack-relayout=false"
-        try:
-            lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], handled=[1] * slotted)
-        except subprocess.CalledProcessError as error:
-            if slotted and error.returncode == 1:  # a refusal, and no crash
-                why = error.stderr.partition("error: ")[2].partition("\n")[0]
-                return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
-            raise
+
+        product = placed and looped and not gather
+
+        def convert(order):
+            # Tile lowering and allocation run in separate processes. Only a retry needs fresh virtual IR.
+            if product and not order and lower_tile(order) != abi:
+                raise ValueError("changing the order of a product loop changed its ABI")
+            lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
+            try:
+                lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], handled=[1] * (slotted or bool(order)))
+            except subprocess.CalledProcessError as error:
+                if order and spill_frame_full(error):
+                    raise
+                if slotted and error.returncode == 1:  # a refusal, and no crash
+                    return error.stderr.partition("error: ")[2].partition("\n")[0]
+                if order and error.returncode == 1:
+                    sys.stderr.write(error.stderr)
+                raise
+
+        why = allocate_product_loop(convert) if product else convert("")
+        if why is not None:
+            return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
+        abi["geometry"] = asdict(geometry)
+        if operands is not None:
+            abi["mxu0_operands"] = operands
         if slotted:
             # One loop of short commands loads all streamed tiles of a round. A failure of this step is a fault in it.
             lower("machine.mlir", "lines.mlir", ["load-atlas-lines"])

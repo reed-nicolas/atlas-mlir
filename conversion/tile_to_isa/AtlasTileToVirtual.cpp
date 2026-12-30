@@ -291,6 +291,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
   Option<bool> slotLoads{*this, "slot-loads", llvm::cl::init(false),
                          llvm::cl::desc("Let a round of a loop load its streamed tiles into slots first, for a caller "
                                         "that joins these loads")};
+  Option<bool> retainSums{*this, "retain-sums", llvm::cl::init(false),
+                          llvm::cl::desc("Keep sums across K steps for a caller that retries on spill exhaustion")};
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }
@@ -534,9 +536,6 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     uint64_t heldBytes = 0, streamedBytes = 0, heldBase = 0, streamedBase = 0, biasBase = 0, outputBase = 0;
     llvm::DenseMap<Value, unsigned> rowSlot, tileSlot;  // a tail reads a row in an indexed slot, or a whole tile
     SmallVector<uint64_t> address;                      // of each port, by argument
-    uint64_t slotWords() const {
-      return (held * (steps + 5 + 2 * hands) + steps) * uint64_t(kAtlasRegisterWords);
-    }
     uint64_t of(Value port) const { return address[cast<BlockArgument>(port).getArgNumber()]; }
   };
 
@@ -602,7 +601,8 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
     // They need a slot each, beside the held tiles and the room for spills that the planner leaves (_held in
     // image_graph.py). A loop without that room loads each tile where it uses it.
     at.slotLoads = slotLoads && at.streamedBytes == kAtlasRegisterBytes && at.steps >= kSlotLoadSteps &&
-                   at.slotWords() <= atlasLoopSpillFrameWords(windowBase);
+                   (at.held * (at.steps + 5 + 2 * at.hands) + at.steps) * uint64_t(kAtlasRegisterWords) <=
+                       atlasLoopSpillFrameWords(windowBase);
     // Every round runs the packs of the first one, so its packs take the same scales and layouts.
     for (auto [i, tile] : llvm::enumerate(at.streamedTiles))
       if (Operation *pack = tile.getDefiningOp();
@@ -659,15 +659,9 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                                              c.constant(kAtlasRegisterBytes), slot).getNext();
     // When every line has an accumulator, no other group needs the streamed tiles.
     // Wider rounds share a short strip between groups only when loading through slots.
-    unsigned strip = at.held <= kVirtualMXUSlots ? at.steps : at.slotLoads ? 8 : 1;
-    // Budget one BF16 spill per accumulator group at each strip boundary. A loop
-    // needs distinct slots across boundaries. Keep K-major order in a tighter frame.
-    if (strip > 1 && strip < at.steps) {
-      uint64_t groups = llvm::divideCeil(at.held, kVirtualMXUSlots);
-      uint64_t spills = groups * ((at.steps - 1) / strip);
-      if (at.slotWords() + spills * kAtlasBF16TileWords > atlasLoopSpillFrameWords(windowBase))
-        strip = 1;
-    }
+    unsigned strip = 1;
+    if (retainSums)
+      strip = at.held <= kVirtualMXUSlots ? at.steps : at.slotLoads ? 8 : 1;
     for (unsigned first = 0; first < at.steps; first += strip) {
       unsigned end = std::min(first + strip, at.steps);
       SmallVector<Value> tiles(end - first);
