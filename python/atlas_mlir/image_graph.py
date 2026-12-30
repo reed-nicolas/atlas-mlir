@@ -1152,12 +1152,11 @@ def link(source, out, *, design, design_path, context, selection=None, constants
             program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
         unlinked = ir.parse(graph)
         entry = ir.entry_function(unlinked)
+        constants = {entry.args[i] for i in constants}
         candidates = {symbol: slices[symbol] for indices, symbol in selection.items()
                       if len(indices) > 1 and (last := program.dispatches[indices[-1]]).is_move
                       and can_pack(len(last.call.results))}
         if capacity["imem_bytes"] and candidates:
-            resident = {arg for arg, row in zip(entry.args, entry.arg_attrs or ())
-                        if (kind := row.data.get("prov.arg_kind")) and kind.data != "input"}
             packed = Path(work, "packed.json")
             write_pretty_json(packed, dict(json.loads(Path(context).read_text()), atlas_pack_gathers=True))
             trial = _parallel(lambda text: compile_image(text, packed), dict.fromkeys(candidates.values()))
@@ -1168,7 +1167,7 @@ def link(source, out, *, design, design_path, context, selection=None, constants
 
             if not any(isinstance(row, RuntimeError) for row in trial.values()) and keeps_gathers(
                     list(entry.body.block.ops)[:-1], members(slices, compiled), members(candidates, trial),
-                    capacity["imem_bytes"], design, resident):
+                    capacity["imem_bytes"], design, constants):
                 compiled.update(trial)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
