@@ -571,6 +571,21 @@ def launch_groups(calls, images, capacity, design, moves=None, slots=None):
     return groups
 
 
+def keeps_gathers(calls, images, packed, capacity, design, constants):
+    """Accept the packed images only if every tile waits in VMEM and no launch splits."""
+    moves = {}
+    slots = ConstantSlots(constants, 0, moves)
+    before = launch_groups(calls, images, capacity, design, moves, slots)
+    for name in packed:
+        del moves[name]
+    images = images | packed
+    after = launch_groups(calls, images, capacity, design, moves, slots)
+    if not {group[0] for group in after} <= {group[0] for group in before}:
+        return False
+    kept = _keep(after, images, moves)
+    return all(value in kept for call in calls if symbol(call) in packed for value in call.results)
+
+
 def _can_move(name, image, design):
     """Return the ports and ranges that a LUI without an ADDI reaches, and the places in the VMEM that the image uses as
     the bits of a number, or None if the image cannot move."""
@@ -595,13 +610,14 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=()):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), adds=None, increments=(), copies=False):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
     A replacement LUI in INCREMENTS may only provide such an offset.
     UNMOVED has the words of a moved image before its move. They tell its constants, since a moved LUI can state any address.
     Only a vector address may use a LUI in CHANGED.
+    With COPIES, scalar loads give unknown values that only a store may read as data.
 
     CONSTANT is the LUI and ADDI words that the address starts from, and their value. A register holds its value, this
     constant if it is a DRAM address, or its word alone if it depends on where the image stands, and whether nothing has
@@ -644,6 +660,9 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
             second = ()
         if first is stride or second is stride or (name == "ADDI" and origin[pc] in increments and not first):
             raise ValueError("a loop step has another use")
+        if copies and ("rs1" in row and a is None or "rs2" in row and b is None and name not in ("SB", "SW")
+                       or name.startswith(_DMA) and registers.get(row["local_address_register"], nothing)[0] is None):
+            raise ValueError(f"word {origin[pc]}: {name} uses gathered data outside a copy")
         if first is vector and name in ("VLOAD", "VSTORE"):
             first = ()
         unknown = pc in targets and name != "JAL" and None in (a, b)
