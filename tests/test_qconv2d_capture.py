@@ -106,7 +106,8 @@ def test_conv_capture(conv, captured, design, index):
     assert any(op.name == "linalg.generic" and op.attributes.get("prov.aten") == StringAttr("aten.im2col.default")
                for op in entry.body.block.ops)
     # Outlined tiles have no site labels. Match the live activation, weight, and optional seed.
-    keys = {arg: attr.data["prov.arg_name"].data for arg, attr in zip(entry.args, entry.arg_attrs, strict=True)}
+    manifest, = json.loads((path / "bundle/bundle.json").read_text())["programs"]
+    keys = {arg: row["name"] for arg, row in zip(entry.args, manifest["arguments"], strict=True)}
     pending = {tuple(row["operands"]): name for name, row in receipt["occurrences"].items()
                if row["target"] == "merlin_contract.tile.default"}
     assert len(pending) == tiles
