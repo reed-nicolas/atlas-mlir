@@ -11,9 +11,9 @@ from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
-from xdsl.dialects.arith import (AddfOp, ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr, SIToFPOp,
-                                 UIToFPOp)
-from xdsl.dialects.builtin import BoolAttr, FloatAttr, f32, f64
+from xdsl.dialects.arith import (AddfOp, ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr, SIToFPOp,
+                                 TruncFOp, UIToFPOp)
+from xdsl.dialects.builtin import BoolAttr, FloatAttr, TensorType, bf16, f32, f64
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
@@ -38,6 +38,8 @@ def without_zero_rows(text, launched, dropped=()):
         rows.append(shape[0] if shape else 1)
         if index not in launched or len(shape) != 2 or not isinstance(op, InsertSliceOp):
             continue
+        if index not in dropped and op.source in places:
+            _slice_rows(op, places[op.source])
         zeros, live = places.get(op.dest), op.source.type.get_shape()
         if (zeros is not None and (zeros == -1).all() and not (op.offsets or op.sizes or op.strides)
                 and len(live) == 2 and live[1] == shape[1] and live == op.static_sizes.get_values()
@@ -47,6 +49,46 @@ def without_zero_rows(text, launched, dropped=()):
     returned.operands = [value for index, value in enumerate(returned.arguments) if index not in dropped]
     function.update_function_type()
     return module_to_text(module), rows
+
+
+def _slice_rows(insert, places):
+    """Read a partial tile directly when its rows form one or two rectangles in the original arguments.
+
+    The full-width tiles can already point at their source rows. A narrow last tile alone can keep a whole
+    broadcast alive. Preserve its padding and replace just the live part, which may cross a repeat boundary.
+    """
+    if (places.ndim != 2 or min(places.shape) < 1 or places.shape[1] >= insert.result.type.get_shape()[1]
+            or not isinstance(insert.source.owner, ExtractSliceOp) or insert.source.owner.source in insert.parent.args):
+        return
+    pieces = _row_pieces(places, 1)
+    if not pieces or len(pieces) > 2 or sum(piece[3] for piece in pieces) != len(places):
+        return
+    columns, cuts = places.shape[1], []
+    for number, first, step, rows in pieces:
+        arg = insert.parent.args[number]
+        shape = arg.type.get_shape()
+        if len(shape) < 2 or step != shape[-1]:
+            return
+        offsets = tuple(map(int, np.unravel_index(first, shape)))
+        if offsets[-2] + rows > shape[-2] or offsets[-1] + columns > shape[-1]:
+            return
+        cuts.append((arg, offsets, rows))
+    ops, start, source = [], 0, insert.source
+    if len(cuts) > 1:
+        ops.append(EmptyOp((), source.type))
+    for arg, offsets, rows in cuts:
+        sizes = (1,) * (len(offsets) - 2) + (rows, columns)
+        part = ExtractSliceOp.from_static_parameters(arg, offsets, sizes)
+        tile = TensorType(source.type.element_type, [rows, columns])
+        Rewriter.replace_value_with_new_type(part.result, tile)
+        if ops:
+            join = InsertSliceOp.from_static_parameters(part.result, ops[-1].results[0], [start, 0], [rows, columns])
+            ops.extend([part, join])
+        else:
+            ops.append(part)
+        start += rows
+    Rewriter.insert_op(ops, InsertPoint.before(insert))
+    insert.operands[0] = ops[-1].results[0]
 
 
 def source_rows(text, launched, rows):
@@ -66,13 +108,26 @@ def source_rows(text, launched, rows):
 
 
 def constant_results(text, launched, constants):
-    """Return {number: places} of the LAUNCHED results that hold only fills and elements of the arguments whose numbers are
-    in CONSTANTS. The program knows such a tile before it runs."""
+    """Find launched results made of fills and elements of the immutable arrays in CONSTANTS."""
     block = ir.entry_function(ir.parse(text)).body.block
-    found = _places(block)
-    tiles = {i: found.get(value) for i, value in enumerate(block.last_op.arguments) if i in launched}
-    return {i: places for i, places in tiles.items()
-            if places is not None and constants.issuperset(np.unique(places[places >= 0] >> _ARGUMENT))}
+    found = _places(block, constants)
+    tiles = {}
+    for i, value in enumerate(block.last_op.arguments):
+        if i not in launched or (places := found.get(value)) is None:
+            continue
+        arguments = places >> _ARGUMENT
+        numbers = np.unique(arguments[arguments >= 0])
+        if any(number not in constants for number in numbers):
+            continue
+        # Native and RV64 can produce different BF16 NaN payloads when narrowing FP32.
+        if value.type.element_type == bf16 and any(
+            block.args[number].type.element_type == f32
+            and np.isnan(constants[number].reshape(-1)[places[arguments == number] & (1 << _ARGUMENT) - 1]).any()
+            for number in numbers
+        ):
+            continue
+        tiles[i] = places
+    return tiles
 
 
 def constant_values(places, arguments, dtype):
@@ -80,7 +135,12 @@ def constant_values(places, arguments, dtype):
     tile = np.where(places < 0, -1 - places, 0).astype(f"u{dtype.itemsize}").view(dtype)
     for number in np.unique(places[places >= 0] >> _ARGUMENT):
         at = places >> _ARGUMENT == number
-        tile[at] = arguments[number].reshape(-1)[places[at] & (1 << _ARGUMENT) - 1]
+        values = arguments[number].reshape(-1)[places[at] & (1 << _ARGUMENT) - 1]
+        if values.dtype == np.float32 and dtype.name == "bfloat16":
+            bits = values.view(np.uint32)
+            tile.view(np.uint16)[at] = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+        else:
+            tile[at] = values
     return tile
 
 
@@ -163,7 +223,7 @@ def _turned_runs(widths, planes):
 _ARGUMENT = 40  # The bits of a place above the number of the element have the number of the argument.
 
 
-def _places(block):
+def _places(block, constants=()):
     """Return for each value that only cuts, joins, reshapes, permutes, and repeats arguments which of their elements stand in it.
 
     A zero is -1, and so is an element that nothing wrote. Another fill is as far below -1 as its word says.
@@ -179,7 +239,7 @@ def _places(block):
             places[op.results[0]] = places[op.operands[0]]  # Merlin returns a reshaped join in the memory of the result.
         elif isinstance(op, TransposeOp) and op.inputs[0] in places:
             places[op.results[0]] = places[op.inputs[0]].transpose(op.permutation.get_values())
-        elif isinstance(op, GenericOp) and _repeats(op) and op.operands[0] in places:
+        elif isinstance(op, GenericOp) and op.operands[0] in places and (_repeats(op) or _rounds(op, constants)):
             shape = op.results[0].type.get_shape()
             at = op.indexing_maps.data[0].data.eval(np.ogrid[tuple(map(slice, shape))], ())
             places[op.results[0]] = np.broadcast_to(places[op.operands[0]][at], shape)
@@ -199,10 +259,34 @@ def _places(block):
     return places
 
 
+def _rounds(op, constants):
+    """Only the constant tile builder may follow a direct f32 argument through a BF16 rounding."""
+    body = op.body.block
+    cast = body.first_op
+    return (constants and len(op.inputs) == len(op.outputs) == 1 and op.inputs[0] in op.parent.args
+            and op.inputs[0].index in constants and not op.library_call
+            and op.indexing_maps.data[-1].data == AffineMap.identity(len(op.iterator_types))
+            and all(it.data.value == "parallel" for it in op.iterator_types)
+            and isinstance(cast, TruncFOp) and cast.input is body.args[0] and cast.input.type == f32
+            and "roundingmode" not in cast.properties and "roundingmode" not in cast.attributes
+            and cast.result.type == bf16 and cast.next_op is body.last_op
+            and list(body.last_op.operands) == [cast.result])
+
+
 def _repeats(op):
     """Say whether each element of the result of OP is an element of its first operand."""
     whole, body = AffineMap.identity(len(op.iterator_types)), op.body.block
-    return op.indexing_maps.data[-1].data == whole and list(body.last_op.operands) == [body.args[0]]
+    if op.indexing_maps.data[-1].data != whole:
+        return False
+    if list(body.last_op.operands) == [body.args[0]]:
+        return True
+    # Both host pipelines canonicalize truncf(extf(x)) to x, preserving even the original BF16 NaN bits.
+    up, down = body.first_op, body.last_op.prev_op
+    return (isinstance(up, ExtFOp) and up.input is body.args[0] and up.input.type == bf16 and up.result.type == f32
+            and isinstance(down, TruncFOp) and down.input is up.result and down.result.type == bf16
+            and up.next_op is down and list(body.last_op.operands) == [down.result]
+            and not op.library_call and len(op.inputs) == len(op.outputs) == 1
+            and all(it.data.value == "parallel" for it in op.iterator_types))
 
 
 def _row_steps(places, size):
