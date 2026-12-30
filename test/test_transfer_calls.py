@@ -245,6 +245,8 @@ def test_a_run_that_is_called_twice_is_the_program_with_both_in_place(design):
 
 
 @pytest.mark.parametrize("words, reason", [
+    (twice(run=[("SW", dict(rs1=0, rs2=8, immediate_high=0, immediate_low=0)), *LOOP]), "uses its link register"),
+    (twice(run=[addi(8, 0, 100), *LOOP]), "uses its link register"),
     (twice(back=[("JALR", dict(rd=0, rs1=8, immediate=0)), NOP]), "returns to another word"),
     (twice(back=[BACK[0], addi(12, 12, 1)]), "calls no run"), (twice(back=[jump("JAL", 2, rd=0), *BACK]), "calls no run"),
     (twice(slot=addi(12, 12, 1)), "calls no routine"), (twice(run=[*LOOP, jump("JAL", -11, rd=8), NOP]), "calls no run"),
@@ -255,7 +257,7 @@ def test_a_run_that_is_called_twice_is_the_program_with_both_in_place(design):
     (twice(run=[BACK[0], *LOOP[1:]]), "calls no run"),
     ([*twice()[:RUN - 2], NOP, NOP, *twice()[RUN:]], "runs on into it"),
     ([NOP, *BACK, NOP, *BACK, jump("JAL", -3, rd=8), NOP, jump("JAL", -11, rd=8), NOP, HALT, NOP, NOP, NOP], "runs on into it"),
-], ids=("a return to the slot", "a word in the slot of the return", "a return in a delay slot", "a word in the slot of a call",
+], ids=("read link", "write link", "a return to the slot", "a word in the slot of the return", "a return in a delay slot", "a word in the slot of a call",
         "a call in it", "a jump into it", "a jump out of it", "a jump to the slot of the return", "a call of its second word",
         "a return at its first word", "words that run on into it", "a call of a word before the first"))
 def test_a_run_that_is_called_otherwise_is_refused(design, words, reason):
