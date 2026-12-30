@@ -3,7 +3,7 @@ from hashlib import sha256
 
 import pytest
 
-from atlas_mlir_native.host_fill import gain, kept_end, remaining_dma, service_source
+from atlas_mlir_native.host_fill import gain, kept_pages, remaining_dma, service_source
 from atlas_mlir_native.launch_link import KEPT, Launch
 
 BASE = 0x90000000
@@ -22,9 +22,27 @@ def test_default_launch_record_has_no_service():
 
 
 def test_reserve_across_launches():
-    abi = dict(inputs=[dict(bytes=1024)], outputs=[dict(bytes=4096)])
-    assert kept_end([(abi, [BASE, KEPT.start+4096]), (abi, [KEPT.start+32768, BASE])]) == 33792
-    assert kept_end([(abi, [BASE, BASE+4096])]) == 0
+    a = KEPT.start + 4096
+    ports = [(0, "left", a - 1024, 2048), (1, "other", BASE, 4096), (2, "left", a - 1024, 2048),
+             (4, "right", a, 4096)]
+    assert kept_pages(ports) == {0: {0, 1}, 1: {0, 1}, 2: {0, 1}, 4: {1}}
+    with pytest.raises(ValueError, match="inconsistent"):
+        kept_pages([(0, "x", a, 1024), (2, "x", a + 4096, 1024)])
+
+
+def test_alternate_avoids_local_banks_and_every_page_of_a_held_port():
+    from atlas_mlir_native.host_fill import _alternates
+    from atlas_mlir_native.launch_link import BANK, SLOT_BYTES, VMEM_BYTES
+
+    # Only the last bank is locally idle. A retained page intersects the tail of the first slot.
+    bank = VMEM_BYTES - BANK
+    local = set(range(bank // SLOT_BYTES))
+    busy = local | {bank // SLOT_BYTES + 4}
+    slots = _alternates(local, busy, 1024, 16384)
+    assert slots[0] == bank + 2 * 16384 + 1024
+    assert all(a % 16384 == 1024 and a + 16384 <= VMEM_BYTES for a in slots)
+    assert not _alternates(busy, busy, 1024, 16384)
+    assert not _alternates(local, busy, 1024, BANK)
 
 
 def test_cost_rejects_short_copies():

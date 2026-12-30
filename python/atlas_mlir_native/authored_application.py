@@ -950,7 +950,7 @@ def _output_rows(join, parts, size):
     return destinations if _covers_rows(spans, 0, size) else {}
 
 
-def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity, fill=None):
+def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity, fills=None):
     """Rewrite the fixed launch partition, committing only if every writer can move."""
     launches, pending = {}, dict(destinations)
     for index, addresses in placed.items():
@@ -970,7 +970,7 @@ def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, de
                 port["staging"], row[i] = row[i], base + pending.pop(call.results[i - n])[0]
             edited[name] = image, images[name][1]
         if edited:
-            launch = link_launch(calls, images | edited, design, fixed, places, relayed, lowered, fill)
+            launch = link_launch(calls, images | edited, design, fixed, places, relayed, lowered, fills.get(index) if fills else None)
             if len(launch.code) > capacity:
                 return {}
             launches[index] = replace(launch, outputs=tuple((v, p) for v, p in launch.outputs if "staging" not in p))
@@ -1165,14 +1165,16 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
             end = where[slot] + types[slot].nbytes
         fixed.where = {v: where[slot] + first for v, (slot, first, _) in standing.items()}
         placed, relayed = place_launches(groups, images, moves, fixed)
-    fill = None
+    fills = {}
     if os.environ.get("ATLAS_HOST_FILL", "0") not in ("0", "1"):
         raise ValueError("ATLAS_HOST_FILL must be 0 or 1")
     if placed and arena and os.environ.get("ATLAS_HOST_FILL") == "1":
-        from .host_fill import kept_end
-        held_end = kept_end((images[symbol(call)][0].abi, row) for i, addresses in placed.items()
-                            for call, row in zip(groups[i], addresses, strict=True))
-        fill = (fixed.base, fixed.base + len(arena)), held_end
+        from .host_fill import kept_pages
+        held_pages = kept_pages(
+            (i, value, at, port["bytes"]) for i in sorted(placed)
+            for call, row in zip(groups[i], placed[i], strict=True) for abi in [images[symbol(call)][0].abi]
+            for value, at, port in zip([*call.arguments, *call.results], row, [*abi["inputs"], *abi["outputs"]], strict=True))
+        fills = {i: ((fixed.base, fixed.base + len(arena)), held_pages.get(i, set())) for i in placed}
     if (direct_output and placed and len(case.outputs) == 1 and case.outputs[0].dtype.lower() == "bf16"
             and join_source is _join_source and (join in (None, last) or tuple(join.results) == tuple(last.arguments))):
         record, = case.outputs
@@ -1183,7 +1185,7 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
             if base + record.nbytes <= fixed.base and dma_span_in_window(base, record.nbytes):
                 try:
                     direct = _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations,
-                                              base, capacity, fill)
+                                              base, capacity, fills)
                 except ValueError:
                     pass  # Keep the join if any writer cannot move.
     for index, group in enumerate(groups):
@@ -1191,7 +1193,7 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         name = symbol(op)
         entry = f"atlas_phase_{index}"
         launch = None if name in regions else direct.get(index) or link_launch(
-            group, images, design, fixed, placed.get(index), relayed, lowered, fill)
+            group, images, design, fixed, placed.get(index), relayed, lowered, fills.get(index))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:

@@ -9,9 +9,31 @@ def gain(size):
     return (260005 - 213924) * size // 65536 - 4096
 
 
-def kept_end(members):
-    return max((a - KEPT.start + p["bytes"] for abi, addresses in members
-                for a, p in zip(addresses, [*abi["inputs"], *abi["outputs"]], strict=True) if a in KEPT), default=0)
+def _pages(start, end):
+    return range(start // SLOT_BYTES, (end + SLOT_BYTES - 1) // SLOT_BYTES)
+
+
+def kept_pages(ports):
+    """Protect each retained value from its producer through its last reader, including intervening launches."""
+    spans, held = {}, {}
+    for index, value, address, size in ports:
+        if address in KEPT:
+            start = address - KEPT.start
+            first, pages = spans.setdefault(value, (index, _pages(start, start + size)))
+            if first > index or pages != _pages(start, start + size):
+                raise ValueError("inconsistent retained port")
+            for launch in range(first, index + 1):
+                held.setdefault(launch, set()).update(pages)
+    return held
+
+
+def _alternates(local, busy, dst, size):
+    # A bank may contain retained bus ports on other pages, but no local LSU or DMA.
+    # A LUI alone must select the slot, so both bases have the same low bits.
+    return [alt for bank in reversed(range(0, VMEM_BYTES, BANK))
+            if local.isdisjoint(_pages(bank, bank + BANK))
+            for alt in range(bank + dst % 16384, bank + BANK - size + 1, 16384)
+            if busy.isdisjoint(_pages(alt, alt + size))]
 
 
 def _loops(encode, aimed, local0, end):
@@ -173,12 +195,13 @@ def plan_fill(code, members, addresses, design, resident, held):
         start += length
     if None in used:
         return code, None
-    # Reserve a full page above ALL relayed ports, including tiles held across intermediate launches.
-    idle = [bank for bank in reversed(range(0, VMEM_BYTES, BANK))
-            if bank >= held and all(y <= bank or x >= bank + BANK for x, y in used)]
+    local = {page for x, y in used for page in _pages(x, y)}
+    busy = held | local
+    alternatives = {i: _alternates(local, busy, dst, size) for i, (dst, size, *_) in sites.items()
+                    if spare and readers.get(i) and dst % 128 == 0}
     best, choice = (0, 0), None
-    for box in range(VMEM_BYTES-SLOT_BYTES, held-1, -SLOT_BYTES):
-        if any(x < box + SLOT_BYTES and box < y for x, y in used):
+    for box in range(VMEM_BYTES-SLOT_BYTES, 0, -SLOT_BYTES):
+        if box // SLOT_BYTES in busy:
             continue
         ok = {i for i, (v, n, *_) in sites.items() if i not in invalid and
               not v // BANK <= box // BANK <= (v+n-1) // BANK}
@@ -186,27 +209,22 @@ def plan_fill(code, members, addresses, design, resident, held):
         if len(chosen) > (SLOT_BYTES-64)//4:
             continue
         score = sum(gain(sites[i][1]) for i, *_ in chosen) - 512
-        # On ties, put control words in a partially occupied bank to preserve idle banks for copies.
-        rank = score, int(box // BANK * BANK not in idle)
+        live = {i: next((a for a in slots if a // BANK != box // BANK), None)
+                for i, slots in alternatives.items()}
+        rank = score, sum(sites[i][1] for i, *_ in chosen if live.get(i) is not None)
         if score > 0 and rank > best:
-            best, choice = rank, (box, ok, chosen)
+            best, choice = rank, (box, ok, chosen, live)
     if not choice:
         return code, None
-    box, ok, chosen = choice
+    box, ok, chosen, alternate = choice
     slots = [sites[pc][0] for pc, *_ in chosen]
     reg = max(spare, default=None)
     for i in sorted(ok):
         live = None
-        dst, size = sites[i][:2]
-        if reg and readers.get(i) and dst % 128 == 0 and size <= BANK:
+        dst = sites[i][0]
+        if (alt := alternate.get(i)) is not None:
             positions = [j for j, (pc, *_) in enumerate(chosen) if pc == i]
-            # Use an idle bank. A member with another transfer site keeps its original addresses.
-            for bank in idle:
-                alt = bank + dst % 16384
-                if alt + size > bank + BANK or bank <= box < bank + BANK:
-                    continue
-                if positions[-1] - positions[0] + 1 != len(positions):
-                    break
+            if positions[-1] - positions[0] + 1 == len(positions):
                 live = alt, (positions[-1] + 1) & 1, reg
                 for j in positions:
                     if (positions[-1] - j) % 2:
@@ -215,7 +233,6 @@ def plan_fill(code, members, addresses, design, resident, held):
                     immediate = (offset + dst % 16384) // 128
                     words[pc] = encode("VLOAD", rs1=reg, immediate=immediate,
                                        destination=words[pc] >> 7 & 31)
-                break
         body = _service(box, *sites[i], encode, calls.aimed, live)
         if len(body) > 39:
             raise ValueError("host service does not fit")

@@ -1,6 +1,6 @@
 # Experimental host service
 
-Set `ATLAS_HOST_FILL=1` for a placed DDR deployment to replace profitable pairs of resident half-line loads. The default is off. The transformation leaves the number of device instruction words unchanged. The serialized service uses one slot. A spare bank, a spare register, and proof of every tile reader let the host prefill the other slot during computation. Each launch uses an isolated mailbox page above all retained ports. If a page does not fit, ordinary DMA stays in place.
+Set `ATLAS_HOST_FILL=1` for a placed DDR deployment to replace profitable pairs of resident half-line loads. The default is off. The transformation leaves the number of device instruction words unchanged. The serialized service uses one slot. The linker reserves each retained value from its producer through its last reader, including launches in between. The mailbox and any second slot use pages free for the entire launch. The second slot also needs a bank free of local Atlas accesses, separate from the mailbox, a spare register, and proof of every tile reader. Retained bus ports can occupy other pages in that bank. If a page does not fit, ordinary DMA stays in place.
 
 With the existing `--allow-host-vector` opt-in, a 256-bit RVV host feeds eight scalar loads to one whole-register store. The core must run in machine mode. Other vector lengths, scalar builds, and cores without V use scalar stores. The opt-in does not qualify an ELF against Saturn errata. Spike needs `zvl256b` to exercise this path.
 
