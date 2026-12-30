@@ -28,6 +28,7 @@ TILE = 32 * LINE  # The rows of a tile, a line each.
 REACH = 2048 - HALF  # The most half lines, in bytes, that one ADDI goes ahead, since it adds less than 2 KiB.
 LOAD, STORE = 0x7B, 0x200007B  # The commands without their fields.
 _JAL, _BRANCH, _BNE, _JALR, _WAIT = 0x6F, 0x63, 0x1063, 0x67, 0x200007F
+WAITS = [_WAIT | channel << 12 for channel in range(CHANNELS)]
 _HALTS = 0x73, 0x100073
 _REPEAT = 2  # A repeated row loads just two half-lines.
 
@@ -57,6 +58,10 @@ def call(link, distance):
     return aimed(_JAL | link << 7, distance)
 
 
+def add(rd, rs1, immediate):
+    return NOP | rd << 7 | rs1 << 15 | (immediate & 0xFFF) << 20
+
+
 def completed(register):
     """The ADDI, still of 0, that completes the address that a LUI states in REGISTER."""
     return NOP | register << 7 | register << 15
@@ -71,9 +76,6 @@ def routine(command, registers, step=LINE, halves=False):
     dram, vmem, size, link, half, host, local, left, again = registers
     ahead, second = (HALF // 4, TILE // 8) if halves else (LINE // 4, HALF // 4)
     fields = (host << 15 | local << 7 if command == LOAD else host << 7 | local << 15) | half << 20
-
-    def add(rd, rs1, immediate):
-        return NOP | rd << 7 | rs1 << 15 | (immediate & 0xFFF) << 20
 
     if not step:
         if command != LOAD or not halves:
@@ -94,15 +96,14 @@ def routine(command, registers, step=LINE, halves=False):
                 aimed(_BNE | local << 15 | left << 20, -len(spread)), NOP, _JALR | link << 15 | 1 << 20, NOP]
 
     steps = [add(host, host, min(REACH, step - at)) for at in range(0, step, REACH)]
-    waits = [_WAIT | channel << 12 for channel in range(CHANNELS)]
-    lines = [word for channel, wait in enumerate(waits) for word in (
+    lines = [word for channel, wait in enumerate(WAITS) for word in (
         *steps, wait, command | channel << 12 | fields, add(local, local, ahead))][len(steps):]
     inner = [*lines, *steps[1:], add(left, left, -GROUP), aimed(_BNE | left << 15, -len(lines) - len(steps)), steps[0]]
     # Once from the first byte, and once more for the upper half of each line. The word behind a branch is in its delay slot.
     return [add(half, 0, HALF), add(host, dram, 0), add(local, vmem, 0), add(again, 0, 1),
             add(left, size, 0), *inner, add(host, dram, HALF), add(local, vmem, second),
             aimed(_BNE | again << 15, -len(inner) - 3), add(again, 0, 0),
-            *waits, _JALR | link << 15 | 1 << 20, NOP]
+            *WAITS, _JALR | link << 15 | 1 << 20, NOP]
 
 
 SIZE = len(routine(LOAD, range(1, 10)))
