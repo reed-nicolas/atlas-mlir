@@ -23,7 +23,8 @@ from atlas_mlir.toolchain import data_root
 from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
-from .launch_link import ConstantSlots, in_place, launch_groups, link_launch, only_launched, place_launches, symbol
+from .launch_link import (
+    ConstantSlots, in_place, launch_groups, link_launch, lower_loops, only_launched, place_launches, symbol)
 from .mixed import digest
 from .mixed_authored import _literals
 from .soc import HOST_STACK_BYTES, SOC, deployment_ddr
@@ -1049,6 +1050,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         join, join_source = groups.pop()[0], _turn_source
     final = max((i for i, group in enumerate(groups) if symbol(group[0]) in images), default=None)
     held = {}  # the ports of the last launch that keep a tile for the join
+    lowered = {} if onchip else lower_loops(groups, images, moves, design)
     placed, relayed = ({}, frozenset()) if onchip else place_launches(groups, images, moves, fixed)
     if standing:
         # The inputs follow the last port, see `_layout`.
@@ -1066,7 +1068,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
         name = symbol(op)
         entry = f"atlas_phase_{index}"
         launch = None if name in regions else link_launch(
-            group, images, design, fixed, placed.get(index), relayed)
+            group, images, design, fixed, placed.get(index), relayed, lowered)
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:
