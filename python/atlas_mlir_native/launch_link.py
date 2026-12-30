@@ -913,7 +913,7 @@ def _join(images, addresses, design, short, shortened, preload=()):
                       and (not specs[at][0] or index == len(images) - 1)]
         if candidates:
             _ports([(at, size, at) for _, at, size, _ in candidates])
-            trial, used = compact(code, moved, words, abi, moves, design, candidates)
+            trial, used = compact(code, moved, words, abi, design, candidates)
             if used:
                 binary = struct.pack(f"<{len(trial)}I", *trial)
                 if not _tool("check_delay_floors").check_floors(design, binary):

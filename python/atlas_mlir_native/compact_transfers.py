@@ -71,7 +71,7 @@ def _body(transfer, command, registers, halves, size, mask, slot):
     return [*words, 0x100067 | link << 15, transfer.NOP]
 
 
-def compact(code, moved, words, abi, moves, design, specs):
+def compact(code, moved, words, abi, design, specs):
     """Specialize only calls whose every execution has the same shape and whose ports have no other users."""
     tool = _tool("transfer_calls")
     calls, inside = tool._routines(words)
