@@ -999,7 +999,8 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
                                             ArrayRef<size_t> order,
                                             ArrayRef<DelayInsertion> before,
                                             ArrayRef<DelayInsertion> after,
-                                            StringRef timedBy) {
+                                            StringRef timedBy, unsigned matrixLimit,
+                                            unsigned matrixWindow) {
   assert((after.empty() || after.size() == s.starts.size()) &&
          "trailing delays are given per block");
   OpBuilder builder(module.getContext());
@@ -1008,7 +1009,14 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
   Value state = prev->getResult(0);
   std::vector<Operation *> emittedFirst(s.ops.size(), nullptr);
   size_t current = 0;
+  if ((!matrixLimit != !matrixWindow) || matrixWindow > INT_MAX)
+    return module.emitError("matrix-limit and matrix-window require a positive count and window");
+  std::deque<int64_t> products;
+  int64_t cycle = 0;
   auto append = [&](Operation *op) {
+    ++cycle;
+    if (auto delay = dyn_cast<DelayOp>(op))
+      cycle += delay.getCycles();
     if (!emittedFirst[current])
       emittedFirst[current] = op;
     op->moveAfter(prev);
@@ -1040,7 +1048,22 @@ LogicalResult mlir::atlas::writeAtlasStream(ModuleOp module,
     size_t i = order[position];
     current = i;
     Operation *op = s.ops[i];
-    const DelayInsertion &insertion = before[i];
+    DelayInsertion insertion = before[i];
+    if (matrixLimit && !timedBy.empty() && isa<MXUMatmulOp>(op)) {
+      int idle = 0;
+      for (uint32_t delay : insertion.delays)
+        idle += delay + 1;
+      int64_t at = cycle + idle;
+      if (products.size() == matrixLimit) {
+        at = std::max(at, products.front() + matrixWindow);
+        products.pop_front();
+      }
+      products.push_back(at);
+      if (at > cycle + idle) {
+        insertion.delays = idleDelays(at - cycle);
+        insertion.reason = "matrix issue window";
+      }
+    }
     emitDelays(insertion, op);
     if (insertion.guard) {
       builder.setInsertionPointAfter(prev);
