@@ -1058,7 +1058,7 @@ def captured_sites(region):
 
 def compile_host_region(out, symbol, region, launched, constants, returned, tile, timeout):
     """Compile one host region for the board and for this host, and return its record. Launches alone read the results
-    LAUNCHED, CONSTANTS holds the immutable argument arrays by index, and with RETURNED the results are public."""
+    LAUNCHED, the arguments CONSTANTS never change, and with RETURNED the results are those of the program."""
     path = out / symbol / "host.mlir"
     (path.parent / "rv64").mkdir(parents=True)
     path.write_text(region)
@@ -1096,10 +1096,10 @@ def _to_plan(source, capacity=None):
     return module
 
 
-def link(source, out, *, design, design_path, context, selection=None, constants=None, timeout=3600):
+def link(source, out, *, design, design_path, context, selection=None, constants=(), timeout=3600):
     """Compile every image and host region of a placed program and check the linked graph.
 
-    CONSTANTS maps the places of the entry's arguments that are not inputs to their values.
+    CONSTANTS are the places of the entry's arguments that are not inputs.
     """
     out = Path(out).resolve()
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
@@ -1152,12 +1152,11 @@ def link(source, out, *, design, design_path, context, selection=None, constants
             program, selection = _ordered(program, _recut(program, selection, refused, capacity), design)
         unlinked = ir.parse(graph)
         entry = ir.entry_function(unlinked)
+        constants = {entry.args[i] for i in constants}
         candidates = {symbol: slices[symbol] for indices, symbol in selection.items()
                       if len(indices) > 1 and (last := program.dispatches[indices[-1]]).is_move
                       and can_pack(len(last.call.results))}
         if capacity["imem_bytes"] and candidates:
-            resident = {arg for arg, row in zip(entry.args, entry.arg_attrs or ())
-                        if (kind := row.data.get("prov.arg_kind")) and kind.data != "input"}
             packed = Path(work, "packed.json")
             write_pretty_json(packed, dict(json.loads(Path(context).read_text()), atlas_pack_gathers=True))
             trial = _parallel(lambda text: compile_image(text, packed), dict.fromkeys(candidates.values()))
@@ -1168,7 +1167,7 @@ def link(source, out, *, design, design_path, context, selection=None, constants
 
             if not any(isinstance(row, RuntimeError) for row in trial.values()) and keeps_gathers(
                     list(entry.body.block.ops)[:-1], members(slices, compiled), members(candidates, trial),
-                    capacity["imem_bytes"], design, resident):
+                    capacity["imem_bytes"], design, constants):
                 compiled.update(trial)
         for symbol, sliced in slices.items():
             shutil.copytree(compiled[sliced], out / symbol)
@@ -1179,7 +1178,6 @@ def link(source, out, *, design, design_path, context, selection=None, constants
     calls = {call_symbol(op): op for op in entry.walk() if isinstance(op, func.CallOp)}
     launched = {symbol: {i for i, value in enumerate(calls[symbol].results) if only_launched(value, images)}
                 for symbol in hosts}
-    constant_args = {entry.args[i]: array for i, array in (constants or {}).items()}
     returned = {symbol for symbol in hosts if list(calls[symbol].results) == list(entry.body.block.last_op.operands)}
     text = ir.print_generic(program.module)
     (out / "placed.mlir").write_text(text)
@@ -1188,8 +1186,7 @@ def link(source, out, *, design, design_path, context, selection=None, constants
     try:
         tile = design.software["configuration"]["tile"]
         compiling = {symbol: pool.submit(compile_host_region, out, symbol, region, launched[symbol],
-                                         {i: constant_args[value] for i, value in enumerate(calls[symbol].arguments)
-                                          if value in constant_args},
+                                         {i for i, value in enumerate(calls[symbol].arguments) if value in constants},
                                          symbol in returned, tile, timeout)
                      for symbol, region in hosts.items()}
         link_runtime_calls(unlinked, images, out / "linked.mlir", design=design)
