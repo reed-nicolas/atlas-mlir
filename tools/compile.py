@@ -717,7 +717,8 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             options += " share-inputs=true" + " slot-loads=true" * (fallback is None)
         if generated or gather:
             offset = -design.software["programming"]["scaled_pack_headroom"]
-            virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather) if gather
+            virtual, abi = (virtual_gather.program(tile_entry(tile_ir), geometry.input_base, *gather,
+                                                   packed=context.get("atlas_pack_gathers", False)) if gather
                             else lower_live(tile_ir, geometry.input_base, offset))
             (work / "virtual.mlir").write_text(virtual)
             passes.append("lower-atlas-tile-to-virtual")
@@ -859,6 +860,14 @@ def main() -> None:
     try:
         compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        # Merlin keeps only the last two error lines. A packed trial must not hide an earlier compiler error.
+        if isinstance(error, subprocess.CalledProcessError) and json.loads(
+                args.context.read_text()).get("atlas_pack_gathers"):
+            from atlas_mlir.image_graph import capacity_reason
+            if (error.returncode == 1 and any(str(arg).partition("=")[0] == "--atlas-compile" for arg in error.cmd)
+                    and capacity_reason(error.stderr or "", native=True)):
+                sys.exit(1)  # The unhandled allocation diagnostic was already printed.
+            sys.exit(f"error: Atlas compile failed in {args.input}: {error}")
         # Merlin keeps only the lines of a failure that hold "error", so the whole reason stands on this one.
         reason = " | ".join(line.strip() for line in str(error).splitlines() if line.strip())
         if not reason:
