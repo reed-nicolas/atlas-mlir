@@ -207,7 +207,7 @@ def taken_over(planned, lineage, moved):
     return [op for op in planned if (names := lineage[op['site']]) and moved.issuperset(names)]
 
 
-def region_differences(nodes, env, regions, hosts, raw, cuts=()):
+def region_differences(nodes, env, regions, hosts, raw, cuts=(), *, unused_empty=()):
     """Return the host regions whose reads or results differ from the captured program.
 
     A region reads the values it first uses and returns those used outside it, as captured. Its host function may
@@ -225,6 +225,8 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
 
     folded, source = _lowered_values(nodes, env, regions)
     constants = unnamed_constants(nodes, regions)
+    # An empty view can lower to tensor.empty without reading its source buffer.
+    constants.update(n for n in nodes if n.op == 'get_attr' and n.target in unused_empty and not env[n].numel())
 
     def readers(node):
         for user in node.users:
@@ -393,7 +395,10 @@ class PlacedStages:
         self.regions = {symbol: set(region['sites']) for symbol, region in regions.items()}
         self.host_sites = set().union(*self.regions.values())
         self.moves = {group['symbol']: set(group['moves']) for group in self.groups if 'moves' in group}
-        self.ports = gather_ports(ir.entry_function(ir.parse(linked.read_text())).body.block, self.moves)
+        entry = ir.entry_function(ir.parse(linked.read_text()))
+        self.ports = gather_ports(entry.body.block, self.moves)
+        self.unused_empty = {target.data for arg, row in zip(entry.args, entry.arg_attrs or ())
+                             if not arg.uses and 0 in arg.type.get_shape() and (target := row.data.get('prov.arg_target'))}
         self.images = {}
         for group in self.groups:
             symbol = group['symbol']
@@ -867,7 +872,8 @@ class PlacedStages:
                 cuts = gathered(nodes, engine.env, self.regions, self.moves, raw,
                                 self.design.software['programming']['image_capacity']['slot_bytes'])
                 differ = region_differences(nodes, engine.env, self.regions, hosts, raw,
-                                            [(*cut, self.ports[image]) for image, (cut, _) in cuts.items() if cut[0] is not None])
+                                            [(*cut, self.ports[image]) for image, (cut, _) in cuts.items() if cut[0] is not None],
+                                            unused_empty=self.unused_empty)
                 for group, call in zip(self.groups, trace, strict=True):
                     if group['symbol'] in cuts:
                         (_, tiles, _), codes = cuts[group['symbol']]

@@ -647,6 +647,27 @@ def test_a_host_region_that_reads_the_value_of_another_region_is_refused():
     assert differ(regions, (inputs[1:], calls[:1]), (inputs[:1], calls[1:])) == ["first", "second"]
 
 
+def test_only_an_unused_empty_buffer_can_be_absent_from_the_host_reads():
+    graph = torch.fx.Graph()
+    buffer = graph.get_attr("buffer")
+    result = graph.call_function(torch.ops.aten.sum.default, (buffer,))
+    graph.output(result)
+
+    def differ(value, reads, output, unused=()):
+        env = {buffer: value, result: value.sum()}
+        hosts = [("host", reads, [output.numpy().tobytes()])]
+        return region_differences(list(graph.nodes), env, {"host": {result.name}}, hosts,
+                                  lambda t: t.numpy().tobytes(), unused_empty=unused)
+
+    empty, zero = torch.empty(0), torch.tensor(0.)
+    assert differ(empty, [], zero, {"buffer"}) == []
+    assert differ(empty, [b""], zero) == []
+    assert differ(empty, [], zero) == ["host"]
+    assert differ(empty, [b""], zero, {"buffer"}) == ["host"]
+    assert differ(empty, [], zero + 1, {"buffer"}) == ["host"]
+    assert differ(torch.zeros(1), [], zero, {"buffer"}) == ["host"]
+
+
 def test_constant_shared_by_host_regions_is_not_read():
     aten = torch.ops.aten
     graph = torch.fx.Graph()
