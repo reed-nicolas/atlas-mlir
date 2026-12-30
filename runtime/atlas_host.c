@@ -324,11 +324,39 @@ atlas_host_result atlas_host_reset_completed(atlas_host *host) {
   if (!host)
     return ATLAS_HOST_INVALID;
   /* This acknowledges the owner's completed reset; it does not reset hardware. */
+  host->quarantined = 0;
   host->active = 0;
   host->launch_acknowledged = 0;
   host->active_buffers = 0;
   host->active_buffer_count = 0;
   return atlas_host_invalidate_program(host);
+}
+
+void atlas_host_quarantine(atlas_host *host, const atlas_host_buffer *buffers, size_t count) {
+  atlas_host_fence();
+  host->active = host->quarantined = 1;
+  host->active_buffers = buffers;
+  host->active_buffer_count = count;
+}
+
+atlas_host_result atlas_host_recover(atlas_host *host, int (*reset_and_drain)(void *), void *context) {
+  if (!host || !host->quarantined || !reset_and_drain)
+    return ATLAS_HOST_INVALID;
+  atlas_host_fence();
+  if (reset_and_drain(context))
+    return ATLAS_HOST_NOT_READY;
+  atlas_host_fence();
+  uint32_t status = host->mmio.read32(host->mmio.context, host->map.csr_base + ATLAS_CSR_STATUS);
+  if ((status & 7u) != ATLAS_HALTED)
+    return ATLAS_HOST_NOT_READY;
+  if (!host->memory.coherent) {
+    for (size_t i = 0; i < host->active_buffer_count; ++i)
+      if (host->active_buffers[i].access != ATLAS_HOST_DEVICE_READ &&
+          host->memory.sync(host->memory.context, &host->active_buffers[i], 0))
+        return ATLAS_HOST_CACHE_ERROR;
+  }
+  atlas_host_fence();
+  return atlas_host_reset_completed(host);
 }
 
 static atlas_host_result start_program(atlas_host *host,
@@ -386,6 +414,8 @@ atlas_host_result atlas_host_start(atlas_host *host,
 atlas_host_result atlas_host_poll(atlas_host *host) {
   if (!host || !host->active)
     return ATLAS_HOST_NOT_READY;
+  if (host->quarantined)
+    return ATLAS_HOST_BAD_HALT;
   /* Marker first: a status sample preceding publication could be the old
    * invocation's ECALL while the new invocation is still in its epilogue. */
   uint32_t marker =
