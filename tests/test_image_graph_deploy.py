@@ -1056,18 +1056,20 @@ class _Line(torch.nn.Module):
 
 @pytest.mark.parametrize("made", (False, True))
 def test_a_launch_reads_a_row_that_a_host_region_repeats_where_it_stands(tmp_path, monkeypatch, made):
-    write, read = authored_application._placed_source, []
+    write, read, repeated = authored_application._placed_source, [], []
 
     def kept(entry, launch, rows, cleared, unread, sources, **more):
+        repeated.extend(port["bytes"] for _, port in launch.relayed if port.get("step") == 0)
         read.extend(piece for pieces in sources for piece in pieces)
         return write(entry, launch, rows, cleared, unread, sources, **more)
 
     monkeypatch.setattr(authored_application, "_placed_source", kept)
     source = _source(tmp_path, module=lambda: _Line(made), shapes=[(1, 40, 64)] * 2)
     out = deploy(source.root, out=tmp_path / "deployment")
-    # The second tile has 8 rows, and the region that repeated the row has no work left. A region makes the two tiles that
-    # repeat one element of each row.
-    assert [piece[1:] for piece in read if piece[2] == 0] == [(7 * 64 if made else 39 * 128 + 64, 0, rows) for rows in (32, 8)]
+    # Atlas broadcasts the public row for the full tile. The host fills the tail and both tiles of a computed row.
+    assert repeated == ([] if made else [64])
+    first = 7 * 64 if made else 39 * 128 + 64
+    assert [piece[1:] for piece in read if piece[2] == 0] == [(first, 0, n) for n in ((32, 8) if made else (8,))]
     assert sum(step is None for _, _, step, _ in read) >= 2 * made
     assert bool(list((out / "kit/application/handoff").glob("*.rv64.o"))) == made
 
@@ -1405,6 +1407,30 @@ class _Cut(torch.nn.Module):
 
     def forward(self, x):
         return self.attn(self.linear(x))
+
+
+@pytest.mark.parametrize("stale", (False, True))
+def test_a_called_load_clears_the_padding_of_a_partial_tile(tmp_path, monkeypatch, stale):
+    from atlas_mlir_native import compact_transfers
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(128, 64, bias=False)
+
+        def forward(self, x):
+            return self.linear(x).cumsum(0)  # The host reads a full product tile before taking the sum.
+
+    # Dirty VMEM is large enough to survive quantization at this scale.
+    cases = [(torch.randn(5, 128, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(n)) * 1.e-10,)
+             for n in (41, 42)]
+    if stale:
+        monkeypatch.setattr(compact_transfers, "_clear", lambda reg: [0x13] * 8 + [compact_transfers.add(reg, reg, 32)])
+        with pytest.raises(Refusal, match="placed positive launch differs from its images run alone"):
+            _deploy_first(tmp_path, module=Block, cases=cases)
+    else:
+        record, = exact(_deploy_first(tmp_path, module=Block, cases=cases))
+        assert any(not store for launch in record["placed"]["launches"] for store, *_ in launch["short"])
 
 
 @pytest.mark.parametrize("clear", (True, False))
