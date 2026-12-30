@@ -191,6 +191,22 @@ def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
         base + upper + 64 * line for base in range(0, rounds * lines * 64, 256) for upper in (0, 32) for line in range(4)]
 
 
+def test_a_dense_round_limits_matrix_issues(tmp_path):
+    from check_delay_floors import decode_image
+
+    tile_ir = rectangle(4, 5, 64, bias="residual")
+    virtual, abi = lower(tmp_path, tile_ir)
+    code = image(tmp_path, virtual)
+    issues, cycle = [], 0
+    for name, fields in decode_image(design(), code):
+        if name.startswith("VMATMUL"):
+            issues.append(cycle)
+        cycle += 1 + (fields["cycles"] if name == "DELAY" else 0)
+    assert len(issues) == 4 * 64
+    assert min(b - a for a, b in zip(issues, issues[83:])) >= 6792
+    native.check_loop(tile_ir, code, abi)
+
+
 def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):
     tile_ir = rectangle(3, 2, 30)
     virtual, abi = lower(tmp_path, tile_ir)
