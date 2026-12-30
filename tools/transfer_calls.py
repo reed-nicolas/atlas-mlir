@@ -97,6 +97,23 @@ def routine_form(body, link):
     return (dram, vmem, size, link, half, host, local, left, again), step, body[7] >> 20 == HALF // 4
 
 
+def _uses_link(word, link):
+    """Only scalar register fields count. SELD writes a scale register and SELI takes an immediate."""
+    op, mode = word & 0x7F, word >> 12 & 7
+    rd, rs1, rs2 = word >> 7 & 31, word >> 15 & 31, word >> 20 & 31
+    if op in (0x33, LOAD):  # register ALU and DMA
+        return link in (rd, rs1, rs2)
+    if op in (_BRANCH, 0x23):
+        return link in (rs1, rs2)
+    if op in (0x17, 0x37, _JAL) or op == 0x73 and mode >= 4:
+        return link == rd
+    if op in (0x07, 0x7F) or op == 0x03 and mode == 6:
+        return link == rs1
+    if op in (NOP, 0x73) or op == 0x03 and mode < 6:
+        return link in (rd, rs1)
+    return False
+
+
 def _routines(words):
     """Return {call: first word of its routine or run} and {word in one: its first word}, and check the form of each call and
     return."""
@@ -115,6 +132,8 @@ def _routines(words):
             body = body[:last + 2 - first]
             need(body[-1:] == [NOP] and last - 1 not in jumps and not calls.keys() & {*range(first, last)}, pc,
                  "a JAL that links calls no run")
+            need(not any(_uses_link(word, words[pc] >> 7 & 31) for word in body[:-2]), pc,
+                 "a run uses its link register")
         else:
             need(len(body) >= SIZE, pc, "a JAL that links calls no routine")
             registers, *form = routine_form(body, words[pc] >> 7 & 31)
