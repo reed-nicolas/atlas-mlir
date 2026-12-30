@@ -3,7 +3,7 @@
 from collections import defaultdict
 from itertools import groupby
 
-from .launch_link import _tool, _walk
+from .launch_link import VMEM_BYTES, _tool, _walk
 
 
 def live_lines(rows, width, halves):
@@ -33,6 +33,77 @@ def add(rd, rs, immediate):
 
 def _clear(pointer):
     return [0x2023 | pointer << 15 | offset << 7 for offset in range(0, 32, 4)] + [add(pointer, pointer, 32)]
+
+
+STREAM_WORDS = 37  # Two sets of four loads, one branch, and four final waits.
+
+
+def _stream(tool, words, abi, moves, by_port):
+    """Skip a common zero suffix in the four-channel loop over both halves of FP8 lines."""
+    loop = abi.get("loop", {})
+    size = loop.get("streamed_bytes", 0)
+    base = next((at for old, _, at in moves if old == loop.get("streamed_base")), None)
+    if base is None or not size or size % 4096 or loop.get("rounds") != 1:
+        return None
+    specs = [by_port.get(at) for at in range(base, base + size, 1024)]
+    if None in specs or len({spec[2:] for spec in specs}) != 1:
+        return None
+    tile, mask = specs[0][2:]
+    rows = mask.bit_count()
+    if any(spec[0] for spec in specs) or tile != 1024 or rows not in (2, 4, 8) or mask != (1 << rows) - 1:
+        return None
+    for pc in range(len(words) - STREAM_WORDS + 1):
+        if words[pc] != WAITS[0]:
+            continue
+        a, b = words[pc + 1], words[pc + 17]
+        half, end = a >> 20 & 31, words[pc + 31] >> 20 & 31
+        host, other = a >> 15 & 31, b >> 15 & 31
+        local, upper = a >> 7 & 31, b >> 7 & 31
+        if len({0, half, end, host, other, local, upper}) != 7:
+            continue
+
+        def loads(live):
+            # Keep the standalone DMA order when a tile ends before all four channels have loaded a half.
+            group = min(4, live // 2)
+            run = []
+            for i in range(8):
+                ch = i % 4
+                src, dst = (other, upper) if i // group % 2 else (host, local)
+                step = 64 + (1024 - live * 32 if (i + 1) % group == 0 else 0)
+                run += [WAITS[ch], tool.LOAD | ch << 12 | dst << 7 | src << 15 | half << 20, add(dst, dst, step // 4)]
+                if i == 7:
+                    run.append(tool.aimed(0x1063 | local << 15 | end << 20, -31))
+                run.append(add(src, src, step))
+            return run + WAITS
+
+        if words[pc:pc + STREAM_WORDS] != loads(32):
+            continue
+        if any(pc < i + tool._distance(w) < pc + STREAM_WORDS for i, w in enumerate(words)
+               if w & 127 in (99, 111) and not pc <= i < pc + STREAM_WORDS):
+            continue
+        # VMEM addresses of a DMA count words and those of a scalar store count bytes.
+        clear = WAITS + [0x201013 | rd << 7 | rs << 15 for rd, rs in ((upper, local), (half, end))]
+        clear += _clear(upper) + [tool.aimed(0x1063 | upper << 15 | half << 20, -9), tool.NOP,
+                                  0x2801067, add(half, 0, 32), add(upper, local, 8)]
+
+        def check(reg):
+            start = reg(local)
+            return (start is not None and 0 <= start * 4 <= VMEM_BYTES - size and start % 8 == 0
+                    and reg(half) == 32 and reg(upper) == start + 8
+                    and reg(end) == start + size // 4 and reg(host) == base and reg(other) == base + 32)
+
+        return pc, specs, check, clear + loads(rows)
+    return None
+
+
+def _insert(tool, words, pc, body):
+    """Replace the load loop and redirect branches that cross it."""
+    extra = len(body) - STREAM_WORDS
+    for i, word in enumerate(words):
+        if word & 127 in (99, 111):
+            distance = tool._distance(word)
+            words[i] = tool.aimed(word, distance + extra * ((i + distance > pc) - (i > pc)))
+    words[pc:pc + STREAM_WORDS] = body
 
 
 def _body(transfer, command, registers, halves, size, mask, slot):
@@ -80,13 +151,19 @@ def compact(code, moved, words, abi, moves, design, specs):
     forms = {pc: tool.routine_form(words[first:], words[pc] >> 7 & 31)
              for pc, first in calls.items() if words[pc + 1] != tool.NOP}
     lines = {at: spec for spec in specs for at in range(spec[1], spec[1] + spec[2], 32)}
-    seen = defaultdict(set)
+    stream = _stream(tool, words[:min(inside)], abi, moves, lines)
+    seen, streamed = defaultdict(set), []
 
     def visit(pc, write, address, size, reg):
         # A load of even one output line may observe a previous store. Refuse ambiguous footprints too.
         spec = lines.get(address)
         if size != 32 or address % 32:
             raise ValueError("unproven tile access")
+        if stream and stream[0] <= pc < stream[0] + STREAM_WORDS:
+            if not streamed and (pc != stream[0] + 1 or not stream[2](reg)):
+                raise ValueError("unexpected streamed load pointers")
+            streamed.append(address)
+            return
         seen[pc].add(spec)
         if spec and pc in forms and write == spec[0]:
             registers, step, halves = forms[pc]
@@ -99,6 +176,12 @@ def compact(code, moved, words, abi, moves, design, specs):
     kept = {pc: next(iter(uses))[2:] for pc, uses in seen.items()
             if None not in uses and len({spec[2:] for spec in uses}) == 1}
     applied = {spec for pc in kept for spec in seen[pc]}
+    if stream:
+        stream_pc, tiles, _, stream_body = stream
+        if streamed != [at + group + half + line for _, at, _, _ in tiles for group in range(0, 1024, 256)
+                        for half in (0, 32) for line in range(0, 256, 64)]:
+            return words, ()
+        applied.update(tiles)
     if not applied or any(applied & uses for pc, uses in seen.items() if pc not in kept):
         return words, ()
     rebuilt, blocks = words[:min(inside)], {}
@@ -114,4 +197,6 @@ def compact(code, moved, words, abi, moves, design, specs):
             blocks[key] = len(rebuilt)
             rebuilt += body
         rebuilt[pc] = tool.call(words[pc] >> 7 & 31, blocks[key] - pc)
+    if stream:
+        _insert(tool, rebuilt, stream_pc, stream_body)
     return rebuilt, [spec for spec in specs if spec in applied]

@@ -895,6 +895,61 @@ def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
     assert actual[SIZE:] == bytes(byte or 0x6a for byte in data)
 
 
+@pytest.mark.parametrize("rows", [2, 4, 8])
+def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
+    from transfer_calls import SLOT, call
+
+    def parity(host, local):
+        body = []
+        for ch in range(4):
+            body.extend([wait(ch), (LOAD, dict(channel=ch, host_address_register=host,
+                                               local_address_register=local, size_register=1)), addi(local, local, 16)])
+            if ch == 3 and local == 5:
+                body.append(jump("BNE", -31, rs1=4, rs2=6))
+            body.append(addi(host, host, 64))
+        return body
+
+    # A full store makes every byte, including every skipped line, observable.
+    size = 4096
+    words = [("DMA_CONFIG_ANY", dict(channel=0, host_base_register=0)), addi(1, 0, 32),
+             lui(2, DRAM >> 12), addi(3, 2, 32), lui(4, VMEM >> 12), addi(5, 4, 8), addi(6, 4, size // 4),
+             *parity(2, 4), *parity(3, 5), *(wait(ch) for ch in range(4)),
+             lui(7, (DRAM + size) >> 12), lui(4, VMEM >> 12), lui(9, 1), call(8, 5), SLOT,
+             addi(1, 0, 1), ("CSRRW", dict(rd=0, rs1=1, csr=0xC10)), HALT,
+             *routine(0x200007B, (7, 4, 9, 8, 10, 11, 12, 13, 14))]
+    old = pack(design, words)
+    inputs = [DRAM + i for i in range(0, size, 1024)]
+    abi = dict(geometry={"input_base": DRAM}, loop=dict(streamed_base=DRAM, streamed_bytes=size, rounds=1),
+               inputs=[dict(address=a, bytes=1024) for a in inputs], outputs=[dict(address=DRAM + size, bytes=size)])
+    specs = [(False, a, 1024, (1 << rows) - 1) for a in inputs]
+
+    def link(shapes):
+        return join_images([("stream", old, abi)], [[*inputs, DRAM + size]], design, shapes)
+
+    new = link(specs)
+    assert new != old and link(specs[:-1]) == old
+    data = b"".join(bytes([0x80 + i]) * (32 * rows) + bytes(1024 - 32 * rows) for i in range(4))
+    poison = bytes(b or 0xff for b in data)
+
+    def check(code, payload):
+        result, actual = run_at(code, DRAM, payload + b"\x6a" * size, vmem_fill=0xA5, max_cycles=150_000)
+        assert result.halt == "ecall" and result.halted
+        assert actual[size:] == data, "skipped a live byte or left a stale one"
+        return [(event["addr"], event["vmem"], event["bytes"]) for event in result.dma if event["op"] == "load"]
+
+    full = check(old, data)
+    assert len(full) * 32 == size
+    # The launch must match the standalone trace with only the zero suffixes removed.
+    live = [load for load in full if (load[0] - DRAM) % 1024 < rows * 32]
+    assert len(live) == len(inputs) * rows
+    assert check(new, poison) == live
+    with pytest.raises(AssertionError, match="stale"):
+        check(without_first_store(design, new), poison)
+    if rows > 2:
+        with pytest.raises(AssertionError, match="live"):
+            check(link([(op, at, n, mask >> (rows // 2)) for op, at, n, mask in specs]), data)
+
+
 def test_short_store_must_preserve_an_in_image_readback(design, capsys):
     output, witness = DRAM + SIZE, DRAM + 2 * SIZE
     # Reload the omitted half-line into scratch and publish it through another port.
