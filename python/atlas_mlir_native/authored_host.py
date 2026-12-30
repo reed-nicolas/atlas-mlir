@@ -11,9 +11,9 @@ from merlin.infra.processes import run
 from merlin.runtime.abi import POINTER_LIST_ABI, signature
 from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
-from xdsl.dialects.arith import (AddfOp, ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr, SIToFPOp,
-                                 UIToFPOp)
-from xdsl.dialects.builtin import BoolAttr, FloatAttr, TensorType, f32, f64
+from xdsl.dialects.arith import (AddfOp, ConstantOp, ExtFOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr, SIToFPOp,
+                                 TruncFOp, UIToFPOp)
+from xdsl.dialects.builtin import BoolAttr, FloatAttr, TensorType, bf16, f32, f64
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
@@ -244,7 +244,17 @@ def _places(block):
 def _repeats(op):
     """Say whether each element of the result of OP is an element of its first operand."""
     whole, body = AffineMap.identity(len(op.iterator_types)), op.body.block
-    return op.indexing_maps.data[-1].data == whole and list(body.last_op.operands) == [body.args[0]]
+    if op.indexing_maps.data[-1].data != whole:
+        return False
+    if list(body.last_op.operands) == [body.args[0]]:
+        return True
+    # Both host pipelines canonicalize truncf(extf(x)) to x, preserving even the original BF16 NaN bits.
+    up, down = body.first_op, body.last_op.prev_op
+    return (isinstance(up, ExtFOp) and up.input is body.args[0] and up.input.type == bf16 and up.result.type == f32
+            and isinstance(down, TruncFOp) and down.input is up.result and down.result.type == bf16
+            and up.next_op is down and list(body.last_op.operands) == [down.result]
+            and not op.library_call and len(op.inputs) == len(op.outputs) == 1
+            and all(it.data.value == "parallel" for it in op.iterator_types))
 
 
 def _row_steps(places, size):

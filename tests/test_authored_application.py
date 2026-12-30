@@ -898,6 +898,26 @@ func.func @forward(%a: tensor<1x5x7xbf16>) -> tensor<4x4xbf16> {
     assert read(without_zero_rows(region, set())[0])[0] == before
 
 
+def test_a_bf16_round_trip_in_one_host_map_leaves_the_argument_rows():
+    tile = "tensor<32x32xbf16>"
+    region = f"""
+func.func @forward(%a: {tile}) -> {tile} {{
+  %dest = tensor.empty() : {tile}
+  %out = linalg.generic {{indexing_maps = [affine_map<(i, j) -> (i, j)>, affine_map<(i, j) -> (i, j)>],
+                         iterator_types = ["parallel", "parallel"]}}
+      ins(%a : {tile}) outs(%dest : {tile}) {{
+    ^bb0(%x: bf16, %y: bf16):
+      %w = arith.extf %x : bf16 to f32
+      %z = arith.truncf %w : f32 to bf16
+      linalg.yield %z : bf16
+  }} -> {tile}
+  func.return %out : {tile}
+}}"""
+    assert source_rows(region, {0}, 32) == [[(0, 0, 64, 32)]]
+    changed = region.replace("%z = arith.truncf %w", "%v = arith.negf %w : f32\n      %z = arith.truncf %v")
+    assert source_rows(changed, {0}, 32) == [None]
+
+
 def test_a_tile_with_a_word_of_an_input_is_never_a_constant(tmp_path):
     tile = "tensor<2x2xi32>"
     (tmp_path / "host").mkdir()
