@@ -628,3 +628,21 @@ def test_timestep_identity_views():
     engine.garbage_collect_values = False
     engine.run(*args)
     assert goldens.last_steps(engine.env) == {'steps': 99}
+
+
+@pytest.mark.parametrize('repeat', [False, True])
+def test_timestep_with_data_dependent_extent_is_not_an_identity(repeat):
+    class Angles(torch.nn.Module):
+        def forward(self, steps, mask):
+            count = mask.nonzero().shape[0]
+            if repeat:
+                selected = torch.ops.aten.repeat_interleave.self_int(steps, count, dim=0)
+            else:
+                selected = torch.ops.aten.slice.Tensor(steps, 0, 0, count)
+            return (selected[:, None] * torch.arange(2).float()).sin()
+
+    args = (torch.arange(6), torch.tensor([True, False, True, True, False, False]))
+    graph = torch.export.export(Angles(), args, strict=False).module()
+    assert graph(*args).shape == (18 if repeat else 3, 2)
+    product, = [n.args[0] for n in graph.graph.nodes if n.target == torch.ops.aten.sin.default]
+    assert goldens.timestep(product) is None
