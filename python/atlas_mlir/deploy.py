@@ -134,7 +134,11 @@ def verify_placed_kit(kit, status):
             members = [(symbol, in_place(load_image(
                 tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']), dict(steps), design))
                 for k, (symbol, steps) in enumerate(zip(launch['images'], launch['steps'], strict=True))]
-            code = join_images([(symbol, image.code, image.abi) for symbol, image in members], launch['addresses'], design)
+            words = [(symbol, image.code, image.abi) for symbol, image in members]
+            short, applied = [tuple(spec) for spec in launch.get('short', ())], []
+            code = join_images(words, launch['addresses'], design, short, applied)
+            if applied != short:
+                raise ValueError('shortened transfers differ from qualification')
         except (KeyError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
         if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:

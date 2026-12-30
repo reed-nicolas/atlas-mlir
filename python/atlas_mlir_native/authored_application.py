@@ -931,8 +931,14 @@ def _input_rows(block, regions, views, public):
     rows |= views | {v: [(public.get(op.arguments[i]), *piece) for i, *piece in pieces]
                      for op in list(block.ops)[:-1] if symbol(op) in regions
                      for v, pieces in zip(op.results, regions[symbol(op)]["source_rows"], strict=True) if pieces}
-    return {v: (slot, first, step) for v, ((slot, first, step, count), *_) in rows.items()
-            if slot and 0 < step <= 1 << 19 and count == v.type.get_shape()[0] and not (first | step) % 32}
+    return {v: tuple(pieces) for v, pieces in rows.items()
+            if all(slot for slot, *_ in pieces) and sum(p[-1] for p in pieces) == v.type.get_shape()[0]}
+
+
+def _standing(rows):
+    """One transfer routine can step up to 512 KiB between aligned rows of one input."""
+    return {v: (slot, first, step) for v, ((slot, first, step, _), *rest) in rows.items()
+            if not rest and 0 <= step <= 1 << 19 and not (first | step) % 32}
 
 
 def _split_source(record, panels, kept):
@@ -958,11 +964,97 @@ def _held_ports(results, join):
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
-def _join_source(tiles, parts):
+def _short_ports(launch, views, join, parts):
+    """Restrict output stores to the last join and input loads to proven zero padding."""
+    from .compact_transfers import live_lines
+
+    def tile(value, port):
+        return (value.type.get_shape() == (32, 32) and port["bytes"] == 2048
+                and port.get("logical_bytes", 2048) == 2048 and "step" not in port
+                and port["layout"] in ("row_major", "bf16_column_halves"))
+
+    for value, port in launch.inputs:
+        if tile(value, port) and value in views and "source_rows" not in port:
+            # The host transfer zeroes the suffix after the last piece.
+            rows = sum(piece[-1] for piece in views[value])
+            if 0 < rows < 32:
+                yield False, port["address"], 2048, live_lines(rows, 64, port["layout"] == "bf16_column_halves")
+    if join is None:
+        return
+    held = _held_ports(launch.outputs, join)
+    masks = {}
+    for value, (_, _, rows, width) in zip(join.arguments, parts, strict=True):
+        if value in held and tile(value, port := held[value]):
+            mask = live_lines(rows, width, port["layout"] == "bf16_column_halves")
+            masks[port["address"]] = masks.get(port["address"], 0) | mask
+    for address, mask in masks.items():
+        if mask.bit_count() < 64:
+            yield True, address, 2048, mask
+
+
+def _output_rows(join, parts, size):
+    """Map exclusively returned tiles to rows that partition the output."""
+    destinations, spans = {}, []
+    for tile, (first, step, rows, width) in zip(join.arguments, parts, strict=True):
+        if (tile in destinations or any(use.operation is not join for use in tile.uses)
+                or tile.type.get_shape() != (32, 32) or str(tile.type.element_type) != "bf16"
+                or rows != 32 or width != 64 or not width <= step <= 1 << 19):
+            return {}
+        destinations[tile] = first, step
+        spans.extend(range(first, first + rows * step, step))
+    return destinations if _covers_rows(spans, 0, size) else {}
+
+
+def _direct_launches(groups, images, placed, fixed, relayed, design, destinations, base, capacity):
+    """Rewrite the fixed launch partition, committing only if every writer can move."""
+    launches, pending = {}, dict(destinations)
+    for index, addresses in placed.items():
+        calls, edited, places = groups[index], {}, [list(row) for row in addresses]
+        for call, row in zip(calls, places, strict=True):
+            name, n = symbol(call), len(call.arguments)
+            steps = {i: pending[v][1] for i, v in enumerate(call.results, n) if v in pending}
+            if not steps:
+                continue
+            if sum(symbol(op) == name for op in calls) != 1:
+                return {}
+            image = in_place(images[name][0], steps, design)
+            for i, step in steps.items():
+                port = image.abi["outputs"][i - n]
+                if port.get("step") != step:
+                    return {}
+                port["staging"], row[i] = row[i], base + pending.pop(call.results[i - n])[0]
+            edited[name] = image, images[name][1]
+        if edited:
+            launch = link_launch(calls, images | edited, design, fixed, places, relayed)
+            if len(launch.code) > capacity:
+                return {}
+            launches[index] = replace(launch, outputs=tuple((v, p) for v, p in launch.outputs if "staging" not in p))
+    return {} if pending else launches
+
+
+def _frame_end(groups, images, placed, fixed):
+    return max(at + port["bytes"] for number, places in placed.items()
+               for call, row in zip(groups[number], places, strict=True) for abi in [images[symbol(call)][0].abi]
+               for port, at in zip([*abi["inputs"], *abi["outputs"]], row, strict=True)
+               if at < fixed.base and at not in KEPT and "step" not in port)
+
+
+def _join_source(tiles, parts, skipped=()):
     """Join TILES, each a (port of the last launch or None, parameter), at PARTS as `joined_rows` returns them."""
     rows = [prod(tile.shape[:-1]) for _, tile in tiles]
     table = [(port["address"] if port else 0, int(not port or port["layout"] != "bf16_column_halves"), tile.nbytes // n, n, *part)
              for (port, tile), n, part in zip(tiles, rows, parts, strict=True)]
+    # Follow the source addresses of the emitted join independently of the rectangle masks.
+    if skipped:
+        for port, whole, row, total, _, _, rows, width in table:
+            if not port or not width:
+                continue
+            half = row // 2
+            stride, apart = (row, half) if whole else (half, total * half)
+            for i in range(rows):
+                at = port + i * stride
+                if at in skipped or (width > half and at + apart in skipped):
+                    raise ValueError(f"shortened store omits bytes the join reads from row {i} of port {port:#x}")
     return f"""{_JOIN}
 void join_outputs(void *context, void *const *list) {{
   static const atlas_joined parts[] = {{{', '.join('{' + ', '.join(map(str, part)) + '}' for part in table)}}};
@@ -1170,8 +1262,10 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         op = group[0]
         name = symbol(op)
         entry = f"atlas_phase_{index}"
-        launch = None if name in regions else link_launch(
-            group, images, design, fixed, placed.get(index), relayed)
+        output_join = join if index == len(groups) - 1 and not direct and join_source is _join_source else None
+        launch = None if name in regions else direct.get(index) or link_launch(
+            group, images, design, fixed, placed.get(index), relayed, compact=None if onchip else
+            lambda launch: tuple(_short_ports(launch, views, output_join, parts[0] if output_join else ())))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:
@@ -1203,6 +1297,11 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         else:
             if index == final and not direct:
                 held = _held_ports(launch.outputs, join)
+            if stores := {at for write, at, _, _ in launch.short if write}:
+                from .compact_transfers import omitted
+                if output_join is None or not stores <= {port["address"] for port in held.values()}:
+                    raise ValueError("shortened store must have only the final join as a reader")
+                parts += (omitted(launch.short, True),)
             sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],

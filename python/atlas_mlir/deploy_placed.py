@@ -733,7 +733,8 @@ class PlacedStages:
             and the first value recorded at each place that the loader wrote. Reading another is refused, whatever its bytes.
             For loads straight from public inputs we compare only what the launch makes of them.
             """
-            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
+            from atlas_mlir_native.compact_transfers import omitted
+            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves, row_offset
             from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE, VMEM_FILL, run_at
 
@@ -791,6 +792,10 @@ class PlacedStages:
                        if not in_input(port['address'])):
                     raise Refusal(f'placed {label} launch reads a tensor where another one lies')
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
+                strided = {p['address']: (q['step'], p['layout'] == 'bf16_column_halves')
+                           for p, q in zip(image.abi['outputs'], abi['outputs'], strict=True) if 'staging' in q}
+                strided.update((p['address'], (q['step'], p['layout'] == 'bf16_column_halves'))
+                               for p, q in zip(image.abi['inputs'], abi['inputs'], strict=True) if 'step' in q)
                 for address, data in stores:
                     step, halves = strided.get(address, (0, False))
                     for offset in range(0, len(data), 32 if step else len(data)):
@@ -814,6 +819,19 @@ class PlacedStages:
             for memory, tensors in ((before, initial), (after, {at: expected.get(at, data) for at, data in initial.items()})):
                 for at, data in tensors.items():
                     memory[at - base:at - base + len(data)] = data
+            removed = {'load': omitted(launch.short, False), 'store': omitted(launch.short, True)}
+            for at in removed['load']:
+                first = at - base
+                if first < 0 or first + 32 > len(before) or any(before[first:first + 32]):
+                    raise Refusal('shortened input omits bytes that are not zero')
+                before[first:first + 32] = after[first:first + 32] = b'\xff' * 32
+            for at in removed['store']:
+                first = at - base
+                after[first:first + 32] = before[first:first + 32]
+            if launch.short:
+                if any(address in removed[op] and size != 32 for op, address, _, size in moved):
+                    raise Refusal('shortened transfers split a reference DMA')
+                moved = [row for row in moved if row[1] not in removed[row[0]]]
             ports = [port for _, port in launch.constants]
             spans = constant_spans(dict(input_addresses=[port['address'] for port in ports],
                                         input_payload_bytes=[port['bytes'] for port in ports]), arena, arena + len(constants))

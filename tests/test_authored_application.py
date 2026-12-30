@@ -1450,3 +1450,27 @@ def test_a_launch_reads_a_tensor_where_an_earlier_launch_stored_it(monkeypatch):
     launches = link(*chain[:1], ("stuck", "%y", "%0"), ("plain", "%0", "%1"))
     assert copies(launches) == [(2, 0, 1), (2, 0, 0), (1, 1, 1)]
     assert address(launches[1], "inputs") == [base, base + 4096]
+
+
+def test_short_ports_require_zero_input_bytes_and_only_the_join_as_reader():
+    from atlas_mlir_native.authored_application import _short_ports
+
+    ty = "tensor<32x32xbf16>"
+    block = ir.entry_function(ir.parse(f"""
+func.func private @join({ty}, {ty}, {ty}) -> {ty}
+func.func @forward(%x: {ty}, %y: {ty}, %z: {ty}) -> ({ty}, {ty}) {{
+  %a = func.call @join(%x, %x, %y) : ({ty}, {ty}, {ty}) -> {ty}
+  func.return %a, %y : {ty}, {ty}
+}}""")).body.block
+    x, y, z = block.args
+    join = next(iter(block.ops))
+    tile = dict(bytes=2048, layout="bf16_column_halves")
+    outputs = [(x, dict(tile, address=4096)), (y, dict(tile, address=8192))]
+    inputs = [(z, dict(tile, address=12288))]
+    launch = Launch(("img",), b"", (), inputs, outputs)
+    views = {z: [("a", 0, 64, 1), ("b", 0, 64, 2)]}
+    parts = [(0, 128, 3, 32), (32, 128, 1, 64), (96, 128, 32, 32)]
+    # The second use of x needs the high half of its first row. Returning y also reads its entire second 1 KiB.
+    assert list(_short_ports(launch, views, join, parts)) == [
+        (False, 12288, 2048, 7 | 7 << 32), (True, 4096, 2048, 7 | 1 << 32)]
+    assert not list(_short_ports(launch, {}, None, ()))

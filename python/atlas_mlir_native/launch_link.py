@@ -5,6 +5,7 @@ an image reads what an earlier one stored, and moves the port addresses there. A
 ports from one constant, so the ports of a range that `loop` names in the ABI move as one piece.
 """
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import reduce
 from hashlib import sha256
@@ -40,6 +41,7 @@ class Launch:
     relayed: tuple = ()  # The (value, port) pairs that stand in an input or were stored or packed earlier.
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
+    short: tuple = ()  # (write, address, bytes, live half-line mask) for shortened external ports.
 
     @property
     def stored(self):
@@ -49,8 +51,9 @@ class Launch:
     def record(self):
         """What a verifier needs to join the images again and compare the bytes."""
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
-                        [[i, port["step"]] for i, port in enumerate(abi["inputs"]) if "step" in port] for abi in self.ports],
-                    sha256=sha256(self.code).hexdigest())
+                        [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
+                        for abi in self.ports],
+                    short=list(self.short), sha256=sha256(self.code).hexdigest())
 
 
 def _signed(value, bits=32):
@@ -186,6 +189,9 @@ def in_place(image, steps, design):
 
     for i, step in steps.items():
         port, start = ports[i], ports[i]["address"]
+        halves = port["layout"] == "bf16_column_halves"
+        if step == 0 and (outputs or _form(port) != ("bf16", "bf16_column_halves", transfer.TILE, transfer.TILE)):
+            continue
         tile = range(start, start + transfer.TILE, transfer.HALF)
         if loop:
             target = base + loop_offset(start - base, step)
@@ -202,10 +208,10 @@ def in_place(image, steps, design):
         end = -(-end // SLOT_BYTES) * SLOT_BYTES
         new[lui] = new[lui] & 0xFFF | end
         new[low[0] if low else call + 1] = transfer.completed(register)
-        forms[call] = step, port["layout"] == "bf16_column_halves"
-        for number, at in enumerate(tile):
-            half, row = divmod(number, 32) if forms[call][1] else divmod(number, 2)[::-1]
-            moved[at] = end + row * step + half * transfer.HALF
+        if not step and words[calls[call] + 6] & transfer.STORE != transfer.LOAD:
+            return image
+        forms[call] = step, halves
+        moved.update((at, end + row_offset(at - start, step, halves)) for at in tile)
         ports[i] = dict(port, address=end, bytes=step * 31 + 64, step=step)
         end += ports[i]["bytes"]
     increments = set()
@@ -251,8 +257,15 @@ def in_place(image, steps, design):
         return image
     # The next call may be another one than the one that loads the tile, so each place in VMEM has to get the same half lines
     # in the same order, and has to be known.
-    right, place = [(at, moved.get(address, address)) for at, address in before], operator.itemgetter(0)
-    return result if None not in dict(right + after) and sorted(after, key=place) == sorted(right, key=place) else image
+    right, place = [(at, moved.get(address, address), kind, size) for at, address, kind, size in before], operator.itemgetter(0)
+    if 0 in steps.values():
+        # Account for each local copy of a repeated row as a load of that same half of the source.
+        repeated = {p["address"] + half for p in ports if p.get("step") == 0 for half in (0, 32)}
+        if any(at is None for at, *_ in after):
+            return image
+        after = [(at + off, address, kind, size) for at, address, kind, size in after
+                 for off in (range(0, 1024, 32) if address in repeated else (0,))]
+    return result if all(at is not None for at, *_ in right + after) and sorted(after, key=place) == sorted(right, key=place) else image
 
 
 class ConstantSlots:
@@ -563,7 +576,7 @@ def _can_move(name, image, design):
     return bare, sum(1 << place for place in places)
 
 
-def _walk(code, abi, design, used=None, moves=None, unmoved=None):
+def _walk(code, abi, design, used=None, moves=None, unmoved=None, adds=None, increments=(), copies=False, transfer=None):
     """Run the scalar words of an image, and return (constant, address) for each DMA that it executes, in order.
     USED is called with the VMEM bytes (start, end) of each access, or None where they are not known.
     MOVES takes (VMEM byte or None, address, operation, size). ADDS records offsets added to DRAM addresses.
@@ -581,8 +594,9 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
     places = {pc: {word >> 7 & 31: (None, ((pc,), None), False)} for pc, (word,) in enumerate(struct.iter_unpack("<I", code))
               if word & 0x7F in (0x17, 0x6F) and word & 0xF80}
     stated = [word for word, in struct.iter_unpack("<I", unmoved or code)]
-    # A call of a transfer routine runs the routine in its place.
-    flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)])
+    # A call of a transfer routine or of a run runs it in its place.
+    callers = {} if transfer else None
+    flat, origin = _tool("transfer_calls").written_out([word for word, in struct.iter_unpack("<I", code)], callers=callers)
     code = struct.pack(f"<{len(flat)}I", *flat)
     decoded = checker.decode_image(design, code)
     targets = checker.branch_targets(decoded, code)
@@ -653,6 +667,9 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None):
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
             found.append((constant, address))
+            if transfer:
+                transfer(callers.get(pc, origin[pc]), name == "DMA_STORE_ANY", address,
+                         registers[row["size_register"]][0], lambda n: registers.get(n, nothing)[0])
             if moves is not None:
                 span = checker.vmem_span(design.software["configuration"], name, row, lambda n: registers.get(n, nothing)[0])
                 size = registers[row["size_register"]][0]
@@ -739,21 +756,49 @@ def port_moves(abi, addresses):
     return [(port["address"], port["bytes"], address) for port, address in zip(ports, addresses, strict=True)]
 
 
-def join_images(images, addresses, design):
+def join_images(images, addresses, design, short=(), shortened=None):
     """Join IMAGES, (name, code, ABI) in order, with their ports at ADDRESSES. One image that stays keeps its words."""
-    from merlin.contracts import isa
-
-    if len(images) == 1 and list(addresses[0]) == port_addresses(images[0][2]):
-        return images[0][1]
-    modes, joined = design.isa["instructions"], []
-    for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
+    if short:
         try:
-            words, placed = move_ports(code, abi, port_moves(abi, new), design)
+            return _join(images, addresses, design, short, shortened)
+        except ValueError as error:
+            print(f"keeping full transfers for {', '.join(name for name, _, _ in images)}, {error}", flush=True)
+    if (len(images) == 1 and list(addresses[0]) == port_addresses(images[0][2])
+            and not any("step" in port for port in images[0][2]["outputs"])):
+        return images[0][1]
+    return _join(images, addresses, design, (), None)
+
+
+def _join(images, addresses, design, short, shortened):
+    from merlin.contracts import isa
+    from .compact_transfers import compact
+
+    modes, joined, applied = design.isa["instructions"], [], []
+    uses = Counter(at for row in addresses for at in row) if short else {}
+    specs = {spec[1]: spec for spec in short if uses[spec[1]] == 1}
+    for index, ((name, code, abi), new) in enumerate(zip(images, addresses, strict=True)):
+        moves = port_moves(abi, new)
+        try:
+            words, placed = move_ports(code, abi, moves, design)
             moved = struct.pack(f"<{len(words)}I", *words)
             if [address for _, address in _walk(moved, abi, design, unmoved=code)] != placed:
                 raise ValueError("a DMA of the moved words does not use its slot")
         except ValueError as error:
             raise ValueError(f"image {name}, {error}") from None
+        candidates = [specs[at] for i, (_, size, at) in enumerate(moves) if at in specs
+                      and specs[at][2] == size and specs[at][0] == (i >= len(abi["inputs"]))]
+        if candidates:
+            _ports([(at, size, at) for _, at, size, _ in candidates])
+            trial, used = compact(code, moved, words, abi, design, candidates)
+            if used:
+                binary = struct.pack(f"<{len(trial)}I", *trial)
+                if not _tool("check_delay_floors").check_floors(design, binary):
+                    words, moved = trial, binary
+                    applied.extend(used)
+                else:
+                    used = ()
+            if len(used) < len(candidates):
+                print(f"image {name} keeps {len(candidates) - len(used)} full transfers", flush=True)
         # An image may publish its completion before the body of its loop.
         decoded = _tool("check_delay_floors").decode_image(design, moved)
         end = [mode for mode, _ in decoded].index("ECALL") - 1
@@ -771,11 +816,15 @@ def join_images(images, addresses, design):
                 isa.encode(modes, "ADDI", {"rd": 0, "rs1": 0, "immediate": 0})]
         joined += words
     code = struct.pack(f"<{len(joined)}I", *joined)
+    if applied and len(code) > design.software["programming"]["image_capacity"]["imem_bytes"]:
+        raise ValueError("shorter transfers exceed instruction memory")
     _tool("check_delay_floors").require_floors(design, code, "the launch of " + ", ".join(name for name, *_ in images))
+    if shortened is not None:
+        shortened.extend(applied)
     return code
 
 
-def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset()):
+def link_launch(calls, images, design, slots=None, addresses=None, reads=frozenset(), compact=None):
     """Join the images of adjacent calls, and give each of their tensors one place.
 
     A constant with a place in SLOTS stays there, and the loader writes it. ADDRESSES and READS are what `place_launches`
@@ -814,11 +863,15 @@ def link_launch(calls, images, design, slots=None, addresses=None, reads=frozens
     spans = sorted((address, size) for (_, address), size in taken.items())
     if any(start + size > after for (start, size), (after, _) in zip(spans, spans[1:])):
         raise ValueError("two tensors of a launch overlap")
-    code = join_images([(name, image.code, image.abi) for name, image in zip(names, members, strict=True)],
-                       list(map(port_addresses, ports)), design)
-    return Launch(names, code, tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
-                  tuple(relayed.values()),
-                  values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
+    words = [(name, image.code, image.abi) for name, image in zip(names, members, strict=True)]
+    addresses = list(map(port_addresses, ports))
+    launch = Launch(names, b"", tuple(ports), tuple(inputs.values()), tuple(outputs), tuple(constants.values()),
+                    tuple(relayed.values()),
+                    values=tuple((*call.arguments, *call.results) for call in calls), kept=frozenset(kept))
+    shortened = []
+    short = compact(launch) if compact else ()
+    code = join_images(words, addresses, design, short, shortened)
+    return replace(launch, code=code, short=tuple(shortened))
 
 
 def _addresses(calls, members, fixed, base, whole=False):
