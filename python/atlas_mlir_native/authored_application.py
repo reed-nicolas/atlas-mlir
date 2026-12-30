@@ -24,8 +24,7 @@ from .authored_host import compile_region, constant_results, constant_values
 from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import (
-    KEPT, SLOT_BYTES, ConstantSlots, in_place, launch_groups, link_launch, lower_loops, only_launched, place_launches,
-    symbol)
+    KEPT, SLOT_BYTES, ConstantSlots, in_place, launch_groups, link_launch, only_launched, place_launches, symbol)
 from .memory_windows import dma_span_in_window
 from .mixed import digest
 from .mixed_authored import _literals
@@ -1029,7 +1028,7 @@ def _output_rows(join, parts, size):
     return destinations if _covers_rows(spans, 0, size) else {}
 
 
-def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity):
+def _direct_launches(groups, images, placed, fixed, relayed, design, destinations, base, capacity):
     """Rewrite the fixed launch partition, committing only if every writer can move."""
     launches, pending = {}, dict(destinations)
     for index, addresses in placed.items():
@@ -1039,7 +1038,7 @@ def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, de
             steps = {i: pending[v][1] for i, v in enumerate(call.results, n) if v in pending}
             if not steps:
                 continue
-            if name in lowered or sum(symbol(op) == name for op in calls) != 1:
+            if sum(symbol(op) == name for op in calls) != 1:
                 return {}
             image = in_place(images[name][0], steps, design)
             for i, step in steps.items():
@@ -1049,7 +1048,7 @@ def _direct_launches(groups, images, placed, fixed, relayed, lowered, design, de
                 port["staging"], row[i] = row[i], base + pending.pop(call.results[i - n])[0]
             edited[name] = image, images[name][1]
         if edited:
-            launch = link_launch(calls, images | edited, design, fixed, places, relayed, lowered)
+            launch = link_launch(calls, images | edited, design, fixed, places, relayed)
             if len(launch.code) > capacity:
                 return {}
             launches[index] = replace(launch, outputs=tuple((v, p) for v, p in launch.outputs if "staging" not in p))
@@ -1275,7 +1274,7 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
                           + sum(_align(types[slot].nbytes) for slot in public), SLOT_BYTES)
             if base + record.nbytes <= fixed.base and dma_span_in_window(base, record.nbytes):
                 try:
-                    direct = _direct_launches(groups, images, placed, fixed, relayed, lowered, design, destinations,
+                    direct = _direct_launches(groups, images, placed, fixed, relayed, design, destinations,
                                               base, capacity)
                 except ValueError:
                     pass  # Keep the join if any writer cannot move.

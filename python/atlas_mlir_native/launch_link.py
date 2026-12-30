@@ -608,7 +608,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
     if (halts := [name for name, _ in decoded].count("ECALL")) != 1:
         raise ValueError(f"the image has {halts} ECALL words and not one")
     base, nothing = abi["geometry"]["input_base"], (None, (), False)
-    vector, stride = object(), object()
+    stride = object()
     registers, found, pc, later, before = {0: (0, (), False)}, [], 0, None, 0
     seen, other = None, None  # The registers at each word of the first way, and the state in which the second one starts.
     for _ in range(WALK_WORDS):
@@ -667,7 +667,7 @@ def _walk(code, abi, design, used=None, moves=None, unmoved=None, changed=(), ad
             raise ValueError(f"word {origin[pc]}: a DMA base other than zero")
         elif name.startswith(_DMA):
             address, constant, _ = registers.get(row["host_address_register"], nothing)
-            if address is None or not constant or constant in (vector, stride):
+            if address is None or not constant or constant is stride:
                 raise ValueError(f"word {origin[pc]}: a DMA address does not start from a constant")
             if registers.get(row["size_register"], nothing)[0] is None:
                 raise ValueError(f"word {origin[pc]}: a DMA size is not known")
