@@ -64,6 +64,7 @@ def gather(directory, window, dense=True, *, packed=False):
     Window(3, (11, 14), (2, 3), (2, 3), (0, 2), (2, 1)),  # every number of one axis differs from the other's
     Window(40, (6, 7), (3, 3), (1, 1), (0, 0), (1, 1)),   # 360 codes in a window, 12 tiles in a band
     Window(1, (40, 40), (5, 5), (2, 2), (0, 0), (1, 1)),  # an image of two tiles, and a last band that is not full
+    Window(11, (32, 32), (5, 5), (1, 1), (2, 2), (1, 1), single=True),  # the word loop would not fit
     SPREAD,
     Window(5, (7, 45), (2, 3), (1, 2), (1, 0), (1, 1), (0, 2), cut=True),  # 35 lines in two by two tiles
     Window(32, (49, 49), (3, 3), (2, 2), (1, 1), (1, 1), cut=True),  # an image of more than half of the slots
@@ -178,6 +179,14 @@ def test_a_gather_without_one_of_its_vector_stores_is_refused(tmp_path):
         image = struct.pack(f"<{len(words)}I", *words[:store], 0x13, *words[store + 1:])  # ADDI x0, x0, 0
         with pytest.raises(ValueError, match="of the gather image differ"):
             native.check_gather(design, image, abi, window, SCALE)
+
+
+def test_codes_move_one_by_one_if_the_word_loop_does_not_fit():
+    form = Window(11, (32, 32), (5, 5), (1, 1), (2, 2), (1, 1))
+    assert form.horizontal and not form.fits(LIMITS) and replace(form, single=True).fits(LIMITS)
+    module = windows((11, 32, 32), kernel=5)
+    before = len(packs(module))
+    assert pack_before_windows(module, LIMITS) == 1 and len(packs(module)) == form.tiles[0] < before
 
 
 def windows(size, kernel=3, *, stride=1, crop=None, dense=False, count=None):

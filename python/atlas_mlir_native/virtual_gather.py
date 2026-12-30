@@ -68,6 +68,7 @@ class Window:
     spread: Spread | None = None
     cut: bool = False
     column_major: bool = False  # One window covers the whole tiled matrix of codes.
+    single: bool = False  # Copy one code at a time, also where words would do.
 
     @property
     def across(self):
@@ -129,8 +130,8 @@ class Window:
     @property
     def horizontal(self):
         """Four consecutive output pixels per word, with one mask shared by all channels."""
-        return (not self.cut and not self.column_major and not self.spread and self.stride == self.dilation == (1, 1)
-                and self.size == self.out
+        return (not (self.single or self.cut or self.column_major or self.spread)
+                and self.stride == self.dilation == (1, 1) and self.size == self.out
                 and 8 <= self.channels and self.depth <= 288 and max(self.size) <= 32 and min(self.size) >= 8)
 
     @property
@@ -259,7 +260,7 @@ def window(block, maps, limits):
     if found.out != tuple(shape[4:]) or len(shapes) > 1 and set(shapes) != {(32, 32)}:
         return None
     count = sum(-(-prod(shape) // CODES) for shape in shapes)
-    for one in (found, replace(found, cut=True)):
+    for one in (found, replace(found, single=True), replace(found, cut=True)):
         if one.fits(limits) and one.tiles[0] == count:  # An image that the moves crop has more tiles than its windows read.
             if np.array_equal(one.numbers(), maps):
                 return one

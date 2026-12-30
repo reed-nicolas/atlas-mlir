@@ -18,14 +18,18 @@ LEAST = 16  # The words that a run has to save.
 def _chosen(key, shut):
     """Return the (words, places) of runs of KEY, the one that saves the most first. None begins or ends at a place in SHUT."""
     found, taken, runs, length = [], np.zeros(len(key), bool), [], LEAST // 2
+    same, size = np.unique(key, return_inverse=True)[1], 1  # SAME numbers the runs of SIZE words by their content.
 
     def row(length, places):
         return (1 - len(places)) * (length - 2) + 4, length, places
 
     while 2 * length <= len(key):
-        equal = {}
+        while 2 * size <= length:
+            same = np.unique(same[:-size] * len(key) + same[size:], return_inverse=True)[1]
+            size *= 2
+        equal = {}  # The first and last SIZE words cover a run.
         for at in np.flatnonzero(~shut[:-length] & ~shut[length:]).tolist():
-            places = equal.setdefault(key[at:at + length].tobytes(), [])
+            places = equal.setdefault((same[at], same[at + length - size]), [])
             if not places or at >= places[-1] + length:
                 places.append(at)
         found += [row(length, places) for places in equal.values() if len(places) > 1]

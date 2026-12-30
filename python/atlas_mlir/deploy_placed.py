@@ -527,7 +527,7 @@ class PlacedStages:
             lower()
         if reasons := self._refused_gathers(out, lowered):
             # Restore all host moves and put the convolution PACKs back after them.
-            print(f'the host gathers the windows: {reasons}', file=sys.stderr)
+            print(f'marked gathers stay on the host: {reasons}', file=sys.stderr)
             restore_windows(out / 'capture', reasons)
             if not self.shared:  # The first fixture has lowered the restored program.
                 shutil.rmtree(lowered)
