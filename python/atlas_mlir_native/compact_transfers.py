@@ -62,18 +62,19 @@ def _stream(tool, words, abi, moves, by_port):
         if len({0, half, end, host, other, local, upper}) != 7:
             continue
 
-        def body(src, dst, live):
+        def loads(live):
+            # Keep the standalone DMA order when a tile ends before all four channels have loaded a half.
+            group = min(4, live // 2)
             run = []
-            for ch, wait in enumerate(WAITS):
-                step = 64 + (1024 - live * 32 if (ch + 1) % (live // 2) == 0 else 0)
-                run += [wait, tool.LOAD | ch << 12 | dst << 7 | src << 15 | half << 20, add(dst, dst, step // 4)]
-                if ch == 3 and dst == upper:
+            for i in range(8):
+                ch = i % 4
+                src, dst = (other, upper) if i // group % 2 else (host, local)
+                step = 64 + (1024 - live * 32 if (i + 1) % group == 0 else 0)
+                run += [WAITS[ch], tool.LOAD | ch << 12 | dst << 7 | src << 15 | half << 20, add(dst, dst, step // 4)]
+                if i == 7:
                     run.append(tool.aimed(0x1063 | local << 15 | end << 20, -31))
                 run.append(add(src, src, step))
-            return run
-
-        def loads(live):
-            return body(host, local, live) + body(other, upper, live) + WAITS
+            return run + WAITS
 
         if words[pc:pc + STREAM_WORDS] != loads(32):
             continue

@@ -940,12 +940,14 @@ def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
         result, actual = run_at(code, DRAM, payload + b"\x6a" * size, vmem_fill=0xA5, max_cycles=150_000)
         assert result.halt == "ecall" and result.halted
         assert actual[size:] == data, "skipped a live byte or left a stale one"
-        return [event["addr"] for event in result.dma if event["op"] == "load"]
+        return [(event["addr"], event["vmem"], event["bytes"]) for event in result.dma if event["op"] == "load"]
 
-    assert len(check(old, data)) * 32 == size
-    lines = [a + offset for a in inputs for offset in range(0, 32 * rows, 64)]
-    assert check(new, poison) == [a + half for i in range(0, len(lines), 4)
-                                  for half in (0, 32) for a in lines[i:i + 4]]
+    full = check(old, data)
+    assert len(full) * 32 == size
+    # The launch must match the standalone trace with only the zero suffixes removed.
+    live = [load for load in full if (load[0] - DRAM) % 1024 < rows * 32]
+    assert len(live) == len(inputs) * rows
+    assert check(new, poison) == live
     broken = unpack(new)
     broken[next(i for i, word in enumerate(broken) if word & 0x707f == 0x2023)] = 0x13
     with pytest.raises(AssertionError, match="stale"):
