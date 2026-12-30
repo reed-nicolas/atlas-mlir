@@ -659,6 +659,22 @@ static void copy_rows(uint8_t *to, size_t to_row, size_t to_half, const uint8_t 
     out[0] = i, out[1] = j, out[2] = k, out[3] = l;
     out_half[0] = m, out_half[1] = n, out_half[2] = o, out_half[3] = p;
   }
+#ifdef ATLAS_HALFWORD_ROWS
+  /* Different word offsets make the board memcpy copy one byte at a time. BF16 panels still allow halfwords. */
+  if (half_bytes == 32 && !(((uintptr_t)to | (uintptr_t)from | to_row | from_row | to_half | from_half) & 1)) {
+    typedef uint16_t __attribute__((may_alias)) element;
+    for (; rows; --rows, to += to_row, from += from_row) {
+      const element *a = (const void *)from, *b = (const void *)(from + from_half);
+      element *x = (void *)to, *y = (void *)(to + to_half);
+      #pragma GCC unroll 16
+      for (size_t i = 0; i < 16; ++i) {
+        x[i] = a[i];
+        y[i] = b[i];
+      }
+    }
+    return;
+  }
+#endif
   for (; rows; --rows, to += to_row, from += from_row) {
     memcpy(to, from, half_bytes);
     memcpy(to + to_half, from + from_half, half_bytes);
@@ -738,10 +754,20 @@ static void turn(uint16_t *out, size_t size, void *const *tiles, const atlas_tur
     size_t half = t->row / 2, row = t->row, apart = half;
     if (t->port) from = (const uint16_t *)(uintptr_t)t->port;
     if (t->port && !t->whole) row = half, apart = t->all * half;
-    for (size_t column = 0; column < run->columns; ++column) {
+    for (size_t column = 0; column < run->columns;) {
       const uint16_t *in = from + run->row * row + (column < half ? column : apart + column - half);
       uint16_t *to = out + (run->plane + column) * size + run->place;
-      for (size_t left = run->rows; left; --left, in += row, to += run->step) *to = *in;
+      /* Read a half-row together, without crossing the gap between halves in a port. */
+      if (half == 16 && !(column & 15) && run->columns - column >= 16) {
+        for (size_t left = run->rows; left; --left, in += row, to += run->step) {
+          #pragma GCC unroll 16
+          for (size_t j = 0; j < 16; ++j) to[j * size] = in[j];
+        }
+        column += 16;
+      } else {
+        for (size_t left = run->rows; left; --left, in += row, to += run->step) *to = *in;
+        ++column;
+      }
     }
   }
 }
@@ -1235,6 +1261,9 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         sources.append(join_source([(held.get(v), tile) for v, tile in zip(join.arguments, tiles, strict=True)], *parts))
         steps.append(("join_outputs", [tile.name for tile in tiles], returns, None))
         entries.append(("join_outputs", (*tiles, replace(types["out"], output=True))))
+    # Leave the aligned loop alone when every view already has word-aligned rows.
+    if any((first | step) % 8 for pieces in views.values() for _, first, step, _ in pieces):
+        sources.insert(0, "#define ATLAS_HALFWORD_ROWS")
     copied = {name for _, reads, *_ in steps for name in reads} | set(returns)
     constants = {name: value for name, value in constants.items() if name in copied}
     inputs = [*constants, *public]
