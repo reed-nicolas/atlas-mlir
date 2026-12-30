@@ -1011,9 +1011,9 @@ def test_the_output_is_joined_from_the_ports(tmp_path, plain):
     """Each place holds other bytes, so that the join shows where it reads. One tile has no port, one has rank 3, and two are
     not whole, of which one is narrower than half a row. The last one has rows of 33 bytes."""
     base, random = 0x90000000, np.random.default_rng(0)
-    halves, plain = (dict(layout=layout) for layout in ("bf16_column_halves", "row_major"))
-    ports = [dict(halves, address=base), dict(plain, address=base + 2048), None, dict(halves, address=base + 4096),
-             dict(plain, address=base + 6144), dict(halves, address=base + 8192)]
+    halves, row_major = (dict(layout=layout) for layout in ("bf16_column_halves", "row_major"))
+    ports = [dict(halves, address=base), dict(row_major, address=base + 2048), None, dict(halves, address=base + 4096),
+             dict(row_major, address=base + 6144), dict(halves, address=base + 8192)]
     kinds = [(port, Param("", "bf16", (1, 32, 32) if port is ports[3] else (32, 32))) for port in ports] + [(None, Param("", "f8E4M3FN", (2, 33)))]
     step = 2 * 64 + 40  # two whole tiles beside one with 20 of 32 columns in 32 rows, and with 10 in the 13 rows below
     parts = [(top * step + left, step, rows, cols) for top, rows, end in ((0, 32, 40), (32, 13, 20))
