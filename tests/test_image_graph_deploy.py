@@ -1707,11 +1707,18 @@ def test_a_deploy_of_one_fixture_lists_no_build(tmp_path, monkeypatch, fixtures,
         monkeypatch.setattr(shared_build, name, lambda *_, name=name: called.append(name))
     monkeypatch.setattr(repository.hooks, "lower", lower)
     monkeypatch.setattr(image_graph, "link", link)
-    monkeypatch.setattr(PlacedStages, "_bind", lambda *_: None)
-    (tmp_path / "capture").mkdir()
-    (tmp_path / "capture/source.json").write_text(json.dumps(dict(gathers=0)))
+    monkeypatch.setattr(shared_build, "load_values", lambda *_: ([], [], []))
+
+    def bind(*_):
+        raise RuntimeError("build finished")
+
+    monkeypatch.setattr(PlacedStages, "_bind", bind)
+    bundle = tmp_path / "capture/bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "bundle.json").write_text(json.dumps(dict(programs=[dict(arguments=[])])))
+    (bundle.parent / "source.json").write_text(json.dumps(dict(gathers=0)))
     stages = PlacedStages(None, SimpleNamespace(fixtures=[None] * fixtures), False)
-    with pytest.raises(FileNotFoundError, match="bundle.json"):  # The step after the build reads the capture.
+    with pytest.raises(RuntimeError, match="build finished"):
         stages.build(tmp_path)
     assert called == listed
 
