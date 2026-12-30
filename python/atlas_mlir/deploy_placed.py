@@ -264,10 +264,10 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     return differ
 
 
-def check_results(observed, expected, outputs):
+def check_results(label, observed, expected, outputs):
     """Compare every logical output in order, including random replay without a stored golden."""
     if observed != expected or [sha256(x).hexdigest() for x in expected] != [o['sha256'] for o in outputs]:
-        raise Refusal('placed outputs disagree with independent replay')
+        raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
 
 
 def with_preload(launch, arena, size, moved):
@@ -982,7 +982,7 @@ class PlacedStages:
                 raise Refusal('unmutated group member differs from its fixture')
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
-            check_results(observed, expected, case['outputs'])
+            check_results(label, observed, expected, case['outputs'])
             if ([r['image_sha256'] for r in runtime['launches']] != programs
                     or case['launch_count'] != len(programs) or case['host_counters']['image_loads'] != loads):
                 raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
