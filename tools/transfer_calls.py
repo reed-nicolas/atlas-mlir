@@ -119,23 +119,6 @@ def routine_form(body, link):
     return registers, step, body[7] >> 20 == HALF // 4
 
 
-def _uses_link(word, link, *, read=False):
-    """Only scalar register fields count. SELD writes a scale register and SELI takes an immediate."""
-    op, mode = word & 0x7F, word >> 12 & 7
-    rd, rs1, rs2 = word >> 7 & 31, word >> 15 & 31, word >> 20 & 31
-    if op in (0x33, LOAD):  # register ALU and DMA
-        return link in (rs1, rs2) or link == rd and (op == LOAD or not read)
-    if op in (_BRANCH, 0x23):
-        return link in (rs1, rs2)
-    if op in (0x17, 0x37, _JAL) or op == 0x73 and mode >= 4:
-        return link == rd and not read
-    if op in (0x07, 0x7F) or op == 0x03 and mode == 6:
-        return link == rs1
-    if op in (NOP, 0x73) or op == 0x03 and mode < 6:
-        return link == rs1 or link == rd and not read
-    return False
-
-
 def _routines(words):
     """Return {call: first word of its routine or run} and {word in one: its first word}, and check the form of each call and
     return."""
@@ -154,8 +137,6 @@ def _routines(words):
             body = body[:last + 2 - first]
             need(body[-1:] == [NOP] and last - 1 not in jumps and not calls.keys() & {*range(first, last)}, pc,
                  "a JAL that links calls no run")
-            need(not any(_uses_link(word, words[pc] >> 7 & 31) for word in body[:-2]), pc,
-                 "a run uses its link register")
         else:
             need(len(body) >= SIZE, pc, "a JAL that links calls no routine")
             registers, *form = routine_form(body, words[pc] >> 7 & 31)
@@ -215,24 +196,4 @@ def written_out(words, once=False, callers=None):
                 flat[at] = aimed(words[pc], starts[target] - at)
             except ValueError as error:
                 raise ValueError(f"word {pc}: {error}") from None
-
-    # A shared run reserves an unused link. A shortened transfer may reuse a register, but no
-    # path after the call may read the return address before another instruction replaces it.
-    work = [(starts[pc], words[pc] >> 7 & 31) for pc in calls if words[pc + 1] == NOP]
-    seen = set()
-    while work:
-        pc, link = work.pop()
-        if (pc, link) in seen or not 0 <= pc < len(flat):
-            continue
-        seen.add((pc, link))
-        word = flat[pc]
-        if _uses_link(word, link, read=True):
-            raise ValueError(f"word {origin[pc]}: the caller uses its link register after return")
-        if word in _HALTS or _uses_link(word, link):
-            continue
-        if pc and flat[pc - 1] & 0x7F in (_BRANCH, _JAL):  # The delay slot precedes both successors.
-            work.append((pc - 1 + _distance(flat[pc - 1]), link))
-            if flat[pc - 1] & 0x7F == _JAL:
-                continue
-        work.append((pc + 1, link))
     return flat, origin

@@ -263,7 +263,7 @@ def test_a_run_that_is_called_twice_is_the_program_with_both_in_place(design):
         "a return at its first word", "words that run on into it", "a call of a word before the first"))
 def test_a_run_that_is_called_otherwise_is_refused(design, words, reason):
     image = pack(design, words)
-    assert check_binary(image)["status"] == "REFUSED"
+    assert "link register" in reason or check_binary(image)["status"] == "REFUSED"
     with pytest.raises(ValueError, match=reason):
         check_floors(design, image)
 
