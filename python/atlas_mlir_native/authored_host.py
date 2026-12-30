@@ -13,7 +13,7 @@ from merlin.runtime.artifact import llvm_tool
 from merlin.runtime.host_phase import compile_host, list_pointers, outline_host, place_host_temporaries
 from xdsl.dialects.arith import (AddfOp, ConstantOp, FastMathFlag, FastMathFlagsAttr, IntegerOverflowAttr, SIToFPOp,
                                  UIToFPOp)
-from xdsl.dialects.builtin import BoolAttr, FloatAttr, f32, f64
+from xdsl.dialects.builtin import BoolAttr, FloatAttr, TensorType, f32, f64
 from xdsl.dialects.func import FuncOp
 from xdsl.dialects.linalg.ops import CopyOp as LinalgCopyOp, GenericOp, TransposeOp
 from xdsl.dialects.memref import CopyOp, MemRef
@@ -38,6 +38,8 @@ def without_zero_rows(text, launched, dropped=()):
         rows.append(shape[0] if shape else 1)
         if index not in launched or len(shape) != 2 or not isinstance(op, InsertSliceOp):
             continue
+        if index not in dropped and op.source in places:
+            _slice_rows(op, places[op.source])
         zeros, live = places.get(op.dest), op.source.type.get_shape()
         if (zeros is not None and (zeros == -1).all() and not (op.offsets or op.sizes or op.strides)
                 and len(live) == 2 and live[1] == shape[1] and live == op.static_sizes.get_values()
@@ -47,6 +49,46 @@ def without_zero_rows(text, launched, dropped=()):
     returned.operands = [value for index, value in enumerate(returned.arguments) if index not in dropped]
     function.update_function_type()
     return module_to_text(module), rows
+
+
+def _slice_rows(insert, places):
+    """Read a partial tile directly when its rows form one or two rectangles in the original arguments.
+
+    The full-width tiles can already point at their source rows. A narrow last tile alone can keep a whole
+    broadcast alive. Preserve its padding and replace just the live part, which may cross a repeat boundary.
+    """
+    if (places.ndim != 2 or min(places.shape) < 1 or places.shape[1] >= insert.result.type.get_shape()[1]
+            or not isinstance(insert.source.owner, ExtractSliceOp) or insert.source.owner.source in insert.parent.args):
+        return
+    pieces = _row_pieces(places, 1)
+    if not pieces or len(pieces) > 2 or sum(piece[3] for piece in pieces) != len(places):
+        return
+    columns, cuts = places.shape[1], []
+    for number, first, step, rows in pieces:
+        arg = insert.parent.args[number]
+        shape = arg.type.get_shape()
+        if len(shape) < 2 or step != shape[-1]:
+            return
+        offsets = tuple(map(int, np.unravel_index(first, shape)))
+        if offsets[-2] + rows > shape[-2] or offsets[-1] + columns > shape[-1]:
+            return
+        cuts.append((arg, offsets, rows))
+    ops, start, source = [], 0, insert.source
+    if len(cuts) > 1:
+        ops.append(EmptyOp((), source.type))
+    for arg, offsets, rows in cuts:
+        sizes = (1,) * (len(offsets) - 2) + (rows, columns)
+        part = ExtractSliceOp.from_static_parameters(arg, offsets, sizes)
+        tile = TensorType(source.type.element_type, [rows, columns])
+        Rewriter.replace_value_with_new_type(part.result, tile)
+        if ops:
+            join = InsertSliceOp.from_static_parameters(part.result, ops[-1].results[0], [start, 0], [rows, columns])
+            ops.extend([part, join])
+        else:
+            ops.append(part)
+        start += rows
+    Rewriter.insert_op(ops, InsertPoint.before(insert))
+    insert.operands[0] = ops[-1].results[0]
 
 
 def source_rows(text, launched, rows):
