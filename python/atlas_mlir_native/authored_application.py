@@ -177,7 +177,7 @@ class _LayoutOverflow(ValueError):
     """The application does not fit with shared input slots or direct stores."""
 
 
-def _layout(public_inputs, returns, constants, types, images, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None,
+def _layout(public_inputs, returns, constants, types, ports, *, clock, workspace_bytes, calls, onchip, target_memory=None,
             arena=b""):
     # Every image has its frame at one base, which is its lowest port. A looped image keeps its bias rows there, and
     # in a joined launch any port can come first.
@@ -204,9 +204,9 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     # The read-only constants of the images end the DDR, and the window ends where they start.
     end = memory.end - len(arena)
     window = dict(address=base, bytes=end - base)
-    extent, reservations, image_rows, plans, written = 0, [], [], [], []
+    extent, reservations, plans, written = 0, [], [], []
 
-    for index, ((inputs, outputs), raw) in enumerate(zip(ports, images, strict=True)):
+    for index, (inputs, outputs) in enumerate(ports):
         folder = f"tiles/{index}"
         held = {i: (p["staging"], 2048) if "staging" in p else (p["address"], p["bytes"])
                 for i, p in enumerate([*inputs, *outputs]) if i >= len(inputs) or p["address"] < end and "step" not in p}
@@ -215,9 +215,6 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
             raise overflow(f"a port of {folder} leaves the device window")
         extent = max([extent, *(at + size - base for at, size in held.values())])
         reservations.extend(dict(name=f"{folder}/{i}", address=at, bytes=size) for i, (at, size) in held.items())
-        image_rows.append(dict(path=f"{folder}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
-                               capacity_bytes=imem.capacity_bytes, imem_offset_bytes=0,
-                               upload_convention="counted_ensure_loaded"))
         ranges = [(p["address"] + offset, 64) for p in outputs if "staging" in p
                   for offset in range(0, p["bytes"], p["step"])]
         written.extend(at for at, _ in ranges)
@@ -267,26 +264,21 @@ def _layout(public_inputs, returns, constants, types, images, ports, *, clock, w
     params = params or bytes(64)  # The loader expects one read-only parameter load.
     parameters = dict(**allocate("parameters", len(params), "immutable_parameters"), path="handoff/parameters.bin",
                       sha256=sha256(params).hexdigest())
-    image_bytes = sum(_align(row["bytes"], 16) for row in image_rows)
-    if cursor + image_bytes > window["bytes"]:
-        target = "device scratchpad" if onchip else "DDR window"
-        raise overflow(f"OOT application and instruction images exceed the {target}")
     provider = dict(window=window, host_allocation=host, host_map=host_map, allocation_alignment=64,
                     window_section=WINDOW_SECTION, parameter_section=PARAMETER_SECTION, image_section=IMAGE_SECTION,
-                    sys_clk_freq_hz=clock, images=image_rows, reservations=reservations)
+                    sys_clk_freq_hz=clock, reservations=reservations)
     deployment = dict(schema="merlin.onchip_deployment.v1", placement="onchip" if onchip else "oot_fixed_window",
                       host_linker_abi="symbolic_reservations_v1", host_allocation=host, host_map=host_map,
                       inputs=inputs, outputs=outputs, hash_ranges=outputs, allocations=allocations,
                       provider=provider, window=window, parameters=parameters, max_polls=MAX_POLLS,
-                      calls=calls,
-                      window_required_bytes=cursor, window_image_reserve_bytes=image_bytes)
+                      calls=calls, window_required_bytes=cursor)
     if target_memory is not None:
         deployment["target_memory"] = target_memory
     if arena:
         provider["resident_section"] = RESIDENT_SECTION
         row = dict(address=end, bytes=len(arena), sha256=sha256(arena).hexdigest())
         deployment["resident"] = dict(row, path="handoff/resident.bin", loads=[dict(row, name="constants")])
-    return deployment, plans, workspace, bytes(params), offsets
+    return deployment, plans, workspace, bytes(params), offsets, overflow
 
 
 def _tile_source(geometry, images, ports):
@@ -588,18 +580,103 @@ def publish_application(mixed, design, out, *, clock, binaries, runtime, onchip=
     _, images, ports = zip(*tiles.values(), strict=True)
     driver = static_driver(mixed.graph, inputs=inputs, returns=adapter.returns, types=types, entries=entries,
                            host_temporaries=host_temporaries, pointer_lists=True, results_in_place=True)
-    _publish(out, runtime, adapter.inputs, adapter.returns, adapter.constants, types, inputs, driver, images,
-             [(args, [result]) for args, result in ports], clock=clock, onchip=onchip, target_memory=target_memory,
-             calls=calls, phases=phases, members=members,
+    layout = _layout(adapter.inputs, adapter.returns, adapter.constants, types, [(args, [result]) for args, result in ports],
+                     clock=clock, workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip, target_memory=target_memory)
+    _publish(out, runtime, layout, inputs, driver, images, phases=phases, members=members,
              implementation=_tile_source(geometry, images, ports) + "\n".join(sources),
              identity={"mixed_sha256": mixed.program_sha256})
 
 
-def _publish(out, runtime, public, returns, constants, types, inputs, driver, images, ports, *,
-             clock, onchip, target_memory, calls, phases, members, implementation, identity, arena=b"", last_steps={}, objects=()):
-    placement, plans, workspace, params, offsets = _layout(public, returns, constants, types, images, ports, clock=clock,
-                                                         workspace_bytes=driver.workspace_bytes, calls=calls, onchip=onchip,
-                                                         target_memory=target_memory, arena=arena)
+def check_group(deployment, group, launches):
+    """Check the private windows and constant identity again at the kit boundary."""
+    from atlas_mlir.deploy import Refusal
+
+    if not group or group != deployment.get("group") or len(launches) != 1:
+        raise Refusal("missing group layout")
+    count, stride = group["count"], group["stride"]
+    base = deployment["window"]["address"]
+    resident = deployment["resident"]
+    if (not 2 <= count <= 8 or stride <= 0 or stride % SLOT_BYTES or base + count * stride > resident["address"]
+            or group["offsets"] != list(range(0, count * stride, stride))
+            or group["weights_sha256"] != resident["sha256"]):
+        raise Refusal("invalid group windows or weights")
+    for role in ("inputs", "outputs"):
+        rows = deployment[role]
+        if len(rows) != count or any(
+                row["index"] != i or row["address"] % 64 or row["bytes"] != rows[0]["bytes"]
+                or row["address"] != rows[0]["address"] + offset
+                or not base + offset <= row["address"] < row["address"] + row["bytes"] <= base + offset + stride
+                for i, (row, offset) in enumerate(zip(rows, group["offsets"]))):
+            raise Refusal("incomplete or overlapping group")
+    for inp, out in zip(deployment["inputs"], deployment["outputs"], strict=True):
+        if inp["address"] + inp["bytes"] > out["address"]:
+            raise Refusal("overlapping group input and output")
+    launch, = launches
+    addresses = launch["addresses"]
+    if (len(addresses) != count or len(launch["images"]) != count or len(set(launch["images"])) != 1
+            or any(not (base <= a < base + stride or resident["address"] <= a < resident["address"] + resident["bytes"])
+                   for a in addresses[0])
+            or addresses != [[a if a >= resident["address"] else a + offset for a in addresses[0]]
+                             for offset in group["offsets"]]):
+        raise Refusal("group member addresses differ")
+
+
+def _group_layout(placement, plan, workspace, stride, count, workspace_bytes):
+    """Each member retains the single-call stride. Only the last window needs driver scratch and parameters."""
+    offsets = list(range(0, count * stride, stride))
+    arena = placement["resident"]
+    placement["group"] = dict(count=count, stride=stride, offsets=offsets, weights_sha256=arena["sha256"])
+
+    def copies(rows, separator):
+        return [dict(row, address=row["address"] + offset, name=f"{row['name']}{separator}{i}")
+                for i, offset in enumerate(offsets) for row in rows]
+
+    provider = placement["provider"]
+    provider["reservations"] = copies(provider["reservations"], "/")
+    # The group driver can use a smaller pointer list. Shift the rows after it together.
+    delta = _align(workspace_bytes) - _align(workspace["bytes"])
+    workspace["bytes"] = workspace_bytes
+    placement["window_required_bytes"] += offsets[-1] + delta
+    for row in [*placement["allocations"], *placement["outputs"], placement["parameters"]]:
+        if row is not workspace and row["address"] >= workspace["address"]:
+            row["address"] += delta
+    public = [r for r in placement["allocations"] if r["role"].startswith("public_")]
+    private = [r for r in placement["allocations"] if not r["role"].startswith("public_")]
+    for row in [*private, placement["parameters"]]:
+        row["address"] += offsets[-1]
+    placement["allocations"] = copies(public, "_") + private
+    for role in ("inputs", "outputs"):
+        placement[role] = copies(placement[role], "_")
+        for i, part in enumerate(placement[role]):
+            part.update(index=i, id=f"{part['id']}_{i}")
+            if role == "inputs":
+                part["path"] = f"inputs/input_{i:03d}.bin"
+    placement["hash_ranges"] = placement["outputs"]
+    inputs = [(at + offset, size) for offset in offsets for at, size in
+              zip(plan["input_addresses"], plan["input_payload_bytes"], strict=True) if not offset or at < arena["address"]]
+    plan["input_addresses"], plan["input_payload_bytes"] = map(list, zip(*inputs))
+    plan["output_addresses"] = [at + offset for offset in offsets for at in plan["output_addresses"]]
+    if "output_payload_bytes" in plan:
+        plan["output_payload_bytes"] *= count
+
+
+def _publish(out, runtime, layout, inputs, driver, images, *, phases, members, implementation, identity, arena=b"",
+             last_steps={}, objects=(), group=None):
+    placement, plans, workspace, params, offsets, overflow = layout
+    provider, window = placement["provider"], placement["window"]
+    if group:
+        launch, stride = group
+        _group_layout(placement, plans[0], workspace, stride, len(launch.symbols), driver.workspace_bytes)
+        check_group(placement, placement["group"], [launch.record])
+        inputs = [r["id"] for r in placement["inputs"]]
+    provider["images"] = [dict(path=f"tiles/{i}/program.bin", bytes=len(raw), sha256=sha256(raw).hexdigest(),
+                               capacity_bytes=provider["host_map"]["imem_bytes"], imem_offset_bytes=0,
+                               upload_convention="counted_ensure_loaded") for i, raw in enumerate(images)]
+    image_bytes = sum(_align(len(raw), 16) for raw in images)
+    placement["window_image_reserve_bytes"] = image_bytes
+    if placement["window_required_bytes"] + image_bytes > window["bytes"]:
+        target = "device scratchpad" if placement["placement"] == "onchip" else "DDR window"
+        raise overflow(f"OOT application and instruction images exceed the {target}")
     for directory, rv64, entry, size in objects:
         _host_objects(directory, rv64, entry, phases, members, temporary_bytes=size)
     for row in placement["inputs"]:
@@ -1049,7 +1126,7 @@ def _frame_end(groups, images, placed, fixed):
                if at < fixed.base and at not in KEPT and "step" not in port)
 
 
-def _join_source(tiles, parts, skipped=()):
+def _join_source(tiles, parts, skipped=(), *, offsets=None):
     """Join TILES, each a (port of the last launch or None, parameter), at PARTS as `joined_rows` returns them."""
     rows = [prod(tile.shape[:-1]) for _, tile in tiles]
     table = [(port["address"] if port else 0, int(not port or port["layout"] != "bf16_column_halves"), tile.nbytes // n, n, *part)
@@ -1065,6 +1142,17 @@ def _join_source(tiles, parts, skipped=()):
                 at = port + i * stride
                 if at in skipped or (width > half and at + apart in skipped):
                     raise ValueError(f"shortened store omits bytes the join reads from row {i} of port {port:#x}")
+    if offsets:
+        # Every part stays in its device port. Join only after a successful wait.
+        table = [(at + offset, *rest) for offset in offsets for at, *rest in table]
+        return f"""{_JOIN}
+void join_outputs(void *context, void *const *outputs) {{
+  (void)context;
+  static const atlas_joined parts[] = {{{', '.join('{' + ', '.join(map(str, part)) + '}' for part in table)}}};
+  void *unused[{len(tiles)}] = {{0}};
+  for (size_t i = 0; i < {len(offsets)}; ++i) join(outputs[i], unused, parts + i * {len(tiles)}, {len(tiles)});
+}}
+"""
     return f"""{_JOIN}
 void join_outputs(void *context, void *const *list) {{
   static const atlas_joined parts[] = {{{', '.join('{' + ', '.join(map(str, part)) + '}' for part in table)}}};
@@ -1120,7 +1208,7 @@ def _with_constant_tiles(block, linked, regions, arguments, values):
 
 
 def publish_placed(out, linked, images, regions, arguments, values, case, identity, *, design, clock, onchip,
-                   last_steps):
+                   last_steps, group_size=1):
     """Use the checked linked entry's SSA edges for Merlin's static board driver.
 
     Return its launches, and the address and bytes of the constants that the loader puts in place. The application
@@ -1131,14 +1219,14 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     args = out, linked, images, regions, arguments, values, case, identity, design, clock, onchip, last_steps
     for direct in ((True, False) if DIRECT_OUTPUT else (False,)):
         try:
-            return _placed(*args, share=True, direct_output=direct)
+            return _placed(*args, share=True, direct_output=direct, group_size=group_size)
         except _LayoutOverflow:
             pass
     return _placed(*args, share=False, direct_output=False)
 
 
 def _placed(out, linked, images, regions, arguments, values, case, identity, design, clock, onchip, last_steps, *,
-            share, direct_output):
+            share, direct_output, group_size=1):
     from merlin.compiler.frontend import ir
     from merlin.runtime.abi import signature
     from merlin.runtime import link_calls
@@ -1344,9 +1432,48 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
     graph = link_calls(steps, inputs=inputs, returns=host_returns)
     driver = static_driver(graph, inputs=inputs, returns=host_returns, types=types, entries=entries,
                            host_temporaries=temporaries, pointer_lists=True, results_in_place=True)
-    _publish(out, data_root() / "runtime", public, returns, constants, types, inputs, driver,
-             [launch.code for launch in launches], ports, clock=clock, onchip=onchip, target_memory=None,
-             calls=calls, phases=phases, members=members, implementation="\n".join(sources),
-             identity={"placed_compile_sha256": identity}, arena=bytes(arena), objects=objects,
+    layout = _layout(public, returns, constants, types, ports, clock=clock, workspace_bytes=driver.workspace_bytes,
+                     calls=calls, onchip=onchip, arena=arena)
+    grouped = None
+    if (2 <= group_size <= 8 and fixed and not constants and not objects and all(step is None for step in last_steps)
+            and len(public) == len(returns) == len(launches) == len(groups) == 1
+            and len(launches[0].symbols) == 1 and len(steps) == (1 if direct else 2)
+            and (direct or join is not None and join_source is _join_source and all(v in held for v in join.arguments))
+            and all(v in views for v, _ in launches[0].inputs)
+            and all("source_rows" not in p for p in ports[0][0])):
+        from .launch_link import repeat_launch
+
+        single, = launches
+        placement = layout[0]
+        stride = _align(placement["window_required_bytes"], SLOT_BYTES)
+        image = images[single.symbols[0]][0]
+        if placement["window"]["address"] + group_size * stride + capacity <= fixed.base and (
+                repeated := repeat_launch(single, image, design, group_size, stride, fixed.base, fixed.bytes)):
+            grouped = repeated, stride
+            launches = [repeated]
+            names = [[f"{slot}_{i}" for i in range(group_size)] for slot in (public[0], returns[0])]
+            for slot, copies in zip((public[0], returns[0]), names):
+                types.update({key: replace(types[slot], name=key) for key in copies})
+            given, results = names
+            steps = [(entry, given if repeated.inputs else [], [], None)]
+            entries = [(entry, None)]
+            if direct:
+                results = []
+            else:
+                steps.append(("join_outputs", [], results, None))
+                entries.append(("join_outputs", [replace(types[key], output=True) for key in results]))
+            graph = link_calls(steps, inputs=given, returns=results)
+            driver = static_driver(graph, inputs=given, returns=results, types=types, entries=entries,
+                                   pointer_lists=True, results_in_place=True)
+            finish = "" if direct else _join_source([(held[v], tile) for v, tile in zip(join.arguments, tiles)],
+                                                     *parts, offsets=range(0, stride * group_size, stride))
+            sources = [_TRANSFER % staged + _MOVE, finish, _placed_source(
+                entry, repeated, image.abi["geometry"]["tile_m"], [cleared(v, p) for v, p in repeated.inputs],
+                [0] * len(repeated.outputs), [[(i, *piece) for slot, *piece in views[v]]
+                                              for i in range(group_size) for v, _ in single.inputs],
+                left=range(len(repeated.outputs)))]
+    _publish(out, data_root() / "runtime", layout, inputs, driver, [launch.code for launch in launches],
+             phases=phases, members=members, implementation="\n".join(sources),
+             identity={"placed_compile_sha256": identity}, arena=bytes(arena), objects=objects, group=grouped,
              last_steps={name: last for name, last in zip(public, last_steps, strict=True) if last is not None})
     return launches, (fixed.base if fixed else 0, bytes(arena)), constant_tiles

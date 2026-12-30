@@ -16,6 +16,10 @@ live SPI DDR runs currently refuse. Omit `-o` to use `EXPORT-deployment`.
 `--simulate` runs the packaged positive and negative in Spike. Single-ELF
 simulation uses the packaged inputs.
 
+The Python call `atlas_mlir.deploy.deploy(export, out=out, group_size=4)` packs stored fixtures into a single DDR launch when a placed image and its entire constant arena fit. It supports two through eight members. Each kit starts with its selected fixture and cycles through the export in order. The qualification record lists the indices. Every member has its own input, output, and reference. All members share one compile record and one weight load. The first result waits for the whole group, plus any queue time. This improves throughput only when the requests are independent and ready together.
+
+Read `group` in `deploy-status.json` for the count, stride, window offsets, and weight digest. An absent group means the ordinary one-input kit. To package your own inputs, include them as fixtures in a new verified export with the same model and weights, then deploy that export. There is no runtime input queue. A live caller would need a binding that validates each input against the deployed type and layout, fills every private window before launch, and reads the corresponding outputs only after the whole launch succeeds.
+
 Authored exports use placed capture by default.
 A connected device entry runs as one image. Merlin links separate images and compiled host regions when the graph crosses a host operation.
 On DDR, adjacent images with no host region between them can run back to back in one launch if they fit instruction memory, the tensors that they share have fitting layouts, the linker finds room for them in device memory, and their loops together stay below the cycle limit of a launch. Each image is compiled and checked alone, and the joined program is checked again.

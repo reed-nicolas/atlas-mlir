@@ -884,6 +884,7 @@ def test_an_image_that_uses_its_own_place_as_a_value_runs_alone(design, linked, 
 
 @pytest.mark.parametrize("room, direct", [(12 * 1024, False), (16 * 1024, True)])
 def test_direct_output_must_fit_with_workspace_and_images(tmp_path, monkeypatch, design, room, direct):
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
     linked = tmp_path / "linked.mlir"
     linked.write_text(f"""
 func.func private @a({PANEL}) -> {PANEL}
@@ -1634,3 +1635,71 @@ def test_shared_load_needs_a_safe_dense_range(design, shared, blocked):
         rows[1] = [BASE + SLOT_BYTES, BASE + SLOT_BYTES + 2048, BASE]
     members = [(str(i), image.code, image.abi) for i in range(len(rows))]
     assert not launch_link.shared_constants(members, rows, design, slots.base, slots.bytes)
+
+
+def test_repeat_one_placed_image(design, shared):
+    calls, images, slots = shared
+    launch = link_launch(calls[:1], images, design, slots)
+    image = images["a"][0]
+    args = launch, image, design, 2, SLOT_BYTES, slots.base, slots.bytes
+    repeated = launch_link.repeat_launch(*args)
+    assert repeated.preload == (slots.base, 0, SLOT_BYTES)
+    assert repeated.record["addresses"][1] == [slots.base, slots.base + 2048, BASE + SLOT_BYTES]
+    assert launch_link.repeat_launch(launch, image, design, 9, SLOT_BYTES, slots.base, slots.bytes) is None
+    image.abi["loop"]["cycles"] = launch_link.IMAGE_MAX_CYCLES // 2
+    assert launch_link.repeat_launch(*args) is None
+
+
+@pytest.mark.parametrize("fault", [None, "wrong", "swap", "missing", "observed"])
+def test_group_results(fault):
+    from hashlib import sha256
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir.deploy_placed import check_results
+
+    expected = b"first", b"second"
+    outputs = [dict(sha256=sha256(data).hexdigest()) for data in expected]
+    if fault is None:
+        check_results(expected, expected, outputs)
+        return
+    if fault == "wrong":
+        outputs[1]["sha256"] = sha256(b"Second").hexdigest()
+    if fault == "swap":
+        outputs.reverse()
+    if fault == "missing":
+        outputs.pop()
+    with pytest.raises(Refusal, match="independent replay"):
+        check_results(expected[::-1] if fault == "observed" else expected, expected, outputs)
+
+
+@pytest.mark.parametrize("fault", [None, "weight", "other_weight", "overlap", "unaligned", "missing", "swap", "alias"])
+def test_group_windows(fault):
+    from atlas_mlir.deploy import Refusal
+
+    stride, arena = SLOT_BYTES, 0xB0000000
+    group = dict(count=2, stride=stride, offsets=[0, stride], weights_sha256="same")
+
+    def rows(start):
+        return [dict(index=i, address=BASE + i * stride + start, bytes=64) for i in range(2)]
+
+    layout = dict(group=group, window=dict(address=BASE), resident=dict(address=arena, bytes=stride, sha256="same"),
+                  inputs=rows(0), outputs=rows(64))
+    launch = dict(images=["a", "a"], addresses=[[BASE, arena], [BASE + stride, arena]])
+    if fault is None:
+        authored_application.check_group(layout, group, [launch])
+        return
+    if fault == "weight":
+        layout["resident"]["sha256"] = "other"
+    if fault == "other_weight":
+        launch["addresses"][1][1] += 32
+    if fault == "overlap":
+        group["offsets"][1] = 0
+    if fault == "alias":
+        layout["outputs"] = rows(0)
+    if fault == "unaligned":
+        group["stride"] -= 1
+    if fault == "missing":
+        layout["inputs"].pop()
+    if fault == "swap":
+        layout["outputs"].reverse()
+    with pytest.raises(Refusal):
+        authored_application.check_group(layout, group, [launch])

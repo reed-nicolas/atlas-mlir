@@ -107,7 +107,7 @@ def verify_placed(receipt, compile_sha256, fixture):
                    or (label != 'mismatch' and len(rows) != sum(len(launch['images']) for launch in launches))
                    for label, rows in checks.items())):
         raise Refusal('missing or inconsistent placed verification')
-    return images, launches, record.get('resident')
+    return images, launches, record.get('resident'), placed.get('group')
 
 
 def verify_placed_kit(kit, status):
@@ -123,17 +123,31 @@ def verify_placed_kit(kit, status):
     if (not identity or not status.get('placed_check_sha256') or not check.is_file() or not graph.is_file()
             or digest(check) != status['placed_check_sha256'] or digest(graph) != identity):
         raise Refusal('placed deployment changed since qualification')
-    programs, launches, arena = verify_placed(check, identity, status.get('fixture'))
+    programs, launches, arena, group = verify_placed(check, identity, status.get('fixture'))
     images = {image['symbol']: image for image in json.loads(graph.read_bytes())['images']}
-    if sorted(images) != sorted(symbol for launch in launches for symbol in launch['images']):
+    if group != status.get('group'):
+        raise Refusal('group differs from qualification')
+    if group:
+        from atlas_mlir_native.authored_application import check_group
+
+        deployment = json.loads((application / 'deployment.json').read_bytes())
+        check_group(deployment, group, launches)
+        if (not arena or arena['sha256'] != group['weights_sha256']
+                or digest(application / 'handoff/resident.bin') != arena['sha256']):
+            raise Refusal('group weights changed')
+    count = group['count'] if group else 1
+    if sorted(list(images) * count) != sorted(symbol for launch in launches for symbol in launch['images']):
         raise Refusal('placed image inventory differs from qualification')
     design = deployment_design(None)
     for i, (launch, program) in enumerate(zip(launches, programs, strict=True)):
         tile = application / 'tiles' / str(i)
         try:
+            if group and launch['steps'] != launch['steps'][:1] * count:
+                raise ValueError('group members use different strides')
             members = [(symbol, in_place(load_image(
                 tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']), dict(steps), design))
-                for k, (symbol, steps) in enumerate(zip(launch['images'], launch['steps'], strict=True))]
+                for k, (symbol, steps) in enumerate(zip(launch['images'], launch['steps'], strict=True))
+                if not group or k == 0] * count
             words = [(symbol, lowered(image, design) if symbol in launch.get('lowered', ()) else image.code, image.abi)
                      for symbol, image in members]
             preload = launch.get('preload', [])
@@ -172,7 +186,10 @@ def same_program(first, other, fixture):
 
 
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
-           runner_tools: Mapping[str, Path] | None = None, allow_retained=False) -> Path:
+           runner_tools: Mapping[str, Path] | None = None, allow_retained=False, group_size=1) -> Path:
+    """Pack stored fixtures in one launch when supported. Otherwise keep the ordinary ABI."""
+    if type(group_size) is not int or group_size < 1:
+        raise ValueError('group_size must be a positive integer')
     from .deployment_pmu import export_profile
 
     export = safe_path(export)
@@ -225,6 +242,8 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
                 status['provider'] = 'session'
             else:
                 stages, arguments = authored.select(export, out, status, allow_retained=allow_retained)
+                if status['provider'] == 'placed':
+                    stages.group_size = group_size
                 return arguments
         else:
             status['provider'] = getattr(type(stages), 'provider', 'injected')
@@ -276,13 +295,18 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             status['placed_check_sha256'] = digest(packaged)
             status['placed_compile_sha256'] = context['placed']
             status['fixture'] = stages.fixture
+            if group := getattr(stages, 'group', None):
+                status['group'] = group
             if shared := getattr(stages, 'shared', None):
                 status['shared_build'] = shared
             verify_placed_kit(out / 'kit', status)
             if stages.fixture == 0:
                 status['fixtures'] = len(stages.source.fixtures)
                 for case, other in zip(stages.source.fixtures[1:], others, strict=True):
-                    same_program(out, other.result(), case.index)
+                    folder = other.result()
+                    same_program(out, folder, case.index)
+                    if json.loads((folder / 'deploy-status.json').read_bytes()).get('group') != status.get('group'):
+                        raise Refusal('different group layout or weights between fixtures')
             gate.verify()
         status['status'] = 'PACKAGED'
     except Exception as error:

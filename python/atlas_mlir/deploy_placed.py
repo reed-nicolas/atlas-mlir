@@ -264,6 +264,12 @@ def region_differences(nodes, env, regions, hosts, raw, cuts=()):
     return differ
 
 
+def check_results(observed, expected, outputs):
+    """Compare every logical output in order, including random replay without a stored golden."""
+    if observed != expected or [sha256(x).hexdigest() for x in expected] != [o['sha256'] for o in outputs]:
+        raise Refusal('placed outputs disagree with independent replay')
+
+
 def with_preload(launch, arena, size, moved):
     """Expected half-line loads and the same image transfers reading the copy."""
     if not launch.preload:
@@ -366,6 +372,8 @@ class PlacedStages:
     sealed: Path | None = None  # The goldens folder of the first capture, for the captures after it.
     shared: dict = field(default_factory=dict)  # The digests of the build that this fixture took.
     first: Path | None = None  # The deploy folder of the first fixture, whose build this one takes if it is the same.
+
+    group_size: int = 1
 
     objects = staticmethod(deployment_link.with_simulation_objects)
     bind = staticmethod(deployment_gate.bind)
@@ -547,8 +555,11 @@ class PlacedStages:
         self.launches, self.constants, self.constant_tiles = publish_placed(
             compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
             design=self.design, clock=settings['clock_hz'], onchip=self.jtag,
-            last_steps=_read(out / 'capture/source.json')['last_steps'])
-        self.placed_inputs = [row['address'] for row in _read(compiled / 'application/deployment.json')['inputs']]
+            last_steps=_read(out / 'capture/source.json')['last_steps'], group_size=self.group_size)
+        deployment = _read(compiled / 'application/deployment.json')
+        self.group = deployment.get('group')
+        self.order = [(self.fixture + i) % len(self.source.fixtures) for i in range(self.group['count'] if self.group else 1)]
+        self.placed_inputs = [row['address'] for row in deployment['inputs']]
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
             compiled / 'application/manifest.json', self.runner)})
@@ -625,7 +636,7 @@ class PlacedStages:
             raise Refusal('placed image must cover every authored site')
         self.sites = sites
         context.update(authored_export=self.source, fixture=self.fixture, authored_hashes=self.hashes,
-                       placed=self.identity)
+                       placed=self.identity, fixture_order=self.order)
         deployment_link.objects(context)
 
     def reference(self, context):
@@ -637,21 +648,22 @@ class PlacedStages:
         out = context['out']
         directory = out / 'capture/goldens'
         seal = _read(directory / 'seal.json')
-        case = self.source.fixtures[self.fixture]
         tensors = load_file(directory / 'goldens.safetensors')
         values = {}
-        for i, output in enumerate(case.outputs):
-            value = tensors[output.name]
-            if value.dtype == torch.bfloat16:
-                value = value.view(torch.uint16)
-            elif value.dtype == torch.float32:
-                value = value.view(torch.uint32)
-            values[f'output_{i}'] = value.numpy()
-        expected = seal['cases'][self.fixture]
-        if (expected['inputs'] != {t.name: t.sha256() for t in case.inputs}
-                or expected['outputs'] != {t.name: sha256(v.tobytes()).hexdigest()
-                                           for t, v in zip(case.outputs, values.values(), strict=True)}):
-            raise Refusal('hardware golden does not match the fixture seal')
+        for index in self.order:
+            case = self.source.fixtures[index]
+            outputs = {}
+            for output in case.outputs:
+                value = tensors[output.name]
+                if value.dtype == torch.bfloat16:
+                    value = value.view(torch.uint16)
+                elif value.dtype == torch.float32:
+                    value = value.view(torch.uint32)
+                values[f'output_{len(values)}'] = value.numpy()
+                outputs[output.name] = sha256(value.numpy().tobytes()).hexdigest()
+            expected = seal['cases'][index]
+            if expected['inputs'] != {t.name: t.sha256() for t in case.inputs} or expected['outputs'] != outputs:
+                raise Refusal('hardware golden does not match the fixture seal')
         root = out / 'reference'
         root.mkdir()
         np.savez(root / 'expected.npz', **values)
@@ -735,7 +747,7 @@ class PlacedStages:
 
             # A tile whose rows stand in an input is loaded from the input itself. The results show a wrong place, unless it has
             # the same numbers.
-            given = dict(zip(self.placed_inputs, map(raw, inputs))) if any(
+            given = dict(zip(self.placed_inputs, map(raw, all_inputs))) if any(
                 'step' in port for _, port in launch.relayed) else {}
             initial, expected, moved, direct = dict(given), {}, [], set()
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
@@ -906,7 +918,7 @@ class PlacedStages:
                 expected = tuple(map(raw, torch.utils._pytree.tree_leaves(engine.run(*inputs))))
             except Exception as error:
                 raise Refusal(f'placed {label} hardware replay failed: {error!r}') from error
-            if label in ('positive', 'negative') and (expected == self.expected) != (label == 'positive'):
+            if label in ('positive', 'negative') and (expected == self.expected[:len(expected)]) != (label == 'positive'):
                 raise Refusal(f'placed {label} hardware replay disagrees with the fixture or mutation')
             trace, hosts = [], []
             actual = self.invoke(arguments, (trace, hosts))
@@ -953,11 +965,25 @@ class PlacedStages:
                 scaled = moved_exponents(exponents, now, _read(context['out'] / 'capture/source.json')['occurrences'])
                 continue
             exponents = exponents or now
+            all_inputs = list(inputs)
+            observed = _join(actual, fixture.outputs, self.outputs)
+            for i, index in enumerate(self.order[1:], 1):
+                member = self.source.fixtures[index]
+                value, = load_inputs(member)
+                if label == 'random' and value.dtype == torch.bfloat16:
+                    words = random_input(value.view(torch.uint16).numpy().ravel(), i)
+                    value = torch.from_numpy(words).view(value.dtype).view(value.shape)
+                all_inputs.append(value)
+                expected += tuple(map(raw, torch.utils._pytree.tree_leaves(replay(hw, graph, units).run(value))))
+                for port, panel in zip(self.live, _panels((raw(value),), member.inputs, self.inputs), strict=True):
+                    arguments[port] = panel
+                observed += _join(self.invoke(arguments, (trace, [])), member.outputs, self.outputs)
+            if self.group and label in ('positive', 'negative') and expected[1:] != self.expected[1:]:
+                raise Refusal('unmutated group member differs from its fixture')
             case = record[label]
             runtime = _read(context['out'] / 'exact' / label / case['runtime_path'])
-            if (_join(actual, fixture.outputs, self.outputs) != expected
-                    or [sha256(x).hexdigest() for x in expected] != [o['sha256'] for o in case['outputs']]
-                    or [r['image_sha256'] for r in runtime['launches']] != programs
+            check_results(observed, expected, case['outputs'])
+            if ([r['image_sha256'] for r in runtime['launches']] != programs
                     or case['launch_count'] != len(programs) or case['host_counters']['image_loads'] != loads):
                 raise Refusal(f'placed {label} disagrees with the deployed application or independent replay')
             if label == 'random':
@@ -1005,6 +1031,8 @@ class PlacedStages:
                       launches=[dict(launch.record, strict_memory_sha256=strict[i]) for i, launch in enumerate(self.launches)],
                       units=selections, parameters_sha256=self.source.inventory['export/model.safetensors']['sha256'],
                       runner_sha256=runner_sha, checks=checks)
+        if self.group:
+            placed.update(group=self.group, fixture_order=self.order)
         if scaled:
             placed['scaled_input'] = scaled
         record['placed'] = placed

@@ -71,7 +71,7 @@ def test_mixed_image_outputs_keep_the_full_bf16_tile_and_protect_fp8_padding():
     base = 0x90000000
     inputs = [dict(address=base, bytes=2048)]
     outputs = [dict(address=base + 2048, bytes=1024), dict(address=base + 4096, bytes=2048)]
-    _, (plan,), *_ = _layout([], [], {}, {}, [bytes(4)], [(inputs, outputs)],
+    _, (plan,), *_ = _layout([], [], {}, {}, [(inputs, outputs)],
                              clock=1, workspace_bytes=64, calls=[], onchip=False)
     assert active_dram_prefix(plan, base, 8192) == 6144
     ranges = output_ranges(plan, base, 8192)
@@ -87,15 +87,15 @@ def test_mixed_image_outputs_keep_the_full_bf16_tile_and_protect_fp8_padding():
             output_ranges(dict(plan, output_payload_bytes=sizes), base, 8192)
     # The window starts at the lowest port, which a looped image does not name first.
     behind = [dict(address=base + 2048, bytes=1024), dict(address=base, bytes=64)]
-    placement, *_ = _layout([], [], {}, {}, [bytes(4)], [(behind, outputs[1:])],
+    placement, *_ = _layout([], [], {}, {}, [(behind, outputs[1:])],
                             clock=1, workspace_bytes=64, calls=[], onchip=False)
     assert placement["window"]["address"] == base
     # In a later image of the run it can also be an output.
-    placement, *_ = _layout([], [], {}, {}, [bytes(4), bytes(4)], [(behind[:1], outputs[1:]), (behind[:1], inputs)],
+    placement, *_ = _layout([], [], {}, {}, [(behind[:1], outputs[1:]), (behind[:1], inputs)],
                             clock=1, workspace_bytes=64, calls=[], onchip=False)
     assert placement["window"]["address"] == base
     packed = [dict(address=base + 4096, bytes=2048, source_rows=(("x", 0, 80, 32),))]
-    placement, (plan,), *_ = _layout([], [], {}, {}, [bytes(4)], [(packed, outputs[:1])],
+    placement, (plan,), *_ = _layout([], [], {}, {}, [(packed, outputs[:1])],
                                     clock=1, workspace_bytes=64, calls=[], onchip=False)
     assert placement["window"]["address"] == base and plan["packed_inputs"] == [0]
 
@@ -1263,7 +1263,7 @@ def test_the_window_ends_where_the_constants_of_the_images_start(tmp_path):
 
     def layout(*inputs):
         ports = [dict(address=a, bytes=n) for a, n in inputs], [dict(address=base + 4096, bytes=2048)]
-        return _layout([], [], {}, {}, [bytes(4)], [ports], clock=1, workspace_bytes=64, calls=[], onchip=False, arena=arena)
+        return _layout([], [], {}, {}, [ports], clock=1, workspace_bytes=64, calls=[], onchip=False, arena=arena)
 
     deployment, (plan,), *_ = layout((base, 1024), (first, 1024), (first + 1024, 1024), (first + 4096, 2048))
     assert deployment["window"] == deployment["provider"]["window"] == dict(address=base, bytes=first - base)

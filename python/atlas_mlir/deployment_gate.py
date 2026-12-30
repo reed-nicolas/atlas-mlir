@@ -87,7 +87,8 @@ def prepare_binding(context):
     else:
         source = context['authored_export']
         source.verify_unchanged()
-        inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for row in source.fixtures[context.get('fixture', 0)].inputs]
+        order = context.get('fixture_order', [context.get('fixture', 0)])
+        inputs = [(row.dtype.lower(), row.shape, row.read_bytes()) for index in order for row in source.fixtures[index].inputs]
     if sorted(row['index'] for row in deployment['inputs']) != list(range(len(inputs))):
         raise Refusal('source and deployment input indices differ')
     payloads = {}
@@ -265,6 +266,8 @@ def bind(context):
     scope = ('authenticated checkpoint session' if session else 'unchanged authenticated source export fixture zero')
     if context.get('placed'):
         scope = f"authenticated placed fixture {context['fixture']}"
+        if len(context.get("fixture_order", ())) > 1:
+            scope = f"authenticated placed fixtures {context['fixture_order']}"
     bundle_manifest = dict(deployment=deployment, scope=scope + '; no hardware claim',
         expected_hashes=expected_hashes, window_sha256=digest(bundle / 'window.bin'),
         binding_sha256=digest(bundle / 'binding.json'))
