@@ -50,9 +50,9 @@ def pack(value, scale):
     return emit_function(design, "pack_fp8", value, scale)
 
 
-def gather(directory, window, dense=True):
+def gather(directory, window, dense=True, *, packed=False):
     """Compile the image of one window shape and return its words and ports."""
-    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE, dense, LIMITS)
+    virtual, abi = virtual_gather.program("forward", BASE, window, SCALE, dense, LIMITS, packed=packed)
     abi["geometry"] = {"input_base": BASE}
     (directory / "virtual.mlir").write_text(virtual)
     subprocess.run([bin_dir(ROOT) / "atlas-opt", "virtual.mlir", "--atlas-compile=mxu-pack-relayout=false", "-o",
@@ -82,13 +82,44 @@ def test_every_code_reaches_its_place(tmp_path, window, dense):
 
 def test_gather_packs_a_range_that_would_exceed_vmem():
     slot, tile = launch_link.SLOT_BYTES, virtual_gather.CODES
-    wide, packed = launch_link.VMEM_BYTES // slot, launch_link.VMEM_BYTES // tile
+    wide, packed = len(launch_link.KEPT) // slot, len(launch_link.KEPT) // tile
     for count, step in ((wide, slot), (wide + 1, tile), (packed, tile), (packed + 1, slot)):
         window = Window(1, (count, 32), (1, 1), (1, 1), (0, 0), (1, 1))
-        _, abi = virtual_gather.program("forward", BASE, window, SCALE, True, LIMITS)
+        _, abi = virtual_gather.program("forward", BASE, window, SCALE, True, LIMITS, packed=True)
         start = abi["loop"]["output_base"]
         assert abi["loop"]["output_bytes"] == count * step
         assert [p["address"] for p in abi["outputs"]] == [start + i * step for i in range(count)]
+
+
+def test_a_flatten_with_only_a_lui_stays_with_its_gather(tmp_path):
+    count = len(launch_link.KEPT) // launch_link.SLOT_BYTES + 3
+    window = Window(1, (count, 32), (1, 1), (1, 1), (0, 0), (1, 1))
+    flat = Window(1, (2, 16), (2, 16), (1, 1), (0, 0), (1, 1), cut=True, column_major=True)
+
+    def image(form, packed=False):
+        code, abi = gather(tmp_path, form, packed=packed)
+        return SimpleNamespace(code=code, abi=abi), None
+
+    images = {"gather": image(window), "flatten": image(flat)}
+    args = ", ".join(f"%x{i}: tensor<32x32xbf16>" for i in range(window.tiles[0]))
+    names = ", ".join(f"%x{i}" for i in range(window.tiles[0]))
+    ins = ", ".join(["tensor<32x32xbf16>"] * window.tiles[0])
+    tile = "tensor<32x32xf8E4M3FN>"
+    outs = ", ".join([tile] * count)
+    calls = list(ir.entry_function(ir.parse(f"""
+func.func private @gather({ins}) -> ({outs})
+func.func private @flatten({tile}) -> {tile}
+func.func @forward({args}) -> {tile} {{
+  %g:{count} = func.call @gather({names}) : ({ins}) -> ({outs})
+  %last = func.call @flatten(%g#{count - 1}) : ({tile}) -> {tile}
+  func.return %last : {tile}
+}}""")).body.block.ops)[:-1]
+    moves = {}
+    groups = launch_link.launch_groups(calls, images, 1 << 17, design, moves)
+    assert BASE in moves["flatten"][0]
+    assert groups == [calls]
+    trial = {"gather": image(window, packed=True)}
+    assert not launch_link.keeps_gathers(calls, images, trial, 1 << 17, design, ())
 
 
 def test_the_limits_of_an_image_are_those_of_the_design_and_the_native_compiler():
@@ -543,6 +574,47 @@ def test_packs_that_read_the_tiles_of_each_other_are_refused_without_an_output_t
 
     with pytest.raises(Refusal, match="linked host boundaries differ from the captured program in .*'atlas_image_0'"):
         _deploy(tmp_path, _Masked, [(1, 3, 20, 20)], spoil)
+
+
+@pytest.mark.parametrize("planned", [True, False])
+@pytest.mark.parametrize("reason, fallback", [
+    ("timed out after 17s", True),
+    ("exit 1: error: no room (budget=imem, limit=1, used=2)", True),
+    ("exit 1: error: bad operand | 1:1: error: no room (budget=imem, limit=1, used=2)", False),
+    ("exit 1: error: timed out after 17s", False),
+])
+def test_only_a_packed_trial_may_time_out_or_run_out_of_room(deployed, tmp_path, monkeypatch, planned, reason, fallback):
+    compiled = deployed[0] / "compiled"
+    group, = (g for g in json.loads((compiled / "image-graph.json").read_text())["groups"] if g.get("moves"))
+    source = compiled / group["symbol"] / "slice.mlir"
+    selection = {tuple(range(len(group["indices"]))): "atlas_image_0"}
+    attempts = []
+
+    def compile_trial(root, path, out, *, context, **kwargs):
+        packed = json.loads(context.read_text()).get("atlas_pack_gathers", False)
+        attempts.append(packed)
+        if packed:
+            raise RuntimeError(reason)
+        native.compile_image(path, context, out, bin_dir(ROOT))
+
+    monkeypatch.setattr(image_graph, "can_pack", lambda tiles: True)
+    monkeypatch.setattr(image_graph, "compile_oot", compile_trial)
+    out = tmp_path / "linked"
+
+    def link():
+        image_graph.link(source, out, design=design, design_path=Path(os.environ["MERLIN_OOT_DESIGN"]),
+                         context=deployed[0] / "lowered/forward/context.json", timeout=17,
+                         selection=None if planned else selection)
+
+    if fallback:
+        link()
+        program = "compiled/program.bin"
+        assert (out / "atlas_image_0" / program).read_bytes() == (source.parent / program).read_bytes()
+    else:
+        with pytest.raises(RuntimeError) as error:
+            link()
+        assert str(error.value) == reason
+    assert attempts == [False, True]
 
 
 def test_the_compiler_runs_the_check_of_a_gather(deployed, tmp_path, monkeypatch):
