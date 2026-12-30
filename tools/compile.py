@@ -773,6 +773,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         if looped:
             # The static counts and sites describe straight-line words. A loop is run instead.
             products, pack_scales, binary_sites = {}, None, None
+        if gather and gather[0].horizontal:
+            # The transpose belongs to the gather, whose full byte map is verified by check_gather.
+            products, transposes = {"VTRPOSE_XLU": gather[0].tiles[2]}, None
         if pack_scales or binary_sites or transposes:
             word_map = json.loads(subprocess.check_output([emit, "--map-json", "machine.mlir"], cwd=work))
             sites = vector_sites(word_map, image)
