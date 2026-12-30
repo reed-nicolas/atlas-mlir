@@ -1376,10 +1376,10 @@ def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault
         planted.append(ports := [port for port, _ in tiles])
         return right([(port, tile) for port, (_, tile) in zip((ports[0], ports[2], ports[1]), tiles, strict=True)], *parts)
 
-    def direct(groups, images, placed, fixed, relayed, lowered, design, destinations, base, capacity):
+    def direct(groups, images, placed, fixed, relayed, design, destinations, base, capacity):
         first, second, third = destinations
         wrong = {first: destinations[first], second: destinations[third], third: destinations[second]}
-        launches = right(groups, images, placed, fixed, relayed, lowered, design, wrong, base, capacity)
+        launches = right(groups, images, placed, fixed, relayed, design, wrong, base, capacity)
         assert launches
         planted.append(wrong)
         return launches
