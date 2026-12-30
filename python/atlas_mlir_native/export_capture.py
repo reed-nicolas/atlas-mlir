@@ -1579,6 +1579,33 @@ def _signature_tables_once():
         owner._populate_param_buffer_metadata_to_new_gm = copy
 
 
+def fold_products(module):
+    """Join private rounded continuations at their last use after checking the FX edges."""
+    from merlin.compiler.frontend import ir
+    from merlin.compiler.interface.tiles import SOURCE
+
+    block = ir.entry_function(module).body.block
+    count = 0
+    for end in reversed(list(block.ops)):
+        if (end.parent is not block or ir.op_name(end) != SOURCE or len(end.operands) != 3
+                or end.attributes["mapping"].data != "mxu1_matmul"):
+            continue
+        steps = [end]
+        while len(steps[-1].operands) == 3:
+            seed = steps[-1].operands[2]
+            prev = seed.owner
+            if (not seed.has_one_use() or getattr(prev, "parent", None) is not block
+                    or ir.op_name(prev) != SOURCE or prev.attributes != end.attributes):
+                break
+            steps.append(prev)
+        if len(steps[-1].operands) == 2:
+            end.set_operands([v for step in reversed(steps) for v in step.operands[:2]])
+            for step in steps[1:]:
+                block.erase_op(step)
+                count += 1
+    return count
+
+
 def convert_checked(deployed, inputs, origins, design, rules, *, recipe=None):
     """Import the reloaded program and verify its authored operand edges."""
     with _signature_tables_once():
@@ -1857,6 +1884,8 @@ def capture(oot, design, source, output, *, fixture=0, selected=None, panels=Fal
     device = {site: calls for site, calls in origins.items() if site in checked}
     converted, occurrences = convert_checked(deployed, inputs, device, design, rules, recipe=recipe)
     row_programs = row_capture.expand_rows(converted, design)
+    if fold_products(converted.module):
+        converted.mlir_text = module_to_text(converted.module)
     # On chip all images and the host share one small memory, and gathered tiles would take room there.
     if gathers := 0 if onchip else pack_before_windows(converted.module, virtual_gather.limits(design)):
         (output / WINDOWS).write_text(converted.mlir_text)

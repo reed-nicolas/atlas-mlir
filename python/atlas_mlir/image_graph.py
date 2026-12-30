@@ -733,7 +733,7 @@ def split_gathers(source, design):
     A flatten takes codes directly. A window can lose a PACK to an earlier device step or share it with another call.
     """
     capacity = image_capacity(design)
-    rows = dispatches(_to_plan(source, capacity))
+    rows = dispatches(_to_plan(source, capacity, design=design))
     images = [rows[first:end] for first, end in _runs(rows, capacity) if rows[end - 1].is_move]
     return sum(list(gather.call.operands) != [row.call.results[0] for row in packs]
                or not all(value.has_one_use() for value in gather.call.operands) for *packs, gather in images
@@ -1074,11 +1074,40 @@ def compile_host_region(out, symbol, region, launched, constants, returned, tile
             "arguments": verifier["arguments"], "results": verifier["results"]}
 
 
-def _to_plan(source, capacity=None):
+def expand_products(module, design):
+    """Recover physical instructions for the native planner without changing any operand edge."""
+    from merlin.compiler.interface.tiles import PINS
+    from merlin.compiler.placement import outlined
+    from xdsl.rewriter import Rewriter
+
+    products = [row for row in dispatches(module) if row.is_tile and len(row.call.operands) > 3]
+    if not products:
+        return
+    if outlined.REUSE in module.attributes:
+        raise ValueError("cannot renumber explicit reuse requests when expanding products")
+    outlined.verify(module, [design])
+    names, shared = outlined.function_names(module), {}
+    for row in products:
+        pins = {key: row.attributes[key] for key in PINS}
+        calls, args = [], row.call.operands
+        for i in range(0, len(args), 2):
+            operands = [args[i], args[i + 1]]
+            if calls:
+                operands.append(calls[-1].results[0])
+            calls.append(outlined.insert_tile(module, design, row.mapping, operands, row.call.results[0].type,
+                                              pins, names=names, shared=shared))
+        Rewriter.replace_op(row.call, calls)
+    for function in dict.fromkeys(row.function for row in products):
+        Rewriter.erase_op(function)
+
+
+def _to_plan(source, capacity=None, *, design=None):
     """Read a lowered program and put its operations in the order in which images are planned.
 
     Without a capacity its calls keep their own order, which the indices of given images name."""
     module = ir.parse(Path(source).read_text())
+    if design is not None:
+        expand_products(module, design)
     with _same_reads(module):
         for edit in (order_by_dependency, sink_allocations, localize_scalars, pack_dense_rows):
             edit(module)
@@ -1093,7 +1122,7 @@ def link(source, out, *, design, design_path, context, selection=None, timeout=3
     out = Path(out).resolve()
     capacity = image_capacity(design, json.loads(Path(context).read_text()).get("atlas_placement") == "onchip")
     planned = selection is None
-    program = PlacedProgram(_to_plan(source, capacity if planned else None), design)
+    program = PlacedProgram(_to_plan(source, capacity if planned else None, design=design), design)
     if planned:
         plan = plan_images(program, capacity)
         program, selection = _ordered(program, plan, design)

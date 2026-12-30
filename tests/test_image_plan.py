@@ -586,3 +586,30 @@ def test_the_planner_estimates_the_words_of_powers_and_live_packs(tmp_path, mapp
             else powers("forward", base, ports, reads))
     rows = [SimpleNamespace(mapping=mapping, call=SimpleNamespace(operands=row)) for row in reads]
     assert graph._exponent_words(rows) == pytest.approx(len(image(tmp_path, made[0])) // 4, rel=0.08)
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_fold_only_private_rounded_products(observed):
+    from atlas_mlir_native.export_capture import fold_products
+    from merlin.compiler.interface.tiles import SOURCE, TILE, reference_recipe
+
+    mapping = "mxu1_matmul"
+    module = ir.parse(tile_program(design, mapping).replace(TILE, SOURCE))
+    entry = ir.entry_function(module)
+    block = entry.body.block
+    first, ret = block.ops
+    more = [block.insert_arg(v.type, len(block.args)) for v in block.args]
+    second = first.clone()
+    second.set_operands([*more, first.results[0]])
+    block.insert_op_before(second, ret)
+    ret.set_operands([*first.results, *second.results] if observed else second.results)
+    entry.update_function_type()
+    assert fold_products(module) == int(not observed)
+    placed = outlined.materialize_tiles(module, [design], reference_recipe(design, mapping))
+    outlined.stamp(module, {}, placed)
+    assert len(placed) == (2 if observed else 1)
+    image_graph.expand_products(module, design)
+    outlined.verify(module, [design])
+    a, b = outlined.dispatches(module)
+    assert tuple(a.call.operands) == tuple(block.args[:2])
+    assert tuple(b.call.operands) == (*block.args[2:], a.call.results[0])
