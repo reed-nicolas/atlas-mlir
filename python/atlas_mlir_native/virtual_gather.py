@@ -344,6 +344,13 @@ def program(entry, base, window, scale, dense, limits):
             return [b.add(index[0], words)]
         b.repeat(size // (4 * words), [c(0)], line)
 
+    def copy_codes(src, first, offsets, to, destinations):
+        # Issue independent reads together so their results are ready for the stores.
+        for start in range(0, len(offsets), 2):
+            values = [b.read(src, 'lbu', first, offset) for offset in offsets[start:start + 2]]
+            for (slot, lane), value in zip(destinations[start:start + 2], values, strict=True):
+                b.write(slot, 'sb', to, lane, value)
+
     def load(address, stage):
         b.state, tile = b.op('virtual_dma_load_bf16', [b.state, address, c(PORT)], [STATE, 'i32', 'i32'], [STATE, BF16])
         b.state = b.save(b.state, stage, b.op('virtual_raw_pack_fp8', [tile, c(scale)], [BF16, 'i32'], [FP8]), FP8)
@@ -369,8 +376,7 @@ def program(entry, base, window, scale, dense, limits):
         run = max(n for n in range(1, 9) if window.size[1] % n == 0)
 
         def pixels(places):
-            for n in range(run):
-                b.write(image, 'sb', places[1], n, b.read(codes, 'lbu', places[0], n))
+            copy_codes(codes, places[0], range(run), places[1], [(image, n) for n in range(run)])
             return [b.add(place, run) for place in places]
 
         def line(places):
@@ -396,8 +402,7 @@ def program(entry, base, window, scale, dense, limits):
 
                 def pixels(places, count=8):
                     first, to = b.mask(places[0], 32 * row - 8), b.mask(places[1], window.whole)
-                    for lane in range(count):
-                        b.write(image, 'sb', to, lane, b.read(stage, 'lbu', first, half + lane))
+                    copy_codes(stage, first, range(half, half + count), to, [(image, n) for n in range(count)])
                     return [b.add(place, 8) for place in places]
                 whole, rest = divmod(min(row, window.size[1] - n), 8)
                 places = [source, b.add(target, n)]
@@ -428,8 +433,8 @@ def program(entry, base, window, scale, dense, limits):
             def column(places):
                 index, cursor = places
                 source, target = b.mask(index, 31), b.mask(cursor, window.whole)
-                for lane in range(min(32, height - y)):
-                    b.write(image, 'sb', target, lane, b.read(stages[0], 'lbu', source, 32 * lane))
+                lanes = range(min(32, height - y))
+                copy_codes(stages[0], source, [32 * n for n in lanes], target, [(image, n) for n in lanes])
                 return [b.add(index, 1), b.add(cursor, height)]
 
             b.repeat(min(32, width - x), [c(0), c(x * height + y)], column)
@@ -443,11 +448,11 @@ def program(entry, base, window, scale, dense, limits):
         first, target = b.mask(source, window.plane), b.mask(row, CODES - 32)
         for channel in range(window.channels):
             corner = b.add(first, channel * plane)
-            for y in range(window.kernel[0]):
-                for x in range(window.kernel[1]):
-                    lane = (channel * window.kernel[0] + y) * window.kernel[1] + x
-                    offset = y * window.dilation[0] * width + x * window.dilation[1]
-                    b.write(band[lane // 32], 'sb', target, lane % 32, b.read(image, 'lbu', corner, offset))
+            offsets = [y * window.dilation[0] * width + x * window.dilation[1]
+                       for y in range(window.kernel[0]) for x in range(window.kernel[1])]
+            start = channel * len(offsets)
+            copy_codes(image, corner, offsets, target,
+                       [(band[n // 32], n % 32) for n in range(start, start + len(offsets))])
 
     def position(places):
         """Copy one window, and step to the next one, at the end of a line to the next line."""
