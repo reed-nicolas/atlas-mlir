@@ -1703,3 +1703,12 @@ def test_group_windows(fault):
         layout["outputs"].reverse()
     with pytest.raises(Refusal):
         authored_application.check_group(layout, group, [launch])
+
+
+def test_repeated_input_loads_only_the_first_row_of_each_half():
+    rows = [dict(op="load", addr=BASE+k, vmem=k, bytes=32) for k in range(0, 2048, 32)]
+    public = BASE + 4096
+    moves = [(BASE, 2048, public)]
+    assert moved_transfers(rows, moves, {BASE: (0, True)}) == [
+        ("load", public, 0, 32), ("load", public+32, 1024, 32)]
+    assert len(moved_transfers(rows, moves, {BASE: (64, True)})) == 64
