@@ -500,6 +500,7 @@ class _Again(torch.nn.Module):
 @pytest.mark.parametrize("fault", (None, "unused", "early", "late", "unwaited"))
 def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(copied, tmp_path, monkeypatch, fault):
     """A result copied before its wait, which no output uses or which equals the last one, or an equal operand after its start."""
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", False)
     write, launches = authored_application._placed_source, []
     wait = "  if (!status) status = atlas_host_wait(ctx->host, ctx->polls);\n"
 
@@ -980,8 +981,7 @@ def test_a_failed_wait_leaves_the_callers_output_alone_by_default(tmp_path, monk
     from atlas_mlir.exactness.check_model import FixedWindow, build_library
     from atlas_mlir.exactness.model_runtime import MEMORY, READ, WRITE
 
-    if direct:
-        monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", direct)
     out = _deploy_first(tmp_path, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
         OrderedDict(linear=torch.nn.Linear(32, 64))))
     kit = out / "kit"
