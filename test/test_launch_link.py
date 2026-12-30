@@ -1125,9 +1125,9 @@ def test_the_walk_follows_integer_vmem_addresses(design, operation, address):
              (name, dict(rd=10, **operands)),
              ("SW", dict(rs1=10, rs2=0, immediate_low=0, immediate_high=0))]
     image = program(design, 1, first=words)
-    spans = set()
-    launch_link._walk(image.code, image.abi, design, spans)
-    assert (None if address is None else (address, address + 4)) in spans
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[1] == (None if address is None else (address, address + 4))
     if address is None:
         assert launch_link._can_move("image", image, design)[1] == ALL_USED
 
@@ -1140,9 +1140,9 @@ def test_the_walk_wraps_subtraction_to_32_bits(design):
              ("BNE", dict(branch(3)[1], rs1=9, rs2=10)), NOP,
              ("SW", dict(rs1=9, rs2=0, immediate_low=1, immediate_high=0))]
     image = program(design, 1, first=words)
-    spans = set()
-    launch_link._walk(image.code, image.abi, design, spans)
-    assert (0, 4) in spans
+    spans = []
+    launch_link._walk(image.code, image.abi, design, spans.append)
+    assert spans[0] == (0, 4)
 
 
 @pytest.mark.parametrize("before, tiles, form, relayed", [
@@ -1227,3 +1227,137 @@ func.func @main(%x: {PANEL}) -> {PANEL} {{
               "read": (abi([0, 1, 2, 3, 4], [6], lhs_base=BASE, lhs_bytes=2 * SIZE, rhs_base=BASE + 2 * SIZE, rhs_bytes=2 * SIZE), None)}
     relayed = lambda bare: launch_link._relayed([[call] for call in calls], images, {"store": (set(), 0), "read": (bare, 0)})[0]
     assert {value.name_hint for value, _ in relayed(set())} == {"a", "b", "c"} and not relayed({BASE + 4 * SIZE})
+
+
+BANK = launch_link.BANK
+STORE = ("VSTORE", dict(source=7, rs1=14, immediate=0))
+SPILL = [*constant(14, 3 * BANK // 4), STORE, *[NOP] * 40]
+
+
+def spill_loop(design, extra=SPILL):
+    """Only bank 3 has room across the two launches for the range of %a and %b."""
+    calls, images = loops(design, f"""%e = func.call @one(%z) : ({PANEL}) -> {PANEL}
+  {both("%b, %a")}""", extra=extra)
+    moves = {}
+    launch_groups(calls, images, 1 << 17, design, moves)
+    room = (1 << ((SLOT_BYTES + SIZE) // PLACE)) - 1
+    moves["two"] = moves["two"][0], ALL_USED ^ (room << (3 * BANK // PLACE))
+    return [calls[:2], calls[2:]], images, moves
+
+
+def test_a_range_waits_in_the_bank_that_a_loop_leaves(design):
+    from atlas_mlir.exactness.penguin_model import run_at
+
+    groups, images, moves = spill_loop(design)
+    assert not launch_link._keep(groups, images, moves)
+    codes = launch_link.lower_loops(groups, images, moves, design)
+    assert list(codes) == ["loop"]
+    loop = images["loop"][0]
+    assert moves["loop"] == launch_link._can_move("loop", SimpleNamespace(abi=loop.abi, code=codes["loop"]), design)
+    places, reads = place_launches(groups, images, moves)
+    tiles = [bytes([n]) * SIZE for n in (1, 2, 3)]
+    memory, vmem = b"".join(tiles).ljust(1 << 16, b"\0"), bytes(len(KEPT))
+    for number, group in enumerate(groups):
+        launch = link_launch(group, images, design, None, places[number], reads, codes)
+        assert launch.record["lowered"] == (["loop"] if number == 0 else [])
+        assert {KEPT.start + 3 * BANK + i for i in (0, SLOT_BYTES)} <= launch.kept
+        run, memory = run_at(launch.code, BASE, memory, max_cycles=100_000, vmem=[(0, vmem)], dump_vmem=[(0, len(vmem))])
+        assert run.halt == "ecall"
+        vmem, = run.vmem
+        assert [vmem[3 * BANK + i:][:SIZE] for i in (0, SLOT_BYTES)] == tiles[:2]
+    assert memory[launch.stored[-1]["address"] - BASE:][:SIZE] == tiles[0]
+
+
+@pytest.mark.parametrize("extra", [
+    [*SPILL, ("SW", dict(rs1=0, rs2=14, immediate_low=0, immediate_high=0))],
+    [*SPILL, ("LW", dict(rd=16, rs1=14, immediate=0))],
+    [*SPILL, ("ADDI", dict(rd=9, rs1=14, immediate=0))],
+    [*SPILL, ("ADDI", dict(rd=4, rs1=14, immediate=0))],
+    [*SPILL, ("ADD", dict(rd=18, rs1=18, rs2=14))],
+    [*SPILL, ("BEQ", dict(branch(2)[1], rs1=14, rs2=0)), NOP],
+    [*SPILL, *constant(14, 3 * BANK // 4 - 512), STORE, *[NOP] * 40],
+    [*constant(14, 3 * BANK // 4 - 4096), ("VSTORE", dict(source=7, rs1=14, immediate=128)), *[NOP] * 40],
+])
+def test_a_loop_stays_when_a_moved_lui_has_another_use(design, extra, capsys):
+    groups, images, moves = spill_loop(design, extra)
+    before = dict(moves)
+    with pytest.raises(ValueError, match="moved"):
+        launch_link.lowered(images["loop"][0], design)
+    assert not launch_link.lower_loops(groups, images, moves, design) and moves == before
+    if moves["loop"] is not None:
+        assert "image loop stays in bank 3" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("boundary", [3, 4])
+def test_a_vector_store_cannot_move_halfway_across_a_bank(design, boundary):
+    groups, images, moves = spill_loop(design, [*constant(14, boundary * BANK // 4 - 128), STORE, *[NOP] * 40])
+    with pytest.raises(ValueError, match="crosses bank 3"):
+        launch_link.lowered(images["loop"][0], design)
+    assert not launch_link.lower_loops(groups, images, moves, design)
+
+
+@pytest.mark.parametrize("other", [1, 4, "plain", "unmovable", None])
+def test_lowering_only_tries_loops_that_free_room(design, other, monkeypatch):
+    extra = [*constant(14, other * BANK // 4), STORE] if isinstance(other, int) else []
+    groups, images, moves = spill_loop(design, SPILL + extra)
+    if other == 1:
+        with pytest.raises(ValueError, match="bank 1 is not free"):
+            launch_link.lowered(images["loop"][0], design)
+    elif other == "plain":
+        one = program(design, 1, late=SPILL)
+        images["one"] = one, None
+        moves["one"] = launch_link._can_move("one", one, design)
+    elif other == "unmovable":
+        moves["loop"] = None
+    elif other is None:
+        moves["two"] = moves["two"][0], 0
+
+    def tried(*args):
+        pytest.fail("an ineligible image was tried")
+
+    monkeypatch.setattr(launch_link, "lowered", tried)
+    before = dict(moves)
+    assert not launch_link.lower_loops(groups, images, moves, design) and moves == before
+
+
+def test_lowering_requires_known_vmem_accesses(design):
+    image = program(design, 1, late=[("LW", dict(rd=14, rs1=0, immediate=0)), STORE])
+    with pytest.raises(ValueError, match="a VMEM access is not known"):
+        launch_link.lowered(image, design)
+
+
+def test_lowering_rejects_a_dma_from_a_moved_lui(design):
+    address = 3 * BANK // 4
+    image = program(design, 1, early=constant(7, address))
+    image.abi["geometry"]["input_base"] = image.abi["outputs"][0]["address"] = address
+    assert launch_link._walk(image.code, image.abi, design)[-1][1] == address
+    with pytest.raises(ValueError, match="a DMA address does not start from a constant"):
+        launch_link.lowered(image, design)
+
+
+def test_the_kit_reconstructs_a_lowered_image(design, tmp_path, monkeypatch):
+    import json
+
+    from atlas_mlir import deploy, deploy_authored
+    from merlin.runtime import device_image
+
+    image = program(design, 1, late=SPILL)
+    monkeypatch.setattr(device_image, "load_image", lambda *args, **kwargs: image)
+    monkeypatch.setattr(deploy_authored, "deployment_design", lambda _: design)
+    tile = tmp_path / "application/tiles/0"
+    tile.mkdir(parents=True)
+    (tile / "program.bin").write_bytes(launch_link.lowered(image, design))
+    program_sha = deploy.digest(tile / "program.bin")
+    graph = tmp_path / "application/image-graph.json"
+    graph.write_text(json.dumps({"images": [{"symbol": "loop", "compile_sha256": "image"}]}))
+    graph_sha = deploy.digest(graph)
+    launch = dict(images=["loop"], lowered=["loop"], steps=[[]], sha256=program_sha,
+                  addresses=[launch_link.port_addresses(image.abi)], strict_memory_sha256=["a", "b"])
+    check = tmp_path / "qualification/check.json"
+    check.parent.mkdir()
+    check.write_text(json.dumps(dict(
+        placed=dict(compile_sha256=graph_sha, fixture=0, launch_ceiling=1, launches=[launch],
+                    checks={key: [True] for key in ("positive", "strict", "negative", "mismatch", "corrupt")}),
+        instruction_images=[dict(sha256=program_sha)], positive=dict(launch_count=1), negative=dict(launch_count=1))))
+    deploy.verify_placed_kit(tmp_path, dict(placed_compile_sha256=graph_sha, fixture=0,
+                                          placed_check_sha256=deploy.digest(check)))
