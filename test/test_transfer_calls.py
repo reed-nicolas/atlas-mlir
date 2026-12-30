@@ -11,6 +11,7 @@ from merlin.contracts import isa, load_design
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from call_blocks import LEAST, _Program, call_blocks, check_blocks  # noqa: E402
+from call_runs import call_runs, check_runs  # noqa: E402
 from check_delay_floors import _signed12, check_floors, decode_image  # noqa: E402
 from compile import check_calls  # noqa: E402
 from check_dma_ring import check_binary  # noqa: E402
@@ -264,6 +265,91 @@ def test_a_run_that_is_called_otherwise_is_refused(design, words, reason):
     assert check_binary(image)["status"] == "REFUSED"
     with pytest.raises(ValueError, match=reason):
         check_floors(design, image)
+
+
+def rounds(block):
+    """An image with the words of BLOCK for each number below 8."""
+    return straight(first=[lui(15, 8), lui(17, 8), addi(6, 0, 0)], last=[word for at in range(8) for word in block(at)])
+
+
+# A loop, a load that a scale and a sum follow, and a store.
+BODY = [delay(8), addi(13, 0, 3), addi(6, 6, 1), addi(13, 13, -1), jump("BNE", -2, rs1=13, rs2=0), NOP, ("VLOAD", dict(
+    destination=2, rs1=15, immediate=0)), delay(40), ("VMUL_BF16", dict(destination=4, lhs=2, rhs=2)), delay(80),
+    ("VSTORE", dict(source=4, rs1=17, immediate=64)), delay(40), *[addi(5, 5, at) for at in range(8)]]
+
+
+def shared(design, words):
+    """The image before and after its runs get one copy. Both do the same."""
+    old = called(design, words).new
+    new, runs, places = call_runs(design, old, DRAM)
+    check_runs(design, old, new)
+    assert check_calls(design, old, new, ports(4, 4)) is None
+    assert check_binary(new)["status"] == "PASS" and not check_floors(design, new)
+    return SimpleNamespace(old=old, new=new, words=unpack(new), runs=runs, places=places)
+
+
+def test_equal_runs_have_one_copy(design):
+    new = shared(design, rounds(lambda at: [addi(11, 0, at), *BODY]))
+    (row,), was = new.runs, unpack(new.old)
+    assert (row["words"], row["calls"]) == (len(BODY), 8) and len(was) - len(new.words) == 7 * len(BODY) - 8 * 2 - 2
+    assert all(new.words[at] == word or word & 0x7F == 0x6F for word, at in zip(was, new.places, strict=True))
+
+
+@pytest.mark.parametrize("low", [[], [addi(7, 7, 0x400), addi(7, 7, 0x400)]], ids=("a LUI", "a LUI and an ADDI"))
+def test_a_run_holds_no_dram_address_that_the_linker_changes(design, low):
+    """The rounds load one block by one address, and each of its words stays at its place."""
+    new = shared(design, rounds(lambda at: [
+        lui(4, 8), lui(7, DRAM >> 12), *[addi(5, 5, at) for at in range(8)], *low, delay(8), move(LOAD, 0), wait(0), *BODY]))
+    was, inside = unpack(new.old), min(row["word"] for row in new.runs)
+    kept = [pc for pc, word in enumerate(was) if word & 0xFFF in (7 << 7 | 0x37, 7 << 7 | 0x13, 0x6F | was[-2] >> 8 & 0xF80)]
+    assert len(kept) >= 32 and all(new.places[pc] < inside for pc in kept)
+
+
+@pytest.mark.parametrize("block, words", [
+    # The loops hold a word that differs, and are equal before it and behind it.
+    (lambda at: [addi(13, 0, 3), *[addi(5, 5, 1)] * 20, addi(11, 0, at), *[addi(6, 6, 1)] * 20, addi(13, 13, -1),
+                 jump("BNE", -42, rs1=13, rs2=0), NOP], []),
+    # The length of 19 words is not tried.
+    (lambda at: [jump("BEQ", 3, rs1=0, rs2=0), addi(11, 0, at), addi(11, 0, at), *BODY], [len(BODY) - 2]),
+    (lambda at: [addi(11, 0, at), jump("BNE", -1, rs1=0, rs2=0), addi(5, 5, 1), *BODY], [len(BODY)]),
+    # In the cycle in which the load writes its register, a JAL could not write its link.
+    (lambda at: [("LW", dict(rd=20, rs1=0, immediate=4 * at)), *[delay(0)] * 3, *BODY], [len(BODY)]),
+], ids=("part of a loop", "the goal of a jump", "a delay slot", "a scalar load"))
+def test_a_run_begins_where_a_call_may_stand(design, block, words):
+    assert [row["words"] for row in shared(design, rounds(block)).runs] == words
+
+
+def test_an_image_in_which_a_call_breaks_a_floor_keeps_its_words(design):
+    """The load writes the bank of the sum in the cycles before it, and a call between the two delays it."""
+    old = called(design, rounds(lambda at: [("VREDSUM_BF16", dict(destination=4, source=2)), delay(60), addi(11, 0, at), (
+        "VLOAD", dict(destination=37, rs1=15, immediate=0)), delay(150), *BODY])).new
+    assert not check_floors(design, old) and call_runs(design, old, DRAM) == (old, [], range(len(old) // 4))
+
+
+def test_a_changed_word_or_a_link_in_use_is_refused(design):
+    """The results hide many words, such as a lost wait, which only the chip shows."""
+    new = shared(design, rounds(lambda at: [addi(11, 0, at), *BODY]))
+    for pc, word in enumerate(new.words):
+        for other in {0x13, new.words[pc - 1], word ^ 1 << 31 - pc % 32} - {word}:
+            with pytest.raises(ValueError):
+                check_runs(design, new.old, pack(design, [*new.words[:pc], other, *new.words[pc + 1:]]))
+    # The image writes register 1 behind the last call of the run, and no routine links by register 21.
+    run = new.runs[0]["word"] + new.runs[0]["words"]
+    for last, other, reason in ((run, 1, "a register that is in use"), (-2, 21, "another word")):
+        link = new.words[last] >> 15 & 31
+        words = [word ^ (link ^ other) << 7 if word & 0xFFF == 0x6F | link << 7 else word ^ (link ^ other) << 15 if (
+            word == 0x100067 | link << 15) else word for word in new.words]
+        with pytest.raises(ValueError, match=reason):
+            check_runs(design, new.old, pack(design, words))
+
+
+def test_a_branch_over_a_call_that_lands_on_another_word_is_refused(design):
+    """It goes as far as before, with the four NOPs of the call counted."""
+    steps = [addi(6, 6, at) for at in range(6)]
+    old = pack(design, [jump("BEQ", 7, rs1=0, rs2=0), NOP, *steps, HALT])
+    new = pack(design, [jump("BEQ", 4, rs1=0, rs2=0), NOP, jump("JAL", 8, rd=8), NOP, *steps[1:], HALT, steps[0], *BACK])
+    with pytest.raises(ValueError, match="another word"):
+        check_runs(design, old, new)
 
 
 def ports(inputs, outputs):
@@ -589,12 +675,15 @@ def test_a_call_takes_longer_than_any_instruction_is_at_work(design, pair):
     assert longest == 130 < cycles
 
 
-def apart(design, words, steps, layout="row_major"):
+def apart(design, words, steps, layout="row_major", runs=0):
     """The image of WORDS that loads the tiles in STEPS with their rows apart. Tiles 0 and 2 have one LUI for their address."""
     from atlas_mlir_native import launch_link
     from merlin.runtime.device_image import DeviceImage
 
     code = called(design, [NOP if word == addi(7, 7, 0) else word for word in words]).new
+    if runs:
+        code, found, _ = call_runs(design, code, DRAM)
+        assert len(found) == runs
     abi = dict(ports(4, 4), geometry=dict(input_base=DRAM))
     abi["inputs"] = [dict(port, layout=layout) for port in abi["inputs"]]
     return launch_link.in_place(DeviceImage(code=code, abi=abi, record={}, compile_sha256=""), steps, design)
@@ -664,6 +753,10 @@ def test_a_tile_stays_in_its_port_if_no_words_can_load_its_rows(design):
     # The load before each call would write its register together with the ADDI in the slot of tiles 0 and 2. Tile 1 has two
     # calls.
     assert [i for i, port in enumerate(image.abi["inputs"]) if "step" in port] == [3]
+    # The call of a run between the LUI and the call is none of the two.
+    before = *[addi(5, 5, at) for at in range(20)], delay(8)
+    image = apart(design, straight(before=before), dict.fromkeys(range(4), 1536), runs=1)
+    assert all("step" in port for port in image.abi["inputs"])
     # Words outside of the routine load the last tile, and the call after them loads tile 0.
     tile = DRAM + 7 * SIZE
     words = [lui(7, tile + 0x800 >> 12), addi(7, 7, tile), addi(10, 0, 32), *[move(LOAD, 0, 10), wait(0), addi(7, 7, 32)] * 64]
