@@ -862,8 +862,6 @@ def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
     mask = live_lines(5, 24, True)
     shape = ((False, DRAM, SIZE, mask),)
     shortened = []
-    with pytest.raises(ValueError, match="shared constant arena"):
-        join_images([image], ports, design, shape, preload=(DRAM, 0, SIZE))
     short = join_images([image], ports, design, shape, shortened)
     assert tuple(shortened) == shape
     dead = omitted(shape, False)

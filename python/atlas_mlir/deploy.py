@@ -107,13 +107,13 @@ def verify_placed(receipt, compile_sha256, fixture):
                    or (label != 'mismatch' and len(rows) != sum(len(launch['images']) for launch in launches))
                    for label, rows in checks.items())):
         raise Refusal('missing or inconsistent placed verification')
-    return images, launches, record.get('resident')
+    return images, launches
 
 
 def verify_placed_kit(kit, status):
     from merlin.runtime.device_image import load_image
 
-    from atlas_mlir_native.launch_link import KEPT, in_place, join_images, shared_constants
+    from atlas_mlir_native.launch_link import in_place, join_images
     from .deploy_authored import deployment_design
 
     check = kit / 'qualification/check.json'
@@ -123,7 +123,7 @@ def verify_placed_kit(kit, status):
     if (not identity or not status.get('placed_check_sha256') or not check.is_file() or not graph.is_file()
             or digest(check) != status['placed_check_sha256'] or digest(graph) != identity):
         raise Refusal('placed deployment changed since qualification')
-    programs, launches, arena = verify_placed(check, identity, status.get('fixture'))
+    programs, launches = verify_placed(check, identity, status.get('fixture'))
     images = {image['symbol']: image for image in json.loads(graph.read_bytes())['images']}
     if sorted(images) != sorted(symbol for launch in launches for symbol in launch['images']):
         raise Refusal('placed image inventory differs from qualification')
@@ -135,13 +135,8 @@ def verify_placed_kit(kit, status):
                 tile / str(k) / 'compile.json', design, digest=images[symbol]['compile_sha256']), dict(steps), design))
                 for k, (symbol, steps) in enumerate(zip(launch['images'], launch['steps'], strict=True))]
             words = [(symbol, image.code, image.abi) for symbol, image in members]
-            preload = launch.get('preload', [])
-            if preload:
-                if (not arena or any(a in KEPT for item in launches for row in item['addresses'] for a in row)
-                        or list(shared_constants(words, launch['addresses'], design, arena['address'], arena['bytes'])) != preload):
-                    raise ValueError('invalid shared constant load')
             short, applied = [tuple(spec) for spec in launch.get('short', ())], []
-            code = join_images(words, launch['addresses'], design, short, applied, preload=preload)
+            code = join_images(words, launch['addresses'], design, short, applied)
             if applied != short:
                 raise ValueError('shortened transfers differ from qualification')
         except (KeyError, OSError, ValueError) as error:
