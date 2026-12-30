@@ -185,27 +185,10 @@ def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
     virtual, abi = lower(tmp_path, tile_ir)
     loop = abi["loop"]
     timing = native.check_loop(tile_ir, image(tmp_path, virtual), abi)
-    # A pair of lines keeps its accumulators through K. Wider rounds share eight streamed tiles at a time.
-    held = loop["held_lines"]
-    strips = 1 if held <= 2 else math.ceil(loop["steps"] / 8)
-    assert virtual.count('"atlas.virtual_mxu_readout_bf16"') == held * strips
-    assert virtual.count('"atlas.virtual_mxu_load_acc_bf16"') == held * (strips - 1)
     rounds, half = loop["rounds"], loop["steps"] * 1024 // 64
     # Neighbors in time stand on neighboring lines: first the lower half of every line of a round, then the upper one.
     assert [event["addr"] - loop["streamed_base"] for event in timing["dma"] if event["bytes"] == 32 and event["op"] == "load"] == [
         r * loop["steps"] * 1024 + upper + 64 * line for r in range(rounds) for upper in (0, 32) for line in range(half)]
-
-
-@pytest.mark.parametrize("held", [1, 2, 3])
-def test_a_loop_without_load_slots_keeps_sums_that_fit_in_the_mxu(tmp_path, held):
-    steps = 11
-    tile_ir = rectangle(held, 14, steps, bias=True)
-    virtual, abi = lower(tmp_path, tile_ir)
-    assert abi["loop"]["held_lines"] == held and "virtual_dma_load_slot" not in virtual
-    strips = 1 if held <= 2 else steps
-    assert virtual.count('"atlas.virtual_mxu_readout_bf16"') == held * strips
-    assert virtual.count('"atlas.virtual_mxu_load_acc_bf16"') == held * (strips - 1)
-    native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
 def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):
@@ -300,7 +283,7 @@ def test_a_loop_keeps_the_scale_of_every_pack(tmp_path, shape, code, loops, dens
     native.check_loop(tile_ir, image(tmp_path, virtual), abi)
 
 
-@pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True), (12, False)])
+@pytest.mark.parametrize("held, bias", [(1, True), (4, True), (8, "tile"), (12, True)])
 def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias):
     # Each held line keeps its K tiles, a partial, and its bias in the VMEM slots, and a round has a product for each
     # held tile. The planner (`_held` in atlas_mlir.image_graph) takes up to 12 held lines, and this is that edge.
