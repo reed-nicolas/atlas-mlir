@@ -48,7 +48,7 @@ sys.path.insert(0, str(ROOT / "python"))
 from atlas_mlir.image_graph import CAPACITY_ERROR, TOO_LARGE, CapacityError
 from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native import launch_link, virtual_gather
-from atlas_mlir_native.soc import MXU_FP8_POP, SOC
+from atlas_mlir_native.soc import MATRIX_ISSUE_LIMIT, MATRIX_WINDOW_CYCLES, MXU_FP8_POP, SOC
 from atlas_mlir_native.tile_abi import TileABI
 
 
@@ -761,8 +761,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         machine_passes = [p.name for p in policy.passes if p.after == "isa"]
         conversion = next(step.pass_name for step in policy.manifest.conversions if step.source == "tile")
         # The board erratum rules out MXU FP8 pop, including layout-only copies.
+        conversion += f"=matrix-limit={MATRIX_ISSUE_LIMIT} matrix-window={MATRIX_WINDOW_CYCLES}"
         if not MXU_FP8_POP:
-            conversion += "=mxu-pack-relayout=false"
+            conversion += " mxu-pack-relayout=false"
         if why := lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], retry=slotted):
             return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
         if slotted:

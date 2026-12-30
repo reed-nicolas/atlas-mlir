@@ -7,7 +7,7 @@ namespace mlir::atlas {
 
 // Register the delay insertion pass with atlas-opt.
 void registerInsertAtlasDelaysPass();
-std::unique_ptr<Pass> createInsertAtlasDelaysPass();
+std::unique_ptr<Pass> createInsertAtlasDelaysPass(unsigned limit = 0, unsigned window = 0);
 
 } // namespace mlir::atlas
 
