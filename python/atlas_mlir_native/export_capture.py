@@ -34,7 +34,7 @@ from merlin.oot.repository.quantization import schemes_for
 from xdsl.dialects.arith import MulfOp
 
 from atlas_mlir.exactness.goldens import (
-    SOURCES, cumulative, hardware, last_steps, product_site, replay, resolve_unit, select_units, timestep)
+    SOURCES, cumulative, hardware, last_steps, module_path, product_site, replay, resolve_unit, select_units, timestep)
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.torchao import source_root
 from . import mxu1_capture, vector_capture, virtual_gather
@@ -977,7 +977,7 @@ def quantizer(design, source, bundle, bindings, selected=None):
         name, stack = product_site(node, (torch.ops.aten.transpose.int, _transpose)), node.meta.get("nn_module_stack")
         if name is None:
             _require(stack, "missing attention site")
-            name = list(stack.values())[-1][0].removeprefix(prefix)
+            name = module_path(list(stack.values())[-1][0]).removeprefix(prefix)
         site, other = policy["sites"].get(name, {}), fx["sites"].get(name, {})
         _require(site.get("kind") == "attention" and site["status"] == "quantized"
                  and {k: v for k, v in site.items() if k != "pack_plans"} ==

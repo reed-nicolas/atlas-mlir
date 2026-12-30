@@ -119,6 +119,21 @@ def product_site(node, turns=(torch.ops.aten.transpose.int,)):
     return tags[0][0] if tags else None
 
 
+def module_path(path):
+    """Strict FX exports can spell numeric submodules as nested getattr calls."""
+    if not path.startswith('getattr('):
+        return path
+    while path.startswith('getattr('):
+        match = re.fullmatch(r"getattr\((.+), '([0-9]+)'\)((?:\.\w+)*)", path)
+        if not match:
+            raise ValueError(f'invalid export module path: {path}')
+        parent, index, suffix = match.groups()
+        path = f'{parent}.{index}{suffix}'
+    if not re.fullmatch(r"L\['self'\](?:\.\w+)+", path):
+        raise ValueError(f'invalid export module path: {path}')
+    return path.removeprefix("L['self'].")
+
+
 def select_units(hw, graph, policy, selected=None):
     """Bind each contraction to its export site and the unit selected for that site."""
     selected = dict(selected or {})
@@ -133,7 +148,7 @@ def select_units(hw, graph, policy, selected=None):
             stack = node.meta.get('nn_module_stack')
             if not stack:
                 raise ValueError(f'{node.name} has no export site')
-            names[node] = list(stack.values())[-1][0]
+            names[node] = module_path(list(stack.values())[-1][0])
     # The export may wrap the model whose modules the policy names.
     first = next(iter(names.values()), '')
     prefixes = {first.removesuffix(site) for site in policy['sites'] if first.endswith(site)} if names else {''}

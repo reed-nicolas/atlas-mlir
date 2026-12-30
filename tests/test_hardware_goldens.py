@@ -135,6 +135,29 @@ def test_units_are_named_without_the_export_wrapper():
         goldens.select_units(hw, module, policy)
 
 
+def test_units_follow_numeric_submodules_in_a_strict_export():
+    hw, graph = goldens.hardware(), torch.fx.Graph()
+    site = 'layers.2.mlp.0.proj'
+    policy = {'accumulate': {}, 'sites': {site: {'weight': {'codes': site + '.codes'}}}}
+    codes = graph.get_attr('wrap.' + site + '.codes')
+    node = graph.call_function(torch.ops.atlas.qlinear.default, (graph.placeholder('x'), 0, codes))
+    stack = node.meta['nn_module_stack'] = {}
+    path = "getattr(getattr(L['self'].wrap.layers, '2').mlp, '0').proj"
+    stack[''] = (path, '')
+    module = SimpleNamespace(graph=graph)
+    assert goldens.select_units(hw, module, policy) == {node.name: (site, 'mxu1')}
+    stack[''] = (path.replace("'2'", "'3'"), '')
+    with pytest.raises(ValueError, match='export wrapper prefix'):
+        goldens.select_units(hw, module, policy)
+    stack[''] = (path.replace("L['self']", "other"), '')
+    with pytest.raises(ValueError, match='invalid export module path'):
+        goldens.select_units(hw, module, policy)
+    stack[''] = (path, '')
+    codes.target = 'wrap.layers.3.mlp.0.proj.codes'
+    with pytest.raises(ValueError, match='weight codes'):
+        goldens.select_units(hw, module, policy)
+
+
 def test_only_a_bias_or_a_residual_add_is_marked_approved():
     hw = goldens.hardware()
     rng = torch.Generator().manual_seed(3)
