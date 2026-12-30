@@ -274,7 +274,7 @@ class ConstantSlots:
     CONSTANTS holds the entry's constant arguments. A constant that two images read in other layouts, or as a tile and in
     the range of a loop, has a slot for each. The slots end at END, and a slot has its address once every launch is added.
     A tile whose rows stand in an input of the program is no part of a launch either, and WHERE has the place of each.
-    ROWS names the public input rows of whole tiles. PACKED says which of their readers fills the shared slot.
+    ROWS identifies a tile by its public input rows or by its host result. PACKED says which reader fills its slot.
     MOVES has what `_can_move` returns for each image, and one that cannot move has no slots.
     """
 
@@ -318,7 +318,7 @@ class ConstantSlots:
         return found
 
     def pack(self, groups, images, placed, end):
-        """Give equal tiles of public inputs one slot after the live ports. Only the first launch fills it."""
+        """Give equal host tiles one slot after the live ports. Only the first launch fills it."""
         self.packed.clear()
         uses, blocked = {}, set()
         for number in sorted(placed):

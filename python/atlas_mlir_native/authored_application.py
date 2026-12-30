@@ -1124,7 +1124,15 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
     if fixed:
         fixed.rows = _input_rows(block, regions, views, {v: slot for v, slot in slots.items() if slot in public})
     standing = _standing(fixed.rows) if fixed else {}
-    if fixed and not share:
+    if fixed and share:
+        # A computed host tile also has one immutable value throughout the invocation. Its SSA result
+        # identifies the packing, even if the driver reuses the host buffer after the first fill.
+        for call in list(block.ops)[:-1]:
+            if symbol(call) in regions:
+                for value in call.results:
+                    if not value.has_one_use():
+                        fixed.rows.setdefault(value, value)
+    elif fixed:
         fixed.rows.clear()
     images = images | {symbol(call): (in_place(images[symbol(call)][0], apart, design), images[symbol(call)][1])
                        for call in list(block.ops)[:-1] if symbol(call) in images
