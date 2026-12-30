@@ -514,7 +514,6 @@ def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(c
         return text.replace(wait, "") if fault == "unwaited" else text.replace(copy, "").replace(wait, copy + wait)
 
     monkeypatch.setattr(authored_application, "_placed_source", last)
-    monkeypatch.setattr(authored_application, "_direct_launches", lambda *args: {})
     cases = [(torch.zeros(32, 32, dtype=torch.bfloat16),) for _ in range(2)]
     for seed, (x,) in enumerate(cases):
         x[31] = torch.randn(32, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(seed))
@@ -949,6 +948,7 @@ class _Apart(torch.nn.Module):
 @pytest.mark.parametrize("again", (False, True))
 def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch, again):
     """AGAIN lets the last launch also read the tile of the first one, where that launch stored it."""
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
     write, launches = authored_application._placed_source, []
 
     def kept(entry, launch, *args, left):
@@ -973,8 +973,54 @@ def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
 
 
+@pytest.mark.parametrize("direct", (False, True))
+def test_a_failed_wait_leaves_the_callers_output_alone_by_default(tmp_path, monkeypatch, direct):
+    """Model a bad halt after the first DMA store to the launch's published destination."""
+    import ctypes as ct
+    from atlas_mlir.exactness.check_model import FixedWindow, build_library
+    from atlas_mlir.exactness.model_runtime import MEMORY, READ, WRITE
+
+    if direct:
+        monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
+    out = _deploy_first(tmp_path, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
+        OrderedDict(linear=torch.nn.Linear(32, 64))))
+    kit = out / "kit"
+    layout = json.loads((kit / "application/deployment.json").read_text())
+    output, = layout["outputs"]
+    image, = layout["provider"]["images"]
+    plan = json.loads((kit / "application" / image["path"]).with_name("execution_plan.json").read_text())
+    address = plan["output_addresses"][0]
+    csr = layout["host_map"]["csr_address"]
+    started = []
+
+    def write(_, at, value):
+        if at == csr + 0x18 and value == 1:
+            started.append(at)
+            ct.memset(address, 0, 32)
+
+    def read(_, at):
+        if at == csr + 4:
+            return len(started)
+        return 3 if started else 5  # Bad halt after start, ECALL before it.
+
+    library = ct.CDLL(str(build_library(kit, tmp_path)[0]))
+    callbacks = READ(read), WRITE(write), MEMORY(), MEMORY()
+    window = FixedWindow(layout["window"]["address"], layout["window"]["bytes"])
+    try:
+        assert library.model_bind(*callbacks) == 0
+        marker = b"\xff" * output["bytes"]
+        ct.memmove(output["address"], marker, len(marker))
+        assert library.model_run() == 5  # ATLAS_HOST_BAD_HALT
+        assert len(started) == 1 and ct.string_at(address, 32) == bytes(32)
+        actual = ct.string_at(output["address"], len(marker))
+        assert actual.count(b"\xff") == len(marker) - (32 if direct else 0)
+    finally:
+        window.close()
+
+
 @pytest.mark.parametrize("tiles", (65, 66))
-def test_a_loop_stores_its_tiles_in_the_public_output(tmp_path, tiles):
+def test_a_loop_stores_its_tiles_in_the_public_output(tmp_path, tiles, monkeypatch):
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
     width = tiles * 32
     out = _deploy_first(tmp_path, shapes=[(32, width)], module=lambda: torch.nn.Sequential(
         OrderedDict(linear=torch.nn.Linear(width, 64))))
@@ -1293,6 +1339,8 @@ class _Alike(torch.nn.Module):
     ids=["cut", "large scale", "direct", "join", "order", "one value"])
 def test_a_fault_that_equal_numbers_hide_is_refused(tmp_path, monkeypatch, fault, module, inputs):
     """The outputs of the fixture and of its flipped byte are right, since rows, inputs, or all numbers are equal."""
+    if fault == "direct":
+        monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
     name = dict(cut="publish_placed", direct="_direct_launches", join="_join_source", order="launch_groups")[fault]
     right, planted = getattr(authored_application, name), []
 

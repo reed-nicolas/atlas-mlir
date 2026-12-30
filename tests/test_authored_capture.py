@@ -37,7 +37,7 @@ from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.image_graph import pack_dense_rows
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import export_capture
+from atlas_mlir_native import authored_application, export_capture
 from atlas_mlir_native.export_capture import (_hardware_outputs, _Reference, _tile_identity, capture, check_recipe,
                                               FrozenLinear, quantizer, resolve_unit)
 from atlas_mlir_native.export_loader import load_export
@@ -498,9 +498,10 @@ def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
             expected[high] = expected[high] & 0xFFF | (address + 0x800) & 0xFFFFF000
             for word in low:
                 expected[word] = expected[word] & 0xFFFFF | (address & 0xFFF) << 20
-        # The four VMEM advances and the offset of the second half in the store routine.
-        for word, advance in ((209, 8), (213, 8), (217, 8), (221, 8), (226, 256)):
-            expected[word] = expected[word] & 0xFFFFF | advance << 20
+        if authored_application.DIRECT_OUTPUT:
+            # The four VMEM advances and the offset of the second half in the store routine.
+            for word, advance in ((209, 8), (213, 8), (217, 8), (221, 8), (226, 256)):
+                expected[word] = expected[word] & 0xFFFFF | advance << 20
         assert placed_words == expected
         moved = {new - arena["address"] for _, new in after if new >= arena["address"]}
         assert moved and max(moved) < arena["bytes"]

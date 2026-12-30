@@ -37,6 +37,7 @@ from .static_quantize import emit_pack
 # A poll takes about 240 host cycles, so the host waits some 24 s for a launch at 500 MHz. IMAGE_MAX_CYCLES
 # bounds a launch in Penguin.
 MAX_POLLS = 50_000_000
+DIRECT_OUTPUT = False
 
 
 def _native_object_flags(triple, ops):
@@ -1117,7 +1118,7 @@ def publish_placed(out, linked, images, regions, arguments, values, case, identi
     The scratchpad window holds the ports of one image at a time, so a launch there keeps one image.
     """
     args = out, linked, images, regions, arguments, values, case, identity, design, clock, onchip, last_steps
-    for direct in (True, False):
+    for direct in ((True, False) if DIRECT_OUTPUT else (False,)):
         try:
             return _placed(*args, share=True, direct_output=direct)
         except _LayoutOverflow:
