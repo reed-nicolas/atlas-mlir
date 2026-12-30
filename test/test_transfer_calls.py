@@ -6,6 +6,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from atlas_mlir.exactness.penguin_model import run_at
+from atlas_mlir_native.launch_link import join_images
 from merlin.contracts import isa, load_design
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,8 +113,6 @@ def written(new):
 
 
 def run(code, **options):
-    from atlas_mlir.exactness.penguin_model import run_at
-
     data = bytes((7 * at + at // 256) % 251 for at in range(8 * SIZE))
     return run_at(code, DRAM, data[:4 * SIZE] + bytes(12 * SIZE), max_cycles=200_000, **options)
 
@@ -693,7 +693,6 @@ def apart(design, words, steps, layout="row_major", runs=0):
 @pytest.mark.parametrize("steps", ({1: 64, 3: 64}, dict.fromkeys(range(4), 1536), {0: 64, 1: 4096, 2: 4096}), ids=str)
 def test_a_tile_is_loaded_where_its_rows_stand(design, steps, layout):
     """The image then stores the same bytes and moves the same ones, and it stores others if the tiles lie a row lower."""
-    from atlas_mlir.exactness.penguin_model import run_at
     from atlas_mlir_native import launch_link
 
     # A jump behind the LUI goes to the word that comes next anyway.
@@ -817,8 +816,13 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
         assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands
 
 
+def without_first_store(design, code):
+    words = unpack(code)
+    words[next(i for i, word in enumerate(words) if word & 0x707f == 0x2023)] = NOP
+    return pack(design, words)
+
+
 def test_public_row_repeated_in_both_column_halves(design, pair):
-    from atlas_mlir.exactness.penguin_model import run_at
     from atlas_mlir_native.launch_link import in_place
     from merlin.runtime.device_image import DeviceImage
 
@@ -838,9 +842,7 @@ def test_public_row_repeated_in_both_column_halves(design, pair):
     assert result.halted and result.halt == "ecall"
     assert memory[4 * SIZE:8 * SIZE] == expected
     assert sum(d["bytes"] for d in result.dma if d["op"] == "load") == 2 * (SIZE + 64)
-    words = unpack(image.code)
-    words[next(i for i, w in enumerate(words) if w & 0x707f == 0x2023)] = 0x13
-    assert check_binary(pack(design, words))["status"] == "REFUSED"
+    assert check_binary(without_first_store(design, image.code))["status"] == "REFUSED"
     assert in_place(original, {4: 0}, design) is original
     ports[0]["layout"] = "row_major"
     assert in_place(original, {0: 0}, design) is original
@@ -849,9 +851,7 @@ def test_public_row_repeated_in_both_column_halves(design, pair):
 
 
 def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
-    from atlas_mlir.exactness.penguin_model import run_at
     from atlas_mlir_native.compact_transfers import live_lines, omitted
-    from atlas_mlir_native.launch_link import join_images
 
     old = called(design, straight(blocks=1)).new
     image = ("tile", old, dict(geometry={"input_base": DRAM},
@@ -886,11 +886,8 @@ def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
         verify(join_images([image], ports, design, wrong))
     with pytest.raises(AssertionError, match="dead lane read"):
         verify(old)
-    stale = unpack(short)
-    line = next(index for index, word in enumerate(stale) if word & 0x707f == 0x2023)
-    stale[line] = 0x13
     with pytest.raises(AssertionError, match="stale byte"):
-        verify(struct.pack(f"<{len(stale)}I", *stale))
+        verify(without_first_store(design, short))
 
     shape = ((True, DRAM + SIZE, SIZE, mask),)
     compact = join_images([image], ports, design, shape)
@@ -900,8 +897,6 @@ def test_short_tile_transfer_preserves_live_bytes_and_checks_padding(design):
 
 @pytest.mark.parametrize("rows", [2, 4, 8])
 def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
-    from atlas_mlir.exactness.penguin_model import run_at
-    from atlas_mlir_native.launch_link import join_images
     from transfer_calls import SLOT, call
 
     def parity(host, local):
@@ -948,19 +943,14 @@ def test_streamed_zero_suffix_matches_full_dma_with_dirty_vmem(design, rows):
     live = [load for load in full if (load[0] - DRAM) % 1024 < rows * 32]
     assert len(live) == len(inputs) * rows
     assert check(new, poison) == live
-    broken = unpack(new)
-    broken[next(i for i, word in enumerate(broken) if word & 0x707f == 0x2023)] = 0x13
     with pytest.raises(AssertionError, match="stale"):
-        check(pack(design, broken), poison)
+        check(without_first_store(design, new), poison)
     if rows > 2:
         with pytest.raises(AssertionError, match="live"):
             check(link([(op, at, n, mask >> (rows // 2)) for op, at, n, mask in specs]), data)
 
 
 def test_short_store_must_preserve_an_in_image_readback(design):
-    from atlas_mlir.exactness.penguin_model import run_at
-    from atlas_mlir_native.launch_link import join_images
-
     output, witness = DRAM + SIZE, DRAM + 2 * SIZE
     # Reload the omitted half-line into scratch and publish it through another port.
     readback = [
@@ -982,9 +972,7 @@ def test_short_store_must_preserve_an_in_image_readback(design):
 
 
 def test_short_store_cannot_skip_a_join_row_equal_to_the_fill(design, tmp_path, monkeypatch):
-    from atlas_mlir.exactness.penguin_model import run_at
     from atlas_mlir_native import authored_application as app
-    from atlas_mlir_native.launch_link import join_images
 
     code = called(design, straight(blocks=1)).new
     src = dict(address=DRAM, bytes=SIZE, dtype="bf16", layout="row_major")

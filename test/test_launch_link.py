@@ -1471,44 +1471,51 @@ def test_lowering_rejects_a_dma_from_a_moved_lui(design):
         launch_link.lowered(image, design)
 
 
-def test_the_kit_reconstructs_a_lowered_image(design, tmp_path, monkeypatch):
+def _placed_kit(design, tmp_path, monkeypatch, image, code, launch, arena=None):
     import json
 
     from atlas_mlir import deploy, deploy_authored
     from merlin.runtime import device_image
 
-    image = program(design, 1, late=SPILL)
     monkeypatch.setattr(device_image, "load_image", lambda *args, **kwargs: image)
     monkeypatch.setattr(deploy_authored, "deployment_design", lambda _: design)
     tile = tmp_path / "application/tiles/0"
     tile.mkdir(parents=True)
-    (tile / "program.bin").write_bytes(launch_link.lowered(image, design))
+    (tile / "program.bin").write_bytes(code)
     program_sha = deploy.digest(tile / "program.bin")
     graph = tmp_path / "application/image-graph.json"
-    graph.write_text(json.dumps({"images": [{"symbol": "loop", "compile_sha256": "image"}]}))
+    members = [dict(symbol=name, compile_sha256="image") for name in launch["images"]]
+    graph.write_text(json.dumps({"images": members}))
     graph_sha = deploy.digest(graph)
-    launch = dict(images=["loop"], lowered=["loop"], steps=[[]], sha256=program_sha,
-                  addresses=[launch_link.port_addresses(image.abi)], strict_memory_sha256=["a", "b"])
+    record = dict(launch, sha256=program_sha, strict_memory_sha256=["a", "b"])
     check = tmp_path / "qualification/check.json"
     check.parent.mkdir()
+    checks = {k: [True] * len(members) for k in ("positive", "strict", "negative", "mismatch", "corrupt")}
     check.write_text(json.dumps(dict(
-        placed=dict(compile_sha256=graph_sha, fixture=0, launch_ceiling=1, launches=[launch],
-                    checks={key: [True] for key in ("positive", "strict", "negative", "mismatch", "corrupt")}),
+        resident=arena, placed=dict(compile_sha256=graph_sha, fixture=0, launch_ceiling=1, launches=[record], checks=checks),
         instruction_images=[dict(sha256=program_sha)], positive=dict(launch_count=1), negative=dict(launch_count=1))))
-    deploy.verify_placed_kit(tmp_path, dict(placed_compile_sha256=graph_sha, fixture=0,
-                                          placed_check_sha256=deploy.digest(check)))
+    return dict(placed_compile_sha256=graph_sha, fixture=0, placed_check_sha256=deploy.digest(check))
+
+
+def test_the_kit_reconstructs_a_lowered_image(design, tmp_path, monkeypatch):
+    from atlas_mlir import deploy
+
+    image = program(design, 1, late=SPILL)
+    launch = dict(images=["loop"], lowered=["loop"], steps=[[]], addresses=[launch_link.port_addresses(image.abi)])
+    status = _placed_kit(design, tmp_path, monkeypatch, image, launch_link.lowered(image, design), launch)
+    deploy.verify_placed_kit(tmp_path, status)
 
 
 @pytest.fixture
 def shared(design):
-    module = ir.parse("""
-func.func private @a(tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
-func.func private @b(tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
-func.func @main(%x: tensor<32x32xbf16>, %y: tensor<32x32xbf16>) -> tensor<32x32xbf16> {
-  %0 = func.call @a(%x, %y) : (tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
-  %1 = func.call @b(%x, %y) : (tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
-  func.return %1 : tensor<32x32xbf16>
-}
+    module = ir.parse(f"""
+func.func private @a({PANEL}, {PANEL}) -> {PANEL}
+func.func private @b({PANEL}, {PANEL}) -> {PANEL}
+func.func @main(%x: {PANEL}, %y: {PANEL}) -> {PANEL} {{
+  %0 = func.call @a(%x, %y) : ({PANEL}, {PANEL}) -> {PANEL}
+  %1 = func.call @b(%x, %y) : ({PANEL}, {PANEL}) -> {PANEL}
+  func.return %1 : {PANEL}
+}}
 """)
     calls = list(ir.entry_function(module).body.block.ops)[:-1]
     image = program(design, 2)
@@ -1565,18 +1572,11 @@ def test_shared_constant_load(design, shared):
 
 @pytest.mark.parametrize("fault", [None, "late", "wait", "address", "overlap", "mutable", "missing"])
 def test_kit_checks_shared_load(design, shared, tmp_path, monkeypatch, fault):
-    import json
-
-    from atlas_mlir import deploy, deploy_authored
-    from merlin.runtime import device_image
+    from atlas_mlir import deploy
 
     calls, images, slots = shared
     launch = link_launch(calls, images, design, slots)
-    monkeypatch.setattr(device_image, "load_image", lambda *args, **kwargs: images["a"][0])
-    monkeypatch.setattr(deploy_authored, "deployment_design", lambda _: design)
-    tile = tmp_path / "application/tiles/0"
-    tile.mkdir(parents=True)
-    record = dict(launch.record, strict_memory_sha256=["a", "b"])
+    record = launch.record
     arena = dict(address=slots.base, bytes=slots.bytes)
     code = bytearray(launch.code)
     prefix = 4 * len(launch_link._prefix(launch.preload))
@@ -1593,19 +1593,7 @@ def test_kit_checks_shared_load(design, shared, tmp_path, monkeypatch, fault):
         arena["address"] -= SLOT_BYTES
     if fault == "missing":
         code = code[prefix:]
-    (tile / "program.bin").write_bytes(code)
-    record["sha256"] = deploy.digest(tile / "program.bin")
-    graph = tmp_path / "application/image-graph.json"
-    members = [dict(symbol=name, compile_sha256="image") for name in launch.symbols]
-    graph.write_text(json.dumps({"images": members}))
-    graph_sha = deploy.digest(graph)
-    check = tmp_path / "qualification/check.json"
-    check.parent.mkdir()
-    checks = {key: [True, True] for key in ("positive", "strict", "negative", "mismatch", "corrupt")}
-    check.write_text(json.dumps(dict(
-        resident=arena, placed=dict(compile_sha256=graph_sha, fixture=0, launch_ceiling=1, launches=[record], checks=checks),
-        instruction_images=[dict(sha256=record["sha256"])], positive=dict(launch_count=1), negative=dict(launch_count=1))))
-    status = dict(placed_compile_sha256=graph_sha, fixture=0, placed_check_sha256=deploy.digest(check))
+    status = _placed_kit(design, tmp_path, monkeypatch, images["a"][0], code, record, arena)
     if fault:
         with pytest.raises(deploy.Refusal, match="invalid shared constant load|placed launch differs"):
             deploy.verify_placed_kit(tmp_path, status)
