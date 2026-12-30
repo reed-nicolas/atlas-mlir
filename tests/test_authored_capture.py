@@ -37,7 +37,7 @@ from atlas_mlir.deploy_placed import PlacedStages
 from atlas_mlir.export_intake import load_saved_program
 from atlas_mlir.image_graph import pack_dense_rows
 from atlas_mlir.torchao import activate
-from atlas_mlir_native import export_capture
+from atlas_mlir_native import authored_application, export_capture
 from atlas_mlir_native.export_capture import (_hardware_outputs, _Reference, _tile_identity, capture, check_recipe,
                                               FrozenLinear, quantizer, resolve_unit)
 from atlas_mlir_native.export_loader import load_export
@@ -448,9 +448,10 @@ def test_the_retained_route_admits_an_export_without_a_selection(two_mlp, tmp_pa
     assert (bundle / "programs/forward/model.mlir").exists()
 
 
-def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path):
+def test_placed_deploy_packages_gate_image(two_mlp, placed, tmp_path, monkeypatch):
     from atlas_mlir.deploy import digest
 
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", True)
     design, captures = placed
     out = deploy(two_mlp.root, out=tmp_path / "deployment")
     for fixture, root in enumerate((out, out / "fixtures/1")):
