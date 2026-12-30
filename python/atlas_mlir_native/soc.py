@@ -130,6 +130,10 @@ def board_program(document):
 
 
 BOARD_PROGRAM = board_program(_DOCUMENT)
+# At 500 MHz 108 products in this window gave wrong results. Keep the margin verified across workloads.
+MATRIX_ISSUE_LIMIT, MATRIX_WINDOW_CYCLES = 83, 6792
+# Per channel, in 500 MHz cycles per 32 bytes at the fastest supported link (200 MHz).
+DMA_CYCLES = {"load": 336, "store": 300, "vmem": 36}
 MXU_FP8_POP = _DOCUMENT["mxu_fp8_pop"]["supported"]
 if type(MXU_FP8_POP) is not bool:
     raise ValueError("SoC declaration requires boolean MXU FP8 pop support")

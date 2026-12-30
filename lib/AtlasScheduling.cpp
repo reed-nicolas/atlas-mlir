@@ -345,7 +345,8 @@ LogicalResult scheduleBlock(const AtlasStream &s, size_t block, bool generated,
   return success();
 }
 
-LogicalResult scheduleStream(ModuleOp module, bool insertDelays, StringRef requested) {
+LogicalResult scheduleStream(ModuleOp module, bool insertDelays, StringRef requested,
+                           unsigned matrixLimit, unsigned matrixWindow) {
   FailureOr<TimingProvider> provider = selectAtlasTimingProvider(module, requested);
   if (failed(provider))
     return failure();
@@ -376,7 +377,8 @@ LogicalResult scheduleStream(ModuleOp module, bool insertDelays, StringRef reque
     after.clear();
   }
   if (failed(writeAtlasStream(module, *stream, order, before, after,
-                              insertDelays ? StringRef(provider->id) : StringRef())))
+                              insertDelays ? StringRef(provider->id) : StringRef(),
+                              matrixLimit, matrixWindow)))
     return failure();
   // The list scheduler spaces work with the built-in provider's graph; a timed result
   // under any other provider must pass that provider's verification.
@@ -393,6 +395,8 @@ struct ScheduleAtlasStreamPass
   Option<bool> insertDelays{*this, "insert-delays",
                            llvm::cl::desc("Insert timing delays after reordering"),
                            llvm::cl::init(true)};
+  Option<unsigned> matrixLimit{*this, "matrix-limit", llvm::cl::init(0)};
+  Option<unsigned> matrixWindow{*this, "matrix-window", llvm::cl::init(0)};
   Option<std::string> provider{*this, "provider",
                                llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else atlas-static-timing)"),
                                llvm::cl::init("")};
@@ -404,7 +408,7 @@ struct ScheduleAtlasStreamPass
   }
 
   void runOnOperation() override {
-    if (failed(scheduleStream(getOperation(), insertDelays, provider.getValue())))
+    if (failed(scheduleStream(getOperation(), insertDelays, provider.getValue(), matrixLimit, matrixWindow)))
       signalPassFailure();
   }
 };
@@ -415,6 +419,9 @@ void mlir::atlas::registerScheduleAtlasStreamPass() {
   PassRegistration<ScheduleAtlasStreamPass>();
 }
 
-std::unique_ptr<Pass> mlir::atlas::createScheduleAtlasStreamPass() {
-  return std::make_unique<ScheduleAtlasStreamPass>();
+std::unique_ptr<Pass> mlir::atlas::createScheduleAtlasStreamPass(unsigned limit, unsigned window) {
+  auto pass = std::make_unique<ScheduleAtlasStreamPass>();
+  pass->matrixLimit = limit;
+  pass->matrixWindow = window;
+  return pass;
 }
