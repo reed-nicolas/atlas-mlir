@@ -61,7 +61,7 @@ def completed(register):
     return NOP | register << 7 | register << 15
 
 
-def routine(command, registers, step=LINE, halves=False):
+def routine(command, registers, step=LINE, halves=False, rows=0):
     """The words that move a block of a multiple of GROUP bytes. They change the last six of the REGISTERS.
 
     A line in DRAM starts STEP bytes after the one before. With HALVES the block is one tile with a row in each line, and
@@ -74,14 +74,17 @@ def routine(command, registers, step=LINE, halves=False):
     def add(rd, rs1, immediate):
         return NOP | rd << 7 | rs1 << 15 | (immediate & 0xFFF) << 20
 
+    if rows:
+        if command != STORE or not halves or step != HALF or not 1 <= rows <= CHANNELS:
+            raise ValueError("short store needs one group of column halves")
     steps = [add(host, host, min(REACH, step - at)) for at in range(0, step, REACH)]
     waits = [_WAIT | channel << 12 for channel in range(CHANNELS)]
     lines = [word for channel, wait in enumerate(waits) for word in (
-        *steps, wait, command | channel << 12 | fields, add(local, local, ahead))][len(steps):]
+        *steps, wait, NOP if rows and channel >= rows else command | channel << 12 | fields, add(local, local, ahead))][len(steps):]
     inner = [*lines, *steps[1:], add(left, left, -GROUP), aimed(_BNE | left << 15, -len(lines) - len(steps)), steps[0]]
     # Once from the first byte, and once more for the upper half of each line. The word behind a branch is in its delay slot.
     return [add(half, 0, HALF), add(host, dram, 0), add(local, vmem, 0), add(again, 0, 1),
-            add(left, size, 0), *inner, add(host, dram, HALF), add(local, vmem, second),
+            add(left, size, GROUP - TILE if rows else 0), *inner, add(host, dram, TILE // 2 if rows else HALF), add(local, vmem, second),
             aimed(_BNE | again << 15, -len(inner) - 3), add(again, 0, 0),
             *waits, _JALR | link << 15 | 1 << 20, NOP]
 
@@ -119,7 +122,10 @@ def _routines(words):
             need(len(body) >= SIZE, pc, "a JAL that links calls no routine")
             registers, *form = routine_form(body, words[pc] >> 7 & 31)
             need(len({0, *registers}) == 10 and form[0], pc, "a JAL that links calls no routine")
-            good = routine(body[6] & STORE, registers, *form)
+            rows = sum((w & 0xFE00007F) == STORE for w in body[:SIZE]) if body[4] >> 20 else 0
+            need(not rows or (body[6] & STORE == STORE and form == [HALF, True] and rows <= CHANNELS),
+                 pc, "a JAL that links calls no routine")
+            good = routine(body[6] & STORE, registers, *form, rows)
             body = body[:len(good)]
             need(body == good, pc, "a JAL that links calls no routine")
         need(all(inside.setdefault(at, first) == first for at in range(first, first + len(body))), pc, "a call goes into a run")

@@ -766,7 +766,19 @@ class PlacedStages:
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
                 strided = {p['address']: (q['step'], p['layout'] == 'bf16_column_halves')
                            for p, q in zip(image.abi['outputs'], abi['outputs'], strict=True) if 'staging' in q}
+                short = launch.store_rows if abi is launch.ports[-1] else 0
                 for address, data in stores:
+                    if short:
+                        part = 32 * short
+                        if len(data) != 2048 or strided:
+                            raise Refusal('short store needs a full BF16 tile')
+                        for offset in (0, 1024):
+                            at = place[address] + offset
+                            half = data[offset:offset + 1024]
+                            initial[at] = bytes(byte ^ 255 for byte in half)
+                            expected[at] = half[:part] + initial[at][part:]
+                            direct.update(range(at, at + part, 32))
+                        continue
                     step, halves = strided.get(address, (0, False))
                     for offset in range(0, len(data), 32 if step else len(data)):
                         at = place[address] + (row_offset(offset, step, halves) if step else 0)
@@ -775,7 +787,8 @@ class PlacedStages:
                             direct.add(at)
                         expected[at] = part
                         initial.setdefault(at, bytes(byte ^ 255 for byte in part))
-                moved += moved_transfers(run['dma'], moves, strided)
+                transfers = moved_transfers(run['dma'], moves, strided)
+                moved += [row for row in transfers if not short or row[0] != 'store' or row[1] in direct]
             for _, port in (*launch.inputs, *launch.relayed):
                 at = port['address']
                 if 'source_rows' in port and packed.get(str(at)) != sha256(initial[at]).hexdigest():

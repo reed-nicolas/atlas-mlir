@@ -25,7 +25,7 @@ from .c_runtime import IMAGE_SECTION, program_array, runtime_headers
 from .deployment_platform import DDR_ALIGNMENT, PARAMETER_SECTION, RESIDENT_SECTION, WINDOW_SECTION
 from .launch_link import (
     KEPT, SLOT_BYTES, ConstantSlots, in_place, launch_groups, link_launch, lower_loops, only_launched, place_launches,
-    symbol)
+    short_stores, symbol)
 from .memory_windows import dma_span_in_window
 from .mixed import digest
 from .mixed_authored import _literals
@@ -1207,6 +1207,21 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         else:
             if index == final and not direct:
                 held = _held_ports(launch.outputs, join)
+                if held and join is not None and join_source is _join_source:
+                    live_rows_by_tile = {}
+                    for tile, (_, _, n, _) in zip(join.arguments, parts[0], strict=True):
+                        live_rows_by_tile[tile] = max(n, live_rows_by_tile.get(tile, 0))
+                    results = group[-1].results
+                    counts = {live_rows_by_tile.get(v) for v in results}
+                    if (len(counts) == 1 and (n := counts.pop()) in range(1, 5)
+                            and all(v in held and v.type.get_shape() == (32, 32)
+                                    and held[v]["layout"] == "bf16_column_halves" and held[v]["bytes"] == 2048
+                                    for v in results)):
+                        try:
+                            member = images[launch.symbols[-1]][0].code
+                            launch = replace(launch, code=short_stores(launch.code, member, n, design), store_rows=n)
+                        except ValueError:
+                            pass
             sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],

@@ -813,3 +813,28 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
     assert routine(0x7B, range(1, 10), far)
     for step, stands in ((32, True), (far, True), (far + 32, False), (0, False), (-32, False)):
         assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+def test_only_live_rows_of_both_column_halves_are_stored(design, pair, rows):
+    from atlas_mlir_native.launch_link import short_stores
+
+    code = short_stores(pair.new, pair.new, rows, design)
+    result, memory = run(code)
+    assert result.halted and result.halt == "ecall"
+    source = memory[:4 * SIZE]
+    half = SIZE // 2
+    expected = b"".join(source[i:i + rows * 32] + bytes(half - rows * 32) for i in range(0, len(source), half))
+    assert memory[4 * SIZE:8 * SIZE] == expected
+    assert sum(d["bytes"] for d in result.dma if d["op"] == "store") == rows * 64 * 4
+    words = unpack(code)
+    words[pair.store + 6] = 0x13
+    assert check_binary(pack(design, words))["status"] == "REFUSED"
+
+
+def test_short_store_refuses_a_partial_port(design):
+    from atlas_mlir_native.launch_link import short_stores
+
+    code = called(design, straight(size=1024)).new
+    with pytest.raises(ValueError, match="full tiles"):
+        short_stores(code, code, 1, design)

@@ -113,7 +113,7 @@ def verify_placed(receipt, compile_sha256, fixture):
 def verify_placed_kit(kit, status):
     from merlin.runtime.device_image import load_image
 
-    from atlas_mlir_native.launch_link import in_place, join_images, lowered
+    from atlas_mlir_native.launch_link import in_place, join_images, lowered, short_stores
     from .deploy_authored import deployment_design
 
     check = kit / 'qualification/check.json'
@@ -137,6 +137,8 @@ def verify_placed_kit(kit, status):
             words = [(symbol, lowered(image, design) if symbol in launch.get('lowered', ()) else image.code, image.abi)
                      for symbol, image in members]
             code = join_images(words, launch['addresses'], design)
+            if 'store_rows' in launch:
+                code = short_stores(code, words[-1][1], launch['store_rows'], design)
         except (KeyError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
         if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:

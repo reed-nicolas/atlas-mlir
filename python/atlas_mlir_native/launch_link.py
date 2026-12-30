@@ -43,6 +43,8 @@ class Launch:
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
     lowered: tuple = ()  # Images that use bank 1 in place of bank 3.
 
+    store_rows: int = 0  # Live prefix of every column half stored by the final member, or zero for full tiles.
+
     @property
     def stored(self):
         return [port for abi in self.ports for port in abi["outputs"] if port["address"] not in self.kept]
@@ -53,7 +55,8 @@ class Launch:
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
                         [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                         for abi in self.ports],
-                    lowered=list(self.lowered), sha256=sha256(self.code).hexdigest())
+                    lowered=list(self.lowered), sha256=sha256(self.code).hexdigest(),
+                    **({"store_rows": self.store_rows} if self.store_rows else {}))
 
 
 def _signed(value, bits=32):
@@ -776,6 +779,52 @@ def port_moves(abi, addresses):
     """Return (address, bytes, new address) for each port of an image that moves to ADDRESSES."""
     ports = [port for role in ("inputs", "outputs") for port in abi[role]]
     return [(port["address"], port["bytes"], address) for port, address in zip(ports, addresses, strict=True)]
+
+
+def short_stores(code, member, rows, design):
+    """Store just the first group of live rows in each half of the last image's result tiles."""
+    transfer = _tool("transfer_calls")
+    if type(rows) is not int or not 1 <= rows <= transfer.CHANNELS:
+        raise ValueError("short store needs a live prefix within one group")
+
+    def stores(raw):
+        moves = []
+        _walk(raw, {"geometry": {"input_base": VMEM_BUS_BASE}}, design, moves=moves)
+        return [(at, address, size) for at, address, kind, size in moves if kind.startswith("DMA_STORE")]
+
+    original = code[-len(member):]
+    before = stores(original)
+    expected = []
+    for i in range(0, len(before), 64):
+        start, base, _ = before[i]
+        block = before[i:i + 64]
+        order = (d for half in (0, 32) for d in range(half, 2048, 64))
+        if start is None or block != [(start + d, base + d, 32) for d in order]:
+            raise ValueError("short store needs full tiles")
+        expected.extend((start + h + d, base + h + d, 32) for h in (0, 1024) for d in range(0, 32 * rows, 32))
+
+    words = [w for w, in struct.iter_unpack("<I", original)]
+    calls, inside = transfer._routines(words)
+    touched = set()
+    for pc, start in calls.items():
+        if words[pc + 1] == transfer.NOP or start in touched or words[start + 6] & transfer.STORE != transfer.STORE:
+            continue
+        registers, step, halves = transfer.routine_form(words[start:], words[pc] >> 7 & 31)
+        if step != transfer.LINE or halves:
+            raise ValueError("short store needs a dense port")
+        words[start:start + transfer.SIZE] = transfer.routine(transfer.STORE, registers, transfer.HALF, True, rows)
+        touched.add(start)
+    if not touched or any(w & 0xFE00007F == transfer.STORE and inside.get(pc) not in touched
+                          for pc, w in enumerate(words)):
+        raise ValueError("short store needs dedicated transfer routines")
+    last = struct.pack(f"<{len(words)}I", *words)
+    if not expected or stores(last) != expected:
+        raise ValueError("short store changed the live rows")
+    if _tool("check_dma_ring").check_binary(last)["status"] != "PASS":
+        raise ValueError("short store failed DMA order check")
+    result = code[:-len(member)] + last
+    _tool("check_delay_floors").require_floors(design, result, "short stores")
+    return result
 
 
 def join_images(images, addresses, design):
