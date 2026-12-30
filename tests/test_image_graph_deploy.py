@@ -133,6 +133,15 @@ def cumsum(tmp_path_factory):
     return _cumsum(tmp_path_factory.mktemp("mlp_cumsum_mlp") / "source", 0)
 
 
+@pytest.mark.parametrize("field", ["outputs_bit_exact", "cpu_golden_bit_exact"])
+def test_placement_refuses_an_inexact_output_even_when_merlin_accepts_it(field):
+    check = dict(ok=True, outputs_bit_exact=[True, True], cpu_golden_bit_exact=[True, True])
+    deploy_placed.require_exact_outputs(check)
+    check[field][1] = False
+    with pytest.raises(Refusal, match="placed outputs differ"):
+        deploy_placed.require_exact_outputs(check)
+
+
 def test_a_cumsum_along_the_rows_joins_both_images(tmp_path):
     out = deploy(_cumsum(tmp_path / "source", -1).root, out=tmp_path / "deployment")
     for record in exact(out, out / "fixtures/1"):

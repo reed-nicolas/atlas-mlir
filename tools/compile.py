@@ -22,6 +22,7 @@ from check_delay_floors import _registers, _SCALAR_STORES, _vmem_ranges, decode_
 from check_dma_ring import check_binary
 from merlin.compiler.frontend.ir import context as ir_context, op_name, parse, print_generic
 from merlin.compiler.interface import verify
+from merlin.compiler.interface.elementwise import recognize
 from merlin.compiler.interface.tiles import PINS, REUSE, contract_digest, recipe_members
 from merlin.contracts import isa, load_design
 from merlin.contracts.isa.policy import forbidden
@@ -49,6 +50,18 @@ from atlas_mlir.toolchain import bin_dir
 from atlas_mlir_native import launch_link, virtual_gather
 from atlas_mlir_native.soc import MXU_FP8_POP, SOC
 from atlas_mlir_native.tile_abi import TileABI
+
+
+def lane_contract(dispatch, design):
+    mapping = design.software["elementwise_mappings"][dispatch.mapping]
+    arithmetic = design.numerics["elementwise"][mapping["semantics"]]
+    return recognize(dispatch.block, arithmetic["operations"]), arithmetic["rounding"]
+
+
+def immediate_index(lane):
+    if lane.immediate_bits is None:
+        return None
+    return lane.operands.index(None) if hasattr(lane, "operands") else lane.immediate_index
 
 
 def checked_input(source: Path, context: dict):
@@ -121,10 +134,10 @@ def checked_input(source: Path, context: dict):
     for vector in vectors:
         instruction = vector_bindings[vector.mapping]["instruction"]["id"]
         expected[instruction] += 1
-        operation = vector.elementwise()
+        operation, _ = lane_contract(vector, design)
         site = vector.function.sym_name.data
         if operation.operation in BINARY_KINDS:
-            index = operation.immediate_index
+            index = immediate_index(operation)
             binary_sites[site] = instruction, index, operation.immediate_bits
             if index is not None:
                 # Equal scale factors and binary literals share the first load of their bits.
@@ -231,7 +244,7 @@ def mxu0_operands(module, tiles, vectors, design):
     return domain | {"inputs": sorted(inputs), "packs": sorted(sources)}
 
 
-def lower_placed_tiles(text, mappings):
+def lower_placed_tiles(text, mappings, design=None):
     from merlin.compiler.frontend.ir import entry_function
     from merlin.compiler.placement import outlined
     from merlin.compiler.schedule import program
@@ -265,7 +278,13 @@ def lower_placed_tiles(text, mappings):
         tile, attrs, inputs = dispatch.mapping, {}, list(op.operands)
         location = op.location
         if dispatch.is_elementwise:
-            lane = dispatch.elementwise()
+            if design is None:
+                lane = dispatch.elementwise()
+                rounding = getattr(lane, "rounding", None)
+            else:
+                lane, rounding = lane_contract(dispatch, design)
+            if hasattr(lane, "operands") and lane.immediate_bits is None:
+                inputs = [inputs[i] for i in lane.operands]
             location = NameLoc(StringAttr(dispatch.function.sym_name.data), UnknownLoc())
             named_vectors = True
             if lane.operation in BINARY_KINDS and not (tile == "bias" and lane.immediate_bits is None and len(inputs) == 2):
@@ -275,7 +294,7 @@ def lower_placed_tiles(text, mappings):
                     splat = context.get_op("atlas_tile.splat").create(result_types=op.result_types,
                         attributes={"bits": IntegerAttr(lane.immediate_bits, i32)}, location=location)
                     op.parent_block().insert_op_before(splat, op)
-                    inputs.insert(lane.immediate_index, splat.results[0])
+                    inputs.insert(immediate_index(lane), splat.results[0])
                 elif len(inputs) == 1:
                     inputs *= 2
             elif tile == "pack_fp8":
@@ -285,7 +304,7 @@ def lower_placed_tiles(text, mappings):
             elif lane.operation in ("row_max_total_broadcast", "row_sum_f32_tree_broadcast"):
                 attrs["kind"] = StringAttr("row_max" if lane.operation == "row_max_total_broadcast" else "row_sum")
                 tile = "reduce"
-            elif lane.rounding == "table":
+            elif rounding == "table":
                 attrs["kind"] = StringAttr("recip" if lane.operation == "reciprocal" else lane.operation)
                 tile = "unary"
         elif dispatch.is_move:
@@ -706,7 +725,7 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
 
         group = None
         if placed:
-            tile_ir, group = lower_placed_tiles(text, mappings)
+            tile_ir, group = lower_placed_tiles(text, mappings, design)
             (work / "tile.mlir").write_text(tile_ir)
             passes.append("convert-merlin-input-to-atlas-tile")
         else:
