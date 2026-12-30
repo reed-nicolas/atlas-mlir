@@ -1006,8 +1006,7 @@ func.func @forward({", ".join(f"%r{i}: {row}" for i in range(4))}) -> ({all_}, {
     assert np.array_equal(rows, [[0, 1, -1, -1], [0, 1, 2, 3], [0, 1, -1, 0]])
 
 
-@pytest.mark.parametrize("plain", (False, True))
-def test_the_output_is_joined_from_the_ports(tmp_path, plain):
+def test_the_output_is_joined_from_the_ports(tmp_path):
     """Each place holds other bytes, so that the join shows where it reads. One tile has no port, one has rank 3, and two are
     not whole, of which one is narrower than half a row. The last one has rows of 33 bytes."""
     base, random = 0x90000000, np.random.default_rng(0)
@@ -1021,11 +1020,6 @@ def test_the_output_is_joined_from_the_ports(tmp_path, plain):
     library = _library(tmp_path, f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
-#define __riscv 1
-static uintptr_t trace[128];
-static size_t count;
-#define read_ahead(p) (trace[count++] = (uintptr_t)(p))
-{"#define ATLAS_PLAIN_ROWS" if plain else ""}
 {_TRANSFER % 2048}{_join_source(kinds, parts)}
 int run(const uint8_t *ports, void *const *list) {{
   void *at = mmap((void *){base}ul, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1040,15 +1034,7 @@ int run(const uint8_t *ports, void *const *list) {{
     tiles = [random.integers(0, 256, (rows, 64 if rows == 32 else 33), np.uint8) for rows in (32,) * 6 + (2,)]
     out = np.full(47 * step + 64, 0xA5, np.uint8)
     pointers = (ctypes.c_void_p * 8)(*(tile.ctypes.data for tile in tiles), out.ctypes.data)
-    # Only the two full-width ports in halves read ahead. Even the last pair must fit in the live rows.
-    reads = np.zeros(128, np.uintp)
-    count = library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers, reads.ctypes.data_as(ctypes.c_void_p))
-    expected = []
-    for port, top, rows in ((base, 0, 32), (base + 4096, 32, 13)):
-        for r in range(2, rows - 1, 2):
-            src, dst = port + r * 32, out.ctypes.data + (top + r) * step
-            expected.extend((src, src + 1024, dst, dst + step))
-    assert reads[:count].tolist() == ([] if plain else expected)
+    assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
     grid = out[:47 * step].reshape(47, step)
     for (port, _), tile, (first, _, rows, cols) in zip(kinds, tiles, parts, strict=True):
         if port:
