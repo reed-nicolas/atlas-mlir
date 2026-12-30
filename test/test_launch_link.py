@@ -1488,3 +1488,109 @@ def test_the_kit_reconstructs_a_lowered_image(design, tmp_path, monkeypatch):
         instruction_images=[dict(sha256=program_sha)], positive=dict(launch_count=1), negative=dict(launch_count=1))))
     deploy.verify_placed_kit(tmp_path, dict(placed_compile_sha256=graph_sha, fixture=0,
                                           placed_check_sha256=deploy.digest(check)))
+
+
+@pytest.fixture
+def shared(design):
+    module = ir.parse("""
+func.func private @a(tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
+func.func private @b(tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
+func.func @main(%x: tensor<32x32xbf16>, %y: tensor<32x32xbf16>) -> tensor<32x32xbf16> {
+  %0 = func.call @a(%x, %y) : (tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
+  %1 = func.call @b(%x, %y) : (tensor<32x32xbf16>, tensor<32x32xbf16>) -> tensor<32x32xbf16>
+  func.return %1 : tensor<32x32xbf16>
+}
+""")
+    calls = list(ir.entry_function(module).body.block.ops)[:-1]
+    image = program(design, 2)
+    image.abi["loop"] = dict(input_base=BASE, input_bytes=SLOT_BYTES)
+    images, moves = {"a": (image, None), "b": (image, None)}, {}
+    slots = launch_link.ConstantSlots(calls[0].arguments, 0xC0000000, moves)
+    assert launch_groups(calls, images, 1 << 17, design, moves, slots) == [calls]
+    slots.add(calls, images)
+    return calls, images, slots
+
+
+def test_shared_constant_load(design, shared):
+    calls, images, slots = shared
+    launch = link_launch(calls, images, design, slots)
+    assert launch.preload == (slots.base, 0, SLOT_BYTES)
+    assert launch.record["preload"] == list(launch.preload)
+    body = launch.code[4 * len(launch_link._prefix(launch.preload)):]
+    assert [a for op, a in transfers(design, body) if op == "DMA_LOAD_ANY"] == [KEPT.start, KEPT.start + 2048] * 2
+    slots.kept = {object(): KEPT.start}
+    assert not link_launch(calls, images, design, slots).preload
+
+
+@pytest.mark.parametrize("fault", [None, "late", "wait", "address", "overlap", "mutable", "missing"])
+def test_kit_checks_shared_load(design, shared, tmp_path, monkeypatch, fault):
+    import json
+
+    from atlas_mlir import deploy, deploy_authored
+    from merlin.runtime import device_image
+
+    calls, images, slots = shared
+    launch = link_launch(calls, images, design, slots)
+    monkeypatch.setattr(device_image, "load_image", lambda *args, **kwargs: images["a"][0])
+    monkeypatch.setattr(deploy_authored, "deployment_design", lambda _: design)
+    tile = tmp_path / "application/tiles/0"
+    tile.mkdir(parents=True)
+    record = dict(launch.record, strict_memory_sha256=["a", "b"])
+    arena = dict(address=slots.base, bytes=slots.bytes)
+    code = bytearray(launch.code)
+    prefix = 4 * len(launch_link._prefix(launch.preload))
+    if fault == "wait":
+        struct.pack_into("<I", code, prefix - 12, launch_link._tool("transfer_calls").NOP)
+    if fault == "late":
+        code = code[prefix:] + code[:prefix]
+    if fault == "address":
+        code[5] ^= 0x10
+    if fault == "overlap":
+        record["preload"][1] = 32 * SLOT_BYTES * 4
+        struct.pack_into("<I", code, 8, 32 * SLOT_BYTES | 0x137)
+    if fault == "mutable":
+        arena["address"] -= SLOT_BYTES
+    if fault == "missing":
+        code = code[prefix:]
+    (tile / "program.bin").write_bytes(code)
+    record["sha256"] = deploy.digest(tile / "program.bin")
+    graph = tmp_path / "application/image-graph.json"
+    members = [dict(symbol=name, compile_sha256="image") for name in launch.symbols]
+    graph.write_text(json.dumps({"images": members}))
+    graph_sha = deploy.digest(graph)
+    check = tmp_path / "qualification/check.json"
+    check.parent.mkdir()
+    checks = {key: [True, True] for key in ("positive", "strict", "negative", "mismatch", "corrupt")}
+    check.write_text(json.dumps(dict(
+        resident=arena, placed=dict(compile_sha256=graph_sha, fixture=0, launch_ceiling=1, launches=[record], checks=checks),
+        instruction_images=[dict(sha256=record["sha256"])], positive=dict(launch_count=1), negative=dict(launch_count=1))))
+    status = dict(placed_compile_sha256=graph_sha, fixture=0, placed_check_sha256=deploy.digest(check))
+    if fault:
+        with pytest.raises(deploy.Refusal, match="invalid shared constant load|placed launch differs"):
+            deploy.verify_placed_kit(tmp_path, status)
+    else:
+        deploy.verify_placed_kit(tmp_path, status)
+
+
+@pytest.mark.parametrize("blocked", ["padding", "one", "output", "space", "cycles", "live", "different"])
+def test_shared_load_needs_a_safe_dense_range(design, shared, blocked):
+    calls, images, slots = shared
+    image = images["a"][0]
+    rows = [[slots.base, slots.base + 2048, BASE]] * 2
+    if blocked == "padding":
+        image.abi["inputs"][1]["bytes"] -= 32
+    if blocked == "one":
+        rows = rows[:1]
+    if blocked == "output":
+        rows[0][-1] = slots.base
+    if blocked == "space":
+        image.code *= 2048
+    if blocked == "cycles":
+        image.abi["loop"]["cycles"] = launch_link.IMAGE_MAX_CYCLES // 2 - 1
+    if blocked == "live":
+        word = isa.encode(design.isa["instructions"], "ADDI", dict(rd=10, rs1=1, immediate=1))
+        image.code = struct.pack("<I", word) + image.code
+    if blocked == "different":
+        rows[1] = [BASE + SLOT_BYTES, BASE + SLOT_BYTES + 2048, BASE]
+    members = [(str(i), image.code, image.abi) for i in range(len(rows))]
+    assert not launch_link.shared_constants(members, rows, design, slots.base, slots.bytes)
