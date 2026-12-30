@@ -103,9 +103,9 @@ void verifyTimedStream(OpPassManager &pm) {
 
 // The stream scheduler reorders each block and inserts the delays its order
 // needs.
-void buildTimeStage(OpPassManager &pm, bool mandatory = false) {
+void buildTimeStage(OpPassManager &pm, const AtlasCompileOptions &options, bool mandatory = false) {
   insertDMAWaits(pm);
-  pm.addPass(createScheduleAtlasStreamPass());
+  pm.addPass(createScheduleAtlasStreamPass(options.matrixLimit, options.matrixWindow));
   if (mandatory)
     pm.addPass(std::make_unique<FinalizeAtlasMandatoryCompilationPass>());
   else
@@ -119,7 +119,7 @@ void mlir::atlas::buildAtlasCompilePipeline(OpPassManager &pm,
   buildScheduleStage(pm, options.enhancedVirtualScheduling);
   buildSpillStage(pm, /*scheduled=*/true, options);
   buildLowerStage(pm, options);
-  buildTimeStage(pm, /*mandatory=*/true);
+  buildTimeStage(pm, options, /*mandatory=*/true);
 }
 
 void mlir::atlas::buildAtlasCompileUnscheduledPipeline(
@@ -132,7 +132,7 @@ void mlir::atlas::buildAtlasCompileUnscheduledPipeline(
   buildSpillStage(pm, /*scheduled=*/false, options);
   buildLowerStage(pm, options);
   insertDMAWaits(pm);
-  pm.addPass(createInsertAtlasDelaysPass());
+  pm.addPass(createInsertAtlasDelaysPass(options.matrixLimit, options.matrixWindow));
   pm.addPass(std::make_unique<FinalizeAtlasMandatoryCompilationPass>());
 }
 
@@ -164,8 +164,8 @@ void mlir::atlas::registerAtlasCompilePipelines() {
       "atlas-compile-lower",
       "atlas-compile stage 4: allocate and lower to machine IR",
       buildLowerStage);
-  PassPipelineRegistration<>(
+  PassPipelineRegistration<AtlasCompileOptions>(
       "atlas-compile-time",
       "atlas-compile stage 5: insert DMA waits, stream-schedule and verify timing",
-      [](OpPassManager &pm) { buildTimeStage(pm); });
+      [](OpPassManager &pm, const AtlasCompileOptions &options) { buildTimeStage(pm, options); });
 }

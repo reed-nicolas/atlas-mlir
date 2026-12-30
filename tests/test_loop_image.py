@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from atlas_mlir.image_graph import HELD_LINES, TOO_LARGE
 from atlas_mlir.toolchain import bin_dir
+from atlas_mlir_native.soc import MATRIX_ISSUE_LIMIT, MATRIX_WINDOW_CYCLES
 from atlas_mlir_native.launch_link import _can_move, _keep, join_images, move_ports, port_addresses, port_moves
 from merlin.compiler.frontend import ir
 from merlin.contracts import isa, load_design
@@ -123,9 +124,10 @@ def design():
     return load_design(Path(os.environ.get("ATLAS_MERLIN_SPEC", ROOT.parent / "merlin/examples/designs/atlas/spec")))
 
 
-def image(directory, virtual):
+def image(directory, virtual, *, paced=True):
     (directory / "loop.mlir").write_text(virtual)
-    for source, dest, name in (("loop.mlir", "whole.mlir", "atlas-compile=mxu-pack-relayout=false"),
+    options = f" matrix-limit={MATRIX_ISSUE_LIMIT} matrix-window={MATRIX_WINDOW_CYCLES}" if paced else ""
+    for source, dest, name in (("loop.mlir", "whole.mlir", "atlas-compile=mxu-pack-relayout=false" + options),
                                ("whole.mlir", "machine.mlir", "load-atlas-lines")):
         subprocess.run([bin_dir(ROOT) / "atlas-opt", source, f"--{name}", "-o", dest], cwd=directory, check=True)
     # Every run of loads into slots becomes a loop of half lines. None may keep its whole tiles unnoticed.
@@ -189,6 +191,21 @@ def test_a_round_loads_its_streamed_tiles_four_lines_at_a_time(tmp_path, shape):
     # Finish each group of four lines before starting the next.
     assert [event["addr"] - loop["streamed_base"] for event in timing["dma"] if event["bytes"] == 32 and event["op"] == "load"] == [
         base + upper + 64 * line for base in range(0, rounds * lines * 64, 256) for upper in (0, 32) for line in range(4)]
+
+
+def test_a_dense_round_limits_matrix_issues(tmp_path):
+    from atlas_mlir.deploy import Refusal
+    from atlas_mlir.deploy_placed import check_matrix_window
+    from atlas_mlir.exactness.penguin_model import run_program
+
+    tile_ir = rectangle(4, 5, 64, bias="residual")
+    virtual, abi = lower(tmp_path, tile_ir)
+    code = image(tmp_path, virtual)
+    native.check_loop(tile_ir, code, abi)
+    check_matrix_window(run_program(code, trace=True), code, design())
+    unsafe = image(tmp_path, virtual, paced=False)
+    with pytest.raises(Refusal, match="exceeds 83 matrix issues in 6792 cycles"):
+        check_matrix_window(run_program(unsafe, trace=True), unsafe, design())
 
 
 def test_every_round_of_a_loop_fills_the_same_slots_also_after_a_move(tmp_path):

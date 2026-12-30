@@ -202,7 +202,8 @@ LogicalResult timeBlock(const AtlasStream &s, size_t block,
   return success();
 }
 
-LogicalResult insertDelays(ModuleOp module, StringRef requested) {
+LogicalResult insertDelays(ModuleOp module, StringRef requested,
+                           unsigned matrixLimit, unsigned matrixWindow) {
   FailureOr<TimingProvider> provider = selectAtlasTimingProvider(module, requested);
   if (failed(provider))
     return failure();
@@ -216,7 +217,7 @@ LogicalResult insertDelays(ModuleOp module, StringRef requested) {
       return failure();
   std::vector<size_t> order(stream->ops.size());
   std::iota(order.begin(), order.end(), 0);
-  return writeAtlasStream(module, *stream, order, before, after, provider->id);
+  return writeAtlasStream(module, *stream, order, before, after, provider->id, matrixLimit, matrixWindow);
 }
 
 struct InsertAtlasDelaysPass
@@ -224,6 +225,8 @@ struct InsertAtlasDelaysPass
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InsertAtlasDelaysPass)
   InsertAtlasDelaysPass() = default;
   InsertAtlasDelaysPass(const InsertAtlasDelaysPass &other) : PassWrapper(other) {}
+  Option<unsigned> matrixLimit{*this, "matrix-limit", llvm::cl::init(0)};
+  Option<unsigned> matrixWindow{*this, "matrix-window", llvm::cl::init(0)};
   Option<std::string> provider{*this, "provider",
                                llvm::cl::desc("Registered timing provider id (default: the retained atlas.timing_provider, else atlas-static-timing)"),
                                llvm::cl::init("")};
@@ -235,7 +238,7 @@ struct InsertAtlasDelaysPass
   }
 
   void runOnOperation() override {
-    if (failed(insertDelays(getOperation(), provider.getValue())))
+    if (failed(insertDelays(getOperation(), provider.getValue(), matrixLimit, matrixWindow)))
       signalPassFailure();
   }
 };
@@ -246,6 +249,9 @@ void mlir::atlas::registerInsertAtlasDelaysPass() {
   PassRegistration<InsertAtlasDelaysPass>();
 }
 
-std::unique_ptr<Pass> mlir::atlas::createInsertAtlasDelaysPass() {
-  return std::make_unique<InsertAtlasDelaysPass>();
+std::unique_ptr<Pass> mlir::atlas::createInsertAtlasDelaysPass(unsigned limit, unsigned window) {
+  auto pass = std::make_unique<InsertAtlasDelaysPass>();
+  pass->matrixLimit = limit;
+  pass->matrixWindow = window;
+  return pass;
 }
