@@ -9,7 +9,9 @@ from math import prod
 
 import numpy as np
 
-from .launch_link import SLOT_BYTES as SPACING  # A product image can share each tile's address.
+from atlas_mlir.exactness.penguin_model import VMEM_BYTES
+
+from .launch_link import SLOT_BYTES as SPACING
 from .virtual_quantizer import BF16, FP8, PORT, SLOT, STATE, Builder, _port
 
 CODES = PORT // 2  # the bytes of one tile of codes
@@ -344,7 +346,10 @@ def program(entry, base, window, scale, dense, limits):
     """Gather FP8 codes directly, or PACK BF16 tiles from DENSE rows or column halves before gathering."""
     (count, rows, columns), (stride, _), (_, width) = window.tiles, window.stride, window.padded
     plane, spreads, flat = prod(window.padded), window.spread, window.column_major
-    spacing, step = (SPACING, CODES) if flat else (PORT, SPACING)
+    spacing = SPACING if flat else PORT
+    # Prefer whole slots for readers with only a LUI. Pack the range if that makes it fit in VMEM.
+    tiles = rows * columns
+    step = CODES if flat or tiles * CODES <= VMEM_BYTES < tiles * SPACING else SPACING
     out = base + -(-count * spacing // SPACING) * SPACING
     b = Program()
     c = b.constant

@@ -80,6 +80,17 @@ def test_every_code_reaches_its_place(tmp_path, window, dense):
     assert len(walked) == len(abi["inputs"]) + len(abi["outputs"])
 
 
+def test_gather_packs_a_range_that_would_exceed_vmem():
+    slot, tile = launch_link.SLOT_BYTES, virtual_gather.CODES
+    wide, packed = launch_link.VMEM_BYTES // slot, launch_link.VMEM_BYTES // tile
+    for count, step in ((wide, slot), (wide + 1, tile), (packed, tile), (packed + 1, slot)):
+        window = Window(1, (count, 32), (1, 1), (1, 1), (0, 0), (1, 1))
+        _, abi = virtual_gather.program("forward", BASE, window, SCALE, True, LIMITS)
+        start = abi["loop"]["output_base"]
+        assert abi["loop"]["output_bytes"] == count * step
+        assert [p["address"] for p in abi["outputs"]] == [start + i * step for i in range(count)]
+
+
 def test_the_limits_of_an_image_are_those_of_the_design_and_the_native_compiler():
     assert virtual_gather.limits(design) == LIMITS
 
