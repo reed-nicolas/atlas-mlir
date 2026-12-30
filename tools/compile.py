@@ -675,16 +675,22 @@ def lower_live(text, base, offset):
 RETAIN_SUMS = " retain-sums=true"
 
 
-def spill_frame_full(error):
-    return error.returncode == 1 and "budget=spill-frame-words," in (error.stderr or "")
+def capacity_refusal(error):
+    """Only retry the resource limits for which the image planner would cut the image again."""
+    if error.returncode != 1:
+        return False
+    from atlas_mlir.image_graph import TOO_LARGE
+
+    reasons = [line.partition("error: ")[2] for line in (error.stderr or "").splitlines() if "error: " in line]
+    return bool(reasons) and all(TOO_LARGE.search(reason) for reason in reasons)
 
 
 def allocate_product_loop(convert):
-    """Try retaining BF16 sums. Only a full spill frame warrants another order with the same loads."""
+    """Try retaining BF16 sums. On a capacity refusal, retry in K-major order with the same loads."""
     try:
         return convert(RETAIN_SUMS)
     except subprocess.CalledProcessError as error:
-        if not spill_frame_full(error):
+        if not capacity_refusal(error):
             raise
     return convert("")
 
@@ -712,11 +718,12 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         (work / "input.mlir").write_text(text)
         passes = []
 
-        def lower(src, dest, names, flags=(), handled=()):
+        def lower(src, dest, names, flags=(), retry=False):
             debug_info = ["--mlir-print-debuginfo"] if pack_scales or binary_sites or transposes else []
             run = subprocess.run([opt, *flags, *debug_info, *(f"--{name}" for name in names),
                                   src, "-o", dest], cwd=work, stderr=subprocess.PIPE, text=True)
-            if run.returncode not in handled:  # An answered refusal stays out, since the planner reads its code.
+            # An answered refusal stays out, since the planner reads its code.
+            if not (retry and capacity_refusal(run)):
                 sys.stderr.write(run.stderr)
             run.check_returncode()
             passes.extend(name.partition("=")[0] for name in names)
@@ -776,19 +783,17 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
             if product and not order and lower_tile(order) != abi:
                 raise ValueError("changing the order of a product loop changed its ABI")
             lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
-            try:
-                lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], handled=[1] * (slotted or bool(order)))
-            except subprocess.CalledProcessError as error:
-                if order and spill_frame_full(error):
-                    raise
-                if slotted and error.returncode == 1:  # a refusal, and no crash
-                    return error.stderr.partition("error: ")[2].partition("\n")[0]
-                if order and error.returncode == 1:
-                    sys.stderr.write(error.stderr)
-                raise
+            lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], retry=slotted or bool(order))
 
-        why = allocate_product_loop(convert) if product else convert("")
-        if why is not None:
+        try:
+            if product:
+                allocate_product_loop(convert)
+            else:
+                convert("")
+        except subprocess.CalledProcessError as error:
+            if not slotted or not capacity_refusal(error):
+                raise
+            why = error.stderr.partition("error: ")[2].partition("\n")[0]
             return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
         abi["geometry"] = asdict(geometry)
         if operands is not None:

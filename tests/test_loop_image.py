@@ -308,8 +308,15 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
     limits = json.loads(subprocess.check_output([bin_dir(ROOT) / "atlas-emit", "--tile-abi"]))
     steps = math.isqrt(limits["max_work"]) // (11 * held + 6)
     assert held <= HELD_LINES and held * (steps + 5) * limits["register_bytes"] <= limits["loop_spill_window_bytes"]
-    tile_ir = rectangle(held + 1, held, steps, bias=bias, relu=True)
+    check_product_order(tmp_path, held, steps, bias)
 
+
+def test_a_round_that_exhausts_working_registers_retries_in_k_order(tmp_path):
+    check_product_order(tmp_path, 12, 26, False)
+
+
+def check_product_order(tmp_path, held, steps, bias):
+    tile_ir = rectangle(held + 1, held, steps, bias=bias, relu=True)
     attempts = []
 
     def convert(order):
@@ -324,8 +331,12 @@ def test_the_most_held_tiles_that_the_planner_takes_compile(tmp_path, held, bias
         assert (tmp_path / "virtual.mlir").read_text().count('"atlas.virtual_dma_load_slot"') == steps
 
 
-@pytest.mark.parametrize("code, reason", [(1, "budget=imem-bytes,"), (-9, "budget=spill-frame-words,")])
-def test_another_refusal_or_crash_does_not_retry_the_product_order(code, reason):
+@pytest.mark.parametrize("code, reason", [
+    (1, "error: invalid operand"),
+    (1, "error: invalid operand\nnote: another operation (budget=spill-frame-words, limit=1, used=1)"),
+    (-9, "error: no registers (budget=working-registers, limit=15, used=14)"),
+])
+def test_an_error_or_crash_does_not_retry_the_product_order(code, reason):
     def convert(order):
         assert order == native.RETAIN_SUMS
         raise subprocess.CalledProcessError(code, "atlas-opt", stderr=reason)
