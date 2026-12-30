@@ -1020,21 +1020,34 @@ def test_the_output_is_joined_from_the_ports(tmp_path):
     library = _library(tmp_path, f"""#define _GNU_SOURCE
 #include <sys/mman.h>
 #include "atlas_host.c"
+#define __riscv 1
+static uintptr_t trace[128];
+static size_t count;
+#define read_ahead(p) (trace[count++] = (uintptr_t)(p))
 {_TRANSFER % 2048}{_join_source(kinds, parts)}
-int run(const uint8_t *ports, void *const *list) {{
+int run(const uint8_t *ports, void *const *list, uintptr_t *reads) {{
   void *at = mmap((void *){base}ul, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (at != (void *){base}ul) return -1;
   memcpy(at, ports, 16384);
   join_outputs(0, list);
   munmap(at, 16384);
-  return 0;
+  memcpy(reads, trace, sizeof trace);
+  return count;
 }}
 """)
     ports = random.integers(0, 256, 16384, np.uint8)
     tiles = [random.integers(0, 256, (rows, 64 if rows == 32 else 33), np.uint8) for rows in (32,) * 6 + (2,)]
     out = np.full(47 * step + 64, 0xA5, np.uint8)
     pointers = (ctypes.c_void_p * 8)(*(tile.ctypes.data for tile in tiles), out.ctypes.data)
-    assert library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers) == 0
+    # Only the two full-width ports in halves read ahead. Even the last pair must fit in the live rows.
+    reads = np.zeros(128, np.uintp)
+    count = library.run(ports.ctypes.data_as(ctypes.c_void_p), pointers, reads.ctypes.data_as(ctypes.c_void_p))
+    expected = []
+    for port, top, rows in ((base, 0, 32), (base + 4096, 32, 13)):
+        for r in range(2, rows - 1, 2):
+            src, dst = port + r * 32, out.ctypes.data + (top + r) * step
+            expected.extend((src, src + 1024, dst, dst + step))
+    assert reads[:count].tolist() == expected
     grid = out[:47 * step].reshape(47, step)
     for (port, _), tile, (first, _, rows, cols) in zip(kinds, tiles, parts, strict=True):
         if port:
@@ -1164,6 +1177,51 @@ int run(const uint8_t *ports, void *const *list) {{
     planes = out[:40 * pitch].reshape(40, pitch)
     assert np.array_equal(planes[:, :size].reshape(40, 3, 5), grid.transpose(4, 2, 0, 3, 1).reshape(40, 4, 6)[:, :3, :5])
     assert (planes[:, size:] == 0xA5A5).all() and (out[40 * pitch:] == 0xA5A5).all()
+
+
+def test_the_join_publishes_only_after_every_callback_succeeds(tmp_path):
+    from merlin.runtime import link_calls
+    from merlin.runtime.static import static_driver
+
+    tile, out = (Param(name, "bf16", (32, 32), output) for name, output in (("tile", False), ("out", True)))
+    graph = link_calls([("phase", [], ["tile"], None), ("finish", [], [], None),
+                        ("join_outputs", ["tile"], ["out"], None)], inputs=[], returns=["out"])
+    driver = static_driver(graph, inputs=[], returns=["out"], types={"tile": tile, "out": out},
+                           entries=[("phase", None), ("finish", None), ("join_outputs", (tile, out))],
+                           pointer_lists=True, results_in_place=True)
+    port = dict(address=0x90000000, bytes=2048, layout="bf16_column_halves")
+    launch = Launch(("image",), bytes(8), (dict(inputs=[], outputs=[port]),), (), ((0, port),))
+    run = _library(tmp_path, f"""#define _GNU_SOURCE
+#include <sys/mman.h>
+#include "atlas_host.c"
+{driver.source}
+{_TRANSFER % 2048}{_MOVE}
+static int fault;
+#define atlas_host_ensure_loaded(h, w, n) ((void)(w), 0)
+#define atlas_host_start(h, b, n) ((void)(b), fault == 1 ? -1 : 0)
+#define atlas_host_wait(h, n) (fault == 2 ? ATLAS_HOST_TIMEOUT : fault == 3 ? ATLAS_HOST_BAD_HALT : 0)
+{_placed_source("phase", launch, 32, (), (0,), left=(0,))}
+{_join_source([(port, tile)], [(0, 64, 32, 64)])}
+int finish(void *ctx, const void *const *inputs, void *const *outputs) {{ return fault == 4 ? -4 : 0; }}
+int run(int fail, void *out, const void *data) {{
+  static _Alignas(16) uint8_t workspace[{driver.workspace_bytes}];
+  atlas_host host = {{0}};
+  atlas_authored_context ctx = {{.host = &host}};
+  void *at = mmap((void *){port["address"]}ul, 2048, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (at != (void *){port["address"]}ul) return -99;
+  memcpy(at, data, 2048);
+  fault = fail;
+  int status = merlin_forward(&ctx, NULL, &out, workspace, sizeof workspace);
+  munmap(at, 2048);
+  return status;
+}}
+""").run
+    data = np.random.default_rng(0).integers(0, 256, 2048, np.uint8)
+    expected = data.reshape(2, 32, 32).transpose(1, 0, 2).ravel()
+    for fault, status in enumerate((0, -1, 4, 5, -4)):
+        output = np.full(2048, 0xa5, np.uint8)
+        assert run(fault, output.ctypes.data_as(ctypes.c_void_p), data.ctypes.data_as(ctypes.c_void_p)) == status
+        assert np.all(output == (0xa5 if fault else expected))
 
 
 def test_a_launch_leaves_the_tiles_of_the_join_in_their_ports():
