@@ -292,7 +292,7 @@ struct TileToVirtual : PassWrapper<TileToVirtual, OperationPass<ModuleOp>> {
                          llvm::cl::desc("Let a round of a loop load its streamed tiles into slots first, for a caller "
                                         "that joins these loads")};
   Option<bool> retainSums{*this, "retain-sums", llvm::cl::init(false),
-                          llvm::cl::desc("Keep sums across K steps for a caller that retries on spill exhaustion")};
+                          llvm::cl::desc("Keep sums across K steps for a caller that retries on allocation limits")};
   Option<uint64_t> windowBase{*this, "window-base", llvm::cl::init(AtlasBoundaryABI::kTileInputBase),
                               llvm::cl::desc("Start of the selected device window")};
   StringRef getArgument() const final { return "lower-atlas-tile-to-virtual"; }

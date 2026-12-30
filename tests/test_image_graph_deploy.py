@@ -2674,6 +2674,8 @@ def test_any_other_failure_keeps_the_reason_of_the_compiler(refusing):
     failures = ("timed out after 600s", "died with <Signals.SIGSEGV: 11>", "the record differs from its program",
                 "result 0 of the looped image differs from a replay of its placed tiles",
                 "spill rewrite work limit reached", "step budget 100 exhausted at block 0",
+                "exit 1: error: invalid operand | 1:1: error: no room (budget=registers, limit=1, used=2)",
+                "exit 1: 1:1: note: text contains error: no room (budget=registers, limit=1, used=2)",
                 "Atlas compile error in /(budget=ci, limit=1, used=1)/slice.mlir: result 0 differs from a replay")
     for n, reason in enumerate(failures):
         compiled.clear()
@@ -2747,12 +2749,15 @@ def test_the_planner_counts_the_ends_that_the_compiler_makes(cases, tmp_path, mo
     assert _looped(program, program.dispatches, capacity) is None
 
 
-@pytest.mark.parametrize("trouble", [None, "form", "name", "room", "bound", "native", "error", "crash", "fault"])
+@pytest.mark.parametrize("trouble", [
+    None, "form", "name", "room", "bound", "native", "error", "crash", "fault", "wide", "single",
+])
 def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monkeypatch, capsys, trouble):
     """The step with the loop of short loads, and the loop without loads into slots where that step or the slots cannot
     serve. A crash or a failure of the step itself stops the compile."""
     # The program with the name of the load has too few steps for loads into slots.
-    program = PlacedProgram(_grid(design, *((3, 14, 11) if trouble == "name" else (2, 9, 24))), design)
+    shape = (3, 14, 11) if trouble in ("name", "wide") else (2, 127, 1) if trouble == "single" else (2, 9, 24)
+    program = PlacedProgram(_grid(design, *shape), design)
     _, slices, _ = program.image_graph({tuple(range(len(program.dispatches))): "atlas_image_0"})
     source = slices["atlas_image_0"]
     if trouble == "name":
@@ -2766,7 +2771,8 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monk
         step = command[1] if command[1] == "--load-atlas-lines" else command[-1]
         slots = "virtual_dma_load_slot\"(" in Path(options["cwd"], "optimized.mlir").read_text() if step == "machine.mlir" else False
         steps.append(step)
-        if step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "error", "crash"):
+        if (step == "--load-atlas-lines" and trouble == "fault" or slots and trouble in ("native", "error", "crash")
+                or step == "machine.mlir" and trouble in ("wide", "single")):
             limit = " (budget=working-registers, limit=15, used=14)" if trouble != "error" else ""
             return subprocess.CompletedProcess(command, -6 if trouble == "crash" else 1,
                                                stderr=f"1:1: error: no register{limit}\n")
@@ -2795,9 +2801,10 @@ def test_a_loop_loads_its_tiles_line_by_line_or_one_by_one(cases, tmp_path, monk
         monkeypatch.setattr(image_compiler, name, called)
     compiled = lambda: image_compiler.compile_image(
         tmp_path / "slice.mlir", cases[0]["source"].with_name("context.json"), tmp_path / "image", bin_dir())
-    if trouble in ("error", "crash", "fault"):
+    if trouble in ("error", "crash", "fault", "wide", "single"):
         with pytest.raises(subprocess.CalledProcessError):
             compiled()
+        assert steps.count("machine.mlir") == 1
         assert not (tmp_path / "image").exists() and "no register" in capsys.readouterr().err
         return
     compiled()

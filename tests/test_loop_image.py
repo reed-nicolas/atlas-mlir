@@ -333,16 +333,25 @@ def check_product_order(tmp_path, held, steps, bias):
 
 @pytest.mark.parametrize("code, reason", [
     (1, "error: invalid operand"),
+    (1, "1:1: note: text contains error: no room (budget=registers, limit=1, used=2)"),
+    (1, "error: invalid operand\n1:1: error: no room (budget=registers, limit=1, used=2)"),
     (1, "error: invalid operand\nnote: another operation (budget=spill-frame-words, limit=1, used=1)"),
     (-9, "error: no registers (budget=working-registers, limit=15, used=14)"),
 ])
 def test_an_error_or_crash_does_not_retry_the_product_order(code, reason):
     def convert(order):
         assert order == native.RETAIN_SUMS
-        raise subprocess.CalledProcessError(code, "atlas-opt", stderr=reason)
+        raise subprocess.CalledProcessError(code, ["atlas-opt", "--atlas-compile"], stderr=reason)
 
     with pytest.raises(subprocess.CalledProcessError):
         native.allocate_product_loop(convert)
+
+
+def test_only_allocation_can_refuse_the_order():
+    message = "1:1: error: no room (budget=registers, limit=1, used=2)"
+    for stage in ("--atlas-compile", "--load-atlas-lines"):
+        error = subprocess.CalledProcessError(1, ["atlas-opt", stage], stderr=message)
+        assert bool(native.capacity_refusal(error)) == (stage == "--atlas-compile")
 
 
 @pytest.mark.parametrize("shape, slots", [

@@ -676,13 +676,13 @@ RETAIN_SUMS = " retain-sums=true"
 
 
 def capacity_refusal(error):
-    """Only retry the resource limits for which the image planner would cut the image again."""
-    if error.returncode != 1:
-        return False
-    from atlas_mlir.image_graph import TOO_LARGE
+    """Only the virtual-to-machine conversion allocates the product loop."""
+    command = error.args if isinstance(error, subprocess.CompletedProcess) else error.cmd
+    if error.returncode != 1 or not any(str(arg).partition("=")[0] == "--atlas-compile" for arg in command):
+        return None
+    from atlas_mlir.image_graph import capacity_reason
 
-    reasons = [line.partition("error: ")[2] for line in (error.stderr or "").splitlines() if "error: " in line]
-    return bool(reasons) and all(TOO_LARGE.search(reason) for reason in reasons)
+    return capacity_reason(error.stderr or "", native=True)
 
 
 def allocate_product_loop(convert):
@@ -758,9 +758,9 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         # A loop that loads its streamed tiles into slots pays only with load-atlas-lines below. Without it, or if it
         # does not fit, the loop loads each tile where it uses it.
         # Each operation starts a line, so a name or a location with this text does not count.
-        slotted = looped and fallback is None and any(
-            line.partition(" = ")[2].startswith('"atlas.virtual_dma_load_slot"(')
-            for line in (work / "virtual.mlir").read_text().split("\n"))
+        virtual = (work / "virtual.mlir").read_text() if looped else ""
+        slotted = fallback is None and any(
+            line.partition(" = ")[2].startswith('"atlas.virtual_dma_load_slot"(') for line in virtual.splitlines())
 
         def plain_loop(reason):
             compile_image(source, context_path, out, binaries, fallback=reason)
@@ -776,24 +776,25 @@ def compile_image(source: Path, context_path: Path, out: Path, binaries: Path, f
         if not MXU_FP8_POP:
             conversion += "=mxu-pack-relayout=false"
 
-        product = placed and looped and not gather
+        # In K-major order every step reads out every held line. Repeating that order cannot free space.
+        retained = placed and looped and not gather and (
+            virtual.count('"atlas.virtual_mxu_readout_bf16"(') < abi["loop"]["steps"] * abi["loop"]["held_lines"])
 
         def convert(order):
             # Tile lowering and allocation run in separate processes. Only a retry needs fresh virtual IR.
-            if product and not order and lower_tile(order) != abi:
+            if retained and not order and lower_tile(order) != abi:
                 raise ValueError("changing the order of a product loop changed its ABI")
             lower("virtual.mlir", "optimized.mlir", [p.name for p in policy.passes if p.after == "tile"])
             lower("optimized.mlir", "machine.mlir", [conversion, *machine_passes], retry=slotted or bool(order))
 
         try:
-            if product:
+            if retained:
                 allocate_product_loop(convert)
             else:
                 convert("")
         except subprocess.CalledProcessError as error:
-            if not slotted or not capacity_refusal(error):
+            if not slotted or not (why := capacity_refusal(error)):
                 raise
-            why = error.stderr.partition("error: ")[2].partition("\n")[0]
             return plain_loop(f"the native conversion refuses the loop with loads into slots: {why}")
         abi["geometry"] = asdict(geometry)
         if operands is not None:
@@ -898,6 +899,11 @@ def main() -> None:
     try:
         compile_image(args.input, args.context, args.out, args.native_bin or bin_dir(ROOT))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        # Merlin keeps only the last two error lines. Preserve the verdict from the full native diagnostics.
+        if isinstance(error, subprocess.CalledProcessError):
+            if capacity_refusal(error):
+                sys.exit(1)  # The unhandled allocation diagnostic was already printed.
+            sys.exit(f"error: Atlas compile failed in {args.input}: {error}")
         # Merlin keeps only the lines of a failure that hold "error", so the whole reason stands on this one.
         reason = " | ".join(line.strip() for line in str(error).splitlines() if line.strip())
         if not reason:
