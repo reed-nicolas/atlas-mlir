@@ -6,6 +6,7 @@
 #include "Atlas/AtlasSelectedTarget.h"
 #include "Atlas/AtlasStream.h"
 #include "Atlas/AtlasVirtualAllocation.h"
+#include "Atlas/AtlasVirtualVerification.h"
 #include "Atlas/AtlasWorkBudget.h"
 #include "Atlas/AtlasTarget.h"
 #include "Atlas/AtlasTargetConfig.h"
@@ -58,6 +59,7 @@ int main(int argc, char **argv) {
         {"output_window_bytes", placement.outputWindowWords * wordBytes},
         {"spill_window_bytes", placement.spillWindowWords * wordBytes},
         {"loop_spill_window_bytes", placement.loopSpillWindowWords * wordBytes},
+        {"mxu_slots", kVirtualMXUSlots},
         {"fp8_register_count", kFP8Registers}, {"max_work", kAtlasMaxWork}};
     llvm::outs() << llvm::formatv("{0:2}\n", llvm::json::Value(std::move(limits)));
     return 0;

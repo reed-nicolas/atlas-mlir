@@ -97,7 +97,7 @@ def image_capacity(design, onchip=False):
     else:  # A loop in DDR also holds tiles in VMEM banks 3 to 5, and its ports only have to end below 4 GiB.
         loop = {"loop_spill_bytes": abi["loop_spill_window_bytes"],
                 "loop_frame_bytes": (1 << 32) - abi["tile_input_base"]}
-    return {**capacity, "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
+    return {**capacity, "mxu_slots": abi["mxu_slots"], "row_input_slots": abi["input_window_bytes"] // capacity["slot_bytes"],
             "pack_input_slots": abi["pack_input_window_bytes"] // capacity["slot_bytes"],
             "tile_bytes": abi["register_bytes"], "spill_bytes": abi["spill_window_bytes"],
             "held_bytes": abi["register_bytes"] * abi["fp8_register_count"],
@@ -432,13 +432,15 @@ def _loop_words(rows, chains, capacity):
     over takes 2 to clear its slot, and 2 in each kind of end, which writes or reads it.
 
     A loop that streams the packed rows has one pack for each K step, and one that holds them has one for each tile.
+    When every line has an accumulator, retaining each intermediate sum saves about four words of readout and reload.
     """
     ends, side = _ends(chains, capacity)
     held, steps = len({c[side] for c in chains}), len(chains[0]["row"])
     line = {v.owner for v in chains[0]["row"]}
     packs = rows[:chains[0]["first"]] if side == "row" else [row for row in rows if row.call in line]
     shared = _shared(ends, chains, capacity)
-    return (100 + 23 * held * steps + _pack_words(packs, 50) + 8 * len(ends)
+    kept = held * (steps - 1) if held <= capacity["mxu_slots"] and _beyond(chains, capacity) else 0
+    return (100 + 23 * held * steps - 4 * kept + _pack_words(packs, 50) + 8 * len(ends)
             + 2 * held * (1 + len(shared)) * any(c["hands"] for c in chains)
             + sum(20 + 12 * held + 2 * sum(len(c["tail"]) for c in end) + 10 * len(_read(end, "tail")) + 2 * passed
                   + 50 * sum(lane[0] == "pack_fp8" for c in end for lane in c["tail"])
