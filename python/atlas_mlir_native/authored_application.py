@@ -940,7 +940,7 @@ def _input_rows(block, regions, views, public):
 def _standing(rows):
     """One transfer routine can step up to 512 KiB between aligned rows of one input."""
     return {v: (slot, first, step) for v, ((slot, first, step, _), *rest) in rows.items()
-            if not rest and 0 <= step <= 1 << 19 and not (first | step) % 32}
+            if not rest and 0 < step <= 1 << 19 and not (first | step) % 32}
 
 
 def _split_source(record, panels, kept):
@@ -1081,7 +1081,7 @@ def _with_constant_tiles(block, linked, regions, arguments, values):
     """Give the entry BLOCK an argument for each tile that a host region makes of constants alone, and one for equal tiles.
 
     Return the rows and the arrays of all arguments, and the bytes of each such result by region and number. The region on the
-    board has no such result, so a tile that would hold a word of an input stops the link.
+    board has no such result, so a tile that cannot be materialized exactly stops the link.
     """
     from merlin.verification.reference import storage_dtype
 
@@ -1092,9 +1092,9 @@ def _with_constant_tiles(block, linked, regions, arguments, values):
             continue
         text = (linked.parent / symbol(call) / "host.mlir").read_text()
         operands = [arrays.get(value) for value in call.arguments]
-        found = constant_results(text, set(numbers), {i for i, array in enumerate(operands) if array is not None})
+        found = constant_results(text, set(numbers), {i: array for i, array in enumerate(operands) if array is not None})
         if list(found) != numbers:
-            raise ValueError(f"{symbol(call)} has a tile that is recorded as constant and depends on an input")
+            raise ValueError(f"{symbol(call)} has a recorded constant tile that cannot be materialized exactly")
         for number, places in found.items():
             value = call.results[number]
             tile = constant_values(places, operands, np.dtype(storage_dtype(str(value.type.element_type))))
