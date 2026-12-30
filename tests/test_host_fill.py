@@ -57,6 +57,19 @@ def test_repeated_source_uses_ordered_generations():
     assert service.index("dst[k] = src[k]") < service.index("atlas_host_fence();", service.index("dst[k]")) < service.index("box[16+i] = i+1")
 
 
+def test_order_matches_each_replaced_site():
+    grouped = [("load", BASE+k, k, 32) for start in range(0, 16384, 256)
+               for k in (start, start+64, start+128, start+192, start+32, start+96, start+160, start+224)]
+    plan = dict(PLAN, events=[EVENT, [48, BASE, 0, 16384, 514]], grouped_sites=[48])
+    stream = [STORE, *HALVES, STORE, *grouped, STORE]
+    assert remaining_dma(stream, plan) == [STORE] * 3
+    swapped = stream.copy()
+    swapped[517], swapped[518] = swapped[518], swapped[517]
+    for wrong in (swapped, STREAM, [STORE, *grouped, STORE, *HALVES, STORE]):
+        with pytest.raises(ValueError, match="ordered DMA"):
+            remaining_dma(wrong, plan)
+
+
 @pytest.mark.parametrize("change", [
     (0, 1), (1, BASE+64), (2, 64), (3, 32768), (4, 513), (4, 1026),
 ])

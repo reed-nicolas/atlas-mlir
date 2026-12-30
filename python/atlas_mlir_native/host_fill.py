@@ -36,28 +36,28 @@ def _alternates(local, busy, dst, size):
             if busy.isdisjoint(_pages(alt, alt + size))]
 
 
-def _loops(encode, aimed, local0, end):
-    """The two half-line passes with their final drain. Preserve all scalar live-outs."""
+def _loops(encode, aimed, local0, end, grouped):
+    """Match two sweeps or one loop over four lines, including the final drain."""
     def advance(reg, amount):
         return encode("ADDI", rd=reg, rs1=reg, immediate=amount)
 
     waits = [encode("DMA_WAIT_ANY", channel=i) for i in range(4)]
     for local, host in ((local0, 2), (local0 + 1, 3)):
-        if host == 3:
+        if host == 3 and not grouped:
             yield advance(end, 8)
         for channel, wait in enumerate(waits):
             yield wait
             yield encode("DMA_LOAD_ANY", local_address_register=local, channel=channel,
                          host_address_register=host, size_register=1)
             yield advance(local, 16)
-            if channel == 3:
-                yield aimed(encode("BNE", rs1=local, rs2=end, immediate_4_1=0, immediate_10_5=0,
-                                   immediate_11=0, immediate_12=0), -15)
+            if channel == 3 and (not grouped or host == 3):
+                yield aimed(encode("BNE", rs1=local0 if grouped else local, rs2=end, immediate_4_1=0,
+                                   immediate_10_5=0, immediate_11=0, immediate_12=0), -31 if grouped else -15)
             yield advance(host, 64)
     yield from waits
 
 
-def _service(mailbox, destination, size, a, e, encode, aimed, live=None):
+def _service(mailbox, destination, size, a, e, encode, aimed, live=None, *, grouped=False):
     def addi(rd, rs, n):
         return encode("ADDI", rd=rd, rs1=rs, immediate=n & 4095)
 
@@ -87,7 +87,7 @@ def _service(mailbox, destination, size, a, e, encode, aimed, live=None):
         encode("LW", rd=e, rs1=a, immediate=60), nop, nop, nop,
         branch("BNE", e, b, -4), nop, *select,
         *constant(a, size), encode("ADD", rd=2, rs1=2, rs2=a), encode("ADD", rd=3, rs1=3, rs2=a),
-        *constant(a, (destination + size) // 4), addi(b, a, 8), addi(e, b, 0),
+        *constant(a, (destination + size) // 4), addi(b, a, 8), addi(e, a if grouped else b, 0),
     ]
 
 
@@ -118,14 +118,18 @@ def _readers(accesses, dst, size, visits):
 
 
 def plan_fill(code, members, addresses, design, resident, held):
-    """Prove every dynamic visit of a selected site. Each event records the DMA count before its two passes."""
+    """Prove every dynamic visit of a selected site. Each event records the DMA count before the refill."""
     from merlin.contracts import isa
 
     def encode(op, **fields):
         return isa.encode(design.isa["instructions"], op, fields)
 
     calls = _tool("transfer_calls")
-    forms = {tuple(_loops(encode, calls.aimed, *pair)): pair for pair in ((4, 6), (5, 8))}
+    forms = {tuple(_loops(encode, calls.aimed, *pair, grouped)): (*pair, grouped)
+             for pair in ((4, 6), (5, 8)) for grouped in (False, True)}
+    lengths = {len(form) for form in forms}
+    widths, grouped_sites = {}, set()
+    first_wait = encode("DMA_WAIT_ANY", channel=0)
     words = list(struct.unpack(f"<{len(code) // 4}I", code))
     sites, events, invalid, used = {}, [], set(), set()
     # A launch-wide spare scalar register is needed only for alternating slots.
@@ -144,20 +148,28 @@ def plan_fill(code, members, addresses, design, resident, held):
         moved = bytearray(code[4*start:4*(start + len(modes))])
         moved[4*(end-1):4*(end+1)] = original[4*(end-1):4*(end+1)]
         candidates = {}
-        for i in range(start, start + len(modes) - 38):
-            if words[i] == encode("DMA_WAIT_ANY", channel=0) and (pair := forms.get(tuple(words[i:i+39]))):
-                candidates[i+1-start] = (i, *pair)
+        for i in range(start, start + len(modes)):
+            if words[i] != first_wait:
+                continue
+            for width in lengths:
+                if i + width <= start + len(modes) and (form := forms.get(tuple(words[i:i+width]))):
+                    a, e, grouped = form
+                    candidates[i+1-start] = (i, a, e)
+                    widths[i] = width
+                    if grouped:
+                        grouped_sites.add(i)
+                    break
         for pc in range(start, start + len(modes)):
             if words[pc] & 127 in (0x63, 0x6F):
                 target = pc + calls._distance(words[pc])
                 for i, *_ in candidates.values():
-                    if not i <= pc < i+39 and (pc == i-1 or i < target < i+39):
+                    if not i <= pc < i+widths[i] and (pc == i-1 or i < target < i+widths[i]):
                         invalid.add(i)
         remaining, accesses = {}, []
         sole = next(iter(candidates.values()))[0] if len(candidates) == 1 else None
 
         def access(pc, name, span):
-            if sole is not None and not sole <= start + pc < sole + 39:
+            if sole is not None and not sole <= start + pc < sole + widths[sole]:
                 accesses.append((start + pc, name, span))
 
         def observe(pc, registers, name):
@@ -233,16 +245,19 @@ def plan_fill(code, members, addresses, design, resident, held):
                     immediate = (offset + dst % 16384) // 128
                     words[pc] = encode("VLOAD", rs1=reg, immediate=immediate,
                                        destination=words[pc] >> 7 & 31)
-        body = _service(box, *sites[i], encode, calls.aimed, live)
-        if len(body) > 39:
+        body = _service(box, *sites[i], encode, calls.aimed, live, grouped=i in grouped_sites)
+        if len(body) > widths[i]:
             raise ValueError("host service does not fit")
-        words[i:i+39] = body + [calls.NOP] * (39-len(body))
+        words[i:i+widths[i]] = body + [calls.NOP] * (widths[i]-len(body))
     result = struct.pack(f"<{len(words)}I", *words)
     if _tool("check_dma_ring").check_binary(result)["status"] != "PASS":
         raise ValueError("host fill failed DMA order check")
     _tool("check_delay_floors").require_floors(design, result)
-    return result, dict(mailbox=box, slots=slots, original=sha256(code).hexdigest(), image=sha256(result).hexdigest(),
-                        events=[[i, src, *sites[i][:2], pos] for i, src, pos in chosen])
+    plan = dict(mailbox=box, slots=slots, original=sha256(code).hexdigest(), image=sha256(result).hexdigest(),
+                events=[[i, src, *sites[i][:2], pos] for i, src, pos in chosen])
+    if grouped_sites & ok:
+        plan["grouped_sites"] = sorted(grouped_sites & ok)
+    return result, plan
 
 
 _FED = r'''#if defined(__riscv) && (defined(__riscv_vector) || defined(ATLAS_HOST_FILL_RVV))
@@ -377,13 +392,16 @@ fault:
 
 
 def remaining_dma(original, plan):
-    """Remove only the exact two passes replaced at each dynamic request."""
+    """Remove only the load order matched at each replaced site."""
     kept, cursor = [], 0
-    for _, src, dst, size, pos in plan["events"]:
+    grouped = set(plan.get("grouped_sites", ()))
+    for pc, src, dst, size, pos in plan["events"]:
+        block = 256 if pc in grouped else size
         after = pos + size // 32
-        if (pos < cursor or after > len(original) or
+        if (size <= 0 or size % 256 or pos < cursor or after > len(original) or
                 any(original[pos+j] != ("load", src+k, dst+k, 32)
-                    for j, k in enumerate(k for h in (0, 32) for k in range(h, size, 64)))):
+                    for j, k in enumerate(base + offset for base in range(0, size, block)
+                                          for h in (0, 32) for offset in range(h, block, 64)))):
             raise ValueError("host request differs from original ordered DMA")
         kept.extend(original[cursor:pos])
         cursor = after
