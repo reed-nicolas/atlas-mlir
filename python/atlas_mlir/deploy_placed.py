@@ -789,6 +789,12 @@ class PlacedStages:
             for memory, tensors in ((before, initial), (after, {at: expected.get(at, data) for at, data in initial.items()})):
                 for at, data in tensors.items():
                     memory[at - base:at - base + len(data)] = data
+            if launch.final_rows:
+                from atlas_mlir_native.launch_link import skipped_rows
+                removed = skipped_rows(launch.stored, launch.final_rows)
+                for at in removed:
+                    after[at - base:at - base + 32] = before[at - base:at - base + 32]
+                moved = [row for row in moved if row[0] != 'store' or row[1] not in removed]
             ports = [port for _, port in launch.constants]
             spans = constant_spans(dict(input_addresses=[port['address'] for port in ports],
                                         input_payload_bytes=[port['bytes'] for port in ports]), arena, arena + len(constants))

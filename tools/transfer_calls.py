@@ -61,8 +61,8 @@ def completed(register):
     return NOP | register << 7 | register << 15
 
 
-def routine(command, registers, step=LINE, halves=False):
-    """The words that move a block of a multiple of GROUP bytes. They change the last six of the REGISTERS.
+def routine(command, registers, step=LINE, halves=False, *, offsets=None):
+    """Move a multiple of GROUP bytes, or store just the half lines at OFFSETS. Change the last six REGISTERS.
 
     A line in DRAM starts STEP bytes after the one before. With HALVES the block is one tile with a row in each line, and
     VMEM has the first halves of all rows before the second ones.
@@ -78,6 +78,16 @@ def routine(command, registers, step=LINE, halves=False):
     waits = [_WAIT | channel << 12 for channel in range(CHANNELS)]
     lines = [word for channel, wait in enumerate(waits) for word in (
         *steps, wait, command | channel << 12 | fields, add(local, local, ahead))][len(steps):]
+    if offsets is not None:
+        # A contiguous tile stores even half lines before odd ones, including in column-halves layout.
+        if command != STORE or step != LINE or halves:
+            raise ValueError("expected a contiguous final store")
+        short = [add(half, 0, HALF)]
+        for i, offset in enumerate(offsets):
+            channel = i % CHANNELS
+            short += [add(host, dram, offset), add(local, vmem, offset // 4), waits[channel],
+                      command | channel << 12 | fields]
+        return [*short, *waits, _JALR | link << 15 | 1 << 20, NOP]
     inner = [*lines, *steps[1:], add(left, left, -GROUP), aimed(_BNE | left << 15, -len(lines) - len(steps)), steps[0]]
     # Once from the first byte, and once more for the upper half of each line. The word behind a branch is in its delay slot.
     return [add(half, 0, HALF), add(host, dram, 0), add(local, vmem, 0), add(again, 0, 1),

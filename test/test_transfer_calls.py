@@ -813,3 +813,35 @@ def test_a_tile_stands_only_where_a_routine_can_step_from_row_to_row():
     assert routine(0x7B, range(1, 10), far)
     for step, stands in ((32, True), (far, True), (far + 32, False), (0, False), (-32, False)):
         assert (tile in _standing({tile: [("x", 0, step, 32)]})) is stands
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+@pytest.mark.parametrize("layout", ["row_major", "bf16_column_halves"])
+def test_final_stores(design, pair, layout, rows, monkeypatch):
+    from atlas_mlir_native.launch_link import _tool, _walk, final_stores
+
+    addresses = [DRAM + SIZE * i for i in range(8)]
+    abi = {"geometry": {"input_base": DRAM, "imem_bytes": 131072},
+           "inputs": [{}] * 4, "outputs": [{"layout": layout}] * 4}
+    code = final_stores(pair.new, abi, addresses, design, rows)
+    before, after = [], []
+    _walk(pair.new, abi, design, moves=before)
+    _walk(code, abi, design, moves=after)
+
+    def used(row):
+        _, address, kind, _ = row
+        offset = address % SIZE
+        return kind == LOAD or (offset // 64 if layout == "row_major" else (offset // 32) % 32) < rows
+
+    assert after == [row for row in before if used(row)]
+    assert len(after) == 4 * (64 + 2 * rows)
+
+    tool = _tool("transfer_calls")
+    original = tool.routine
+
+    def drop_half(*args, offsets=None, **kwargs):
+        return original(*args, offsets=None if offsets is None else offsets[:-1], **kwargs)
+
+    monkeypatch.setattr(tool, "routine", drop_half)
+    with pytest.raises(ValueError, match="final stores do not match"):
+        final_stores(pair.new, abi, addresses, design, rows)

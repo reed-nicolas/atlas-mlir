@@ -929,6 +929,26 @@ def _held_ports(results, join):
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
+def _final_rows(launch, image, join, parts, design):
+    """Only a last join that reads the same short prefix of every result can omit the other rows."""
+    from .launch_link import final_stores, port_addresses
+
+    lengths = {rows for _, _, rows, _ in parts}
+    if len(lengths) != 1 or not 1 <= (rows := lengths.pop()) < 32:
+        return launch
+    if (not launch.outputs or len(launch.outputs) != len(launch.stored)
+            or any(value.type.get_shape() != (32, 32) or str(value.type.element_type) != "bf16"
+                   or port["bytes"] != 2048 or "step" in port
+                   or any(use.operation is not join for use in value.uses)
+                   for value, port in launch.outputs)):
+        return launch
+    try:
+        code = final_stores(launch.code, image.abi, port_addresses(launch.ports[0]), design, rows)
+    except ValueError:
+        return launch
+    return replace(launch, code=code, final_rows=rows)
+
+
 def _output_rows(join, parts, size):
     """Map exclusively returned tiles to rows that partition the output."""
     destinations, spans = {}, []
@@ -1207,6 +1227,8 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         else:
             if index == final and not direct:
                 held = _held_ports(launch.outputs, join)
+                if not onchip and join is not None and join_source is _join_source and len(group) == 1:
+                    launch = _final_rows(launch, images[name][0], join, parts[0], design)
             sources.append(_placed_source(entry, launch, images[name][0].abi["geometry"]["tile_m"],
                                           [cleared(v, port) for v, port in launch.inputs],
                                           [unread(v, port, group) for v, port in launch.outputs],

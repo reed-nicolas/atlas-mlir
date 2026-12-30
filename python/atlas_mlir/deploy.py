@@ -137,6 +137,10 @@ def verify_placed_kit(kit, status):
             words = [(symbol, lowered(image, design) if symbol in launch.get('lowered', ()) else image.code, image.abi)
                      for symbol, image in members]
             code = join_images(words, launch['addresses'], design)
+            if rows := launch.get('final_rows'):
+                from atlas_mlir_native.launch_link import final_stores
+                (_, image), = members
+                code = final_stores(code, image.abi, launch['addresses'][0], design, rows)
         except (KeyError, OSError, ValueError) as error:
             raise Refusal(f'placed image changed since qualification: {error}') from None
         if not hashlib.sha256(code).hexdigest() == digest(tile / 'program.bin') == launch['sha256'] == program['sha256']:

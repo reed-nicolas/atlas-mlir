@@ -42,6 +42,7 @@ class Launch:
     values: tuple = ()  # The values that the call of each image reads and then those that it makes, in port order.
     kept: frozenset = frozenset()  # The addresses of the tiles in VMEM, which the host never reads or writes.
     lowered: tuple = ()  # Images that use bank 1 in place of bank 3.
+    final_rows: int = 0  # A nonzero prefix shared by all the BF16 tiles of the last join.
 
     @property
     def stored(self):
@@ -53,6 +54,7 @@ class Launch:
         return dict(images=list(self.symbols), addresses=list(map(port_addresses, self.ports)), steps=[
                         [[i, port["step"]] for i, port in enumerate([*abi["inputs"], *abi["outputs"]]) if "step" in port]
                         for abi in self.ports],
+                    **({"final_rows": self.final_rows} if self.final_rows else {}),
                     lowered=list(self.lowered), sha256=sha256(self.code).hexdigest())
 
 
@@ -776,6 +778,53 @@ def port_moves(abi, addresses):
     """Return (address, bytes, new address) for each port of an image that moves to ADDRESSES."""
     ports = [port for role in ("inputs", "outputs") for port in abi[role]]
     return [(port["address"], port["bytes"], address) for port, address in zip(ports, addresses, strict=True)]
+
+
+def skipped_rows(ports, rows):
+    """The physical half lines after the last row in each final tile."""
+    return {port["address"] + offset for port in ports for offset in range(0, 2048, 32)
+            if (offset % 1024 // 32 if port["layout"] == "bf16_column_halves" else offset // 64) >= rows}
+
+
+def final_stores(code, abi, addresses, design, rows):
+    """Shorten uniform final tiles only if every remaining transfer is identical and in order."""
+    tool = _tool("transfer_calls")
+    words = [word for word, in struct.iter_unpack("<I", code)]
+    calls, inside = tool._routines(words)
+    if not inside or len(inside) != len(words) - min(inside):
+        raise ValueError("expected trailing transfer routines")
+    layout, = {p["layout"] for p in abi["outputs"]}
+    if layout not in ("row_major", "bf16_column_halves") or type(rows) is not int or not 1 <= rows <= tool.CHANNELS:
+        raise ValueError("expected a short prefix of BF16 rows")
+    blank = skipped_rows([dict(address=0, layout=layout)], rows)
+    offsets = [i for half in (0, 32) for i in range(half, 2048, 64) if i not in blank]
+    new, bodies = words[:min(inside)], {}
+    for pc, first in calls.items():
+        body = [words[i] for i, start in inside.items() if start == first]
+        link, slot = words[pc] >> 7 & 31, words[pc + 1]
+        if slot != tool.NOP and body[6] & tool.STORE == tool.STORE:
+            registers, step, halves = tool.routine_form(body, link)
+            body = [slot, *tool.routine(tool.STORE, registers, step, halves, offsets=offsets)]
+            new[pc + 1] = tool.NOP
+        if tuple(body) not in bodies:
+            bodies[tuple(body)] = len(new)
+            new.extend(body)
+        new[pc] = tool.call(link, bodies[tuple(body)] - pc)
+    result = struct.pack(f"<{len(new)}I", *new)
+    old, actual = [], []
+    _walk(code, abi, design, moves=old)
+    _walk(result, abi, design, moves=actual)
+    ports = [dict(p, address=at) for p, at in zip(abi["outputs"], addresses[len(abi["inputs"]):], strict=True)]
+    omit = skipped_rows(ports, rows)
+    removed = [at for _, at, kind, size in old if at in omit and kind.startswith("DMA_STORE") and size == 32]
+    if (sorted(removed) != sorted(omit) or any(r[1] in omit and not r[2].startswith("DMA_STORE") for r in old)
+            or actual != [r for r in old if r[1] not in omit]
+            or len(result) > abi["geometry"]["imem_bytes"]):
+        raise ValueError("final stores do not match the live rows")
+    _tool("check_delay_floors").require_floors(design, result, "final stores")
+    if _tool("check_dma_ring").check_binary(result)["status"] != "PASS":
+        raise ValueError("final store DMA order")
+    return result
 
 
 def join_images(images, addresses, design):
