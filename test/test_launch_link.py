@@ -882,8 +882,9 @@ def test_an_image_that_uses_its_own_place_as_a_value_runs_alone(design, linked, 
     assert line.startswith("image b runs alone, word ") and line.endswith(f"{reader} reads its own place or a DRAM address")
 
 
-@pytest.mark.parametrize("room, direct", [(12 * 1024, False), (16 * 1024, True)])
-def test_direct_output_must_fit_with_workspace_and_images(tmp_path, monkeypatch, design, room, direct):
+@pytest.mark.parametrize("room, enabled, direct", [(12 * 1024, True, False), (16 * 1024, True, True), (16 * 1024, False, False)])
+def test_direct_output_must_fit_with_workspace_and_images(tmp_path, monkeypatch, design, room, enabled, direct):
+    monkeypatch.setattr(authored_application, "DIRECT_OUTPUT", enabled)
     linked = tmp_path / "linked.mlir"
     linked.write_text(f"""
 func.func private @a({PANEL}) -> {PANEL}
