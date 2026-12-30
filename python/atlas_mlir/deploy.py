@@ -166,7 +166,7 @@ def same_program(first, other, fixture):
 
 
 def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None, f2_pmu=False,
-           runner_tools: Mapping[str, Path] | None = None, allow_retained=False, direct_output=False) -> Path:
+           runner_tools: Mapping[str, Path] | None = None, allow_retained=False) -> Path:
     from .deployment_pmu import export_profile
 
     export = safe_path(export)
@@ -227,10 +227,6 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
     pool, others = None, []
     try:
         arguments = step('admit', admit)
-        if direct_output and (status['provider'] != 'placed' or jtag):
-            raise Refusal('direct output requires a placed DDR deployment')
-        if status['provider'] == 'placed':
-            stages.direct_output = direct_output
         if status['provider'] == 'placed' and stages.fixture == 0 and len(stages.source.fixtures) > 1:
             from .deployment_link import step_workers, worker_pool
 
@@ -238,7 +234,7 @@ def deploy(export, *, out=None, jtag=False, allow_host_vector=False, stages=None
             pool = worker_pool(step_workers())
             others = [pool.submit(deploy, export, out=out / 'fixtures' / str(case.index), jtag=jtag,
                                   allow_host_vector=allow_host_vector, runner_tools=runner_tools,
-                                  direct_output=direct_output, stages=stages.for_fixture(case.index)) for case in stages.source.fixtures[1:]]
+                                  stages=stages.for_fixture(case.index)) for case in stages.source.fixtures[1:]]
         step('compile Atlas OOT application', lambda: stages.build(arguments))
         bound = step('measure', lambda: stages.measure(context, arguments))
         if bound is not None:

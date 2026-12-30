@@ -448,7 +448,7 @@ def test_deploy_refuses_a_copy_that_only_the_board_would_get_wrong(cumsum, tmp_p
     else:
         monkeypatch.setattr(authored_application, "_placed_source", while_it_runs)
     with pytest.raises(Refusal, match="bound model execution refused" + (" by a memory fault" if fault != "layout" else "; see")):
-        deploy(cumsum.root, out=tmp_path / "deployment", direct_output=False)
+        deploy(cumsum.root, out=tmp_path / "deployment")
     log = (tmp_path / "deployment/exact.log").read_text()
     assert fault != "layout" or "positive execution differs from frozen expected output" in log
 
@@ -530,7 +530,7 @@ def test_deploy_refuses_a_copy_while_a_launch_runs_even_if_its_bytes_are_right(c
         assert "RUN negative" not in log
         assert fault != "direct" or "the host did not wait for the last launch" in log
     else:
-        _deploy_first(tmp_path, module=_Again, cases=cases, direct_output=False)
+        _deploy_first(tmp_path, module=_Again, cases=cases)
     first, second = (launch.outputs for launch in launches)
     if fault == "direct":
         assert first and not second
@@ -986,14 +986,13 @@ def test_the_output_is_joined_only_if_a_tile_is_read_again(tmp_path, monkeypatch
     assert set(relayed) <= {row["address"] for row in named if row["name"].startswith("tiles/1/")}
 
 
-@pytest.mark.parametrize("direct", (False, True))
-def test_a_failed_wait_leaves_the_callers_output_alone_by_default(tmp_path, direct):
+def test_a_failed_wait_leaves_the_callers_output_alone(tmp_path):
     """Model a bad halt after the first DMA store to the launch's published destination."""
     import ctypes as ct
     from atlas_mlir.exactness.check_model import FixedWindow, build_library
     from atlas_mlir.exactness.model_runtime import MEMORY, READ, WRITE
 
-    out = _deploy_first(tmp_path, direct_output=direct, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
+    out = _deploy_first(tmp_path, shapes=[(32, 32)], module=lambda: torch.nn.Sequential(
         OrderedDict(linear=torch.nn.Linear(32, 64))))
     kit = out / "kit"
     layout = json.loads((kit / "application/deployment.json").read_text())
@@ -1024,28 +1023,9 @@ def test_a_failed_wait_leaves_the_callers_output_alone_by_default(tmp_path, dire
         assert library.model_run() == 5  # ATLAS_HOST_BAD_HALT
         assert len(started) == 1 and ct.string_at(address, 32) == bytes(32)
         actual = ct.string_at(output["address"], len(marker))
-        assert actual.count(b"\xff") == len(marker) - (32 if direct else 0)
+        assert actual.count(b"\xff") == len(marker)
     finally:
         window.close()
-
-
-@pytest.mark.parametrize("tiles", (65, 66))
-def test_a_loop_stores_its_tiles_in_the_public_output(tmp_path, tiles):
-    width = tiles * 32
-    out = _deploy_first(tmp_path, direct_output=True, shapes=[(32, width)], module=lambda: torch.nn.Sequential(
-        OrderedDict(linear=torch.nn.Linear(width, 64))))
-    record, = exact(out)
-    launch, = record["placed"]["launches"]
-    layout = json.loads((out / "kit/application/deployment.json").read_text())
-    output, = layout["outputs"]
-    assert output["address"] % launch_link.SLOT_BYTES == 0
-    strides = []
-    for i, steps in enumerate(launch["steps"]):
-        abi = json.loads((out / f"kit/application/tiles/0/{i}/abi.json").read_text())
-        if "loop" in abi:
-            strides.extend(step for port, step in steps if port >= len(abi["inputs"]))
-    assert strides == [128] * 2
-    verify_placed_kit(out / "kit", json.loads((out / "deploy-status.json").read_text()))
 
 
 class _Line(torch.nn.Module):
@@ -1112,10 +1092,10 @@ class _Kept(torch.nn.Module):
         return self.second(torch.nn.functional.silu(x) * x) + x[..., :32]
 
 
-def _deploy_first(path, *, direct_output=False, **export):
+def _deploy_first(path, **export):
     """Deploy the first fixture of an export alone."""
     source = load_export(_source(path, **export).root)
-    return deploy(source.root, out=path / "deployment", direct_output=direct_output, stages=PlacedStages(
+    return deploy(source.root, out=path / "deployment", stages=PlacedStages(
         design, replace(source, fixtures=source.fixtures[:1]), False))
 
 

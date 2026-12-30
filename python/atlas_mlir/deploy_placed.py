@@ -372,7 +372,6 @@ class PlacedStages:
     design: object
     source: object
     jtag: bool
-    direct_output: bool = field(default=False, kw_only=True)
     fixture: int = 0
     sealed: Path | None = None  # The goldens folder of the first capture, for the captures after it.
     shared: dict = field(default_factory=dict)  # The digests of the build that this fixture took.
@@ -558,7 +557,7 @@ class PlacedStages:
         self.launches, self.constants, self.constant_tiles = publish_placed(
             compiled / 'application', linked, self.images, regions, rows, values, case, self.identity,
             design=self.design, clock=settings['clock_hz'], onchip=self.jtag,
-            last_steps=_read(out / 'capture/source.json')['last_steps'], direct_output=self.direct_output)
+            last_steps=_read(out / 'capture/source.json')['last_steps'])
         self.placed_inputs = [row['address'] for row in _read(compiled / 'application/deployment.json')['inputs']]
         self.hashes.update({str(path): digest(path) for path in (
             out / 'capture/source.json', bundle / 'bundle.json',
@@ -740,7 +739,7 @@ class PlacedStages:
             For loads straight from public inputs we compare only what the launch makes of them.
             """
             from atlas_mlir_native.compact_transfers import omitted
-            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves, row_offset
+            from atlas_mlir_native.launch_link import moved_transfers, port_addresses, port_moves
             from .exactness.model_runtime import constant_spans
             from .exactness.penguin_model import IMAGE_MAX_CYCLES, VMEM_BUS_BASE, VMEM_FILL, run_at
 
@@ -748,7 +747,7 @@ class PlacedStages:
             # the same numbers.
             given = dict(zip(self.placed_inputs, map(raw, inputs))) if any(
                 'step' in port for _, port in launch.relayed) else {}
-            initial, expected, moved, direct = dict(given), {}, [], set()
+            initial, expected, moved = dict(given), {}, []
             host = {(port['address'], port['bytes']) for _, port in launch.inputs}
             relayed = {(port['address'], port['bytes']) for _, port in launch.relayed}
             in_vmem = set().union(*(launch.kept for launch in self.launches))
@@ -762,13 +761,7 @@ class PlacedStages:
                 return any(start <= address < start + len(data) for start, data in given.items())
 
             def others(transfers):
-                public, rest = [], []
-                for row in transfers:
-                    if row[0] == 'store' and row[1] in direct:
-                        public.append(row)
-                    elif row[0] == 'store' or not in_input(row[1]):
-                        rest.append(row)
-                return rest, sorted(public)
+                return [row for row in transfers if row[0] == 'store' or not in_input(row[1])]
 
             overwrite(host)
             names.update((port['address'], port.get('source_rows', value)) for value, port in launch.inputs)
@@ -799,18 +792,10 @@ class PlacedStages:
                     raise Refusal(f'placed {label} launch reads a tensor where another one lies')
                 names.update((port['address'], value) for port, value in zip(abi['outputs'], values[reads:], strict=True))
                 strided = {p['address']: (q['step'], p['layout'] == 'bf16_column_halves')
-                           for p, q in zip(image.abi['outputs'], abi['outputs'], strict=True) if 'staging' in q}
-                strided.update((p['address'], (q['step'], p['layout'] == 'bf16_column_halves'))
-                               for p, q in zip(image.abi['inputs'], abi['inputs'], strict=True) if 'step' in q)
+                           for p, q in zip(image.abi['inputs'], abi['inputs'], strict=True) if 'step' in q}
                 for address, data in stores:
-                    step, halves = strided.get(address, (0, False))
-                    for offset in range(0, len(data), 32 if step else len(data)):
-                        at = place[address] + (row_offset(offset, step, halves) if step else 0)
-                        part = data[offset:offset + 32] if step else data
-                        if step:
-                            direct.add(at)
-                        expected[at] = part
-                        initial.setdefault(at, bytes(byte ^ 255 for byte in part))
+                    expected[place[address]] = data
+                    initial.setdefault(place[address], bytes(byte ^ 255 for byte in data))
                 moved += moved_transfers(run['dma'], moves, strided)
             packed_ports = host | {(p['address'], p['bytes']) for _, p in launch.relayed if 'source_rows' in p}
             for at, _ in packed_ports:
@@ -863,7 +848,7 @@ class PlacedStages:
             for _, port in launch.inputs:
                 if 'source_rows' in port:
                     stored[port['address'], port['bytes']] = initial[port['address']]
-            made = {(at, len(data)): data for at, data in expected.items() if at not in direct}
+            made = {(at, len(data)): data for at, data in expected.items()}
             overwrite(made)
             stored.update(made)
             left = dict(zip(kept, run.vmem, strict=True)) if kept else {}
