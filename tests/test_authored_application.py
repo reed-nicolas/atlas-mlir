@@ -1560,23 +1560,6 @@ func.func @forward(%x: {ty}, %y: {ty}, %z: {ty}) -> ({ty}, {ty}) {{
     views = {z: [("a", 0, 64, 1), ("b", 0, 64, 2)]}
     parts = [(0, 128, 3, 32), (32, 128, 1, 64), (96, 128, 32, 32)]
     # The second use of x needs the high half of its first row. Returning y also reads its entire second 1 KiB.
-    assert list(_short_ports(launch, views, {}, {}, join, parts)) == [
+    assert list(_short_ports(launch, views, join, parts)) == [
         (False, 12288, 2048, 7 | 7 << 32), (True, 4096, 2048, 7 | 1 << 32)]
-    assert not list(_short_ports(launch, {}, {}, {}, None, ()))
-
-
-def test_fp8_padding_is_bitwise_zero():
-    from atlas_mlir_native.authored_application import _short_ports
-
-    port = dict(address=4096, bytes=1024, layout="row_major", dtype="fp8_e4m3fn")
-    launch = Launch(("img",), b"", (), (), (), constants=[("w", port)])
-    data = np.zeros((32, 32), np.uint8)
-    data[0, 0] = 1
-
-    def specs():
-        return list(_short_ports(launch, {}, {"w": "weight"}, {"weight": data}, None, ()))
-
-    assert specs() == [(False, 4096, 1024, 3)]
-    for byte in (0x80, 0x7f, 0xff, 1):
-        data[-1, -1] = byte
-        assert specs() == []
+    assert not list(_short_ports(launch, {}, None, ()))

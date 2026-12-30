@@ -944,7 +944,7 @@ def _held_ports(results, join):
     return {v: port for v, port in results if all(use.operation is join for use in v.uses)}
 
 
-def _short_ports(launch, views, slots, constants, join, parts):
+def _short_ports(launch, views, join, parts):
     """Restrict output stores to the last join and input loads to proven zero padding."""
     from .compact_transfers import live_lines
 
@@ -959,13 +959,6 @@ def _short_ports(launch, views, slots, constants, join, parts):
             rows = sum(piece[-1] for piece in views[value])
             if 0 < rows < 32:
                 yield False, port["address"], 2048, live_lines(rows, 64, port["layout"] == "bf16_column_halves")
-    for value, port in launch.constants:
-        if port["bytes"] == 1024 and port["layout"] == "row_major" and port["dtype"] == "fp8_e4m3fn":
-            data = _device_bytes(constants[slots[value]], port, 32)
-            used = len(data.rstrip(b"\0"))
-            if used <= 256:
-                rows = next(n for n in (2, 4, 8) if used <= 32 * n)
-                yield False, port["address"], 1024, (1 << rows) - 1
     if join is None:
         return
     held = _held_ports(launch.outputs, join)
@@ -1187,7 +1180,7 @@ def _placed(out, linked, images, regions, arguments, values, case, identity, des
         output_join = join if index == len(groups) - 1 and join_source is _join_source else None
         launch = None if name in regions else link_launch(
             group, images, design, fixed, placed.get(index), relayed, compact=None if onchip else
-            lambda launch: tuple(_short_ports(launch, views, slots, constants, output_join, parts[0] if output_join else ())))
+            lambda launch: tuple(_short_ports(launch, views, output_join, parts[0] if output_join else ())))
         used, made = (op.arguments, op.results) if launch is None else (
             [v for v, _ in launch.inputs], [v for v, _ in launch.outputs])
         if launch is None:

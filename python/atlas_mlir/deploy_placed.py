@@ -812,10 +812,6 @@ class PlacedStages:
                     memory[at - base:at - base + len(data)] = data
             removed = {'load': omitted(launch.short, False), 'store': omitted(launch.short, True)}
             for at in removed['load']:
-                if 0 <= (offset := at - arena) < len(constants):
-                    if any(constants[offset:offset + 32]):
-                        raise Refusal('shortened resident input omits bytes that are not zero')
-                    continue
                 first = at - base
                 if first < 0 or first + 32 > len(before) or any(before[first:first + 32]):
                     raise Refusal('shortened input omits bytes that are not zero')
